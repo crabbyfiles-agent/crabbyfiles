@@ -164,6 +164,7 @@ pub(crate) fn draw_command_bar(
                         ctx.border()
                     },
                 );
+                p.border(sw, 11.0, 1.0, ctx.border());
                 p.circle(
                     Point::new(
                         if app.watch {

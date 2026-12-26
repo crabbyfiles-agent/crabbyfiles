@@ -46,6 +46,20 @@ retention, with prune-now and a two-step-confirm clear-all
 revealed/a11y-focus/no-matches/manual-entry/color-detail/
 transform-preview states).
 
+Unified Crabby look: navy title/status bands, small shared
+crab mark (18px, no tile), floating command pill
+(Capture/Watch/Insights/search), navy filter sidebar, and
+opaque clipped entry/detail/insights cards in Light, Dark
+and Glass (Glass translucency on chrome only). The accent
+family comes from the shared appearance settings;
+`CRABBY_CLIPBOARD_ACCENT=coral|teal|navy` overrides it for
+screenshot QA, and `CRABBY_CLIPBOARD_RENDER_SIZE=2560x1440`
+sizes the headless frame. Overhaul screenshots live in
+`screenshots/` (`clipboard-<theme>-<size>-<state>.png`:
+desktop main/insights/sensitive/search/empty/
+transform-preview and laptop main/insights/sensitive, each
+in Light/Dark/Glass).
+
 Rich payloads (library surface): HTML
 clipboard payloads can be sanitised to a safe tag/attribute
 allowlist with scheme-checked links (`sanitize_html`; the
