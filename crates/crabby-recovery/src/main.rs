@@ -27,8 +27,9 @@ use std::time::{Duration, Instant};
 use crabby_recovery::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    app_palette, app_palette_with_accent, load_shared_accent, scrim_alpha, shadow_alpha,
-    sidebar_token, wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, Hits, SuiteA11y,
+    app_palette, app_palette_with_accent, border_alpha, ink_alpha, load_shared_accent, scrim_alpha,
+    shadow_alpha, sidebar_token, wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, Hits,
+    SuiteA11y,
 };
 use crabby_suite_ui::{
     content, control_token, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
@@ -832,7 +833,7 @@ fn chip(
         r,
         radius_token(11.0),
         stroke::HAIRLINE,
-        color.with_alpha(140),
+        color.with_alpha(border_alpha::MEDIUM),
     );
     text.draw_center(p, label, r.center().x, cy + 4.0, 11.5, color);
     r.x()
@@ -1120,7 +1121,7 @@ fn draw_clipped(
         28.0,
         72.0,
         12.5,
-        Color::WHITE.with_alpha(200),
+        Color::WHITE.with_alpha(ink_alpha::STRONG),
     );
     draw_sidebar(app, text, &mut p, &l);
 
@@ -1167,7 +1168,7 @@ fn draw_clipped(
                 badge,
                 radius_token(11.0),
                 stroke::HAIRLINE,
-                warn(app).with_alpha(180),
+                warn(app).with_alpha(border_alpha::BADGE),
             );
             text.draw_center(
                 &mut p,
@@ -1411,7 +1412,7 @@ fn build_hits(app: &App, w: f32, h: f32) -> (Hits, Vec<(String, Rect)>) {
 
 fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = app_palette(app.theme.kind);
-    let white_a = Color::WHITE.with_alpha(200);
+    let white_a = Color::WHITE.with_alpha(ink_alpha::STRONG);
     text.draw(p, "SECTIONS", 28.0, 112.0, 12.0, white_a);
     for (i, section) in Section::ALL.iter().enumerate() {
         let r = l.nav[i];
@@ -2160,7 +2161,7 @@ fn draw_reset(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         banner,
         t.radius_lg,
         stroke::HAIRLINE,
-        t.danger.with_alpha(150),
+        t.danger.with_alpha(border_alpha::CHIP),
     );
     draw_icon(
         p,
@@ -4833,6 +4834,14 @@ mod recovery_ui_tests {
         assert_eq!(wash_alpha::HOVER_STRONG, 52);
         assert_eq!(wash_alpha::CHIP, 28);
         assert_eq!(scrim_alpha::MEDIUM_STRONG, 130);
+    }
+
+    #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(border_alpha::MEDIUM, 140);
+        assert_eq!(ink_alpha::STRONG, 200);
+        assert_eq!(border_alpha::BADGE, 180);
+        assert_eq!(border_alpha::CHIP, 150);
     }
 
     #[test]
