@@ -39,7 +39,7 @@ pub fn weekday_mon0(day: i64) -> i64 {
 }
 
 fn is_leap(y: i64) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+    foundation::time::is_leap_year(y)
 }
 
 fn days_in_month(y: i64, m: u32) -> u32 {
