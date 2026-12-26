@@ -6,6 +6,30 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0641 cycle 2026-12-26: Office/Notes/Backup/Store residuals
+
+- Office: `PivotTable::to_csv`/`render_text` now return
+  `Result` and refuse by name before materialising past
+  4,000,000 rendered cells (actual ragged fields counted)
+  or 64 MiB of labels, since the public table fields bypass
+  the builder group/column caps; an empty row-field list
+  with a grand total no longer underflows, and ragged rows
+  wider than the header no longer panic the text renderer.
+- Notes: ENEX export hardlinked-attachment refusal now
+  also runs on Windows (link count via
+  `GetFileInformationByHandle` on the opened handle),
+  closing the Unix-only residual from the 0611 cycle.
+- Backup: credential and recovery-shares files are read
+  single-open and bounded (user symlink followed, FIFO /
+  non-regular / growth past the cap refused promptly)
+  instead of a metadata check followed by an unbounded
+  `read_to_string`.
+- Store: hardlink posture for read paths recorded on
+  `open_regular_nofollow` — deliberately not refused there
+  (crash-recovery journals can legitimately sit at link
+  count 2; user artifacts are hash/signature-verified),
+  with refusal kept at contained-tree call sites.
+
 ### Chief 0611 cycle 2026-12-26: Office/Store/Notes residuals
 
 - Office: `Sheet::to_csv` refuses by name before
