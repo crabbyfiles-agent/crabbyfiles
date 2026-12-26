@@ -386,6 +386,20 @@ impl Rule {
             }
         }
         if self.action == Action::Allow && self.direction == Direction::Inbound && anywhere {
+            // No port and no app scope is every port: the
+            // widest inbound exposure there is, and the one
+            // shape the per-port warnings below cannot see.
+            // (Parsed backend rules can have this shape even
+            // though validate() refuses to create one.)
+            if self.ports.is_none() && self.app.is_none() {
+                w.push("This allows inbound traffic on every port and protocol from every source address.".into());
+            }
+            // Any-protocol with ports still opens both TCP and
+            // UDP (and is routinely wider than intended when a
+            // service only needs one of them).
+            if self.protocol == Protocol::Any && self.ports.is_some() {
+                w.push("This allows every protocol (TCP and UDP) on the port range from every source address; consider limiting it to one protocol.".into());
+            }
             if self.app.is_some() {
                 w.push("This allows the application to accept inbound connections from every source address.".into());
             }
@@ -403,6 +417,16 @@ impl Rule {
                     (6379, "Redis"),
                     (27017, "MongoDB"),
                     (5900, "VNC"),
+                    (21, "FTP"),
+                    (111, "rpcbind"),
+                    (389, "LDAP"),
+                    (2049, "NFS"),
+                    (5060, "SIP"),
+                    (9200, "Elasticsearch"),
+                    (11211, "Memcached"),
+                    (2379, "etcd"),
+                    (6443, "Kubernetes API"),
+                    (10250, "kubelet"),
                 ] {
                     if a <= port && port <= b {
                         w.push(format!(
@@ -9256,5 +9280,72 @@ mod firewall7_tests {
         let snap =
             parse_nft_ruleset("table inet filter {\n chain mine {\n  tcp dport 22 drop\n }\n}\n");
         assert!(snap.rules.iter().all(|r| !r.enabled));
+    }
+}
+
+#[cfg(test)]
+mod firewall_depth_tests {
+    use super::*;
+
+    #[test]
+    fn warnings_flag_allow_all_ports_and_any_protocol() {
+        // Parsed shape: inbound Allow, no ports, no app, any
+        // remote = every port from everywhere.
+        let mut all = Rule::new_port(
+            "open",
+            Action::Allow,
+            Direction::Inbound,
+            Protocol::Any,
+            (80, 80),
+            Profile::All,
+            Backend::Nftables,
+        );
+        all.ports = None;
+        assert!(
+            all.warnings().iter().any(|w| w.contains("every port")),
+            "{:?}",
+            all.warnings()
+        );
+        // Scoped to a remote, the same shape is not flagged.
+        let mut scoped = all.clone();
+        scoped.remote = Some("10.0.0.0/8".into());
+        assert!(
+            !scoped.warnings().iter().any(|w| w.contains("every port")),
+            "{:?}",
+            scoped.warnings()
+        );
+        // Any-protocol on a port opens TCP and UDP.
+        let any_proto = Rule::new_port(
+            "any",
+            Action::Allow,
+            Direction::Inbound,
+            Protocol::Any,
+            (8080, 8080),
+            Profile::All,
+            Backend::Ufw,
+        );
+        assert!(
+            any_proto
+                .warnings()
+                .iter()
+                .any(|w| w.contains("every protocol")),
+            "{:?}",
+            any_proto.warnings()
+        );
+        // Newly listed sensitive service.
+        let es = Rule::new_port(
+            "es",
+            Action::Allow,
+            Direction::Inbound,
+            Protocol::Tcp,
+            (9200, 9200),
+            Profile::All,
+            Backend::Ufw,
+        );
+        assert!(
+            es.warnings().iter().any(|w| w.contains("Elasticsearch")),
+            "{:?}",
+            es.warnings()
+        );
     }
 }
