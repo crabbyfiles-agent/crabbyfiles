@@ -23,6 +23,7 @@ version (currently 0.2.0, pre-release).
   Text Editor palettes supply `chrome_track` for their navy
   chrome. High-contrast palettes map both tokens to the AAA
   control surface verbatim.
+
 ### Chief 0711 cycle 2026-12-26: Backup/Office/Mail residuals
 
 - Backup: hardlink refusal for in-place writes now also
