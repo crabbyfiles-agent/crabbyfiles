@@ -66,7 +66,7 @@ use crabby_notes::{
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::chrome::hex;
-use crabby_suite_ui::chrome::{DamagePresenter, PresentDecision};
+use crabby_suite_ui::chrome::{theme_from_str, DamagePresenter, PresentDecision};
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y, Text, CRAB};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
@@ -2779,11 +2779,8 @@ impl App {
     /// and AT commands.
     fn activate(&mut self, id: &str) {
         if let Some(name) = id.strip_prefix("theme:") {
-            let kind = match name {
-                "light" => ThemeKind::Light,
-                "dark" => ThemeKind::Dark,
-                "glass" => ThemeKind::Glass,
-                _ => return,
+            let Some(kind) = theme_from_str(name) else {
+                return;
             };
             self.theme = theme_from(kind);
             self.status = format!(
