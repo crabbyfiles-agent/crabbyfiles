@@ -37,7 +37,6 @@ use crabby_suite_ui::{
 use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text};
-use crabby_lock::encode_png_argb;
 use crabby_lock::live::{
     discover_users, mpris_control, mpris_refresh, mpris_set_volume, read_battery, read_network,
     read_notifications, request_system_lock, session_bus, Connection, MprisPlayer,
@@ -52,6 +51,7 @@ use crabby_lock::model::{
     UnavailableAuthenticator, UserAccount, SHAKE_DURATION_MS,
 };
 use crabby_lock::persist::{default_path, LockPrefs};
+use crabby_lock::{encode_png_argb, sanitize_display_text};
 use crabby_suite_ui::{app_palette, app_palette_with_accent, load_shared_accent, AccentChoice};
 
 /// Enforced idle seconds -> policy minutes (lock7):
@@ -60,6 +60,64 @@ use crabby_suite_ui::{app_palette, app_palette_with_accent, load_shared_accent, 
 /// overflow, wrap, nor truncate into a smaller timeout.
 /// 0 stays the caller's "never" case (handled there);
 /// here it maps to the 1-minute floor if reached.
+/// Sanitised, capped label for hostile display strings
+/// (lock8): user names/hints, media metadata, feed sources
+/// and status text reach the physical lock screen, so they
+/// get the same bidi/control/invisible stripping and char
+/// cap the shell tree and notification previews already
+/// apply — never a raw draw of an unbounded string.
+/// `fallback` stands in when nothing printable remains.
+fn display_text(raw: &str, max_chars: usize, fallback: &str) -> String {
+    let clean = sanitize_display_text(raw, max_chars);
+    if clean.is_empty() {
+        fallback.to_string()
+    } else {
+        clean
+    }
+}
+
+/// Media byline from sanitised parts (lock8): empty or
+/// all-hostile artist/album values drop out instead of
+/// leaving a dangling separator, and each part is capped
+/// before joining so a hostile megabyte tag is never
+/// cloned whole into a format string every frame.
+fn media_byline(artist: &str, album: &str) -> String {
+    let parts: Vec<String> = [display_text(artist, 48, ""), display_text(album, 48, "")]
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        "Unknown artist".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// Switch-user chips shown (lock8): at most four, always
+/// including the selected account — the person unlocking
+/// must see their own chip selected even when they sit
+/// past the first four rows (chkpwd preselection included).
+fn switch_user_indices(user_count: usize, selected: usize) -> Vec<usize> {
+    if user_count <= 4 {
+        return (0..user_count).collect();
+    }
+    if selected < 4 || selected >= user_count {
+        return (0..4).collect();
+    }
+    vec![0, 1, 2, selected]
+}
+
+/// Sidebar battery label (lock8): a forged >100% reading
+/// is unknown, not a fact, and a missing percent is only
+/// "AC" when there is genuinely no battery.
+fn sidebar_battery_label(battery: &BatteryStatus) -> String {
+    match (battery.state, battery.percent) {
+        (BatteryState::NoBattery, _) => "AC".to_string(),
+        (_, Some(p)) if p <= 100 => format!("{p}%"),
+        _ => "unknown".to_string(),
+    }
+}
+
 fn enforced_idle_minutes(secs: i64) -> Option<u32> {
     let mins = secs.checked_add(59).map(|v| v / 60).unwrap_or(i64::MAX);
     Some(mins.clamp(1, 480) as u32)
@@ -478,6 +536,11 @@ struct App {
     /// sensitivity classifier + display sanitiser, which a
     /// hover-damage repaint must not redo every frame.
     preview_cache: Option<(u64, NotificationPrivacy, Vec<NotificationPreview>)>,
+    /// Geometry of the unlocked dialog as last drawn
+    /// (lock8): settings hits are reachable post-unlock
+    /// only where they are actually visible, never through
+    /// the modal dialog covering them.
+    dialog_rect: Option<Rect>,
 }
 
 impl App {
@@ -737,6 +800,7 @@ impl App {
             enforced_policy: enforced.from_file,
             feed_generation: 0,
             preview_cache: None,
+            dialog_rect: None,
         };
         if !app.demo {
             app.refresh_media();
@@ -772,6 +836,10 @@ impl App {
             app.policy.show_media_controls = enforced.media_controls_on_lock;
         }
         app.controller.policy = enforced.lockout_policy();
+        // Media collected before prefs/enforced policy were
+        // applied must not linger under a hide-media policy
+        // (lock8): player identity/metadata is media data.
+        app.purge_hidden_media();
         if let Some(reason) = app.controller.family_blocked_reason(now) {
             app.status = format!("Family limits: {reason}");
             app.controller.announcement =
@@ -819,6 +887,29 @@ impl App {
                 self.status = format!("Could not save lock preferences: {e}");
             }
         }
+    }
+
+    /// Drop live media state while policy hides it (lock8):
+    /// retaining title/artist/bus under a hide-media policy
+    /// leaves metadata in UI state and lets a later
+    /// re-enable act on a stale player. Demo sample media
+    /// is labelled simulation and survives its toggle.
+    fn purge_hidden_media(&mut self) {
+        if !self.demo && !self.policy.show_media_controls {
+            self.media = None;
+            self.mpris_bus = None;
+            self.media_source = "MPRIS: hidden by policy".into();
+        }
+    }
+
+    /// Hits describe the last drawn frame only (lock8):
+    /// after a transition that moves/removes controls
+    /// (phase, user, kind, feed identity, resize) the stale
+    /// registry must not stay clickable until the next
+    /// pacer frame rebuilds it.
+    fn invalidate_hits(&mut self) {
+        self.hits.clear();
+        self.dialog_rect = None;
     }
 
     fn seed(&mut self, seed: SeedState, now: i64) {
@@ -900,8 +991,13 @@ impl App {
                     if since.elapsed() >= Duration::from_secs(60) {
                         self.controller.entry_clear();
                         self.entry_idle = None;
+                        self.shake_started = None;
                         self.status =
                             "Entry cleared after 60 seconds idle; nothing was submitted.".into();
+                        // The announcement must not keep
+                        // claiming an entry that was wiped.
+                        self.controller.announcement =
+                            "Entry cleared after idle. Type to enter again.".into();
                         changed = true;
                     }
                 }
@@ -954,6 +1050,18 @@ impl App {
     /// user by id. Demo data is never refreshed from the OS.
     fn refresh_feeds(&mut self) {
         self.last_feed_refresh = Instant::now();
+        // Transition snapshot (lock8): identity/phase/kind/
+        // privacy changes below must clear UI residue
+        // (idle timer, shake, caps simulation, stale hits,
+        // looser-privacy previews), not just the entry.
+        let before = (
+            self.controller.phase,
+            self.controller.selected,
+            self.controller.entry.kind(),
+            self.controller.entry.len(),
+            self.policy.privacy,
+            self.policy.show_media_controls,
+        );
         let (users, users_source, current_user) = discover_users();
         self.users_source = users_source;
         if self.current_user != current_user {
@@ -1019,6 +1127,12 @@ impl App {
         let (notifications, source) = read_notifications();
         self.notifications = notifications;
         self.feed_generation = self.feed_generation.wrapping_add(1);
+        // The feed was replaced (lock8): previews of the
+        // old rows are secret residue, especially when the
+        // new feed is empty or privacy now hides content
+        // and cached_previews would never run to replace
+        // them. Drop them; the next draw recomputes.
+        self.preview_cache = None;
         self.notifications_source = source;
         let (battery, source) = read_battery();
         self.battery = battery;
@@ -1026,12 +1140,42 @@ impl App {
         let (network, source) = read_network();
         self.network = network;
         self.network_source = source;
+        self.purge_hidden_media();
+        if !before.5 && self.policy.show_media_controls && self.media.is_none() {
+            self.media_source = "MPRIS: checking session bus".into();
+            if let Some(t) = Instant::now().checked_sub(Duration::from_secs(2)) {
+                self.last_media_refresh = t;
+            }
+        }
+        let after = (
+            self.controller.phase,
+            self.controller.selected,
+            self.controller.entry.kind(),
+            self.controller.entry.len(),
+            self.policy.privacy,
+            self.policy.show_media_controls,
+        );
+        if after != before {
+            self.entry_idle = None;
+            if after.0 != before.0 || after.1 != before.1 || after.2 != before.2 {
+                self.shake_started = None;
+                self.caps_lock = false;
+                self.invalidate_hits();
+            }
+        }
     }
 
     /// Re-read the MPRIS player on the session bus. Absence is an
     /// honest empty state, not sample media.
     fn refresh_media(&mut self) {
         self.last_media_refresh = Instant::now();
+        // Hidden by policy (lock8): do not collect or retain
+        // player metadata at all in live mode.
+        if !self.demo && !self.policy.show_media_controls {
+            self.purge_hidden_media();
+            return;
+        }
+        let bus_before = self.mpris_bus.clone();
         if self.dbus.is_none() {
             match session_bus() {
                 Ok(conn) => self.dbus = Some(conn),
@@ -1039,6 +1183,9 @@ impl App {
                     self.media = None;
                     self.mpris_bus = None;
                     self.media_source = format!("MPRIS unavailable: {e}");
+                    if bus_before.is_some() {
+                        self.invalidate_hits();
+                    }
                     return;
                 }
             }
@@ -1046,12 +1193,18 @@ impl App {
         let conn = self.dbus.as_mut().expect("just connected");
         match mpris_refresh(conn) {
             Ok(Some(player)) => {
+                // Bus names are player-chosen strings: cap
+                // and sanitise before they become a label.
                 self.media_source = format!(
                     "MPRIS: {}",
-                    player
-                        .bus_name
-                        .strip_prefix("org.mpris.MediaPlayer2.")
-                        .unwrap_or(&player.bus_name)
+                    display_text(
+                        player
+                            .bus_name
+                            .strip_prefix("org.mpris.MediaPlayer2.")
+                            .unwrap_or(&player.bus_name),
+                        64,
+                        "player"
+                    )
                 );
                 self.mpris_bus = Some(player.bus_name);
                 self.media = Some(player.session);
@@ -1067,6 +1220,12 @@ impl App {
                 self.mpris_bus = None;
                 self.media_source = format!("MPRIS unavailable: {e}");
             }
+        }
+        // Player identity changed (lock8): transport hits
+        // from the last frame must not act on the new (or
+        // vanished) player before a redraw.
+        if self.mpris_bus != bus_before {
+            self.invalidate_hits();
         }
     }
 
@@ -1139,7 +1298,14 @@ impl App {
             self.status = "This player does not offer volume control.".into();
             return;
         }
-        let Some(current) = self.media.as_ref().and_then(|m| m.volume) else {
+        // A forged >100% volume is unknown (lock8), not a
+        // base to step from: stepping would jump to 100%.
+        let Some(current) = self
+            .media
+            .as_ref()
+            .and_then(|m| m.volume)
+            .filter(|v| *v <= 100)
+        else {
             self.status = "This player does not report a volume.".into();
             return;
         };
@@ -1205,6 +1371,16 @@ impl App {
             if self.controller.phase != LockPhase::Locked && !settings_id {
                 return;
             }
+            // Modal geometry (lock8): a settings control
+            // covered by the unlocked dialog is not visible,
+            // so a click through the dialog must not toggle
+            // it; settings outside the dialog stay reachable.
+            if self.controller.phase != LockPhase::Locked
+                && id != "relock"
+                && self.dialog_rect.is_some_and(|r| r.contains(pt))
+            {
+                return;
+            }
             self.activate(&id);
         }
     }
@@ -1215,6 +1391,13 @@ impl App {
     fn handle_text(&mut self, text: &str) {
         if self.controller.phase != LockPhase::Locked {
             return;
+        }
+        // Typing is activity (lock8): the idle timer is
+        // keyed by entry length, so backspace-and-retype at
+        // the same length must not inherit the old deadline
+        // and wipe a credential being actively edited.
+        if !text.is_empty() {
+            self.entry_idle = None;
         }
         if self.auth_chkpwd {
             let selected = self.controller.current_user().map(|u| u.id.as_str());
@@ -1270,6 +1453,10 @@ impl App {
     }
 
     fn submit(&mut self) {
+        // Submit is activity (lock8): a too-short entry
+        // retained for correction gets a fresh idle window,
+        // and a cleared entry leaves no stale timer behind.
+        self.entry_idle = None;
         let now = self.time.now_unix();
         let result = if self.demo {
             let mut auth = DemoAuthenticator::new(
@@ -1361,7 +1548,55 @@ impl App {
         // rewriting the prefs file then would clobber an
         // external change with stale in-memory state.
         let before = (self.policy, self.a11y);
+        // Transition snapshot (lock8) for UI residue below.
+        let state_before = (
+            self.controller.phase,
+            self.controller.selected,
+            self.controller.entry.kind(),
+            self.controller.entry.len(),
+        );
         self.activate_inner(id);
+        // Clear-on-transition (lock8): entry edits restart
+        // the idle window; phase/user/kind changes drop the
+        // shake, caps simulation and stale hits so none of
+        // them carry to the next person or field. Privacy
+        // changes drop previews computed under the old
+        // setting immediately, not at next draw.
+        let state_after = (
+            self.controller.phase,
+            self.controller.selected,
+            self.controller.entry.kind(),
+            self.controller.entry.len(),
+        );
+        if state_after != state_before {
+            self.entry_idle = None;
+            if state_after.0 != state_before.0
+                || state_after.1 != state_before.1
+                || state_after.2 != state_before.2
+            {
+                // A rejected submit sets the shake for the
+                // same user/field; only identity/phase/kind
+                // transitions clear it.
+                self.shake_started = None;
+                self.caps_lock = false;
+                self.invalidate_hits();
+            }
+        }
+        if self.policy.privacy != before.0.privacy {
+            self.preview_cache = None;
+        }
+        if self.policy.show_media_controls != before.0.show_media_controls {
+            self.purge_hidden_media();
+            if self.policy.show_media_controls && !self.demo && self.media.is_none() {
+                // Re-enabled after a purge: say checking,
+                // not the stale hidden label, and refresh
+                // on the next tick instead of in 2 s.
+                self.media_source = "MPRIS: checking session bus".into();
+                if let Some(t) = Instant::now().checked_sub(Duration::from_secs(2)) {
+                    self.last_media_refresh = t;
+                }
+            }
+        }
         if (self.policy, self.a11y) != before
             && !self.demo
             && self.controller.phase != LockPhase::Locked
@@ -1498,32 +1733,58 @@ impl App {
                     self.controller.entry_backspace();
                 }
                 "clear" => self.controller.entry_clear(),
-                _ => {
-                    if let Some(c) = d.chars().next() {
-                        let now = self.time.now_unix();
-                        if !self.controller.entry_push_at(c, now)
-                            && matches!(
-                                self.controller.feedback(now),
-                                EntryFeedback::LockedOut { .. }
-                            )
-                        {
+                // Exact single digit only (lock8): a forged
+                // "pin:12" must not silently enter "1", and
+                // "pin:x" must not probe the entry gates.
+                _ if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
+                    let c = d.chars().next().expect("single digit");
+                    let now = self.time.now_unix();
+                    if !self.controller.entry_push_at(c, now) {
+                        // Refusal parity with keyboard text:
+                        // say why, never fail silently.
+                        if matches!(
+                            self.controller.feedback(now),
+                            EntryFeedback::LockedOut { .. }
+                        ) {
                             self.status = "Entry refused while locked out.".into();
+                        } else if let Some(reason) = self.controller.family_blocked_reason(now) {
+                            self.status = format!("Entry refused: family limits ({reason}).");
+                        } else if let Some(reason) = self.controller.method_refusal() {
+                            self.status = format!("Entry refused: {reason}");
+                        } else if self.controller.current_user().is_none() {
+                            self.status = "Entry refused: no user selected.".into();
+                        } else {
+                            self.status = "Entry refused for the selected user.".into();
                         }
                     }
                 }
+                _ => {}
             }
             return;
         }
         if let Some(n) = id.strip_prefix("user:") {
             if let Ok(i) = n.parse::<usize>() {
                 if self.policy.allow_user_switching && self.controller.select_user(i) {
-                    self.status = format!(
-                        "Switched to {}. Entry cleared; lockout counters are per user.",
-                        self.controller
-                            .current_user()
-                            .map(|u| u.display_name.as_str())
-                            .unwrap_or("")
-                    );
+                    // Sanitised, capped, and positionally
+                    // disambiguated (lock8): duplicate or
+                    // all-hostile names must not announce
+                    // identically or inject bidi into status.
+                    let name = self
+                        .controller
+                        .current_user()
+                        .map(|u| display_text(&u.display_name, 48, ""))
+                        .unwrap_or_default();
+                    self.status = if name.is_empty() {
+                        format!(
+                            "Switched to user {}. Entry cleared; lockout counters are per user.",
+                            i + 1
+                        )
+                    } else {
+                        format!(
+                            "Switched to {name} (user {}). Entry cleared; lockout counters are per user.",
+                            i + 1
+                        )
+                    };
                 }
             }
             return;
@@ -1822,6 +2083,8 @@ fn draw_clipped(
     }
     if app.controller.phase != LockPhase::Locked || app.ui_state == UiState::Dialog {
         draw_unlocked_dialog(app, text, &mut p, w, h, &pal);
+    } else {
+        app.dialog_rect = None;
     }
     draw_status_bar(app, text, &mut p, &l, &pal);
     if clip.is_some() {
@@ -1876,14 +2139,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, sidebar
             false,
         ),
         ("Media", media_label, false),
-        (
-            "System status",
-            app.battery
-                .percent
-                .map(|v| format!("{v}%"))
-                .unwrap_or_else(|| "AC".into()),
-            false,
-        ),
+        ("System status", sidebar_battery_label(&app.battery), false),
     ];
     for (i, (label, count, active)) in rows.iter().enumerate() {
         let r = l.nav[i];
@@ -1952,7 +2208,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, sidebar
         text.draw(
             p,
             &text.fit(
-                &format!("{label}: {source}"),
+                &format!("{label}: {}", display_text(source, 80, "unknown")),
                 type_token(11.5),
                 sidebar.width() - space_token(56.0),
             ),
@@ -2057,7 +2313,11 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
     };
     text.draw(
         p,
-        &text.fit(&app.status, type_token(12.5), status_max.max(80.0)),
+        &text.fit(
+            &display_text(&app.status, 200, ""),
+            type_token(12.5),
+            status_max.max(80.0),
+        ),
         l.status_bar.x() + space_token(34.0),
         l.status_bar.center().y + 4.5,
         type_token(12.5),
@@ -2275,7 +2535,7 @@ fn draw_lock_panel(
         );
         text.draw_center(
             p,
-            &user.initials(),
+            &display_text(&user.initials(), 4, "?"),
             cx,
             yy(182.0),
             type_token(23.0),
@@ -2284,7 +2544,15 @@ fn draw_lock_panel(
         );
         text.draw_center(
             p,
-            &user.display_name,
+            &text.fit(
+                &display_text(
+                    &user.display_name,
+                    48,
+                    &format!("User {}", app.controller.selected + 1),
+                ),
+                type_token(21.0) * ts,
+                (w - space_token(48.0)).max(80.0),
+            ),
             cx,
             yy(226.0),
             type_token(21.0) * ts,
@@ -2293,7 +2561,11 @@ fn draw_lock_panel(
         );
         text.draw_center(
             p,
-            &user.session_hint,
+            &text.fit(
+                &display_text(&user.session_hint, 80, ""),
+                type_token(12.5),
+                (w - space_token(48.0)).max(80.0),
+            ),
             cx,
             yy(246.0),
             type_token(12.5),
@@ -2437,8 +2709,11 @@ fn draw_lock_panel(
     // Announcement line (screen-reader text, shown when enabled).
     if app.a11y.announcements {
         let announcement = match caps_lock_hint(app.caps_lock, entry.kind()) {
-            Some(hint) => format!("{} · {hint}.", app.controller.announcement),
-            None => app.controller.announcement.clone(),
+            Some(hint) => format!(
+                "{} · {hint}.",
+                display_text(&app.controller.announcement, 160, "")
+            ),
+            None => display_text(&app.controller.announcement, 160, ""),
         };
         let msg = text.fit(&announcement, type_token(13.0) * ts, w - space_token(48.0));
         let (color, bold) = match feedback {
@@ -2576,15 +2851,37 @@ fn draw_lock_panel(
         pal.muted,
     );
     let mut ux = x + space_token(120.0);
-    for (i, u) in app.controller.users.iter().take(4).enumerate() {
-        let first = u.display_name.split_whitespace().next().unwrap_or("");
-        let label_owned = if u.sample && w >= breakpoint::LABEL_W {
+    // Chips are capped and panel-bounded (lock8): a hostile
+    // long first name must not push chips (and their hits)
+    // over the side cards, and the selected account is
+    // always among the shown chips.
+    let chip_indices = switch_user_indices(app.controller.users.len(), app.controller.selected);
+    let chip_budget = ((w
+        - space_token(120.0)
+        - space_token(28.0)
+        - space_token(8.0) * chip_indices.len().saturating_sub(1) as f32)
+        / chip_indices.len().max(1) as f32)
+        .max(64.0);
+    for i in chip_indices {
+        let u = &app.controller.users[i];
+        let clean = display_text(&u.display_name, 48, "");
+        let first = clean.split_whitespace().next().unwrap_or("");
+        let label_owned = if first.is_empty() {
+            format!("User {}", i + 1)
+        } else if u.sample && w >= breakpoint::LABEL_W {
             format!("{first} (sample)")
         } else {
             first.to_string()
         };
-        let label = label_owned.as_str();
-        let bw = text.width(label, type_token(13.0)) + space_token(42.0);
+        let bw = (text.width(&label_owned, type_token(13.0)) + space_token(42.0)).min(chip_budget);
+        if ux + bw > x + w - space_token(20.0) {
+            break;
+        }
+        let label = text.fit(
+            &label_owned,
+            type_token(13.0),
+            (bw - space_token(38.0)).max(20.0),
+        );
         let r = Rect::new(ux, uy, bw, control_token(34.0));
         let selected = i == app.controller.selected;
         let style = if selected {
@@ -2612,7 +2909,7 @@ fn draw_lock_panel(
         );
         text.draw_center(
             p,
-            &u.initials(),
+            &display_text(&u.initials(), 4, "?"),
             ux + 16.0,
             uy + 21.0,
             type_token(8.5),
@@ -2621,7 +2918,7 @@ fn draw_lock_panel(
         );
         text.draw(
             p,
-            label,
+            &label,
             ux + space_token(30.0),
             uy + 22.0,
             type_token(13.0),
@@ -2641,7 +2938,7 @@ fn draw_lock_panel(
         &text.fit(
             &format!(
                 "{} · {}",
-                app.users_source,
+                display_text(&app.users_source, 80, "unknown"),
                 if app.auth_chkpwd {
                     "secure buffer wiped on submit/clear"
                 } else {
@@ -2702,7 +2999,7 @@ fn draw_side_cards(
             &format!(
                 "{} waiting · {}",
                 app.notifications.len(),
-                app.notifications_source
+                display_text(&app.notifications_source, 80, "unknown")
             ),
             type_token(12.0),
             (priv_btn.x() - (x + space_token(156.0)) - space_token(12.0)).max(40.0),
@@ -2795,7 +3092,7 @@ fn draw_side_cards(
             let title = preview.title.clone().unwrap_or_default();
             text.draw_bold(
                 p,
-                &text.fit(&title, type_token(13.5), w - space_token(220.0)),
+                &text.fit(&title, type_token(13.5), (w - space_token(220.0)).max(40.0)),
                 row.x() + space_token(52.0),
                 ry + 20.0,
                 type_token(13.5),
@@ -2807,7 +3104,7 @@ fn draw_side_cards(
             };
             text.draw(
                 p,
-                &text.fit(&sub, type_token(12.0), w - space_token(220.0)),
+                &text.fit(&sub, type_token(12.0), (w - space_token(220.0)).max(40.0)),
                 row.x() + space_token(52.0),
                 ry + 38.0,
                 type_token(12.0),
@@ -2825,7 +3122,7 @@ fn draw_side_cards(
             if let Some(app_name) = &preview.app {
                 text.draw_right(
                     p,
-                    app_name,
+                    &text.fit(app_name, type_token(11.5), space_token(180.0)),
                     row.x() + row.width() - space_token(14.0),
                     ry + 38.0,
                     type_token(11.5),
@@ -2846,11 +3143,12 @@ fn draw_side_cards(
     // The player identity is media data too (lock5): when
     // policy hides media controls it must not leak which
     // app is playing.
-    let media_source_label = if app.policy.show_media_controls {
-        app.media_source.as_str()
+    let media_source_owned = if app.policy.show_media_controls {
+        display_text(&app.media_source, 80, "unknown")
     } else {
-        "hidden by policy"
+        "hidden by policy".to_string()
     };
+    let media_source_label = media_source_owned.as_str();
     text.draw_right(
         p,
         &text.fit(media_source_label, type_token(11.5), w - space_token(160.0)),
@@ -2905,7 +3203,11 @@ fn draw_side_cards(
         );
         text.draw_bold(
             p,
-            &text.fit(&media.title, type_token(16.0), w - space_token(360.0)),
+            &text.fit(
+                &display_text(&media.title, 80, "Untitled track"),
+                type_token(16.0),
+                (w - space_token(360.0)).max(40.0),
+            ),
             x + space_token(100.0),
             media_y + 62.0,
             type_token(16.0),
@@ -2914,9 +3216,9 @@ fn draw_side_cards(
         text.draw(
             p,
             &text.fit(
-                &format!("{} · {}", media.artist, media.album),
+                &media_byline(&media.artist, &media.album),
                 type_token(13.0),
-                w - space_token(360.0),
+                (w - space_token(360.0)).max(40.0),
             ),
             x + space_token(100.0),
             media_y + 84.0,
@@ -3041,8 +3343,8 @@ fn draw_side_cards(
         text.draw_center(
             p,
             &match media.volume {
-                Some(v) => format!("{v}%"),
-                None => "--".into(),
+                Some(v) if v <= 100 => format!("{v}%"),
+                _ => "--".into(),
             },
             x + w - space_token(20.0) - 63.0,
             vy + 21.0,
@@ -3080,7 +3382,7 @@ fn draw_side_cards(
     let batt = Rect::new(x + space_token(20.0), by, 64.0, 26.0);
     p.border(batt, radius_token(5.0), stroke::GLYPH, pal.muted);
     p.fill_rect(Rect::new(batt.x() + 66.0, by + 7.0, 4.0, 12.0), pal.muted);
-    let fill_w = 60.0 * app.battery.percent.unwrap_or(0) as f32 / 100.0;
+    let fill_w = 60.0 * app.battery.percent.filter(|v| *v <= 100).unwrap_or(0) as f32 / 100.0;
     let fill_color = if app.battery.is_low() {
         pal.danger
     } else if app.battery.state == BatteryState::Charging {
@@ -3143,7 +3445,10 @@ fn draw_side_cards(
     text.draw(
         p,
         &text.fit(
-            &format!("Battery: {}", app.battery_source),
+            &format!(
+                "Battery: {}",
+                display_text(&app.battery_source, 80, "unknown")
+            ),
             type_token(11.5),
             col_w - space_token(8.0),
         ),
@@ -3155,7 +3460,10 @@ fn draw_side_cards(
     text.draw(
         p,
         &text.fit(
-            &format!("Network: {}", app.network_source),
+            &format!(
+                "Network: {}",
+                display_text(&app.network_source, 80, "unknown")
+            ),
             type_token(11.5),
             col_w - space_token(8.0),
         ),
@@ -3430,6 +3738,7 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
         .min(w - space_token(dialog::EDGE_MARGIN));
     let dh = dialog::UNLOCKED.height;
     let r = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+    app.dialog_rect = Some(r);
     p.shadow(
         r,
         radius_token(14.0),
@@ -4182,6 +4491,8 @@ fn main() {
             Some(Event::Resize { width, height }) => {
                 w = width;
                 h = height;
+                // Hit geometry is for the old size (lock8).
+                app.invalidate_hits();
                 pending.request_full();
             }
             Some(Event::MouseMove { x, y, .. }) => {
@@ -4223,6 +4534,10 @@ fn main() {
                     PKey::Backspace => {
                         if app.controller.phase == LockPhase::Locked {
                             app.controller.entry_backspace();
+                            // Editing activity (lock8): same-
+                            // length retype gets a fresh idle
+                            // window, not the old deadline.
+                            app.entry_idle = None;
                         }
                     }
                     PKey::Enter => {
@@ -4235,6 +4550,8 @@ fn main() {
                             app.activate("relock");
                         } else {
                             app.controller.entry_clear();
+                            app.entry_idle = None;
+                            app.shake_started = None;
                         }
                     }
                     PKey::Tab => {
@@ -5325,5 +5642,161 @@ mod control_token_tests {
                 nominal * 2.0
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod lock8_tests {
+    use super::*;
+
+    fn demo_app(seed: SeedState) -> App {
+        App::new(
+            ThemeKind::Light,
+            true,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            seed,
+            None,
+        )
+    }
+
+    #[test]
+    fn display_text_sanitises_caps_and_falls_back() {
+        assert_eq!(display_text("Al\u{202e}ice\u{200b}", 48, "?"), "Alice");
+        assert_eq!(display_text("\u{202e}\u{200b}", 48, "User 1"), "User 1");
+        assert_eq!(display_text(&"x".repeat(200), 10, "?").chars().count(), 10);
+        assert_eq!(media_byline("\u{202e}", ""), "Unknown artist");
+        assert_eq!(media_byline("Artist", "\u{200b}"), "Artist");
+        assert_eq!(media_byline("Artist", "Album"), "Artist · Album");
+    }
+
+    #[test]
+    fn switch_chips_always_include_selected() {
+        assert_eq!(switch_user_indices(3, 2), vec![0, 1, 2]);
+        assert_eq!(switch_user_indices(9, 1), vec![0, 1, 2, 3]);
+        assert_eq!(switch_user_indices(9, 7), vec![0, 1, 2, 7]);
+        assert_eq!(switch_user_indices(0, 0), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn sidebar_battery_label_is_honest_for_forged_values() {
+        let forged = BatteryStatus {
+            percent: Some(150),
+            state: BatteryState::Discharging,
+            minutes_remaining: None,
+        };
+        assert_eq!(sidebar_battery_label(&forged), "unknown");
+        let ac = BatteryStatus {
+            percent: None,
+            state: BatteryState::NoBattery,
+            minutes_remaining: None,
+        };
+        assert_eq!(sidebar_battery_label(&ac), "AC");
+        let unknown = BatteryStatus {
+            percent: None,
+            state: BatteryState::Unknown,
+            minutes_remaining: None,
+        };
+        assert_eq!(sidebar_battery_label(&unknown), "unknown");
+    }
+
+    #[test]
+    fn entry_editing_resets_idle_deadline() {
+        let mut app = demo_app(SeedState::Locked);
+        app.activate("pin:1");
+        app.activate("pin:2");
+        let old = Instant::now()
+            .checked_sub(Duration::from_secs(61))
+            .unwrap_or_else(Instant::now);
+        app.entry_idle = Some((2, old));
+        // Backspace is activity: the old deadline must not
+        // wipe the entry being edited.
+        app.activate("pin:back");
+        assert!(app.entry_idle.is_none());
+        app.entry_idle = Some((2, old));
+        app.handle_text("3");
+        assert_eq!(app.controller.entry.len(), 2);
+        assert!(app.entry_idle.is_none());
+        assert!(!app.tick());
+        assert_eq!(app.controller.entry.len(), 2);
+    }
+
+    #[test]
+    fn user_switch_clears_caps_shake_hits_and_sanitises_status() {
+        let mut app = demo_app(SeedState::Locked);
+        app.controller.users[1].display_name = "Guest\u{202e}X".into();
+        app.caps_lock = true;
+        app.shake_started = Some(Instant::now());
+        app.hits.push(Rect::new(0.0, 0.0, 50.0, 50.0), "unlock");
+        app.activate("user:1");
+        assert!(!app.caps_lock);
+        assert!(app.shake_started.is_none());
+        assert!(app.hits.is_empty(), "stale hits survived user switch");
+        assert!(app.status.contains("(user 2)"), "{}", app.status);
+        assert!(!app.status.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn privacy_cycle_drops_cached_previews_immediately() {
+        let mut app = demo_app(SeedState::Locked);
+        let _ = app.cached_previews();
+        assert!(app.preview_cache.is_some());
+        app.activate("privacy-cycle");
+        assert!(
+            app.preview_cache.is_none(),
+            "previews under the old privacy setting retained"
+        );
+    }
+
+    #[test]
+    fn settings_click_through_unlocked_dialog_is_blocked() {
+        let mut app = demo_app(SeedState::Unlocked);
+        app.dialog_rect = Some(Rect::new(100.0, 100.0, 300.0, 200.0));
+        app.hits
+            .push(Rect::new(150.0, 150.0, 80.0, 32.0), "privacy-cycle");
+        let before = app.policy.privacy;
+        app.click(Point::new(160.0, 160.0));
+        assert_eq!(app.policy.privacy, before, "click through dialog toggled");
+        // The same control outside the dialog stays reachable.
+        app.hits.clear();
+        app.hits
+            .push(Rect::new(500.0, 150.0, 80.0, 32.0), "privacy-cycle");
+        app.click(Point::new(510.0, 160.0));
+        assert_ne!(app.policy.privacy, before);
+    }
+
+    #[test]
+    fn forged_pin_ids_enter_nothing() {
+        let mut app = demo_app(SeedState::Locked);
+        app.activate("pin:12");
+        app.activate("pin:x");
+        app.activate("pin:");
+        assert_eq!(app.controller.entry.len(), 0);
+        app.activate("pin:1");
+        assert_eq!(app.controller.entry.len(), 1);
+    }
+
+    #[test]
+    fn unlock_transition_clears_hits_and_caps() {
+        let mut app = demo_app(SeedState::Pin);
+        app.caps_lock = true;
+        app.hits.push(Rect::new(0.0, 0.0, 50.0, 50.0), "pin:1");
+        app.activate("unlock");
+        assert_ne!(app.controller.phase, LockPhase::Locked);
+        assert!(app.hits.is_empty());
+        assert!(!app.caps_lock);
+    }
+
+    #[test]
+    fn hidden_media_is_purged_in_live_mode() {
+        let mut app = demo_app(SeedState::Locked);
+        app.demo = false;
+        app.policy.show_media_controls = false;
+        app.mpris_bus = Some("org.mpris.MediaPlayer2.secret".into());
+        app.refresh_media();
+        assert!(app.media.is_none());
+        assert!(app.mpris_bus.is_none());
     }
 }

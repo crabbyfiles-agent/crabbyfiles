@@ -153,6 +153,62 @@ pub fn is_clean_label(text: &str, max_chars: usize) -> bool {
 /// ("User 2", "Alice (User 1)"). Suffix repeats until
 /// unique; length stays within `max_chars` by truncating
 /// the base, never the suffix.
+fn base_user_label(users: &[crate::model::UserAccount], idx: usize, max_chars: usize) -> String {
+    let label = sanitize_display_text(&users[idx].display_name, max_chars);
+    if label.trim().is_empty() {
+        // The positional fallback obeys the same cap as a
+        // real name (lock8): a tiny cap or a huge index must
+        // not produce an overlong label.
+        sanitize_display_text(&format!("User {}", idx.saturating_add(1)), max_chars)
+    } else {
+        label
+    }
+}
+
+/// Disambiguate `base` against the skeletons of the other
+/// shown labels. Collision is by confusable skeleton, not
+/// exact string (lock8): "Alice", "alice" and a Cyrillic
+/// homoglyph twin are the same label to the person reading
+/// the lock screen, so they must not announce identically.
+fn disambiguated_label(
+    base: &str,
+    idx: usize,
+    other_skeletons: &std::collections::HashSet<String>,
+    max_chars: usize,
+) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if !other_skeletons.contains(&label_skeleton(base)) {
+        return base.to_string();
+    }
+    for n in 1..=other_skeletons.len() + 1 {
+        let suffix = if n == 1 {
+            format!(" (User {})", idx.saturating_add(1))
+        } else {
+            format!(" (User {}-{n})", idx.saturating_add(1))
+        };
+        let candidate = if suffix.chars().count() <= max_chars {
+            let keep = max_chars - suffix.chars().count();
+            format!("{}{suffix}", base.chars().take(keep).collect::<String>())
+        } else {
+            // Cap smaller than the suffix itself (lock8):
+            // keep the distinguishing index, drop the words,
+            // and never exceed the cap.
+            let compact = if n == 1 {
+                format!("U{}", idx.saturating_add(1))
+            } else {
+                format!("U{}-{n}", idx.saturating_add(1))
+            };
+            compact.chars().take(max_chars).collect()
+        };
+        if !other_skeletons.contains(&label_skeleton(&candidate)) {
+            return candidate;
+        }
+    }
+    base.chars().take(max_chars).collect()
+}
+
 pub(crate) fn unique_user_label(
     users: &[crate::model::UserAccount],
     idx: usize,
@@ -161,43 +217,58 @@ pub(crate) fn unique_user_label(
     // Bounded work (lock7): only the shown set (first
     // MAX_TREE_USERS+1) plus the selected row can collide
     // visibly; scanning/re-sanitising a forged 100k-row
-    // list per label froze tree construction. Base labels
-    // are computed once into a set.
-    let Some(_) = users.get(idx) else {
-        return format!("User {}", idx.saturating_add(1));
-    };
-    let base_of = |i: usize| {
-        let label = sanitize_display_text(&users[i].display_name, max_chars);
-        if label.trim().is_empty() {
-            format!("User {}", i + 1)
-        } else {
-            label
-        }
-    };
-    let base = base_of(idx);
+    // list per label froze tree construction.
+    if users.get(idx).is_none() {
+        return sanitize_display_text(&format!("User {}", idx.saturating_add(1)), max_chars);
+    }
     let shown = users.len().min(MAX_TREE_USERS + 1);
-    let mut other_bases = std::collections::HashSet::new();
+    let mut other_skeletons = std::collections::HashSet::new();
     for i in (0..shown).chain(std::iter::once(idx)) {
         if i != idx {
-            other_bases.insert(base_of(i));
+            other_skeletons.insert(label_skeleton(&base_user_label(users, i, max_chars)));
         }
     }
-    if !other_bases.contains(&base) {
-        return base;
+    disambiguated_label(
+        &base_user_label(users, idx, max_chars),
+        idx,
+        &other_skeletons,
+        max_chars,
+    )
+}
+
+/// Batch form for tree construction (lock8): base labels
+/// and skeletons are computed once for the shown set
+/// instead of re-sanitising up to MAX_TREE_USERS names per
+/// row (quadratic over hostile-length display names).
+fn unique_user_labels(
+    users: &[crate::model::UserAccount],
+    indices: &[usize],
+    max_chars: usize,
+) -> Vec<String> {
+    let bases: Vec<String> = indices
+        .iter()
+        .map(|&i| base_user_label(users, i, max_chars))
+        .collect();
+    let skeletons: Vec<String> = bases.iter().map(|b| label_skeleton(b)).collect();
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for skel in &skeletons {
+        *counts.entry(skel.as_str()).or_default() += 1;
     }
-    for n in 1..=other_bases.len() + 1 {
-        let suffix = if n == 1 {
-            format!(" (User {})", idx + 1)
-        } else {
-            format!(" (User {}-{n})", idx + 1)
-        };
-        let keep = max_chars.saturating_sub(suffix.chars().count());
-        let candidate = format!("{}{suffix}", base.chars().take(keep).collect::<String>());
-        if !other_bases.contains(&candidate) {
-            return candidate;
-        }
-    }
-    base
+    let all: std::collections::HashSet<String> = skeletons.iter().cloned().collect();
+    indices
+        .iter()
+        .enumerate()
+        .map(|(pos, &idx)| {
+            // Others = every shown skeleton except this
+            // row's own occurrence: a skeleton shared with
+            // another row still counts as a collision.
+            let mut others = all.clone();
+            if counts[skeletons[pos].as_str()] <= 1 {
+                others.remove(&skeletons[pos]);
+            }
+            disambiguated_label(&bases[pos], idx, &others, max_chars)
+        })
+        .collect()
 }
 
 /// Confusable skeleton for duplicate-label diagnosis
@@ -223,6 +294,19 @@ fn label_skeleton(label: &str) -> String {
                 } else {
                     char::from_u32('a' as u32 + i - 26).unwrap_or(c)
                 }
+            }
+            // Fullwidth/math digits and circled letters
+            // (lock8): "User ２" and "Ⓐlice" read as their
+            // ASCII twins on the lock screen.
+            '\u{ff10}'..='\u{ff19}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            '\u{1d7ce}'..='\u{1d7ff}' => {
+                char::from_u32('0' as u32 + (c as u32 - 0x1d7ce) % 10).unwrap_or(c)
+            }
+            '\u{24b6}'..='\u{24cf}' => {
+                char::from_u32('A' as u32 + (c as u32 - 0x24b6)).unwrap_or(c)
+            }
+            '\u{24d0}'..='\u{24e9}' => {
+                char::from_u32('a' as u32 + (c as u32 - 0x24d0)).unwrap_or(c)
             }
             'а' | 'А' | 'α' | 'Α' => 'a',
             'е' | 'Е' | 'ε' | 'Ε' => 'e',
@@ -300,7 +384,17 @@ impl AccessNode {
         let label = sanitize_display_text(&self.label, MAX_LABEL_CHARS);
         let value = sanitize_display_text(&self.value, MAX_LABEL_CHARS);
         let detail = sanitize_display_text(&self.detail, MAX_LABEL_CHARS * 2);
-        let mut out = format!("{label}, {}, {value}", self.role.label());
+        // Forged nodes may sanitise to empty fields: never
+        // announce dangling separators (", button, ").
+        let mut parts: Vec<String> = Vec::new();
+        if !label.is_empty() {
+            parts.push(label);
+        }
+        parts.push(self.role.label().to_string());
+        if !value.is_empty() {
+            parts.push(value);
+        }
+        let mut out = parts.join(", ");
         if !detail.is_empty() {
             out.push_str(". ");
             out.push_str(&detail);
@@ -405,13 +499,14 @@ pub fn accessibility_tree(
         user_indices.push(controller.selected);
     }
     let shown_users = user_indices.len();
-    for i in user_indices {
+    let user_labels = unique_user_labels(&controller.users, &user_indices, MAX_LABEL_CHARS);
+    for (pos, i) in user_indices.into_iter().enumerate() {
         let user = &controller.users[i];
         let selected = i == controller.selected;
         nodes.push(node(
             format!("user:{i}"),
             AccessRole::Radio,
-            unique_user_label(&controller.users, i, MAX_LABEL_CHARS),
+            user_labels[pos].clone(),
             if selected {
                 "selected".into()
             } else {
@@ -866,6 +961,44 @@ pub fn diagnose(
                 "Media position/duration/volume is out of range".into(),
             ));
         }
+    }
+    // Honest refusal state (lock8): a tree/diagnostic that
+    // only reports lockout hides why entry is refused.
+    // Messages stay generic: no gate reason text, no names.
+    if controller.method_refusal().is_some() {
+        out.push(diag(
+            DiagnosticSeverity::Warning,
+            "method-not-configured",
+            "The current credential kind is not configured for sign-in".into(),
+        ));
+    }
+    if controller.family_blocked_reason(now_unix).is_some() {
+        out.push(diag(
+            DiagnosticSeverity::Warning,
+            "family-blocked",
+            "Family limits currently block sign-in".into(),
+        ));
+    }
+    // Parked secret residue (lock8): an entry that survives
+    // unlock, identity loss, a refusal gate or lockout is
+    // exactly what clear-on-transition exists to prevent;
+    // name it instead of reporting the state healthy. The
+    // message carries no entry length or content.
+    let parked = !controller.entry.is_empty()
+        && (controller.phase != LockPhase::Locked
+            || controller.current_user().is_none()
+            || controller.method_refusal().is_some()
+            || controller.family_blocked_reason(now_unix).is_some()
+            || matches!(
+                controller.feedback(now_unix),
+                EntryFeedback::LockedOut { .. }
+            ));
+    if parked {
+        out.push(diag(
+            DiagnosticSeverity::Error,
+            "entry-parked",
+            "A credential entry is present in a state that must not retain one".into(),
+        ));
     }
     match controller.feedback(now_unix) {
         EntryFeedback::LockedOut { remaining_secs } => out.push(diag(
@@ -1492,5 +1625,109 @@ mod lock6_tests {
             diags.iter().any(|d| d.code == "duplicate-display-label"),
             "{diags:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod lock8_tests {
+    use super::*;
+    use crate::model::{CredentialKind, LockController, LockPhase, UserAccount};
+
+    fn user(id: &str, name: &str) -> UserAccount {
+        UserAccount::new(id, name, "Signed in", true)
+    }
+
+    fn diags(c: &LockController) -> Vec<Diagnostic> {
+        diagnose(
+            c,
+            None,
+            &BatteryStatus::new(50, BatteryState::Discharging, None),
+            &NetworkStatus {
+                kind: NetworkKind::Offline,
+                ssid: None,
+                signal_bars: 0,
+                vpn_active: false,
+            },
+            &AutoLockPolicy::default(),
+            1_000,
+        )
+    }
+
+    #[test]
+    fn unique_label_cap_holds_for_tiny_caps_and_fallbacks() {
+        let users = vec![user("a", "Alice"), user("b", "Alice")];
+        for max in [0, 1, 4, 8, 12] {
+            for i in 0..2 {
+                let label = unique_user_label(&users, i, max);
+                assert!(
+                    label.chars().count() <= max,
+                    "max {max} label {label:?} over cap"
+                );
+            }
+        }
+        let users = vec![user("a", "\u{202e}")];
+        assert!(unique_user_label(&users, 0, 4).chars().count() <= 4);
+        assert!(unique_user_label(&users, 999, 4).chars().count() <= 4);
+    }
+
+    #[test]
+    fn unique_labels_disambiguate_confusable_twins() {
+        // Case and homoglyph twins read identically; the
+        // tree must not announce them identically.
+        let users = vec![user("a", "Alice"), user("b", "alice"), user("c", "Аlice")];
+        let labels: Vec<_> = (0..3).map(|i| unique_user_label(&users, i, 80)).collect();
+        assert_ne!(labels[0], labels[1]);
+        assert_ne!(labels[0], labels[2]);
+        assert_ne!(labels[1], labels[2]);
+        // Batch labels (tree path) agree and stay distinct.
+        let batch = unique_user_labels(&users, &[0, 1, 2], 80);
+        assert_eq!(batch, labels);
+    }
+
+    #[test]
+    fn skeleton_folds_fullwidth_digits_and_circled_letters() {
+        let c = LockController::new(
+            vec![user("a", "User 2"), user("b", "User \u{ff12}")],
+            CredentialKind::Pin,
+        );
+        assert!(diags(&c)
+            .iter()
+            .any(|d| d.code == "duplicate-display-label"));
+        let c = LockController::new(
+            vec![user("a", "Alice"), user("b", "\u{24d0}lice")],
+            CredentialKind::Pin,
+        );
+        assert!(diags(&c)
+            .iter()
+            .any(|d| d.code == "duplicate-display-label"));
+    }
+
+    #[test]
+    fn announcement_never_has_dangling_separators() {
+        let node = AccessNode {
+            id: "x".into(),
+            role: AccessRole::Button,
+            label: "\u{202e}".into(),
+            value: String::new(),
+            detail: String::new(),
+            enabled: true,
+            focusable: true,
+        };
+        assert_eq!(node.announcement(), "button");
+    }
+
+    #[test]
+    fn diagnose_flags_parked_entry_after_unlock() {
+        let mut c = LockController::new(vec![user("a", "Alice")], CredentialKind::Pin);
+        for d in "1234".chars() {
+            c.entry.push(d);
+        }
+        // Entry while locked and ready is normal.
+        assert!(!diags(&c).iter().any(|d| d.code == "entry-parked"));
+        c.phase = LockPhase::UnlockedDemo;
+        let found = diags(&c);
+        assert!(found.iter().any(|d| d.code == "entry-parked"));
+        assert!(!is_healthy(&found));
+        assert!(!format!("{found:?}").contains("1234"));
     }
 }

@@ -11,6 +11,14 @@
 //! media playing flag only (no track metadata), battery percent.
 //!
 //! Library facade only, not a network service; see README.
+//! The permission gate binds holders of [`AgentApi`] only:
+//! in-process code that also holds the controller (or calls
+//! `crate::shell` directly) is trusted host code, not an
+//! agent, and is outside this boundary. Never hand an agent
+//! the controller alongside the API. Snapshot fields report
+//! the controller/status values as supplied by that host
+//! (phase, configured methods, caller clock); the API
+//! filters and bounds them, it cannot verify them.
 
 use crate::model::{
     AccessibilitySettings, AutoLockPolicy, BatteryState, BatteryStatus, ConfiguredMethods,
@@ -19,8 +27,15 @@ use crate::model::{
 use crate::shell::{self, AccessNode, Diagnostic};
 
 /// Bound so refusal-spam cannot grow the audit trail without
-/// limit. Oldest entries drop first and the drop is counted.
+/// limit. Oldest successful reads drop first (refusal
+/// evidence is preserved longest) and drops are counted.
 pub const MAX_AUDIT_ENTRIES: usize = 512;
+
+/// Bound on the notification count reported to agents, in
+/// both the snapshot and the accessibility tree: a caller
+/// count past this is reported at the cap, never as an
+/// exact (possibly `usize::MAX`) fact.
+pub const MAX_NOTIFICATION_COUNT: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AgentPermissions {
@@ -38,7 +53,12 @@ impl Default for AgentPermissions {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One audit record. `#[non_exhaustive]`: entries are
+/// produced by [`AgentApi`] only, so a caller cannot forge
+/// a trail entry (or a snapshot/catalogue row below) and
+/// present it as API output. Fields stay readable.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AuditEntry {
     pub at_unix: i64,
     pub action: String,
@@ -46,7 +66,23 @@ pub struct AuditEntry {
     pub ok: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Debug redacts action/detail: API-produced entries never
+/// carry caller text, but a stray `{:?}` log line must not
+/// become a leak if an entry was restored or hand-built
+/// inside the crate with sensitive text.
+impl std::fmt::Debug for AuditEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("at_unix", &self.at_unix)
+            .field("action", &"<redacted>")
+            .field("detail", &"<redacted>")
+            .field("ok", &self.ok)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ActionInfo {
     pub name: &'static str,
     pub description: &'static str,
@@ -54,8 +90,20 @@ pub struct ActionInfo {
     pub reason: String,
 }
 
+/// Debug omits description/reason text (suite pattern):
+/// catalogue prose has no place in a log line.
+impl std::fmt::Debug for ActionInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActionInfo")
+            .field("name", &self.name)
+            .field("allowed", &self.allowed)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Privacy-filtered locked-state snapshot for agents.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LockSnapshot {
     pub locked: bool,
     /// True only in the verified-unlocked phase. `locked`
@@ -73,12 +121,53 @@ pub struct LockSnapshot {
     pub vpn_active: bool,
     pub lockout_remaining_secs: i64,
     pub failed_attempts: u32,
+    /// Idle auto-lock timeout as enforced: `None` only when
+    /// the policy really is "never". An out-of-range forged
+    /// value is reported at the clamped value enforcement
+    /// applies (1..=480), never as `None` — that would
+    /// misreport a finite timeout as auto-lock disabled.
     pub auto_lock_idle_minutes: Option<u32>,
     pub lock_on_suspend: bool,
     /// Enforced configured sign-in methods, when installed
     /// (already visible on the lock surface; never a
     /// credential). `None` = unrestricted preview/demo.
     pub configured_methods: Option<ConfiguredMethods>,
+    /// True unless the controller is in secure-entry mode
+    /// (the explicit `--auth=unix-chkpwd` opt-in) with a
+    /// non-sample user selected. A locked preview/demo
+    /// controller and a locked real-auth controller must
+    /// not be indistinguishable to a consumer: in preview,
+    /// entry is length-only and nothing is verified.
+    pub preview_only: bool,
+}
+
+/// Debug redacts the selected display name (as
+/// `UserAccount` does): the name is visible on the lock
+/// screen, but a stray `{:?}` log line is a different
+/// audience. Presence is still reported.
+impl std::fmt::Debug for LockSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LockSnapshot")
+            .field("locked", &self.locked)
+            .field("unlocked_verified", &self.unlocked_verified)
+            .field(
+                "selected_user",
+                &self.selected_user.as_ref().map(|_| "<redacted>"),
+            )
+            .field("notification_count", &self.notification_count)
+            .field("media_playing", &self.media_playing)
+            .field("battery_percent", &self.battery_percent)
+            .field("battery_charging", &self.battery_charging)
+            .field("network", &self.network)
+            .field("vpn_active", &self.vpn_active)
+            .field("lockout_remaining_secs", &self.lockout_remaining_secs)
+            .field("failed_attempts", &self.failed_attempts)
+            .field("auto_lock_idle_minutes", &self.auto_lock_idle_minutes)
+            .field("lock_on_suspend", &self.lock_on_suspend)
+            .field("configured_methods", &self.configured_methods)
+            .field("preview_only", &self.preview_only)
+            .finish()
+    }
 }
 
 pub struct AgentApi {
@@ -106,7 +195,14 @@ impl AgentApi {
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool) {
         if self.audit.len() >= MAX_AUDIT_ENTRIES {
-            self.audit.remove(0);
+            // Evict the oldest successful read first: reads
+            // are routine and must never erase refusal
+            // evidence. (Oldest-first eviction let 512
+            // snapshot reads wipe an unlock refusal from
+            // the trail.) A refusal flood evicts only older
+            // refusals once no reads remain.
+            let pos = self.audit.iter().position(|e| e.ok).unwrap_or(0);
+            self.audit.remove(pos);
             self.audit_dropped = self.audit_dropped.saturating_add(1);
         }
         self.audit.push(AuditEntry {
@@ -120,13 +216,15 @@ impl AgentApi {
         });
     }
 
-    /// Audit entries dropped because the trail hit its bound.
-    pub fn audit_dropped(&self) -> usize {
-        // Audit is a read like any other (proof22).
+    /// Audit entries dropped because the trail hit its
+    /// bound, or `None` without `can_read` — a denied read
+    /// must be distinguishable from a readable trail that
+    /// has dropped nothing (proof22).
+    pub fn audit_dropped(&self) -> Option<usize> {
         if self.permissions.can_read {
-            self.audit_dropped
+            Some(self.audit_dropped)
         } else {
-            0
+            None
         }
     }
 
@@ -166,7 +264,7 @@ impl AgentApi {
             }),
             // Caller-supplied count capped (lock7), never
             // usize::MAX reported as fact.
-            notification_count: notification_count.min(10_000),
+            notification_count: notification_count.min(MAX_NOTIFICATION_COUNT),
             // Respect the same policy gate as the tree: media
             // state is not reported when controls are hidden.
             media_playing: policy.show_media_controls
@@ -200,12 +298,19 @@ impl AgentApi {
             lockout_remaining_secs: lockout.remaining_secs(now_unix),
             failed_attempts: lockout.consecutive_failures(),
             // Directly-constructed policies are not trusted:
-            // report the same clamped range persist enforces.
-            // Out-of-range idle is unknown, not silently
-            // rewritten to a plausible value (lock7).
-            auto_lock_idle_minutes: policy.idle_minutes.filter(|m| (1..=480).contains(m)),
+            // report the timeout enforcement will actually
+            // apply (`sanitized()` clamps to 1..=480, as
+            // persist/idle-decide do). Filtering out-of-range
+            // to `None` (lock7) misreported it as "never
+            // auto-lock", the opposite of the enforced 480.
+            auto_lock_idle_minutes: policy.sanitized().idle_minutes,
             lock_on_suspend: policy.lock_on_suspend,
             configured_methods: controller.configured_methods(),
+            // Secure entry is the real-auth opt-in whatever
+            // the phase says; a sample selection is demo
+            // data even then (submit refuses it there).
+            preview_only: !controller.secure_entry_enabled()
+                || controller.current_user().is_some_and(|u| u.sample),
         })
     }
 
@@ -310,7 +415,10 @@ impl AgentApi {
         self.log(now_unix, "accessibility_tree", "read".into(), true);
         Ok(shell::accessibility_tree(
             controller,
-            notification_count,
+            // Same cap as the snapshot: the tree node must
+            // not report a caller count of usize::MAX as
+            // an exact waiting count.
+            notification_count.min(MAX_NOTIFICATION_COUNT),
             media,
             battery,
             network,
@@ -577,7 +685,7 @@ mod shell_depth_tests {
             let _ = api.attempt_unlock(i as i64);
         }
         assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
-        assert_eq!(api.audit_dropped(), 5);
+        assert_eq!(api.audit_dropped(), Some(5));
     }
 }
 
@@ -631,7 +739,8 @@ mod proof22_tests {
         let mut api = AgentApi::new(AgentPermissions { can_read: false });
         let _ = api.attempt_unlock(1_000);
         assert!(api.audit().is_empty(), "audit readable without can_read");
-        assert_eq!(api.audit_dropped(), 0);
+        // Denied is `None`, distinguishable from zero dropped.
+        assert_eq!(api.audit_dropped(), None);
     }
 }
 
@@ -819,8 +928,9 @@ mod lock4_tests {
         let snap = api
             .snapshot(&controller, usize::MAX, None, &battery, &net, &policy, 7)
             .unwrap();
-        assert_eq!(snap.notification_count, 10_000);
-        assert_eq!(snap.auto_lock_idle_minutes, None);
+        assert_eq!(snap.notification_count, MAX_NOTIFICATION_COUNT);
+        // Enforced value, not `None` ("never auto-lock").
+        assert_eq!(snap.auto_lock_idle_minutes, Some(480));
         assert_eq!(snap.battery_percent, None);
         assert!(!snap.battery_charging);
         assert_eq!(api.audit().len(), 1);
@@ -830,6 +940,157 @@ mod lock4_tests {
             .snapshot(&controller, 0, None, &battery, &net, &policy, 8)
             .is_err());
         // Denied read audited internally (audit() itself is read-gated).
-        assert_eq!(blind.audit_dropped(), 0);
+        assert_eq!(blind.audit_dropped(), None);
+    }
+}
+
+#[cfg(test)]
+mod lock_depth_tests {
+    use super::*;
+    use crate::model::{CredentialKind, UserAccount};
+
+    fn snap(
+        api: &mut AgentApi,
+        controller: &LockController,
+        policy: &AutoLockPolicy,
+    ) -> LockSnapshot {
+        api.snapshot(
+            controller,
+            0,
+            None,
+            &BatteryStatus::new(82, BatteryState::Discharging, None),
+            &NetworkStatus {
+                kind: NetworkKind::Offline,
+                ssid: None,
+                signal_bars: 0,
+                vpn_active: false,
+            },
+            policy,
+            1_000,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn refusal_evidence_survives_read_flood() {
+        let controller = LockController::new(vec![], CredentialKind::Pin);
+        let policy = AutoLockPolicy::default();
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
+        assert_eq!(api.audit_dropped(), Some(0));
+        assert!(api.attempt_unlock(1).is_err());
+        // A full trail's worth of routine reads must evict
+        // reads, not the unlock refusal.
+        for _ in 0..MAX_AUDIT_ENTRIES {
+            let _ = snap(&mut api, &controller, &policy);
+        }
+        assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
+        assert_eq!(api.audit_dropped(), Some(1));
+        assert_eq!(api.audit()[0].action, "unlock");
+        assert!(!api.audit()[0].ok);
+        assert_eq!(
+            api.audit().iter().filter(|e| !e.ok).count(),
+            1,
+            "refusal evidence evicted by reads"
+        );
+    }
+
+    #[test]
+    fn idle_minutes_report_enforced_value_never_only_when_never() {
+        let controller = LockController::new(vec![], CredentialKind::Pin);
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
+        for (idle, want) in [
+            (Some(0), Some(1)),
+            (Some(30), Some(30)),
+            (Some(480), Some(480)),
+            (Some(u32::MAX), Some(480)),
+            (None, None),
+        ] {
+            let policy = AutoLockPolicy {
+                idle_minutes: idle,
+                ..AutoLockPolicy::default()
+            };
+            assert_eq!(
+                snap(&mut api, &controller, &policy).auto_lock_idle_minutes,
+                want,
+                "idle {idle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_only_distinguishes_demo_from_secure_mode() {
+        let mut controller = LockController::new(
+            vec![UserAccount::new("alice", "Alice", "Signed in", true)],
+            CredentialKind::Password,
+        );
+        let policy = AutoLockPolicy::default();
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
+        assert!(snap(&mut api, &controller, &policy).preview_only);
+        controller.enable_secure_entry();
+        assert!(!snap(&mut api, &controller, &policy).preview_only);
+        // A sample selection is demo data even in secure mode.
+        controller.users[0].sample = true;
+        assert!(snap(&mut api, &controller, &policy).preview_only);
+    }
+
+    #[test]
+    fn tree_notification_count_capped_like_snapshot() {
+        let controller = LockController::new(vec![], CredentialKind::Pin);
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
+        let tree = api
+            .accessibility_tree(
+                &controller,
+                usize::MAX,
+                None,
+                &BatteryStatus::new(82, BatteryState::Discharging, None),
+                &NetworkStatus {
+                    kind: NetworkKind::Offline,
+                    ssid: None,
+                    signal_bars: 0,
+                    vpn_active: false,
+                },
+                &AutoLockPolicy::default(),
+                &AccessibilitySettings::default(),
+                1_000,
+            )
+            .unwrap();
+        let node = tree
+            .iter()
+            .find(|n| n.id == "status:notifications")
+            .unwrap();
+        assert_eq!(node.value, format!("{MAX_NOTIFICATION_COUNT} waiting"));
+    }
+
+    #[test]
+    fn debug_redacts_entry_action_and_selected_name() {
+        // Hand-built (in-crate) values: Debug must not become
+        // the leak even if text like this ever lands in one.
+        let entry = AuditEntry {
+            at_unix: 1,
+            action: "hunter2-action".into(),
+            detail: "hunter2-detail".into(),
+            ok: false,
+        };
+        let dbg = format!("{entry:?}");
+        assert!(!dbg.contains("hunter2"), "audit debug leaked: {dbg}");
+        let info = ActionInfo {
+            name: "unlock",
+            description: "hunter2-description",
+            allowed: false,
+            reason: "hunter2-reason".into(),
+        };
+        let dbg = format!("{info:?}");
+        assert!(!dbg.contains("hunter2"), "action debug leaked: {dbg}");
+
+        let controller = LockController::new(
+            vec![UserAccount::new("alice", "Alice Liddell", "", true)],
+            CredentialKind::Pin,
+        );
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
+        let snapshot = snap(&mut api, &controller, &AutoLockPolicy::default());
+        assert_eq!(snapshot.selected_user.as_deref(), Some("Alice Liddell"));
+        let dbg = format!("{snapshot:?}");
+        assert!(!dbg.contains("Alice"), "snapshot debug leaked name: {dbg}");
+        assert!(dbg.contains("<redacted>") && dbg.contains("preview_only"));
     }
 }
