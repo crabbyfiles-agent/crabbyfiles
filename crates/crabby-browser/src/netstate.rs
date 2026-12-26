@@ -1375,6 +1375,10 @@ pub enum CacheDecision {
 
 pub const DEFAULT_CACHE_CAP_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_CACHE_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+/// Entry-count cap beside the byte cap: approx_bytes carries
+/// no per-entry overhead and each entry is one disk file, so
+/// a flood of tiny entries must still be bounded.
+pub const MAX_CACHE_ENTRIES: usize = 8_192;
 
 fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers
@@ -1829,6 +1833,10 @@ impl HttpCache {
             for entry in self.entries.values().flat_map(|v| v.iter()) {
                 let _ = std::fs::remove_file(disk_path_for(dir, entry));
             }
+            // Orphans the in-memory map no longer knows (invalid
+            // or evicted-then-replanted files, stale write
+            // tmps) go too; foreign files stay.
+            sweep_cache_namespace(dir);
         }
         self.entries.clear();
         bytes
@@ -1850,36 +1858,59 @@ impl HttpCache {
                     continue;
                 }
                 let name = item.file_name().to_string_lossy().into_owned();
-                if !name.ends_with(".entry")
-                    || !name[..name.len() - 6]
-                        .chars()
-                        .all(|c| c.is_ascii_hexdigit())
-                {
+                // Orphan sweep, own namespace only: stale write
+                // tmps (a live writer's fresh tmp is left
+                // alone) are removed best-effort.
+                if is_cache_tmp_name(&name) {
+                    if cache_tmp_is_stale(&path) {
+                        let _ = std::fs::remove_file(&path);
+                    }
                     continue;
                 }
-                // Bounded single-open, no-follow read: a
-                // planted symlink/FIFO or an entry grown past
-                // the cap is skipped without loading whole or
-                // escaping the cache dir.
+                if !is_cache_entry_name(&name) {
+                    continue; // foreign file: untouched
+                }
+                // A planted symlink in our namespace is removed
+                // as a link (remove_file never follows it to
+                // its target); directories/FIFOs are left.
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                if !meta.is_file() {
+                    continue;
+                }
+                // Bounded single-open, no-follow read: an entry
+                // grown past the cap is never loaded whole. An
+                // own-namespace file that is oversized,
+                // undecodable, or hash-mismatched is an orphan
+                // and is swept; a valid entry is kept.
                 let Ok(Some(bytes)) = foundation::fs::read_bytes_bounded(
                     &path,
                     (MAX_CACHE_ENTRY_BYTES + 65536) as u64,
                     false,
                 ) else {
+                    let _ = std::fs::remove_file(&path);
                     continue;
                 };
-                if let Some(mut entry) = decode_entry(&bytes) {
-                    // The file name must be the hash of its URL +
-                    // secondary key: a renamed/planted file
-                    // cannot shadow another variant.
-                    if disk_path_for(&canon, &entry) == path {
-                        // Entries written before key normalization
-                        // may carry a fragment/default port; the
-                        // map key and entry URL are the normalized
+                match decode_entry(&bytes) {
+                    Some(mut entry) if disk_path_for(&canon, &entry) == path => {
+                        // The file name is the hash of its URL +
+                        // secondary key: a renamed/planted file
+                        // cannot shadow another variant. Entries
+                        // written before key normalization may
+                        // carry a fragment/default port; the map
+                        // key and entry URL are the normalized
                         // form from here on.
                         entry.url = cache_key(&entry.url);
                         self.insert_variant(entry);
                         loaded += 1;
+                    }
+                    _ => {
+                        let _ = std::fs::remove_file(&path);
                     }
                 }
             }
@@ -2366,6 +2397,8 @@ impl HttpCache {
                 i += 1;
             }
         }
+        // Merged headers can grow the entry past either cap.
+        self.evict_to_cap();
         Some(out.with_age(now))
     }
 
@@ -2460,11 +2493,13 @@ impl HttpCache {
             }
             let _ = write_entry_file(dir, &out);
         }
+        // Merged headers can grow the entry past either cap.
+        self.evict_to_cap();
         true
     }
 
     fn evict_to_cap(&mut self) {
-        while self.bytes() > self.cap_bytes {
+        while self.bytes() > self.cap_bytes || self.len() > MAX_CACHE_ENTRIES {
             let victim = self
                 .entries
                 .iter()
@@ -2480,6 +2515,74 @@ impl HttpCache {
                 break;
             };
             self.remove_variant(&key, index);
+        }
+    }
+}
+
+/// A write tmp (`<hex>.entry.tmp<pid>`, see write_entry_file)
+/// older than this is an orphan from a crashed writer; a
+/// fresher one may belong to a live writer and is left alone.
+const CACHE_TMP_STALE_SECS: u64 = 24 * 60 * 60;
+
+fn is_cache_hex_stem(stem: &str) -> bool {
+    !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Own-namespace entry file: `<hex>.entry`.
+fn is_cache_entry_name(name: &str) -> bool {
+    name.strip_suffix(".entry").is_some_and(is_cache_hex_stem)
+}
+
+/// Own-namespace write tmp: `<hex>.entry.tmp<pid>`.
+fn is_cache_tmp_name(name: &str) -> bool {
+    match name.split_once(".entry.tmp") {
+        Some((stem, pid)) => {
+            is_cache_hex_stem(stem) && !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// True only for a regular file or symlink whose mtime is
+/// more than [`CACHE_TMP_STALE_SECS`] old. A missing/future
+/// mtime leaves the file alone.
+fn cache_tmp_is_stale(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() && !meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    std::time::SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age.as_secs() > CACHE_TMP_STALE_SECS)
+}
+
+/// Remove every own-namespace file in `dir` (hex `.entry`
+/// regular files and symlink links, plus stale write tmps),
+/// best-effort. Foreign files, directories, and fresh tmps
+/// are untouched.
+fn sweep_cache_namespace(dir: &Path) {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for item in read.flatten() {
+        let path = item.path();
+        if path.parent() != Some(dir) {
+            continue;
+        }
+        let name = item.file_name().to_string_lossy().into_owned();
+        if is_cache_entry_name(&name) {
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if meta.is_file() || meta.file_type().is_symlink() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        } else if is_cache_tmp_name(&name) && cache_tmp_is_stale(&path) {
+            let _ = std::fs::remove_file(&path);
         }
     }
 }
@@ -3876,6 +3979,148 @@ mod tests {
             reopened.lookup("https://e.com/ok", NOW + 1),
             CacheLookup::Fresh(_)
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1611_cache_entry_count_cap_evicts_oldest() {
+        // Tiny entries stay far under the byte cap; the count
+        // cap alone must bound the flood, LRU-first. Inserted
+        // via insert_variant (no disk, no per-store eviction
+        // scan) so 8193 entries stay fast; store() reaches the
+        // same evict_to_cap.
+        let mut cache = HttpCache::new(DEFAULT_CACHE_CAP_BYTES);
+        for i in 0..=MAX_CACHE_ENTRIES {
+            cache.insert_variant(CacheEntry {
+                url: format!("https://e.com/{i}"),
+                status: 200,
+                headers: Vec::new(),
+                body: b"x".to_vec(),
+                stored_at: NOW + i as i64,
+                last_access: NOW + i as i64,
+                freshness_lifetime: 600,
+                etag: None,
+                last_modified: None,
+                must_revalidate: false,
+                initial_age: 0,
+                stale_while_revalidate: None,
+                stale_if_error: None,
+                no_cache_response: false,
+                authorized_reuse: false,
+                immutable: false,
+                vary_fields: Vec::new(),
+                vary_values: Vec::new(),
+            });
+        }
+        assert_eq!(cache.len(), MAX_CACHE_ENTRIES + 1);
+        cache.evict_to_cap();
+        assert_eq!(cache.len(), MAX_CACHE_ENTRIES);
+        assert!(matches!(
+            cache.lookup("https://e.com/0", NOW + MAX_CACHE_ENTRIES as i64 + 1),
+            CacheLookup::Miss
+        ));
+        assert!(matches!(
+            cache.lookup(
+                &format!("https://e.com/{MAX_CACHE_ENTRIES}"),
+                NOW + MAX_CACHE_ENTRIES as i64 + 1
+            ),
+            CacheLookup::Fresh(_)
+        ));
+    }
+
+    #[test]
+    fn chief1611_cache_orphan_sweep_open_and_clear() {
+        let dir = std::env::temp_dir().join(format!("crabby-cache-orphan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cache = HttpCache::default();
+        cache.open_disk(&dir).unwrap();
+        let h = headers(&[("Cache-Control", "max-age=600")]);
+        assert!(cache.store("https://e.com/ok", 200, &h, b"ok", NOW, false));
+        let valid_path = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "entry"))
+            .unwrap();
+        let valid_bytes = std::fs::read(&valid_path).unwrap();
+        drop(cache);
+
+        let set_old = |path: &std::path::Path| {
+            let file = std::fs::File::create(path).unwrap();
+            file.set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86400),
+            )
+            .unwrap();
+        };
+        // Own-namespace orphans: undecodable, hash-mismatched,
+        // oversized, stale write tmp.
+        std::fs::write(dir.join("deadbeef.entry"), b"junk").unwrap();
+        let mismatch = ["0000000000000001.entry", "0000000000000002.entry"]
+            .iter()
+            .map(|n| dir.join(n))
+            .find(|p| p != &valid_path)
+            .unwrap();
+        std::fs::write(&mismatch, &valid_bytes).unwrap();
+        let big = std::fs::File::create(dir.join("cccc.entry")).unwrap();
+        big.set_len((MAX_CACHE_ENTRY_BYTES + 65536 + 1) as u64)
+            .unwrap();
+        drop(big);
+        set_old(&dir.join("dddd.entry.tmp12345"));
+        // Kept: fresh tmp (possible live writer) and foreign
+        // files, including a non-hex .entry and an old
+        // non-hex tmp.
+        std::fs::write(dir.join("eeee.entry.tmp12345"), b"live").unwrap();
+        std::fs::write(dir.join("outside.bin"), b"secret").unwrap();
+        std::fs::write(dir.join("zzzz.entry"), b"foreign").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"foreign").unwrap();
+        set_old(&dir.join("zzzz.entry.tmp12345"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("outside.bin"), dir.join("bbbb.entry")).unwrap();
+
+        let mut reopened = HttpCache::default();
+        assert_eq!(reopened.open_disk(&dir).unwrap(), 1);
+        assert!(valid_path.exists(), "valid entry must survive the sweep");
+        assert!(matches!(
+            reopened.lookup("https://e.com/ok", NOW + 1),
+            CacheLookup::Fresh(_)
+        ));
+        for gone in ["deadbeef.entry", "cccc.entry", "dddd.entry.tmp12345"] {
+            assert!(!dir.join(gone).exists(), "{gone} should be swept");
+        }
+        assert!(!mismatch.exists(), "hash-mismatched entry should be swept");
+        #[cfg(unix)]
+        assert!(
+            std::fs::symlink_metadata(dir.join("bbbb.entry")).is_err(),
+            "symlink link itself should be swept"
+        );
+        for kept in [
+            "eeee.entry.tmp12345",
+            "outside.bin",
+            "zzzz.entry",
+            "notes.txt",
+            "zzzz.entry.tmp12345",
+        ] {
+            assert!(dir.join(kept).exists(), "{kept} must be untouched");
+        }
+        assert_eq!(std::fs::read(dir.join("outside.bin")).unwrap(), b"secret");
+
+        // clear() sweeps the same namespace: valid and orphan
+        // .entry files and stale tmps go, foreign/fresh stay.
+        std::fs::write(dir.join("deadbeef.entry"), b"junk").unwrap();
+        set_old(&dir.join("dddd.entry.tmp12345"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("outside.bin"), dir.join("bbbb.entry")).unwrap();
+        reopened.clear();
+        assert!(reopened.is_empty());
+        for gone in ["deadbeef.entry", "dddd.entry.tmp12345"] {
+            assert!(!dir.join(gone).exists(), "{gone} should be cleared");
+        }
+        assert!(!valid_path.exists(), "valid entry should be cleared");
+        #[cfg(unix)]
+        assert!(std::fs::symlink_metadata(dir.join("bbbb.entry")).is_err());
+        for kept in ["eeee.entry.tmp12345", "outside.bin", "zzzz.entry"] {
+            assert!(dir.join(kept).exists(), "{kept} must survive clear");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
