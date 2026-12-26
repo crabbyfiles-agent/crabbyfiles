@@ -82,7 +82,7 @@ use crabby_image_viewer::{
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    app_palette, A11yKey, A11yKeyOutcome, AppPalette, HitMeta, Hits, SuiteA11y, Text,
+    A11yKey, A11yKeyOutcome, AccentChoice, AppPalette, HitMeta, Hits, HoverFades, SuiteA11y, Text,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, Window, WindowConfig};
@@ -95,6 +95,7 @@ mod command_bar;
 mod content;
 mod dialogs;
 mod sidebar;
+mod theme;
 
 // Region modules reach shared items through `super::*`;
 // these globs re-export region items the same way, so hit
@@ -109,6 +110,7 @@ use content::*;
 use dialogs::*;
 #[allow(unused_imports)]
 use sidebar::*;
+use theme::ImageViewerDesign;
 
 /// Image surfaces use the shared app palette
 /// (`crabby_suite_ui::palette`, `color.*`) plus the photo-only
@@ -122,6 +124,9 @@ use sidebar::*;
 /// Dark and Glass alike.
 #[derive(Clone, Copy)]
 struct ImagePalette {
+    /// Design tokens (theme.rs) every region draws from:
+    /// radii, accent family, neutral photo stage.
+    design: ImageViewerDesign,
     base: AppPalette,
     /// Ink on the dark chrome (white in every theme).
     chrome_ink: Color,
@@ -158,38 +163,48 @@ impl Deref for ImagePalette {
     }
 }
 
-/// Resolve the image palette once per draw. High contrast:
-/// `app_palette` has no HC variant, so when an HC theme is
-/// active the wrapper derives every chrome/content token from
-/// the a11y palette (`SuiteA11y::palette`, the AAA token set)
-/// instead — HC is preserved, never tinted over. Reduced
-/// transparency opaque-ifies the Glass tokens over the
-/// background, matching `SuiteA11y::palette`. The neutral
-/// photo-canvas extras stay literal in all cases.
-fn image_palette(a11y: &SuiteA11y, kind: ThemeKind) -> ImagePalette {
+/// Resolve the image palette once per draw from the design
+/// tokens (theme.rs): shared `app_palette_with_accent` with
+/// the user's accent family, opaque content/dialog surfaces
+/// in every theme (Glass translucency on chrome only), and
+/// the literal-neutral photo stage. High contrast:
+/// `app_palette_with_accent` has no HC variant, so when an
+/// HC theme is active every chrome/content token derives
+/// from the a11y palette (`SuiteA11y::palette`, the AAA
+/// token set) instead — HC is preserved, never tinted
+/// over. Reduced transparency opaque-ifies Glass chrome in
+/// the design derivation.
+fn image_palette(a11y: &SuiteA11y, kind: ThemeKind, accent: AccentChoice) -> ImagePalette {
+    let settings = a11y.settings();
+    let design = ImageViewerDesign::derive(
+        kind,
+        accent,
+        matches!(settings.reduced_transparency, ui::Preference::On),
+        matches!(settings.reduced_motion, ui::Preference::On),
+    );
     let neutral = |base: AppPalette,
                    chrome_ink: Color,
                    chrome_muted: Color,
                    faint: Color,
                    field: Color,
                    card_solid: Color| ImagePalette {
+        design,
         base,
         chrome_ink,
         chrome_muted,
         faint,
         field,
         card_solid,
-        canvas: Color::rgb(0x10, 0x10, 0x13),
-        checker_a: Color::rgb(0x2a, 0x2a, 0x2e),
-        checker_b: Color::rgb(0x3a, 0x3a, 0x40),
-        thumb_bg: Color::rgb(0x1a, 0x1a, 0x1e),
-        error_card: Color::rgb(0x2b, 0x2b, 0x30),
-        pill: Color::BLACK.with_alpha(205),
-        on_pill: Color::WHITE,
-        good: Color::rgb(0x7e, 0xe6, 0x8a),
-        warn: Color::rgb(0xf2, 0xc6, 0x4c),
+        canvas: design.surface_stage,
+        checker_a: design.checker_a,
+        checker_b: design.checker_b,
+        thumb_bg: design.surface_thumb,
+        error_card: design.surface_error,
+        pill: design.surface_pill,
+        on_pill: design.on_pill,
+        good: design.good_on_pill,
+        warn: design.warn_on_pill,
     };
-    let settings = a11y.settings();
     if matches!(settings.contrast, ui::ContrastMode::Theme(_)) {
         let pal = a11y.palette(kind);
         let base = AppPalette {
@@ -219,41 +234,33 @@ fn image_palette(a11y: &SuiteA11y, kind: ThemeKind) -> ImagePalette {
             pal.card,
         );
     }
-    let mut base = app_palette(kind);
-    if kind == ThemeKind::Glass && matches!(settings.reduced_transparency, ui::Preference::On) {
-        let bg = base.bg_bottom;
-        for c in [
-            &mut base.chrome,
-            &mut base.chrome_bottom,
-            &mut base.sidebar,
-            &mut base.content,
-            &mut base.card,
-            &mut base.line,
-            &mut base.teal_soft,
-        ] {
-            *c = c.blend_over(bg);
-        }
-    }
-    let (faint, field, card_solid) = match kind {
-        ThemeKind::Light => (Color::rgb(0x66, 0x72, 0x7d), Color::WHITE, Color::WHITE),
-        ThemeKind::Dark => (
-            Color::rgb(0x8f, 0xa9, 0xb8),
-            Color::WHITE.with_alpha(16),
-            Color::rgb(0x11, 0x2a, 0x38),
-        ),
-        ThemeKind::Glass => (
-            Color::rgb(0x9d, 0xb8, 0xc2),
-            Color::WHITE.with_alpha(22),
-            Color::rgb(0x0c, 0x2c, 0x3a).with_alpha(238),
-        ),
+    let base = AppPalette {
+        bg_top: design.surface_canvas,
+        bg_bottom: design.surface_canvas_bottom,
+        chrome: design.surface_chrome,
+        chrome_bottom: design.surface_chrome_bottom,
+        sidebar: design.surface_sidebar,
+        // Opaque reading surfaces in every theme (Glass
+        // rule): gallery/panels/dialogs never bleed.
+        content: design.surface_dialog,
+        card: design.surface_card_opaque,
+        ink: design.ink,
+        muted: design.muted,
+        line: design.border,
+        accent: design.accent_fill,
+        accent_ink: design.accent_ink,
+        on_accent: design.on_accent,
+        teal: design.teal,
+        teal_soft: design.teal_soft,
+        shadow: design.shadow,
     };
     neutral(
         base,
-        Color::WHITE,
-        Color::rgb(0xb9, 0xd2, 0xd8),
-        faint,
-        field,
-        card_solid,
+        design.chrome_ink,
+        design.chrome_muted,
+        design.faint,
+        design.surface_field,
+        design.surface_card_opaque,
     )
 }
 
@@ -539,6 +546,10 @@ struct App {
     a11y: SuiteA11y,
     a11y_shared: ui::A11yShared,
     hits: Hits,
+    /// User's accent family (shared loader; theme.rs).
+    accent: AccentChoice,
+    /// Shared hover-fade state for pill/row hovers.
+    hover_fades: HoverFades,
     pending_focus: Option<String>,
     last_size: (f32, f32),
 }
@@ -632,6 +643,8 @@ impl App {
             a11y,
             a11y_shared: ui::A11yShared::new(),
             hits: Hits::default(),
+            accent: theme::load_accent(),
+            hover_fades: HoverFades::new(SuiteA11y::load().reduced_motion()),
             pending_focus: None,
             last_size: (1280.0, 800.0),
         }
@@ -3149,17 +3162,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     // Palette resolved once per draw and shared by every
     // surface below (was: per-button `a11y.palette` rebuilds
     // plus three competing token systems).
-    let ip = image_palette(&app.a11y, app.theme_kind);
+    let ip = image_palette(&app.a11y, app.theme_kind, app.accent);
     {
         let mut p = Painter::new(fb);
         p.set_scale(scale);
-        // Background: deep teal-navy gradient + teal/coral
-        // glow (glass, under translucent surfaces); flat
-        // paper/teal-navy fill otherwise.
-        // Translucent glass surfaces sit over this; no
-        // full-pane blur pass runs per frame.
+        // Background: cream (Light) / navy (Dark) canvas
+        // gradient; Glass adds teal/accent glow under the
+        // translucent chrome. Content surfaces are opaque
+        // cards over this; no full-pane blur pass per frame.
+        p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, ip.bg_top, ip.bg_bottom);
         if app.theme_kind == ThemeKind::Glass {
-            p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, ip.bg_top, ip.bg_bottom);
             p.circle(
                 Point::new(w * 0.86, h * 0.12),
                 190.0,
@@ -3168,18 +3180,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             p.circle(
                 Point::new(w * 0.08, h * 0.92),
                 140.0,
-                crabby_suite_ui::CRAB.with_alpha(24),
+                ip.design.accent_mark.with_alpha(24),
             );
             p.circle(
                 Point::new(w * 0.55, h * 0.98),
                 170.0,
                 ip.teal.with_alpha(20),
             );
-        } else {
-            // Light/Dark surfaces are opaque and cover the
-            // window; a flat fill is invisible under them and
-            // skips a full-screen gradient per frame.
-            p.fill_rect(Rect::new(0.0, 0.0, w, h), ip.bg_bottom);
         }
     }
     if app.tools_open {
@@ -3215,8 +3222,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         let mut p = Painter::new(fb);
         p.set_scale(scale);
         // Suite palette only where the suite focus-ring
-        // helper still needs it (HC-aware via a11y).
-        let pal = app.a11y.palette(app.theme_kind);
+        // helper still needs it: shared accent bridge with
+        // the documented key_op repair (theme.rs), HC-aware.
+        let pal = ip.design.pal(
+            &app.a11y,
+            matches!(app.a11y.settings().contrast, ui::ContrastMode::Theme(_)),
+        );
         app.a11y.draw_focus_ring(&mut p, &pal);
     }
     if let (Some(node), _issues) = app
@@ -4648,6 +4659,9 @@ fn present_damage(
 }
 
 fn main() {
+    // Shared density/scale/text settings drive chrome text,
+    // buttons and rows (Text::load publishes them once too).
+    crabby_suite_ui::load_and_publish_density();
     platform::enable_dpi_awareness();
     let args = parse_args();
 
@@ -5014,13 +5028,27 @@ fn main() {
     // Reused frame buffers (previously allocated per present).
     let mut fb = Framebuffer::new(w.max(1), h.max(1));
     let mut presented = Framebuffer::new(w.max(1), h.max(1));
+    // Shared frame pacer: pointer-motion-only redraws
+    // (hover fades) pace to display rate; discrete actions
+    // present immediately. Damage present is unchanged
+    // (shared partial_present_region, full damage never
+    // downgraded — see present_damage).
+    let mut pacer = suite::motion::frame_pacer();
+    let mut pointer_dirty = false;
+    let mut hover_last_tick = Instant::now();
     loop {
-        let timeout = if app.anim.is_some() || app.slideshow {
+        let hover_animating = app
+            .hover_fades
+            .tick(hover_last_tick.elapsed().as_secs_f32());
+        hover_last_tick = Instant::now();
+        let timeout = if hover_animating {
+            Duration::from_millis(16)
+        } else if app.anim.is_some() || app.slideshow {
             Duration::from_millis(50)
         } else {
             Duration::from_millis(500)
         };
-        let mut dirty = app.tick() | poll_a11y_commands(&mut app);
+        let mut dirty = app.tick() | poll_a11y_commands(&mut app) | hover_animating;
         match window.next_event(timeout) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
@@ -5051,6 +5079,7 @@ fn main() {
                     }
                 }
                 dirty = true;
+                pointer_dirty = true;
             }
             Some(Event::MouseDown {
                 x,
@@ -5255,6 +5284,14 @@ fn main() {
             _ => {}
         }
         if dirty {
+            if pointer_dirty {
+                pacer.request_redraw();
+                if let Some(wait) = pacer.wait_duration(Instant::now()) {
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait);
+                    }
+                }
+            }
             let title = app
                 .current()
                 .map(|i| format!("{} — Crabby Image Viewer", i.name))
@@ -5270,6 +5307,8 @@ fn main() {
             }
             draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
             present_damage(&mut *window, &mut fb, &mut presented, pw, ph);
+            pacer.record_present(Instant::now());
+            pointer_dirty = false;
         }
     }
 }
@@ -6398,7 +6437,7 @@ mod gui_wiring_tests {
         let a11y = SuiteA11y::default();
         let mut canvases = Vec::new();
         for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
-            let ip = image_palette(&a11y, kind);
+            let ip = image_palette(&a11y, kind, AccentChoice::Coral);
             // Composite translucent surfaces over the window
             // background, as drawn (Glass content/chrome).
             let over = |c: Color| {
@@ -6464,7 +6503,7 @@ mod gui_wiring_tests {
             ..Default::default()
         };
         let a11y = SuiteA11y::new(settings, ui::SystemPreferences::default());
-        let ip = image_palette(&a11y, ThemeKind::Glass);
+        let ip = image_palette(&a11y, ThemeKind::Glass, AccentChoice::Coral);
         let pal = a11y.palette(ThemeKind::Glass);
         assert_eq!(ip.ink, pal.ink);
         assert_eq!(ip.accent, pal.accent);
