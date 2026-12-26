@@ -315,7 +315,7 @@ use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
-mod design;
+mod theme;
 
 // ---------- text ----------
 struct Text {
@@ -4395,23 +4395,26 @@ fn os_tokens(shell: &Shell) -> os::OsTokens {
     // coral AA active pill, teal selection wash. Accessibility
     // contrast below still overrides verbatim.
     {
-        let d = design::ShellDesign::from(shell.theme.kind, tok.accent);
+        let d = theme::ShellDesign::from(shell.theme.kind, tok.accent);
         tok.accent = d.active_pill;
         tok.accent_soft = d.teal_soft;
         tok.accent_ink = Color::WHITE;
         tok.surface0 = d.chrome_bottom;
         tok.surface1 = d.chrome;
-        tok.surface2 = d.sidebar;
-        tok.surface3 = d.sidebar.lerp(Color::WHITE, 0.08);
-        tok.hover = Color::WHITE.with_alpha(26);
-        tok.selected = d.teal_soft;
-        tok.stroke = Color::WHITE.with_alpha(36);
-        tok.stroke_strong = Color::WHITE.with_alpha(64);
+        tok.surface2 = d.surface_card;
+        tok.surface3 = d.surface_card_hover;
+        tok.hover = d.hover;
+        tok.selected = d.selected;
+        tok.stroke = d.border;
+        tok.stroke_strong = d.border_strong;
         tok.text = d.on_chrome;
         tok.muted = d.on_chrome_muted;
-        tok.faint = d.on_chrome_muted.with_alpha(170);
-        tok.acrylic = d.chrome.with_alpha(238);
-        tok.acrylic_strong = d.chrome.with_alpha(248);
+        tok.faint = d.faint;
+        // Glass rule: translucency on chrome/panels/pill
+        // only; Light/Dark acrylic is fully opaque navy.
+        tok.acrylic = d.surface_panel;
+        tok.acrylic_strong = d.surface_panel;
+        tok.danger = d.danger;
         tok.shadow = d.shadow;
     }
     // Accessibility contrast (high/custom, validated) overrides
@@ -4453,53 +4456,21 @@ fn fg_a(_shell: &Shell, alpha: u8) -> Color {
     Color::WHITE.with_alpha(alpha)
 }
 fn panel_bg(shell: &Shell) -> Color {
-    let d = design::ShellDesign::from(shell.theme.kind, accent(shell));
-    d.chrome
-        .with_alpha(if shell.theme.kind == ThemeKind::Glass {
-            232
-        } else {
-            248
-        })
+    theme::ShellDesign::from(shell.theme.kind, accent(shell)).surface_panel
 }
-/// Draw the crab mark with painter primitives, mirroring
-/// `crab_svg` geometry/colors (customizable via config).
-fn draw_crab(p: &mut Painter, cx: f32, cy: f32, r: f32, style: &CrabStyle) {
-    let body = Color::from_hex(&style.body).unwrap_or(Color::rgb(0xf0, 0x64, 0x23));
-    let dark = Color::from_hex(&style.dark).unwrap_or(Color::rgb(0xc7, 0x48, 0x18));
-    let belly = Color::from_hex(&style.belly).unwrap_or(Color::rgb(0xff, 0xf3, 0xe0));
-    let u = r / 66.0; // brand body rx=66 in a 256 viewBox
-    let pt = |x: f32, y: f32| Point::new(cx + (x - 128.0) * u, cy + (y - 152.0) * u);
-    for (x1, y1, x2, y2) in [
-        (80.0, 146.0, 22.0, 182.0),
-        (80.0, 166.0, 16.0, 208.0),
-        (80.0, 186.0, 22.0, 228.0),
-        (176.0, 146.0, 234.0, 182.0),
-        (176.0, 166.0, 240.0, 208.0),
-        (176.0, 186.0, 234.0, 228.0),
-    ] {
-        p.line(pt(x1, y1), pt(x2, y2), 15.0 * u, dark);
-    }
-    p.line(pt(76.0, 132.0), pt(50.0, 98.0), 24.0 * u, body);
-    p.line(pt(180.0, 132.0), pt(206.0, 98.0), 24.0 * u, body);
-    p.circle(pt(46.0, 84.0), 34.0 * u, body);
-    p.circle(pt(210.0, 84.0), 34.0 * u, body);
-    let ellipse = |p: &mut Painter, ex: f32, ey: f32, rx: f32, ry: f32, c: Color| {
-        let pts: Vec<Point> = (0..28)
-            .map(|i| {
-                let a = i as f32 / 28.0 * std::f32::consts::TAU;
-                pt(ex + rx * a.cos(), ey + ry * a.sin())
-            })
-            .collect();
-        p.polygon(&pts, c);
-    };
-    ellipse(p, 128.0, 152.0, 66.0, 46.0, body);
-    ellipse(p, 128.0, 168.0, 42.0, 26.0, belly);
-    p.line(pt(102.0, 118.0), pt(102.0, 92.0), 11.0 * u, dark);
-    p.line(pt(154.0, 118.0), pt(154.0, 92.0), 11.0 * u, dark);
-    p.circle(pt(102.0, 84.0), 16.0 * u, belly);
-    p.circle(pt(154.0, 84.0), 16.0 * u, belly);
-    p.circle(pt(102.0, 86.0), 8.0 * u, Color::rgb(0x18, 0x20, 0x30));
-    p.circle(pt(154.0, 86.0), 8.0 * u, Color::rgb(0x18, 0x20, 0x30));
+
+/// Accent hairline along the top inside edge of a rounded
+/// navy surface (the one brand stripe, sibling pattern),
+/// inset by the corner radius so it never crosses the
+/// clipped corner.
+fn accent_hairline(p: &mut Painter, r: Rect, radius: f32, color: Color) {
+    let inset = radius.min(r.width() / 2.0);
+    p.line(
+        Point::new(r.x() + inset, r.y() + 1.0),
+        Point::new(r.right() - inset, r.y() + 1.0),
+        2.0,
+        color,
+    );
 }
 fn panel_rect(w: f32, h: f32, bh: f32) -> Rect {
     let ui = crabby_suite_ui::current_density().ui();
@@ -4963,7 +4934,10 @@ fn draw_app_tile(
 // The panel is a dialog surface: opaque in every theme, including
 // Glass (translucency is for the taskbar chrome only), so text
 // never fights the wallpaper behind it.
-struct Pal {
+/// Shell-role view of [`theme::ShellDesign`] (not a palette
+/// fork: every field is a design token; suite components
+/// take the shared `Pal` via `ShellDesign::pal`).
+struct ShellPal {
     panel: Color,
     card: Color,
     card_hover: Color,
@@ -4973,20 +4947,29 @@ struct Pal {
     faint: Color,
     border: Color,
 }
-fn palette(theme: &Theme) -> Pal {
-    // Shared app_palette single owner; panel stays opaque in
-    // Glass (dialog surface), navy chrome in every theme.
-    let d = design::ShellDesign::from(theme.kind, theme.accent);
-    Pal {
-        panel: d.chrome,
-        card: d.sidebar,
-        card_hover: Color::WHITE.with_alpha(26),
-        selected: d.teal_soft,
+fn palette(theme: &Theme) -> ShellPal {
+    // Shared app_palette single owner; navy panel in every
+    // theme (translucent only in Glass), opaque cards.
+    let d = theme::ShellDesign::from(theme.kind, theme.accent);
+    ShellPal {
+        panel: d.surface_panel,
+        card: d.surface_card,
+        card_hover: d.surface_card_hover,
+        selected: d.selected,
         text: d.on_chrome,
         muted: d.on_chrome_muted,
-        faint: d.on_chrome_muted.with_alpha(170),
-        border: Color::WHITE.with_alpha(36),
+        faint: d.faint,
+        border: d.border,
     }
+}
+
+/// Shared suite `Pal` for chrome components (chips/rows)
+/// via the design bridge; shell high-contrast presentation
+/// keeps the bridge's AAA set untouched.
+fn suite_pal(shell: &Shell) -> chrome::Pal {
+    let d = theme::ShellDesign::from(shell.theme.kind, accent(shell));
+    let hc = a11y_input::presentation(&shell.a11y).contrast.is_some();
+    d.pal(&crabby_suite_ui::SuiteA11y::default(), hc)
 }
 
 fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
@@ -5335,7 +5318,7 @@ fn draw_tray_overflow(
             TrayVisibility::Hide => "Hidden",
         };
         let chip = Rect::new(r.right() - 92.0, r.center().y - 13.0, 84.0, 26.0);
-        p.rounded_rect(chip, 13.0, tok.surface2.with_alpha(160));
+        p.rounded_rect(chip, 13.0, tok.surface2);
         p.border(chip, 13.0, 1.0, tok.stroke);
         text.draw(
             p,
@@ -5534,7 +5517,13 @@ fn widget_card_bg(shell: &Shell, p: &mut Painter, r: Rect, tok: &os::OsTokens) {
         18.0,
         Color::BLACK.with_alpha(70),
     );
-    os::draw_acrylic(p, r, design::RADIUS_CARD, tok, false);
+    os::draw_acrylic(
+        p,
+        r,
+        theme::ShellDesign::from(shell.theme.kind, accent(shell)).radius_card,
+        tok,
+        false,
+    );
     if r.contains(shell.hover) {
         p.border(r, 18.0, 1.4, tok.accent.with_alpha(150));
     }
@@ -5587,7 +5576,12 @@ fn draw_widget_stack(
                     2.5,
                     tok.accent,
                 );
-                draw_crab(p, r.x() + 40.0, r.y() + 42.0, 17.0, &shell.config.crab);
+                chrome::crab_mark(
+                    p,
+                    Point::new(r.x() + 40.0, r.y() + 42.0),
+                    theme::LOGO_PX / 2.0,
+                    tok.accent,
+                );
                 text.draw_bold(p, &clock, r.x() + 74.0, r.y() + 58.0, 42.0, tok.text);
                 text.draw(p, &date, r.x() + 76.0, r.y() + 82.0, 15.0, tok.muted);
                 text.draw(
@@ -5846,10 +5840,15 @@ fn draw_context_menu(shell: &Shell, text: &Text, p: &mut Painter, tok: &os::OsTo
         24.0,
         Color::BLACK.with_alpha(110),
     );
-    os::draw_acrylic(p, r, 14.0, tok, true);
-    // Opaque enough to read on any wallpaper.
-    p.rounded_rect(r, 14.0, pal.panel.with_alpha(238));
+    // Opaque navy menu in Light/Dark; Glass panel
+    // translucency only (menu is chrome-class).
+    if tok.kind == ThemeKind::Glass {
+        os::draw_acrylic(p, r, 14.0, tok, true);
+    } else {
+        p.rounded_rect(r, 14.0, pal.panel);
+    }
     p.border(r, 14.0, 1.0, tok.stroke_strong);
+    accent_hairline(p, r, 14.0, tok.accent);
     let row_h = menu_row_h();
     for (item, (y, h)) in menu
         .items
@@ -6079,30 +6078,41 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
     let bh = bar_h(shell);
     // Floating navy taskbar pill (visual inset only; hit
     // geometry unchanged).
-    let inset = design::TASKBAR_INSET;
+    let inset = theme::TASKBAR_INSET;
     let bar = Rect::new(inset, h - bh + inset * 0.5, w - inset * 2.0, bh - inset);
     p.shadow(
         bar,
-        design::RADIUS_TASKBAR,
+        theme::ShellDesign::from(shell.theme.kind, accent(shell)).radius_taskbar,
         Point::new(0.0, 4.0),
         18.0,
         Color::BLACK.with_alpha(90),
     );
     if tok.kind == ThemeKind::Glass {
-        p.glass_panel(bar, design::RADIUS_TASKBAR, tok.acrylic, 10.0);
+        p.glass_panel(
+            bar,
+            theme::ShellDesign::from(shell.theme.kind, accent(shell)).radius_taskbar,
+            tok.acrylic,
+            10.0,
+        );
     } else {
         p.rounded_rect_gradient(
             bar,
-            design::RADIUS_TASKBAR,
+            theme::ShellDesign::from(shell.theme.kind, accent(shell)).radius_taskbar,
             tok.acrylic.lerp(Color::WHITE, 0.06),
             tok.acrylic,
         );
     }
     p.border(
         bar,
-        design::RADIUS_TASKBAR,
+        theme::ShellDesign::from(shell.theme.kind, accent(shell)).radius_taskbar,
         1.0,
         Color::WHITE.with_alpha(40),
+    );
+    accent_hairline(
+        p,
+        bar,
+        theme::ShellDesign::from(shell.theme.kind, accent(shell)).radius_taskbar,
+        tok.accent,
     );
     // Start button.
     let sr = start_rect(h, bh);
@@ -6114,12 +6124,13 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
         }
     }
     let tf = crabby_suite_ui::current_density().text();
-    draw_crab(
+    // Shared crab mark (suite-ui owner; no local copy),
+    // monochrome accent at the 18px logo size, no tile.
+    chrome::crab_mark(
         p,
-        sr.x() + 24.0 * tf,
-        sr.center().y + 2.0,
-        12.0 * tf,
-        &shell.config.crab,
+        Point::new(sr.x() + 24.0 * tf, sr.center().y),
+        theme::LOGO_PX / 2.0 * tf,
+        if start_on { Color::WHITE } else { tok.accent },
     );
     text.draw(
         p,
@@ -6137,7 +6148,7 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
         if tok.kind == ThemeKind::Glass {
             Color::WHITE.with_alpha(34)
         } else {
-            tok.surface2.with_alpha(235)
+            tok.surface2
         },
     );
     p.border(qr, 20.0, 1.0, tok.stroke);
@@ -6290,7 +6301,7 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
                 if tok.kind == ThemeKind::Glass {
                     Color::WHITE.with_alpha(28)
                 } else {
-                    tok.surface2.with_alpha(90)
+                    tok.surface2
                 }
             },
         );
@@ -6745,8 +6756,13 @@ fn draw_toast(shell: &Shell, text: &Text, p: &mut Painter, w: f32) {
         20.0,
         Color::BLACK.with_alpha(110),
     );
-    p.glass_panel(r, 14.0, panel_bg(shell), 8.0);
+    if shell.theme.kind == ThemeKind::Glass {
+        p.glass_panel(r, 14.0, panel_bg(shell), 8.0);
+    } else {
+        p.rounded_rect(r, 14.0, panel_bg(shell));
+    }
     p.border(r, 14.0, 1.0, fg_a(shell, 56));
+    accent_hairline(p, r, 14.0, accent(shell));
     if n.urgency == Urgency::Critical {
         p.rounded_rect(
             Rect::new(r.x(), r.y() + 12.0, 4.0, r.height() - 24.0),
@@ -6787,7 +6803,7 @@ fn draw_toast(shell: &Shell, text: &Text, p: &mut Painter, w: f32) {
             br,
             8.0,
             if primary {
-                accent(shell)
+                theme::active_pill(accent(shell))
             } else {
                 fg_a(shell, 34)
             },
@@ -6880,6 +6896,7 @@ fn draw_alt_tab(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
     p.rounded_rect(r, 18.0, pal.panel);
     p.border(r, 18.0, 1.0, pal.border);
+    accent_hairline(p, r, 18.0, accent(shell));
 
     // Header: title left, scope/grouping chips right.
     let chips = switcher_chips(&layout);
@@ -8050,6 +8067,7 @@ fn draw_search(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
         Color::BLACK.with_alpha(110),
     );
     os::draw_acrylic(p, panel, os::RADIUS_XL, &tok, true);
+    accent_hairline(p, panel, os::RADIUS_XL, tok.accent);
     // Query field.
     let field = Rect::new(
         panel.x() + 24.0,
@@ -8063,7 +8081,7 @@ fn draw_search(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
         if tok.kind == ThemeKind::Glass {
             Color::WHITE.with_alpha(36)
         } else {
-            tok.surface2.with_alpha(245)
+            tok.surface2
         },
     );
     p.border(field, 14.0, 1.4, tok.accent.with_alpha(180));
@@ -8118,7 +8136,7 @@ fn draw_search(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             } else if tok.kind == ThemeKind::Glass {
                 Color::WHITE.with_alpha(30)
             } else {
-                tok.surface2.with_alpha(110)
+                tok.surface2
             },
         );
         if !on {
@@ -8200,7 +8218,7 @@ fn draw_search(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             if tok.kind == ThemeKind::Glass {
                 Color::WHITE.with_alpha(34)
             } else {
-                tok.surface2.with_alpha(150)
+                tok.surface2
             },
         );
         let kind = result.kind.label();
@@ -8360,6 +8378,7 @@ fn draw_start_menu(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) 
         Color::BLACK.with_alpha(110),
     );
     os::draw_acrylic(p, menu, os::RADIUS_XL, &tok, true);
+    accent_hairline(p, menu, os::RADIUS_XL, tok.accent);
     let body = launcher_body(menu);
     // Search field (full left pane).
     let search = Rect::new(body.x(), body.y(), body.width(), 44.0);
@@ -8369,7 +8388,7 @@ fn draw_start_menu(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) 
         if tok.kind == ThemeKind::Glass {
             Color::WHITE.with_alpha(36)
         } else {
-            tok.surface2.with_alpha(245)
+            tok.surface2
         },
     );
     p.border(search, 22.0, 1.4, tok.accent.with_alpha(160));
@@ -8412,7 +8431,7 @@ fn draw_start_menu(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) 
                 if tok.kind == ThemeKind::Glass {
                     Color::WHITE.with_alpha(30)
                 } else {
-                    tok.surface2.with_alpha(110)
+                    tok.surface2
                 }
             },
         );
@@ -9288,17 +9307,11 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         p,
                         cr,
                         chrome::Btn::Accent,
-                        &chrome::palette(shell.theme.kind),
+                        &suite_pal(shell),
                         chrome::BtnState::default(),
                     );
                 } else {
-                    chrome::list_row(
-                        p,
-                        cr,
-                        &chrome::palette(shell.theme.kind),
-                        cr.contains(shell.hover),
-                        false,
-                    );
+                    chrome::list_row(p, cr, &suite_pal(shell), cr.contains(shell.hover), false);
                     if !cr.contains(shell.hover) {
                         p.rounded_rect(cr, 16.0, pal.card);
                     }
@@ -9520,7 +9533,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 chrome::list_row(
                     p,
                     row,
-                    &chrome::palette(shell.theme.kind),
+                    &suite_pal(shell),
                     row.contains(shell.hover),
                     shell.proc_selected == Some(pr.pid),
                 );
@@ -15671,7 +15684,9 @@ fn draw_confirm(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
         return;
     };
     let t = &shell.theme;
-    // Dim backdrop, then a fully opaque dialog surface.
+    let pal = palette(t);
+    // Dim backdrop, then a fully opaque navy dialog
+    // surface in every theme (Glass rule).
     p.rounded_rect(Rect::new(0.0, 0.0, w, h), 0.0, Color::BLACK.with_alpha(120));
     let r = confirm_rect(w, h);
     p.shadow(
@@ -15681,15 +15696,16 @@ fn draw_confirm(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
         28.0,
         Color::BLACK.with_alpha(140),
     );
-    p.rounded_rect(r, 16.0, t.content.with_alpha(255));
-    p.border(r, 16.0, 1.0, t.border.with_alpha(255));
+    p.rounded_rect(r, 16.0, pal.panel.with_alpha(255));
+    p.border(r, 16.0, 1.0, pal.border);
+    accent_hairline(p, r, 16.0, accent(shell));
     text.draw(
         p,
         &pending.confirmation.title,
         r.x() + 28.0,
         r.y() + 46.0,
         20.0,
-        t.text,
+        pal.text,
     );
     for (i, line) in wrap_text(text, &pending.confirmation.body, 14.5, r.width() - 56.0)
         .iter()
@@ -15702,25 +15718,28 @@ fn draw_confirm(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             r.x() + 28.0,
             r.y() + 82.0 + i as f32 * 22.0,
             14.5,
-            t.text_muted,
+            pal.muted,
         );
     }
     let (cancel, confirm) = confirm_buttons(w, h);
-    let cancel_fill = palette(t).card.with_alpha(255);
+    let cancel_fill = pal.card;
     p.rounded_rect(cancel, 10.0, cancel_fill);
-    p.border(cancel, 10.0, 1.0, t.border.with_alpha(255));
+    p.border(cancel, 10.0, 1.0, pal.border);
     text.draw(
         p,
         "Cancel",
         cancel.center().x - text.width("Cancel", 14.5) / 2.0,
         cancel.center().y + 5.0,
         14.5,
-        t.text,
+        pal.text,
     );
     let (fill, text_color) = if pending.confirmation.danger {
         (t.danger.with_alpha(255), t.danger_text)
     } else {
-        (accent_color(&shell.settings), Color::WHITE)
+        (
+            theme::active_pill(accent_color(&shell.settings)),
+            Color::WHITE,
+        )
     };
     p.rounded_rect(confirm, 10.0, fill);
     let label = text.fit(
@@ -27528,7 +27547,7 @@ fn main() {
     shell.refresh_agenda();
     if let Ok(path) = std::env::var("CRABBY_SHELL_RENDER") {
         let (w, h) = match std::env::var("CRABBY_SHELL_RENDER_SIZE") {
-            Ok(v) => match design::parse_render_size(&v) {
+            Ok(v) => match theme::parse_render_size(&v) {
                 Some(size) => size,
                 None => {
                     eprintln!("CRABBY_SHELL_RENDER_SIZE must be WxH digits");
