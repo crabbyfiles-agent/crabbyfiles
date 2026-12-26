@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 use crabby_firewall::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    elevation, hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, wash_alpha,
+    HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -1383,7 +1384,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         tk.accent,
     );
     // Small 18px crab mark, no tile.
-    suite::crab_mark(p, Point::new(34.0, 36.0), 9.0, tk.accent);
+    suite::crab_mark(p, Point::new(34.0, 36.0), icon_token(9.0), tk.accent);
     text.draw(p, "Firewall", 52.0, 42.0, 19.0, tk.sidebar_ink);
     text.draw(p, "CRABBY SUITE", 52.0, 60.0, 10.5, tk.sidebar_muted);
     text.draw(p, "PROFILES", 20.0, 112.0, 11.0, tk.sidebar_muted);
@@ -1414,7 +1415,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p,
             b.x() + 22.0,
             b.center().y,
-            8.0,
+            icon_token(8.0),
             if active { tk.on_accent } else { tk.teal },
             // Mark contrasts the shield fill: navy on the
             // usual white shield, accent on a black one.
@@ -1717,7 +1718,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     panel(app, p, r, radius_token(20.0));
     let cx = r.center().x;
     let cy = r.y() + 150.0;
-    shield(p, cx, cy, 44.0, tk.teal, on_fill(tk.teal), true);
+    shield(p, cx, cy, icon_token(44.0), tk.teal, on_fill(tk.teal), true);
     text.draw_center(p, "Reading firewall state…", cx, cy + 92.0, 20.0, tk.ink);
     text.draw_center(
         p,
@@ -1755,7 +1756,15 @@ fn draw_hero(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // Shield medallion.
     p.circle(Point::new(r.x() + 72.0, r.center().y), 44.0, tk.accent_soft);
     p.circle_border(Point::new(r.x() + 72.0, r.center().y), 44.0, 1.5, tk.navy);
-    shield(p, r.x() + 72.0, r.center().y, 30.0, fill, on_fill(fill), ok);
+    shield(
+        p,
+        r.x() + 72.0,
+        r.center().y,
+        icon_token(30.0),
+        fill,
+        on_fill(fill),
+        ok,
+    );
     text.draw(
         p,
         "SHIELD STATUS",
@@ -2134,7 +2143,15 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let cx = l.table.center().x;
     let cy = l.rows_area.y() + 58.0;
     if !app.snap.status.available || app.ui_state == UiState::Error {
-        shield(p, cx, cy, 30.0, tk.warn, on_fill(tk.warn), false);
+        shield(
+            p,
+            cx,
+            cy,
+            icon_token(30.0),
+            tk.warn,
+            on_fill(tk.warn),
+            false,
+        );
         text.draw_center(
             p,
             "No firewall could be read on this machine",
@@ -2170,7 +2187,15 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let btn = Rect::new(cx - 70.0, y + 20.0, 140.0, 36.0);
         button(app, text, p, btn, "Refresh", 1);
     } else if app.snap.rules.is_empty() && !app.snap.warnings.is_empty() {
-        shield(p, cx, cy, 30.0, tk.warn, on_fill(tk.warn), false);
+        shield(
+            p,
+            cx,
+            cy,
+            icon_token(30.0),
+            tk.warn,
+            on_fill(tk.warn),
+            false,
+        );
         text.draw_center(
             p,
             "No rules could be read (partial snapshot)",
@@ -2187,7 +2212,7 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             }
         }
     } else if app.snap.rules.is_empty() {
-        shield(p, cx, cy, 30.0, tk.teal, on_fill(tk.teal), true);
+        shield(p, cx, cy, icon_token(30.0), tk.teal, on_fill(tk.teal), true);
         text.draw_center(
             p,
             "The firewall has no rules yet",
@@ -2434,7 +2459,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                 p,
                 d.x() + 44.0,
                 d.y() + 44.0,
-                16.0,
+                icon_token(16.0),
                 shield_fill,
                 on_fill(shield_fill),
                 !plan.destructive(),
@@ -3910,5 +3935,30 @@ mod elevation_token_tests {
             assert_eq!(level.blur, blur);
             assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
         }
+    }
+}
+
+#[cfg(test)]
+mod icon_token_tests {
+    #[test]
+    fn icon_token_preserves_nominal_sizes_and_scales() {
+        // Shared icon.* tokens pin the exact nominal sizes
+        // this app drew before adoption; pixel-identical at
+        // default density, icon slider scales token+offset.
+        let at = |icon_scale_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                icon_scale_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [8.0, 9.0, 16.0, 30.0, 44.0] {
+            assert_eq!(crabby_suite_ui::icon_token_with(at(100), nominal), nominal);
+            assert_eq!(
+                crabby_suite_ui::icon_token_with(at(200), nominal),
+                nominal * 2.0
+            );
+        }
+        assert_eq!(crabby_suite_ui::icon_token_with(at(100), f32::NAN), 0.0);
     }
 }
