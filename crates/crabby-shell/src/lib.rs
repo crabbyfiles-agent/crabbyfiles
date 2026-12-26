@@ -1597,75 +1597,12 @@ pub fn screenshot_dir() -> PathBuf {
         .map(|h| PathBuf::from(h).join("Pictures"))
         .unwrap_or_else(|_| PathBuf::from("."))
 }
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
-}
-fn adler32(data: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for &x in data {
-        a = (a + x as u32) % 65_521;
-        b = (b + a) % 65_521;
-    }
-    (b << 16) | a
-}
-/// Encode ARGB pixels (`0xAARRGGBB`, framebuffer format) as a PNG
-/// with stored (uncompressed) deflate blocks. Valid PNG, larger
-/// than a filtered/compressed encode; no new dependencies.
+/// Encode ARGB pixels (`0xAARRGGBB`, framebuffer format) as a
+/// PNG via the shared suite encoder (compressed; decoded
+/// pixels identical to the former local stored-DEFLATE copy,
+/// which is deleted — one owner).
 pub fn encode_png(width: u32, height: u32, pixels: &[u32]) -> Vec<u8> {
-    let mut raw = Vec::with_capacity((width as usize * 4 + 1) * height as usize);
-    for y in 0..height as usize {
-        raw.push(0u8); // filter: none
-        for x in 0..width as usize {
-            let px = pixels.get(y * width as usize + x).copied().unwrap_or(0);
-            raw.extend_from_slice(&[
-                (px >> 16) as u8,
-                (px >> 8) as u8,
-                px as u8,
-                (px >> 24) as u8,
-            ]);
-        }
-    }
-    let mut idat = vec![0x78u8, 0x01]; // zlib header, stored blocks
-    for (i, chunk) in raw.chunks(65_535).enumerate() {
-        let last = (i + 1) * 65_535 >= raw.len();
-        idat.push(u8::from(last));
-        let len = chunk.len() as u16;
-        idat.extend_from_slice(&len.to_le_bytes());
-        idat.extend_from_slice(&(!len).to_le_bytes());
-        idat.extend_from_slice(chunk);
-    }
-    if raw.is_empty() {
-        idat.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
-    }
-    idat.extend_from_slice(&adler32(&raw).to_be_bytes());
-    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
-    let chunk = |png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
-        png.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        png.extend_from_slice(kind);
-        png.extend_from_slice(data);
-        let mut crc_data = kind.to_vec();
-        crc_data.extend_from_slice(data);
-        png.extend_from_slice(&crc32(&crc_data).to_be_bytes());
-    };
-    let mut ihdr = Vec::new();
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
-    chunk(&mut png, b"IHDR", &ihdr);
-    chunk(&mut png, b"IDAT", &idat);
-    chunk(&mut png, b"IEND", &[]);
-    png
+    crabby_suite_ui::encode_png_argb(pixels, width, height)
 }
 /// Save a screenshot PNG into `dir`, never overwriting (`-1`, `-2`, ...).
 /// Uses `create_new` (no exists-check/write race, no following a

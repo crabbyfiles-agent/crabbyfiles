@@ -39,6 +39,9 @@
 //!   CRABBY_SHELL_MENU=desktop|entry|taskbar|clock  (QA context menu)
 //!   CRABBY_SHELL_SELECT=file  CRABBY_SHELL_WIDGETS=0  CRABBY_SHELL_HOVER=x,y
 //!   CRABBY_SHELL_THEME=light|dark|glass   (QA override)
+//!   CRABBY_SHELL_ACCENT=coral|teal|navy|#rrggbb (QA accent family)
+//!   CRABBY_SHELL_RENDER=out.png          (PNG via shared encoder;
+//!                     .ppm keeps the raw PPM form)
 //!   CRABBY_SHELL_QUERY=<text>             (launcher search seed)
 //!   CRABBY_SHELL_CATEGORY=<category|installed> (launcher chip seed)
 //!   CRABBY_SHELL_RENDER=/path/out.ppm  (headless render, then exit;
@@ -540,6 +543,9 @@ struct Shell {
     panel_maximized: bool,
     last_refresh: Instant,
     hover: Point,
+    /// Shared hover-fade state for taskbar chrome
+    /// (motion.hover-in/out; reduced motion snaps).
+    hover_fades: crabby_suite_ui::HoverFades,
     // Real desktop surface (~/Desktop entries + widgets + menus).
     desktop_entries: Vec<DesktopEntry>,
     desktop_sort: SortMode,
@@ -895,6 +901,16 @@ impl Shell {
             }
         }
         settings.publish_density();
+        // Screenshot-QA accent family override (shared
+        // grammar via theme::load_accent); live accent
+        // otherwise comes from Settings.
+        if std::env::var_os("CRABBY_SHELL_ACCENT").is_some() {
+            settings.accent = match theme::load_accent() {
+                crabby_suite_ui::AccentChoice::Coral => "orange".into(),
+                crabby_suite_ui::AccentChoice::Teal => "green".into(),
+                crabby_suite_ui::AccentChoice::Navy => "blue".into(),
+            };
+        }
         let theme = match std::env::var("CRABBY_SHELL_THEME").as_deref() {
             Ok(name @ ("light" | "dark" | "glass")) => theme_for(name),
             _ => theme_for(&settings.theme),
@@ -1198,6 +1214,7 @@ impl Shell {
                     Some(Point::new(x.parse().ok()?, y.parse().ok()?))
                 })
                 .unwrap_or(Point::new(-100.0, -100.0)),
+            hover_fades: crabby_suite_ui::HoverFades::new(false),
         };
         s.refresh_procs();
         s.refresh_desktop();
@@ -6117,8 +6134,17 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
     // Start button.
     let sr = start_rect(h, bh);
     let start_on = shell.view == View::Launcher;
-    if start_on || sr.contains(shell.hover) {
-        p.rounded_rect(sr, 11.0, if start_on { tok.accent } else { tok.hover });
+    let start_fade = shell.hover_fades.fade((0, 0), sr.contains(shell.hover));
+    if start_on || start_fade > 0.02 {
+        p.rounded_rect(
+            sr,
+            11.0,
+            if start_on {
+                tok.accent
+            } else {
+                crabby_suite_ui::hover_fill(tok.hover, start_fade)
+            },
+        );
         if start_on {
             p.border(sr, 11.0, 1.0, Color::WHITE.with_alpha(80));
         }
@@ -6152,8 +6178,14 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
         },
     );
     p.border(qr, 20.0, 1.0, tok.stroke);
-    if qr.contains(shell.hover) {
-        p.border(qr, 20.0, 1.4, tok.accent.with_alpha(170));
+    let search_fade = shell.hover_fades.fade((0, 1), qr.contains(shell.hover));
+    if search_fade > 0.02 {
+        p.border(
+            qr,
+            20.0,
+            1.4,
+            crabby_suite_ui::hover_fill(tok.accent.with_alpha(170), search_fade),
+        );
     }
     os::draw_tray_glyph(
         p,
@@ -6186,11 +6218,12 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
                 | ("@tasks", View::Tasks)
                 | ("crabby-calculator", View::Calculator)
         );
+        let pin_fade = shell.hover_fades.fade((1, *i), r.contains(shell.hover));
         if focused {
             p.rounded_rect(r, 11.0, tok.selected);
             p.border(r, 11.0, 1.0, tok.stroke);
-        } else if r.contains(shell.hover) {
-            p.rounded_rect(r, 11.0, tok.hover);
+        } else if pin_fade > 0.02 {
+            p.rounded_rect(r, 11.0, crabby_suite_ui::hover_fill(tok.hover, pin_fade));
         }
         let (icon, tile) = suite_app_by_exec(exec)
             .map(|a| (a.icon, a.tile_rgb))
@@ -6290,13 +6323,14 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
             break;
         }
         let on = i == shell.workspaces.current();
+        let ws_fade = shell.hover_fades.fade((2, i), r.contains(shell.hover));
         p.rounded_rect(
             r,
             9.0,
             if on {
                 tok.accent
-            } else if r.contains(shell.hover) {
-                tok.hover
+            } else if ws_fade > 0.02 {
+                crabby_suite_ui::hover_fill(tok.hover, ws_fade)
             } else {
                 if tok.kind == ThemeKind::Glass {
                     Color::WHITE.with_alpha(28)
@@ -6756,7 +6790,7 @@ fn draw_toast(shell: &Shell, text: &Text, p: &mut Painter, w: f32) {
         20.0,
         Color::BLACK.with_alpha(110),
     );
-    if shell.theme.kind == ThemeKind::Glass {
+    if theme::ShellDesign::from(shell.theme.kind, accent(shell)).is_glass() {
         p.glass_panel(r, 14.0, panel_bg(shell), 8.0);
     } else {
         p.rounded_rect(r, 14.0, panel_bg(shell));
@@ -27558,6 +27592,13 @@ fn main() {
         };
         let mut fb = Framebuffer::new(w, h);
         draw(&shell, &text, &mut fb, w as f32, h as f32, 1.0);
+        if path.ends_with(".png") {
+            // Shared compressed PNG encoder (suite-ui owner).
+            std::fs::write(&path, crabby_suite_ui::encode_png_argb(fb.pixels(), w, h))
+                .expect("write render");
+            println!("rendered {path}");
+            return;
+        }
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
         for px in fb.pixels() {
             ppm.extend_from_slice(&[
@@ -27622,10 +27663,26 @@ fn main() {
             None
         }
     };
+    // Shared frame pacer + retained present buffers:
+    // damage-based partial present (full damage is never
+    // downgraded to a region) instead of a full present
+    // on every loop iteration.
+    let mut pacer = render::framebuffer::FramePacer::with_fps(60.0);
+    let mut back: Option<Framebuffer> = None;
+    let mut presented: Option<Framebuffer> = None;
+    let mut last_frame = Instant::now();
     loop {
         let mut dirty = true;
         shell.viewport_w = w as f32;
-        let raw_event = window.next_event(Duration::from_millis(500));
+        shell
+            .hover_fades
+            .set_reduced_motion(a11y_input::presentation(&shell.a11y).reduce_motion);
+        let wait = if shell.hover_fades.animating() {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(500)
+        };
+        let raw_event = window.next_event(wait);
         let event = a11y_transform_event(&mut shell, raw_event, w as f32, h as f32);
         match event {
             Some(Event::Close) => break,
@@ -28675,15 +28732,48 @@ fn main() {
                 }
             }
         }
+        // Advance hover fades; keep redrawing while moving.
+        let dt = last_frame.elapsed().as_secs_f32().min(0.1);
+        last_frame = Instant::now();
+        if shell.hover_fades.tick(dt) {
+            dirty = true;
+        }
         if dirty {
             if shell.view == View::Calendar {
                 shell.refresh_agenda();
             }
+            // Frame pacing: cap presents at display rate;
+            // the redraw still happens in full, so no
+            // damage is lost or downgraded.
+            pacer.request_redraw();
+            if let Some(wait) = pacer.wait_duration(Instant::now()) {
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
+                }
+            }
             let scale = window.scale_factor();
-            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&shell, &text, &mut fb, w as f32, h as f32, scale);
-            window.present(fb.pixels(), pw, ph);
+            let (pw, ph) = (
+                ((w as f32 * scale) as u32).max(1),
+                ((h as f32 * scale) as u32).max(1),
+            );
+            let fb = back.get_or_insert_with(|| Framebuffer::new(pw, ph));
+            if fb.width() != pw || fb.height() != ph {
+                *fb = Framebuffer::new(pw, ph);
+            }
+            let prev = presented.get_or_insert_with(|| Framebuffer::new(pw, ph));
+            if prev.width() != pw || prev.height() != ph {
+                *prev = Framebuffer::new(pw, ph);
+            }
+            draw(&shell, &text, fb, w as f32, h as f32, scale);
+            let damage = fb.compute_damage(prev);
+            if !damage.is_empty() {
+                match render::framebuffer::partial_present_region(&damage, pw, ph) {
+                    Some(region) => window.present_region(fb.pixels(), pw, ph, region),
+                    None => window.present(fb.pixels(), pw, ph),
+                }
+            }
+            std::mem::swap(&mut back, &mut presented);
+            pacer.record_present(Instant::now());
             // Mirror the taskbar strip onto the layer surface
             // at its own scale (panels/desktop stay in the
             // toplevel until they get surfaces of their own).
@@ -28721,6 +28811,30 @@ fn main() {
 }
 
 #[cfg(test)]
+#[cfg(test)]
+mod damage_tests {
+    #[test]
+    fn shared_damage_drives_partial_present() {
+        use render::framebuffer::{partial_present_region, DamageRect, DamageSet};
+        assert_eq!(partial_present_region(&DamageSet::new(), 100, 100), None);
+        let mut dmg = DamageSet::new();
+        dmg.add_rect(DamageRect::new(10, 10, 20, 20));
+        assert_eq!(
+            partial_present_region(&dmg, 1280, 800),
+            Some((10, 10, 20, 20))
+        );
+        // Full damage is never downgraded to a region.
+        let mut full = DamageSet::new();
+        full.add_rect(DamageRect::new(0, 0, 1280, 800));
+        assert_eq!(partial_present_region(&full, 1280, 800), None);
+        // Identical frames produce empty damage (present skipped).
+        let fb = render::Framebuffer::new(64, 64);
+        assert!(fb
+            .compute_damage(&render::Framebuffer::new(64, 64))
+            .is_empty());
+    }
+}
+
 mod layout_tests {
     use super::*;
 
