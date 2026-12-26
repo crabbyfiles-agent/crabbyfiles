@@ -21,8 +21,6 @@ pub(crate) fn draw_canvas(
     // hairline inset from the viewport edge (geometry and
     // fit unchanged; the frame is paint-only).
     p.fill_rect(vp, ip.canvas);
-    let stage = vp.inset(10.0, 10.0, 10.0, 10.0);
-    p.border(stage, ip.design.radius_card, 1.0, ip.on_pill.with_alpha(28));
     if app.items.is_empty() {
         draw_empty(app, text, p, vp, ip);
         return;
@@ -76,6 +74,8 @@ pub(crate) fn draw_canvas(
         );
         return;
     }
+    let stage = vp.inset(10.0, 10.0, 10.0, 10.0);
+    p.border(stage, ip.design.radius_card, 1.0, ip.on_pill.with_alpha(28));
     if app.edit_open {
         // Editor canvas: fit the rendered preview (or the original
         // while comparing), with rule-of-thirds guides.
