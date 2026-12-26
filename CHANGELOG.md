@@ -6,6 +6,25 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0611 cycle 2026-12-26: Office/Store/Notes residuals
+
+- Office: `Sheet::to_csv` refuses by name before
+  materialising when the used rectangle exceeds
+  `MAX_CSV_EXPORT_CELLS` (4,000,000, matching the sort cap),
+  so one stray/hostile cell at XFD1048576 cannot force a
+  ~17-billion-field CSV string.
+- Store: main.rs plain reads (delta base artifact,
+  local-artifact verify/install, portability bundle import
+  in GUI and CLI) now go through the bounded single-open
+  regular-file nofollow helper with named caps, so a
+  planted FIFO, symlink, or oversize file refuses promptly
+  instead of hanging, being followed, or materialising
+  whole.
+- Notes: ENEX export refuses hardlinked attachments
+  (Unix link count must be 1, checked on the opened
+  handle), closing the hardlink equivalent of the symlink
+  escape already refused.
+
 ### Chief 0511 residuals 2026-12-26: Notes/Store/Office hardening
 
 - Notes: ENEX export attachments now read through the
