@@ -203,14 +203,7 @@ pub(crate) fn civil_to_unix(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) ->
     {
         return None;
     }
-    // Days from civil (Howard Hinnant's algorithm).
-    let y_adj = if mo <= 2 { y - 1 } else { y };
-    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
-    let yoe = y_adj - era * 400;
-    let mp = (mo + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
+    let days = foundation::time::days_from_civil(y, mo as u32, d as u32);
     Some(days * 86400 + h * 3600 + mi * 60 + s)
 }
 
