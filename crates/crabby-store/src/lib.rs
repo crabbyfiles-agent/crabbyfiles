@@ -2751,6 +2751,18 @@ impl SignedManifest {
 /// without blocking on a FIFO/device swapped in at the path
 /// (single open + fstat: the inode checked is the inode read).
 /// Shared by every sidecar-book loader.
+///
+/// Hard links are deliberately *not* refused here (chief
+/// 0641 posture decision): a crash between the hard-link and
+/// temp-unlink in `write_atomic_no_replace` legitimately
+/// leaves a recovery journal at link count 2, and refusing
+/// it would block the recovery it exists for; user-named
+/// artifacts/manifests may likewise be hardlinked from a
+/// content-addressed cache and are trusted only after
+/// size + SHA-256 / signature verification, never by path.
+/// Places where a hard link is an escape from a contained
+/// tree (Notes ENEX attachments, installer os-release)
+/// refuse it at that call site instead.
 pub fn open_regular_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     #[cfg(not(unix))]
     match std::fs::symlink_metadata(path) {
