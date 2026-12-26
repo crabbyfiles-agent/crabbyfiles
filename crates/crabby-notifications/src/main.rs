@@ -23,7 +23,7 @@
 //! conversion. Banners are drawn by this window.
 
 use crabby_suite_ui::chrome;
-use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
+use crabby_suite_ui::{hover_fill, radius_token, shadow_alpha, HoverFades};
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -2591,7 +2591,7 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
         radius_token(14.0),
         Point::new(0.0, 5.0),
         14.0,
-        Color::BLACK.with_alpha(70),
+        Color::BLACK.with_alpha(shadow_alpha::TOAST),
     );
     // Opaque navy sidebar token in every theme.
     let app_pal = app_palette(app.kind);
@@ -2721,7 +2721,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                 radius_token(16.0),
                 Point::new(0.0, 6.0),
                 18.0,
-                Color::BLACK.with_alpha(80),
+                Color::BLACK.with_alpha(shadow_alpha::CARD),
             );
             p.rounded_rect(
                 r,
@@ -2970,7 +2970,7 @@ fn confirm_dialog(
         radius_token(16.0),
         Point::new(0.0, 6.0),
         18.0,
-        Color::BLACK.with_alpha(80),
+        Color::BLACK.with_alpha(shadow_alpha::CARD),
     );
     p.rounded_rect(
         r,
@@ -5688,6 +5688,12 @@ mod notifications_ui_tests {
         assert_eq!(reduced.fade((1, 16), true), 1.0);
         assert!(!reduced.animating());
     }
+    #[test]
+    fn shadow_alpha_levels_pinned() {
+        assert_eq!(shadow_alpha::TOAST, 70);
+        assert_eq!(shadow_alpha::CARD, 80);
+    }
+
     #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         let at = |radius_pct: u16| {

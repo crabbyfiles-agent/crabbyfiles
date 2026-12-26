@@ -23,7 +23,9 @@ use std::time::{Duration, Instant};
 
 use crabby_services::*;
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{app_palette, app_palette_with_accent, load_shared_accent, AccentChoice};
+use crabby_suite_ui::{
+    app_palette, app_palette_with_accent, load_shared_accent, shadow_alpha, AccentChoice,
+};
 use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -1189,7 +1191,7 @@ fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
             radius,
             Point::new(0.0, 6.0),
             18.0,
-            Color::BLACK.with_alpha(90),
+            Color::BLACK.with_alpha(shadow_alpha::CARD_STRONG),
         );
         p.glass_panel(r, radius, t.content, 6.0);
     } else {
@@ -2156,7 +2158,7 @@ fn draw_confirm_dialog(
         radius_token(16.0),
         Point::new(0.0, 10.0),
         24.0,
-        Color::BLACK.with_alpha(140),
+        Color::BLACK.with_alpha(shadow_alpha::DIALOG),
     );
     p.rounded_rect(
         panel_r,
@@ -3432,6 +3434,12 @@ mod services_ui_tests {
         app.hover_fades = HoverFades::new(true);
         assert_eq!(app.hover_fades.fade((0, 1), true), 1.0);
         assert!(!app.hover_fades.animating());
+    }
+
+    #[test]
+    fn shadow_alpha_levels_pinned() {
+        assert_eq!(shadow_alpha::CARD_STRONG, 90);
+        assert_eq!(shadow_alpha::DIALOG, 140);
     }
 
     #[test]

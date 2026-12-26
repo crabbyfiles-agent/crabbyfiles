@@ -30,6 +30,37 @@
 use crate::chrome::type_scale;
 use crate::density::{metrics, Metrics};
 
+/// `elevation.shadow.alpha.*` scale: the exact shadow
+/// opacities the system apps already drew, named by surface
+/// role so a future reconciliation has one place to land.
+/// Colour stays at call sites (palette `shadow` token,
+/// fixed black, or accent glow are per-surface choices);
+/// only the alpha is tokenised here. Values are nominal
+/// 0..=255 alphas — `Painter::shadow` does not scale alpha
+/// by density, so neither does this scale.
+pub mod shadow_alpha {
+    /// Resting panel on a solid surface.
+    pub const RESTING: u8 = 28;
+    /// Floating pill / command bar / credential field.
+    pub const FLOATING: u8 = 36;
+    /// Raised panel (search results).
+    pub const RAISED: u8 = 60;
+    /// Soft accent glow (launcher accent tile).
+    pub const GLOW_SOFT: u8 = 64;
+    /// Accent glow (launcher accent marks).
+    pub const GLOW: u8 = 70;
+    /// Toast / floating notification surface.
+    pub const TOAST: u8 = 70;
+    /// Card / glass panel / sidebar card.
+    pub const CARD: u8 = 80;
+    /// Stronger glass card (firewall/services panels).
+    pub const CARD_STRONG: u8 = 90;
+    /// Modal dialog.
+    pub const DIALOG: u8 = 140;
+    /// Strongest modal dialog (disk/recovery).
+    pub const DIALOG_STRONG: u8 = 160;
+}
+
 /// `space.*` token-plus-offset helper: resolve a nominal
 /// spacing length to a density-scaled token, preserving its
 /// offset from the band base. App spacing sits between and
@@ -168,6 +199,20 @@ mod tests {
         });
         assert_eq!(space_token(18.0), 18.0 * 1.6);
         set_current(UiDensity::default());
+    }
+
+    #[test]
+    fn shadow_alpha_scale_pinned() {
+        assert_eq!(shadow_alpha::RESTING, 28);
+        assert_eq!(shadow_alpha::FLOATING, 36);
+        assert_eq!(shadow_alpha::RAISED, 60);
+        assert_eq!(shadow_alpha::GLOW_SOFT, 64);
+        assert_eq!(shadow_alpha::GLOW, 70);
+        assert_eq!(shadow_alpha::TOAST, 70);
+        assert_eq!(shadow_alpha::CARD, 80);
+        assert_eq!(shadow_alpha::CARD_STRONG, 90);
+        assert_eq!(shadow_alpha::DIALOG, 140);
+        assert_eq!(shadow_alpha::DIALOG_STRONG, 160);
     }
 
     #[test]

@@ -49,7 +49,7 @@
 //! host plan (spawn chains, trash, new folder; demo dry-runs).
 
 use crabby_suite_ui::chrome;
-use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
+use crabby_suite_ui::{hover_fill, radius_token, shadow_alpha, HoverFades};
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -2036,7 +2036,7 @@ fn draw_preview(
             radius_token(12.0),
             Point::new(0.0, 3.0),
             9.0,
-            Color::BLACK.with_alpha(60),
+            Color::BLACK.with_alpha(shadow_alpha::RAISED),
         );
         p.rounded_rect(panel, radius_token(12.0), pal.paper);
         p.border(panel, radius_token(12.0), 1.0, pal.border);
@@ -4125,6 +4125,11 @@ mod search6_tests {
         app.hover_fades = HoverFades::new(true);
         assert_eq!(app.hover_fades.fade((0, 1), true), 1.0);
         assert!(!app.hover_fades.animating());
+    }
+
+    #[test]
+    fn shadow_alpha_levels_pinned() {
+        assert_eq!(shadow_alpha::RAISED, 60);
     }
 
     #[test]
