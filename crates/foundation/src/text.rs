@@ -1,0 +1,63 @@
+//! Shared line-field escaping for own-format stores.
+//!
+//! One owner for the tab-separated field escape pair the
+//! Calendar and Notes persist stores share byte-for-byte, so
+//! the on-disk vocabulary cannot drift between copies.
+
+/// Escape a field for a tab-separated line format: backslash,
+/// tab, newline, and carriage return become `\\`, `\t`,
+/// `\n`, and `\r`; every other character passes through.
+pub fn escape_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Inverse of [`escape_field`]. Unknown escapes are refused
+/// with a `bad escape` error rather than silently kept, so a
+/// corrupted or hand-edited store fails closed.
+pub fn unescape_field(s: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                other => return Err(format!("bad escape \\{:?}", other)),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{escape_field, unescape_field};
+
+    #[test]
+    fn round_trips_structural_characters() {
+        for raw in ["plain", "a\tb", "a\nb", "a\rb", "a\\b", "\\t\\n", ""] {
+            assert_eq!(unescape_field(&escape_field(raw)).unwrap(), raw);
+        }
+        assert_eq!(escape_field("a\tb\nc"), "a\\tb\\nc");
+    }
+
+    #[test]
+    fn unknown_escape_is_refused() {
+        assert!(unescape_field("bad \\q").is_err());
+        assert!(unescape_field("trailing \\").is_err());
+    }
+}
