@@ -1049,36 +1049,17 @@ impl Date {
     /// negative years too). Invalid fields are clamped into range
     /// rather than panicking: `Date` fields are public.
     pub fn to_epoch_days(&self) -> i64 {
-        let month = self.month.clamp(1, 12) as i64;
-        let day = self
-            .day
-            .clamp(1, Self::days_in_month(self.year, month as u32)) as i64;
-        let mut y = self.year as i64;
-        if month <= 2 {
-            y -= 1;
-        }
-        let era = if y >= 0 { y } else { y - 399 } / 400;
-        let yoe = y - era * 400;
-        let mp = (month + 9) % 12;
-        let doy = (153 * mp + 2) / 5 + day - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        era * 146_097 + doe - 719_468
+        let month = self.month.clamp(1, 12);
+        let day = self.day.clamp(1, Self::days_in_month(self.year, month));
+        crate::time::days_from_civil(self.year as i64, month, day)
     }
     pub fn from_epoch_days(days: i64) -> Date {
         // Clamp to the range whose year fits i32 (about +-2.1e9
         // years) instead of overflowing/truncating on hostile input.
         let days = days.clamp(-784_000_000_000, 784_000_000_000);
-        let z = days + 719_468;
-        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-        let doe = z - era * 146_097;
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let y = yoe + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-        let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+        let (year, month, day) = crate::time::civil_from_days(days);
         Date {
-            year: (if month <= 2 { y + 1 } else { y }) as i32,
+            year: year as i32,
             month,
             day,
         }
