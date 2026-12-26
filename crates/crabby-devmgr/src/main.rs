@@ -37,7 +37,7 @@ use crabby_suite_ui::{
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
-use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
@@ -367,7 +367,7 @@ fn parse_effective_uid(status: &str) -> Option<u32> {
 /// these fields before confirming cancels the action: the user
 /// confirmed a specific device in a specific state, not whatever
 /// later occupies the id.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct DeviceSnapshot {
     id: String,
     name: String,
@@ -385,6 +385,35 @@ struct DeviceSnapshot {
 }
 
 impl DeviceSnapshot {
+    /// The snapshot as a Device, for the library's redacted
+    /// display_* accessors (name/id/driver) and bundle's
+    /// redact-before-cap field helper (location/manufacturer).
+    fn as_device(&self) -> Device {
+        Device {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            category: self.category,
+            status: self.status,
+            manufacturer: self.manufacturer.clone(),
+            driver: self.driver.clone(),
+            bus: self.bus.clone(),
+            location: self.location.clone(),
+            sysfs_path: self.sysfs_path.clone(),
+            properties: self.properties.clone(),
+        }
+    }
+    fn display_name(&self) -> String {
+        sanitize_terminal(&self.as_device().display_name(), 96)
+    }
+    fn display_id(&self) -> String {
+        sanitize_terminal(&self.as_device().display_id(), 256)
+    }
+    fn display_location(&self) -> String {
+        sanitize_terminal(
+            &crabby_devmgr::bundle::redacted_display_field(&self.as_device(), &self.location),
+            256,
+        )
+    }
     fn of(d: &Device) -> Self {
         Self {
             id: d.id.clone(),
@@ -404,13 +433,68 @@ impl DeviceSnapshot {
     }
 }
 
-#[derive(Clone, Debug)]
+/// Manual Debug: a derived impl printed the raw id (win serial),
+/// name, location and every property value into logs/panics.
+impl std::fmt::Debug for DeviceSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let dev = self.as_device();
+        f.debug_struct("DeviceSnapshot")
+            .field("id", &dev.display_id())
+            .field("name", &dev.display_name())
+            .field(
+                "location",
+                &crabby_devmgr::bundle::redacted_display_field(&dev, &self.location),
+            )
+            .field(
+                "bus",
+                &crabby_devmgr::bundle::redacted_display_field(&dev, &self.bus),
+            )
+            .field("status", &self.status)
+            .field(
+                "driver",
+                &self.driver.as_ref().map(|_| dev.display_driver()),
+            )
+            .field("category", &self.category)
+            .field(
+                "manufacturer",
+                &self
+                    .manufacturer
+                    .as_ref()
+                    .map(|m| crabby_devmgr::bundle::redacted_display_field(&dev, m)),
+            )
+            .field(
+                "sysfs_path",
+                &self.sysfs_path.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "properties",
+                &format_args!("[{} rows redacted]", self.properties.len()),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 struct ConfirmState {
     action: Action,
     snapshot: DeviceSnapshot,
     global: bool,
     opened_at: Instant,
     deadline: Instant,
+}
+
+/// Manual Debug for the same reason as DeviceSnapshot: the
+/// snapshot inside must never print raw identity.
+impl std::fmt::Debug for ConfirmState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfirmState")
+            .field("action", &self.action)
+            .field("snapshot", &self.snapshot)
+            .field("global", &self.global)
+            .field("opened_at", &self.opened_at)
+            .field("deadline", &self.deadline)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -498,6 +582,66 @@ fn undo_decision(
     }
 }
 
+/// Whether undo must arm-and-confirm first. The library flag
+/// covers inverses that `needs_confirmation` (Disable/Enable),
+/// but undoing an Uninstall performs a Rescan, whose
+/// confirmation is contextual (it reverses a recorded Admin
+/// uninstall) and the library flag misses it -- Ctrl+Z executed
+/// it sight-unseen. A Rescan inverse, or a recorded uninstall
+/// with an unknown mirror target, always confirms.
+fn undo_confirmation_required(
+    inverse: Option<Action>,
+    library_flag: bool,
+    rescan_reverses_uninstall: bool,
+) -> bool {
+    library_flag
+        || inverse == Some(Action::Rescan)
+        || (inverse.is_none() && rescan_reverses_uninstall)
+}
+
+/// Admin preflight for undo: reversing a recorded uninstall
+/// (inverse Rescan) needs Admin, checked before arming so an
+/// operator is refused outright, not armed then denied.
+fn undo_admin_block(inverse: Option<Action>, permission: Permission) -> Option<String> {
+    (inverse == Some(Action::Rescan) && permission < Permission::Admin).then(|| {
+        "Undo would rescan to reverse a recorded uninstall and needs administrator permission."
+            .to_string()
+    })
+}
+
+/// Duplicate-id preflight: selection/execution address devices
+/// by id, so with two records sharing an id an action could hit
+/// the record the user did not pick. Refuse before any dialog.
+fn duplicate_id_block(devices: &[Device], id: &str) -> Option<String> {
+    (devices.iter().filter(|d| d.id == id).count() > 1).then(|| {
+        "Multiple devices share this device ID; refusing to act on an ambiguous record.".to_string()
+    })
+}
+
+/// Primary-only chord: exactly one of Ctrl/Meta and no Shift/
+/// Alt, so Ctrl+Shift+Z (redo), Ctrl+Alt+P etc. never trigger
+/// the plain Ctrl+Z / Ctrl+P actions.
+fn primary_only(m: Modifiers) -> bool {
+    (m.ctrl ^ m.meta) && !m.shift && !m.alt
+}
+
+/// Scroll clamped to the last full page (0 when everything fits).
+fn clamped_scroll(scroll: usize, len: usize, page: usize) -> usize {
+    scroll.min(len.saturating_sub(page.max(1)))
+}
+
+/// Row index for a click `offset` px into a row stack with the
+/// given pitch, or None in the inter-row gap (rows are drawn
+/// `drawn_h` tall, shorter than the pitch): gap clicks must not
+/// select the row above/below.
+fn row_at(offset: f32, pitch: f32, drawn_h: f32) -> Option<usize> {
+    if offset < 0.0 || pitch <= 0.0 {
+        return None;
+    }
+    let idx = (offset / pitch).floor();
+    (offset - idx * pitch < drawn_h).then_some(idx as usize)
+}
+
 /// Mirror sync for a direct Rescan: the library consumes the
 /// newest recorded-uninstall undo record when a rescan reverses
 /// it, so the mirrored target stack must drop that entry too --
@@ -540,8 +684,7 @@ fn reconciled_selection(
         Some(id) if visible_ids.iter().any(|v| v == id) => Some(id.to_string()),
         _ => visible_ids.first().cloned(),
     };
-    let max_scroll = visible_ids.len().saturating_sub(page.max(1));
-    (sel, scroll.min(max_scroll))
+    (sel, clamped_scroll(scroll, visible_ids.len(), page))
 }
 
 /// Why `action` cannot run on `dev` right now, checked *before* any
@@ -1310,6 +1453,7 @@ impl App {
             .and_then(|id| vis.iter().position(|d| &d.id == id))
             .unwrap_or(0) as i32;
         let next = (cur + delta).clamp(0, vis.len() as i32 - 1) as usize;
+        let vis_len = vis.len();
         self.selected = Some(vis[next].id.clone());
         self.confirm = None;
         self.disarm_undo();
@@ -1318,6 +1462,7 @@ impl App {
         } else if next >= self.scroll + page {
             self.scroll = next + 1 - page;
         }
+        self.scroll = clamped_scroll(self.scroll, vis_len, page);
     }
     /// Typed search input, capped: over-cap input is refused whole
     /// with a status explanation, never silently truncated.
@@ -1425,6 +1570,10 @@ impl App {
             self.set_status("Select a device first".into());
             return;
         };
+        if let Some(reason) = duplicate_id_block(self.mgr.devices(), &dev.id) {
+            self.set_status(reason);
+            return;
+        }
         if let Some(reason) = action_block_reason(&dev, action, self.permission) {
             self.set_status(reason);
             return;
@@ -1495,9 +1644,10 @@ impl App {
         }
         let current = self.mgr.get_device(&state.snapshot.id).cloned();
         let blocked = !state.global
-            && current
-                .as_ref()
-                .is_some_and(|d| action_block_reason(d, state.action, self.permission).is_some());
+            && (duplicate_id_block(self.mgr.devices(), &state.snapshot.id).is_some()
+                || current.as_ref().is_some_and(|d| {
+                    action_block_reason(d, state.action, self.permission).is_some()
+                }));
         match confirm_decision(&state, now, w, h, current.as_ref(), blocked) {
             ConfirmDecision::Execute => {
                 self.confirm = None;
@@ -1530,9 +1680,12 @@ impl App {
             }
             ConfirmDecision::CancelBlocked => {
                 self.confirm = None;
-                let reason = current
-                    .as_ref()
-                    .and_then(|d| action_block_reason(d, state.action, self.permission))
+                let reason = duplicate_id_block(self.mgr.devices(), &state.snapshot.id)
+                    .or_else(|| {
+                        current
+                            .as_ref()
+                            .and_then(|d| action_block_reason(d, state.action, self.permission))
+                    })
                     .unwrap_or_else(|| "action is no longer available".into());
                 self.set_status(format!("Cancelled: {reason}"));
             }
@@ -1546,6 +1699,12 @@ impl App {
         // An intervening action pushes a new undo record; a stale
         // armed confirmation must not confirm it sight-unseen.
         self.disarm_undo();
+        if let Some(id) = &device_id {
+            if let Some(reason) = duplicate_id_block(self.mgr.devices(), id) {
+                self.set_status(reason);
+                return;
+            }
+        }
         // Display identity only (the library owns execution):
         // store the redacted id, never the raw win serial, for
         // the undo-arm status line.
@@ -1604,12 +1763,24 @@ impl App {
                 .map(|d| d.display_name())
                 .unwrap_or_else(|| "the last changed device".into()),
         });
+        // Admin preflight before arming: an operator undoing a
+        // recorded uninstall is refused, never armed-then-denied,
+        // and the library record is not consumed.
+        if let Some(reason) = undo_admin_block(target.inverse, self.permission) {
+            self.undo_arm = None;
+            self.set_status(reason);
+            return;
+        }
         let now = Instant::now();
         match undo_decision(
             self.undo_arm.as_ref(),
             &target,
             now,
-            self.mgr.undo_needs_confirmation(),
+            undo_confirmation_required(
+                target.inverse,
+                self.mgr.undo_needs_confirmation(),
+                self.mgr.rescan_needs_confirmation(),
+            ),
         ) {
             UndoDecision::Arm | UndoDecision::Rearm => {
                 let expired = self.undo_arm.is_some();
@@ -2588,13 +2759,21 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         return;
     }
     let page = page_size(l);
+    // Clamp at draw: a resize/filter change can leave scroll
+    // past the last full page, drawing a blank tail.
+    let scroll = clamped_scroll(app.scroll, visible_idx.len(), page);
+    let selected_count = app
+        .selected
+        .as_deref()
+        .map(|sel| app.mgr.devices().iter().filter(|d| d.id == sel).count())
+        .unwrap_or(0);
     p.push_clip(Rect::new(
         l.list.x() + 1.0,
         l.list.y() + LIST_HEAD_H,
         l.list.width() - 2.0,
         l.list.height() - LIST_HEAD_H - 4.0,
     ));
-    for (i, &idx) in visible_idx.iter().skip(app.scroll).take(page).enumerate() {
+    for (i, &idx) in visible_idx.iter().skip(scroll).take(page).enumerate() {
         let Some(dev) = app.mgr.devices().get(idx) else {
             continue;
         };
@@ -2604,7 +2783,8 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             l.list.width() - space_token(16.0),
             row_h() - 6.0,
         );
-        let selected = app.selected.as_deref() == Some(dev.id.as_str());
+        // Duplicate ids: neither row is "the" selected device.
+        let selected = app.selected.as_deref() == Some(dev.id.as_str()) && selected_count == 1;
         if selected {
             p.rounded_rect(r, radius_token(12.0), tk.accent_soft);
             p.border(
@@ -2640,17 +2820,31 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let name_max = (r.width() - space_token(64.0) - pill_w - space_token(18.0)).max(40.0);
         text.draw(
             p,
-            &text.fit(&dev.name, type_token(14.0), name_max),
+            &text.fit(
+                &sanitize_terminal(&dev.display_name(), 96),
+                type_token(14.0),
+                name_max,
+            ),
             r.x() + space_token(58.0),
             r.y() + 22.0,
             type_token(14.0),
             tk.ink_primary,
         );
+        // Redacted display fields only: manufacturer/location
+        // can quote the serial/MAC the id redaction masks.
+        let field =
+            |v: &str| sanitize_terminal(&crabby_devmgr::bundle::redacted_display_field(dev, v), 96);
         let sub = match (&dev.manufacturer, &dev.driver) {
-            (Some(m), Some(d)) => format!("{m}  ·  driver {d}"),
-            (Some(m), None) => format!("{m}  ·  {}", dev.location),
-            (None, Some(d)) => format!("driver {d}  ·  {}", dev.location),
-            (None, None) => dev.location.clone(),
+            (Some(m), Some(_)) => format!("{}  \u{b7}  driver {}", field(m), dev.display_driver()),
+            (Some(m), None) => format!("{}  \u{b7}  {}", field(m), field(&dev.location)),
+            (None, Some(_)) => {
+                format!(
+                    "driver {}  \u{b7}  {}",
+                    dev.display_driver(),
+                    field(&dev.location)
+                )
+            }
+            (None, None) => field(&dev.location),
         };
         text.draw(
             p,
@@ -2680,7 +2874,7 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p.rounded_rect(track, 2.0, tk.track);
         let thumb_h = (track.height() * page as f32 / visible_idx.len() as f32).max(28.0);
         let max_scroll = visible_idx.len() - page;
-        let frac = app.scroll.min(max_scroll) as f32 / max_scroll as f32;
+        let frac = scroll.min(max_scroll) as f32 / max_scroll as f32;
         p.rounded_rect(
             Rect::new(
                 track.x(),
@@ -2729,7 +2923,12 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         tk.accent,
     );
     category_icon(p, Some(dev.category), chip.center(), tk.on_accent);
-    let name_lines = text.wrap(&dev.name, type_token(16.0), inner_w - space_token(58.0), 2);
+    let name_lines = text.wrap(
+        &sanitize_terminal(&dev.display_name(), 128),
+        type_token(16.0),
+        inner_w - space_token(58.0),
+        2,
+    );
     for (i, line) in name_lines.iter().enumerate() {
         text.draw(
             p,
@@ -2766,17 +2965,45 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         tk.ink_muted,
     );
 
-    // Borrowed rows: cloning every property per frame was pure
-    // churn for the handful of rows that fit the pane.
-    let manufacturer = dev.manufacturer.as_deref().unwrap_or("—");
-    let driver = dev.driver.as_deref().unwrap_or("None bound");
-    let mut rows: Vec<(&str, &str)> = vec![
-        ("Manufacturer", manufacturer),
-        ("Driver", driver),
-        ("Location", dev.location.as_str()),
-        ("Device ID", dev.id.as_str()),
+    // Redacted rows only: display_* for name/id/driver, bundle's
+    // redact-before-cap helper for manufacturer/location/keys,
+    // and sensitive property values masked whole. Property scan
+    // is bounded; the remainder is counted, not cloned per frame.
+    let field =
+        |v: &str| sanitize_terminal(&crabby_devmgr::bundle::redacted_display_field(dev, v), 256);
+    let mut rows: Vec<(String, String)> = vec![
+        (
+            "Manufacturer".into(),
+            dev.manufacturer
+                .as_deref()
+                .map(&field)
+                .unwrap_or_else(|| "\u{2014}".into()),
+        ),
+        (
+            "Driver".into(),
+            if dev.driver.is_some() {
+                sanitize_terminal(&dev.display_driver(), 256)
+            } else {
+                "None bound".into()
+            },
+        ),
+        ("Location".into(), field(&dev.location)),
+        (
+            "Device ID".into(),
+            sanitize_terminal(&dev.display_id(), 256),
+        ),
     ];
-    rows.extend(dev.properties.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let total_rows = rows.len() + dev.properties.len();
+    rows.extend(dev.properties.iter().take(64).map(|(k, v)| {
+        (
+            field(k),
+            if is_sensitive_property(k) {
+                "[redacted]".to_string()
+            } else {
+                field(v)
+            },
+        )
+    }));
     let rows_top = cat_y + 44.0;
     let diag_h = 124.0;
     let diag_top = l.update_btn.y() - space_token(38.0) - diag_h;
@@ -2820,10 +3047,10 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             tk.border.with_alpha(border_alpha::SOFT),
         );
     }
-    if shown_rows < rows.len() {
+    if shown_rows < total_rows {
         text.draw(
             p,
-            &format!("+{} more properties not shown", rows.len() - shown_rows),
+            &format!("+{} more properties not shown", total_rows - shown_rows),
             x,
             rows_bottom,
             type_token(12.5),
@@ -2864,7 +3091,10 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         &text.fit(
-            &diag.headline,
+            &sanitize_terminal(
+                &crabby_devmgr::bundle::redacted_display_field(dev, &diag.headline),
+                256,
+            ),
             type_token(14.0),
             inner_w - space_token(28.0),
         ),
@@ -2875,7 +3105,10 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     let mut dy = diag_top + 60.0;
     for line in text.wrap(
-        &diag.detail,
+        &sanitize_terminal(
+            &crabby_devmgr::bundle::redacted_display_field(dev, &diag.detail),
+            256,
+        ),
         type_token(12.0),
         inner_w - space_token(28.0),
         2,
@@ -2893,7 +3126,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         &text.fit(
-            &diag.driver_update.summary,
+            &sanitize_terminal(&diag.driver_update.summary, 256),
             type_token(11.5),
             inner_w - space_token(28.0),
         ),
@@ -2909,7 +3142,10 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     } else {
         Action::Disable
     };
-    let toggle_block = action_block_reason(dev, toggle, app.permission);
+    let dup_block = duplicate_id_block(app.mgr.devices(), &dev.id);
+    let toggle_block = dup_block
+        .clone()
+        .or_else(|| action_block_reason(dev, toggle, app.permission));
     draw_button(
         app,
         text,
@@ -2923,7 +3159,8 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         }),
         toggle_block.is_none(),
     );
-    let uninstall_block = action_block_reason(dev, Action::Uninstall, app.permission);
+    let uninstall_block =
+        dup_block.or_else(|| action_block_reason(dev, Action::Uninstall, app.permission));
     let ub = l.uninstall_btn;
     let urad = (ub.height() / 2.0).min(20.0);
     p.rounded_rect(
@@ -3116,7 +3353,7 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, state: 
     // Identity comes from the snapshot the confirmation was issued
     // for, sanitized: the dialog must name the exact device (name,
     // id and location), not whatever the list now shows.
-    let dev_name = sanitize_terminal(&state.snapshot.name, 96);
+    let dev_name = state.snapshot.display_name();
     text.draw(
         p,
         &format!("{}?", action.label()),
@@ -3148,9 +3385,9 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, state: 
             tk.ink_muted,
         );
     }
-    // Identity lines wrap (never fit-truncate the distinguishing
-    // serial suffix out of view).
-    let id_line = format!("ID: {}", sanitize_terminal(&state.snapshot.id, 256));
+    // Identity lines wrap the redacted display id/location
+    // (never the raw serial, never fit-truncated).
+    let id_line = format!("ID: {}", state.snapshot.display_id());
     for (i, line) in text
         .wrap(&id_line, type_token(12.5), d.width() - space_token(48.0), 2)
         .iter()
@@ -3165,10 +3402,7 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, state: 
             tk.ink_muted,
         );
     }
-    let loc_line = format!(
-        "Location: {}",
-        sanitize_terminal(&state.snapshot.location, 256)
-    );
+    let loc_line = format!("Location: {}", state.snapshot.display_location());
     for (i, line) in text
         .wrap(
             &loc_line,
@@ -3296,16 +3530,23 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 .iter()
                 .map(|(c, _)| Some(*c)),
         );
-        let idx = ((y - l.sidebar.y() - 42.0) / cat_row_h()).floor();
-        // Only rows actually drawn are clickable.
-        let row_bottom = l.sidebar.y() + 42.0 + (idx + 1.0) * cat_row_h() - 4.0;
-        if idx >= 0.0 && row_bottom <= l.sidebar.bottom() - space_token(8.0) {
-            if let Some(cat) = cats.get(idx as usize) {
-                if app.category != *cat {
-                    app.category = *cat;
-                    app.scroll = 0;
-                    app.reconcile_selection();
-                    app.save_prefs();
+        // Only the drawn row rect is clickable: x margins and
+        // the 4px inter-row gap select nothing.
+        let in_x =
+            x >= l.sidebar.x() + space_token(8.0) && x < l.sidebar.right() - space_token(8.0);
+        let idx = in_x
+            .then(|| row_at(y - l.sidebar.y() - 42.0, cat_row_h(), cat_row_h() - 4.0))
+            .flatten();
+        if let Some(idx) = idx {
+            let row_bottom = l.sidebar.y() + 42.0 + (idx as f32 + 1.0) * cat_row_h() - 4.0;
+            if row_bottom <= l.sidebar.bottom() - space_token(8.0) {
+                if let Some(cat) = cats.get(idx) {
+                    if app.category != *cat {
+                        app.category = *cat;
+                        app.scroll = 0;
+                        app.reconcile_selection();
+                        app.save_prefs();
+                    }
                 }
             }
         }
@@ -3335,12 +3576,27 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
     // Device list (cached visible indices, same rows as drawn).
     if l.list.contains(pt) {
-        let row = ((y - l.list.y() - LIST_HEAD_H - 4.0) / row_h()).floor();
-        if row < 0.0 || row as usize >= page_size(&l) {
+        // Drawn row rect only: x margins/scrollbar and the 6px
+        // inter-row gap select nothing; scroll clamped exactly
+        // as draw clamps it, so hit rows match drawn rows.
+        let in_x = x >= l.list.x() + space_token(8.0) && x < l.list.right() - space_token(8.0);
+        let Some(row) = in_x
+            .then(|| row_at(y - l.list.y() - LIST_HEAD_H - 4.0, row_h(), row_h() - 6.0))
+            .flatten()
+        else {
+            return;
+        };
+        if row >= page_size(&l) {
             return;
         }
         app.ensure_cache();
-        let idx = app.scroll + row as usize;
+        let scroll = clamped_scroll(
+            app.scroll,
+            app.cache.borrow().visible_idx.len(),
+            page_size(&l),
+        );
+        app.scroll = scroll;
+        let idx = scroll + row;
         let dev_idx = app.cache.borrow().visible_idx.get(idx).copied();
         if let Some(dev) = dev_idx.and_then(|i| app.mgr.devices().get(i)) {
             app.selected = Some(dev.id.clone());
@@ -3664,9 +3920,9 @@ fn main() {
                     app.disarm_undo();
                     let page = page_size(&layout_content(w as f32, h as f32));
                     let n = app.visible().len();
-                    let max_scroll = n.saturating_sub(page);
                     let step = (delta_y * 3.0).round() as i32;
-                    app.scroll = (app.scroll as i32 + step).clamp(0, max_scroll as i32) as usize;
+                    app.scroll =
+                        clamped_scroll((app.scroll as i32 + step).max(0) as usize, n, page);
                 }
             }
             Some(Event::Text(s)) => {
@@ -3697,13 +3953,16 @@ fn main() {
                         }
                         _ => dirty = false,
                     }
-                } else if matches!(key, Key::Char('z')) && modifiers.primary() {
+                } else if matches!(key, Key::Char('z')) && primary_only(modifiers) {
                     app.undo();
                 } else {
                     // Any other key is intervening for an armed undo.
                     app.disarm_undo();
+                    // Plain keys act only without Ctrl/Alt/Meta:
+                    // Ctrl+Down/F5/Escape must not move/refresh/clear.
+                    let plain = !modifiers.ctrl && !modifiers.alt && !modifiers.meta;
                     match key {
-                        Key::Escape => {
+                        Key::Escape if plain => {
                             let had_category = app.category.is_some();
                             app.query.clear();
                             app.category = None;
@@ -3713,23 +3972,23 @@ fn main() {
                                 app.save_prefs();
                             }
                         }
-                        Key::Backspace => app.search_backspace(),
-                        Key::Down => app.move_selection(1, page),
-                        Key::Up => app.move_selection(-1, page),
-                        Key::PageDown => app.move_selection(page as i32, page),
-                        Key::PageUp => app.move_selection(-(page as i32), page),
-                        Key::Home => {
+                        Key::Backspace if plain => app.search_backspace(),
+                        Key::Down if plain => app.move_selection(1, page),
+                        Key::Up if plain => app.move_selection(-1, page),
+                        Key::PageDown if plain => app.move_selection(page as i32, page),
+                        Key::PageUp if plain => app.move_selection(-(page as i32), page),
+                        Key::Home if plain => {
                             app.scroll = 0;
                             app.move_selection(-(app.visible().len() as i32), page);
                         }
-                        Key::End => {
+                        Key::End if plain => {
                             let n = app.visible().len();
                             app.move_selection(n as i32, page);
                         }
-                        Key::F(5) => app.refresh(),
-                        Key::Char('r') if modifiers.primary() => app.refresh(),
-                        Key::Char('p') if modifiers.primary() => app.toggle_problems(),
-                        Key::Char('e') if modifiers.primary() => app.export_inventory(),
+                        Key::F(5) if plain => app.refresh(),
+                        Key::Char('r') if primary_only(modifiers) => app.refresh(),
+                        Key::Char('p') if primary_only(modifiers) => app.toggle_problems(),
+                        Key::Char('e') if primary_only(modifiers) => app.export_inventory(),
                         _ => dirty = false,
                     }
                 }
@@ -4841,5 +5100,140 @@ mod depth_audit_tests {
         assert_eq!(a, "aaaaaaaaaa");
         assert_eq!(b, "bbbbbbbbbb");
         assert_eq!(text.fit("aaaaaaaaaa", 10.0, 10_000.0), a);
+    }
+}
+
+#[cfg(test)]
+mod reapply_tests {
+    use super::*;
+
+    fn dev(id: &str) -> Device {
+        Device {
+            id: id.into(),
+            name: "NIC SECRET-SERIAL-1234".into(),
+            category: Category::Network,
+            status: Status::Working,
+            manufacturer: Some("Acme SECRET-SERIAL-1234".into()),
+            driver: Some("drv".into()),
+            bus: "pci".into(),
+            location: "slot SECRET-SERIAL-1234".into(),
+            sysfs_path: Some("/sys/SECRET-SERIAL-1234".into()),
+            properties: vec![
+                ("Serial".into(), "SECRET-SERIAL-1234".into()),
+                ("MAC address".into(), "AA:BB:CC:DD:EE:FF".into()),
+            ],
+        }
+    }
+
+    #[test]
+    fn undo_rescan_inverse_arms_and_needs_admin() {
+        // Library flag misses the Rescan inverse; ours must not.
+        assert!(undo_confirmation_required(
+            Some(Action::Rescan),
+            false,
+            true
+        ));
+        assert!(undo_confirmation_required(None, false, true));
+        assert!(undo_confirmation_required(
+            Some(Action::Disable),
+            true,
+            false
+        ));
+        assert!(!undo_confirmation_required(
+            Some(Action::Enable),
+            false,
+            false
+        ));
+        // Arm, then execute only on the second press.
+        let target = UndoTarget {
+            id: Some("pci:1".into()),
+            name: "NIC".into(),
+            inverse: Some(Action::Rescan),
+        };
+        let now = Instant::now();
+        let needs = undo_confirmation_required(target.inverse, false, true);
+        assert_eq!(undo_decision(None, &target, now, needs), UndoDecision::Arm);
+        let arm = UndoArm {
+            target: target.clone(),
+            deadline: now + UNDO_ARM_TTL,
+        };
+        assert_eq!(
+            undo_decision(Some(&arm), &target, now, needs),
+            UndoDecision::Execute
+        );
+        // Admin preflight: operator refused, admin allowed,
+        // non-Rescan inverses unaffected.
+        assert!(undo_admin_block(Some(Action::Rescan), Permission::Operator).is_some());
+        assert!(undo_admin_block(Some(Action::Rescan), Permission::Admin).is_none());
+        assert!(undo_admin_block(Some(Action::Enable), Permission::Operator).is_none());
+        assert!(undo_admin_block(None, Permission::Operator).is_none());
+    }
+
+    #[test]
+    fn primary_only_chords_reject_extra_modifiers() {
+        let m = |shift, ctrl, alt, meta| Modifiers {
+            shift,
+            ctrl,
+            alt,
+            meta,
+        };
+        assert!(primary_only(m(false, true, false, false)));
+        assert!(primary_only(m(false, false, false, true)));
+        assert!(!primary_only(m(true, true, false, false))); // Ctrl+Shift+Z = redo
+        assert!(!primary_only(m(false, true, true, false)));
+        assert!(!primary_only(m(false, true, false, true)));
+        assert!(!primary_only(m(false, false, false, false)));
+        assert!(!primary_only(m(true, false, false, false)));
+    }
+
+    #[test]
+    fn snapshot_and_confirm_debug_and_display_are_redacted() {
+        let snap = DeviceSnapshot::of(&dev("win:USB\\VID_1\\SECRET-SERIAL-1234"));
+        for text in [
+            format!("{snap:?}"),
+            snap.display_name(),
+            snap.display_id(),
+            snap.display_location(),
+        ] {
+            assert!(!text.contains("SECRET-SERIAL-1234"), "{text}");
+            assert!(!text.contains("AA:BB"), "{text}");
+        }
+        let state = ConfirmState {
+            action: Action::Uninstall,
+            snapshot: snap,
+            global: false,
+            opened_at: Instant::now(),
+            deadline: Instant::now() + CONFIRM_TTL,
+        };
+        let text = format!("{state:?}");
+        assert!(!text.contains("SECRET-SERIAL-1234"), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+    }
+
+    #[test]
+    fn duplicate_id_preflight_blocks_only_duplicates() {
+        let devices = vec![dev("pci:1"), dev("pci:1"), dev("pci:2")];
+        assert!(duplicate_id_block(&devices, "pci:1").is_some());
+        assert!(duplicate_id_block(&devices, "pci:2").is_none());
+        assert!(duplicate_id_block(&devices, "pci:9").is_none());
+        assert!(duplicate_id_block(&[], "pci:1").is_none());
+    }
+
+    #[test]
+    fn scroll_clamp_and_hit_gaps() {
+        assert_eq!(clamped_scroll(99, 20, 10), 10);
+        assert_eq!(clamped_scroll(3, 20, 10), 3);
+        assert_eq!(clamped_scroll(5, 8, 10), 0);
+        assert_eq!(clamped_scroll(5, 0, 10), 0);
+        // List rows: pitch 56, drawn 50, 6px gap selects nothing.
+        assert_eq!(row_at(0.0, 56.0, 50.0), Some(0));
+        assert_eq!(row_at(49.9, 56.0, 50.0), Some(0));
+        assert_eq!(row_at(50.0, 56.0, 50.0), None);
+        assert_eq!(row_at(55.9, 56.0, 50.0), None);
+        assert_eq!(row_at(56.0, 56.0, 50.0), Some(1));
+        assert_eq!(row_at(-1.0, 56.0, 50.0), None);
+        // Sidebar rows: 4px gap likewise.
+        assert_eq!(row_at(40.0, 44.0, 40.0), None);
+        assert_eq!(row_at(44.0, 44.0, 40.0), Some(1));
     }
 }
