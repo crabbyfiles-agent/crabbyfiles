@@ -126,6 +126,7 @@ pub mod dsp;
 pub mod flac;
 pub mod h264;
 pub mod h264_recon;
+pub mod heif_extract;
 #[cfg(test)]
 mod hostile_tests;
 pub mod i18n;
