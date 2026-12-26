@@ -33,7 +33,7 @@ use crabby_suite_ui::{
     app_palette, app_palette_with_accent, load_shared_accent, scrim_alpha, shadow_alpha,
     wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, SuiteA11y,
 };
-use crabby_suite_ui::{elevation, hover_fill, radius_token, HoverFades};
+use crabby_suite_ui::{elevation, hover_fill, icon_token, radius_token, HoverFades};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -1510,9 +1510,9 @@ fn icon_status(kind: ThemeKind, p: &mut Painter, cx: f32, cy: f32, s: Status) {
     match s {
         Status::Protected => {
             p.circle(Point::new(cx, cy), 11.0, c);
-            icon_check(p, cx, cy, 8.0, Color::WHITE);
+            icon_check(p, cx, cy, icon_token(8.0), Color::WHITE);
         }
-        Status::Attention => icon_warn(p, cx, cy, 12.0, c),
+        Status::Attention => icon_warn(p, cx, cy, icon_token(12.0), c),
         Status::AtRisk => {
             p.circle(Point::new(cx, cy), 11.0, c);
             p.line(
@@ -1677,7 +1677,7 @@ fn icon_category(p: &mut Painter, cat: Category, cx: f32, cy: f32, color: Color)
             );
         }
         Category::MalwareScan => {
-            icon_shield(p, cx, cy, 13.0, color);
+            icon_shield(p, cx, cy, icon_token(13.0), color);
             p.circle_border(Point::new(cx + 1.0, cy - 1.0), 4.5, 2.2, Color::WHITE);
             p.line(
                 Point::new(cx + 4.5, cy + 2.5),
@@ -1690,7 +1690,7 @@ fn icon_category(p: &mut Painter, cat: Category, cx: f32, cy: f32, color: Color)
 }
 fn icon_nav(p: &mut Painter, page: Page, cx: f32, cy: f32, color: Color) {
     match page {
-        Page::Overview => icon_shield(p, cx, cy, 11.0, color),
+        Page::Overview => icon_shield(p, cx, cy, icon_token(11.0), color),
         Page::Scan => icon_category(p, Category::MalwareScan, cx, cy, color),
         Page::Privacy => icon_category(p, Category::DiskEncryption, cx, cy, color),
         Page::Agent => icon_category(p, Category::AgentApi, cx, cy, color),
@@ -2154,7 +2154,7 @@ fn draw_clipped(
     // Deep navy sidebar in every theme (shared sidebar token):
     // small 18px crab mark, no tile, coral-active nav.
     p.rounded_rect_gradient(l.sidebar, 0.0, pal.chrome, pal.chrome_bottom);
-    suite::crab_mark(&mut p, Point::new(34.0, 36.0), 9.0, accent_fill);
+    suite::crab_mark(&mut p, Point::new(34.0, 36.0), icon_token(9.0), accent_fill);
     text.draw(
         &mut p,
         tr(app.locale, "title"),
@@ -2391,7 +2391,13 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let accent_fill = pal.accent;
     let card = Rect::new(l.content.center().x - 300.0, 220.0, 600.0, 220.0);
     panel(app, p, card, radius_token(18.0));
-    icon_shield(p, card.center().x, card.y() + 58.0, 26.0, accent_fill);
+    icon_shield(
+        p,
+        card.center().x,
+        card.y() + 58.0,
+        icon_token(26.0),
+        accent_fill,
+    );
     let (title, body) = match app.ui_state {
         UiState::Empty => (
             "Nothing to show yet",
@@ -3732,10 +3738,16 @@ fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         p,
         d.x() + 44.0,
         d.y() + 44.0,
-        17.0,
+        icon_token(17.0),
         app_palette_with_accent(t.kind, app.accent).accent,
     );
-    icon_check(p, d.x() + 44.0, d.y() + 44.0, 10.0, Color::WHITE);
+    icon_check(
+        p,
+        d.x() + 44.0,
+        d.y() + 44.0,
+        icon_token(10.0),
+        Color::WHITE,
+    );
     let title = tr(
         app.locale,
         match form.mode() {
@@ -3871,10 +3883,16 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         p,
         d.x() + 44.0,
         d.y() + 44.0,
-        17.0,
+        icon_token(17.0),
         app_palette_with_accent(t.kind, app.accent).accent,
     );
-    icon_check(p, d.x() + 44.0, d.y() + 44.0, 10.0, Color::WHITE);
+    icon_check(
+        p,
+        d.x() + 44.0,
+        d.y() + 44.0,
+        icon_token(10.0),
+        Color::WHITE,
+    );
     let unlocked = form.is_unlocked();
     let title = if unlocked {
         tr(app.locale, "vault.unlocked")
@@ -4253,10 +4271,16 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         p,
         d.x() + 44.0,
         d.y() + 44.0,
-        17.0,
+        icon_token(17.0),
         app_palette_with_accent(t.kind, app.accent).accent,
     );
-    icon_check(p, d.x() + 44.0, d.y() + 44.0, 10.0, Color::WHITE);
+    icon_check(
+        p,
+        d.x() + 44.0,
+        d.y() + 44.0,
+        icon_token(10.0),
+        Color::WHITE,
+    );
     text.draw(
         p,
         &text.fit(&title, 19.0, d.width() - 110.0),
@@ -5888,5 +5912,30 @@ mod elevation_token_tests {
             assert_eq!(level.blur, blur);
             assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
         }
+    }
+}
+
+#[cfg(test)]
+mod icon_token_tests {
+    #[test]
+    fn icon_token_preserves_nominal_sizes_and_scales() {
+        // Shared icon.* tokens pin the exact nominal sizes
+        // this app drew before adoption; pixel-identical at
+        // default density, icon slider scales token+offset.
+        let at = |icon_scale_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                icon_scale_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 17.0, 26.0] {
+            assert_eq!(crabby_suite_ui::icon_token_with(at(100), nominal), nominal);
+            assert_eq!(
+                crabby_suite_ui::icon_token_with(at(200), nominal),
+                nominal * 2.0
+            );
+        }
+        assert_eq!(crabby_suite_ui::icon_token_with(at(100), f32::NAN), 0.0);
     }
 }

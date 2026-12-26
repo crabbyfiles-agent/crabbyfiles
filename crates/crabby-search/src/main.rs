@@ -50,7 +50,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    elevation, hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, wash_alpha,
+    HoverFades,
 };
 
 use std::path::PathBuf;
@@ -1355,7 +1356,7 @@ fn draw_sidebar(
     // Deep navy sidebar in every theme (shared chrome tokens):
     // small 18px crab mark, no tile, coral-active categories.
     p.rounded_rect_gradient(sidebar, 0.0, app_pal.chrome, app_pal.chrome_bottom);
-    chrome::crab_mark(p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
+    chrome::crab_mark(p, Point::new(34.0, 36.0), icon_token(9.0), accent_fill(app));
     text.draw(p, "Search", 54.0, 42.0, 17.0, Color::WHITE);
     text.draw(
         p,
@@ -1561,7 +1562,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     chrome::crab_mark(
         p,
         Point::new(card.center().x, card.y() + 52.0),
-        13.0,
+        icon_token(13.0),
         accent_fill(app),
     );
     let (title, body) = match app.ui_state {
@@ -1932,7 +1933,7 @@ fn draw_list(
             );
         }
         let disc = Point::new(x + 52.0, cy + 26.0);
-        item_icon(text, p, item, disc, 34.0, pal, selected);
+        item_icon(text, p, item, disc, icon_token(34.0), pal, selected);
         // Title with matched-letter highlighting.
         let title = text.fit(&item.title, 15.5, w - 300.0);
         draw_highlighted(
@@ -2078,7 +2079,7 @@ fn draw_preview(
     let item = &scored.item;
     // Header: icon disc + heading + chips.
     let disc = Point::new(x + 42.0, y + 44.0);
-    item_icon(text, p, item, disc, 48.0, pal, false);
+    item_icon(text, p, item, disc, icon_token(48.0), pal, false);
     let heading = text.fit(&item.preview.heading, 19.0, w - 110.0);
     text.draw_bold(p, &heading, x + 80.0, y + 42.0, 19.0, pal.ink);
     text.draw(
@@ -4202,5 +4203,30 @@ mod elevation_token_tests {
             assert_eq!(level.blur, blur);
             assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
         }
+    }
+}
+
+#[cfg(test)]
+mod icon_token_tests {
+    #[test]
+    fn icon_token_preserves_nominal_sizes_and_scales() {
+        // Shared icon.* tokens pin the exact nominal sizes
+        // this app drew before adoption; pixel-identical at
+        // default density, icon slider scales token+offset.
+        let at = |icon_scale_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                icon_scale_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [9.0, 13.0, 34.0, 48.0] {
+            assert_eq!(crabby_suite_ui::icon_token_with(at(100), nominal), nominal);
+            assert_eq!(
+                crabby_suite_ui::icon_token_with(at(200), nominal),
+                nominal * 2.0
+            );
+        }
+        assert_eq!(crabby_suite_ui::icon_token_with(at(100), f32::NAN), 0.0);
     }
 }

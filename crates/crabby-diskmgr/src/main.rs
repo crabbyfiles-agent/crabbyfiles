@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 use crabby_diskmgr::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    elevation, hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, wash_alpha,
+    HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -1057,7 +1058,12 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         ],
     );
     let hx = l.cards[0].x();
-    suite::crab_mark(&mut p, Point::new(hx + 9.0, 31.0), 9.0, tk.accent_ink);
+    suite::crab_mark(
+        &mut p,
+        Point::new(hx + 9.0, 31.0),
+        icon_token(9.0),
+        tk.accent_ink,
+    );
     text.draw(&mut p, app.l("window_title"), hx + 28.0, 30.0, 19.0, tk.ink);
     text.draw(
         &mut p,
@@ -1169,7 +1175,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p,
             r.center().x,
             r.center().y - 44.0,
-            20.0,
+            icon_token(20.0),
             tk.faint,
             tk.panel,
         );
@@ -1390,7 +1396,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p,
             r.right() - 30.0,
             r.y() + 42.0,
-            15.0,
+            icon_token(15.0),
             tk.warn,
             Color::WHITE,
         );
@@ -1498,7 +1504,14 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             );
         }
         let icon_color = if selected { app.tk().accent } else { tk.muted };
-        draw_disk_icon(p, r.x() + 26.0, r.center().y, 15.0, icon_color, tk.panel);
+        draw_disk_icon(
+            p,
+            r.x() + 26.0,
+            r.center().y,
+            icon_token(15.0),
+            icon_color,
+            tk.panel,
+        );
         let tx = r.x() + 52.0;
         let title = text.fit(&disk.display_name(), 14.0, r.right() - tx - 70.0);
         text.draw(p, &title, tx, r.y() + 22.0, 14.0, tk.ink);
@@ -2446,13 +2459,20 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
 
     let x = r.x() + 28.0;
     if destructive {
-        draw_warning_icon(p, x + 16.0, r.y() + 44.0, 17.0, tk.danger, Color::WHITE);
+        draw_warning_icon(
+            p,
+            x + 16.0,
+            r.y() + 44.0,
+            icon_token(17.0),
+            tk.danger,
+            Color::WHITE,
+        );
     } else {
         draw_disk_icon(
             p,
             x + 16.0,
             r.y() + 44.0,
-            16.0,
+            icon_token(16.0),
             app.tk().accent,
             Color::WHITE,
         );
@@ -3581,5 +3601,30 @@ mod elevation_token_tests {
             assert_eq!(level.blur, blur);
             assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
         }
+    }
+}
+
+#[cfg(test)]
+mod icon_token_tests {
+    #[test]
+    fn icon_token_preserves_nominal_sizes_and_scales() {
+        // Shared icon.* tokens pin the exact nominal sizes
+        // this app drew before adoption; pixel-identical at
+        // default density, icon slider scales token+offset.
+        let at = |icon_scale_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                icon_scale_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [9.0, 15.0, 16.0, 17.0, 20.0] {
+            assert_eq!(crabby_suite_ui::icon_token_with(at(100), nominal), nominal);
+            assert_eq!(
+                crabby_suite_ui::icon_token_with(at(200), nominal),
+                nominal * 2.0
+            );
+        }
+        assert_eq!(crabby_suite_ui::icon_token_with(at(100), f32::NAN), 0.0);
     }
 }

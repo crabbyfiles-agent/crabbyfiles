@@ -24,7 +24,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    elevation, hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, wash_alpha,
+    HoverFades,
 };
 
 use std::path::PathBuf;
@@ -1066,7 +1067,7 @@ fn draw_clipped(
 fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal: &Pal) {
     let app_pal = app_palette(app.kind);
     p.rounded_rect_gradient(sidebar, 0.0, app_pal.chrome, app_pal.chrome_bottom);
-    chrome::crab_mark(p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
+    chrome::crab_mark(p, Point::new(34.0, 36.0), icon_token(9.0), accent_fill(app));
     text.draw(p, "Launcher", 54.0, 42.0, 17.0, Color::WHITE);
     text.draw(
         p,
@@ -1307,7 +1308,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout, cy: f32) {
     chrome::crab_mark(
         p,
         Point::new(card.center().x, card.y() + 52.0),
-        13.0,
+        icon_token(13.0),
         accent_fill(app),
     );
     let (title, body) = match app.ui_state {
@@ -1382,7 +1383,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
     chrome::crab_mark(
         p,
         Point::new(card.x() + 42.0, card.y() + 44.0),
-        9.0,
+        icon_token(9.0),
         accent_fill(app),
     );
     let entry = app.selected.as_ref().and_then(|id| app.registry.get(id));
@@ -1479,7 +1480,7 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
         p,
         IconGlyph::Search,
         Point::new(field.x() + 22.0, y + 20.0),
-        9.0,
+        icon_token(9.0),
         pal.muted,
     );
     if app.query.is_empty() {
@@ -1714,7 +1715,11 @@ fn draw_tile(
         p,
         entry,
         Point::new(r.x() + r.width() / 2.0, icon_cy),
-        if r.height() >= 100.0 { 42.0 } else { 38.0 },
+        if r.height() >= 100.0 {
+            icon_token(42.0)
+        } else {
+            icon_token(38.0)
+        },
     );
     let name = text.fit(&entry.name, 12.5, r.width() - 12.0);
     let mut name_y = (icon_cy + 40.0).min(r.y() + r.height() - 12.0);
@@ -1819,7 +1824,7 @@ fn draw_row(
         p,
         entry,
         Point::new(r.x() + 24.0, r.y() + r.height() / 2.0),
-        32.0,
+        icon_token(32.0),
     );
     // Reserve room for the pin pill/button so text never slides
     // underneath it.
@@ -2251,7 +2256,12 @@ fn draw_crabby_home(
     let hero = Rect::new(x, y, w, 84.0);
     p.rounded_rect_gradient(hero, radius_token(12.0), pal.chrome, pal.chrome_bottom);
     p.border(hero, radius_token(12.0), 1.0, pal.accent.with_alpha(160));
-    chrome::crab_mark(p, Point::new(x + 58.0, y + 44.0), 13.0, pal.accent);
+    chrome::crab_mark(
+        p,
+        Point::new(x + 58.0, y + 44.0),
+        icon_token(13.0),
+        pal.accent,
+    );
     text.draw_bold(p, "Crabby Start", x + 92.0, y + 40.0, 24.0, Color::WHITE);
     let suite_n = app
         .registry
@@ -2380,7 +2390,7 @@ fn draw_closed(
     chrome::crab_mark(
         p,
         Point::new(x + w / 2.0, y + h / 2.0 - 56.0),
-        18.0,
+        icon_token(18.0),
         pal.accent,
     );
     text.draw_center(
@@ -2439,7 +2449,7 @@ fn draw_detail(
         p,
         &entry,
         Point::new(x + 32.0, y + DETAIL_H / 2.0),
-        44.0,
+        icon_token(44.0),
     );
     // Buttons are sized from their labels with roomy padding so
     // they never truncate, whatever the density sliders say.
@@ -2633,7 +2643,7 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
             p,
             entry,
             Point::new(cx + 19.0, y + TASKBAR_H / 2.0),
-            30.0,
+            icon_token(30.0),
         );
         app.hits.push(r, format!("app:{}", entry.id));
         cx += 44.0;
@@ -3472,5 +3482,30 @@ mod elevation_token_tests {
             assert_eq!(level.blur, blur);
             assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
         }
+    }
+}
+
+#[cfg(test)]
+mod icon_token_tests {
+    #[test]
+    fn icon_token_preserves_nominal_sizes_and_scales() {
+        // Shared icon.* tokens pin the exact nominal sizes
+        // this app drew before adoption; pixel-identical at
+        // default density, icon slider scales token+offset.
+        let at = |icon_scale_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                icon_scale_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [9.0, 13.0, 18.0, 30.0, 32.0, 38.0, 42.0, 44.0] {
+            assert_eq!(crabby_suite_ui::icon_token_with(at(100), nominal), nominal);
+            assert_eq!(
+                crabby_suite_ui::icon_token_with(at(200), nominal),
+                nominal * 2.0
+            );
+        }
+        assert_eq!(crabby_suite_ui::icon_token_with(at(100), f32::NAN), 0.0);
     }
 }
