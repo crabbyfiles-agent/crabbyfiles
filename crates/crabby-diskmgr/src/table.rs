@@ -61,7 +61,10 @@ pub fn guid_string(b: &[u8]) -> String {
     guid_str(b)
 }
 fn guid_str(b: &[u8]) -> String {
-    if b.len() < 16 {
+    // Exactly one GUID: a longer slice is a caller bug / spliced
+    // record, and silently formatting its first 16 bytes would
+    // mint an identity the input never stated.
+    if b.len() != 16 {
         return String::new();
     }
     let d1 = u32::from_le_bytes(b[0..4].try_into().unwrap());
@@ -78,6 +81,11 @@ fn guid_str(b: &[u8]) -> String {
     )
 }
 pub fn gpt_type_name(guid: &str) -> &'static str {
+    // A GUID is 36 chars; refuse longer input before allocating
+    // an uppercased copy of hostile text.
+    if guid.len() != 36 {
+        return "Unknown type";
+    }
     // Canonicalise case: a lowercase ESP GUID is still ESP.
     let upper = guid.to_ascii_uppercase();
     match upper.as_str() {
@@ -214,6 +222,16 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
             if ty == 0xee { /* protective flag already recorded */ }
             continue;
         }
+        if first.saturating_add(count) > (1u64 << 32) {
+            // 32-bit LBA fields can state a range ending past the
+            // addressable space (first near 2^32 plus a count);
+            // the tail names sectors no MBR reader can reach.
+            mbr_warnings.push(format!(
+                "MBR entry {} range {first}..{} exceeds the 2^32-sector MBR addressable space",
+                i + 1,
+                first + count.saturating_sub(1)
+            ));
+        }
         mbr_parts.push(TablePartition {
             index: i as u32 + 1,
             type_name: mbr_type_name(ty).into(),
@@ -291,6 +309,24 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
         // Caps before any allocation/looping on hostile counts.
         let shape_ok =
             num <= 4096 && (128..=4096).contains(&entry_size) && entry_size.is_power_of_two();
+        if num == 0 {
+            // A zero-entry array CRCs trivially over empty bytes
+            // and proves nothing; it is not a clean empty GPT.
+            warnings.push(
+                "GPT entry count is 0; no partition slot exists and the entries CRC is vacuous"
+                    .into(),
+            );
+        }
+        if first_usable < 2 {
+            warnings.push(format!(
+                "GPT first usable LBA {first_usable} overlaps the protective MBR/header"
+            ));
+        }
+        if alternate_lba != 0 && last_usable >= alternate_lba {
+            warnings.push(format!(
+                "GPT last usable LBA {last_usable} reaches the backup header at LBA {alternate_lba}"
+            ));
+        }
         if !shape_ok {
             warnings.push(format!(
                 "GPT entry shape refused (count={num} entry_size={entry_size})"
@@ -1994,5 +2030,58 @@ mod audit_geometry_tests {
         let w = overlap_warnings(&parts, "GPT");
         assert_eq!(w.len(), MAX_REPORTED_OVERLAPS + 1);
         assert!(w.last().unwrap().contains("19900"));
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    #[test]
+    fn guid_helpers_refuse_non_guid_lengths() {
+        assert_eq!(guid_string(&[0u8; 17]), "");
+        assert_eq!(guid_string(&[0u8; 15]), "");
+        assert_eq!(gpt_type_name(&"A".repeat(10_000)), "Unknown type");
+        assert_eq!(
+            gpt_type_name("c12a7328-f81f-11d2-ba4b-00a0c93ec93b"),
+            "EFI System"
+        );
+    }
+
+    #[test]
+    fn gpt_zero_entries_and_usable_overlap_warn() {
+        let mut img = super::tests::gpt_image();
+        img[512 + 80..512 + 84].copy_from_slice(&0u32.to_le_bytes());
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert!(
+            t.warnings.iter().any(|w| w.contains("entry count is 0")),
+            "{:?}",
+            t.warnings
+        );
+
+        let mut img = super::tests::gpt_image();
+        img[512 + 32..512 + 40].copy_from_slice(&100_000u64.to_le_bytes());
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert!(
+            t.warnings.iter().any(|w| w.contains("backup header")),
+            "{:?}",
+            t.warnings
+        );
+    }
+
+    #[test]
+    fn mbr_range_past_addressable_space_warns() {
+        let mut img = vec![0u8; 512];
+        img[510] = 0x55;
+        img[511] = 0xaa;
+        img[446 + 4] = 0x83;
+        img[446 + 8..446 + 12].copy_from_slice(&0xffff_fff0u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&0x100u32.to_le_bytes());
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert!(
+            t.warnings.iter().any(|w| w.contains("addressable")),
+            "{:?}",
+            t.warnings
+        );
     }
 }

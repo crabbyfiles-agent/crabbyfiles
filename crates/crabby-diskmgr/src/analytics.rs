@@ -86,7 +86,7 @@ impl DiskIo {
         // their partitions carry a `p<N>` suffix (nbd0p1, md0p1,
         // pmem0p1). The bare family name with no number is not a
         // device.
-        for family in ["nbd", "sr", "md", "pmem", "zram"] {
+        for family in ["nbd", "sr", "md", "pmem", "zram", "fd"] {
             if let Some(rest) = n.strip_prefix(family) {
                 return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
             }
@@ -99,14 +99,19 @@ impl DiskIo {
         }
         if let Some(rest) = n.strip_prefix("nvme") {
             // nvme0n1 whole, nvme0n1p1 partition, nvme0 is only a
-            // controller, not a namespace disk.
+            // controller, not a namespace disk. Multipath
+            // namespaces insert a controller path: nvme0c0n1 is
+            // whole, nvme0c0n1p1 is its partition, and nvme0c0
+            // alone is still only a controller path.
+            let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
             let Some((ctrl, ns)) = rest.split_once('n') else {
                 return false;
             };
-            return !ctrl.is_empty()
-                && ctrl.bytes().all(|b| b.is_ascii_digit())
-                && !ns.is_empty()
-                && ns.bytes().all(|b| b.is_ascii_digit());
+            let ctrl_ok = match ctrl.split_once('c') {
+                Some((a, b)) => digits(a) && digits(b),
+                None => digits(ctrl),
+            };
+            return ctrl_ok && digits(ns);
         }
         !n.chars().last().is_some_and(|c| c.is_ascii_digit())
     }
@@ -272,7 +277,23 @@ impl IoTracker {
                 let p = self
                     .prev
                     .get(&d.name)
-                    .filter(|p| p.major == d.major && p.minor == d.minor);
+                    .filter(|p| p.major == d.major && p.minor == d.minor)
+                    // Counter reset (device re-registered under
+                    // the same identity, driver reload): if ANY
+                    // monotonic counter went backwards, the whole
+                    // interval is unmeasurable. Zeroing only the
+                    // regressed field would let the surviving
+                    // fields mint rates diffed across the reset
+                    // (e.g. sectors that happen to exceed the old
+                    // baseline after re-registration).
+                    .filter(|p| {
+                        d.reads >= p.reads
+                            && d.sectors_read >= p.sectors_read
+                            && d.writes >= p.writes
+                            && d.sectors_written >= p.sectors_written
+                            && d.io_ms >= p.io_ms
+                            && d.weighted_io_ms >= p.weighted_io_ms
+                    });
                 DiskIoRate {
                     name: d.name.clone(),
                     read_bps: p
@@ -1237,5 +1258,54 @@ mod disk4_analytics_tests {
         let s = capacity_summary(&snap);
         assert_eq!(s.volumes, 2);
         assert_eq!(s.total_bytes, 3000);
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    fn io(name: &str) -> DiskIo {
+        DiskIo {
+            name: name.into(),
+            major: 8,
+            minor: 0,
+            reads: 100,
+            sectors_read: 10_000,
+            writes: 100,
+            sectors_written: 10_000,
+            io_ms: 1_000,
+            weighted_io_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn whole_disk_multipath_and_floppy() {
+        for whole in ["nvme0c0n1", "nvme12c3n2", "fd0", "fd1"] {
+            assert!(io(whole).is_whole_disk(), "{whole}");
+        }
+        for part in ["nvme0c0n1p1", "nvme0c0", "nvme0cn1", "fd0p1"] {
+            assert!(!io(part).is_whole_disk(), "{part}");
+        }
+    }
+
+    #[test]
+    fn counter_reset_zeroes_whole_interval() {
+        let mut t = IoTracker::new();
+        t.update(&[io("sda")], 1.0);
+        // Reads regressed (reset) but sectors already exceed the
+        // old baseline: no field may mint a cross-reset rate.
+        let mut now = io("sda");
+        now.reads = 5;
+        now.sectors_read = 99_000;
+        now.sectors_written = 99_000;
+        now.io_ms = 1_500;
+        t.update(&[now.clone()], 1.0);
+        let r = t.rate_for("sda").unwrap();
+        assert_eq!((r.read_bps, r.write_bps, r.busy_pct), (0.0, 0.0, 0.0));
+        // Next interval diffs against the post-reset baseline.
+        now.sectors_read += 2048;
+        t.update(&[now], 1.0);
+        assert_eq!(t.rate_for("sda").unwrap().read_bps, 1024.0 * 1024.0);
     }
 }
