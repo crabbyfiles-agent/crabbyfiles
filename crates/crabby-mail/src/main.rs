@@ -47,6 +47,32 @@ use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{LiveRegion, Role, Theme, ThemeKind};
 
+/// Single-open bounded read of a user-named regular file:
+/// the cap is enforced while reading (`take(cap + 1)`), so
+/// an oversize, growing, or non-regular (FIFO/device) file
+/// is refused by name instead of materialised whole first
+/// and measured after. Symlinks are followed: the path is
+/// the user's own choice at these call sites.
+fn read_file_capped(path: &std::path::Path, cap: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let mut bytes = Vec::new();
+    file.take(cap as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if bytes.len() > cap {
+        return Err(format!(
+            "{} is over the {cap}-byte limit for this import",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
 const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23);
 const NAVY: Color = Color::rgb(0x12, 0x22, 0x38);
 const NAVY_DEEP: Color = Color::rgb(0x0d, 0x1a, 0x2c);
@@ -331,7 +357,9 @@ fn itip_cli(args: &[String]) -> Option<i32> {
             .get(1)
             .filter(|a| !a.starts_with("--"))
             .ok_or("usage: --queue-itip-reply <handoff-file> [--confirm-itip-queue]")?;
-        let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
+        let bytes = read_file_capped(std::path::Path::new(file), MAX_ITIP_HANDOFF_BYTES)?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| format!("iTIP handoff {file} is not UTF-8 text"))?;
         let request = parse_itip_handoff(&text)?;
         let store_path = store_path_in(&app_data_dir());
         let (mut store, _note) = load_or_seed(&store_path, || demo_mailbox(now_unix()));
@@ -441,7 +469,7 @@ fn pgp_cli(args: &[String]) -> Option<i32> {
                 let Some(file) = args.get(1) else {
                     return Err("usage: --pgp-import <key-file.asc>".into());
                 };
-                let data = std::fs::read(file).map_err(|e| format!("cannot read {file}: {e}"))?;
+                let data = read_file_capped(std::path::Path::new(file), MAX_KEY_FETCH_BYTES)?;
                 let report = ring.import(&data).map_err(|e| e.to_string())?;
                 let saved = save_keyring(&ring)?;
                 Ok(format!(
@@ -4075,7 +4103,7 @@ impl App {
                 } else {
                     std::path::PathBuf::from(&raw)
                 };
-                match std::fs::read(&path) {
+                match read_file_capped(&path, MAX_KEY_FETCH_BYTES) {
                     Ok(data) => match self
                         .key_manager
                         .form
@@ -4088,9 +4116,7 @@ impl App {
                         }
                         Err(e) => self.key_manager.notice = e,
                     },
-                    Err(e) => {
-                        self.key_manager.notice = format!("Could not read {}: {e}", path.display())
-                    }
+                    Err(e) => self.key_manager.notice = format!("Could not read key file: {e}"),
                 }
                 self.status = self.key_manager.notice.clone();
             }
@@ -4514,9 +4540,18 @@ impl App {
         } else {
             std::path::PathBuf::from(&raw)
         };
-        let total: usize = state.draft.attachments.iter().map(|a| a.data.len()).sum();
-        match std::fs::read(&path) {
-            Ok(bytes) if total + bytes.len() > MAX_STORED_ATTACHMENT_BYTES => {
+        let total: usize = state
+            .draft
+            .attachments
+            .iter()
+            .map(|a| a.data.len())
+            .fold(0usize, usize::saturating_add);
+        // Read at most the remaining budget: a multi-GB file
+        // is refused while reading, not materialised whole
+        // and measured after.
+        let budget = MAX_STORED_ATTACHMENT_BYTES.saturating_sub(total);
+        match read_file_capped(&path, budget) {
+            Err(e) if e.contains("over the") => {
                 state.note = format!(
                     "Attachments would exceed {} - not attached.",
                     human_bytes(MAX_STORED_ATTACHMENT_BYTES as u64)
@@ -4540,7 +4575,7 @@ impl App {
                 state.note = format!("Attached {filename} ({size}). Click a chip to remove it.");
             }
             Err(e) => {
-                state.note = format!("Could not attach {}: {e}", path.display());
+                state.note = format!("Could not attach: {e}");
             }
         }
     }
@@ -15453,6 +15488,20 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn read_file_capped_refuses_oversize_and_non_regular() {
+        let dir = std::env::temp_dir().join(format!("crabby-mail-capped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("small.txt");
+        std::fs::write(&small, b"hello").unwrap();
+        assert_eq!(super::read_file_capped(&small, 5).unwrap(), b"hello");
+        let err = super::read_file_capped(&small, 4).unwrap_err();
+        assert!(err.contains("over the 4-byte limit"), "{err}");
+        let err = super::read_file_capped(&dir, 100).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use super::*;
 
     fn demo_app() -> App {

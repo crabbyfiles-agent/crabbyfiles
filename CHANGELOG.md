@@ -23,6 +23,25 @@ version (currently 0.2.0, pre-release).
   Text Editor palettes supply `chrome_track` for their navy
   chrome. High-contrast palettes map both tokens to the AAA
   control surface verbatim.
+### Chief 0711 cycle 2026-12-26: Backup/Office/Mail residuals
+
+- Backup: hardlink refusal for in-place writes now also
+  runs on Windows — history/drill/checkpoint appends check
+  the opened handle (`GetFileInformationByHandle`, fail-
+  closed), restore metadata stamping and the Windows
+  read-only clear check by opened path, closing the
+  Unix-only residual. Hardlink tests now run on Windows
+  too.
+- Office: `write_pivot_to_sheet` enforces the same render
+  caps as `to_csv`/`render_text` before scanning or
+  writing, refuses ragged keys/cells and empty row fields
+  by name, and uses checked origin arithmetic instead of
+  truncating casts that could wrap.
+- Mail: compose attach, PGP key import (CLI and GUI), and
+  the iTIP handoff read are single-open bounded reads —
+  the cap is enforced while reading and non-regular files
+  are refused, instead of materialising the whole file
+  first and measuring after.
 
 ### Chief 0641 cycle 2026-12-26: Office/Notes/Backup/Store residuals
 
