@@ -87,7 +87,7 @@ use crabby_media::{
     RecentlyPlayed, RepeatMode, ScanOptions, SortOrder, Track, VideoDecoder,
 };
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{app_palette, AppPalette, Text, CRAB};
+use crabby_suite_ui::{app_palette, AppPalette, Text, CRAB, NAVY};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -95,9 +95,9 @@ use ui::{Theme, ThemeKind};
 
 // ---------- brand palette (navy / crab / paper) ----------
 // Surface/ink tokens live in the shared suite palette
-// (`crabby_suite_ui::palette`, `color.*`); only the brand
-// anchors still drawn directly by Media art remain local.
-const NAVY: Color = Color::rgb(0x12, 0x2a, 0x45);
+// (`crabby_suite_ui::palette`, `color.*`); the brand navy
+// anchor is the shared `crabby_suite_ui::NAVY` (single
+// owner in suite-ui palette, aliased through chrome).
 /// Deep teal for Media art gradients; palette teal tokens are
 /// the shared `AppPalette::teal` / `teal_soft`.
 const TEAL_DEEP: Color = Color::rgb(0x0b, 0x5e, 0x63);
