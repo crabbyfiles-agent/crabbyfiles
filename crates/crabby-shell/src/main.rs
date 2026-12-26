@@ -10380,7 +10380,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     cell,
                     14.0,
                     if tile.on && !unavailable {
-                        accent(shell)
+                        theme::active_pill(accent(shell))
                     } else if cell.contains(shell.hover) && !unavailable {
                         pal.card_hover
                     } else {
