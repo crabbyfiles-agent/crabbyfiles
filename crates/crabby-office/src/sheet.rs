@@ -1095,6 +1095,18 @@ pub const MAX_CLIPBOARD_CELLS: u64 = 100_000;
 /// is the honest bound.
 pub const MAX_SORT_CELLS: u64 = 4_000_000;
 
+/// Largest dense rectangle [`Sheet::to_csv`] will materialise,
+/// counted as used rows x used columns. CSV is a dense format:
+/// one stray/hostile cell at XFD1048576 makes the used range
+/// span ~17 billion fields, so an unbounded export would build
+/// a multi-gigabyte string (mostly commas) and abort on
+/// allocation instead of refusing. Same bound as
+/// [`MAX_SORT_CELLS`]: a legitimate 100k-row x 40-column export
+/// fits; past the cap the export refuses by name and builds
+/// nothing. Sparse/streaming CSV would lift this; until then
+/// the cap is the honest bound.
+pub const MAX_CSV_EXPORT_CELLS: u64 = 4_000_000;
+
 /// A copied rectangle (internal clipboard; there is no system
 /// clipboard integration yet). Cells keep their input text and
 /// format; formula refs are translated at paste time, relative
@@ -13291,10 +13303,21 @@ impl Sheet {
     }
 
     // ---------- IO ----------
-    pub fn to_csv(&self) -> String {
+    /// Dense CSV of the used range. Refuses by name, building
+    /// nothing, when the used rectangle exceeds
+    /// [`MAX_CSV_EXPORT_CELLS`] -- checked before any field is
+    /// materialised, so a sparse hostile sheet (one cell at
+    /// XFD1048576) cannot force a ~17-billion-field string.
+    pub fn to_csv(&self) -> Result<String, String> {
         let Some((max_col, max_row)) = self.used_range() else {
-            return String::new();
+            return Ok(String::new());
         };
+        let dense_cells = (u64::from(max_row) + 1).saturating_mul(u64::from(max_col) + 1);
+        if dense_cells > MAX_CSV_EXPORT_CELLS {
+            return Err(format!(
+                "CSV export refused: used range is {dense_cells} cells, over the {MAX_CSV_EXPORT_CELLS}-cell export cap; clear stray far-out cells or export a smaller range"
+            ));
+        }
         let mut out = String::new();
         for row in 0..=max_row {
             let mut fields = Vec::new();
@@ -13305,7 +13328,7 @@ impl Sheet {
             out.push_str(&fields.join(","));
             out.push('\n');
         }
-        out
+        Ok(out)
     }
     pub fn from_csv(name: impl Into<String>, csv: &str) -> Self {
         let mut sheet = Self::new(name);
@@ -17145,9 +17168,26 @@ mod tests {
         let s = Sheet::from_csv("t", csv);
         assert_eq!(val(&s, "A2"), CellValue::Text("Crab, Inc".into()));
         assert_eq!(num(&s, "C2"), 42.0);
-        let out = s.to_csv();
+        let out = s.to_csv().unwrap();
         let back = Sheet::from_csv("t", &out);
         assert_eq!(val(&back, "B2"), CellValue::Text("said \"hi\"".into()));
+    }
+
+    #[test]
+    fn csv_export_refuses_sparse_hostile_used_range() {
+        // One cell at the grid corner: dense CSV would span
+        // ~17 billion fields. Must refuse by name, promptly,
+        // building nothing.
+        let mut s = Sheet::new("t");
+        s.set(CellAddr::parse("XFD1048576").unwrap(), "x");
+        let err = s.to_csv().unwrap_err();
+        assert!(err.contains("CSV export refused"), "{err}");
+        assert!(err.contains("export cap"), "{err}");
+        // A merely wide-but-legitimate sheet still exports.
+        let mut ok = Sheet::new("t");
+        ok.set(CellAddr::parse("A1").unwrap(), "a");
+        ok.set(CellAddr::parse("Z100").unwrap(), "z");
+        assert!(ok.to_csv().unwrap().ends_with(",z\n"));
     }
 
     #[test]
