@@ -51,14 +51,12 @@ use crabby_backup::i18n::{locale_from_env, parse_locale_tag, tr, tr_count, Backu
 use crabby_backup::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    app_pal, app_palette, A11yKey, A11yKeyOutcome, AppPalette, HitMeta, SuiteA11y, Text,
+    app_pal, app_palette, A11yKey, A11yKeyOutcome, AppPalette, HitMeta, SuiteA11y, Text, CRAB,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
-
-const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
 
 /// Canonical GUI action index (chief0025): action ids are
 /// generated as `job:<n>` with plain decimal, so `job:+1` /
