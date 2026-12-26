@@ -788,7 +788,7 @@ pub const WEEKDAYS: [&str; 7] = [
 ];
 
 pub fn is_leap(y: i64) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+    foundation::time::is_leap_year(y)
 }
 pub fn days_in_month(y: i64, m: u32) -> u32 {
     match m {
