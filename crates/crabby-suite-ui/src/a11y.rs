@@ -358,6 +358,7 @@ impl SuiteA11y {
             field: theme.content,
             key: theme.control,
             key_op: theme.control,
+            chrome_track: theme.control,
             hover: theme.control_hover,
             pressed: theme.surface_selected,
             accent: theme.accent,
@@ -555,6 +556,7 @@ fn opaque_palette(mut pal: Pal) -> Pal {
     pal.field = solid(pal.field);
     pal.key = solid(pal.key);
     pal.key_op = solid(pal.key_op);
+    pal.chrome_track = solid(pal.chrome_track);
     pal.hover = solid(pal.hover);
     pal.pressed = solid(pal.pressed);
     pal.accent = solid(pal.accent);
@@ -1162,6 +1164,7 @@ mod tests {
             pal.field,
             pal.key,
             pal.key_op,
+            pal.chrome_track,
             pal.hover,
             pal.pressed,
             pal.accent,

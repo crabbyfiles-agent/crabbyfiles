@@ -6,6 +6,24 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Shared UI: crab mark + Pal key_op/chrome_track split 2026-12-26
+
+- `draw_crab_mark` (the 18px accent mark) extracted to
+  `crabby-suite-ui` as the single shared owner; the
+  byte-identical copies in Paint, Text Editor, Terminal,
+  Calculator and Clock are deleted and re-export the shared
+  function. The older mono `crab_mark` tile mark is
+  unchanged.
+- `Pal::key_op` split from the chrome theme-switcher track:
+  new `Pal::chrome_track` (`color.surface.chrome-track`)
+  carries the white chrome wash, and the `app_palette`
+  bridge now sets `key_op` to the opaque teal operator-key
+  surface, so `Btn::Op` reads on content in every theme.
+  Calculator/Clock local `key_op` repairs removed; Paint/
+  Text Editor palettes supply `chrome_track` for their navy
+  chrome. High-contrast palettes map both tokens to the AAA
+  control surface verbatim.
+
 ### Chief 0711 cycle 2026-12-26: Backup/Office/Mail residuals
 
 - Backup: hardlink refusal for in-place writes now also

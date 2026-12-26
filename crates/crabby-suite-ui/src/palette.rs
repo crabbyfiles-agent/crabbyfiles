@@ -445,6 +445,7 @@ fn opaque_pal(mut pal: Pal) -> Pal {
         &mut pal.field,
         &mut pal.key,
         &mut pal.key_op,
+        &mut pal.chrome_track,
         &mut pal.hover,
         &mut pal.pressed,
         &mut pal.accent,
@@ -654,6 +655,22 @@ mod tests {
             assert_eq!(pal.card_sel, app.teal_soft, "{kind:?} card_sel");
             assert_eq!(pal.field, app.card, "{kind:?} field=card");
             assert_eq!(pal.key, app.card, "{kind:?} key=card");
+            // key_op/chrome_track split: operator keys get the
+            // opaque teal surface, the theme-switcher track
+            // keeps the white chrome wash — never one token
+            // for both contexts again.
+            assert_eq!(
+                pal.key_op,
+                app.teal_soft.blend_over(pal.paper),
+                "{kind:?} key_op=teal over content"
+            );
+            assert_eq!(pal.key_op.a, 255, "{kind:?} key_op opaque");
+            assert_eq!(
+                pal.chrome_track,
+                Color::WHITE.with_alpha(20),
+                "{kind:?} chrome_track wash"
+            );
+            assert_ne!(pal.key_op, pal.chrome_track, "{kind:?} split");
             assert_eq!(pal.surface0, app.bg_top, "{kind:?} surface0");
             assert_eq!(pal.surface1, app.sidebar, "{kind:?} surface1");
             assert_eq!(pal.surface2, app.content, "{kind:?} surface2");
@@ -700,6 +717,7 @@ mod tests {
                 ("accent_soft", pal.accent_soft.blend_over(content)),
                 ("field", pal.field.blend_over(content)),
                 ("pressed", pal.pressed.blend_over(content)),
+                ("key_op", pal.key_op.blend_over(content)),
             ];
             for (ink_name, ink) in [
                 ("ink", pal.ink),
@@ -727,11 +745,11 @@ mod tests {
                 contrast_ratio(pal.danger, danger_soft)
             );
             // Chrome-context: title/status/sidebar text, the
-            // theme-switcher track (key_op over chrome) and
-            // its active segment (surface3 over the track).
+            // theme-switcher track (chrome_track over chrome)
+            // and its active segment (surface3 over the track).
             let chrome = pal.chrome_bottom.blend_over(bg);
             let sidebar = pal.sidebar.blend_over(bg);
-            let track = pal.key_op.blend_over(chrome);
+            let track = pal.chrome_track.blend_over(chrome);
             let active = pal.surface3.blend_over(track);
             for (bg_name, surface) in [("chrome", chrome), ("sidebar", sidebar), ("track", track)] {
                 for (ink_name, ink) in [
@@ -823,6 +841,7 @@ mod tests {
             pal.field,
             pal.key,
             pal.key_op,
+            pal.chrome_track,
             pal.hover,
             pal.pressed,
             pal.accent_soft,
