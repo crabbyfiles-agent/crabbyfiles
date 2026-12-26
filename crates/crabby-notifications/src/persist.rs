@@ -1441,10 +1441,12 @@ fn validate_saveable(center: &Center) -> Result<(), String> {
                 t != crate::model::clamp_timestamp(t)
                     || t > n.created_unix.saturating_add(365 * 24 * 3600)
             })
-            || n.snoozed_until_unix.is_some_and(|t| {
-                t != crate::model::clamp_timestamp(t)
-                    || t > n.created_unix.saturating_add(7 * 24 * 3600)
-            })
+            // Snooze deadline past created+7d is legitimate
+            // (snoozing an older item); only the timestamp
+            // ceiling is invariant. The created-relative cap
+            // wedged every save after such a snooze.
+            || n.snoozed_until_unix
+                .is_some_and(|t| t != crate::model::clamp_timestamp(t))
             // The itemsound row is the only sound record:
             // Play must name exactly `sound_name`, a Silent
             // reason must survive verbatim, and the
@@ -2481,6 +2483,30 @@ mod tests {
             .unwrap();
         assert_eq!(with_actions.urgency, Urgency::Critical);
         assert_eq!(with_actions.actions.len(), 2);
+    }
+
+    #[test]
+    fn snoozing_old_item_still_saves_and_roundtrips() {
+        // Regression: snooze cap is a duration from the
+        // snooze action, not created+7d. Snoozing an item
+        // older than 7 days used to wedge every store save
+        // (validate_saveable refused the deadline load
+        // would have altered).
+        let dir =
+            std::env::temp_dir().join(format!("crabby-notify-oldsnooze-{}", std::process::id()));
+        let store = dir.join("notifications.crabby");
+        let mut c = Center::default();
+        let mut new = NewNotification::new("mail", "Mail", "Old", "b");
+        new.expires_in_secs = Some(0); // never expires
+        let id = c.post(new, NOW - 30 * 24 * 3600).unwrap().id.unwrap();
+        let until = c.snooze(id, 60, NOW).unwrap();
+        assert_eq!(until, NOW + 3600);
+        save(&c, &store).unwrap();
+        let back = load(&store).unwrap();
+        assert_eq!(back.items()[0].snoozed_until_unix, Some(until));
+        // And a second save of the loaded center works too.
+        save(&back, &store).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

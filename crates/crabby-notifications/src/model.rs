@@ -1184,13 +1184,13 @@ impl Center {
                 continue;
             }
             // A restored item must not carry a live Play sound
-            // decision or an unbounded snooze pin.
+            // decision. The snooze deadline is only clamped to
+            // the timestamp ceiling: the 7-day cap is a
+            // duration from the snooze action (see `snooze`),
+            // not from creation -- capping at created+7d made
+            // snoozing an older item unsaveable.
             item.sound = SoundDecision::Silent("restored from history".into());
             item.sound_name = None;
-            if let Some(until) = item.snoozed_until_unix {
-                item.snoozed_until_unix =
-                    Some(until.min(item.created_unix.saturating_add(7 * 24 * 3600)));
-            }
             // Undo moves the item back out of history: one
             // shared id space, so the closed copy must go or
             // the id would duplicate when it closes again.
@@ -1238,14 +1238,13 @@ impl Center {
         match self.items.iter_mut().find(|n| n.id == id) {
             Some(item) => {
                 // Past deadline is a wake, not a snooze: clear
-                // it and keep the digest entry.
-                // Same 7-day pin cap as restore/snooze: an
-                // undo deadline in 2100 would hide the item
-                // effectively forever.
+                // it and keep the digest entry. No created+7d
+                // cap: that wedged snoozing older items (the
+                // deadline legitimately lands past it); the
+                // agent facade bounds undo deadlines to
+                // now+7d, and `snooze` caps its own duration.
                 let until = until
-                    .map(|t| {
-                        clamp_timestamp(t).min(item.created_unix.saturating_add(7 * 24 * 3600))
-                    })
+                    .map(clamp_timestamp)
                     .filter(|t| *t > item.created_unix);
                 item.snoozed_until_unix = until;
                 if until.is_some() {
@@ -2809,9 +2808,9 @@ impl Center {
             n.expires_unix = n
                 .expires_unix
                 .map(|t| clamp_timestamp(t).min(n.created_unix.saturating_add(365 * 24 * 3600)));
-            n.snoozed_until_unix = n
-                .snoozed_until_unix
-                .map(|t| clamp_timestamp(t).min(n.created_unix.saturating_add(7 * 24 * 3600)));
+            // Snooze deadline: ceiling clamp only (see
+            // restore_items -- created+7d wedged old items).
+            n.snoozed_until_unix = n.snoozed_until_unix.map(clamp_timestamp);
         }
         items.retain(|n| {
             !n.app_id.is_empty()
@@ -4401,7 +4400,7 @@ mod depth_hardening_tests {
         assert!(c.set_snoozed_until(id, Some(i64::MAX)));
         assert_eq!(
             c.get(id).unwrap().snoozed_until_unix,
-            Some(NOW + 7 * 24 * 3600)
+            Some(MAX_TIMESTAMP_UNIX)
         );
         // Oversized lookup inputs are refused, not scanned.
         assert!(c.permission(&" ".repeat(5000)).is_none());
