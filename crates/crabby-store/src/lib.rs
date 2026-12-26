@@ -3273,11 +3273,7 @@ pub fn key_fingerprint(public_key: &[u8; 32]) -> String {
 // ------------------------------------------------------------------ helpers
 
 pub fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
+    foundation::text::hex_encode(bytes)
 }
 
 pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
