@@ -38,7 +38,7 @@ pub const MONTH_NAMES: [&str; 12] = [
 pub const WEEKDAY_HEADERS: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
 
 pub fn is_leap_year(year: i64) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    foundation::time::is_leap_year(year)
 }
 
 pub fn days_in_month(year: i64, month: u32) -> u32 {
