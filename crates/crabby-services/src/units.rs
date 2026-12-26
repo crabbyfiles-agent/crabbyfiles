@@ -933,30 +933,12 @@ pub fn format_timespan_us(us: u128) -> String {
 // ---------- OnCalendar (UTC subset) ----------
 
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = y.clamp(0, 9999);
-    let m = m.clamp(1, 12);
-    let d = d.clamp(1, 31);
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
-    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
+    foundation::time::days_from_civil(y.clamp(0, 9999), m.clamp(1, 12), d.clamp(1, 31))
 }
 
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     // Clamp to year 0000..=9999 so hostile epochs cannot overflow.
-    let z = z.clamp(-719_528, 2_932_896) + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
+    foundation::time::civil_from_days(z.clamp(-719_528, 2_932_896))
 }
 
 fn expand_field(field: &str, lo: u32, hi: u32) -> Option<BTreeSet<u32>> {
