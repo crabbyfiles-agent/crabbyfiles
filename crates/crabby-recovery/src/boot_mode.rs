@@ -299,7 +299,27 @@ pub fn parse_cmdline(input: &str) -> Vec<(String, Option<String>)> {
 /// recovery flag these are ordinary boot parameters and are
 /// not, by themselves, an inconsistency.
 fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
-    let key = key.to_ascii_lowercase();
+    // Kernel/module parameter parsing treats '-' and '_'
+    // as equivalent, and dracut/systemd/live-boot accept
+    // both spellings (rd_break, systemd_unit,
+    // persistence_read_only): normalise before matching so
+    // the underscore spelling cannot walk past a guard the
+    // hyphen spelling trips. Lists below are hyphen form.
+    let key = key.to_ascii_lowercase().replace('_', "-");
+    // The namespace dot is spelled '_'/'-' too
+    // (rd_break, systemd_unit): fold the namespace
+    // separator back to '.' for the dotted namespaces.
+    let key = match key
+        .strip_prefix("systemd-")
+        .map(|rest| format!("systemd.{rest}"))
+        .or_else(|| key.strip_prefix("rd-").map(|rest| format!("rd.{rest}")))
+        .or_else(|| {
+            key.strip_prefix("modprobe-")
+                .map(|rest| format!("modprobe.{rest}"))
+        }) {
+        Some(k) => k,
+        None => key,
+    };
     let value = value.map(|v| v.to_ascii_lowercase());
     // A different init replaces the whole boot.
     if matches!(key.as_str(), "init" | "rdinit") {
@@ -311,7 +331,7 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
     // recovery desktop. Slash-keys are installer answer
     // files (passwd/..., netcfg/..., preseed/...).
     if key.contains('/')
-        || key.starts_with("ld_")
+        || key.starts_with("ld-")
         || key.starts_with("inst.")
         || key.starts_with("live-config.")
         || key.starts_with("luks.")
@@ -319,7 +339,7 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
         || matches!(
             key.as_str(),
             "resume"
-                | "resume_offset"
+                | "resume-offset"
                 | "ds"
                 | "cloud-config-url"
                 | "autoinstall"
@@ -342,7 +362,7 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
                 | "mitigations"
                 | "nokaslr"
                 | "nopti"
-                | "nospectre_v2"
+                | "nospectre-v2"
         )
     {
         return Some(false);
@@ -352,7 +372,7 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
     // attacker-chosen rootfs: never the plain desktop plan.
     if matches!(
         key.as_str(),
-        "systemd.debug_shell"
+        "systemd.debug-shell"
             | "rd.break"
             | "rd.shell"
             | "rd.emergency"
@@ -383,6 +403,46 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
     ) {
         return Some(false);
     }
+    // Kernel debugger shells, firmware/module suppression
+    // and security-mitigation switches set to a disabling
+    // value contradict the plain recovery desktop exactly
+    // as selinux=0 does. Mitigation keys are value-aware:
+    // pti=on/auto keeps the mitigation and is inert here.
+    if matches!(
+        key.as_str(),
+        "kgdbwait"
+            | "kgdboc"
+            | "kdb"
+            | "initcall-blacklist"
+            | "module-blacklist"
+            | "modprobe.blacklist"
+            | "iomem"
+    ) || key.starts_with("firmware-class.")
+    {
+        return Some(false);
+    }
+    if matches!(
+        key.as_str(),
+        "pti"
+            | "spectre-v2"
+            | "spec-store-bypass-disable"
+            | "l1tf"
+            | "mds"
+            | "tsx-async-abort"
+            | "srbds"
+            | "retbleed"
+            | "gather-data-sampling"
+            | "reg-file-data-sampling"
+            | "vsyscall"
+            | "vdso"
+    ) && value.as_deref().is_some_and(|v| {
+        matches!(
+            v,
+            "off" | "no" | "0" | "false" | "force-off" | "emulate" | "none"
+        )
+    }) {
+        return Some(false);
+    }
     // systemd.* / rd.* are open-ended control namespaces
     // (systemd.run=, systemd.wants=, systemd.mask=,
     // rd.neednet=, rd.live.* ...): fail closed on the whole
@@ -393,10 +453,10 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
         && !matches!(
             key.as_str(),
             "systemd.unit"
-                | "systemd.default_unit"
-                | "systemd.log_level"
-                | "systemd.log_target"
-                | "systemd.show_status"
+                | "systemd.default-unit"
+                | "systemd.log-level"
+                | "systemd.log-target"
+                | "systemd.show-status"
                 | "rd.info"
                 | "rd.debug"
         )
@@ -448,7 +508,7 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
         return Some(false);
     }
     // systemd emergency/rescue target, however suffixed.
-    if matches!(key.as_str(), "systemd.unit" | "systemd.default_unit") {
+    if matches!(key.as_str(), "systemd.unit" | "systemd.default-unit") {
         let v = value.as_deref().unwrap_or("");
         let unit = v.rsplit('/').next().unwrap_or(v);
         let unit = unit
@@ -577,18 +637,25 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
         // BOOT=LIVE or CRABBY.RECOVERY=1 invents a recovery
         // boot nothing else honours. A case variant is
         // ambiguous evidence: Inconsistent, never Recovery.
-        let canonical = key.to_ascii_lowercase();
+        let lowered = key.to_ascii_lowercase();
         if matches!(
-            canonical.as_str(),
+            lowered.as_str(),
             "boot" | "crabby.smoke" | "crabby.recovery"
-        ) && key.as_str() != canonical
+        ) && key.as_str() != lowered
         {
             inconsistent = true;
             findings.push(format!(
-                "{key} is a case variant of {canonical}; boot flags are case-sensitive, refusing to guess the boot mode"
+                "{key} is a case variant of {lowered}; boot flags are case-sensitive, refusing to guess the boot mode"
             ));
             continue;
         }
+        // Persistence options accept '_' for '-' like other
+        // kernel/live-boot parameters (persistence_path=,
+        // persistence_read_only): fold before matching so
+        // the underscore spelling still counts as
+        // persistence. boot=/crabby.* above stay exact --
+        // crabby_recovery is not the recovery flag.
+        let canonical = lowered.replace('_', "-");
         match canonical.as_str() {
             "boot" => {
                 if value.as_deref() == Some("live") {
@@ -1418,5 +1485,70 @@ mod recovery7_tests {
             "boot=live crabby.recovery=1 root=https://host/password=hunter2",
         );
         assert!(!format!("{s:?}").contains("hunter2"));
+    }
+}
+
+#[cfg(test)]
+mod recovery_depth_tests {
+    use super::*;
+
+    #[test]
+    fn underscore_spellings_fail_closed_with_recovery() {
+        // '-'/'_' equivalence: the underscore spelling of a
+        // dangerous or persistence parameter must trip the
+        // same guard as the hyphen spelling.
+        for p in [
+            "rd_break=pre-mount",
+            "systemd_unit=emergency.target",
+            "systemd_default_unit=rescue.target",
+            "systemd_debug_shell=1",
+            "live_media_path=/evil",
+            "persistence_read_only",
+            "persistence_path=/dev/sda2",
+            "persistence_label=usb",
+            "LD_PRELOAD=/tmp/evil.so",
+            "resume_offset=123",
+            "nospectre_v2",
+        ] {
+            let st = boot_status_from_cmdline(&format!("boot=live crabby.recovery=1 {p}"));
+            assert_eq!(st.mode, BootMode::Inconsistent, "{p}");
+        }
+        // Persistence underscore spellings report as such.
+        assert!(boot_status_from_cmdline("boot=live persistence_path=/x").persistence);
+        assert!(boot_status_from_cmdline("boot=live persistence_read_only").persistence);
+        // crabby_recovery is not the exact recovery flag.
+        let st = boot_status_from_cmdline("boot=live crabby_recovery=1");
+        assert_eq!(st.mode, BootMode::Normal);
+        assert!(st.recovery_values.is_empty());
+        // Inert underscore diagnostics stay recovery.
+        assert_eq!(
+            boot_status_from_cmdline("boot=live crabby.recovery=1 systemd_log_level=debug").mode,
+            BootMode::Recovery
+        );
+    }
+
+    #[test]
+    fn debugger_and_security_off_switches_fail_closed() {
+        for p in [
+            "kgdbwait",
+            "kgdboc=ttyS0",
+            "module_blacklist=evil",
+            "modprobe.blacklist=evil",
+            "initcall_blacklist=evil_init",
+            "firmware_class.path=/tmp/fw",
+            "pti=off",
+            "spectre_v2=off",
+            "l1tf=off",
+            "mds=off",
+            "vsyscall=emulate",
+        ] {
+            let st = boot_status_from_cmdline(&format!("boot=live crabby.recovery=1 {p}"));
+            assert_eq!(st.mode, BootMode::Inconsistent, "{p}");
+        }
+        // Mitigations left on are inert.
+        for p in ["pti=on", "pti=auto", "spectre_v2=on"] {
+            let st = boot_status_from_cmdline(&format!("boot=live crabby.recovery=1 {p}"));
+            assert_eq!(st.mode, BootMode::Recovery, "{p}");
+        }
     }
 }

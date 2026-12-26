@@ -201,9 +201,14 @@ fn ancestor_collision_aliases<'a>(
     // hashing every stack ancestor for every leaf was
     // quadratic in clones (chain aliases + many leaves).
     let mut involved_refs: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    let mut stack: Vec<&str> = Vec::new();
+    // Each stack entry carries whether it is already marked
+    // involved: re-inserting every ancestor for every leaf
+    // under a deep chain was quadratic in hash inserts
+    // (deep chain + tens of thousands of leaves). An alias is
+    // pushed once, so flagging bounds marking to O(n).
+    let mut stack: Vec<(&str, bool)> = Vec::new();
     for alias in sorted {
-        while let Some(top) = stack.last() {
+        while let Some(&(top, _)) = stack.last() {
             if alias.len() > top.len()
                 && alias.starts_with(top)
                 && alias.as_bytes()[top.len()] == b'/'
@@ -213,12 +218,15 @@ fn ancestor_collision_aliases<'a>(
             stack.pop();
         }
         if !stack.is_empty() {
-            for ancestor in &stack {
-                involved_refs.insert(ancestor);
+            for entry in &mut stack {
+                if !entry.1 {
+                    entry.1 = true;
+                    involved_refs.insert(entry.0);
+                }
             }
             involved_refs.insert(alias);
         }
-        stack.push(alias);
+        stack.push((alias, false));
     }
     involved_refs.into_iter().map(str::to_string).collect()
 }
@@ -589,11 +597,43 @@ pub fn manifest_path_ok(path: &str) -> bool {
     }) {
         return false;
     }
+    // Separator lookalikes (fullwidth solidus/reverse
+    // solidus, division slash, big solidus): alias folding
+    // treats some as separators, and NFKC-normalising tools
+    // rewrite the rest into separators, so a component
+    // carrying one is not a stable manifest identity.
+    if path.chars().any(|c| {
+        matches!(
+            c,
+            '\u{ff0f}' | '\u{ff3c}' | '\u{2215}' | '\u{29f5}' | '\u{2044}' | '\u{29f8}'
+        )
+    }) {
+        return false;
+    }
     // No empty, `.` or `..` components, no trailing dot/space
     // (Windows strips them, aliasing another file), no reserved
-    // device names, no over-long components.
+    // device names, no over-long components. Fullwidth
+    // spellings of `.`/`..`/trailing dot/space and Unicode
+    // whitespace at either end alias the same way under
+    // normalising tools, so they refuse too.
     path.split(['/', '\\']).all(|part| {
-        !part.is_empty()
+        let folded: String = part
+            .chars()
+            .map(|c| {
+                if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
+                    char::from_u32(c as u32 - 0xfee0).unwrap_or(c)
+                } else {
+                    c
+                }
+            })
+            .collect();
+        folded != "."
+            && folded != ".."
+            && !folded.ends_with('.')
+            && !folded.ends_with(' ')
+            && !part.starts_with(char::is_whitespace)
+            && !part.ends_with(char::is_whitespace)
+        && !part.is_empty()
             && part != "."
             && part != ".."
             && part.len() <= 255
@@ -765,9 +805,27 @@ enum EntryComparison {
     Unproven,
 }
 
+/// A size that contradicts the recorded checksum (empty
+/// size with a non-empty-content hash, or vice versa) cannot
+/// describe real contents: the manifest entry is fabricated
+/// or corrupt, however well-formed the hex looks.
+fn size_hash_contradiction(entry: &ManifestEntry) -> bool {
+    entry.sha256_hex.as_deref().is_some_and(|h| {
+        valid_sha256_hex(h)
+            && (entry.size_bytes == 0)
+                != (h == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    })
+}
+
 fn compare_entries(prev: &ManifestEntry, entry: &ManifestEntry) -> EntryComparison {
     if prev.size_bytes != entry.size_bytes {
         return EntryComparison::Changed;
+    }
+    // Equal size and equal hash still prove nothing when
+    // that size/hash pair is impossible (e.g. size 5 with
+    // the empty-content hash on both sides).
+    if size_hash_contradiction(prev) || size_hash_contradiction(entry) {
+        return EntryComparison::Unproven;
     }
     match (&prev.sha256_hex, &entry.sha256_hex) {
         (Some(a), Some(b)) if valid_sha256_hex(a) && valid_sha256_hex(b) => {
@@ -937,6 +995,11 @@ pub fn diff_manifests(older: &Manifest, newer: &Manifest) -> ManifestDiff {
                         "{label} manifest has an entry modified after the snapshot was created"
                     ));
                 }
+                if m.considered().iter().any(size_hash_contradiction) {
+                    blockers.push(format!(
+                        "{label} manifest has an entry whose size contradicts its checksum"
+                    ));
+                }
             }
             if older.created_unix > newer.created_unix {
                 blockers.push(
@@ -1036,8 +1099,17 @@ impl VerifyReport {
     }
 }
 
+/// Cap on cumulative bytes hashed by one verification:
+/// the caller hands us the contents in memory, and hashing
+/// an unbounded total would pin the process on hostile or
+/// corrupt input. Entries past the cap are unverifiable
+/// and the report is truncated, never silently verified.
+pub const MAX_VERIFY_HASH_BYTES: u64 = 256 * 1024 * 1024;
+
 pub fn verify_manifest(manifest: &Manifest, actual: &BTreeMap<String, Vec<u8>>) -> VerifyReport {
     let audit = manifest.audit();
+    let mut hashed_bytes: u64 = 0;
+    let mut hash_capped = false;
     let mut verified = 0usize;
     let mut mismatched: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut missing: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -1061,7 +1133,7 @@ pub fn verify_manifest(manifest: &Manifest, actual: &BTreeMap<String, Vec<u8>>) 
             unverifiable.insert(entry.path.as_str());
             continue;
         };
-        if !valid_sha256_hex(expected) {
+        if !valid_sha256_hex(expected) || size_hash_contradiction(entry) {
             unverifiable.insert(entry.path.as_str());
             continue;
         }
@@ -1070,10 +1142,18 @@ pub fn verify_manifest(manifest: &Manifest, actual: &BTreeMap<String, Vec<u8>>) 
                 missing.insert(entry.path.as_str());
             }
             Some(bytes) => {
-                if bytes.len() as u64 == entry.size_bytes && &sha256_hex(bytes) == expected {
-                    verified += 1;
-                } else {
+                if bytes.len() as u64 != entry.size_bytes {
                     mismatched.insert(entry.path.as_str());
+                } else if hashed_bytes.saturating_add(bytes.len() as u64) > MAX_VERIFY_HASH_BYTES {
+                    hash_capped = true;
+                    unverifiable.insert(entry.path.as_str());
+                } else {
+                    hashed_bytes = hashed_bytes.saturating_add(bytes.len() as u64);
+                    if &sha256_hex(bytes) == expected {
+                        verified += 1;
+                    } else {
+                        mismatched.insert(entry.path.as_str());
+                    }
                 }
             }
         }
@@ -1115,9 +1195,13 @@ pub fn verify_manifest(manifest: &Manifest, actual: &BTreeMap<String, Vec<u8>>) 
     if manifest.entries.is_empty() {
         identity_blockers.push("manifest is empty: no coverage proven".to_string());
     }
+    if manifest.considered().iter().any(size_hash_contradiction) {
+        identity_blockers.push("an entry's size contradicts its checksum".to_string());
+    }
     // Bounded actual map: extras beyond the cap are partial.
     let actual_truncated = actual.len() > MAX_MANIFEST_ENTRIES;
     let truncated = actual_truncated
+        || hash_capped
         || audit.report_truncated
         || mismatched_count > mismatched.len()
         || missing_count > missing.len()
@@ -1265,6 +1349,24 @@ pub fn plan_retention(
     policy: &RetentionPolicy,
     now_unix: i64,
 ) -> Vec<RetentionDecision> {
+    // An insane clock is not evidence every point is
+    // ancient: a `now` past 2100 (corrupt clock, fabricated
+    // caller) would otherwise age every real point beyond
+    // the window and propose pruning all but the newest.
+    // Never prune against a clock that cannot be trusted.
+    if now_unix > 4_102_444_800 {
+        return points
+            .iter()
+            .map(|p| RetentionDecision {
+                point_id: p.id.clone(),
+                created_unix: p.created_unix,
+                verified: p.verified,
+                provider_id: p.provider_id.clone(),
+                keep: true,
+                reason: "Clock is insane (past 2100); nothing pruned".into(),
+            })
+            .collect();
+    }
     // A negative window is a malformed policy, not "prune
     // everything": never emit prune decisions from it.
     if policy.keep_daily_days < 0 || policy.keep_weekly_weeks < 0 {
@@ -1318,18 +1420,22 @@ pub fn plan_retention(
     // (provider + id) is kept: pruning one spelling while
     // keeping another would emit keep+prune decisions for the
     // same point. An empty/blank id is ambiguous by itself.
+    // Normalised identities computed once: re-normalising
+    // (alias folding included) per check tripled the work
+    // on the largest admitted input.
+    let normalized_ids: Vec<String> = points.iter().map(|p| normalize_point_id(&p.id)).collect();
     let mut id_counts: std::collections::BTreeMap<(String, String), usize> =
         std::collections::BTreeMap::new();
-    for (i, point) in points.iter().enumerate() {
+    for (i, normalized) in normalized_ids.iter().enumerate() {
         *id_counts
-            .entry((provider_key[i].clone(), normalize_point_id(&point.id)))
+            .entry((provider_key[i].clone(), normalized.clone()))
             .or_default() += 1;
     }
     let duplicate_idx: std::collections::BTreeSet<usize> = points
         .iter()
         .enumerate()
         .filter(|(i, p)| {
-            let normalized = normalize_point_id(&p.id);
+            let normalized = &normalized_ids[*i];
             normalized.is_empty()
                 || provider_key[*i].is_empty()
                 || p.provider_id
@@ -1339,7 +1445,7 @@ pub fn plan_retention(
                     .chars()
                     .any(|c| c.is_control() || crate::is_format_char(c))
                 || id_counts
-                    .get(&(provider_key[*i].clone(), normalized))
+                    .get(&(provider_key[*i].clone(), normalized.clone()))
                     .copied()
                     .unwrap_or(0)
                     > 1
@@ -1613,6 +1719,16 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
             // not refused and absent from target. Counted
             // directly over examined entries, so report caps
             // cannot shrink or inflate the plan.
+            // Exact paths refused on the current side,
+            // computed once: rescanning the whole current
+            // manifest per target entry was quadratic
+            // (65k x 65k) on the largest admitted manifests.
+            let current_refused_paths: std::collections::HashSet<&str> = current
+                .considered()
+                .iter()
+                .filter(|c| current_audit.refuses(c))
+                .map(|c| c.path.as_str())
+                .collect();
             let mut restore_count = 0usize;
             let mut bytes = 0u64;
             for entry in target.considered() {
@@ -1622,10 +1738,7 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
                 // Only the first spelling of an exact path is
                 // the entry by_path would name; exact duplicates
                 // are refused as duplicate aliases above.
-                let current_refused_same = current
-                    .considered()
-                    .iter()
-                    .any(|c| c.path == entry.path && current_audit.refuses(c));
+                let current_refused_same = current_refused_paths.contains(entry.path.as_str());
                 let needs_restore = current_refused_same
                     || match current_by_path.get(entry.path.as_str()) {
                         None => true,
@@ -1819,6 +1932,12 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
                 "Current-state manifest has {} malformed checksum(s); which files actually changed cannot be proven",
                 current_audit.malformed_count
             ));
+        }
+        if current.considered().iter().any(size_hash_contradiction) {
+            blockers.push(
+                "A current-state entry's size contradicts its checksum; which files actually changed cannot be proven"
+                    .to_string(),
+            );
         }
         if !current.snapshot_id.trim().is_empty()
             && current.snapshot_id == target.snapshot_id
@@ -3018,5 +3137,126 @@ mod recovery7_tests {
         let mut esc = target.clone();
         esc.entries[0].path = "a\u{1b}[31m.txt".into();
         assert!(!esc.invalid_paths()[0].contains('\u{1b}'));
+    }
+}
+
+#[cfg(test)]
+mod recovery_depth_tests {
+    use super::*;
+
+    fn entry(path: &str, size: u64, hash: Option<String>) -> ManifestEntry {
+        ManifestEntry {
+            path: path.into(),
+            size_bytes: size,
+            modified_unix: 100,
+            sha256_hex: hash,
+        }
+    }
+
+    #[test]
+    fn size_hash_contradiction_never_proves_unchanged_or_clean() {
+        let empty_hash =
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string();
+        // Size 5 carrying the empty-content hash on both
+        // sides: equal size + equal hash, still unproven.
+        let mk = |id: &str| Manifest {
+            snapshot_id: id.into(),
+            created_unix: 1_700_000_000,
+            entries: vec![entry("etc/a", 5, Some(empty_hash.clone()))],
+        };
+        let diff = diff_manifests(&mk("s1"), &mk("s2"));
+        assert_eq!(diff.unchanged, 0);
+        assert_eq!(diff.unproven_count, 1);
+        assert!(!diff.identity_blockers.is_empty());
+        assert!(!diff.is_empty());
+        let mut actual = BTreeMap::new();
+        actual.insert("etc/a".to_string(), b"12345".to_vec());
+        let report = verify_manifest(&mk("s1"), &actual);
+        assert_eq!(report.verified, 0);
+        assert_eq!(report.unverifiable_count, 1);
+        assert!(!report.is_clean());
+        // Current-side contradiction blocks a restore plan.
+        let target = Manifest {
+            snapshot_id: "s1".into(),
+            created_unix: 1_700_000_000,
+            entries: vec![ManifestEntry::from_contents("etc/a", b"aaa", 100)],
+        };
+        let plan = plan_restore(&target, Some(&mk("s2")));
+        assert!(
+            plan.blockers
+                .iter()
+                .any(|b| b.contains("current-state entry's size contradicts")),
+            "{:?}",
+            plan.blockers
+        );
+    }
+
+    #[test]
+    fn insane_clock_prunes_nothing() {
+        let now = 1_700_000_000;
+        let points: Vec<RestorePoint> = (0..10)
+            .map(|i| RestorePoint {
+                id: format!("p{i}"),
+                provider_id: "timeshift".into(),
+                label: format!("p{i}"),
+                created_unix: Some(now - i * 86_400 * 30),
+                created_label: String::new(),
+                kind: SnapshotKind::Scheduled,
+                size_bytes: None,
+                description: String::new(),
+                verified: false,
+                tags: Vec::new(),
+            })
+            .collect();
+        // A sane clock thins the ancient tail...
+        let sane = plan_retention(&points, &RetentionPolicy::default(), now);
+        assert!(sane.iter().any(|d| !d.keep));
+        // ...a clock past 2100 proposes no pruning at all.
+        for bad_now in [4_102_444_801, i64::MAX / 2] {
+            let decisions = plan_retention(&points, &RetentionPolicy::default(), bad_now);
+            assert!(decisions.iter().all(|d| d.keep), "{bad_now}");
+            assert!(decisions[0].reason.contains("insane"));
+        }
+    }
+
+    #[test]
+    fn fullwidth_and_unicode_space_paths_refuse() {
+        for bad in [
+            "a/\u{ff0e}\u{ff0e}/b",
+            "\u{ff0e}\u{ff0e}/etc/passwd",
+            "a\u{ff0f}b",
+            "a\u{2215}b",
+            "dir/file\u{ff0e}",
+            "dir/\u{a0}file",
+            "dir/file\u{3000}",
+        ] {
+            assert!(!manifest_path_ok(bad), "{bad:?}");
+        }
+        assert!(manifest_path_ok("dir/file.txt"));
+        assert!(manifest_path_ok("caf\u{e9}/na\u{ef}ve.txt"));
+    }
+
+    #[test]
+    fn verify_hash_cap_is_partial_not_clean() {
+        // Two entries each just over half the cap: the
+        // second is past the cumulative hashing budget.
+        let half = (MAX_VERIFY_HASH_BYTES / 2 + 1) as usize;
+        let contents = vec![7u8; half];
+        let manifest = Manifest {
+            snapshot_id: "s1".into(),
+            created_unix: 1_700_000_000,
+            entries: vec![
+                ManifestEntry::from_contents("a", &contents, 100),
+                ManifestEntry::from_contents("b", &contents, 100),
+            ],
+        };
+        let mut actual = BTreeMap::new();
+        actual.insert("a".to_string(), contents.clone());
+        actual.insert("b".to_string(), contents);
+        let report = verify_manifest(&manifest, &actual);
+        assert_eq!(report.verified, 1);
+        assert_eq!(report.unverifiable_count, 1);
+        assert!(report.truncated);
+        assert!(!report.is_clean());
     }
 }
