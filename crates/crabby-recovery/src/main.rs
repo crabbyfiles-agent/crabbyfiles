@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 use crabby_recovery::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    app_palette, app_palette_with_accent, load_shared_accent, A11yKey, A11yKeyOutcome,
-    AccentChoice, HitMeta, Hits, SuiteA11y,
+    app_palette, app_palette_with_accent, load_shared_accent, shadow_alpha, A11yKey,
+    A11yKeyOutcome, AccentChoice, HitMeta, Hits, SuiteA11y,
 };
 use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
 use crabby_text::{AlphaBitmap, Font};
@@ -2555,7 +2555,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         radius_token(16.0),
         Point::new(0.0, 10.0),
         28.0,
-        Color::BLACK.with_alpha(160),
+        Color::BLACK.with_alpha(shadow_alpha::DIALOG_STRONG),
     );
     // Opaque dialog surface in every theme (Glass included).
     p.rounded_rect(
@@ -4672,6 +4672,11 @@ mod recovery_ui_tests {
         app.hover_fades = HoverFades::new(true);
         assert_eq!(app.hover_fades.fade((0, 1), true), 1.0);
         assert!(!app.hover_fades.animating());
+    }
+
+    #[test]
+    fn shadow_alpha_levels_pinned() {
+        assert_eq!(shadow_alpha::DIALOG_STRONG, 160);
     }
 
     #[test]
