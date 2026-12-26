@@ -1558,20 +1558,7 @@ pub fn unix_from_ymd_hms(y: i64, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> Op
     if d == 0 || d > days_in_month {
         return None;
     }
-    let y_adj = if mo <= 2 { y.checked_sub(1)? } else { y };
-    let era = if y_adj >= 0 {
-        y_adj
-    } else {
-        y_adj.checked_sub(399)?
-    } / 400;
-    let yoe = y_adj.checked_sub(era.checked_mul(400)?)?;
-    let mp = ((mo + 9) % 12) as i64;
-    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era
-        .checked_mul(146_097)?
-        .checked_add(doe)?
-        .checked_sub(719_468)?;
+    let days = foundation::time::days_from_civil(y, mo, d);
     days.checked_mul(86_400)?
         .checked_add(h as i64 * 3600 + mi as i64 * 60 + s as i64)
 }
