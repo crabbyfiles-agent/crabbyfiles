@@ -1733,7 +1733,7 @@ impl FileIndex {
     /// Load from disk, streaming the parse so the file bytes are
     /// never held in RAM next to the index.
     pub fn load(path: &Path) -> Result<FileIndex, IndexError> {
-        let file = fs::File::open(path)?;
+        let file = foundation::fs::open_regular_nonblocking(path, true)?;
         let total_len = file.metadata()?.len();
         Self::parse(BufReader::with_capacity(64 * 1024, file), total_len)
     }

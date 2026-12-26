@@ -421,7 +421,7 @@ impl Profile {
     pub fn load_from(dir: &Path) -> std::io::Result<Profile> {
         fn read_bounded(path: &Path) -> std::io::Result<String> {
             use std::io::Read;
-            let file = std::fs::File::open(path)?;
+            let file = foundation::fs::open_regular_nonblocking(path, false)?;
             let mut buf = Vec::new();
             file.take(32 * 1024 * 1024 + 1).read_to_end(&mut buf)?;
             if buf.len() > 32 * 1024 * 1024 {

@@ -11705,18 +11705,20 @@ fn main() {
                 Some(path) => {
                     // Bounded read: size refusal must not come
                     // after reading a huge file whole.
-                    let read_policy = std::fs::File::open(path).and_then(|f| {
-                        use std::io::Read as _;
-                        let mut bytes = Vec::new();
-                        f.take(MAX_DRILL_POLICY_TEXT_BYTES as u64 + 1)
-                            .read_to_end(&mut bytes)?;
-                        String::from_utf8(bytes).map_err(|_| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "drill policy is not valid UTF-8",
-                            )
-                        })
-                    });
+                    let read_policy =
+                        foundation::fs::open_regular_nonblocking(std::path::Path::new(path), true)
+                            .and_then(|f| {
+                                use std::io::Read as _;
+                                let mut bytes = Vec::new();
+                                f.take(MAX_DRILL_POLICY_TEXT_BYTES as u64 + 1)
+                                    .read_to_end(&mut bytes)?;
+                                String::from_utf8(bytes).map_err(|_| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        "drill policy is not valid UTF-8",
+                                    )
+                                })
+                            });
                     let text = match read_policy {
                         Ok(t) if t.len() <= MAX_DRILL_POLICY_TEXT_BYTES => t,
                         Ok(_) => {

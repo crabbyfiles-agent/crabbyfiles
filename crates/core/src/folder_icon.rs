@@ -217,7 +217,7 @@ pub fn resolve_icon_path(dir: &Path, icon: &IconRef) -> Result<PathBuf> {
 /// it will be drawn at; 0 means the largest entry).
 pub fn load_folder_icon(dir: &Path, icon: &IconRef, target: u32) -> Result<FolderIcon> {
     let path = resolve_icon_path(dir, icon)?;
-    let file = fs::File::open(&path)
+    let file = foundation::fs::open_regular_nonblocking(&path, true)
         .map_err(|e| FolderIconError::Io(format!("{}: {e}", path.display())))?;
     let mut bytes = Vec::new();
     // Read one byte past the cap so a file that grew between the

@@ -942,7 +942,8 @@ pub fn open_service_workers(dir: &std::path::Path) -> std::io::Result<()> {
     };
     let read = (|| -> std::io::Result<String> {
         use std::io::Read as _;
-        let file = std::fs::File::open(dir.join(SERVICE_WORKERS_FILE))?;
+        let file =
+            foundation::fs::open_regular_nonblocking(&dir.join(SERVICE_WORKERS_FILE), false)?;
         let mut buf = Vec::new();
         file.take(MAX_SW_FILE_BYTES + 1).read_to_end(&mut buf)?;
         if buf.len() as u64 > MAX_SW_FILE_BYTES {

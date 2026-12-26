@@ -2359,7 +2359,11 @@ impl App {
         if !is_library && !lower.ends_with(".search-ms") && !lower.ends_with(".savedsearch") {
             return false;
         }
-        let Ok(data) = std::fs::read(path) else {
+        // Saved-search/library XML is small; bound the read so a
+        // huge or FIFO file with the suffix cannot hang/OOM the
+        // open handler. Over-cap takes the unreadable fallback.
+        let Ok(Some(data)) = foundation::fs::read_bytes_bounded(path, 16 * 1024 * 1024, true)
+        else {
             return false;
         };
         if is_library {

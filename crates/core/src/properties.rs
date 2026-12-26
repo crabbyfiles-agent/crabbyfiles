@@ -1165,7 +1165,20 @@ fn read_for_tag_edit(path: &Path) -> PropertiesResult<(Vec<u8>, fs::Metadata)> {
             limit: MAX_TAG_EDIT_BYTES,
         });
     }
-    Ok((fs::read(path)?, meta))
+    // Bounded single open: stat len is not a guarantee — a
+    // FIFO reports 0 and a file can grow past the cap between
+    // check and read. Over-cap from bytes read is TooLarge.
+    use io::Read as _;
+    let file = foundation::fs::open_regular_nonblocking(path, true)?;
+    let mut data = Vec::new();
+    file.take(MAX_TAG_EDIT_BYTES + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_TAG_EDIT_BYTES {
+        return Err(PropertiesError::TooLarge {
+            size: data.len() as u64,
+            limit: MAX_TAG_EDIT_BYTES,
+        });
+    }
+    Ok((data, meta))
 }
 
 /// Atomic whole-file rewrite: temp file beside the target, same
@@ -6062,7 +6075,16 @@ pub fn read_tags(path: &Path) -> PropertiesResult<TagSet> {
             limit: MAX_TAG_EDIT_BYTES,
         });
     }
-    let data = fs::read(path)?;
+    use io::Read as _;
+    let file = foundation::fs::open_regular_nonblocking(path, true)?;
+    let mut data = Vec::new();
+    file.take(MAX_TAG_EDIT_BYTES + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_TAG_EDIT_BYTES {
+        return Err(PropertiesError::TooLarge {
+            size: data.len() as u64,
+            limit: MAX_TAG_EDIT_BYTES,
+        });
+    }
     read_tags_from_bytes(&data)
 }
 

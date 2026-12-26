@@ -7494,7 +7494,7 @@ fn read_volume_file(path: &Path, remaining_cap: u64) -> Result<Vec<u8>> {
             "rar volume set exceeds the {remaining_cap} byte in-memory limit"
         )));
     }
-    let file = fs::File::open(path)?;
+    let file = foundation::fs::open_regular_nonblocking(path, true)?;
     let mut data = Vec::new();
     file.take(remaining_cap + 1).read_to_end(&mut data)?;
     if data.len() as u64 > remaining_cap {

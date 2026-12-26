@@ -1313,10 +1313,22 @@ pub mod transport {
     /// process's executable to the bus sender.
     #[cfg(target_os = "linux")]
     fn proc_exe_path(pid: u32) -> Option<String> {
-        let start_before = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // Bounded: /proc stat is kernel-sized, but never slurp
+        // unbounded; over-cap takes the unknown-sender fallback.
+        let read_stat = || {
+            foundation::fs::read_bytes_bounded(
+                std::path::Path::new(&format!("/proc/{pid}/stat")),
+                64 * 1024,
+                true,
+            )
+            .ok()
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+        };
+        let start_before = read_stat()?;
         let start_before = parse_proc_stat_start_time(&start_before)?;
         let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-        let start_after = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let start_after = read_stat()?;
         if parse_proc_stat_start_time(&start_after)? != start_before {
             return None;
         }

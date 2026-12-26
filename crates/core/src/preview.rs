@@ -50,7 +50,9 @@ impl Metadata {
 /// Read up to `max` bytes from the start of a file.
 fn read_head(path: &Path, max: usize) -> Option<Vec<u8>> {
     use std::io::Read;
-    let mut f = fs::File::open(path).ok()?;
+    // Non-blocking regular-only open: selecting a FIFO must
+    // not hang the preview worker. Head semantics preserved.
+    let mut f = foundation::fs::open_regular_nonblocking(path, true).ok()?;
     let mut buf = vec![0u8; max];
     let n = f.read(&mut buf).ok()?;
     buf.truncate(n);
@@ -4552,6 +4554,23 @@ mod tests {
             ] {
                 let _ = preview_document(name, data, 5);
             }
+        }
+    }
+
+    #[test]
+    fn chief1511_fifo_preview_refuses_promptly() {
+        #[cfg(unix)]
+        {
+            let dir =
+                std::env::temp_dir().join(format!("crabby-preview-fifo-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let fifo = dir.join("x.png");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            if matches!(made, Ok(status) if status.success()) {
+                assert!(metadata_for(&fifo).is_none());
+            }
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

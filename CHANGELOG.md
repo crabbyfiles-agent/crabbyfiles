@@ -6,6 +6,31 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1511 cycle 2026-12-26: bounded-read sweep leg 5
+
+- Archive extract/open now read bounded at the existing
+  512 MiB limit (extract previously had no size check at
+  all) and the magic sniff is a non-blocking regular-only
+  open; saved-search/library files (16 MiB), image
+  thumbnails (existing 64 MiB), and the storage snapshot
+  (64 MiB) adopt `foundation::fs::read_bytes_bounded`.
+  Core preview head, folder-icon, shortcut, content-search,
+  RAR-volume, and index opens move to the non-blocking
+  regular-only open, and Properties tag read/edit enforces
+  its 1 GiB cap from bytes read. Browser cookies (32 MiB)
+  and HSTS (1 MiB) loads are bounded with the existing
+  empty-store fallback; web-storage, service-worker,
+  profile, and restore loads open no-follow non-blocking.
+  Mail capped/import/mailbox, Notes ENEX and reminder lock,
+  Calendar import, Backup chunk-present/donor/drill-policy
+  and envelope/encrypted inspect+verify opens are
+  non-blocking regular-only; envelope credential-mutation
+  reopens are no-follow and the header-rewrite payload copy
+  is bounded to the measured identity length. Notifications
+  `/proc/<pid>/stat` reads bound at 64 KiB. Caps, fallbacks,
+  and error vocabulary preserved; symlinks to regular
+  user/system files still load where they did.
+
 ### Chief 1441 cycle 2026-12-26: bounded-read sweep leg 4
 
 - Trash `.trashinfo`, recycle-bin `$I`, and `directorysizes`

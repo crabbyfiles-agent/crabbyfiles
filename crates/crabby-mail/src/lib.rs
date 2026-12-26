@@ -10472,8 +10472,8 @@ const MAX_MAILBOX_STORE_BYTES: u64 = 512 * 1024 * 1024;
 /// refused and the text must be strict UTF-8.
 fn read_mailbox_text_capped(path: &Path, cap: u64) -> Result<String, String> {
     use std::io::Read;
-    let file =
-        std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let file = foundation::fs::open_regular_nonblocking(path, true)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("read {}: {e}", path.display()))?;

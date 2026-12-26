@@ -81,7 +81,8 @@ pub(crate) fn read_import_text_capped(
     label: &str,
 ) -> Result<String, String> {
     use std::io::Read as _;
-    let file = std::fs::File::open(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let file = foundation::fs::open_regular_nonblocking(std::path::Path::new(path), true)
+        .map_err(|e| format!("cannot read {path}: {e}"))?;
     if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
         return Err(format!("{path} is not a regular file"));
     }

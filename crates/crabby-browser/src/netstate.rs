@@ -2811,13 +2811,23 @@ impl NetState {
         std::fs::create_dir_all(dir)?;
         let canon = dir.canonicalize()?;
         let cookie_file = canon.join("cookies.txt");
-        let cookies = std::fs::read_to_string(&cookie_file)
+        // Bounded loads: deserialize caps apply only after the
+        // read, so cap from bytes read (cookies 3000 x ~4 KiB
+        // worst case; HSTS 1024 entries). Over-cap/FIFO takes
+        // the existing empty-store fallback; strict UTF-8.
+        let cookies = foundation::fs::read_bytes_bounded(&cookie_file, 32 * 1024 * 1024, true)
+            .ok()
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
             .map(|text| CookieJar::deserialize(&text, now_unix()))
             .unwrap_or_default();
         let mut cache = HttpCache::default();
         cache.open_disk(&canon.join("cache"))?;
         let hsts_file = canon.join("hsts.txt");
-        let hsts = std::fs::read_to_string(&hsts_file)
+        let hsts = foundation::fs::read_bytes_bounded(&hsts_file, 1024 * 1024, true)
+            .ok()
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
             .map(|text| HstsStore::deserialize(&text, now_unix()))
             .unwrap_or_default();
         Ok(NetState {
@@ -5446,6 +5456,18 @@ mod tests {
         let mut bytes = encode_entry(&entry);
         bytes.push(0);
         assert!(decode_entry(&bytes).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1511_over_cap_hsts_loads_empty() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-netstate-bounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hsts.txt"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
+        let state = NetState::open(&dir).unwrap();
+        assert!(state.hsts.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

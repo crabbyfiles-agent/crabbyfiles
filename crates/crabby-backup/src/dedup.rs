@@ -421,7 +421,7 @@ pub fn chunk_present(store: &Path, sha256_hex: &str, plain_len: u32) -> bool {
         return false;
     }
     let mut header = [0u8; CHUNK_CONTAINER_HEADER];
-    fs::File::open(&path)
+    crate::open_regular_no_follow(&path)
         .and_then(|mut f| f.read_exact(&mut header))
         .map(|()| {
             &header[..8] == CHUNK_CONTAINER_MAGIC

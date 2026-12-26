@@ -1267,7 +1267,7 @@ pub(crate) fn read_text_file(path: &Path, max_bytes: u64) -> Option<String> {
     // guarantee against a file growing (or a special file
     // reporting a small size) between check and read.
     let mut bytes = Vec::new();
-    fs::File::open(path)
+    foundation::fs::open_regular_nonblocking(path, true)
         .ok()?
         .take(max_bytes + 1)
         .read_to_end(&mut bytes)

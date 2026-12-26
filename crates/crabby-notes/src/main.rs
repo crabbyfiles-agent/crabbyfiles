@@ -821,7 +821,8 @@ fn read_enex_file(path: &Path) -> Result<String, String> {
     // pair lets a swapped/growing file (or a special file whose
     // metadata length is 0) be read without bound. The `take`
     // cap is the enforcement; the length check only fails fast.
-    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = foundation::fs::open_regular_nonblocking(path, true)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("{}: {e}", path.display()))?;

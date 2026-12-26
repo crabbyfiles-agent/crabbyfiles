@@ -55,8 +55,8 @@ use ui::{LiveRegion, Role, Theme, ThemeKind};
 /// the user's own choice at these call sites.
 fn read_file_capped(path: &std::path::Path, cap: usize) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
-    let file =
-        std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = foundation::fs::open_regular_nonblocking(path, true)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
         return Err(format!("{} is not a regular file", path.display()));
     }
@@ -3083,13 +3083,14 @@ impl App {
                 return;
             }
         }
-        let text = match std::fs::File::open(&path).and_then(|f| {
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            f.take(MAX_IMPORT_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-                .map(|_| bytes)
-        }) {
+        let text = match foundation::fs::open_regular_nonblocking(std::path::Path::new(&path), true)
+            .and_then(|f| {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                f.take(MAX_IMPORT_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .map(|_| bytes)
+            }) {
             Ok(bytes) if bytes.len() > MAX_IMPORT_BYTES => {
                 self.status = format!("Import refused: file is over {MAX_IMPORT_BYTES} bytes");
                 return;

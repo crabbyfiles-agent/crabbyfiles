@@ -685,14 +685,12 @@ const MAX_LOCK_BYTES: u64 = 4 * 1024;
 
 fn read_lock_text(path: &Path) -> Option<String> {
     use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
+    let file = foundation::fs::open_regular_nonblocking(path, true).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
     let mut bytes = Vec::new();
-    file.take(MAX_LOCK_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    file.take(MAX_LOCK_BYTES + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > MAX_LOCK_BYTES {
         return None;
     }

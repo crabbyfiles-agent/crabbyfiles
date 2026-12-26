@@ -581,7 +581,7 @@ impl DonorStream {
             {
                 return None;
             }
-            fs::File::open(&action.donor_path)
+            crate::open_regular_no_follow(&action.donor_path)
                 .ok()
                 .map(DonorStream::Legacy)
         } else {

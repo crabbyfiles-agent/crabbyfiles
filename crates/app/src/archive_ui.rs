@@ -1237,7 +1237,16 @@ impl ArchiveJob {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let result = (|| -> Result<ExtractionReport, ArchiveError> {
-                    let data = std::fs::read(&path)?;
+                    // Bounded single open: the extract path never
+                    // had the browse path's size pre-check, and a
+                    // FIFO/device or grown file must not hang or
+                    // slurp past MAX_ARCHIVE_BYTES.
+                    let data = foundation::fs::read_bytes_bounded(&path, MAX_ARCHIVE_BYTES, true)?
+                        .ok_or_else(|| {
+                            ArchiveError::LimitExceeded(format!(
+                                "archive exceeds the {MAX_ARCHIVE_BYTES} byte in-memory limit"
+                            ))
+                        })?;
                     let rar_set = if detect_format(&data) == Some(ArchiveFormat::Rar) {
                         Some(
                             crabby_core::rar::load_rar_volume_set_with_limit_and_password(
@@ -1381,7 +1390,15 @@ fn open_archive_source(
             std::fs::write(path, &data)?;
             data
         }
-        None => Arc::from(std::fs::read(path)?),
+        None => Arc::from(
+            foundation::fs::read_bytes_bounded(path, MAX_ARCHIVE_BYTES, true)?.ok_or_else(
+                || {
+                    ArchiveError::LimitExceeded(format!(
+                        "archive exceeds the {MAX_ARCHIVE_BYTES} byte in-memory limit"
+                    ))
+                },
+            )?,
+        ),
     };
     let Some(format) = archive_format_label(&data) else {
         return Err(ArchiveError::Invalid("not an archive"));
@@ -1544,7 +1561,9 @@ impl App {
         let head = {
             use std::io::Read as _;
             let mut buf = vec![0u8; 40 * 1024];
-            match std::fs::File::open(path).and_then(|mut f| f.read(&mut buf)) {
+            match foundation::fs::open_regular_nonblocking(path, true)
+                .and_then(|mut f| f.read(&mut buf))
+            {
                 Ok(n) => {
                     buf.truncate(n);
                     buf

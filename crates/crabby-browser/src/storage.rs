@@ -68,7 +68,7 @@ pub fn open_web_storage(dir: &Path) -> std::io::Result<()> {
     };
     let read = (|| -> std::io::Result<String> {
         use std::io::Read;
-        let file = std::fs::File::open(dir.join(STORAGE_FILE))?;
+        let file = foundation::fs::open_regular_nonblocking(&dir.join(STORAGE_FILE), false)?;
         let mut buf = Vec::new();
         file.take(MAX_STORAGE_FILE_BYTES + 1)
             .read_to_end(&mut buf)?;
