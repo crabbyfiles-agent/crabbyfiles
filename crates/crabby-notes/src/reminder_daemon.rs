@@ -677,6 +677,28 @@ pub fn lock_path_for(store_path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Lock files hold one pid line; anything past this is not a
+/// lock this daemon wrote. Reads are single-open and capped
+/// during the read so a planted huge/special file at the lock
+/// path cannot be slurped unbounded (or block on a FIFO).
+const MAX_LOCK_BYTES: u64 = 4 * 1024;
+
+fn read_lock_text(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_LOCK_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_LOCK_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 impl DaemonLock {
     pub fn acquire(store_path: &Path) -> Result<DaemonLock, String> {
         let path = lock_path_for(store_path);
@@ -694,9 +716,8 @@ impl DaemonLock {
                     return Ok(DaemonLock { path, pid });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let holder = std::fs::read_to_string(&path)
-                        .ok()
-                        .and_then(|t| t.trim().parse::<u32>().ok());
+                    let holder =
+                        read_lock_text(&path).and_then(|t| t.trim().parse::<u32>().ok());
                     let alive = holder
                         .map(|h| h == pid || Path::new(&format!("/proc/{h}")).exists())
                         .unwrap_or(false);
@@ -721,7 +742,7 @@ impl DaemonLock {
 impl Drop for DaemonLock {
     fn drop(&mut self) {
         // Only remove our own lock, never a successor's.
-        if let Ok(text) = std::fs::read_to_string(&self.path) {
+        if let Some(text) = read_lock_text(&self.path) {
             if text.trim() == self.pid.to_string() {
                 let _ = std::fs::remove_file(&self.path);
             }
@@ -1156,6 +1177,20 @@ mod tests {
             let lock = DaemonLock::acquire(&path).unwrap();
             drop(lock);
         }
+    }
+
+    #[test]
+    fn lock_text_read_is_capped() {
+        let store = store_with(vec![]);
+        let path = temp_store("lockcap", &store);
+        let lock = lock_path_for(&path);
+        std::fs::write(&lock, "1234\n").unwrap();
+        assert_eq!(read_lock_text(&lock).as_deref(), Some("1234\n"));
+        // Oversized planted lock content reads as no holder,
+        // never an unbounded slurp.
+        std::fs::write(&lock, vec![b'9'; (MAX_LOCK_BYTES + 1) as usize]).unwrap();
+        assert_eq!(read_lock_text(&lock), None);
+        let _ = std::fs::remove_file(&lock);
     }
 
     #[test]
