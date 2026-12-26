@@ -6,6 +6,23 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1111 cycle 2026-12-26: Office sidecar loaders single-open
+
+- All 34 crabby-office sidecar-book loaders (autocorrect,
+  bibliography, tracked changes, mail merge, solver,
+  equations, array formulas, text boxes, and the rest) now
+  open through one crate-shared `open_regular_no_follow`
+  helper: a single non-blocking no-follow open with the
+  regular-file check on the opened handle, replacing the
+  metadata-check-then-blocking-`File::open` pair. A FIFO,
+  device, or symlink swapped in between check and open can
+  no longer hang the loader or be read through; the
+  existing per-book `take(cap + 1)` bounds, fallbacks, and
+  error vocabulary are preserved. This closes the Office
+  leg of the bounded-read sweep (Backup/Store already had
+  the same posture; Office package/text import and the
+  `--lint` reader were already non-blocking regular-only).
+
 ### Chief 1041 cycle 2026-12-26: Shell blocking-open reads closed
 
 - The last bounded-but-blocking `File::open` sites in
