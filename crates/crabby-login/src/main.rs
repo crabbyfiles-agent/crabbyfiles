@@ -28,9 +28,8 @@
 //! See docs/LOGIN_SCREEN.md.
 
 use crabby_suite_ui::chrome;
-use crabby_suite_ui::radius_token;
+use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
 
-use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text};
@@ -116,9 +115,11 @@ const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
 /// the shared `motion.duration.slow` token plus a 40ms
 /// offset (`SHAKE_DURATION_MS` in the model, exactly
 /// the previous 360ms); sidebar/command hover fades
-/// via the shared `ui::HoverMap` (`motion.hover-in`
-/// 120ms / `motion.hover-out` 180ms; reduced motion
-/// snaps), chrome only, and the event-loop wait is
+/// via the shared suite-ui `HoverFades` / `hover_fill`
+/// helper (`motion.hover-in` 120ms / `motion.hover-out`
+/// 180ms; reduced motion snaps; slot category 0 =
+/// sidebar sections, 1 = command-bar theme buttons
+/// 0..2), chrome only, and the event-loop wait is
 /// capped at `motion.frame-interval` while a fade is
 /// animating. The event-loop sleep cap below remains
 /// a wakeup bound — how
@@ -128,23 +129,6 @@ const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
 /// constant rather than borrowing a motion token
 /// with the wrong meaning.
 const TICK_WAKEUP_CAP: Duration = Duration::from_millis(250);
-
-/// Register `slot`'s hover state for this frame and return its
-/// current fade factor (0.0..=1.0). Called unconditionally for
-/// every sidebar/command element so fade-out progresses after
-/// the pointer leaves; slot category 0 = sidebar elements,
-/// 1 = command-bar elements (theme buttons 0..2, other
-/// buttons 16+).
-fn hover_fade(app: &App, slot: (u8, usize), hovered: bool) -> f32 {
-    app.hover_fades.borrow_mut().set(slot, hovered)
-}
-
-/// Hover fill colour at fade factor `fade`: the existing hover
-/// colour with its alpha scaled, so a settled fade is
-/// pixel-identical to the old instant hover fill.
-fn hover_fill(color: Color, fade: f32) -> Color {
-    color.scale_alpha(fade)
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum UiState {
@@ -322,11 +306,12 @@ struct App {
     accent: AccentChoice,
     ui_state: UiState,
     hover: Point,
-    /// Per-element sidebar/command hover fades (shared
-    /// `ui::HoverMap`: `motion.hover-in` 120ms /
-    /// `motion.hover-out` 180ms; reduced motion snaps).
-    /// Chrome only, never content/credential surfaces.
-    hover_fades: RefCell<ui::HoverMap<(u8, usize)>>,
+    /// Per-element sidebar/command hover fades via
+    /// the shared suite-ui `HoverFades` (`motion.hover-in`
+    /// 120ms / `motion.hover-out` 180ms; reduced motion
+    /// snaps). Chrome only, never content/credential
+    /// surfaces.
+    hover_fades: HoverFades,
     hits: Hits,
     status: String,
     demo: bool,
@@ -531,9 +516,7 @@ impl App {
             accent: AccentChoice::Coral,
             ui_state: UiState::Normal,
             hover: Point::new(-10.0, -10.0),
-            hover_fades: RefCell::new(ui::HoverMap::new(
-                crabby_suite_ui::SuiteA11y::load().reduced_motion(),
-            )),
+            hover_fades: HoverFades::new(crabby_suite_ui::SuiteA11y::load().reduced_motion()),
             hits: Hits::default(),
             status: if demo {
                 "Preview only: does not log you in. Demo stub accepts any entry.".into()
@@ -2261,8 +2244,7 @@ fn draw_clipped(
             // No instant hover fill existed here; fade in the
             // same white wash the active row uses (without its
             // accent bar), gated like MouseMove damage.
-            let fade = hover_fade(
-                app,
+            let fade = app.hover_fades.fade(
                 (0, i),
                 i != 0
                     && row.contains(app.hover)
@@ -2424,8 +2406,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, right: f32, pal
         );
         // As in the sidebar: no instant hover fill existed;
         // fade in the active row's white wash on the pill.
-        let fade = hover_fade(
-            app,
+        let fade = app.hover_fades.fade(
             (1, i),
             app.kind != *kind
                 && r.contains(app.hover)
@@ -4314,7 +4295,6 @@ fn main() {
         // wait at the frame interval.
         let hover_animating = app
             .hover_fades
-            .borrow_mut()
             .tick(hover_last_tick.elapsed().as_secs_f32());
         hover_last_tick = Instant::now();
         if hover_animating
@@ -5436,14 +5416,14 @@ mod ui_overhaul_tests {
         assert_eq!(hover_fill(Color::WHITE, 0.5).a, 128);
         assert_eq!(hover_fill(Color::WHITE, 0.0).a, 0);
         // A partial tick lands strictly between rest and full.
-        let mut fades: ui::HoverMap<(u8, usize)> = ui::HoverMap::new(false);
-        assert_eq!(fades.set((0, 1), true), 0.0);
+        let fades = HoverFades::new(false);
+        assert_eq!(fades.fade((0, 1), true), 0.0);
         assert!(fades.tick(0.016));
-        let v = fades.set((0, 1), true);
+        let v = fades.fade((0, 1), true);
         assert!(v > 0.0 && v < 1.0, "{v}");
         // Reduced motion snaps straight to full.
-        let mut reduced: ui::HoverMap<(u8, usize)> = ui::HoverMap::new(true);
-        assert_eq!(reduced.set((1, 0), true), 1.0);
+        let reduced = HoverFades::new(true);
+        assert_eq!(reduced.fade((1, 0), true), 1.0);
     }
 
     #[test]
