@@ -28,7 +28,7 @@
 //! owns the real lock surface. See docs/LOCK_SCREEN.md.
 
 use crabby_suite_ui::chrome;
-use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
+use crabby_suite_ui::{hover_fill, radius_token, shadow_alpha, HoverFades};
 
 use std::time::{Duration, Instant};
 
@@ -2215,7 +2215,7 @@ fn draw_lock_panel(
         radius_token(10.0),
         Point::new(0.0, 3.0),
         8.0,
-        Color::BLACK.with_alpha(36),
+        Color::BLACK.with_alpha(shadow_alpha::FLOATING),
     );
     p.rounded_rect(field, radius_token(10.0), pal.paper);
     let field_border = match feedback {
@@ -3202,7 +3202,7 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
         radius_token(14.0),
         Point::new(0.0, 6.0),
         16.0,
-        Color::BLACK.with_alpha(80),
+        Color::BLACK.with_alpha(shadow_alpha::CARD),
     );
     p.rounded_rect(
         r,
@@ -4776,6 +4776,12 @@ mod lock6_tests {
         // Reduced motion snaps straight to full.
         let reduced = super::HoverFades::new(true);
         assert_eq!(reduced.fade((1, 0), true), 1.0);
+    }
+
+    #[test]
+    fn shadow_alpha_levels_pinned() {
+        assert_eq!(super::shadow_alpha::FLOATING, 36);
+        assert_eq!(super::shadow_alpha::CARD, 80);
     }
 
     #[test]
