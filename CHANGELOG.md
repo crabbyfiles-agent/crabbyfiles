@@ -6,6 +6,21 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1411 cycle 2026-12-26: bounded-read sweep leg 3
+
+- Browser/Mail/Backup loaders adopt
+  `foundation::fs::read_bytes_bounded`: reading-list import
+  (existing 8 MiB cap) and form-upload file picker (existing
+  16 MiB cap) drop their metadata-then-read race, the
+  tear-off handoff (existing 256 KiB cap) is no longer read
+  whole before its size filter, disk-cache entries are read
+  bounded and no-follow so a planted symlink/FIFO or
+  over-cap entry is skipped without escaping the cache dir,
+  Mail SRV/TXT resolver reads `/etc/resolv.conf` bounded at
+  64 KiB, and Backup lock hostname reads `/etc/hostname`
+  bounded at 4 KiB. Error/status vocabulary preserved;
+  symlinks to regular user-picked/system files still load.
+
 ### Chief 1341 cycle 2026-12-26: bounded-read sweep leg 2
 
 - Remaining app/core state/config loads adopt

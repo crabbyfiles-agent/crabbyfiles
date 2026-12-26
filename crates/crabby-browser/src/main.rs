@@ -3524,23 +3524,21 @@ impl App {
     /// hostile-input-safe `import_html`.
     fn import_reading_list(&mut self, path: &std::path::Path) {
         const MAX_IMPORT_BYTES: u64 = 8 * 1024 * 1024;
-        let bytes = match std::fs::metadata(path) {
-            Ok(meta) if meta.len() > MAX_IMPORT_BYTES => {
+        // Bounded single-open read: a file swapped for a
+        // FIFO/device or grown past the cap between a metadata
+        // check and the read refuses promptly instead of
+        // hanging or loading whole. Symlinks to a regular
+        // bookmark file still import.
+        let bytes = match foundation::fs::read_bytes_bounded(path, MAX_IMPORT_BYTES, true) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
                 self.status = format!(
-                    "{} is {} - reading-list imports are capped at {}",
+                    "{} - reading-list imports are capped at {}",
                     path.file_name().unwrap_or_default().to_string_lossy(),
-                    human_bytes(meta.len()),
                     human_bytes(MAX_IMPORT_BYTES)
                 );
                 return;
             }
-            Ok(_) => match std::fs::read(path) {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    self.status = format!("Could not read that file: {e}");
-                    return;
-                }
-            },
             Err(e) => {
                 self.status = format!("Could not read that file: {e}");
                 return;
@@ -10561,16 +10559,18 @@ impl App {
             return;
         }
         let key = key.clone();
-        match std::fs::metadata(&path) {
-            Ok(meta) if meta.len() > MAX_UPLOAD_BYTES => {
+        // Bounded single-open read (see import_reading_list):
+        // no metadata/read race, no FIFO hang, cap enforced
+        // on the bytes actually read.
+        match foundation::fs::read_bytes_bounded(&path, MAX_UPLOAD_BYTES, true) {
+            Ok(None) => {
                 self.status = format!(
-                    "{} is {} - uploads are capped at {}",
+                    "{} - uploads are capped at {}",
                     path.file_name().unwrap_or_default().to_string_lossy(),
-                    human_bytes(meta.len()),
                     human_bytes(MAX_UPLOAD_BYTES)
                 );
             }
-            Ok(_) => match std::fs::read(&path) {
+            Ok(Some(bytes)) => match Ok::<Vec<u8>, std::io::Error>(bytes) {
                 Ok(bytes) => {
                     let name = path
                         .file_name()
@@ -12244,11 +12244,18 @@ fn main() {
         // Leap-17 tear-off child: read the bounded handoff
         // once, delete it, and open the torn tabs. A missing
         // or hostile file opens a normal window and says so.
-        let plan = std::fs::read(path)
-            .ok()
-            .filter(|bytes| bytes.len() <= MAX_TEAROFF_BYTES)
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .and_then(|text| TearOffPlan::decode(&text));
+        // Bounded single-open read: an oversized or
+        // non-regular handoff is refused without loading it
+        // whole first.
+        let plan = foundation::fs::read_bytes_bounded(
+            std::path::Path::new(path),
+            MAX_TEAROFF_BYTES as u64,
+            true,
+        )
+        .ok()
+        .flatten()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| TearOffPlan::decode(&text));
         let _ = std::fs::remove_file(path);
         match plan {
             Some(plan) => {

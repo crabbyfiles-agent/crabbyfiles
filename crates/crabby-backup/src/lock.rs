@@ -181,7 +181,13 @@ fn host_name() -> String {
             }
         }
     }
-    if let Ok(v) = fs::read_to_string("/etc/hostname") {
+    // Bounded read (4 KiB, symlinks followed): hostname is
+    // a tiny file; a swapped FIFO/device must not hang lock
+    // acquisition.
+    if let Ok(Some(bytes)) =
+        foundation::fs::read_bytes_bounded(std::path::Path::new("/etc/hostname"), 4 * 1024, true)
+    {
+        let v = String::from_utf8_lossy(&bytes);
         if !v.trim().is_empty() {
             return sanitize_field(&v);
         }
