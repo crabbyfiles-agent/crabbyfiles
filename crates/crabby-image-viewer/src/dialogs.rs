@@ -354,8 +354,13 @@ pub(crate) fn draw_tools(
     let area = Rect::new(0.0, top_h(), w - right_w(app), h - top_h() - status_h());
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    p.fill_rect(area, ip.content);
-    text.draw(&mut p, t.tools, 20.0, area.y() + 40.0, 26.0, ip.ink);
+    // Cream/navy canvas surround; group cards opaque.
+    p.rounded_rect_gradient(area, 0.0, ip.bg_top, ip.bg_bottom);
+    p.fill_rect(
+        Rect::new(20.0, area.y() + 14.0, 36.0, 3.0),
+        ip.design.accent_mark,
+    );
+    text.draw(&mut p, t.tools, 20.0, area.y() + 44.0, 26.0, ip.ink);
     let sub = match &app.dup_scan {
         Some(scan) => format!(
             "{} · {} group(s) · {} reclaimable · {} photo(s) scanned{} · D closes, arrows choose group, Enter opens keeper, N dismisses",
@@ -405,10 +410,24 @@ pub(crate) fn draw_tools(
             continue;
         }
         let group = &scan.groups[gi];
-        p.rounded_rect(r, 12.0, ip.card);
-        if gi == app.dup_selected {
-            p.border(r, 12.0, 2.0, ip.accent);
-        }
+        p.shadow(
+            r,
+            ip.design.radius_card,
+            Point::new(0.0, 3.0),
+            10.0,
+            ip.design.shadow,
+        );
+        p.rounded_rect(r, ip.design.radius_card, ip.card);
+        p.border(
+            r,
+            ip.design.radius_card,
+            if gi == app.dup_selected { 2.0 } else { 1.0 },
+            if gi == app.dup_selected {
+                ip.accent
+            } else {
+                ip.line
+            },
+        );
         let keeper_name = app
             .items
             .get(group.keeper)
@@ -475,12 +494,16 @@ pub(crate) fn draw_albums(
     {
         let mut p = Painter::new(fb);
         p.set_scale(scale);
-        p.fill_rect(area, ip.content);
+        p.rounded_rect_gradient(area, 0.0, ip.bg_top, ip.bg_bottom);
+        p.fill_rect(
+            Rect::new(20.0, area.y() + 14.0, 36.0, 3.0),
+            ip.design.accent_mark,
+        );
         text.draw(
             &mut p,
             strings(app.locale).albums,
             20.0,
-            area.y() + 40.0,
+            area.y() + 44.0,
             26.0,
             ip.ink,
         );
@@ -503,10 +526,10 @@ pub(crate) fn draw_albums(
         // Search / filter control bar.
         for (i, (r, ctl, label, active)) in album_controls(app, area).into_iter().enumerate() {
             if ctl == AlbumCtl::Search {
-                p.rounded_rect(r, 9.0, ip.field);
+                p.rounded_rect(r, ip.design.radius_control, ip.field);
                 p.border(
                     r,
-                    9.0,
+                    ip.design.radius_control,
                     if app.search_focus { 1.8 } else { 1.0 },
                     if app.search_focus { ip.accent } else { ip.line },
                 );
@@ -577,8 +600,16 @@ pub(crate) fn draw_albums(
         {
             let mut p = Painter::new(fb);
             p.set_scale(scale);
-            p.rounded_rect(r, 12.0, ip.card);
-            p.rounded_rect(img_rect, 12.0, ip.thumb_bg);
+            p.shadow(
+                r,
+                ip.design.radius_card,
+                Point::new(0.0, 3.0),
+                10.0,
+                ip.design.shadow,
+            );
+            p.rounded_rect(r, ip.design.radius_card, ip.card);
+            p.border(r, ip.design.radius_card, 1.0, ip.line);
+            p.rounded_rect(img_rect, ip.design.radius_card, ip.thumb_bg);
         }
         if let Some(img) = cover {
             blit_fit(fb, img, img_rect.inset(3.0, 3.0, 3.0, 3.0), scale, true);
@@ -586,7 +617,7 @@ pub(crate) fn draw_albums(
         let mut p = Painter::new(fb);
         p.set_scale(scale);
         if r.contains(app.hover) {
-            p.border(r, 12.0, 2.0, ip.accent);
+            p.border(r, ip.design.radius_card, 2.0, ip.accent);
         }
         let kind_label = match kind {
             AlbumKind::AllPhotos => "LIBRARY",

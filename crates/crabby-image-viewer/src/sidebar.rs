@@ -212,16 +212,23 @@ pub(crate) fn draw_edit_panel(
 ) {
     let layout = edit_layout(w, h);
     let panel = layout.panel;
-    if app.theme_kind == ThemeKind::Glass {
-        p.glass_panel(panel, 0.0, ip.content, 8.0);
-    } else {
-        p.fill_rect(panel, ip.content);
-    }
-    p.line(
-        Point::new(panel.x(), panel.y()),
-        Point::new(panel.x(), panel.bottom()),
-        1.0,
-        ip.line,
+    // Opaque clipped card in every theme (Glass rule:
+    // panels carry reading material; only chrome is
+    // translucent). Geometry/hits unchanged — the card
+    // insets inside the reserved panel rect.
+    let card = panel.inset(6.0, 6.0, 6.0, 6.0);
+    p.shadow(
+        card,
+        ip.design.radius_card,
+        Point::new(0.0, 4.0),
+        14.0,
+        ip.design.shadow,
+    );
+    p.rounded_rect(card, ip.design.radius_card, ip.content);
+    p.border(card, ip.design.radius_card, 1.0, ip.line);
+    p.fill_rect(
+        Rect::new(panel.x() + 16.0, panel.y() + 12.0, 36.0, 3.0),
+        ip.design.accent_mark,
     );
     let x = panel.x() + 16.0;
     text.draw(
@@ -250,7 +257,8 @@ pub(crate) fn draw_edit_panel(
 
     // Histogram of the edited preview.
     let hist_rect = Rect::new(x, panel.y() + 58.0, panel.width() - 32.0, 56.0);
-    p.rounded_rect(hist_rect, 10.0, ip.canvas);
+    p.rounded_rect(hist_rect, ip.design.radius_control, ip.canvas);
+    p.border(hist_rect, ip.design.radius_control, 1.0, ip.line);
     if let Some(preview) = app.edited_preview() {
         let hist = Histogram::compute(preview);
         // RGB channels (common-normalized, translucent so
@@ -465,8 +473,15 @@ pub(crate) fn draw_curation(
 ) {
     let layout = curation_layout(panel, bottom);
     let card = layout.card;
-    p.rounded_rect(card, 12.0, ip.card);
-    p.border(card, 12.0, 1.0, ip.line);
+    p.shadow(
+        card,
+        ip.design.radius_card,
+        Point::new(0.0, 2.0),
+        8.0,
+        ip.design.shadow,
+    );
+    p.rounded_rect(card, ip.design.radius_card, ip.card);
+    p.border(card, ip.design.radius_card, 1.0, ip.line);
     let f = grown(1.0, ui_scale(), 0.45);
     text.draw(
         p,
@@ -530,7 +545,7 @@ pub(crate) fn draw_curation(
     );
     // Tag entry field + Add.
     let field = layout.tag_field;
-    p.rounded_rect(field, 9.0, ip.field);
+    p.rounded_rect(field, ip.design.radius_control, ip.field);
     p.border(
         field,
         9.0,
@@ -637,16 +652,20 @@ pub(crate) fn draw_info(
     let top = if app.chrome { top_h() } else { 0.0 };
     let bottom = if app.chrome { h - status_h() } else { h };
     let panel = Rect::new(w - info_w(), top, info_w(), bottom - top);
-    if app.theme_kind == ThemeKind::Glass {
-        p.glass_panel(panel, 0.0, ip.content, 8.0);
-    } else {
-        p.fill_rect(panel, ip.content);
-    }
-    p.line(
-        Point::new(panel.x(), top),
-        Point::new(panel.x(), bottom),
-        1.0,
-        ip.line,
+    // Opaque clipped card in every theme (see Edit panel).
+    let card = panel.inset(6.0, 6.0, 6.0, 6.0);
+    p.shadow(
+        card,
+        ip.design.radius_card,
+        Point::new(0.0, 4.0),
+        14.0,
+        ip.design.shadow,
+    );
+    p.rounded_rect(card, ip.design.radius_card, ip.content);
+    p.border(card, ip.design.radius_card, 1.0, ip.line);
+    p.fill_rect(
+        Rect::new(panel.x() + 18.0, top + 12.0, 36.0, 3.0),
+        ip.design.accent_mark,
     );
     let f = grown(1.0, ui_scale(), 0.5);
     text.draw(

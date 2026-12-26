@@ -16,16 +16,39 @@ pub(crate) fn draw_canvas(
     let mut p_owned = Painter::new(fb);
     p_owned.set_scale(scale);
     let p = &mut p_owned;
-    // Photo canvas: near-black in every theme, like Photos/Lightroom.
+    // Photo stage: literal-neutral near-black in every
+    // theme, like Photos/Lightroom, framed by a rounded
+    // hairline inset from the viewport edge (geometry and
+    // fit unchanged; the frame is paint-only).
     p.fill_rect(vp, ip.canvas);
+    let stage = vp.inset(10.0, 10.0, 10.0, 10.0);
+    p.border(stage, ip.design.radius_card, 1.0, ip.on_pill.with_alpha(28));
     if app.items.is_empty() {
         draw_empty(app, text, p, vp, ip);
         return;
     }
     if let Some(err) = &app.error {
         let card = Rect::new(vp.center().x - 300.0, vp.center().y - 70.0, 600.0, 140.0);
-        p.rounded_rect(card, 14.0, ip.error_card);
-        p.border(card, 14.0, 1.0, ip.on_pill.with_alpha(50));
+        p.shadow(
+            card,
+            ip.design.radius_dialog,
+            Point::new(0.0, 6.0),
+            18.0,
+            ip.design.shadow,
+        );
+        p.rounded_rect(card, ip.design.radius_dialog, ip.error_card);
+        p.border(
+            card,
+            ip.design.radius_dialog,
+            1.0,
+            ip.on_pill.with_alpha(50),
+        );
+        // Accent rule + danger dot: the one coral mark on
+        // the neutral error card.
+        p.fill_rect(
+            Rect::new(card.x() + 24.0, card.y() + 14.0, 36.0, 3.0),
+            ip.design.accent_mark,
+        );
         centered_label(
             text,
             p,
@@ -240,11 +263,29 @@ pub(crate) fn draw_canvas(
 
 pub(crate) fn draw_empty(app: &App, text: &Text, p: &mut Painter, vp: Rect, ip: &ImagePalette) {
     let c = vp.center();
-    p.circle(Point::new(c.x, c.y - 90.0), 44.0, ip.accent);
-    p.circle(Point::new(c.x - 16.0, c.y - 104.0), 10.0, ip.on_pill);
-    p.circle(Point::new(c.x + 16.0, c.y - 104.0), 10.0, ip.on_pill);
-    p.circle(Point::new(c.x - 16.0, c.y - 104.0), 4.5, ip.canvas);
-    p.circle(Point::new(c.x + 16.0, c.y - 104.0), 4.5, ip.canvas);
+    // Neutral stage card (also covers the gallery-empty
+    // call, where the surround is cream/navy canvas):
+    // opaque, rounded, clipped-look hairline.
+    let stage = vp.inset(14.0, 14.0, 14.0, 14.0);
+    p.shadow(
+        stage,
+        ip.design.radius_card,
+        Point::new(0.0, 4.0),
+        14.0,
+        ip.design.shadow,
+    );
+    p.rounded_rect(stage, ip.design.radius_card, ip.canvas);
+    p.border(stage, ip.design.radius_card, 1.0, ip.on_pill.with_alpha(28));
+    // Small shared crab mark in a soft accent disc — no
+    // oversized logo tile/face.
+    p.circle(Point::new(c.x, c.y - 90.0), 30.0, ip.design.accent_soft);
+    p.circle_border(
+        Point::new(c.x, c.y - 90.0),
+        30.0,
+        1.0,
+        ip.accent.with_alpha(90),
+    );
+    suite::crab_mark(p, Point::new(c.x, c.y - 90.0), 13.0, ip.design.accent_mark);
     let title = Rect::new(vp.x(), c.y - 24.0, vp.width(), 36.0);
     centered_label(text, p, "Crabby Image Viewer", title, 28.0, ip.on_pill);
     let sub = Rect::new(vp.x(), c.y + 16.0, vp.width(), 26.0);
@@ -266,15 +307,10 @@ pub(crate) fn draw_empty(app: &App, text: &Text, p: &mut Painter, vp: Rect, ip: 
         ip.on_pill.with_alpha(190),
     );
     let btn = demo_button(vp);
-    p.rounded_rect(
-        btn,
-        10.0,
-        if btn.contains(app.hover) {
-            crabby_suite_ui::CRAB
-        } else {
-            ip.accent
-        },
-    );
+    p.rounded_rect(btn, btn.height() / 2.0, ip.design.accent_fill);
+    if btn.contains(app.hover) {
+        p.rounded_rect(btn, btn.height() / 2.0, Color::WHITE.with_alpha(22));
+    }
     centered_label(
         text,
         p,
@@ -296,7 +332,7 @@ pub(crate) fn draw_empty(app: &App, text: &Text, p: &mut Painter, vp: Rect, ip: 
         );
         for (i, r) in rects.into_iter().enumerate() {
             if r.contains(app.hover) {
-                p.rounded_rect(r, 8.0, ip.on_pill.with_alpha(28));
+                p.rounded_rect(r, ip.design.radius_control, ip.on_pill.with_alpha(28));
             }
             let name = app.recents.paths[i]
                 .file_name()
@@ -348,9 +384,20 @@ pub(crate) fn draw_filmstrip(
         return;
     }
     let strip = Rect::new(0.0, h - status_h() - film_h(), w, film_h());
-    // Filmstrip tray matching the toolbar/status chrome.
-    p.rounded_rect_gradient(strip, 0.0, ip.chrome, ip.chrome_bottom);
-    p.fill_rect(Rect::new(0.0, strip.y(), w, 1.0), ip.on_pill.with_alpha(40));
+    // Floating filmstrip tray card matching the
+    // toolbar/status chrome (translucent in Glass: it is
+    // chrome; thumbnails stay opaque). Thumb geometry is
+    // unchanged — the tray insets around them.
+    let tray = strip.inset(8.0, 4.0, 8.0, 4.0);
+    p.shadow(
+        tray,
+        ip.design.radius_card,
+        Point::new(0.0, 3.0),
+        12.0,
+        ip.design.shadow,
+    );
+    p.rounded_rect_gradient(tray, ip.design.radius_card, ip.chrome, ip.chrome_bottom);
+    p.border(tray, ip.design.radius_card, 1.0, ip.teal.with_alpha(70));
     // Warm the thumb cache first (mutable), then paint from
     // borrowed thumbs: cloning every visible thumbnail per
     // draw was pure waste (Leap-2 review).
@@ -363,7 +410,7 @@ pub(crate) fn draw_filmstrip(
         {
             let mut p = Painter::new(fb);
             p.set_scale(scale);
-            p.rounded_rect(r, 8.0, ip.thumb_bg);
+            p.rounded_rect(r, ip.design.radius_control, ip.thumb_bg);
         }
         if let Some(img) = thumb {
             blit_fit(fb, img, r.inset(3.0, 3.0, 3.0, 3.0), scale, false);
@@ -384,9 +431,9 @@ pub(crate) fn draw_filmstrip(
             p.circle_border(c, 5.5, 1.4, ip.on_pill);
         }
         if i == app.index {
-            p.border(r, 8.0, 2.5, ip.accent);
+            p.border(r, ip.design.radius_control, 2.5, ip.accent);
         } else if r.contains(app.hover) {
-            p.border(r, 8.0, 1.5, ip.on_pill.with_alpha(120));
+            p.border(r, ip.design.radius_control, 1.5, ip.on_pill.with_alpha(120));
         }
     }
 }
@@ -404,7 +451,9 @@ pub(crate) fn draw_grid(
     p_owned.set_scale(scale);
     let p = &mut p_owned;
     let area = Rect::new(0.0, top_h(), w - right_w(app), h - top_h() - status_h());
-    p.fill_rect(area, ip.content);
+    // Cream (Light) / navy (Dark+Glass) canvas surround;
+    // photo cards below are opaque in every theme.
+    p.rounded_rect_gradient(area, 0.0, ip.bg_top, ip.bg_bottom);
     if app.items.is_empty() {
         draw_empty(app, text, p, area, ip);
         return;
@@ -429,8 +478,16 @@ pub(crate) fn draw_grid(
         {
             let mut p = Painter::new(fb);
             p.set_scale(scale);
-            p.rounded_rect(r, 10.0, ip.card);
-            p.rounded_rect(img_rect, 10.0, ip.thumb_bg);
+            p.shadow(
+                r,
+                ip.design.radius_card,
+                Point::new(0.0, 3.0),
+                10.0,
+                ip.design.shadow,
+            );
+            p.rounded_rect(r, ip.design.radius_card, ip.card);
+            p.border(r, ip.design.radius_card, 1.0, ip.line);
+            p.rounded_rect(img_rect, ip.design.radius_card, ip.thumb_bg);
         }
         if let Some(img) = thumb {
             blit_fit(fb, img, img_rect.inset(4.0, 4.0, 4.0, 4.0), scale, false);
@@ -448,9 +505,9 @@ pub(crate) fn draw_grid(
             );
         }
         if i == app.index {
-            p.border(r, 10.0, 2.5, ip.accent);
+            p.border(r, ip.design.radius_card, 2.5, ip.accent);
         } else if r.contains(app.hover) {
-            p.border(r, 10.0, 1.5, ip.line);
+            p.border(r, ip.design.radius_card, 1.5, ip.design.border_strong);
         }
         // Library overlay: favorite dot + star rating pill.
         if let Some(entry) = app.lib_id_of(i).and_then(|id| app.library.get(id)) {
