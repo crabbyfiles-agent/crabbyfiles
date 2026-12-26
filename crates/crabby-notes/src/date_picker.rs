@@ -49,26 +49,19 @@ pub fn days_in_month(year: i64, month: u32) -> u32 {
 /// [`civil_from_days`]. Valid for the full picker range and the
 /// adjacent-month spill either side of it.
 pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = ((month + 9) % 12) as i64;
-    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    // Preserve this wrapper's legacy out-of-range month mapping
+    // (`mp = (month + 9) % 12`, with the year shifted only for
+    // `month <= 2`) while delegating the arithmetic: pick the
+    // canonical month with the same `mp`, and offset the year so
+    // foundation's own Jan/Feb shift lands on the same base year.
+    let mp = month.wrapping_add(9) % 12;
+    let canonical_month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let canonical_year = year + i64::from(canonical_month <= 2) - i64::from(month <= 2);
+    foundation::time::days_from_civil(canonical_year, canonical_month, day)
 }
 
 pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if month <= 2 { y + 1 } else { y }, month, day)
+    foundation::time::civil_from_days(days)
 }
 
 /// Monday-first weekday of a civil date: 0 = Monday .. 6 = Sunday.
