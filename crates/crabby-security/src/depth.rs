@@ -3150,9 +3150,9 @@ mod tests {
             .policy
             .set_granted(AgentScope::ReadStatus, true)
             .unwrap();
-        state
+        assert!(state
             .audit
-            .append_local("security.test", "target", "detail");
+            .append_local("security.test", "target", "detail"));
         state.save(&dir).unwrap();
 
         let loaded = PersistedState::load(&dir).unwrap();
@@ -3459,11 +3459,11 @@ mod hostile_tests {
             std::env::temp_dir().join(format!("crabby-proof26-clobber-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut first = PersistedState::default();
-        first.audit.append_local("act", "t", "one");
+        assert!(first.audit.append_local("act", "t", "one"));
         first.save(&dir).unwrap();
         let mut stale = PersistedState::load(&dir).unwrap();
         let mut newer = PersistedState::load(&dir).unwrap();
-        newer.audit.append_local("act", "t", "two");
+        assert!(newer.audit.append_local("act", "t", "two"));
         newer.save(&dir).unwrap();
         // The stale writer must not roll the audit back to one
         // entry (or resurrect the grants/privacy it loaded).
@@ -3489,7 +3489,7 @@ mod hostile_tests {
             std::env::temp_dir().join(format!("crabby-depth-anchor-del-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut state = PersistedState::default();
-        state.audit.append_local("act", "t", "ok");
+        assert!(state.audit.append_local("act", "t", "ok"));
         state.save(&dir).unwrap();
         std::fs::remove_file(dir.join("audit-head.txt")).unwrap();
         assert!(PersistedState::load(&dir).is_err());
@@ -3510,7 +3510,7 @@ mod hostile_tests {
         // not steal/remove the other writer's lock.
         std::fs::write(dir.join(".save.lock"), "pid 999999\n").unwrap();
         let mut state = PersistedState::default();
-        state.audit.append_local("act", "t", "one");
+        assert!(state.audit.append_local("act", "t", "one"));
         assert!(state.save(&dir).is_err(), "locked save must refuse");
         assert!(!dir.join("audit.txt").exists(), "nothing written");
         assert_eq!(
@@ -4144,7 +4144,7 @@ mod security3_tests {
     fn generation_manifest_mixed_tampered_and_legacy() {
         let dir = temp_dir("manifest").join("crabby-security");
         let mut state = PersistedState::default();
-        state.audit.append_local("act", "t", "one");
+        assert!(state.audit.append_local("act", "t", "one"));
         state.save(&dir).unwrap();
         assert!(dir.join(MANIFEST_NAME).exists());
         assert!(PersistedState::load(&dir).is_ok());
@@ -4412,9 +4412,9 @@ mod security_depth_hardening_tests {
     #[test]
     fn persisted_state_debug_is_counts_only() {
         let mut state = PersistedState::default();
-        state
+        assert!(state
             .audit
-            .append_local("act", "/tmp/password=hunter2", "token=hunter2");
+            .append_local("act", "/tmp/password=hunter2", "token=hunter2"));
         state.loaded_fingerprint = Some("fingerprint-hunter2".into());
         let debug = format!("{state:?}");
         assert!(!debug.contains("hunter2"), "{debug}");
