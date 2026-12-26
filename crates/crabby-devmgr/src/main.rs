@@ -31,8 +31,8 @@ use std::time::{Duration, Instant};
 use crabby_devmgr::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke, wash_alpha,
-    HoverFades,
+    content, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke,
+    wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -1644,7 +1644,7 @@ struct Layout {
 /// space.*/radius.*/density.* from shared metrics.
 fn layout_content(w: f32, h: f32) -> Layout {
     let m = crabby_suite_ui::density_metrics();
-    let content_w = w.min(1680.0);
+    let content_w = w.min(content::COMPACT);
     let ox = (w - content_w) / 2.0;
     let content_h = h.min(1080.0);
     let oy = (h - content_h) / 2.0;
@@ -4366,5 +4366,18 @@ mod stroke_token_tests {
         assert_eq!(stroke::EMPHASIS, 1.8);
         assert_eq!(stroke::GLYPH_BOLD, 2.2);
         assert_eq!(stroke::GLYPH_HEAVY, 2.6);
+    }
+}
+
+#[cfg(test)]
+mod content_token_tests {
+    use super::content;
+
+    #[test]
+    fn content_max_width_level_pinned() {
+        // Shared layout.content.max-width.* level pins the
+        // exact nominal cap this app used before adoption;
+        // density does not scale a readability measure.
+        assert_eq!(content::COMPACT, 1680.0);
     }
 }

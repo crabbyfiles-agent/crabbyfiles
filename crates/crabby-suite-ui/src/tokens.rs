@@ -1,6 +1,7 @@
 //! Shared token-plus-offset helpers for spacing, type and
 //! icon size, plus the `elevation.*` shadow scale and the
-//! `stroke.width.*` stroke scale.
+//! `stroke.width.*` stroke scale and the
+//! `layout.content.max-width.*` content cap scale.
 //!
 //! This is the single owner of the `space_token` /
 //! `type_token` pair that the system apps (devmgr, diskmgr,
@@ -402,6 +403,33 @@ pub fn elevation_token(offset_y: f32, blur: f32) -> Elevation {
     Elevation::new(offset_y, blur)
 }
 
+/// `layout.content.max-width.*` scale: the exact centred
+/// content-column caps the system apps already used on
+/// wide windows, named by role so a future reconciliation
+/// has one place to land. Values are nominal layout
+/// widths and do not scale by density (the cap is a
+/// readability measure, not a density length); the two
+/// near-duplicate levels are preserved exactly rather
+/// than reconciled. Panel/dialog/column caps inside the
+/// content column stay literal at call sites.
+pub mod content {
+    /// Compact content cap (devmgr/diskmgr).
+    pub const COMPACT: f32 = 1680.0;
+    /// Standard content cap (the other system apps).
+    pub const STANDARD: f32 = 1720.0;
+}
+
+/// `layout.content.max-width.*` helper for an off-scale
+/// cap: name a nominal width, preserving it exactly.
+/// Non-finite or non-positive widths fail closed to a
+/// zero-width cap.
+pub fn content_token(nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    nominal
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -661,6 +689,21 @@ mod tests {
             (2.0, -8.0),
         ] {
             assert_eq!(elevation_token(y, b), Elevation::new(0.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn content_max_width_scale_preserves_nominal_caps() {
+        // Levels pin the exact caps the apps already used.
+        assert_eq!(content::COMPACT, 1680.0);
+        assert_eq!(content::STANDARD, 1720.0);
+        assert_eq!(content_token(content::COMPACT), 1680.0);
+        assert_eq!(content_token(content::STANDARD), 1720.0);
+        // Off-scale caps pass through nominally; invalid
+        // widths fail closed to zero.
+        assert_eq!(content_token(1440.0), 1440.0);
+        for nominal in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1720.0] {
+            assert_eq!(content_token(nominal), 0.0);
         }
     }
 }

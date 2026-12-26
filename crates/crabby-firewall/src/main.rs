@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use crabby_firewall::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke, wash_alpha,
-    HoverFades,
+    content, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke,
+    wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -1182,7 +1182,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
         Rect::new(16.0, 224.0, sidebar_w - 32.0, 40.0),
     ];
     let avail = w - sidebar_w;
-    let content_w = avail.min(1720.0);
+    let content_w = avail.min(content::STANDARD);
     let cx = sidebar_w + (avail - content_w) / 2.0;
     let pad = 28.0;
     let content = Rect::new(cx + pad, 0.0, content_w - pad * 2.0, h);
@@ -4005,5 +4005,18 @@ mod stroke_token_tests {
         assert_eq!(stroke::RING, 1.5);
         assert_eq!(stroke::EMPHASIS, 1.8);
         assert_eq!(stroke::FOCUS, 2.0);
+    }
+}
+
+#[cfg(test)]
+mod content_token_tests {
+    use super::content;
+
+    #[test]
+    fn content_max_width_level_pinned() {
+        // Shared layout.content.max-width.* level pins the
+        // exact nominal cap this app used before adoption;
+        // density does not scale a readability measure.
+        assert_eq!(content::STANDARD, 1720.0);
     }
 }
