@@ -170,22 +170,7 @@ fn unfold(raw: &str) -> AlarmExtResult<Vec<String>> {
     Ok(lines)
 }
 
-fn unescape_text(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut chars = value.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') | Some('N') => out.push('\n'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
+use crate::ics::unescape_text;
 
 fn escape_text(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
