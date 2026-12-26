@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 
 use crate::digest::{DigestPolicy, DigestStatus};
 use crate::model::{
-    canonical_app_id, sanitize_actions, sanitize_text, Center, DigestOutcome, NewNotification,
-    PostOutcome, SoundDecision, MAX_BODY_CHARS, MAX_TITLE_CHARS,
+    canonical_app_id, canonical_opt_text, sanitize_actions, sanitize_text, Center, DigestOutcome,
+    NewNotification, PostOutcome, SoundDecision, MAX_BODY_CHARS, MAX_TITLE_CHARS,
 };
 use crate::persist;
 
@@ -156,16 +156,15 @@ pub fn post_coalescing(
     now_unix: i64,
 ) -> Result<PostOutcome, String> {
     if new.replaces_id.is_none() {
-        if let Some(group) = &new.group_key {
+        // Identity fields match in canonical form only:
+        // truncating/sanitizing a long or zero-width key
+        // onto a stored one would coalesce distinct
+        // notifications. Non-canonical group = no fold.
+        if let Some(group) = canonical_opt_text(new.group_key.as_deref()) {
             let app_id = sanitize_text(&new.app_id, 128, false);
             let app_name = sanitize_text(&new.app_name, 60, false);
-            let group = sanitize_text(group, 128, false);
             let title = sanitize_text(&new.title, MAX_TITLE_CHARS, false);
-            let category = new
-                .category
-                .as_deref()
-                .map(|c| sanitize_text(c, 128, false))
-                .filter(|c| !c.is_empty());
+            let category = canonical_opt_text(new.category.as_deref());
             // `sanitize_actions` only ever scans the first 64
             // candidates, so clone no more than that.
             // Bound each string before cloning: 64 actions
@@ -180,11 +179,7 @@ pub fn post_coalescing(
                     })
                     .collect(),
             );
-            let sound_name = new
-                .sound_name
-                .as_deref()
-                .map(|n| sanitize_text(n, 128, false))
-                .filter(|n| !n.is_empty());
+            let sound_name = canonical_opt_text(new.sound_name.as_deref());
             // An identity/group/title that sanitizes to empty
             // names nothing: never fold into a hand-grown row
             // carrying empty fields (center.post will refuse
@@ -357,15 +352,14 @@ pub fn post_to_store_with_clock(
         return Err("notification title is empty".into());
     }
     new.body = sanitize_text(&new.body, MAX_BODY_CHARS, true);
-    let bound_opt = |value: &Option<String>| {
-        value
-            .as_deref()
-            .map(|v| sanitize_text(v, 128, false))
-            .filter(|v| !v.is_empty())
-    };
-    new.category = bound_opt(&new.category);
-    new.group_key = bound_opt(&new.group_key);
-    new.sound_name = bound_opt(&new.sound_name);
+    // Identity fields are exact-or-drop, never truncated:
+    // two group keys differing past 128 chars (or by a
+    // zero-width char) must not collapse onto one stored
+    // key and coalesce. `center.post` applies the same
+    // canonicalization; doing it here bounds the clones.
+    new.category = canonical_opt_text(new.category.as_deref());
+    new.group_key = canonical_opt_text(new.group_key.as_deref());
+    new.sound_name = canonical_opt_text(new.sound_name.as_deref());
     new.actions = new
         .actions
         .into_iter()
@@ -623,6 +617,62 @@ mod tests {
         let line = store_summary_line(&store, NOW + 20).unwrap();
         assert!(line.contains("live=3"), "{line}");
         assert!(line.contains("focus=dnd"), "{line}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn long_or_zero_width_identity_never_collapses() {
+        // Regression: bound_opt truncated category/group/
+        // sound at 128 (and stripped zero-width chars), so
+        // keys differing past 128 coalesced onto one item.
+        // Identity is exact-or-drop now.
+        let dir = std::env::temp_dir().join(format!("crabby-notify-ident-{}", std::process::id()));
+        let store = dir.join("notifications.crabby");
+        let prefix = "g".repeat(128);
+        let a = post_to_store(
+            &store,
+            NewNotification::new("mail", "Mail", "Job", "a")
+                .group(&format!("{prefix}-a"))
+                .category(&format!("{prefix}-a"))
+                .sound_name(&format!("{prefix}-a")),
+            NOW,
+        )
+        .unwrap();
+        let b = post_to_store(
+            &store,
+            NewNotification::new("mail", "Mail", "Job", "b")
+                .group(&format!("{prefix}-b"))
+                .category(&format!("{prefix}-b"))
+                .sound_name(&format!("{prefix}-b")),
+            NOW + 10,
+        )
+        .unwrap();
+        assert_ne!(a.id, b.id, "distinct long keys must not coalesce");
+        // Zero-width variant of a stored key must not fold
+        // into it either.
+        let c1 = post_to_store(
+            &store,
+            NewNotification::new("mail", "Mail", "Job2", "a").group("job-1"),
+            NOW + 20,
+        )
+        .unwrap();
+        let c2 = post_to_store(
+            &store,
+            NewNotification::new("mail", "Mail", "Job2", "b").group("job-\u{200b}1"),
+            NOW + 30,
+        )
+        .unwrap();
+        assert_ne!(c1.id, c2.id);
+        let center = persist::load(&store).unwrap();
+        assert_eq!(center.items().len(), 4);
+        // Over-long identity fields dropped whole, not
+        // truncated onto the 128-char prefix.
+        assert!(center
+            .items()
+            .iter()
+            .all(|n| n.group_key.as_deref() != Some(prefix.as_str())
+                && n.category.as_deref() != Some(prefix.as_str())
+                && n.sound_name.as_deref() != Some(prefix.as_str())));
         std::fs::remove_dir_all(&dir).ok();
     }
 
