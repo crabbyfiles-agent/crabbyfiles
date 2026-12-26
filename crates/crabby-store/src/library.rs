@@ -400,34 +400,7 @@ fn parse_marker(text: &str, header: &str) -> Result<(String, Version, String, u6
 /// `fstat` on the opened handle, so the inode checked is the
 /// inode read — no stat-then-open race, no FIFO hang.
 fn open_regular_file(path: &Path) -> Result<fs::File, String> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        ))]
-        options.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK (BSD)
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        )))]
-        options.custom_flags(0o400_000 | 0o4_000); // O_NOFOLLOW | O_NONBLOCK (Linux)
-    }
-    let file = options.open(path).map_err(|e| e.to_string())?;
-    let meta = file.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() {
-        return Err("not a regular file (FIFO/device/directory refused)".into());
-    }
-    Ok(file)
+    foundation::fs::open_regular_nofollow(path).map_err(|e| e.to_string())
 }
 
 /// Bounded marker read through the same single open: at most
