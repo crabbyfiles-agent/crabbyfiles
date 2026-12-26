@@ -317,37 +317,10 @@ fn read_file_capped_follow(path: &Path, cap: u64, what: &str, follow: bool) -> R
 }
 
 // ----- field escaping -----
-fn escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
+use foundation::text::escape_field as escape;
 
 fn unescape(s: &str) -> Result<String> {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('\\') => out.push('\\'),
-                Some('t') => out.push('\t'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                other => return Err(fmt_err(format!("bad escape \\{:?}", other))),
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    Ok(out)
+    foundation::text::unescape_field(s).map_err(fmt_err)
 }
 
 const HEADER: &str = "crabby-notes-store\tv2";
