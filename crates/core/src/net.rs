@@ -1,7 +1,9 @@
 //! Network file access, std only: a minimal HTTP/1.1 client (redirects,
-//! chunked transfer decoding, Basic auth), a WebDAV client built on it
-//! (PROPFIND/GET/PUT/DELETE/MKCOL plus OPTIONS/HEAD/range/conditional
-//! PUT/MOVE/COPY/PROPPATCH/LOCK/UNLOCK and bounded recursive listing),
+//! chunked transfer decoding, Basic auth, streaming request bodies so
+//! large uploads are never held whole in memory), a WebDAV client built
+//! on it (PROPFIND/GET/PUT/DELETE/MKCOL plus OPTIONS/HEAD/range/
+//! conditional and streaming PUT/MOVE/COPY/PROPPATCH/LOCK/UNLOCK and
+//! bounded recursive listing),
 //! and an FTP client (extended passive mode per RFC 2428 with
 //! classic PASV fallback, incl. recursive folder
 //! upload/download/delete; FEAT discovery with RFC 3659 MLSD
@@ -453,6 +455,30 @@ pub fn build_http_request(
     body: Option<&[u8]>,
     user_agent: &str,
 ) -> Vec<u8> {
+    let mut bytes = build_http_request_head(
+        method,
+        url,
+        headers,
+        body.map(|body| body.len() as u64),
+        user_agent,
+    );
+    if let Some(body) = body {
+        bytes.extend_from_slice(body);
+    }
+    bytes
+}
+
+/// Request line + headers (ending in the blank line), with the
+/// declared body length when there is a body. Split out so a
+/// streamed body ([`HttpClient::request_reader`]) sends exactly
+/// the head an in-memory body would.
+fn build_http_request_head(
+    method: &str,
+    url: &Url,
+    headers: &[(String, String)],
+    content_length: Option<u64>,
+    user_agent: &str,
+) -> Vec<u8> {
     let mut out = format!(
         "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {user_agent}\r\nAccept: */*\r\nConnection: close\r\n",
         url.path,
@@ -467,15 +493,11 @@ pub fn build_http_request(
     for (name, value) in headers {
         out.push_str(&format!("{name}: {value}\r\n"));
     }
-    if let Some(body) = body {
-        out.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    if let Some(content_length) = content_length {
+        out.push_str(&format!("Content-Length: {content_length}\r\n"));
     }
     out.push_str("\r\n");
-    let mut bytes = out.into_bytes();
-    if let Some(body) = body {
-        bytes.extend_from_slice(body);
-    }
-    bytes
+    out.into_bytes()
 }
 
 /// Decode a `Transfer-Encoding: chunked` body.
@@ -563,6 +585,79 @@ fn find_crlf(data: &[u8]) -> Option<usize> {
     data.windows(2).position(|w| w == b"\r\n")
 }
 
+/// A request body: already in memory, or streamed from a reader
+/// with a declared length (see [`HttpClient::request_reader`]).
+enum RequestBody<'a> {
+    Bytes(&'a [u8]),
+    Reader(&'a mut dyn Read, u64),
+}
+
+/// Chunk size for streamed request bodies. Two buffers of this
+/// size are held (current + one held back, see
+/// [`write_streamed_body`]), independent of the body length.
+const REQUEST_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+fn read_retrying_interrupted(reader: &mut dyn Read, buf: &mut [u8]) -> Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return Ok(result?),
+        }
+    }
+}
+
+/// Copy exactly `content_length` bytes from `reader` to `stream`
+/// in bounded chunks, then require EOF. The most recent chunk
+/// is held back until the next read (or EOF) proves the length
+/// is still exact, so a short/overlong reader or a read error
+/// leaves fewer than `content_length` bytes on the wire: the
+/// dropped connection reads as an incomplete request, never a
+/// complete body of the wrong length.
+fn write_streamed_body(
+    stream: &mut dyn Write,
+    reader: &mut dyn Read,
+    content_length: u64,
+) -> Result<()> {
+    let mut current = vec![0u8; REQUEST_STREAM_CHUNK_BYTES];
+    let mut pending = vec![0u8; REQUEST_STREAM_CHUNK_BYTES];
+    let mut pending_len = 0usize;
+    let mut read_total = 0u64;
+    loop {
+        // Read at most one byte past the declared length: that
+        // byte is the overlong proof, and no more of a hostile
+        // or mistaken reader is consumed than needed.
+        let remaining = content_length - read_total;
+        let want = if remaining >= REQUEST_STREAM_CHUNK_BYTES as u64 {
+            REQUEST_STREAM_CHUNK_BYTES
+        } else {
+            remaining as usize + 1
+        };
+        let n = read_retrying_interrupted(reader, &mut current[..want])?;
+        if n == 0 {
+            if read_total != content_length {
+                return invalid(format!(
+                    "request body reader ended early: {read_total} of {content_length} declared bytes"
+                ));
+            }
+            if pending_len > 0 {
+                stream.write_all(&pending[..pending_len])?;
+            }
+            return Ok(());
+        }
+        read_total += n as u64;
+        if read_total > content_length {
+            return invalid(format!(
+                "request body reader produced more than the declared {content_length} bytes"
+            ));
+        }
+        if pending_len > 0 {
+            stream.write_all(&pending[..pending_len])?;
+        }
+        std::mem::swap(&mut current, &mut pending);
+        pending_len = n;
+    }
+}
+
 impl HttpClient {
     pub fn get(&self, url: &str) -> Result<HttpResponse> {
         self.request("GET", url, &[], None)
@@ -597,12 +692,123 @@ impl HttpClient {
         invalid("too many redirects")
     }
 
+    /// One request whose body is streamed from `reader` in
+    /// bounded chunks, so a large upload is never held whole in
+    /// memory. `content_length` is declared up front (sent as
+    /// `Content-Length`; no chunked request encoding) and the
+    /// reader must produce exactly that many bytes and then EOF:
+    /// a short reader and an overlong reader are both errors,
+    /// never silently truncated or padded. The final chunk is
+    /// held back until EOF confirms the length, so on a length
+    /// mismatch (or a mid-stream read error) the connection is
+    /// dropped with the request still incomplete on the wire
+    /// rather than a complete truncated/padded body a server
+    /// could commit; a caller that cannot tolerate ambiguity
+    /// should still reconcile (e.g. a conditional PUT or a
+    /// follow-up `HEAD`), because earlier chunks did reach the
+    /// server. A zero `content_length` is verified against the
+    /// reader before anything is sent. Note the reader itself
+    /// has no timeout: `timeout` bounds the socket, not a
+    /// blocking `reader`.
+    ///
+    /// Auth, custom headers, TLS, timeouts, and the response
+    /// body cap behave as in [`HttpClient::request`], except
+    /// redirects: a streamed body cannot be replayed, so a
+    /// redirect that would need the body resent (307/308, and
+    /// 301/302 — which [`HttpClient::request`] follows keeping
+    /// method and body) is returned to the caller unfollowed
+    /// instead of silently resending an empty or partial body.
+    /// 303 is followed as a bodyless GET (except for `HEAD`,
+    /// matching [`HttpClient::request`]), and a zero-length
+    /// body replays exactly, so its redirects follow normally.
+    /// Caller-supplied `Content-Length` / `Transfer-Encoding`
+    /// headers are refused: they would conflict with the
+    /// declared length this function owns.
+    pub fn request_reader(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        reader: &mut dyn Read,
+        content_length: u64,
+    ) -> Result<HttpResponse> {
+        for (name, _) in headers {
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("content-length")
+                || name.eq_ignore_ascii_case("transfer-encoding")
+            {
+                return invalid(format!(
+                    "caller-supplied {name} header conflicts with streamed request body"
+                ));
+            }
+        }
+        if content_length == 0 {
+            // A head declaring 0 is already a complete request,
+            // so the overlong check must happen before sending.
+            let mut probe = [0u8; 1];
+            if read_retrying_interrupted(reader, &mut probe)? > 0 {
+                return invalid(
+                    "request body reader produced more than the declared 0 bytes".to_string(),
+                );
+            }
+        }
+        let mut current = Url::parse(url)?;
+        let mut method = method.to_string();
+        // Whether the (possibly redirected) request still
+        // carries the streamed body. Only the first hop reads
+        // `reader`; later hops are bodyless or empty-bodied.
+        let mut body_present = true;
+        for hop in 0..=self.max_redirects {
+            let response = if hop == 0 {
+                self.request_once_body(
+                    &method,
+                    &current,
+                    headers,
+                    Some(RequestBody::Reader(reader, content_length)),
+                )?
+            } else {
+                let body: Option<&[u8]> = if body_present { Some(&[]) } else { None };
+                self.request_once(&method, &current, headers, body)?
+            };
+            let redirect = matches!(response.status, 301 | 302 | 303 | 307 | 308);
+            if !redirect || !self.follow_redirects {
+                return Ok(response);
+            }
+            let Some(location) = response.header("Location") else {
+                return Ok(response);
+            };
+            let switches_to_get = response.status == 303 && method != "HEAD";
+            let replayable = !body_present || content_length == 0;
+            if !switches_to_get && !replayable {
+                // Following would need the consumed reader
+                // resent; hand the redirect back untouched.
+                return Ok(response);
+            }
+            current = current.resolve(location)?;
+            if switches_to_get {
+                method = "GET".to_string();
+                body_present = false;
+            }
+        }
+        invalid("too many redirects")
+    }
+
     fn request_once(
         &self,
         method: &str,
         url: &Url,
         headers: &[(String, String)],
         body: Option<&[u8]>,
+    ) -> Result<HttpResponse> {
+        self.request_once_body(method, url, headers, body.map(RequestBody::Bytes))
+    }
+
+    fn request_once_body(
+        &self,
+        method: &str,
+        url: &Url,
+        headers: &[(String, String)],
+        body: Option<RequestBody<'_>>,
     ) -> Result<HttpResponse> {
         if url.scheme != "http" && url.scheme != "https" {
             return Err(NetError::Unsupported("only http:// and https:// urls"));
@@ -621,13 +827,25 @@ impl HttpClient {
         } else {
             Box::new(tcp)
         };
-        stream.write_all(&build_http_request(
+        let content_length = match &body {
+            None => None,
+            Some(RequestBody::Bytes(bytes)) => Some(bytes.len() as u64),
+            Some(RequestBody::Reader(_, len)) => Some(*len),
+        };
+        stream.write_all(&build_http_request_head(
             method,
             url,
             headers,
-            body,
+            content_length,
             &self.user_agent,
         ))?;
+        match body {
+            None => {}
+            Some(RequestBody::Bytes(bytes)) => stream.write_all(bytes)?,
+            Some(RequestBody::Reader(reader, len)) => {
+                write_streamed_body(&mut stream, reader, len)?;
+            }
+        }
         let mut reader = BufReader::new(stream);
 
         let status_line = read_line_capped(&mut reader, MAX_NET_LINE_BYTES, "status line")?;
@@ -887,6 +1105,21 @@ impl DavClient {
         expect_success(&response)
     }
 
+    /// [`DavClient::put`] streaming from `reader`, so a large
+    /// local file is never held whole in memory. `content_length`
+    /// must be the exact byte count the reader will produce
+    /// (see [`HttpClient::request_reader`] for the length,
+    /// redirect, and failure semantics; in particular a
+    /// 301/302/307/308 redirect is not followed with a resent
+    /// body and surfaces here as `Http { status, .. }`, unlike
+    /// the in-memory [`DavClient::put`], whose body can replay).
+    pub fn put_reader(&self, path: &str, reader: &mut dyn Read, content_length: u64) -> Result<()> {
+        let response =
+            self.http
+                .request_reader("PUT", &self.url_string(path), &[], reader, content_length)?;
+        expect_success(&response)
+    }
+
     pub fn delete(&self, path: &str) -> Result<()> {
         let response = self
             .http
@@ -1000,16 +1233,36 @@ impl DavClient {
         etag: Option<&str>,
         create_only: bool,
     ) -> Result<()> {
-        let mut headers = Vec::new();
-        if let Some(etag) = etag {
-            headers.push(("If-Match".to_string(), etag.to_string()));
-        }
-        if create_only {
-            headers.push(("If-None-Match".to_string(), "*".to_string()));
-        }
+        let headers = conditional_put_headers(etag, create_only);
         let response = self
             .http
             .request("PUT", &self.url_string(path), &headers, Some(data))?;
+        expect_success(&response)
+    }
+
+    /// [`DavClient::put_conditional`] streaming from `reader`;
+    /// length and redirect semantics as in
+    /// [`DavClient::put_reader`]. The conditional headers are
+    /// the lost-update guard that makes a streamed upload safe
+    /// to reconcile after a mid-stream failure: retrying with
+    /// the same `etag` / `create_only` precondition cannot
+    /// silently overwrite a version that landed meanwhile.
+    pub fn put_conditional_reader(
+        &self,
+        path: &str,
+        reader: &mut dyn Read,
+        content_length: u64,
+        etag: Option<&str>,
+        create_only: bool,
+    ) -> Result<()> {
+        let headers = conditional_put_headers(etag, create_only);
+        let response = self.http.request_reader(
+            "PUT",
+            &self.url_string(path),
+            &headers,
+            reader,
+            content_length,
+        )?;
         expect_success(&response)
     }
 
@@ -1201,6 +1454,18 @@ impl DavClient {
         }
         Ok(out)
     }
+}
+
+/// Precondition headers shared by the conditional PUT variants.
+fn conditional_put_headers(etag: Option<&str>, create_only: bool) -> Vec<(String, String)> {
+    let mut headers = Vec::new();
+    if let Some(etag) = etag {
+        headers.push(("If-Match".to_string(), etag.to_string()));
+    }
+    if create_only {
+        headers.push(("If-None-Match".to_string(), "*".to_string()));
+    }
+    headers
 }
 
 fn expect_success(response: &HttpResponse) -> Result<()> {
@@ -3321,6 +3586,298 @@ mod tests {
             "Authorization: Basic {}",
             base64_encode(b"alice:secret")
         )));
+    }
+
+    /// Byte-exact variant of `mock_http`: captured requests are
+    /// head + the body bytes actually received (a client that
+    /// drops mid-body leaves a short captured body, not padding).
+    fn chief1811_mock_http_bytes<F>(handler: F) -> (String, Arc<Mutex<Vec<Vec<u8>>>>)
+    where
+        F: Fn(&[u8]) -> Vec<u8> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = captured.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = Vec::new();
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                    request.extend_from_slice(line.as_bytes());
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                let mut filled = 0;
+                while filled < content_length {
+                    match reader.read(&mut body[filled..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => filled += n,
+                    }
+                }
+                body.truncate(filled);
+                request.extend_from_slice(&body);
+                let response = handler(&request);
+                captured_clone.lock().unwrap().push(request);
+                let _ = stream.write_all(&response);
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), captured)
+    }
+
+    fn chief1811_wait_captured(captured: &Arc<Mutex<Vec<Vec<u8>>>>, count: usize) {
+        // Error paths return without waiting for a response, so
+        // the mock thread may not have recorded the request yet.
+        for _ in 0..200 {
+            if captured.lock().unwrap().len() >= count {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("mock server captured fewer than {count} requests");
+    }
+
+    fn chief1811_split_request(request: &[u8]) -> (&[u8], &[u8]) {
+        let split = request
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("request head terminator")
+            + 4;
+        (&request[..split], &request[split..])
+    }
+
+    /// Reader that never returns more than `max` bytes per call,
+    /// forcing chunk-boundary handling in streamed uploads.
+    struct Chief1811TrickleReader {
+        inner: io::Cursor<Vec<u8>>,
+        max: usize,
+    }
+
+    impl Read for Chief1811TrickleReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let limit = buf.len().min(self.max);
+            self.inner.read(&mut buf[..limit])
+        }
+    }
+
+    #[test]
+    fn chief1811_streamed_put_byte_exact_across_chunks_and_empty() {
+        let (base, captured) = chief1811_mock_http_bytes(|_| {
+            b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".to_vec()
+        });
+        let dav = DavClient::new(&format!("{base}/dav")).unwrap();
+        // Binary payload spanning several 64 KiB chunks, fed
+        // 1,000 bytes at a time.
+        let payload: Vec<u8> = (0..200_003u32).map(|i| (i * 31 + 7) as u8).collect();
+        let mut reader = Chief1811TrickleReader {
+            inner: io::Cursor::new(payload.clone()),
+            max: 1_000,
+        };
+        dav.put_reader("big.bin", &mut reader, payload.len() as u64)
+            .unwrap();
+        // Empty streamed PUT.
+        dav.put_reader("empty.bin", &mut io::Cursor::new(Vec::new()), 0)
+            .unwrap();
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let (head, body) = chief1811_split_request(&requests[0]);
+        assert!(String::from_utf8_lossy(head).contains("Content-Length: 200003\r\n"));
+        assert_eq!(body, payload.as_slice());
+        let (head, body) = chief1811_split_request(&requests[1]);
+        assert!(String::from_utf8_lossy(head).contains("Content-Length: 0\r\n"));
+        assert!(body.is_empty());
+    }
+
+    #[test]
+    fn chief1811_streamed_put_short_and_overlong_readers_error() {
+        // (declared, actual, expected message fragment)
+        let cases: [(u64, usize, &str); 5] = [
+            (10, 5, "ended early"),
+            (5, 10, "more than the declared"),
+            (0, 1, "more than the declared"),
+            (80_000, 70_000, "ended early"),
+            (70_000, 70_001, "more than the declared"),
+        ];
+        for (declared, actual, fragment) in cases {
+            let (base, captured) = chief1811_mock_http_bytes(|_| {
+                b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".to_vec()
+            });
+            let dav = DavClient::new(&format!("{base}/dav")).unwrap();
+            let mut reader = io::Cursor::new(vec![0xABu8; actual]);
+            let err = dav.put_reader("x.bin", &mut reader, declared).unwrap_err();
+            assert!(err.to_string().contains(fragment), "{err}");
+            if declared == 0 {
+                // Refused before anything was sent.
+                assert!(captured.lock().unwrap().is_empty());
+            } else {
+                chief1811_wait_captured(&captured, 1);
+                let requests = captured.lock().unwrap();
+                let (_, body) = chief1811_split_request(&requests[0]);
+                // The wire request stayed incomplete: the server
+                // never received a whole body of the wrong length.
+                assert!(
+                    (body.len() as u64) < declared,
+                    "declared {declared}, server got {} body bytes",
+                    body.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chief1811_put_conditional_reader_sends_preconditions() {
+        let (base, captured) = chief1811_mock_http_bytes(|_| {
+            b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".to_vec()
+        });
+        let dav = DavClient::new(&format!("{base}/dav")).unwrap();
+        dav.put_conditional_reader(
+            "a.txt",
+            &mut io::Cursor::new(b"hello".to_vec()),
+            5,
+            Some("\"abc123\""),
+            false,
+        )
+        .unwrap();
+        dav.put_conditional_reader(
+            "b.txt",
+            &mut io::Cursor::new(b"world".to_vec()),
+            5,
+            None,
+            true,
+        )
+        .unwrap();
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let (head, body) = chief1811_split_request(&requests[0]);
+        let head = String::from_utf8_lossy(head);
+        assert!(head.contains("If-Match: \"abc123\"\r\n"), "{head}");
+        assert!(!head.contains("If-None-Match"), "{head}");
+        assert_eq!(body, b"hello");
+        let (head, body) = chief1811_split_request(&requests[1]);
+        let head = String::from_utf8_lossy(head);
+        assert!(head.contains("If-None-Match: *\r\n"), "{head}");
+        assert!(!head.contains("If-Match"), "{head}");
+        assert_eq!(body, b"world");
+    }
+
+    #[test]
+    fn chief1811_streamed_redirect_with_body_not_replayed() {
+        // 301/302/307/308 would need the consumed reader resent:
+        // the redirect comes back unfollowed, exactly one request
+        // (with the full body) reaches the server.
+        for status in [301u16, 302, 307, 308] {
+            let (base, captured) = chief1811_mock_http_bytes(move |request| {
+                if request.starts_with(b"PUT /dav/x.bin ") {
+                    format!(
+                        "HTTP/1.1 {status} Redirect\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n"
+                    )
+                    .into_bytes()
+                } else {
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".to_vec()
+                }
+            });
+            let dav = DavClient::new(&format!("{base}/dav")).unwrap();
+            let err = dav
+                .put_reader("x.bin", &mut io::Cursor::new(b"payload".to_vec()), 7)
+                .unwrap_err();
+            assert!(
+                matches!(err, NetError::Http { status: s, .. } if s == status),
+                "{err}"
+            );
+            let requests = captured.lock().unwrap();
+            assert_eq!(requests.len(), 1, "status {status}");
+            let (_, body) = chief1811_split_request(&requests[0]);
+            assert_eq!(body, b"payload");
+        }
+        // 303 switches to a bodyless GET and is followed.
+        let (base, captured) = chief1811_mock_http_bytes(|request| {
+            if request.starts_with(b"PUT ") {
+                b"HTTP/1.1 303 See Other\r\nLocation: /done\r\nContent-Length: 0\r\n\r\n".to_vec()
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()
+            }
+        });
+        let dav = DavClient::new(&format!("{base}/dav")).unwrap();
+        dav.put_reader("x.bin", &mut io::Cursor::new(b"payload".to_vec()), 7)
+            .unwrap();
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].starts_with(b"GET /done "));
+        let (head, body) = chief1811_split_request(&requests[1]);
+        assert!(!String::from_utf8_lossy(head).contains("Content-Length"));
+        assert!(body.is_empty());
+        drop(requests);
+        // A zero-length body replays exactly, so 307 follows.
+        let (base, captured) = chief1811_mock_http_bytes(|request| {
+            if request.starts_with(b"PUT /dav/x.bin ") {
+                b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /dav/y.bin\r\nContent-Length: 0\r\n\r\n"
+                    .to_vec()
+            } else {
+                b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".to_vec()
+            }
+        });
+        let dav = DavClient::new(&format!("{base}/dav")).unwrap();
+        dav.put_reader("x.bin", &mut io::Cursor::new(Vec::new()), 0)
+            .unwrap();
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].starts_with(b"PUT /dav/y.bin "));
+    }
+
+    #[test]
+    fn chief1811_request_reader_refuses_conflicting_headers() {
+        let (base, captured) = chief1811_mock_http_bytes(|_| {
+            b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".to_vec()
+        });
+        let client = HttpClient::default();
+        for name in ["Content-Length", "content-length", "Transfer-Encoding"] {
+            let headers = vec![(name.to_string(), "5".to_string())];
+            let err = client
+                .request_reader(
+                    "PUT",
+                    &format!("{base}/x"),
+                    &headers,
+                    &mut io::Cursor::new(b"hello".to_vec()),
+                    5,
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("conflicts"), "{err}");
+        }
+        assert!(captured.lock().unwrap().is_empty());
+        // Custom headers and URL auth ride along as in `request`.
+        let authed = base.replacen("http://", "http://alice:secret@", 1);
+        let headers = vec![("X-Custom".to_string(), "yes".to_string())];
+        let response = client
+            .request_reader(
+                "PUT",
+                &format!("{authed}/x"),
+                &headers,
+                &mut io::Cursor::new(b"hello".to_vec()),
+                5,
+            )
+            .unwrap();
+        assert_eq!(response.status, 201);
+        let requests = captured.lock().unwrap();
+        let (head, body) = chief1811_split_request(&requests[0]);
+        let head = String::from_utf8_lossy(head);
+        assert!(head.contains("X-Custom: yes\r\n"), "{head}");
+        assert!(head.contains(&format!(
+            "Authorization: Basic {}",
+            base64_encode(b"alice:secret")
+        )));
+        assert_eq!(body, b"hello");
     }
 
     #[test]
