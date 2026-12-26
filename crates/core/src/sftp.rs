@@ -26,8 +26,9 @@
 //! (a server that cannot do curve25519 + AES-128-GCM is rejected
 //! during negotiation), no certificates/agent/encrypted private keys
 //! (bcrypt KDF not implemented), no `ssh-rsa` (SHA-1) signatures,
-//! one channel per connection, and whole-file reads/writes are
-//! buffered in memory by the `read_file`/`write_file` helpers.
+//! one channel per connection, and whole-file reads are buffered in
+//! memory by `read_file` (`write_file_reader` streams uploads in
+//! bounded chunks; `write_file` is its in-memory convenience form).
 
 use foundation::aes::aes_gcm_decrypt;
 use foundation::aes::aes_gcm_encrypt;
@@ -2125,35 +2126,93 @@ impl SftpClient {
     /// Write a whole file from memory (create/truncate, pipelined
     /// WRITEs).
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        self.write_file_reader(path, &mut io::Cursor::new(data))
+            .map(|_| ())
+    }
+
+    /// Stream a file from `reader` (create/truncate, pipelined
+    /// WRITEs), returning the number of bytes written. The input is
+    /// never held whole in memory: one [`IO_CHUNK`] buffer is reused
+    /// and at most [`PIPELINE_DEPTH`] WRITE requests are outstanding.
+    /// On any error (reader, server status, transport) no further
+    /// chunks are sent, outstanding responses are drained where the
+    /// transport still allows it, and the handle is always closed;
+    /// the first error wins over a close error. Bytes already read
+    /// from `reader` before a reader error are still sent before
+    /// that error is surfaced, so the remote file holds exactly the
+    /// prefix the reader produced.
+    pub fn write_file_reader(&mut self, path: &str, reader: &mut dyn Read) -> Result<u64> {
         let mut w = Writer::default();
         w.text(path).u32(FXF_WRITE | FXF_CREAT | FXF_TRUNC).u32(0);
         let handle = self.expect_handle(fxp::OPEN, &w.finish(), "open")?;
-        let result = self.write_handle_all(&handle, data);
+        let result = self.write_handle_reader(&handle, reader);
         let close = self.close_handle(&handle);
-        result.and(close)
+        result.and_then(|written| close.map(|()| written))
     }
 
-    fn write_handle_all(&mut self, handle: &[u8], data: &[u8]) -> Result<()> {
+    fn write_handle_reader(&mut self, handle: &[u8], reader: &mut dyn Read) -> Result<u64> {
         let mut outstanding: Vec<u32> = Vec::new();
-        let mut offset = 0usize;
+        let mut offset: u64 = 0;
+        let mut eof = false;
         let mut first_error: Option<SftpError> = None;
-        while offset < data.len() || !outstanding.is_empty() {
-            while offset < data.len() && outstanding.len() < PIPELINE_DEPTH && first_error.is_none()
-            {
-                let n = (data.len() - offset).min(IO_CHUNK);
-                let mut w = Writer::default();
-                w.string(handle)
-                    .u64(offset as u64)
-                    .string(&data[offset..offset + n]);
-                let id = self.send_request(fxp::WRITE, &w.finish())?;
-                outstanding.push(id);
-                offset += n;
+        let mut buf = vec![0u8; IO_CHUNK];
+        while (!eof && first_error.is_none()) || !outstanding.is_empty() {
+            while !eof && outstanding.len() < PIPELINE_DEPTH && first_error.is_none() {
+                // Fill one chunk; short reads are coalesced, an
+                // interrupted read is retried, and a reader error
+                // after a partial fill still sends that prefix.
+                let mut filled = 0usize;
+                let mut reader_error: Option<io::Error> = None;
+                while filled < buf.len() {
+                    match reader.read(&mut buf[filled..]) {
+                        Ok(0) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(n) => filled += n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => {
+                            reader_error = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if filled > 0 {
+                    let mut w = Writer::default();
+                    w.string(handle).u64(offset).string(&buf[..filled]);
+                    match self.send_request(fxp::WRITE, &w.finish()) {
+                        Ok(id) => {
+                            outstanding.push(id);
+                            offset += filled as u64;
+                        }
+                        Err(e) => {
+                            if first_error.is_none() {
+                                first_error = Some(e);
+                            }
+                        }
+                    }
+                }
+                if let Some(e) = reader_error {
+                    if first_error.is_none() {
+                        first_error = Some(SftpError::Io(e));
+                    }
+                }
             }
             if outstanding.is_empty() {
                 break;
             }
             let id = outstanding.remove(0);
-            let response = self.recv_response(id)?;
+            let response = match self.recv_response(id) {
+                Ok(r) => r,
+                Err(e) => {
+                    // Transport is broken; remaining responses
+                    // cannot be drained reliably.
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                    break;
+                }
+            };
             match Self::status_of(&response) {
                 Some((status::OK, _)) => {}
                 Some((code, message)) => {
@@ -2161,12 +2220,17 @@ impl SftpClient {
                         first_error = Some(SftpError::Status { code, message });
                     }
                 }
-                None => return proto("unexpected response to write"),
+                None => {
+                    if first_error.is_none() {
+                        first_error =
+                            Some(SftpError::Protocol("unexpected response to write".into()));
+                    }
+                }
             }
         }
         match first_error {
             Some(e) => Err(e),
-            None => Ok(()),
+            None => Ok(offset),
         }
     }
 
@@ -3193,6 +3257,101 @@ mod tests {
         client.disconnect();
         let fs = server.fs.lock().unwrap();
         assert!(!fs.contains_key("/home/alice/newdir"));
+    }
+
+    /// Reader that yields at most `max_read` bytes per call and,
+    /// once `fail_at` bytes have been produced, errors instead of
+    /// signalling EOF.
+    struct Chief1811Reader {
+        data: Vec<u8>,
+        pos: usize,
+        max_read: usize,
+        fail_at: usize,
+    }
+    impl Read for Chief1811Reader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.fail_at {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "chief1811 reader boom",
+                ));
+            }
+            let n = (self.data.len() - self.pos)
+                .min(out.len())
+                .min(self.max_read)
+                .min(self.fail_at - self.pos);
+            out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn chief1811_write_file_reader_streams_large_and_empty() {
+        let server = spawn_mock(true);
+        let mut client = connect_mock(
+            &server,
+            &SftpAuth::Password("wonderland".into()),
+            &mut |_| true,
+        )
+        .unwrap();
+        // Larger than IO_CHUNK * PIPELINE_DEPTH, fed in short reads.
+        let data: Vec<u8> = (0..200_003u32).map(|i| (i % 251) as u8).collect();
+        let mut reader = Chief1811Reader {
+            data: data.clone(),
+            pos: 0,
+            max_read: 1000,
+            fail_at: usize::MAX,
+        };
+        let written = client
+            .write_file_reader("/home/alice/stream.bin", &mut reader)
+            .unwrap();
+        assert_eq!(written, data.len() as u64);
+        assert_eq!(client.read_file("/home/alice/stream.bin").unwrap(), data);
+
+        let mut empty = io::Cursor::new(Vec::new());
+        assert_eq!(
+            client
+                .write_file_reader("/home/alice/empty.bin", &mut empty)
+                .unwrap(),
+            0
+        );
+        assert_eq!(client.stat("/home/alice/empty.bin").unwrap().size, Some(0));
+        assert!(client
+            .read_file("/home/alice/empty.bin")
+            .unwrap()
+            .is_empty());
+        client.disconnect();
+    }
+
+    #[test]
+    fn chief1811_write_file_reader_reader_error_drains_and_closes() {
+        let server = spawn_mock(true);
+        let mut client = connect_mock(
+            &server,
+            &SftpAuth::Password("wonderland".into()),
+            &mut |_| true,
+        )
+        .unwrap();
+        // Errors mid-chunk, with earlier chunks still pipelined:
+        // the produced prefix is sent, outstanding responses are
+        // drained, the handle is closed, and the error surfaces.
+        let data: Vec<u8> = (0..70_000u32).map(|i| (i % 241) as u8).collect();
+        let mut reader = Chief1811Reader {
+            data: data.clone(),
+            pos: 0,
+            max_read: usize::MAX,
+            fail_at: data.len(),
+        };
+        match client.write_file_reader("/home/alice/partial.bin", &mut reader) {
+            Err(SftpError::Io(e)) => assert!(e.to_string().contains("chief1811"), "{e}"),
+            other => panic!("expected reader Io error, got {other:?}"),
+        }
+        assert_eq!(client.read_file("/home/alice/partial.bin").unwrap(), data);
+        // Connection is still in sync and usable after the failure.
+        client.write_file("/home/alice/after.bin", b"ok").unwrap();
+        assert_eq!(client.read_file("/home/alice/after.bin").unwrap(), b"ok");
+        client.disconnect();
     }
 
     #[test]
