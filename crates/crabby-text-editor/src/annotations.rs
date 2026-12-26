@@ -130,21 +130,7 @@ impl Date {
 
     /// Days since 1970-01-01 (Howard Hinnant's civil algorithm).
     pub fn to_days(self) -> i64 {
-        let y = if self.month <= 2 {
-            self.year as i64 - 1
-        } else {
-            self.year as i64
-        };
-        let era = if y >= 0 { y } else { y - 399 } / 400;
-        let yoe = y - era * 400;
-        let mp = if self.month > 2 {
-            self.month as i64 - 3
-        } else {
-            self.month as i64 + 9
-        };
-        let doy = (153 * mp + 2) / 5 + self.day as i64 - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        era * 146_097 + doe - 719_468
+        foundation::time::days_from_civil(i64::from(self.year), self.month, self.day)
     }
 
     /// Signed days from `self` to `other` (positive = other is
