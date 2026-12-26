@@ -29,7 +29,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    elevation, hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, wash_alpha,
+    HoverFades,
 };
 
 use std::time::{Duration, Instant};
@@ -1812,7 +1813,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, sidebar
     // Deep navy sidebar in every theme (shared chrome tokens):
     // small 18px crab mark, no tile, coral-active section.
     p.rounded_rect_gradient(sidebar, 0.0, app_pal.chrome, app_pal.chrome_bottom);
-    chrome::crab_mark(p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
+    chrome::crab_mark(p, Point::new(34.0, 36.0), icon_token(9.0), accent_fill(app));
     text.draw(p, "Lock", 54.0, 42.0, 17.0, Color::WHITE);
     text.draw(
         p,
@@ -2036,7 +2037,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     chrome::crab_mark(
         p,
         Point::new(card.center().x, card.y() + 52.0),
-        13.0,
+        icon_token(13.0),
         accent_fill(app),
     );
     let (title, body) = match app.ui_state {
@@ -3223,7 +3224,12 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
         app_palette(app.kind).sidebar.with_alpha(255),
     );
     p.border(r, radius_token(14.0), 1.6, pal.accent);
-    chrome::crab_mark(p, Point::new(r.x() + 52.0, r.y() + 58.0), 13.0, pal.accent);
+    chrome::crab_mark(
+        p,
+        Point::new(r.x() + 52.0, r.y() + 58.0),
+        icon_token(13.0),
+        pal.accent,
+    );
     let verified = app.controller.phase == LockPhase::UnlockedVerified;
     text.draw_bold(
         p,
@@ -4847,5 +4853,30 @@ mod elevation_token_tests {
             assert_eq!(level.blur, blur);
             assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
         }
+    }
+}
+
+#[cfg(test)]
+mod icon_token_tests {
+    #[test]
+    fn icon_token_preserves_nominal_sizes_and_scales() {
+        // Shared icon.* tokens pin the exact nominal sizes
+        // this app drew before adoption; pixel-identical at
+        // default density, icon slider scales token+offset.
+        let at = |icon_scale_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                icon_scale_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [9.0, 13.0] {
+            assert_eq!(crabby_suite_ui::icon_token_with(at(100), nominal), nominal);
+            assert_eq!(
+                crabby_suite_ui::icon_token_with(at(200), nominal),
+                nominal * 2.0
+            );
+        }
+        assert_eq!(crabby_suite_ui::icon_token_with(at(100), f32::NAN), 0.0);
     }
 }
