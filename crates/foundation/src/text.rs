@@ -52,9 +52,18 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Strict boolean spelling: only `true` / `false`.
+pub fn parse_bool(s: &str) -> Option<bool> {
+    match s {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{escape_field, hex_encode, unescape_field};
+    use super::{escape_field, hex_encode, parse_bool, unescape_field};
 
     #[test]
     fn round_trips_structural_characters() {
@@ -68,6 +77,15 @@ mod tests {
     fn hex_encode_lowercase() {
         assert_eq!(hex_encode(&[]), "");
         assert_eq!(hex_encode(&[0x00, 0xab, 0xff]), "00abff");
+    }
+
+    #[test]
+    fn parse_bool_strict() {
+        assert_eq!(parse_bool("true"), Some(true));
+        assert_eq!(parse_bool("false"), Some(false));
+        assert_eq!(parse_bool("True"), None);
+        assert_eq!(parse_bool("1"), None);
+        assert_eq!(parse_bool(""), None);
     }
 
     #[test]
