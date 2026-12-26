@@ -45,6 +45,9 @@ pub(crate) const LOGO_PX: f32 = 18.0;
 /// Default accent: the shared crab coral (`suite::CRAB`),
 /// not an editor-local copy of the same value.
 pub(crate) const DEFAULT_ACCENT: Color = suite::CRAB;
+/// Secondary brand mark colour (sea teal), sparing use.
+/// Same anchor Paint uses for its teal accent family.
+pub(crate) const TEAL: Color = Color::rgb(0x0e, 0x7c, 0x86);
 
 /// Deepen `accent` toward black until white text on it is AA.
 /// Any user colour works: pale yellows become a readable
@@ -90,7 +93,7 @@ fn hue_shift(base: Color, deg: f32) -> Color {
     )
 }
 
-/// Canonical `#rrggbb` accent (the shared-settings spelling);
+/// Canonical `#rrggbb` accent (the `--accent` CLI spelling);
 /// anything else refuses so a hostile value cannot smuggle
 /// alpha or format characters into the palette.
 pub(crate) fn parse_accent(s: &str) -> Option<Color> {
@@ -102,42 +105,42 @@ pub(crate) fn parse_accent(s: &str) -> Option<Color> {
     Some(Color::from_argb_u32(0xff00_0000 | v))
 }
 
-/// The user's accent: `CRABBY_TEXT_EDITOR_ACCENT` QA override,
-/// else `appearance.accent` from the shared Crabby settings
-/// file (same file density/a11y load from), else crab coral.
-/// Read once and cached; the file read is capped so a planted
-/// oversized settings file cannot hang startup. A `--accent`
-/// CLI override wins over all of these (handled by the
-/// caller, which stores it on the app state).
-pub(crate) fn load_accent() -> Color {
-    static CACHE: std::sync::OnceLock<Color> = std::sync::OnceLock::new();
-    *CACHE.get_or_init(load_accent_uncached)
+/// Representative colour for an accent family: the exact
+/// colour the editor's token derivation starts from. Coral
+/// is the shared crab coral, teal the brand sea teal, navy
+/// the shared brand navy — no editor-local copies of shared
+/// values.
+fn accent_family_color(choice: crabby_suite_ui::AccentChoice) -> Color {
+    match choice {
+        crabby_suite_ui::AccentChoice::Coral => DEFAULT_ACCENT,
+        crabby_suite_ui::AccentChoice::Teal => TEAL,
+        crabby_suite_ui::AccentChoice::Navy => crabby_suite_ui::NAVY,
+    }
 }
 
-fn load_accent_uncached() -> Color {
-    if let Ok(v) = std::env::var("CRABBY_TEXT_EDITOR_ACCENT") {
-        if let Some(c) = parse_accent(v.trim()) {
-            return c;
-        }
-    }
-    let path = crabby_suite_ui::density::shared_settings_path();
-    if let Ok(file) = std::fs::File::open(path) {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        if file.take(256 * 1024 + 1).read_to_end(&mut buf).is_ok() && buf.len() <= 256 * 1024 {
-            if let Ok(text) = String::from_utf8(buf) {
-                if let Ok(cfg) = foundation::Config::parse(&text) {
-                    if let Some(c) = cfg
-                        .get_string("appearance.accent")
-                        .and_then(|s| parse_accent(&s))
-                    {
-                        return c;
-                    }
-                }
+/// The user's accent: `CRABBY_TEXT_EDITOR_ACCENT` QA
+/// override (family name `coral|teal|navy` or a canonical
+/// `#rrggbb`, classified by hue — the shared
+/// [`AccentChoice::from_setting`] grammar every sibling
+/// overhaul uses), else the shared loader (`CRABBY_ACCENT`,
+/// then `appearance.accent` in the shared Crabby settings
+/// file), else crab coral. The family resolves to its
+/// representative colour for the editor's exact-colour
+/// token derivation; an exact colour is still available
+/// through the `--accent #rrggbb` CLI override
+/// ([`parse_accent`], handled by the caller, which stores
+/// it on the app state and wins over all of these). Read
+/// once and cached.
+pub(crate) fn load_accent() -> Color {
+    static CACHE: std::sync::OnceLock<Color> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        if let Ok(v) = std::env::var("CRABBY_TEXT_EDITOR_ACCENT") {
+            if let Some(choice) = crabby_suite_ui::AccentChoice::from_setting(v.trim()) {
+                return accent_family_color(choice);
             }
         }
-    }
-    DEFAULT_ACCENT
+        accent_family_color(crabby_suite_ui::load_shared_accent())
+    })
 }
 
 /// Derived editor tokens for one (kind, accent, density)
@@ -708,6 +711,23 @@ mod tests {
         for bad in ["f06423", "#f0642", "#f064234", "#gg6423", "", "# f06423"] {
             assert_eq!(parse_accent(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn accent_families_map_to_representative_colors() {
+        use crabby_suite_ui::AccentChoice;
+        assert_eq!(accent_family_color(AccentChoice::Coral), DEFAULT_ACCENT);
+        assert_eq!(accent_family_color(AccentChoice::Teal), TEAL);
+        assert_eq!(
+            accent_family_color(AccentChoice::Navy),
+            crabby_suite_ui::NAVY
+        );
+        assert_eq!(AccentChoice::from_setting("teal"), Some(AccentChoice::Teal));
+        assert_eq!(
+            AccentChoice::from_setting("#7c3aed"),
+            Some(AccentChoice::Navy)
+        );
+        assert_eq!(AccentChoice::from_setting("violet"), None);
     }
 
     #[test]
