@@ -284,13 +284,7 @@ fn parse_day(s: &str) -> Option<i64> {
     if !(1970..=9999).contains(&y) || !(1..=days_in_month).contains(&day) {
         return None;
     }
-    let y_adj = if m <= 2 { y - 1 } else { y };
-    let era = y_adj.div_euclid(400);
-    let yoe = y_adj - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some((era * 146_097 + doe - 719_468) * 86_400)
+    Some(foundation::time::days_from_civil(y, m as u32, day as u32) * 86_400)
 }
 
 fn parse_field_filter(raw: &str) -> Option<FieldFilter> {
