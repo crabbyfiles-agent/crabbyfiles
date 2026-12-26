@@ -88,11 +88,17 @@ fn disk_identifier(s: &str, partition: bool) -> bool {
 /// Build a snapshot from enumerated Windows volumes. Each drive letter
 /// becomes one Disk with a single Partition (the volume itself); the
 /// note is explicit that this is not a physical partition layout.
-pub fn snapshot_from_windows_volumes(volumes: Vec<WindowsVolume>) -> DiskSnapshot {
+pub fn snapshot_from_windows_volumes(mut volumes: Vec<WindowsVolume>) -> DiskSnapshot {
+    // Only 26 drive letters exist; a hand-built list far beyond
+    // that is hostile input, and the duplicate/serial scans are
+    // quadratic in its length. Consider a bounded prefix and
+    // count the rest as dropped (reported below).
+    let overflow_dropped = volumes.len().saturating_sub(4096);
+    volumes.truncate(4096);
     let mut disks = Vec::new();
     let mut vols = Vec::new();
     let mut warnings = Vec::new();
-    let mut dropped = 0usize;
+    let mut dropped = overflow_dropped;
     // A 32-bit serial claimed by two letters is not an identity.
     let mut serial_counts: Vec<(u32, usize)> = Vec::new();
     for v in &volumes {
@@ -265,6 +271,13 @@ pub fn parse_diskutil_list(text: &str) -> Vec<Disk> {
     let mut whole_row_seen: Vec<bool> = Vec::new();
     let mut last_row: Option<u32> = None;
     for raw in text.lines().take(65_536) {
+        if raw.len() > 8192 {
+            // An overlong line is not diskutil output; poison the
+            // context instead of tokenising/joining megabytes.
+            current = None;
+            last_row = None;
+            continue;
+        }
         if raw.is_empty() || raw.trim_matches(' ').is_empty() {
             // Blank (or blank-indented) line: separator at best,
             // context poison either way. A following header
@@ -597,12 +610,19 @@ pub fn parse_diskutil_info(text: &str) -> DiskutilInfo {
     let mut ro_no: Vec<&'static str> = Vec::new();
     let mut ro_yes = false;
     let mut ro_poison = false;
-    if text.lines().count() > 512 {
+    if text.lines().take(513).count() > 512 {
         // A conflicting read-only row past the cap must not be
         // invisible: truncated info never mints writable.
         ro_poison = true;
     }
     for raw in text.lines().take(512) {
+        if raw.len() > 8192 {
+            // Overlong line: not diskutil output. It could be a
+            // read-only row in a shape we refuse to scan, so the
+            // read-only state fails closed.
+            ro_poison = true;
+            continue;
+        }
         // Any line that presents itself as a read-only row but is
         // not in canonical shape poisons the read-only state,
         // wherever it appears and whatever canonical rows say.
@@ -748,6 +768,12 @@ pub fn parse_diskutil_list_checked(text: &str) -> (Vec<Disk>, bool) {
     (disks, complete)
 }
 pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSnapshot {
+    // Bounded consideration: the sampler caps info attempts at
+    // 64; a hand-built slice orders of magnitude larger would
+    // make the per-partition claim scans quadratic. Excess infos
+    // are ignored and reported, never silently trusted.
+    let infos_overflow = infos.len().saturating_sub(4096);
+    let infos = &infos[..infos.len().min(4096)];
     let (mut disks, list_complete) = parse_diskutil_list_checked(list_text);
     let mut volumes = Vec::new();
     let mut warnings = Vec::new();
@@ -781,15 +807,36 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
             }
         }
     }
-    let duplicated = |claims: &[(String, &str)], value: &str| {
-        let mut ids: Vec<&str> = claims
-            .iter()
-            .filter(|(v, _)| v.eq_ignore_ascii_case(value))
-            .map(|(_, id)| *id)
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        ids.len() > 1
+    if infos_overflow > 0 {
+        warnings.push(format!(
+            "{infos_overflow} diskutil info record(s) past the 4096 cap ignored; mount/read-only state may be unmeasured"
+        ));
+    }
+    // Precompute duplicated claim values once: scanning every
+    // claim for every partition is quadratic on crafted input.
+    // Mount points compare case-insensitively here exactly as
+    // the previous per-partition scan did (macOS volumes are
+    // commonly case-insensitive; erring toward "duplicated"
+    // only withholds trust).
+    let duplicated_values = |claims: &[(String, &str)]| -> std::collections::HashSet<String> {
+        let mut by_value: std::collections::HashMap<String, std::collections::HashSet<&str>> =
+            std::collections::HashMap::new();
+        for (value, id) in claims {
+            by_value
+                .entry(value.to_ascii_lowercase())
+                .or_default()
+                .insert(id);
+        }
+        by_value
+            .into_iter()
+            .filter(|(_, ids)| ids.len() > 1)
+            .map(|(value, _)| value)
+            .collect()
+    };
+    let duplicated_mounts = duplicated_values(&mount_claims);
+    let duplicated_uuids = duplicated_values(&uuid_claims);
+    let duplicated = |set: &std::collections::HashSet<String>, value: &str| {
+        set.contains(&value.to_ascii_lowercase())
     };
     let mut warned_mounts: Vec<String> = Vec::new();
     let mut warned_uuids: Vec<String> = Vec::new();
@@ -821,7 +868,7 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
                 part.label = Some(crate::redact_path_secrets(label));
             }
             part.uuid = match info.uuid.as_deref() {
-                Some(uuid) if canonical_uuid(uuid) && !duplicated(&uuid_claims, uuid) => {
+                Some(uuid) if canonical_uuid(uuid) && !duplicated(&duplicated_uuids, uuid) => {
                     Some(uuid.to_string())
                 }
                 Some(uuid) => {
@@ -855,7 +902,7 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
                         part.name
                     ));
                 } else {
-                    if duplicated(&mount_claims, mount) {
+                    if duplicated(&duplicated_mounts, mount) {
                         if !warned_mounts.iter().any(|w| w == mount) {
                             warned_mounts.push(mount.clone());
                             warnings.push(format!(
@@ -896,7 +943,7 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
                 if let Some(uuid) = info
                     .uuid
                     .as_deref()
-                    .filter(|u| canonical_uuid(u) && !duplicated(&uuid_claims, u))
+                    .filter(|u| canonical_uuid(u) && !duplicated(&duplicated_uuids, u))
                 {
                     disk.uuid = Some(uuid.to_string());
                 }
@@ -908,7 +955,7 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
                     });
                 }
                 if let Some(mount) = &info.mount_point {
-                    if canonical_mount(mount) && !duplicated(&mount_claims, mount) {
+                    if canonical_mount(mount) && !duplicated(&duplicated_mounts, mount) {
                         disk.mount_points = vec![mount.clone()];
                         volumes.push(Volume {
                             source: format!("/dev/{}", disk.name),
@@ -1762,5 +1809,45 @@ mod disk4_winmac_tests {
         assert!(snap.warnings.iter().any(|w| w.contains("dropped")));
         let empty = snapshot_from_windows_volumes(vec![]);
         assert!(empty.warnings.iter().any(|w| w.contains("zero disks")));
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    #[test]
+    fn overlong_diskutil_lines_fail_closed() {
+        let list = format!(
+            "/dev/disk0 (internal, physical):\n{}\n   1:  Apple_APFS  Data  10.0 GB  disk0s1\n",
+            " ".repeat(9000)
+        );
+        let disks = parse_diskutil_list(&list);
+        assert_eq!(disks.len(), 1);
+        assert!(
+            disks[0].partitions.is_empty(),
+            "row after overlong line must not attach"
+        );
+
+        let info = parse_diskutil_info(&format!(
+            "Device Identifier: disk0s1\nRead-Only Media: No\n{}\n",
+            "x".repeat(9000)
+        ));
+        assert!(info.read_only, "overlong line must not mint writable");
+    }
+
+    #[test]
+    fn windows_volume_overflow_is_dropped_and_reported() {
+        let volumes: Vec<WindowsVolume> = (0..5000)
+            .map(|_| WindowsVolume {
+                letter: "bad".into(),
+                ..Default::default()
+            })
+            .collect();
+        let snap = snapshot_from_windows_volumes(volumes);
+        assert!(snap
+            .warnings
+            .iter()
+            .any(|w| w.contains("5000 Windows volume")));
     }
 }

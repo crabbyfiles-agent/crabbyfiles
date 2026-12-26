@@ -354,7 +354,7 @@ impl Trash {
             return Ok(false);
         }
         let mut bytes = Vec::new();
-        let Ok(mut file) = fs::File::open(&info) else {
+        let Ok(mut file) = foundation::fs::open_regular_nofollow(&info) else {
             return Ok(false);
         };
         if Read::by_ref(&mut file)
@@ -458,7 +458,7 @@ impl Trash {
             // Bounded read: a hostile or corrupt multi-GB
             // .trashinfo must not be loaded whole. Real entries
             // are a few hundred bytes; 64 KiB is generous.
-            let Ok(mut file) = fs::File::open(entry.path()) else {
+            let Ok(mut file) = foundation::fs::open_regular_nofollow(&entry.path()) else {
                 continue;
             };
             let mut bytes = Vec::new();
@@ -930,6 +930,22 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chief1441_fifo_trashinfo_is_skipped_not_hung() {
+        let base = temp_dir("fifo-info");
+        let trash = Trash::at(base.join("Trash"));
+        fs::create_dir_all(trash.info_dir()).unwrap();
+        fs::create_dir_all(trash.files_dir()).unwrap();
+        fs::write(trash.files_dir().join("planted.txt"), b"x").unwrap();
+        let info = trash.info_dir().join("planted.txt.trashinfo");
+        let made = std::process::Command::new("mkfifo").arg(&info).status();
+        if matches!(made, Ok(status) if status.success()) {
+            assert!(trash.list().unwrap().is_empty());
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

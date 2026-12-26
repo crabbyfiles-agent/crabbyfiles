@@ -6,6 +6,37 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1441 cycle 2026-12-26: bounded-read sweep leg 4
+
+- Trash `.trashinfo`, recycle-bin `$I`, and `directorysizes`
+  opens are now single non-blocking regular-only no-follow
+  opens, closing the metadata-check-then-blocking-open swap
+  hole; `trash_service` `/proc/self/status` and mount tables,
+  volumes mountinfo (previously an unbounded
+  `read_to_string`, now 4 MiB like the trash mount reads),
+  address-history sidecar (4 MiB), staged-update manifest
+  (4 MiB) / marker (64 KiB) / binary (signed size), and
+  Properties `/etc/passwd` + `/etc/group` (4 MiB) adopt
+  `foundation::fs::read_bytes_bounded`; the Properties hash
+  open refuses FIFO/device promptly. Caps, fallbacks, and
+  error vocabulary preserved; over-cap staged binary is a
+  hash mismatch and discards the stage.
+
+### Chief 1411 cycle 2026-12-26: bounded-read sweep leg 3
+
+- Browser/Mail/Backup loaders adopt
+  `foundation::fs::read_bytes_bounded`: reading-list import
+  (existing 8 MiB cap) and form-upload file picker (existing
+  16 MiB cap) drop their metadata-then-read race, the
+  tear-off handoff (existing 256 KiB cap) is no longer read
+  whole before its size filter, disk-cache entries are read
+  bounded and no-follow so a planted symlink/FIFO or
+  over-cap entry is skipped without escaping the cache dir,
+  Mail SRV/TXT resolver reads `/etc/resolv.conf` bounded at
+  64 KiB, and Backup lock hostname reads `/etc/hostname`
+  bounded at 4 KiB. Error/status vocabulary preserved;
+  symlinks to regular user-picked/system files still load.
+
 ### Chief 1341 cycle 2026-12-26: bounded-read sweep leg 2
 
 - Remaining app/core state/config loads adopt

@@ -384,7 +384,8 @@ fn hash_file(
     cancel: &AtomicBool,
     tx: &Sender<HashMsg>,
 ) -> Result<(String, String), String> {
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut file =
+        foundation::fs::open_regular_nonblocking(path, true).map_err(|e| e.to_string())?;
     let mut sha = crabby_core::Sha256::new();
     let mut md5 = Md5::new();
     let mut buf = vec![0u8; 256 * 1024];
@@ -1231,18 +1232,30 @@ impl App {
         let (acl, acl_read_error): (Option<crabby_core::Dacl>, Option<String>) = (None, None);
 
         let owner_name = uid.and_then(|u| {
-            std::fs::read_to_string("/etc/passwd")
-                .map(|t| parse_id_names(&t))
-                .unwrap_or_default()
-                .get(&u)
-                .cloned()
+            foundation::fs::read_bytes_bounded(
+                std::path::Path::new("/etc/passwd"),
+                4 * 1024 * 1024,
+                true,
+            )
+            .ok()
+            .flatten()
+            .map(|b| parse_id_names(&String::from_utf8_lossy(&b)))
+            .unwrap_or_default()
+            .get(&u)
+            .cloned()
         });
         let group_name = gid.and_then(|g| {
-            std::fs::read_to_string("/etc/group")
-                .map(|t| parse_id_names(&t))
-                .unwrap_or_default()
-                .get(&g)
-                .cloned()
+            foundation::fs::read_bytes_bounded(
+                std::path::Path::new("/etc/group"),
+                4 * 1024 * 1024,
+                true,
+            )
+            .ok()
+            .flatten()
+            .map(|b| parse_id_names(&String::from_utf8_lossy(&b)))
+            .unwrap_or_default()
+            .get(&g)
+            .cloned()
         });
 
         let (can_read, can_write, can_execute) = effective_access(&path);

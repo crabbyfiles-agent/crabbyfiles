@@ -1857,12 +1857,17 @@ impl HttpCache {
                 {
                     continue;
                 }
-                let Ok(bytes) = std::fs::read(&path) else {
+                // Bounded single-open, no-follow read: a
+                // planted symlink/FIFO or an entry grown past
+                // the cap is skipped without loading whole or
+                // escaping the cache dir.
+                let Ok(Some(bytes)) = foundation::fs::read_bytes_bounded(
+                    &path,
+                    (MAX_CACHE_ENTRY_BYTES + 65536) as u64,
+                    false,
+                ) else {
                     continue;
                 };
-                if bytes.len() > MAX_CACHE_ENTRY_BYTES + 65536 {
-                    continue;
-                }
                 if let Some(mut entry) = decode_entry(&bytes) {
                     // The file name must be the hash of its URL +
                     // secondary key: a renamed/planted file
@@ -3831,6 +3836,36 @@ mod tests {
         }
         reopened.clear();
         assert!(reopened.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_disk_oversized_and_symlink_entries_skipped() {
+        // Chief bounded-read leg 3: open_disk must not load an
+        // over-cap entry whole, and a planted symlink entry
+        // must not be followed out of the cache dir.
+        let dir = std::env::temp_dir().join(format!("crabby-cache-bounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cache = HttpCache::default();
+        cache.open_disk(&dir).unwrap();
+        let h = headers(&[("Cache-Control", "max-age=600")]);
+        assert!(cache.store("https://e.com/ok", 200, &h, b"ok", NOW, false));
+        let big = std::fs::File::create(dir.join("aaaa.entry")).unwrap();
+        big.set_len((MAX_CACHE_ENTRY_BYTES + 65536 + 1) as u64)
+            .unwrap();
+        drop(big);
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside.bin");
+            std::fs::write(&outside, b"secret").unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("bbbb.entry")).unwrap();
+        }
+        let mut reopened = HttpCache::default();
+        assert_eq!(reopened.open_disk(&dir).unwrap(), 1);
+        assert!(matches!(
+            reopened.lookup("https://e.com/ok", NOW + 1),
+            CacheLookup::Fresh(_)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

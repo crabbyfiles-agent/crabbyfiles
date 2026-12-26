@@ -9,6 +9,7 @@
 
 pub mod aes;
 pub mod audit;
+pub mod checksum;
 pub mod color;
 pub mod config;
 pub mod crypto;

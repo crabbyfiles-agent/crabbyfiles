@@ -43,9 +43,27 @@ pub fn unescape_field(s: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// Lowercase hex encoding, two digits per byte.
+pub fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Strict boolean spelling: only `true` / `false`.
+pub fn parse_bool(s: &str) -> Option<bool> {
+    match s {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{escape_field, unescape_field};
+    use super::{escape_field, hex_encode, parse_bool, unescape_field};
 
     #[test]
     fn round_trips_structural_characters() {
@@ -53,6 +71,21 @@ mod tests {
             assert_eq!(unescape_field(&escape_field(raw)).unwrap(), raw);
         }
         assert_eq!(escape_field("a\tb\nc"), "a\\tb\\nc");
+    }
+
+    #[test]
+    fn hex_encode_lowercase() {
+        assert_eq!(hex_encode(&[]), "");
+        assert_eq!(hex_encode(&[0x00, 0xab, 0xff]), "00abff");
+    }
+
+    #[test]
+    fn parse_bool_strict() {
+        assert_eq!(parse_bool("true"), Some(true));
+        assert_eq!(parse_bool("false"), Some(false));
+        assert_eq!(parse_bool("True"), None);
+        assert_eq!(parse_bool("1"), None);
+        assert_eq!(parse_bool(""), None);
     }
 
     #[test]

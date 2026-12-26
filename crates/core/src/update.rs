@@ -878,13 +878,20 @@ pub fn pending_staged(
         return None;
     }
     let verified = (|| -> Option<StagedUpdate> {
-        let envelope = fs::read(stage_dir.join("manifest.json")).ok()?;
+        let envelope = foundation::fs::read_bytes_bounded(
+            &stage_dir.join("manifest.json"),
+            4 * 1024 * 1024,
+            false,
+        )
+        .ok()??;
         let manifest = parse_signed_manifest(&envelope, public_key).ok()?;
         if manifest.version <= *current {
             return None;
         }
         let artifact = manifest.artifact_for(platform)?;
-        let marker = fs::read(staged_marker(stage_dir)).ok()?;
+        let marker =
+            foundation::fs::read_bytes_bounded(&staged_marker(stage_dir), 64 * 1024, false)
+                .ok()??;
         let json = parse_json(&marker).ok()?;
         if json.get("version")?.as_str()? != manifest.version.raw
             || json.get("platform")?.as_str()? != artifact.platform
@@ -934,7 +941,16 @@ pub fn apply_staged_update(
     let Some(staged) = pending_staged(stage_dir, public_key, current, platform) else {
         return Ok(None);
     };
-    let bytes = fs::read(&staged.staged_path)?;
+    // Read at most the signed size: a staged file grown past
+    // it is a hash mismatch by definition, never slurped whole.
+    let Some(bytes) = foundation::fs::read_bytes_bounded(&staged.staged_path, staged.size, false)?
+    else {
+        discard_staged(stage_dir);
+        return Err(UpdateError::HashMismatch {
+            expected: staged.sha256.clone(),
+            actual: "staged file larger than signed size".into(),
+        });
+    };
     if !looks_like_executable(&bytes) {
         // Hash matched the signed manifest but the payload is not
         // an executable image (publisher error): never replace a

@@ -1931,9 +1931,11 @@ impl AddressHistory {
     /// history, never fatal: a corrupt sidecar must not block
     /// the Explorer from opening).
     pub fn load_from(path: &std::path::Path, cap: usize) -> AddressHistory {
-        match fs::read_to_string(path) {
-            Ok(text) => AddressHistory::parse(&text, cap),
-            Err(_) => AddressHistory::new(cap),
+        // Bounded: an over-cap/corrupt sidecar takes the same
+        // empty-history fallback as an unreadable one.
+        match foundation::fs::read_bytes_bounded(path, 4 * 1024 * 1024, true) {
+            Ok(Some(bytes)) => AddressHistory::parse(&String::from_utf8_lossy(&bytes), cap),
+            _ => AddressHistory::new(cap),
         }
     }
 
@@ -2820,6 +2822,25 @@ mod tests {
         let restored = AddressHistory::load_from(&path, 10);
         assert_eq!(restored.len(), 1);
         assert_eq!(restored.recent(1)[0].path, "/kept");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chief1441_history_over_cap_and_fifo_load_empty() {
+        let root = temp_dir("history-bounded");
+        let path = root.join("address-history.txt");
+        // Over the 4 MiB cap: empty fallback, never slurped.
+        fs::write(&path, vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
+        assert!(AddressHistory::load_from(&path, 10).is_empty());
+        #[cfg(unix)]
+        {
+            let fifo = root.join("history.fifo");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            if matches!(made, Ok(status) if status.success()) {
+                // Refuses promptly instead of hanging the open.
+                assert!(AddressHistory::load_from(&fifo, 10).is_empty());
+            }
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -22,6 +22,11 @@ use crate::{Category, Device, Status};
 /// Windows device setup class name -> Device Manager category.
 /// Class names are registry data: match case-insensitively.
 pub fn windows_class_to_category(class: &str) -> Category {
+    // Class names are short registry strings; a mega-value is
+    // Other, not a whole-string lowercase copy.
+    if class.len() > 64 {
+        return Category::Other;
+    }
     match class.trim().to_ascii_lowercase().as_str() {
         "processor" => Category::Processors,
         "display" => Category::Display,
@@ -104,6 +109,7 @@ fn profiler_section(header: &str) -> Option<(Category, bool)> {
 
 fn slug(s: &str) -> String {
     s.chars()
+        .take(512)
         .map(|c| {
             if c.is_ascii_alphanumeric() {
                 c.to_ascii_lowercase()
@@ -175,7 +181,8 @@ fn win_field(s: &str, cap: usize) -> Option<String> {
 #[allow(dead_code)]
 fn valid_instance_id(s: &str) -> bool {
     !s.is_empty()
-        && s.chars().count() <= 1024
+        && s.len() <= 1024 * 4
+        && s.chars().take(1025).count() <= 1024
         && s.trim() == s
         && crate::sanitize_untrusted(s, 1025) == s
 }
@@ -582,8 +589,11 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
     let sensitive_cache: std::cell::RefCell<std::collections::HashMap<String, bool>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
     let is_sensitive = |k: &str| {
-        *sensitive_cache
-            .borrow_mut()
+        let mut cache = sensitive_cache.borrow_mut();
+        if cache.len() >= 4096 && !cache.contains_key(k) {
+            cache.clear();
+        }
+        *cache
             .entry(k.to_string())
             .or_insert_with(|| sensitive_key(k))
     };
@@ -1264,9 +1274,15 @@ pub(crate) fn execute_windows(
         let location = device_property(&set, &mut data, ffi::SPDRP_LOCATION_INFORMATION)
             .and_then(|v| win_field(&v, 256))
             .unwrap_or_default();
+        let manufacturer =
+            device_property(&set, &mut data, ffi::SPDRP_MFG).and_then(|v| win_field(&v, 256));
+        let service =
+            device_property(&set, &mut data, ffi::SPDRP_SERVICE).and_then(|v| win_field(&v, 256));
         if name != device.name
             || windows_class_to_category(&class) != device.category
             || location != device.location
+            || manufacturer != device.manufacturer
+            || service != device.driver
         {
             return Err(ActionError::NotApplicable(
                 "device identity changed since enumeration; refresh and confirm again".into(),
@@ -1770,5 +1786,38 @@ mod devmgr6_tests {
         for d in &devs {
             assert!(!format!("{d:?}").contains("SECRET123"), "{d:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod depth_audit_tests {
+    use super::*;
+
+    #[test]
+    fn class_and_instance_id_inputs_are_bounded() {
+        assert_eq!(windows_class_to_category(" Net "), Category::Network);
+        assert_eq!(
+            windows_class_to_category(&format!("net{}", "x".repeat(1_000))),
+            Category::Other
+        );
+        assert!(valid_instance_id("USB\\VID_05AC\\SECRET123"));
+        assert!(!valid_instance_id(&"x".repeat(5_000)));
+        assert!(!valid_instance_id(" USB\\VID_1"));
+    }
+
+    #[test]
+    fn profiler_many_distinct_keys_still_redacts_serials() {
+        let mut text = String::from("USB:\n");
+        for e in 0..100 {
+            text.push_str(&format!(
+                "    Device {e}:\n      Serial Number: SECRET{e}\n"
+            ));
+            for i in 0..50 {
+                text.push_str(&format!("      Key{}: value{i}\n", e * 50 + i));
+            }
+        }
+        let devices = parse_system_profiler(&text);
+        assert_eq!(devices.len(), 100);
+        assert!(!format!("{:?}", devices).contains("SECRET"));
     }
 }
