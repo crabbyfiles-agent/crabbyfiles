@@ -356,8 +356,58 @@ pub(crate) fn redact_exec(exec: &str) -> String {
         map.push(arg.len());
         (folded, map)
     }
+    // Percent-decode a credential-key candidate for matching:
+    // `pass%77ord=`, `%70assword=`, `api%2dkey=` must judge as
+    // the key a downstream URL/form decoder would see, while a
+    // decoded non-credential (`monk%65y=`) stays non-credential.
+    // Decoding repeats (bounded) so double-encoding
+    // (`pass%2577ord=`) cannot shield the key either; invalid or
+    // non-ASCII escapes are left literal. Only the candidate is
+    // decoded — the displayed argument is never rewritten here.
+    fn percent_decode_key<'a>(candidate: &'a str) -> std::borrow::Cow<'a, str> {
+        let mut cur = std::borrow::Cow::Borrowed(candidate);
+        for _ in 0..3 {
+            if !cur.contains('%') {
+                break;
+            }
+            let bytes = cur.as_bytes();
+            let mut out = String::with_capacity(cur.len());
+            let mut i = 0usize;
+            let mut changed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'%' && i + 2 < bytes.len() {
+                    let hex = |b: u8| (b as char).to_digit(16);
+                    if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                        let byte = (hi * 16 + lo) as u8;
+                        if byte.is_ascii() {
+                            // A decoded control is a separator,
+                            // never key material that rejoins the
+                            // halves into a different clean key.
+                            out.push(if byte.is_ascii_control() {
+                                '-'
+                            } else {
+                                (byte as char).to_ascii_lowercase()
+                            });
+                            i += 3;
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                let c = cur[i..].chars().next().unwrap_or('\u{fffd}');
+                out.push(c);
+                i += c.len_utf8();
+            }
+            if !changed {
+                break;
+            }
+            cur = std::borrow::Cow::Owned(out);
+        }
+        cur
+    }
     fn is_cred_key(candidate: &str) -> bool {
-        let seg = candidate
+        let decoded = percent_decode_key(candidate);
+        let seg = decoded
             .trim_start_matches('-')
             .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}'));
         if seg.is_empty() {
@@ -515,24 +565,35 @@ pub(crate) fn redact_exec(exec: &str) -> String {
         // Every occurrence is checked, not just the first: a
         // benign first separator (`?a%3D1&token%3Dhunter2`,
         // `https://host/a%3Ab?u=user%3Ahunter2@db`) must not
-        // shield a later credential.
-        let mut percent_cred = false;
-        for (pos, _) in folded.match_indices("%3d") {
-            let key: String = folded[..pos]
+        // shield a later credential. The key run spans `%` so
+        // an encoded key (`pass%77ord%3Dhunter2`) is judged
+        // whole by `is_cred_key`'s percent-decoding.
+        let key_before = |pos: usize| -> String {
+            folded[..pos]
                 .chars()
                 .rev()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '-' | '_' | '.'))
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '-' | '_' | '.' | '%'))
                 .collect::<String>()
                 .chars()
                 .rev()
-                .collect();
-            if is_cred_key(&key) {
+                .collect()
+        };
+        let mut percent_cred = false;
+        for (pos, _) in folded.match_indices("%3d") {
+            if is_cred_key(&key_before(pos)) {
                 percent_cred = true;
                 break;
             }
         }
         if !percent_cred {
             for (pos, _) in folded.match_indices("%3a") {
+                // Credential key before an encoded colon
+                // (`password%3Ahunter2`, `pass%77ord%3Ahunter2`)
+                // is an assignment even without userinfo `@`.
+                if is_cred_key(&key_before(pos)) {
+                    percent_cred = true;
+                    break;
+                }
                 // Userinfo shape: an `@` after the encoded colon
                 // with no path separator in between, so
                 // `https://user%3Ahunter2@host` redacts while an
@@ -786,7 +847,10 @@ pub(crate) fn redact_exec(exec: &str) -> String {
             }
             while start > 0 {
                 let c = bytes[start - 1] as char;
-                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                // `%` spans percent-escapes inside the key
+                // (`pass%77ord=`): stopping there judged only
+                // the `ord` tail and leaked the value.
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '%') {
                     start -= 1;
                 } else {
                     break;
@@ -888,13 +952,14 @@ pub(crate) fn redact_exec(exec: &str) -> String {
             push_out!(arg.to_string());
             continue;
         }
-        // Space form: `--client_secret value`, `--otp value`.
+        // Space form: `--client_secret value`, `--otp value`,
+        // `--pass%77ord value` (percent-escapes span the key).
         let key_candidate =
             folded.trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | ',' | ';'));
         if !key_candidate.is_empty()
             && key_candidate
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '%'))
             && is_cred_key(key_candidate)
         {
             redact_next = true;
@@ -3929,6 +3994,50 @@ mod services5_resume1_tests {
         assert!(out.contains("a%3Ab"), "{out:?}");
         let out = redact_exec("/bin/app https://host/a%3Ab/@me?x%3Dy");
         assert!(out.contains("a%3Ab"), "{out:?}");
+    }
+
+    #[test]
+    fn redact_percent_encoded_credential_keys() {
+        // The key itself percent-encoded (`pass%77ord=`) judged
+        // only as its `ord` tail before and leaked the value.
+        for exec in [
+            "/bin/app pass%77ord=hunter2",
+            "/bin/app --pass%77ord=hunter2",
+            "/bin/app --pass%77ord hunter2",
+            "/bin/app %70assword=hunter2",
+            "/bin/app %70%61%73%73%77%6f%72%64=hunter2",
+            "/bin/app PASS%57ORD=hunter2",
+            "/bin/app pass%2577ord=hunter2",
+            "/bin/app api%2dkey=hunter2",
+            "/bin/app client%5fsecret=hunter2",
+            "/bin/app https://host/x?a=1&pass%77ord=hunter2&y=2",
+            "/bin/app --env=PASS%57ORD=hunter2",
+            r#"/bin/app {"pass%77ord": "hunter2"}"#,
+            "/bin/app pass%77ord:hunter2",
+            // Encoded key with encoded separator, both ways.
+            "/bin/app pass%77ord%3Dhunter2",
+            "/bin/app pass%77ord%3Ahunter2",
+            "/bin/app password%3Ahunter2",
+        ] {
+            let out = redact_exec(exec);
+            assert!(!out.contains("hunter2"), "{exec:?} -> {out:?}");
+        }
+        // Decoded non-credentials stay visible, percent and all.
+        for exec in [
+            "/bin/app monk%65y=banana",
+            "/bin/app --monk%65y banana",
+            "/bin/app shipp%69ng=banana",
+            "/bin/app monk%65y%3Dbanana",
+            "/bin/app --config=foo%20bar",
+            "/bin/app https://host/x?q=pass%77ord",
+        ] {
+            let out = redact_exec(exec);
+            assert!(
+                out.contains("banana") || out.contains("bar") || out.contains("pass%77ord"),
+                "{exec:?} -> {out:?}"
+            );
+            assert!(!out.contains("[redacted]"), "{exec:?} -> {out:?}");
+        }
     }
 
     #[test]
