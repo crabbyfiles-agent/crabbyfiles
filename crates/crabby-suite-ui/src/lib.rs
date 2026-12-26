@@ -27,7 +27,9 @@
 //!   [`content`] content max-width scale, [`breakpoint`]
 //!   layout-threshold scale, [`dialog`] dialog
 //!   size scale, [`panel_size`] panel/card
-//!   size scale, [`row_pitch`] row pitch scale)
+//!   size scale, [`row_pitch`] row pitch scale,
+//!   [`border_alpha`] / [`ink_alpha`] stroke and text
+//!   opacity scales)
 //!   replacing the per-app copies, mirroring
 //!   [`radius_token`].
 //!
@@ -135,11 +137,12 @@ pub use palette::{
 };
 pub use png::{adler32, crc32, encode_png_argb, encode_png_rgba, png_chunk};
 pub use tokens::{
-    breakpoint, breakpoint_token, content, content_token, control_token, control_token_with,
-    dialog, dialog_token, elevation, elevation_token, icon_token, icon_token_with, panel_size,
-    panel_token, row_pitch, row_pitch_token, row_pitch_token_with, scrim_alpha, shadow_alpha,
-    sidebar_token, sidebar_token_with, space_token, space_token_with, stroke, stroke_token,
-    type_token, type_token_with, wash_alpha, DialogSize, Elevation,
+    border_alpha, breakpoint, breakpoint_token, content, content_token, control_token,
+    control_token_with, dialog, dialog_token, elevation, elevation_token, icon_token,
+    icon_token_with, ink_alpha, panel_size, panel_token, row_pitch, row_pitch_token,
+    row_pitch_token_with, scrim_alpha, shadow_alpha, sidebar_token, sidebar_token_with,
+    space_token, space_token_with, stroke, stroke_token, type_token, type_token_with, wash_alpha,
+    DialogSize, Elevation,
 };
 pub use ui::{Density, DensityMetrics, UiScaleSettings};
 
@@ -195,6 +198,8 @@ mod token_tests {
             shadow_alpha::CARD,
             scrim_alpha::MEDIUM,
             wash_alpha::TINT,
+            border_alpha::STANDARD,
+            ink_alpha::STRONG,
         );
         let _ = type_scale::BODY;
         let _ = app_palette(ThemeKind::Light);
