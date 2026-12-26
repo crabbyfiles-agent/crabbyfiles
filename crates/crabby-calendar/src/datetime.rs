@@ -142,40 +142,15 @@ impl Date {
 
     /// Days since 1970-01-01 (Howard Hinnant's days_from_civil).
     pub fn to_days(self) -> i64 {
-        let y = if self.month <= 2 {
-            self.year as i64 - 1
-        } else {
-            self.year as i64
-        };
-        let era = if y >= 0 { y } else { y - 399 } / 400;
-        let yoe = y - era * 400; // [0, 399]
-        let mp = if self.month > 2 {
-            self.month as i64 - 3
-        } else {
-            self.month as i64 + 9
-        }; // Mar=0 .. Feb=11
-        let doy = (153 * mp + 2) / 5 + self.day as i64 - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        era * 146_097 + doe - 719_468
+        foundation::time::days_from_civil(self.year as i64, self.month, self.day)
     }
 
     pub fn from_days(days: i64) -> Date {
         // Clamp to the representable i32-year range instead of
         // overflowing/wrapping into a plausible different date.
-        // Bounds are Date::new(i32::MIN/MAX, 1, 1).to_days()-ish,
-        // padded inward so the arithmetic below cannot overflow.
         let days = days.clamp(-784_353_015_833, 784_351_576_776);
-        let z = days + 719_468;
-        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-        let doe = z - era * 146_097; // [0, 146096]
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let y = yoe + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153; // Mar=0 .. Feb=11
-        let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-        let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-        let year = if month <= 2 { y + 1 } else { y } as i32;
-        Date { year, month, day }
+        let (year, month, day) = foundation::time::civil_from_days(days);
+        Date { year: year as i32, month, day }
     }
 
     pub fn weekday(self) -> Weekday {
