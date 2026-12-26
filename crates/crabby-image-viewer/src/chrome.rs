@@ -7,9 +7,10 @@
 use super::*;
 
 /// Pill button on content/panel surfaces (Tools/Albums/Edit/
-/// curation controls): coral active, teal-soft hover with a
-/// teal ring, hairline resting border, dimmed when disabled.
-/// Mirrors Archive/PDF `pill_button`; label fitted, never spilled.
+/// curation controls): accent active, teal-soft hover fade
+/// (shared `HoverFades`/`hover_fill`) with a teal ring,
+/// hairline resting border, dimmed when disabled. Mirrors
+/// Archive `pill_button`; label fitted, never spilled.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pill_button(
     p: &mut Painter,
@@ -19,18 +20,36 @@ pub(crate) fn pill_button(
     label: &str,
     primary: bool,
     enabled: bool,
-    hover: bool,
+    hover_fade: f32,
     size: f32,
 ) {
     let rad = rect.height() / 2.0;
     if primary && enabled {
-        p.rounded_rect(rect, rad, ip.accent);
-    } else if hover && enabled {
-        p.rounded_rect(rect, rad, ip.teal_soft);
-        p.border(rect, rad, 1.0, ip.teal.with_alpha(150));
+        p.rounded_rect(rect, rad, ip.design.accent_fill);
+        if hover_fade > 0.0 {
+            p.rounded_rect(
+                rect,
+                rad,
+                crabby_suite_ui::hover_fill(Color::WHITE.with_alpha(22), hover_fade),
+            );
+        }
     } else {
-        p.rounded_rect(rect, rad, ip.card);
-        p.border(rect, rad, 1.0, ip.line);
+        p.rounded_rect(rect, rad, ip.design.surface_key);
+        if hover_fade > 0.0 && enabled {
+            p.rounded_rect(
+                rect,
+                rad,
+                crabby_suite_ui::hover_fill(ip.design.teal_soft, hover_fade),
+            );
+            p.border(
+                rect,
+                rad,
+                1.0,
+                ip.teal.with_alpha((150.0 * hover_fade) as u8),
+            );
+        } else {
+            p.border(rect, rad, 1.0, ip.line);
+        }
     }
     let ink = if !enabled {
         ip.faint
@@ -42,9 +61,9 @@ pub(crate) fn pill_button(
     centered_label(text, p, label, rect, size, ink);
 }
 
-/// Toolbar pill on the dark teal-navy chrome (all themes):
-/// ghost white-alpha resting, coral when active, dimmed when
-/// disabled. Mirrors PDF `chrome_button`.
+/// Toolbar pill on the navy chrome (all themes): ghost
+/// white-alpha resting, accent when active, shared hover
+/// fade, dimmed when disabled.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn chrome_button(
     p: &mut Painter,
@@ -54,16 +73,21 @@ pub(crate) fn chrome_button(
     label: &str,
     active: bool,
     enabled: bool,
-    hover: bool,
+    hover_fade: f32,
     size: f32,
 ) {
     let rad = rect.height() / 2.0;
     if active && enabled {
-        p.rounded_rect(rect, rad, ip.accent);
-    } else if hover && enabled {
-        p.rounded_rect(rect, rad, Color::WHITE.with_alpha(38));
+        p.rounded_rect(rect, rad, ip.design.accent_fill);
     } else if enabled {
         p.rounded_rect(rect, rad, Color::WHITE.with_alpha(14));
+        if hover_fade > 0.0 {
+            p.rounded_rect(
+                rect,
+                rad,
+                crabby_suite_ui::hover_fill(Color::WHITE.with_alpha(38), hover_fade),
+            );
+        }
     }
     if !active {
         p.border(rect, rad, 1.0, Color::WHITE.with_alpha(36));
@@ -79,9 +103,17 @@ pub(crate) fn chrome_button(
 }
 
 pub(crate) fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32, ip: &ImagePalette) {
-    // Dark teal-navy chrome in every theme (Archive/Media
-    // language), gradient + teal hairline, small crab mark.
+    // Navy chrome in every theme (unified Crabby look;
+    // translucent in Glass), gradient + teal hairline,
+    // small shared crab mark, soft shadow over content.
     let bar = Rect::new(0.0, 0.0, w, top_h());
+    p.shadow(
+        Rect::new(0.0, 0.0, w, top_h()),
+        0.0,
+        Point::new(0.0, 3.0),
+        10.0,
+        ip.design.shadow,
+    );
     p.rounded_rect_gradient(bar, 0.0, ip.chrome, ip.chrome_bottom);
     p.fill_rect(Rect::new(0.0, 0.0, w, 1.0), Color::WHITE.with_alpha(36));
     p.fill_rect(
@@ -91,8 +123,8 @@ pub(crate) fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32, ip: 
     suite::crab_mark(
         &mut *p,
         Point::new(26.0, top_h() / 2.0),
-        9.5,
-        crabby_suite_ui::CRAB,
+        theme::LOGO_PX / 2.0,
+        ip.design.accent_mark,
     );
     // Command-pill group tracks behind the buttons (last
     // track is the theme segmented control).
@@ -126,7 +158,7 @@ pub(crate) fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32, ip: 
             ip.chrome_ink,
         );
     }
-    for (r, action, label) in buttons {
+    for (i, (r, action, label)) in buttons.into_iter().enumerate() {
         let active = match action {
             Action::Gallery => app.grid,
             Action::Albums => app.albums_open,
@@ -156,7 +188,7 @@ pub(crate) fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32, ip: 
             &label,
             active,
             enabled,
-            r.contains(app.hover),
+            app.hover_fades.fade((1, i), r.contains(app.hover)),
             // Labels shrink sub-linearly past the toolbar
             // factor cap so they keep fitting at 150%.
             if matches!(action, Action::SetTheme(_)) {
@@ -176,11 +208,25 @@ pub(crate) fn draw_status(
     h: f32,
     ip: &ImagePalette,
 ) {
-    // Status band matching the toolbar chrome.
-    let bar = Rect::new(0.0, h - status_h(), w, status_h());
-    p.rounded_rect_gradient(bar, 0.0, ip.chrome_bottom, ip.chrome);
-    p.fill_rect(Rect::new(0.0, bar.y(), w, 1.0), ip.teal.with_alpha(80));
-    p.circle(Point::new(16.0, bar.center().y), 3.5, ip.teal);
+    // Floating status pill inset in the reserved status
+    // band (layout heights unchanged): navy chrome
+    // gradient, shadow, teal dot — same ideology as the
+    // sibling overhauls' status pills.
+    let bar = Rect::new(
+        10.0,
+        h - status_h() + 3.0,
+        (w - 20.0).max(120.0),
+        (status_h() - 6.0).max(18.0),
+    );
+    let pill_rad = bar.height() / 2.0;
+    p.rounded_rect(
+        Rect::new(bar.x(), bar.y() + 2.0, bar.width(), bar.height()),
+        pill_rad,
+        ip.design.shadow,
+    );
+    p.rounded_rect_gradient(bar, pill_rad, ip.chrome_bottom, ip.chrome);
+    p.border(bar, pill_rad, 1.0, ip.teal.with_alpha(80));
+    p.circle(Point::new(bar.x() + 16.0, bar.center().y), 3.5, ip.teal);
     let left = if app.items.is_empty() {
         strings(app.locale).no_image.to_string()
     } else {
@@ -198,7 +244,14 @@ pub(crate) fn draw_status(
         )
     };
     let left = text.fit(&left, 12.5, w * 0.42);
-    text.draw(p, &left, 28.0, bar.center().y + 4.5, 12.5, ip.chrome_ink);
+    text.draw(
+        p,
+        &left,
+        bar.x() + 28.0,
+        bar.center().y + 4.5,
+        12.5,
+        ip.chrome_ink,
+    );
     let hint = if !app.status.is_empty() {
         app.status.clone()
     } else if app.edit_open {
@@ -228,7 +281,7 @@ pub(crate) fn draw_status(
     text.draw(
         p,
         &right,
-        w - text.width(&right, 12.5) - 14.0,
+        bar.right() - text.width(&right, 12.5) - 16.0,
         bar.center().y + 4.5,
         12.5,
         ip.chrome_ink,
@@ -236,8 +289,8 @@ pub(crate) fn draw_status(
     // Hint gets the space actually left between the left and
     // right segments (a fixed 44% of width ellipsised it at
     // 125%/150% even when the bar had room), centred in it.
-    let left_end = 28.0 + text.width(&left, 12.5);
-    let right_start = w - text.width(&right, 12.5) - 14.0;
+    let left_end = bar.x() + 28.0 + text.width(&left, 12.5);
+    let right_start = bar.right() - text.width(&right, 12.5) - 16.0;
     let avail = (right_start - left_end - 32.0).max(0.0);
     if avail > 60.0 {
         let hint = text.fit(&hint, 12.5, avail);
@@ -252,5 +305,3 @@ pub(crate) fn draw_status(
         );
     }
 }
-
-// ---------- input ----------

@@ -377,7 +377,7 @@ pub(crate) fn draw_edit_panel(
         ip.muted,
     );
     // Buttons.
-    for (r, btn, label) in edit_buttons(app, &layout) {
+    for (i, (r, btn, label)) in edit_buttons(app, &layout).into_iter().enumerate() {
         let enabled = match btn {
             EditBtn::Undo => app.history.can_undo(),
             EditBtn::Redo => app.history.can_redo(),
@@ -394,7 +394,7 @@ pub(crate) fn draw_edit_panel(
             &label,
             accent,
             enabled,
-            r.contains(app.hover),
+            app.hover_fades.fade((4, i), r.contains(app.hover)),
             12.5,
         );
     }
@@ -493,7 +493,8 @@ pub(crate) fn draw_curation(
         },
         favorite,
         true,
-        layout.favorite.contains(app.hover),
+        app.hover_fades
+            .fade((5, 0), layout.favorite.contains(app.hover)),
         12.5,
     );
     // Star rating (drawn stars; click again to clear).
@@ -571,7 +572,8 @@ pub(crate) fn draw_curation(
         "Add",
         false,
         true,
-        layout.tag_add.contains(app.hover),
+        app.hover_fades
+            .fade((5, 1), layout.tag_add.contains(app.hover)),
         12.5,
     );
     // Add to a user album.
@@ -596,7 +598,8 @@ pub(crate) fn draw_curation(
         &album_label,
         false,
         true,
-        layout.album.contains(app.hover),
+        app.hover_fades
+            .fade((5, 2), layout.album.contains(app.hover)),
         12.5,
     );
 }

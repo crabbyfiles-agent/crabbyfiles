@@ -373,7 +373,7 @@ pub(crate) fn draw_tools(
     };
     let sub = text.fit(&sub, 13.0, area.width() - 40.0);
     text.draw(&mut p, &sub, 20.0, area.y() + 64.0, 13.0, ip.muted);
-    for (r, _ctl, label, active) in tools_controls(app, area) {
+    for (i, (r, _ctl, label, active)) in tools_controls(app, area).into_iter().enumerate() {
         pill_button(
             &mut p,
             text,
@@ -382,7 +382,7 @@ pub(crate) fn draw_tools(
             &label,
             active,
             true,
-            r.contains(app.hover),
+            app.hover_fades.fade((3, i), r.contains(app.hover)),
             12.5,
         );
     }
@@ -501,7 +501,7 @@ pub(crate) fn draw_albums(
         }
         text.draw(&mut p, &sub, 20.0, area.y() + 64.0, 13.0, ip.muted);
         // Search / filter control bar.
-        for (r, ctl, label, active) in album_controls(app, area) {
+        for (i, (r, ctl, label, active)) in album_controls(app, area).into_iter().enumerate() {
             if ctl == AlbumCtl::Search {
                 p.rounded_rect(r, 9.0, ip.field);
                 p.border(
@@ -546,7 +546,7 @@ pub(crate) fn draw_albums(
                     &label,
                     active,
                     true,
-                    r.contains(app.hover),
+                    app.hover_fades.fade((2, i), r.contains(app.hover)),
                     12.5,
                 );
             }
