@@ -903,22 +903,7 @@ fn mailto_address(value: &str) -> Result<String, String> {
     Ok(address.to_string())
 }
 
-fn unescape_text(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut chars = value.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') | Some('N') => out.push('\n'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
+use crate::ics::unescape_text;
 
 /// Parse a VFREEBUSY document strictly. The whole input must be
 /// one `VCALENDAR` (`VERSION:2.0` required) containing only
