@@ -344,29 +344,9 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     )))
 }
 
-fn esc(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('\t', "\\t")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-}
+use foundation::text::escape_field as esc;
 fn unesc(s: &str) -> Result<String> {
-    let mut out = String::new();
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('\\') => out.push('\\'),
-                Some('t') => out.push('\t'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                other => return Err(err(format!("bad escape \\{other:?}"))),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    Ok(out)
+    foundation::text::unescape_field(s).map_err(err)
 }
 
 // ------------------------------------------------------------- blobs
