@@ -1245,7 +1245,7 @@ impl OfficeAgent {
             }
             OfficeAction::SheetPivot { sheet, range, spec } => {
                 let table = build_agent_pivot(models.sheets, *sheet, range, spec)?;
-                let mut csv = table.to_csv();
+                let mut csv = table.to_csv()?;
                 if csv.chars().count() > 4_000 {
                     csv = csv.chars().take(4_000).collect();
                     csv.push_str("... (truncated)");

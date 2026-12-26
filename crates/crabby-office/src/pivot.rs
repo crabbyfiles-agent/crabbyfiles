@@ -64,6 +64,18 @@ pub const MAX_PIVOT_SOURCE_CELLS: u64 = 4_000_000;
 pub const MAX_PIVOT_GROUPS: usize = 10_000;
 /// Most column groups.
 pub const MAX_PIVOT_COLS: usize = 256;
+/// Most rendered cells (`dimensions` rows x cols) the text
+/// and CSV renderings will materialise. The builder caps
+/// groups/columns, but `PivotTable` fields are public, so a
+/// hand-built or deserialised table can bypass those caps;
+/// the renderers refuse by name past this bound (matching
+/// the sheet CSV export cap) instead of building an
+/// unbounded string a caller then truncates. Label bytes
+/// are bounded too ([`MAX_PIVOT_RENDER_LABEL_BYTES`]): a
+/// few cells holding megabyte labels are the same attack.
+pub const MAX_PIVOT_RENDER_CELLS: u64 = 4_000_000;
+/// Most total label/key bytes the renderings will embed.
+pub const MAX_PIVOT_RENDER_LABEL_BYTES: u64 = 64 * 1024 * 1024;
 /// Label for blank group keys, as in Excel.
 pub const BLANK_LABEL: &str = "(blank)";
 /// Label for the folded remainder under top-N.
@@ -444,8 +456,62 @@ impl PivotTable {
         }
         cells
     }
+    /// Refuse by name, building nothing, when this table's
+    /// rendered size exceeds the render caps. Checked from
+    /// dimensions and label lengths before any field is
+    /// materialised, so a hostile hand-built table (public
+    /// fields bypass the builder group/column caps) cannot
+    /// force an unbounded string.
+    fn check_renderable(&self) -> Result<(), String> {
+        let (rows, cols) = self.dimensions();
+        // Actual fields, not just the rectangle: a ragged
+        // hand-built row can carry far more key/cell entries
+        // than `dimensions` reports.
+        let mut actual: u64 = (cols as u64).saturating_add(self.col_totals.len() as u64);
+        for row in &self.rows {
+            actual = actual
+                .saturating_add(row.key.len() as u64)
+                .saturating_add(row.cells.len() as u64);
+        }
+        let cells = (rows as u64).saturating_mul(cols as u64).max(actual);
+        if cells > MAX_PIVOT_RENDER_CELLS {
+            return Err(format!(
+                "pivot render refused: {rows} rows x {cols} cols is {cells} cells, over the {MAX_PIVOT_RENDER_CELLS}-cell render cap; narrow the pivot or export a smaller range"
+            ));
+        }
+        let mut label_bytes: u64 = 0;
+        let mut add = |text: &str| {
+            label_bytes = label_bytes.saturating_add(text.len() as u64);
+        };
+        for name in &self.row_field_names {
+            add(name);
+        }
+        if let Some(name) = &self.col_field_name {
+            add(name);
+        }
+        add(&self.value_field_name);
+        if let Some(name) = &self.calculated_name {
+            add(name);
+        }
+        for label in &self.col_labels {
+            add(label);
+        }
+        for row in &self.rows {
+            for key in &row.key {
+                add(key);
+            }
+        }
+        if label_bytes > MAX_PIVOT_RENDER_LABEL_BYTES {
+            return Err(format!(
+                "pivot render refused: labels total {label_bytes} bytes, over the {MAX_PIVOT_RENDER_LABEL_BYTES}-byte render cap"
+            ));
+        }
+        Ok(())
+    }
     /// Aligned plain-text table for CLI/inspector display.
-    pub fn render_text(&self) -> String {
+    /// Refuses by name past [`MAX_PIVOT_RENDER_CELLS`].
+    pub fn render_text(&self) -> Result<String, String> {
+        self.check_renderable()?;
         let mut table: Vec<Vec<String>> = vec![self.header_cells()];
         for row in &self.rows {
             table.push(self.row_cells(row));
@@ -454,7 +520,7 @@ impl PivotTable {
             let mut total = vec!["Grand Total".to_string()];
             total.extend(std::iter::repeat_n(
                 String::new(),
-                self.row_field_names.len() - 1,
+                self.row_field_names.len().saturating_sub(1),
             ));
             if self.col_labels.is_empty() {
                 total.push(self.grand_total.map(format_number).unwrap_or_default());
@@ -468,7 +534,11 @@ impl PivotTable {
             }
             table.push(total);
         }
-        let widths: Vec<usize> = (0..table[0].len())
+        // Ragged hand-built rows may be wider than the
+        // header; size widths to the widest row and never
+        // index past them.
+        let widest = table.iter().map(Vec::len).max().unwrap_or(0);
+        let widths: Vec<usize> = (0..widest)
             .map(|c| {
                 table
                     .iter()
@@ -482,15 +552,18 @@ impl PivotTable {
             let line: Vec<String> = row
                 .iter()
                 .enumerate()
-                .map(|(c, s)| format!("{s:<width$}", width = widths[c]))
+                .map(|(c, s)| format!("{s:<width$}", width = widths.get(c).copied().unwrap_or(0)))
                 .collect();
             out.push_str(line.join(" | ").trim_end());
             out.push('\n');
         }
-        out
+        Ok(out)
     }
     /// CSV with RFC-4180-style quoting where needed.
-    pub fn to_csv(&self) -> String {
+    /// Refuses by name past [`MAX_PIVOT_RENDER_CELLS`],
+    /// checked before any field is materialised.
+    pub fn to_csv(&self) -> Result<String, String> {
+        self.check_renderable()?;
         fn esc(s: &str) -> String {
             if s.contains([',', '"', '\n', '\r']) {
                 format!("\"{}\"", s.replace('"', "\"\""))
@@ -511,7 +584,7 @@ impl PivotTable {
             let mut total = vec!["Grand Total".to_string()];
             total.extend(std::iter::repeat_n(
                 String::new(),
-                self.row_field_names.len() - 1,
+                self.row_field_names.len().saturating_sub(1),
             ));
             if self.col_labels.is_empty() {
                 total.push(self.grand_total.map(format_number).unwrap_or_default());
@@ -525,7 +598,7 @@ impl PivotTable {
             }
             push(total);
         }
-        out
+        Ok(out)
     }
 }
 
@@ -1448,7 +1521,7 @@ pub fn build_pivot(
                     let mut k = vec![OTHER_LABEL.to_string()];
                     k.extend(std::iter::repeat_n(
                         String::new(),
-                        spec.row_fields.len() - 1,
+                        spec.row_fields.len().saturating_sub(1),
                     ));
                     k
                 },
@@ -1682,10 +1755,16 @@ impl PivotTable {
     /// built from are not retained; the builder UI resolves
     /// names against the live sheet instead.
     pub fn dimensions(&self) -> (usize, usize) {
-        let cols = self.row_field_names.len()
-            + self.col_count()
-            + usize::from(!self.col_labels.is_empty() && self.show_grand_total);
-        let rows = 1 + self.rows.len() + usize::from(self.show_grand_total);
+        let cols = self
+            .row_field_names
+            .len()
+            .saturating_add(self.col_count())
+            .saturating_add(usize::from(
+                !self.col_labels.is_empty() && self.show_grand_total,
+            ));
+        let rows = 1usize
+            .saturating_add(self.rows.len())
+            .saturating_add(usize::from(self.show_grand_total));
         (rows, cols)
     }
 }
@@ -2154,8 +2233,8 @@ mod tests {
         assert_eq!(table.rows[1].cells, vec![Some(300.0)]);
         assert_eq!(table.grand_total, Some(750.0));
         assert_eq!(table.included_rows, 5);
-        assert!(table.render_text().contains("Grand Total"));
-        assert!(table.to_csv().contains("East,450"));
+        assert!(table.render_text().unwrap().contains("Grand Total"));
+        assert!(table.to_csv().unwrap().contains("East,450"));
     }
 
     #[test]
@@ -2318,7 +2397,7 @@ mod tests {
         let table = build_pivot(&headers(), &sample(), &spec).unwrap();
         assert_eq!(table.rows[0].key, vec!["East"]);
         assert_eq!(table.percent_of_grand(0, 0), Some(0.6));
-        assert!(table.render_text().contains("60.0%"));
+        assert!(table.render_text().unwrap().contains("60.0%"));
     }
 
     #[test]
@@ -2447,8 +2526,50 @@ mod tests {
             &PivotSpec::new(vec![0], 3, PivotAgg::Sum),
         )
         .unwrap();
-        assert!(table.to_csv().contains("\"East, North\",3"));
+        assert!(table.to_csv().unwrap().contains("\"East, North\",3"));
         assert!(table.summary().contains("Sum of Sales"));
+    }
+
+    #[test]
+    fn render_refuses_hostile_hand_built_table() {
+        // Chief 0641: PivotTable fields are public, so the
+        // builder group/column caps can be bypassed by hand;
+        // both renderers must refuse by name before building
+        // anything, and an empty row-field list with a grand
+        // total must not underflow the padding repeat.
+        let mut table = build_pivot(
+            &headers(),
+            &sample(),
+            &PivotSpec::new(vec![0], 3, PivotAgg::Sum),
+        )
+        .unwrap();
+        table.row_field_names.clear();
+        assert!(table.render_text().unwrap().contains("Grand Total"));
+        assert!(table.to_csv().unwrap().contains("Grand Total"));
+
+        table.col_labels = vec!["c".to_string(); 3000];
+        table.rows = (0..3000)
+            .map(|_| PivotRow {
+                key: vec!["k".to_string()],
+                cells: vec![Some(1.0); 3000],
+                total: Some(1.0),
+                source_rows: 1,
+            })
+            .collect();
+        let err = table.to_csv().unwrap_err();
+        assert!(err.contains("render cap"), "{err}");
+        assert!(table.render_text().is_err());
+
+        // Few cells, megabyte labels: same refusal by bytes.
+        table.col_labels.clear();
+        table.rows = vec![PivotRow {
+            key: vec!["x".repeat((MAX_PIVOT_RENDER_LABEL_BYTES + 1) as usize)],
+            cells: vec![Some(1.0)],
+            total: Some(1.0),
+            source_rows: 1,
+        }];
+        let err = table.to_csv().unwrap_err();
+        assert!(err.contains("labels total"), "{err}");
     }
 
     #[test]
@@ -2595,7 +2716,7 @@ mod tests {
         // Grand total is the formula over grand sums.
         assert!((table.grand_total.unwrap() - 95.0 / 150.0).abs() < 1e-12);
         assert!(table.summary().contains("Calculated Margin %"));
-        assert!(table.render_text().contains("Margin %"));
+        assert!(table.render_text().unwrap().contains("Margin %"));
         assert_eq!(table.calc_undefined, 0);
 
         // Undefined formula: blank + counted, never guessed.
