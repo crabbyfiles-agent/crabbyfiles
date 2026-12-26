@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use crabby_diskmgr::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke, wash_alpha,
-    HoverFades,
+    content, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke,
+    wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -850,7 +850,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
     // Content column caps at 1680 and centers on desktop widths;
     // laptop widths use the full frame. Density metrics drive gaps.
     let m = crabby_suite_ui::density_metrics();
-    let content_w = w.min(1680.0);
+    let content_w = w.min(content::COMPACT);
     let ox = (w - content_w) / 2.0;
     let pad = (content_w * 0.02).clamp(16.0, 32.0);
     let gap = m.card_gap.max(12.0);
@@ -3664,5 +3664,18 @@ mod stroke_token_tests {
         assert_eq!(stroke::EMPHASIS, 1.8);
         assert_eq!(stroke::FOCUS, 2.0);
         assert_eq!(stroke::STRONG, 2.5);
+    }
+}
+
+#[cfg(test)]
+mod content_token_tests {
+    use super::content;
+
+    #[test]
+    fn content_max_width_level_pinned() {
+        // Shared layout.content.max-width.* level pins the
+        // exact nominal cap this app used before adoption;
+        // density does not scale a readability measure.
+        assert_eq!(content::COMPACT, 1680.0);
     }
 }
