@@ -100,7 +100,7 @@ impl Weekday {
 }
 
 pub fn is_leap_year(year: i32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    foundation::time::is_leap_year(i64::from(year))
 }
 
 pub fn days_in_month(year: i32, month: u32) -> u32 {
