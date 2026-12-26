@@ -1387,10 +1387,7 @@ impl GraphWriteQueue {
     }
 
     fn esc(s: &str) -> String {
-        s.replace('\\', "\\\\")
-            .replace('\t', "\\t")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r")
+        foundation::text::escape_field(s)
     }
 
     fn unesc(s: &str) -> String {
