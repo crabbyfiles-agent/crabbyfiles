@@ -29,9 +29,9 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    breakpoint, content, control_token, dialog, elevation, hover_fill, icon_token, panel_size,
-    radius_token, row_pitch, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha,
-    HoverFades,
+    border_alpha, breakpoint, content, control_token, dialog, elevation, hover_fill, icon_token,
+    ink_alpha, panel_size, radius_token, row_pitch, scrim_alpha, shadow_alpha, sidebar_token,
+    stroke, wash_alpha, HoverFades,
 };
 
 use std::time::{Duration, Instant};
@@ -1676,7 +1676,7 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
     // Accent keyline along the top edge.
     p.fill_rect(
         Rect::new(x + 24.0, y + 1.0, w - 48.0, 2.0),
-        pal.accent.with_alpha(170),
+        pal.accent.with_alpha(border_alpha::KEYLINE),
     );
     p.pop_clip();
 }
@@ -1715,7 +1715,7 @@ fn draw_caps_chip(text: &Text, p: &mut Painter, field: Rect, caps_on: bool, pal:
             chip,
             radius_token(8.0),
             stroke::HAIRLINE,
-            pal.border.with_alpha(150),
+            pal.border.with_alpha(border_alpha::CHIP),
         );
         text.draw_center(
             p,
@@ -1750,7 +1750,7 @@ fn draw_clipped(
     if app.a11y.high_contrast {
         pal.muted = pal.ink;
         pal.faint = pal.muted;
-        pal.border = pal.ink.with_alpha(160);
+        pal.border = pal.ink.with_alpha(border_alpha::STANDARD);
     }
     let glass = app.kind == ThemeKind::Glass;
     let l = layout_content(w, h);
@@ -1842,9 +1842,9 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, sidebar
         28.0,
         72.0,
         12.5,
-        Color::WHITE.with_alpha(200),
+        Color::WHITE.with_alpha(ink_alpha::STRONG),
     );
-    let white_a = Color::WHITE.with_alpha(200);
+    let white_a = Color::WHITE.with_alpha(ink_alpha::STRONG);
     text.draw(p, "SECTIONS", 28.0, 112.0, 12.0, white_a);
     let media_label = if !app.policy.show_media_controls {
         "hidden by policy".to_string()
@@ -2164,7 +2164,7 @@ fn draw_lock_panel(
         chip,
         radius_token(11.0),
         stroke::HAIRLINE,
-        pal.accent.with_alpha(150),
+        pal.accent.with_alpha(border_alpha::CHIP),
     );
     text.draw_center(
         p,
@@ -2230,9 +2230,14 @@ fn draw_lock_panel(
             center,
             36.0 * sc,
             stroke::FOCUS,
-            Color::WHITE.with_alpha(200),
+            Color::WHITE.with_alpha(border_alpha::RING),
         );
-        p.circle_border(center, 42.0 * sc, stroke::FINE, pal.accent.with_alpha(120));
+        p.circle_border(
+            center,
+            42.0 * sc,
+            stroke::FINE,
+            pal.accent.with_alpha(border_alpha::RING_SOFT),
+        );
         text.draw_center(
             p,
             &user.initials(),
@@ -3334,7 +3339,7 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
             r.x() + 96.0,
             r.y() + 82.0 + i as f32 * 20.0,
             13.5,
-            Color::WHITE.with_alpha(205),
+            Color::WHITE.with_alpha(ink_alpha::BODY),
         );
     }
     let relock = Rect::new(
@@ -4878,6 +4883,17 @@ mod lock6_tests {
         assert_eq!(super::wash_alpha::WARN, 46);
         assert_eq!(super::wash_alpha::TINT, 36);
         assert_eq!(super::scrim_alpha::LIGHT, 90);
+    }
+
+    #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(super::border_alpha::KEYLINE, 170);
+        assert_eq!(super::border_alpha::CHIP, 150);
+        assert_eq!(super::border_alpha::STANDARD, 160);
+        assert_eq!(super::ink_alpha::STRONG, 200);
+        assert_eq!(super::border_alpha::RING, 200);
+        assert_eq!(super::border_alpha::RING_SOFT, 120);
+        assert_eq!(super::ink_alpha::BODY, 205);
     }
 
     #[test]
