@@ -1217,6 +1217,12 @@ impl App {
             }
             return;
         }
+        if let Some(name) = id.strip_prefix("theme:") {
+            if let Some(kind) = theme_from_str(name) {
+                self.set_theme(kind);
+            }
+            return;
+        }
         match id {
             "extract-all" => self.extract(false),
             "extract-selected" => self.extract(true),
@@ -1275,9 +1281,6 @@ impl App {
                 self.status = "Create queue cleared.".into();
             }
             "theme" => self.cycle_theme(),
-            "theme:light" => self.set_theme(ThemeKind::Light),
-            "theme:dark" => self.set_theme(ThemeKind::Dark),
-            "theme:glass" => self.set_theme(ThemeKind::Glass),
             "filter" => {
                 self.filter_focused = true;
                 self.status = "Filter entries: type to narrow the listing, Esc clears.".into();
