@@ -337,7 +337,11 @@ pub fn preserve_unreadable(path: &Path) {
     };
     // Bounded, exclusive copy: preserving must not duplicate a
     // runaway multi-GB file, nor write through a planted link.
-    let Ok(mut input) = fs::File::open(path) else {
+    // Non-blocking regular-only open: a FIFO/device swapped in
+    // at the sidecar path refuses promptly instead of hanging
+    // the preserve copy (and with it startup); a symlink to a
+    // regular sidecar still preserves its target's contents.
+    let Ok(mut input) = foundation::fs::open_regular_nonblocking(path, true) else {
         return;
     };
     let mut opts = fs::OpenOptions::new();
@@ -378,20 +382,20 @@ fn read_sidecar(path: &Path) -> io::Result<String> {
             return Err(e);
         }
     }
-    // Bounded read: the length check above is not a guarantee
-    // against a file growing (or a special file reporting 0).
+    // Bounded single-open read: the length check above is not
+    // a guarantee against a file growing (or a special file
+    // reporting 0); the cap is enforced from bytes actually
+    // read through a non-blocking regular-only open, so a
+    // FIFO/device swap can neither hang nor slip past it.
     let read = (|| -> io::Result<String> {
-        use std::io::Read;
-        let mut bytes = Vec::new();
-        fs::File::open(path)?
-            .take(MAX_SIDECAR_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_SIDECAR_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("sidecar {} exceeds cap {MAX_SIDECAR_BYTES}", path.display()),
-            ));
-        }
+        let bytes = foundation::fs::read_bytes_bounded(path, MAX_SIDECAR_BYTES, true)?.ok_or_else(
+            || {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("sidecar {} exceeds cap {MAX_SIDECAR_BYTES}", path.display()),
+                )
+            },
+        )?;
         String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     })();
     match read {
@@ -3173,6 +3177,23 @@ mod tests {
         assert!(LibraryStore::load(&path).is_err());
         assert!(dir.path().join("library.toml.corrupt-backup").exists());
         assert!(path.exists(), "original kept in place");
+    }
+
+    #[test]
+    fn chief1341_fifo_sidecar_refused_not_hung() {
+        #[cfg(unix)]
+        {
+            let dir = crate::entry::testutil::TempDir::new("sidecarfifo");
+            let path = dir.path().join("library.toml");
+            let made = std::process::Command::new("mkfifo").arg(&path).status();
+            if matches!(made, Ok(status) if status.success()) {
+                assert!(LibraryStore::load(&path).is_err());
+                assert!(
+                    !dir.path().join("library.toml.corrupt-backup").exists(),
+                    "a FIFO has no contents to preserve"
+                );
+            }
+        }
     }
 
     #[test]

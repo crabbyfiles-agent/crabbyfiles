@@ -28,7 +28,8 @@ version (currently 0.2.0, pre-release).
   1 MiB), open-with .desktop scan and mimeapps.list
   (1 MiB), association store (4 MiB), op journal (existing
   16 MiB cap), and TZif zone files (1 MiB). The capped
-  open-with head sniff also moves to the non-blocking open.
+  open-with head sniff and the core sidecar read/preserve
+  copy also move to the non-blocking open.
   Fallbacks and error vocabulary are preserved: over-cap
   takes each loader's existing unreadable/corrupt path, and
   symlinks to regular files still load everywhere they did.
