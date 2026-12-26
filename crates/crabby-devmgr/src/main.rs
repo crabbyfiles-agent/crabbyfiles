@@ -30,7 +30,9 @@ use std::time::{Duration, Instant};
 
 use crabby_devmgr::*;
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{hover_fill, radius_token, shadow_alpha, HoverFades};
+use crabby_suite_ui::{
+    hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -1791,13 +1793,13 @@ fn draw_button(
                 r,
                 rad,
                 c.lerp(Color::WHITE, 0.10),
-                c.with_alpha(if enabled { 255 } else { 90 }),
+                c.with_alpha(if enabled { 255 } else { wash_alpha::DISABLED }),
             );
             p.border(r, rad, 1.0, c.lerp(Color::BLACK, 0.18));
         }
         None => {
             let fill = if !enabled {
-                tk.surface_panel2.with_alpha(120)
+                tk.surface_panel2.with_alpha(wash_alpha::SURFACE)
             } else if r.contains(app.hover) {
                 tk.surface_panel2
             } else {
@@ -1842,7 +1844,7 @@ fn draw_status_pill(app: &App, text: &Text, p: &mut Painter, right: f32, cy: f32
     let w = text.width(label, 12.0) + 26.0;
     let r = Rect::new(right - w, cy - 11.0, w, 22.0);
     let c = status_color(app, status);
-    p.rounded_rect(r, radius_token(11.0), c.with_alpha(36));
+    p.rounded_rect(r, radius_token(11.0), c.with_alpha(wash_alpha::TINT));
     p.circle(Point::new(r.x() + 12.0, cy), 3.5, c);
     text.draw(p, label, r.x() + 20.0, cy + 4.5, 12.0, tk.ink_primary);
 }
@@ -2686,7 +2688,11 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         Severity::Problem => tk.danger,
     };
     let card = Rect::new(x, diag_top, inner_w, diag_h);
-    p.rounded_rect(card, radius_token(14.0), sev_color.with_alpha(22));
+    p.rounded_rect(
+        card,
+        radius_token(14.0),
+        sev_color.with_alpha(wash_alpha::CARD),
+    );
     p.border(card, radius_token(14.0), 1.0, sev_color.with_alpha(140));
     p.rounded_rect(Rect::new(x, diag_top, 4.0, diag_h), 2.0, sev_color);
     text.draw(p, "DIAGNOSIS", x + 14.0, diag_top + 22.0, 10.5, sev_color);
@@ -2739,7 +2745,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ub,
         urad,
         if uninstall_block.is_none() && ub.contains(app.hover) {
-            tk.danger.with_alpha(36)
+            tk.danger.with_alpha(wash_alpha::TINT)
         } else {
             tk.surface_panel
         },
@@ -2900,7 +2906,10 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, state: 
     let tk = app.tk();
     let action = state.action;
     // Dim the chrome; the dialog itself is fully opaque in every theme.
-    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
+    p.fill_rect(
+        Rect::new(0.0, 0.0, w, h),
+        Color::BLACK.with_alpha(scrim_alpha::MEDIUM),
+    );
     let d = dialog_rect(w, h);
     p.shadow(
         d,
@@ -4233,6 +4242,15 @@ mod devmgr_ui_tests {
         assert_eq!(shadow_alpha::FLOATING, 36);
         assert_eq!(shadow_alpha::CARD, 80);
         assert_eq!(shadow_alpha::DIALOG, 140);
+    }
+
+    #[test]
+    fn scrim_wash_alpha_levels_pinned() {
+        assert_eq!(wash_alpha::DISABLED, 90);
+        assert_eq!(wash_alpha::SURFACE, 120);
+        assert_eq!(wash_alpha::TINT, 36);
+        assert_eq!(wash_alpha::CARD, 22);
+        assert_eq!(scrim_alpha::MEDIUM, 120);
     }
 
     #[test]
