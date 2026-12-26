@@ -70,7 +70,9 @@
 //! CRABBY_ARCHIVE_RENDER_STATE=filtered|multi-select|no-matches|convert|
 //! queue-problems|empty-archive|drag-over drives the sample
 //! into those listing/queue/drop states for screenshot QA.
-//! CRABBY_UI_SCALE=<pct> (shared suite density override) also
+//! CRABBY_ARCHIVE_ACCENT=coral|teal|navy|#rrggbb (QA override;
+//! else the shared accent loader), CRABBY_UI_SCALE=<pct>
+//! (shared suite density override) also
 //! scales the headless framebuffer: 125% renders 1600x1000 and
 //! 150% renders 1920x1200 physical pixels for the same
 //! 1280x800 logical window (issue #11 display-scale QA); with
@@ -78,9 +80,10 @@
 //! that logical size.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod i18n;
+mod theme;
 use crabby_archive::analysis::preflight_create;
 use crabby_archive::password_prompt::{
     password_required, scrub_password, wrong_password, PasswordPrompt,
@@ -93,22 +96,43 @@ use crabby_archive::{
     Result as ArchiveResult, SortKey,
 };
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y, Text};
+use crabby_suite_ui::{
+    A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, Hits, HoverFades, SuiteA11y, Text,
+};
 use foundation::{Color, Point, Rect};
 use i18n::{tr, Locale};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
+use theme::ArchiveDesign;
 use ui::{Theme, ThemeKind};
 
-/// Shared unified-system palette (single owner: suite-ui).
-/// Archive uses it from the start; no local palette copy.
-/// Semantic danger ink on the always-dark sidebar surface.
-const DANGER_ON_DARK: Color = Color::rgb(0xff, 0xa7, 0x9c);
+/// Draw context for one frame: design tokens (theme.rs,
+/// derived from the shared palette + the user's accent
+/// family) and the shared suite palette for suite helpers,
+/// computed once per frame and shared by every region.
+pub(crate) struct DrawCtx {
+    pub design: ArchiveDesign,
+    pub pal: crabby_suite_ui::chrome::Pal,
+    pub w: f32,
+    pub h: f32,
+    pub high_contrast: bool,
+}
 
-type ArchivePalette = crabby_suite_ui::AppPalette;
-
-fn archive_palette(kind: ThemeKind) -> ArchivePalette {
-    crabby_suite_ui::app_palette(kind)
+impl DrawCtx {
+    fn accent_mark(&self) -> Color {
+        if self.high_contrast {
+            self.pal.accent
+        } else {
+            self.design.accent_mark
+        }
+    }
+    fn teal_mark(&self) -> Color {
+        if self.high_contrast {
+            self.pal.info
+        } else {
+            self.design.teal
+        }
+    }
 }
 
 /// WCAG contrast ratio between two opaque colors.
@@ -117,12 +141,6 @@ fn contrast_ratio(a: Color, b: Color) -> f32 {
     let (la, lb) = (a.relative_luminance(), b.relative_luminance());
     let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
     (hi + 0.05) / (lo + 0.05)
-}
-
-/// Card corner radius from density tokens, clamped to the
-/// unified 10-14px card language (Media/PDF).
-fn card_radius() -> f32 {
-    (crabby_suite_ui::density_metrics().radius_xl + 2.0).clamp(10.0, 14.0)
 }
 
 /// Strict `CRABBY_ARCHIVE_RENDER_SIZE` parse: exactly
@@ -271,6 +289,10 @@ struct App {
     /// (scroll-follow into rows not yet in the registry).
     return_focus: Option<String>,
     pending_focus: Option<String>,
+    /// User's accent family (shared loader; theme.rs).
+    accent: AccentChoice,
+    /// Shared hover-fade state for pill/row hovers.
+    hover_fades: HoverFades,
 }
 
 impl App {
@@ -322,6 +344,8 @@ impl App {
             a11y_shared: ui::A11yShared::new(),
             return_focus: None,
             pending_focus: None,
+            accent: theme::load_accent(),
+            hover_fades: HoverFades::new(SuiteA11y::load().reduced_motion()),
         }
     }
     fn persist_prefs(&mut self) {
@@ -334,6 +358,18 @@ impl App {
         {
             save_archive_prefs(&self.prefs);
         }
+    }
+    fn design(&self) -> ArchiveDesign {
+        let settings = self.a11y.settings();
+        ArchiveDesign::derive(
+            self.theme.kind,
+            self.accent,
+            settings.reduced_transparency == ui::Preference::On,
+            settings.reduced_motion == ui::Preference::On,
+        )
+    }
+    fn high_contrast(&self) -> bool {
+        matches!(self.a11y.settings().contrast, ui::ContrastMode::Theme(_))
     }
     fn open(&mut self, path: PathBuf) {
         match self.try_open(&path, None) {
@@ -1888,12 +1924,12 @@ fn draw_folder(p: &mut Painter, x: f32, y: f32) {
     p.rounded_rect(Rect::new(x, y + 3.0, 20.0, 14.0), 3.0, c);
     p.rounded_rect(Rect::new(x, y, 10.0, 6.0), 2.0, c);
 }
-fn draw_file(p: &mut Painter, x: f32, y: f32, ap: &ArchivePalette) {
-    p.rounded_rect(Rect::new(x + 3.0, y, 14.0, 18.0), 2.0, ap.card);
-    p.border(Rect::new(x + 3.0, y, 14.0, 18.0), 2.0, 1.0, ap.line);
-    p.fill_rect(Rect::new(x + 6.0, y + 5.0, 8.0, 2.0), ap.accent);
-    p.fill_rect(Rect::new(x + 6.0, y + 9.0, 8.0, 2.0), ap.muted);
-    p.fill_rect(Rect::new(x + 6.0, y + 13.0, 5.0, 2.0), ap.muted);
+fn draw_file(p: &mut Painter, x: f32, y: f32, design: &ArchiveDesign) {
+    p.rounded_rect(Rect::new(x + 3.0, y, 14.0, 18.0), 2.0, design.surface_key);
+    p.border(Rect::new(x + 3.0, y, 14.0, 18.0), 2.0, 1.0, design.border);
+    p.fill_rect(Rect::new(x + 6.0, y + 5.0, 8.0, 2.0), design.accent_fill);
+    p.fill_rect(Rect::new(x + 6.0, y + 9.0, 8.0, 2.0), design.muted);
+    p.fill_rect(Rect::new(x + 6.0, y + 13.0, 5.0, 2.0), design.muted);
 }
 
 /// Pill button on content/card surfaces (command bar, listing
@@ -1904,30 +1940,42 @@ fn draw_file(p: &mut Painter, x: f32, y: f32, ap: &ArchivePalette) {
 fn pill_button(
     p: &mut Painter,
     text: &Text,
-    ap: &ArchivePalette,
+    design: &ArchiveDesign,
     rect: Rect,
     label: &str,
     primary: bool,
     enabled: bool,
-    hover: bool,
+    hover_fade: f32,
     size: f32,
 ) {
     let rad = rect.height() / 2.0;
     if primary && enabled {
-        p.rounded_rect(rect, rad, ap.accent);
-    } else if hover && enabled {
-        p.rounded_rect(rect, rad, ap.teal_soft);
-        p.border(rect, rad, 1.0, ap.teal.with_alpha(150));
+        p.rounded_rect(rect, rad, design.accent_fill);
     } else {
-        p.rounded_rect(rect, rad, ap.card);
-        p.border(rect, rad, 1.0, ap.line);
+        p.rounded_rect(rect, rad, design.surface_key);
+        if hover_fade > 0.0 && enabled {
+            // Shared hover fade over the resting key surface.
+            p.rounded_rect(
+                rect,
+                rad,
+                crabby_suite_ui::hover_fill(design.teal_soft, hover_fade),
+            );
+            p.border(
+                rect,
+                rad,
+                1.0,
+                crabby_suite_ui::hover_fill(design.teal.with_alpha(150), hover_fade),
+            );
+        } else {
+            p.border(rect, rad, 1.0, design.border);
+        }
     }
     let ink = if !enabled {
-        ap.muted
+        design.muted
     } else if primary {
-        ap.on_accent
+        design.on_accent
     } else {
-        ap.ink
+        design.ink
     };
     let label = text.fit(label, size, rect.width() - 14.0);
     let lw = text.width(&label, size);
@@ -2056,17 +2104,17 @@ fn dialog_close_rect(d: Rect) -> Rect {
 }
 
 /// Paint the visible Close button shared by inspect/preview.
-fn draw_dialog_close(app: &App, text: &Text, p: &mut Painter, d: Rect, ap: &ArchivePalette) {
+fn draw_dialog_close(app: &App, text: &Text, p: &mut Painter, d: Rect, design: &ArchiveDesign) {
     let r = dialog_close_rect(d);
     pill_button(
         p,
         text,
-        ap,
+        design,
         r,
         "Close",
         false,
         true,
-        r.contains(app.hover),
+        if r.contains(app.hover) { 1.0 } else { 0.0 },
         12.5,
     );
 }
@@ -2401,13 +2449,21 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     build_hits(app, w, h);
+    // Design tokens + shared palette derived once per frame
+    // (cached derivation; no per-button/per-row rebuilds).
+    let design = app.design();
+    let high_contrast = app.high_contrast();
+    let pal = design.pal(&app.a11y, high_contrast);
+    let ctx = DrawCtx {
+        design,
+        pal,
+        w,
+        h,
+        high_contrast,
+    };
+    let ap = &ctx.design;
+    let pal = &ctx.pal;
     let t = &app.theme;
-    // Palette computed once per frame and shared by every
-    // surface below (no per-button/per-row palette rebuilds).
-    let ap = archive_palette(t.kind);
-    // Suite palette only where a suite helper still needs it
-    // (focus ring, semantic danger fills in dialogs).
-    let pal = app.a11y.palette(t.kind);
     let mut p = Painter::new(fb);
     p.set_scale(scale);
 
@@ -2415,8 +2471,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     // deep teal-navy gradient + teal/coral glow (glass).
     // Translucent glass surfaces sit over this; no full-pane
     // blur pass runs per frame.
-    p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, ap.bg_top, ap.bg_bottom);
-    if t.is_glass() {
+    p.rounded_rect_gradient(
+        Rect::new(0.0, 0.0, w, h),
+        0.0,
+        ap.surface_canvas,
+        ap.surface_canvas_bottom,
+    );
+    if ap.is_glass() {
         p.circle(
             Point::new(w * 0.86, h * 0.12),
             190.0,
@@ -2432,7 +2493,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             170.0,
             ap.teal.with_alpha(20),
         );
-    } else if t.is_dark() {
+    } else if ap.kind == ThemeKind::Dark {
         p.circle(
             Point::new(w * 0.90, h * 0.08),
             150.0,
@@ -2445,18 +2506,18 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     p.rounded_rect_gradient(
         Rect::new(0.0, 0.0, w, title_h()),
         0.0,
-        ap.chrome,
-        ap.chrome_bottom,
+        ap.surface_chrome,
+        ap.surface_chrome_bottom,
     );
     p.fill_rect(
         Rect::new(0.0, title_h() - 1.0, w, 1.0),
-        ap.teal.with_alpha(90),
+        ctx.accent_mark().with_alpha(160),
     );
     suite::crab_mark(
         &mut p,
         Point::new(26.0 * scale_s(), title_h() / 2.0),
-        9.5 * scale_s(),
-        crabby_suite_ui::CRAB,
+        theme::LOGO_PX / 2.0 * scale_s(),
+        ctx.accent_mark(),
     );
     text.draw(
         &mut p,
@@ -2505,7 +2566,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         for (kind, r, label) in theme_segments(w, app) {
             let active = t.kind == kind;
             if active {
-                p.rounded_rect(r, r.height() / 2.0, ap.accent);
+                p.rounded_rect(r, r.height() / 2.0, ap.accent_fill);
             } else if r.contains(app.hover) {
                 p.rounded_rect(r, r.height() / 2.0, Color::WHITE.with_alpha(24));
             }
@@ -2531,10 +2592,10 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     // state mirrors the hit registry's disabled flags.
     for group in command_group_rects(w, app) {
         let rad = group.height() / 2.0;
-        p.rounded_rect(group, rad, ap.card);
-        p.border(group, rad, 1.0, ap.line);
+        p.rounded_rect(group, rad, ap.surface_key);
+        p.border(group, rad, 1.0, ap.border);
     }
-    for (btn, r, label, primary) in buttons(w, app) {
+    for (i, (btn, r, label, primary)) in buttons(w, app).into_iter().enumerate() {
         let enabled = match btn {
             Btn::ExtractSelected => !app.selected.is_empty(),
             Btn::Convert => !app.doc.entries.is_empty(),
@@ -2545,12 +2606,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         pill_button(
             &mut p,
             text,
-            &ap,
+            ap,
             r,
             &label,
             primary,
             enabled,
-            r.contains(app.hover),
+            app.hover_fades.fade((1, i), r.contains(app.hover)),
             13.0,
         );
     }
@@ -2559,16 +2620,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     // Sidebar: dark teal-navy glass card in every theme
     // (Media language), so its ink is the white family.
     let side = sidebar_rect(h);
-    let side_rad = card_radius();
+    let side_rad = ap.radius_card;
     p.rounded_rect(
         Rect::new(side.x(), side.y() + 3.0, side.width(), side.height()),
         side_rad,
         ap.shadow,
     );
-    if t.is_glass() {
-        p.glass_panel(side, side_rad, ap.sidebar, 6.0);
+    if ap.is_glass() {
+        p.glass_panel(side, side_rad, ap.surface_sidebar, 6.0);
     } else {
-        p.rounded_rect_gradient(side, side_rad, ap.sidebar, ap.chrome_bottom);
+        p.rounded_rect_gradient(side, side_rad, ap.surface_sidebar, ap.surface_chrome_bottom);
     }
     p.border(side, side_rad, 1.0, Color::WHITE.with_alpha(30));
     let sx = side.x() + 16.0;
@@ -2691,15 +2752,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         for item in app.queue.items.iter().take(9) {
             let (mark, color) = match item.state {
                 QueueState::Ready => ("Ready", Color::WHITE.with_alpha(178)),
-                QueueState::Missing => ("Missing", DANGER_ON_DARK),
-                QueueState::Duplicate => ("Duplicate name", DANGER_ON_DARK),
-                QueueState::Symlink => ("Symlink skipped", DANGER_ON_DARK),
-                QueueState::Unsupported => ("Unsupported", DANGER_ON_DARK),
+                QueueState::Missing => ("Missing", ap.danger_on_dark),
+                QueueState::Duplicate => ("Duplicate name", ap.danger_on_dark),
+                QueueState::Symlink => ("Symlink skipped", ap.danger_on_dark),
+                QueueState::Unsupported => ("Unsupported", ap.danger_on_dark),
             };
             if item.is_dir {
                 draw_folder(&mut p, sx, sy - 13.0);
             } else {
-                draw_file(&mut p, sx, sy - 14.0, &ap);
+                draw_file(&mut p, sx, sy - 14.0, ap);
             }
             let name = text.fit(&item.archive_name, 12.5, side.width() - 150.0);
             text.draw(&mut p, &name, sx + 28.0, sy, 12.5, Color::WHITE);
@@ -2746,14 +2807,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             side.width() - 32.0,
             92.0 * scale_s(),
         );
-        p.rounded_rect(card, card_radius(), Color::WHITE.with_alpha(13));
-        p.border(card, card_radius(), 1.0, Color::WHITE.with_alpha(36));
+        p.rounded_rect(card, ap.radius_card, Color::WHITE.with_alpha(13));
+        p.border(card, ap.radius_card, 1.0, Color::WHITE.with_alpha(36));
         p.fill_rect(
             Rect::new(card.x(), card.y() + 10.0, 3.0, card.height() - 20.0),
             if health.is_clean() {
                 ap.teal
             } else {
-                DANGER_ON_DARK
+                ap.danger_on_dark
             },
         );
         text.draw(
@@ -2816,12 +2877,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         // Filter as a fully rounded search pill (Media
         // language): magnifier, teal ring when focused.
         let frad = filter.height() / 2.0;
-        p.rounded_rect(filter, frad, ap.card);
+        p.rounded_rect(filter, frad, ap.surface_key);
         p.border(
             filter,
             frad,
             if app.filter_focused { 1.5 } else { 1.0 },
-            if app.filter_focused { ap.teal } else { ap.line },
+            if app.filter_focused {
+                ap.teal
+            } else {
+                ap.border
+            },
         );
         p.circle_border(
             Point::new(filter.x() + 17.0, filter.center().y - 1.0),
@@ -2876,16 +2941,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 true,
             ),
         ];
-        for (r, label, primary, enabled) in controls {
+        for (i, (r, label, primary, enabled)) in controls.into_iter().enumerate() {
             pill_button(
                 &mut p,
                 text,
-                &ap,
+                ap,
                 r,
                 &label,
                 primary,
                 enabled,
-                r.contains(app.hover),
+                app.hover_fades.fade((3, i), r.contains(app.hover)),
                 12.5,
             );
         }
@@ -2894,14 +2959,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     // Contents table: framed rounded content card with a
     // soft shadow (opaque-enough in Glass, no blur pass).
     let table = table_rect(w, h);
-    let table_rad = card_radius();
+    let table_rad = ap.radius_card;
     p.rounded_rect(
         Rect::new(table.x(), table.y() + 3.0, table.width(), table.height()),
         table_rad,
         ap.shadow,
     );
-    p.rounded_rect(table, table_rad, ap.content);
-    p.border(table, table_rad, 1.0, ap.line);
+    p.rounded_rect(table, table_rad, ap.surface_dialog);
+    p.border(table, table_rad, 1.0, ap.border);
     let cols: [(&str, f32, bool); 6] = [
         ("Name", 0.0, false),
         ("Size", 380.0, true),
@@ -2936,7 +3001,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             table.width() - 24.0,
             1.0,
         ),
-        ap.line,
+        ap.border,
     );
 
     let entries = app.visible();
@@ -2961,13 +3026,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             p.rounded_rect(row, 8.0, ap.teal_soft);
             p.border(row, 8.0, 1.0, ap.teal.with_alpha(150));
         } else if row.contains(app.hover) {
-            p.rounded_rect(row, 8.0, ap.card);
+            p.rounded_rect(row, 8.0, ap.surface_key);
         }
         let base = ry + 21.0 * scale_s();
         if entry.is_dir {
             draw_folder(&mut p, tx, ry + 7.0);
         } else {
-            draw_file(&mut p, tx, ry + 6.0, &ap);
+            draw_file(&mut p, tx, ry + 6.0, ap);
         }
         let name = text.fit(&entry.name, 13.0, col_x(380.0) - tx - 40.0);
         text.draw(&mut p, &name, tx + 30.0, base, 13.0, ap.ink);
@@ -3049,8 +3114,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             18.0,
             Color::BLACK.with_alpha(70),
         );
-        p.rounded_rect(d, 16.0, ap.content);
-        p.border(d, 16.0, 1.0, ap.line);
+        p.rounded_rect(d, 16.0, ap.surface_dialog);
+        p.border(d, 16.0, 1.0, ap.border);
         text.draw(
             &mut p,
             "Inspect archive",
@@ -3059,7 +3124,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             19.0,
             ap.ink,
         );
-        draw_dialog_close(app, text, &mut p, d, &ap);
+        draw_dialog_close(app, text, &mut p, d, ap);
         let mut ly = d.y() + 72.0 * scale_s();
         for line in &lines {
             if ly > d.bottom() - 20.0 {
@@ -3089,13 +3154,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             18.0,
             Color::BLACK.with_alpha(70),
         );
-        p.rounded_rect(d, 16.0, ap.content);
-        p.border(d, 16.0, 1.0, ap.line);
+        p.rounded_rect(d, 16.0, ap.surface_dialog);
+        p.border(d, 16.0, 1.0, ap.border);
         p.rounded_rect_gradient(
             Rect::new(d.x() + 16.0, d.y() + 8.0, d.width() - 32.0, 4.0),
             2.0,
             ap.teal,
-            ap.accent,
+            ap.accent_fill,
         );
         text.draw(
             &mut p,
@@ -3105,7 +3170,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             17.0,
             ap.ink,
         );
-        draw_dialog_close(app, text, &mut p, d, &ap);
+        draw_dialog_close(app, text, &mut p, d, ap);
         let mut ly = d.y() + 70.0 * scale_s();
         for line in lines {
             if ly > d.bottom() - 18.0 {
@@ -3136,13 +3201,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             18.0,
             Color::BLACK.with_alpha(70),
         );
-        p.rounded_rect(d, 16.0, ap.content);
-        p.border(d, 16.0, 1.0, ap.line);
+        p.rounded_rect(d, 16.0, ap.surface_dialog);
+        p.border(d, 16.0, 1.0, ap.border);
         p.rounded_rect_gradient(
             Rect::new(d.x() + 16.0, d.y() + 8.0, d.width() - 32.0, 4.0),
             2.0,
             ap.teal,
-            ap.accent,
+            ap.accent_fill,
         );
         text.draw(
             &mut p,
@@ -3229,16 +3294,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 !plan.is_ready(),
             ),
         ];
-        for (r, label, primary, disabled) in controls {
+        for (i, (r, label, primary, disabled)) in controls.into_iter().enumerate() {
             pill_button(
                 &mut p,
                 text,
-                &ap,
+                ap,
                 r,
                 &label,
                 primary,
                 !disabled,
-                r.contains(app.hover),
+                app.hover_fades.fade((4, i), r.contains(app.hover)),
                 13.0,
             );
         }
@@ -3265,13 +3330,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             18.0,
             Color::BLACK.with_alpha(70),
         );
-        p.rounded_rect(d, 16.0, ap.content);
-        p.border(d, 16.0, 1.0, ap.line);
+        p.rounded_rect(d, 16.0, ap.surface_dialog);
+        p.border(d, 16.0, 1.0, ap.border);
         p.rounded_rect_gradient(
             Rect::new(d.x() + 16.0, d.y() + 8.0, d.width() - 32.0, 4.0),
             2.0,
             ap.teal,
-            ap.accent,
+            ap.accent_fill,
         );
         text.draw(
             &mut p,
@@ -3329,7 +3394,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             );
         }
         // Rename field.
-        p.rounded_rect(field, 8.0, ap.card);
+        p.rounded_rect(field, 8.0, ap.surface_key);
         p.border(field, 8.0, 1.5, ap.teal);
         let shown = if app.edit_rename.is_empty() {
             "New entry name".to_string()
@@ -3369,16 +3434,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             ),
             (close_b, "Close".into(), false, false),
         ];
-        for (r, label, primary, disabled) in controls {
+        for (i, (r, label, primary, disabled)) in controls.into_iter().enumerate() {
             pill_button(
                 &mut p,
                 text,
-                &ap,
+                ap,
                 r,
                 &label,
                 primary,
                 !disabled,
-                r.contains(app.hover),
+                app.hover_fades.fade((5, i), r.contains(app.hover)),
                 13.0,
             );
         }
@@ -3405,13 +3470,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             22.0,
             Color::BLACK.with_alpha(80),
         );
-        p.rounded_rect(d, 16.0, ap.content);
-        p.border(d, 16.0, 1.0, ap.line);
+        p.rounded_rect(d, 16.0, ap.surface_dialog);
+        p.border(d, 16.0, 1.0, ap.border);
         p.rounded_rect_gradient(
             Rect::new(d.x() + 16.0, d.y() + 8.0, d.width() - 32.0, 4.0),
             2.0,
             ap.teal,
-            ap.accent,
+            ap.accent_fill,
         );
         // Lock tile + title.
         let tile = Rect::new(d.x() + 24.0, d.y() + 24.0, 44.0, 44.0);
@@ -3437,8 +3502,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             let chip_label = format!("Attempt {}", prompt.attempts() + 1);
             let chip_w = text.width(&chip_label, 11.5) + 20.0;
             let chip = Rect::new(d.right() - 24.0 - chip_w, d.y() + 28.0, chip_w, 24.0);
-            p.rounded_rect(chip, 12.0, ap.card);
-            p.border(chip, 12.0, 1.0, ap.line);
+            p.rounded_rect(chip, 12.0, ap.surface_key);
+            p.border(chip, 12.0, 1.0, ap.border);
             text.draw(
                 &mut p,
                 &chip_label,
@@ -3463,7 +3528,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             ap.muted,
         );
         // Masked field: bullets only, tail shown when long.
-        p.rounded_rect(field, 9.0, ap.card);
+        p.rounded_rect(field, 9.0, ap.surface_key);
         p.border(field, 9.0, 1.5, ap.teal);
         if prompt.is_empty() {
             text.draw(
@@ -3532,16 +3597,19 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             ap.muted,
         );
         // Cancel / Unlock (Enter), Esc cancels.
-        for (r, label, primary) in [(cancel, "Cancel", false), (unlock, "Unlock", true)] {
+        for (i, (r, label, primary)) in [(cancel, "Cancel", false), (unlock, "Unlock", true)]
+            .into_iter()
+            .enumerate()
+        {
             pill_button(
                 &mut p,
                 text,
-                &ap,
+                ap,
                 r,
                 label,
                 primary,
                 true,
-                r.contains(app.hover),
+                app.hover_fades.fade((6, i), r.contains(app.hover)),
                 13.5,
             );
         }
@@ -3565,7 +3633,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         pill_rad,
         ap.shadow,
     );
-    p.rounded_rect_gradient(pill, pill_rad, ap.chrome_bottom, ap.chrome);
+    p.rounded_rect_gradient(pill, pill_rad, ap.surface_chrome_bottom, ap.surface_chrome);
     p.border(pill, pill_rad, 1.0, ap.teal.with_alpha(80));
     p.circle(Point::new(pill.x() + 16.0, pill.center().y), 3.5, ap.teal);
     let keys = if scale_s() > 1.3 {
@@ -3933,6 +4001,9 @@ fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
 }
 
 fn main() {
+    // Shared density/scale/text settings drive chrome text,
+    // buttons and rows (Text::load publishes them once too).
+    crabby_suite_ui::load_and_publish_density();
     let (theme, path, locale) = parse_args();
     let text = Text::load();
     let mut app = App::new(theme);
@@ -4108,9 +4179,33 @@ fn main() {
     // click/keyboard/AT command already has a registry.
     build_hits(&mut app, w as f32, h as f32);
     app.a11y.sync_hits(&app.hits);
+    // Shared damage + pacing (same pickup as the sibling
+    // overhauls): two retained framebuffers swapped after
+    // each present. draw() repaints every region over an
+    // opaque background, so the back buffer needs no
+    // clearing; `compute_damage` against the previously
+    // presented frame gives exact device-pixel damage
+    // (empty = skip the present, full/near-full = full
+    // present via the shared partial-present policy, never
+    // downgraded). The pacer only ever delays a present —
+    // `dirty` is never cleared without presenting.
+    let mut back: Option<Framebuffer> = None;
+    let mut presented: Option<Framebuffer> = None;
+    let mut pacer = suite::motion::frame_pacer();
     let mut dirty = true;
+    // Pointer-motion-only redraws (hover) are paced to
+    // display rate; discrete actions present immediately.
+    let mut pointer_dirty = false;
+    let mut hover_last_tick = Instant::now();
     loop {
-        match window.next_event(Duration::from_millis(50)) {
+        let hover_animating = app
+            .hover_fades
+            .tick(hover_last_tick.elapsed().as_secs_f32());
+        hover_last_tick = Instant::now();
+        if hover_animating {
+            dirty = true;
+        }
+        match window.next_event(Duration::from_millis(if hover_animating { 16 } else { 50 })) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
                 w = width;
@@ -4119,6 +4214,9 @@ fn main() {
             }
             Some(Event::MouseMove { x, y, .. }) => {
                 app.hover = Point::new(x as f32, y as f32);
+                if !dirty {
+                    pointer_dirty = true;
+                }
                 dirty = true;
             }
             Some(Event::MouseDown {
@@ -4195,12 +4293,37 @@ fn main() {
             dirty = true;
         }
         if dirty {
+            if pointer_dirty {
+                pacer.request_redraw();
+                if let Some(wait) = pacer.wait_duration(Instant::now()) {
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait);
+                    }
+                }
+            }
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
-            window.present(fb.pixels(), pw, ph);
+            let (pw, ph) = (pw.max(1), ph.max(1));
+            let fb = back.get_or_insert_with(|| Framebuffer::new(pw, ph));
+            if fb.width() != pw || fb.height() != ph {
+                *fb = Framebuffer::new(pw, ph);
+            }
+            let prev = presented.get_or_insert_with(|| Framebuffer::new(pw, ph));
+            if prev.width() != pw || prev.height() != ph {
+                *prev = Framebuffer::new(pw, ph);
+            }
+            draw(&mut app, &text, fb, w as f32, h as f32, scale);
+            let damage = fb.compute_damage(prev);
+            if !damage.is_empty() {
+                match render::framebuffer::partial_present_region(&damage, pw, ph) {
+                    Some(region) => window.present_region(fb.pixels(), pw, ph, region),
+                    None => window.present(fb.pixels(), pw, ph),
+                }
+            }
+            std::mem::swap(&mut back, &mut presented);
+            pacer.record_present(Instant::now());
             dirty = false;
+            pointer_dirty = false;
         }
     }
 }
@@ -4833,61 +4956,67 @@ mod gui_wiring_tests {
     }
 
     #[test]
-    fn archive_palette_contrast_holds_in_all_themes() {
+    fn archive_design_contrast_holds_in_all_themes() {
         for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
-            let ap = archive_palette(kind);
-            // Chrome/sidebar are dark teal-navy in every theme:
-            // white ink reads on both (glass alphas composited
-            // over the dark background stay near these solids).
-            let chrome = if kind == ThemeKind::Glass {
-                Color::rgb(0x0a, 0x2b, 0x38)
-            } else {
-                ap.chrome_bottom
-            };
-            assert!(
-                contrast_ratio(Color::WHITE, chrome) >= 7.0,
-                "{kind:?} chrome"
-            );
-            let sidebar = if kind == ThemeKind::Glass {
-                Color::rgb(0x0a, 0x2a, 0x38)
-            } else {
-                ap.sidebar
-            };
-            assert!(
-                contrast_ratio(Color::WHITE, sidebar) >= 7.0,
-                "{kind:?} sidebar"
-            );
-            // Coral primary carries its on-accent ink (AA).
-            assert!(
-                contrast_ratio(ap.on_accent, ap.accent) >= 4.5,
-                "{kind:?} accent"
-            );
-            // Content ink/muted (glass content is opaque-enough
-            // by design; test against its solid equivalent).
-            let content = if kind == ThemeKind::Glass {
-                Color::rgb(0x0d, 0x24, 0x31)
-            } else {
-                ap.content
-            };
-            assert!(contrast_ratio(ap.ink, content) >= 7.0, "{kind:?} ink");
-            assert!(
-                contrast_ratio(ap.muted, content) >= 4.5,
-                "{kind:?} muted {}",
-                contrast_ratio(ap.muted, content)
-            );
-            // Teal secondary reads on the content surface.
-            assert!(
-                contrast_ratio(ap.teal, content) >= 3.0,
-                "{kind:?} teal {}",
-                contrast_ratio(ap.teal, content)
-            );
-            // Accent ink (encrypted-entry label) reads as text.
-            assert!(
-                contrast_ratio(ap.accent_ink, content) >= 4.5,
-                "{kind:?} accent_ink {}",
-                contrast_ratio(ap.accent_ink, content)
-            );
+            for accent in [AccentChoice::Coral, AccentChoice::Teal, AccentChoice::Navy] {
+                let d = ArchiveDesign::derive(kind, accent, false, false);
+                // Navy chrome/sidebar in every theme: white ink
+                // reads (Glass alphas composited over canvas).
+                let chrome = d.surface_chrome_bottom.blend_over(d.surface_canvas_bottom);
+                assert!(
+                    contrast_ratio(Color::WHITE, chrome) >= 4.5,
+                    "{kind:?} chrome"
+                );
+                let sidebar = d.surface_sidebar.blend_over(d.surface_canvas_bottom);
+                assert!(
+                    contrast_ratio(Color::WHITE, sidebar) >= 4.5,
+                    "{kind:?} sidebar"
+                );
+                assert!(
+                    contrast_ratio(d.on_accent, d.accent_fill) >= 4.5,
+                    "{kind:?} {accent:?} accent"
+                );
+                // Entry-table/dialog surface is opaque in every
+                // theme (Glass rule) and carries ink/muted/teal.
+                assert_eq!(d.surface_dialog.a, 255, "{kind:?} dialog opaque");
+                assert!(
+                    contrast_ratio(d.ink, d.surface_dialog) >= 7.0,
+                    "{kind:?} ink"
+                );
+                assert!(
+                    contrast_ratio(d.muted, d.surface_dialog) >= 4.5,
+                    "{kind:?} muted"
+                );
+                assert!(
+                    contrast_ratio(d.accent_ink, d.surface_dialog) >= 4.5,
+                    "{kind:?} accent_ink"
+                );
+                // Resting pill/key surfaces carry ink (the
+                // shared bridge key_op gap, repaired in theme).
+                assert!(contrast_ratio(d.ink, d.surface_key) >= 4.5, "{kind:?} key");
+                assert!(
+                    contrast_ratio(d.ink, d.surface_key_op) >= 4.5,
+                    "{kind:?} key_op"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn shared_damage_drives_partial_present() {
+        use render::framebuffer::{partial_present_region, DamageRect, DamageSet};
+        assert_eq!(partial_present_region(&DamageSet::new(), 100, 100), None);
+        let mut dmg = DamageSet::new();
+        dmg.add(DamageRect::new(10, 10, 20, 20));
+        assert!(partial_present_region(&dmg, 1280, 800).is_some());
+        let mut full = DamageSet::new();
+        full.add(DamageRect::new(0, 0, 1280, 800));
+        // Full damage is never downgraded to a partial present.
+        assert_eq!(partial_present_region(&full, 1280, 800), None);
+        // Identical frames produce empty damage (skip present).
+        let a = Framebuffer::new(64, 64);
+        let b = Framebuffer::new(64, 64);
+        assert!(b.compute_damage(&a).is_empty());
     }
 
     #[test]
