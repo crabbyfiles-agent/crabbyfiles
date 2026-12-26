@@ -19,9 +19,10 @@
 //!   `hover_fade` / `hover_fill` copies.
 //! * [`tokens`] — shared token-plus-offset helpers
 //!   ([`space_token`] density-scaled, [`type_token`] nominal,
-//!   [`shadow_alpha`] elevation opacity scale,
-//!   [`scrim_alpha`] / [`wash_alpha`] overlay opacity scales)
-//!   replacing the per-app copies, mirroring [`radius_token`].
+//!   [`elevation`] shadow scale, [`shadow_alpha`] elevation
+//!   opacity scale, [`scrim_alpha`] / [`wash_alpha`] overlay
+//!   opacity scales) replacing the per-app copies, mirroring
+//!   [`radius_token`].
 //!
 //! Glass rule (suite-wide): only chrome is translucent. Content
 //! surfaces that carry reading material (paper, canvas, display,
@@ -42,6 +43,9 @@
 //! [`type_token`] names a nominal font size by its band
 //! token plus offset, returning the nominal size because
 //! text drawing applies the density text multiplier);
+//! `elevation.*` is the [`elevation`] shadow scale in
+//! [`tokens`] (nominal offset/blur pairs; the painter applies
+//! UI scale, colour/alpha stay per-surface);
 //! `motion.*` is [`motion`] (frame pacing only; transition
 //! durations live in `ui::animation`); `density.*` is
 //! [`UiDensity`] / [`Metrics`] in [`density`]. All of
@@ -94,8 +98,8 @@ pub use palette::{
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use tokens::{
-    scrim_alpha, shadow_alpha, space_token, space_token_with, type_token, type_token_with,
-    wash_alpha,
+    elevation, elevation_token, scrim_alpha, shadow_alpha, space_token, space_token_with,
+    type_token, type_token_with, wash_alpha, Elevation,
 };
 pub use ui::{Density, DensityMetrics, UiScaleSettings};
 
@@ -127,6 +131,8 @@ mod token_tests {
             space_token_with,
             type_token,
             type_token_with,
+            elevation_token,
+            elevation::CARD,
             shadow_alpha::CARD,
             scrim_alpha::MEDIUM,
             wash_alpha::TINT,
