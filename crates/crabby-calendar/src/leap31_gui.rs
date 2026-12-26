@@ -436,6 +436,7 @@ fn shell31(
         card.y() + 42.0,
         12.0,
         BRAND,
+        false,
     );
     let mut hy = card.y() + 68.0;
     for line in text
@@ -443,6 +444,7 @@ fn shell31(
             leap31_str(app.locale.tag, hint_key),
             12.5,
             card.width() - 56.0,
+            usize::MAX,
         )
         .iter()
         .take(3)
@@ -522,7 +524,15 @@ fn draw_row31(
         t.text_muted,
     );
     if !badge.is_empty() {
-        text.draw_right(p, badge, r.right() - 14.0, r.center().y + 4.0, 11.5, BRAND);
+        text.draw_right(
+            p,
+            badge,
+            r.right() - 14.0,
+            r.center().y + 4.0,
+            11.5,
+            BRAND,
+            false,
+        );
     }
     app.hits.push_semantic(
         r,
@@ -571,7 +581,11 @@ fn footer31(
 fn notice31(app: &App, text: &Text, p: &mut Painter, card: Rect, notice: &str) {
     let t = app.theme;
     let mut ny = card.bottom() - 118.0;
-    for line in text.wrap(notice, 12.5, card.width() - 56.0).iter().take(3) {
+    for line in text
+        .wrap(notice, 12.5, card.width() - 56.0, usize::MAX)
+        .iter()
+        .take(3)
+    {
         text.draw(p, line, card.x() + 28.0, ny, 12.5, t.text);
         ny += 18.0;
     }

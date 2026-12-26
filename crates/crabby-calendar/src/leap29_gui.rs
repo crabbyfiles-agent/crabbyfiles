@@ -249,6 +249,7 @@ fn leap29_button(
         r.center().y + 5.0,
         13.5,
         if primary { Color::WHITE } else { theme.text },
+        false,
     );
 }
 
@@ -350,6 +351,7 @@ pub(crate) fn draw_conflict_panel(
                     chip.center().y + 4.5,
                     12.0,
                     t.text,
+                    false,
                 );
                 hits.push_semantic(
                     chip,
@@ -388,7 +390,11 @@ pub(crate) fn draw_import_dialog(
     let width = r.width() - 56.0;
     text.draw(p, locale.import_title, x, r.y() + 44.0, 20.0, t.text);
     let mut hy = r.y() + 66.0;
-    for line in text.wrap(locale.import_hint, 12.5, width).iter().take(2) {
+    for line in text
+        .wrap(locale.import_hint, 12.5, width, usize::MAX)
+        .iter()
+        .take(2)
+    {
         text.draw(p, line, x, hy, 12.5, t.text_muted);
         hy += 18.0;
     }
@@ -490,6 +496,7 @@ pub(crate) fn draw_import_dialog(
                 badge_r.center().y + 4.0,
                 11.0,
                 Color::WHITE,
+                false,
             );
             text.draw(
                 p,
@@ -518,6 +525,7 @@ pub(crate) fn draw_import_dialog(
                 row.center().y + 4.5,
                 12.5,
                 BRAND,
+                false,
             );
             hits.push_semantic(
                 row,
@@ -580,7 +588,11 @@ pub(crate) fn draw_import_dialog(
     }
     if !form.notice.is_empty() {
         let mut ny = bulk_y + 56.0;
-        for line in text.wrap(&form.notice, 12.5, width).iter().take(2) {
+        for line in text
+            .wrap(&form.notice, 12.5, width, usize::MAX)
+            .iter()
+            .take(2)
+        {
             text.draw(p, line, x, ny, 12.5, t.text_muted);
             ny += 18.0;
         }

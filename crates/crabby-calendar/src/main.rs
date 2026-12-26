@@ -37,8 +37,6 @@
 //! reachable while one is open. Not yet verified with a real
 //! screen reader.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::time::Duration;
 
 use crabby_calendar::datetime::{now_utc, today_utc};
@@ -46,8 +44,7 @@ use crabby_calendar::demo::{demo_store, DEMO_BADGE};
 use crabby_calendar::views::{agenda_view, day_view, month_view, week_view, year_view, DayColumn};
 use crabby_calendar::*;
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
-use crabby_text::{AlphaBitmap, Font};
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y, Text};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event as WindowEvent, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -141,141 +138,8 @@ fn design_from(kind: ThemeKind, pal: suite::Pal) -> CalendarDesign {
 const DAY_START_HOUR: i64 = 6;
 const DAY_END_HOUR: i64 = 22;
 
-// ---------- text (same glyph-cache approach as the explorer/shell) ----------
-struct Text {
-    font: Option<Font>,
-    cache: RefCell<HashMap<(char, u32), (AlphaBitmap, f32)>>,
-}
-impl Text {
-    fn load() -> Self {
-        // Shared density/scale/text settings (Shell/Explorer
-        // Settings) drive this app's text, buttons and rows.
-        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
-        DENSITY_ONCE.call_once(|| {
-            crabby_suite_ui::load_and_publish_density();
-        });
-        Self {
-            font: crabby_text::load_ui_font(),
-            cache: RefCell::new(HashMap::new()),
-        }
-    }
-    fn width(&self, s: &str, size: f32) -> f32 {
-        let size = size * crabby_suite_ui::current_density().text();
-        self.font
-            .as_ref()
-            .map(|f| f.measure(s, size))
-            .unwrap_or(s.len() as f32 * size * 0.55)
-    }
-    fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
-        let size = size * crabby_suite_ui::current_density().text();
-        let Some(font) = &self.font else { return };
-        let k = p.scale();
-        let ds = size * k;
-        let mut pen = x;
-        for ch in s.chars() {
-            let key = (ch, (ds * 16.0).round() as u32);
-            let mut cache = self.cache.borrow_mut();
-            if !cache.contains_key(&key) {
-                let gid = font.glyph_id(ch);
-                let adv = font.advance(gid) * size / font.units_per_em() as f32;
-                cache.insert(key, (font.rasterize(gid, ds), adv));
-            }
-            let (bmp, adv) = &cache[&key];
-            let adv = *adv;
-            p.glyph_at(
-                bmp,
-                pen + bmp.left as f32 / k,
-                baseline - bmp.top as f32 / k,
-                color,
-            );
-            drop(cache);
-            pen += adv;
-        }
-    }
-    fn draw_right(
-        &self,
-        p: &mut Painter,
-        s: &str,
-        right: f32,
-        baseline: f32,
-        size: f32,
-        color: Color,
-    ) {
-        self.draw(p, s, right - self.width(s, size), baseline, size, color);
-    }
-    fn draw_center(
-        &self,
-        p: &mut Painter,
-        s: &str,
-        cx: f32,
-        baseline: f32,
-        size: f32,
-        color: Color,
-    ) {
-        self.draw(p, s, cx - self.width(s, size) / 2.0, baseline, size, color);
-    }
-    fn fit(&self, s: &str, size: f32, max: f32) -> String {
-        if max <= 0.0 {
-            return String::new();
-        }
-        if self.width(s, size) <= max {
-            return s.into();
-        }
-        let mut out = String::new();
-        for ch in s.chars() {
-            if self.width(&out, size) + self.width("…", size) > max {
-                break;
-            }
-            out.push(ch);
-        }
-        out.push('…');
-        out
-    }
-    /// Word-wrap to `max` px lines (hard-breaking a word
-    /// longer than a whole line). Leap-25 sharing hint.
-    fn wrap(&self, s: &str, size: f32, max: f32) -> Vec<String> {
-        if max <= 0.0 {
-            return Vec::new();
-        }
-        let mut lines: Vec<String> = Vec::new();
-        let mut line = String::new();
-        for word in s.split_whitespace() {
-            let mut word = word.to_string();
-            while self.width(&word, size) > max {
-                let mut head = String::new();
-                for ch in word.chars() {
-                    if self.width(&head, size) + self.width(&ch.to_string(), size) > max {
-                        break;
-                    }
-                    head.push(ch);
-                }
-                if head.is_empty() {
-                    break;
-                }
-                if !line.is_empty() {
-                    lines.push(std::mem::take(&mut line));
-                }
-                word = word[head.len()..].to_string();
-                lines.push(head);
-            }
-            let cand = if line.is_empty() {
-                word.clone()
-            } else {
-                format!("{line} {word}")
-            };
-            if self.width(&cand, size) <= max {
-                line = cand;
-            } else {
-                lines.push(std::mem::take(&mut line));
-                line = word;
-            }
-        }
-        if !line.is_empty() {
-            lines.push(line);
-        }
-        lines
-    }
-}
+// Text rendering uses the shared `crabby_suite_ui::Text`
+// (single glyph-cache owner; no local copy).
 
 // ---------- app state ----------
 #[derive(Clone, Copy, PartialEq)]
@@ -4975,7 +4839,7 @@ fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, primary
         p.border(r, design::RADIUS_PILL, 1.0, d.line);
     }
     let col = if primary { d.on_accent } else { d.ink };
-    text.draw_center(p, label, r.center().x, r.center().y + 5.0, 13.5, col);
+    text.draw_center(p, label, r.center().x, r.center().y + 5.0, 13.5, col, false);
 }
 
 fn segmented(
@@ -5005,7 +4869,15 @@ fn segmented(
             );
         }
         let col = if i == selected { d.on_accent } else { d.muted };
-        text.draw_center(p, labels[i], r.center().x, r.center().y + 5.0, 13.0, col);
+        text.draw_center(
+            p,
+            labels[i],
+            r.center().x,
+            r.center().y + 5.0,
+            13.0,
+            col,
+            false,
+        );
     }
 }
 
@@ -5257,6 +5129,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             } else {
                 d.on_chrome_muted
             },
+            false,
         );
     }
     if app.demo {
@@ -5275,6 +5148,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 badge.center().y + 4.0,
                 11.5,
                 d.on_accent,
+                false,
             );
         }
     }
@@ -5745,6 +5619,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             geom.mini_grid.y() - 6.0,
             11.0,
             faint,
+            false,
         );
     }
     let mv = month_view(
@@ -5771,7 +5646,15 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             } else {
                 faint
             };
-            text.draw_center(p, &cell.date.day.to_string(), cx, cy + 4.5, 12.5, col);
+            text.draw_center(
+                p,
+                &cell.date.day.to_string(),
+                cx,
+                cy + 4.5,
+                12.5,
+                col,
+                false,
+            );
             if !cell.occurrences.is_empty() && !cell.is_today {
                 p.circle(Point::new(cx, cy + 9.0), 1.8, BRAND);
             }
@@ -5821,6 +5704,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             share_r.center().y + 4.5,
             12.0,
             fg,
+            false,
         );
         if !modal {
             app.hits.push_semantic(
@@ -5901,6 +5785,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             r.center().y + 5.0,
             12.0,
             faint,
+            false,
         );
         // Edit affordance: three dots at the row's right edge.
         for d in 0..3 {
@@ -6100,6 +5985,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
                 rect.y() + 15.0,
                 12.0,
                 fg,
+                false,
             );
             text.draw_center(
                 p,
@@ -6108,6 +5994,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
                 rect.y() + 29.0,
                 11.0,
                 faint,
+                false,
             );
             if !modal {
                 app.hits.push_semantic(
@@ -6180,6 +6067,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             toggle.center().y + 4.5,
             11.5,
             fg,
+            false,
         );
         if !modal {
             // Sync card first, week toggle on top of it.
@@ -6361,6 +6249,7 @@ fn draw_month(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
                     num_c.y + 4.5,
                     13.0,
                     Color::WHITE,
+                    false,
                 );
             } else {
                 text.draw_center(
@@ -6370,6 +6259,7 @@ fn draw_month(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
                     num_c.y + 4.5,
                     13.0,
                     if cell.in_month { t.text } else { t.text_faint },
+                    false,
                 );
             }
             if cell.is_selected && !cell.is_today {
@@ -6519,7 +6409,15 @@ fn draw_year(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             } else {
                 t.text_faint
             };
-            text.draw_center(p, &cell.date.day.to_string(), cx, cy + 3.5, 10.5, col);
+            text.draw_center(
+                p,
+                &cell.date.day.to_string(),
+                cx,
+                cy + 3.5,
+                10.5,
+                col,
+                false,
+            );
             if cell.event_count > 0 && !cell.is_today {
                 // Density: 1 dot, 2 dots, 3 dots for 3+.
                 let dots = cell.event_count.min(3);
@@ -6598,6 +6496,7 @@ fn draw_timeline(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, days: 
             area.y() + 18.0,
             12.0,
             t.text_muted,
+            false,
         );
         let num_c = Point::new(x + col_w / 2.0, area.y() + 34.0);
         if day.is_today {
@@ -6609,6 +6508,7 @@ fn draw_timeline(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, days: 
                 num_c.y + 4.5,
                 13.0,
                 Color::WHITE,
+                false,
             );
         } else {
             text.draw_center(
@@ -6618,6 +6518,7 @@ fn draw_timeline(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, days: 
                 num_c.y + 4.5,
                 14.0,
                 t.text,
+                false,
             );
         }
         if day.date == app.focus && days.len() > 1 {
@@ -6686,6 +6587,7 @@ fn draw_timeline(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, days: 
                 area.y() + header_h + 18.0,
                 11.0,
                 t.text_muted,
+                false,
             );
         }
     }
@@ -6696,6 +6598,7 @@ fn draw_timeline(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, days: 
         area.y() + header_h + 18.0,
         11.0,
         t.text_faint,
+        false,
     );
 
     // Hour grid.
@@ -6716,6 +6619,7 @@ fn draw_timeline(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, days: 
                 y + 13.0,
                 11.0,
                 t.text_faint,
+                false,
             );
         }
     }
@@ -7129,6 +7033,7 @@ fn draw_agenda(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
                     row.center().y + 5.0,
                     12.5,
                     t.text_faint,
+                    false,
                 );
             }
             if !modal {
@@ -8010,6 +7915,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     tr.center().y + 5.0,
                     13.0,
                     if selected { Color::WHITE } else { t.text_muted },
+                    false,
                 );
                 app.hits.push_semantic(
                     tr,
@@ -8969,6 +8875,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         } else {
                             t.text_muted
                         },
+                        false,
                     );
                 }
                 if !row.detail.is_empty() {
@@ -9318,7 +9225,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
             let mut hy = r.y() + 66.0;
             for line in text
-                .wrap(app.locale.sharing_hint, 12.5, r.width() - 56.0)
+                .wrap(app.locale.sharing_hint, 12.5, r.width() - 56.0, usize::MAX)
                 .iter()
                 .take(2)
             {
@@ -9653,7 +9560,12 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
             let mut hy = r.y() + 66.0;
             for line in text
-                .wrap(app.locale.subscriptions_hint, 12.5, r.width() - 56.0)
+                .wrap(
+                    app.locale.subscriptions_hint,
+                    12.5,
+                    r.width() - 56.0,
+                    usize::MAX,
+                )
                 .iter()
                 .take(2)
             {
@@ -9839,7 +9751,11 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
             if !form.notice.is_empty() {
                 let mut ny = refresh_r.bottom() + 22.0;
-                for line in text.wrap(&form.notice, 12.5, width).iter().take(2) {
+                for line in text
+                    .wrap(&form.notice, 12.5, width, usize::MAX)
+                    .iter()
+                    .take(2)
+                {
                     text.draw(p, line, x, ny, 12.5, t.text_muted);
                     ny += 18.0;
                 }
@@ -9866,7 +9782,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
             let mut hy = r.y() + 66.0;
             for line in text
-                .wrap(app.locale.presence_hint, 12.5, r.width() - 56.0)
+                .wrap(app.locale.presence_hint, 12.5, r.width() - 56.0, usize::MAX)
                 .iter()
                 .take(2)
             {
@@ -9963,6 +9879,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     rect.y() + 16.0,
                     11.5,
                     t.text_muted,
+                    false,
                 );
                 text.draw_center(
                     p,
@@ -9971,6 +9888,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     rect.y() + 32.0,
                     12.0,
                     t.text,
+                    false,
                 );
             }
 
@@ -10388,7 +10306,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
             let mut hy = r.y() + 66.0;
             for line in text
-                .wrap(app.locale.tasks_hint, 12.5, r.width() - 56.0)
+                .wrap(app.locale.tasks_hint, 12.5, r.width() - 56.0, usize::MAX)
                 .iter()
                 .take(2)
             {
@@ -10464,6 +10382,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     row.y() + 17.0,
                     12.0,
                     if done { BRAND } else { t.text_faint },
+                    false,
                 );
                 app.hits.push_semantic(
                     row,
@@ -10629,7 +10548,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
             let mut hy = r.y() + 66.0;
             for line in text
-                .wrap(app.locale.tasks_hint, 12.5, r.width() - 56.0)
+                .wrap(app.locale.tasks_hint, 12.5, r.width() - 56.0, usize::MAX)
                 .iter()
                 .take(2)
             {
@@ -10715,6 +10634,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     row.y() + 17.0,
                     12.0,
                     t.text_faint,
+                    false,
                 );
                 app.hits.push_semantic(
                     row,
