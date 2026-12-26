@@ -85,14 +85,12 @@
 //! is published to the AT-SPI bridge on Unix. Not yet verified
 //! with a real screen reader.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y, Text};
 use crabby_task_manager::*;
-use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -112,102 +110,8 @@ fn header_h() -> f32 {
         .max(crabby_suite_ui::current_density().text())
 }
 
-// ---------- text (same glyph-cache approach as the explorer/shell) ----------
-struct Text {
-    font: Option<Font>,
-    cache: RefCell<HashMap<(char, u32), (AlphaBitmap, f32)>>,
-}
-impl Text {
-    fn load() -> Self {
-        // Shared density/scale/text settings (Shell/Explorer
-        // Settings) drive this app's text, buttons and rows.
-        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
-        DENSITY_ONCE.call_once(|| {
-            crabby_suite_ui::load_and_publish_density();
-        });
-        Self {
-            font: crabby_text::load_ui_font(),
-            cache: RefCell::new(HashMap::new()),
-        }
-    }
-    fn width(&self, s: &str, size: f32) -> f32 {
-        let size = size * crabby_suite_ui::current_density().text();
-        self.font
-            .as_ref()
-            .map(|f| f.measure(s, size))
-            .unwrap_or(s.len() as f32 * size * 0.55)
-    }
-    fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
-        let size = size * crabby_suite_ui::current_density().text();
-        let Some(font) = &self.font else { return };
-        let k = p.scale();
-        let ds = size * k;
-        let mut pen = x;
-        for ch in s.chars() {
-            let key = (ch, (ds * 16.0).round() as u32);
-            let mut cache = self.cache.borrow_mut();
-            if !cache.contains_key(&key) {
-                let gid = font.glyph_id(ch);
-                let adv = font.advance(gid) * size / font.units_per_em() as f32;
-                cache.insert(key, (font.rasterize(gid, ds), adv));
-            }
-            let (bmp, adv) = &cache[&key];
-            let adv = *adv;
-            p.glyph_at(
-                bmp,
-                pen + bmp.left as f32 / k,
-                baseline - bmp.top as f32 / k,
-                color,
-            );
-            drop(cache);
-            pen += adv;
-        }
-    }
-    fn draw_right(
-        &self,
-        p: &mut Painter,
-        s: &str,
-        right: f32,
-        baseline: f32,
-        size: f32,
-        color: Color,
-    ) {
-        self.draw(p, s, right - self.width(s, size), baseline, size, color);
-    }
-    fn draw_center(
-        &self,
-        p: &mut Painter,
-        s: &str,
-        cx: f32,
-        baseline: f32,
-        size: f32,
-        color: Color,
-    ) {
-        self.draw(p, s, cx - self.width(s, size) / 2.0, baseline, size, color);
-    }
-    fn fit(&self, s: &str, size: f32, max: f32) -> String {
-        if self.width(s, size) <= max {
-            return s.into();
-        }
-        // Incremental advance widths: re-measuring the whole
-        // prefix per char was quadratic on long command lines
-        // (every visible row, every frame).
-        let ellipsis = self.width("…", size);
-        let mut out = String::new();
-        let mut out_w = 0.0f32;
-        let mut buf = [0u8; 4];
-        for ch in s.chars() {
-            let w = self.width(ch.encode_utf8(&mut buf), size);
-            if out_w + w + ellipsis > max {
-                break;
-            }
-            out.push(ch);
-            out_w += w;
-        }
-        out.push('…');
-        out
-    }
-}
+// Text rendering uses the shared `crabby_suite_ui::Text`
+// (single glyph-cache owner; no local copy).
 
 // ---------- app state ----------
 
@@ -2872,6 +2776,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         s.center().y + 5.0,
         13.0,
         t.text_muted,
+        false,
     );
 
     if app.tab == TabChoice::Processes {
@@ -2892,6 +2797,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             } else {
                 t.text_muted
             },
+            false,
         );
     }
 
@@ -2908,6 +2814,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 b.center().y + 5.0,
                 14.0,
                 if on { Color::WHITE } else { t.text_muted },
+                false,
             );
         }
     }
@@ -2935,6 +2842,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             b.center().y + 5.0,
             14.0,
             if on { Color::WHITE } else { t.text_muted },
+            false,
         );
     }
     match app.tab {
@@ -3055,6 +2963,7 @@ fn draw_command_pill(app: &App, text: &Text, p: &mut Painter, l: &Layout, w: f32
             r.center().y + 4.5,
             13.0,
             if on { d.on_accent } else { d.on_chrome_muted },
+            false,
         );
     }
     // Refresh pill.
@@ -3072,6 +2981,7 @@ fn draw_command_pill(app: &App, text: &Text, p: &mut Painter, l: &Layout, w: f32
         r.center().y + 4.5,
         13.0,
         d.on_chrome,
+        false,
     );
 }
 
@@ -3256,7 +3166,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     for (i, (k, v)) in rows.iter().enumerate() {
         let y = r.y() + 43.0 + i as f32 * 15.5;
         text.draw(p, k, r.x() + 16.0, y, 13.0, t.text_muted);
-        text.draw_right(p, v, r.right() - 16.0, y, 13.0, t.text);
+        text.draw_right(p, v, r.right() - 16.0, y, 13.0, t.text, false);
     }
 }
 
@@ -3284,6 +3194,7 @@ fn draw_tabs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             r.center().y + 5.0,
             14.0,
             if on { Color::WHITE } else { t.text_muted },
+            false,
         );
     }
     // Live mini-readout right of the tabs (Windows 11 sidebar style).
@@ -3305,6 +3216,7 @@ fn draw_tabs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         l.tabs[0].center().y + 5.0,
         13.0,
         t.text_muted,
+        false,
     );
 }
 
@@ -3419,6 +3331,7 @@ fn draw_performance(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 by + 11.0,
                 11.0,
                 t.text_muted,
+                false,
             );
         }
         let _ = rows;
@@ -3528,6 +3441,7 @@ fn draw_performance(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                     y,
                     13.0,
                     t.text_muted,
+                    false,
                 );
                 meter(
                     p,
@@ -3539,7 +3453,7 @@ fn draw_performance(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             }
             // No PSI file: say so per row, never a 0.0% bar.
             None => {
-                text.draw_right(p, "unavailable", rx + rw, y, 12.5, t.text_faint);
+                text.draw_right(p, "unavailable", rx + rw, y, 12.5, t.text_faint, false);
             }
         }
     }
@@ -3563,6 +3477,7 @@ fn draw_performance(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             y,
             12.5,
             t.text_muted,
+            false,
         );
     }
 }
@@ -3598,6 +3513,7 @@ fn draw_resource(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             area.y() + 64.0,
             15.0,
             t.text_muted,
+            false,
         );
         text.draw_center(
             p,
@@ -3606,6 +3522,7 @@ fn draw_resource(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             area.y() + 90.0,
             13.0,
             t.text_faint,
+            false,
         );
         // The concrete failure per source (unreadable file, API
         // error), so "unavailable" is actionable, not a shrug.
@@ -3619,6 +3536,7 @@ fn draw_resource(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                     ry,
                     12.0,
                     t.text_faint,
+                    false,
                 );
                 ry += 20.0;
             }
@@ -3707,6 +3625,7 @@ fn draw_resource(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             ty,
             12.0,
             t.text_faint,
+            false,
         );
         let mut nets = res.net_rates.clone();
         sort_net_rates(&mut nets);
@@ -3742,7 +3661,7 @@ fn draw_resource(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             if r.errors > 0 {
                 line.push_str(&format!("  \u{b7}  {} err/drop", r.errors));
             }
-            text.draw_right(p, &line, nx + half_w, y, 12.5, t.text_muted);
+            text.draw_right(p, &line, nx + half_w, y, 12.5, t.text_muted, false);
         }
     } else {
         unavailable_half(p, nx, "Network", res.net_source, res.net_reason.as_deref());
@@ -3784,6 +3703,7 @@ fn draw_resource(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             ty,
             12.0,
             t.text_faint,
+            false,
         );
         let mut disks = res.disk_rates.clone();
         sort_disk_rates(&mut disks);
@@ -3823,6 +3743,7 @@ fn draw_resource(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 y,
                 12.5,
                 t.text_muted,
+                false,
             );
         }
     } else {
@@ -3980,6 +3901,7 @@ fn draw_history(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             r.center().y + 5.0,
             12.5,
             t.text_muted,
+            false,
         );
     }
     let (record, clear, export) = history_buttons(l);
@@ -4023,6 +3945,7 @@ fn draw_history(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             } else {
                 t.text_muted
             },
+            false,
         );
     }
 }
@@ -4161,6 +4084,7 @@ fn draw_insights(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             y,
             12.5,
             t.text_muted,
+            false,
         );
     }
     y += 36.0;
@@ -4183,6 +4107,7 @@ fn draw_insights(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             y,
             12.5,
             t.text_muted,
+            false,
         );
     }
     // Threshold steppers.
@@ -4201,7 +4126,15 @@ fn draw_insights(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             },
         );
         p.border(b, design::RADIUS_PILL, 1.0, t.border);
-        text.draw_center(p, label, b.center().x, b.center().y + 5.0, 14.0, t.text);
+        text.draw_center(
+            p,
+            label,
+            b.center().x,
+            b.center().y + 5.0,
+            14.0,
+            t.text,
+            false,
+        );
     }
     text.draw(
         p,
@@ -4229,7 +4162,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, entries: &[Tr
         text.draw(p, s, cols.name_x, hy, 13.0, c)
     });
     hdr(p, tr(app.locale, "pid"), SortKey::Pid, &|p, s, c| {
-        text.draw_right(p, s, cols.pid_r, hy, 13.0, c)
+        text.draw_right(p, s, cols.pid_r, hy, 13.0, c, false)
     });
     text.draw(
         p,
@@ -4248,22 +4181,22 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, entries: &[Tr
         t.text_muted,
     );
     hdr(p, "CPU %", SortKey::Cpu, &|p, s, c| {
-        text.draw_right(p, s, cols.cpu_r, hy, 13.0, c)
+        text.draw_right(p, s, cols.cpu_r, hy, 13.0, c, false)
     });
     hdr(p, tr(app.locale, "memory"), SortKey::Memory, &|p, s, c| {
-        text.draw_right(p, s, cols.mem_r, hy, 13.0, c)
+        text.draw_right(p, s, cols.mem_r, hy, 13.0, c, false)
     });
     hdr(
         p,
         tr(app.locale, "threads"),
         SortKey::Threads,
-        &|p, s, c| text.draw_right(p, s, cols.threads_r, hy, 13.0, c),
+        &|p, s, c| text.draw_right(p, s, cols.threads_r, hy, 13.0, c, false),
     );
     hdr(
         p,
         tr(app.locale, "cpu_time"),
         SortKey::CpuTime,
-        &|p, s, c| text.draw_right(p, s, cols.time_r, hy, 13.0, c),
+        &|p, s, c| text.draw_right(p, s, cols.time_r, hy, 13.0, c, false),
     );
     // Sort direction triangle next to the active column label.
     {
@@ -4322,6 +4255,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, entries: &[Tr
             l.rows_area.y() + 48.0,
             14.0,
             t.text_muted,
+            false,
         );
         return;
     }
@@ -4447,6 +4381,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, entries: &[Tr
             base,
             13.0,
             t.text_muted,
+            false,
         );
         text.draw(
             p,
@@ -4471,6 +4406,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, entries: &[Tr
             base,
             13.0,
             t.text,
+            false,
         );
         text.draw_right(
             p,
@@ -4479,6 +4415,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, entries: &[Tr
             base,
             13.0,
             t.text,
+            false,
         );
         text.draw_right(
             p,
@@ -4487,6 +4424,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, entries: &[Tr
             base,
             13.0,
             t.text_muted,
+            false,
         );
         text.draw_right(
             p,
@@ -4495,6 +4433,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, entries: &[Tr
             base,
             13.0,
             t.text_muted,
+            false,
         );
     }
     p.pop_clip();
@@ -4592,6 +4531,7 @@ fn draw_startup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 l.rows_area.y() + 48.0 + i as f32 * 22.0,
                 14.0,
                 t.text_muted,
+                false,
             );
         }
         return;
@@ -4670,6 +4610,7 @@ fn draw_startup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             } else {
                 t.text_muted
             },
+            false,
         );
         let source = if entry.overrides_system {
             match entry.kind {
@@ -4999,6 +4940,7 @@ fn draw_details(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 rect.center().y + 5.0,
                 13.5,
                 if armed { t.danger } else { t.text },
+                false,
             );
         }
     }
@@ -5100,6 +5042,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             b.center().y + 5.0,
             14.0,
             if enabled { t.text } else { t.text_faint },
+            false,
         );
         return;
     }
@@ -5298,6 +5241,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             r.center().y + 5.0,
             13.5,
             if enabled { t.text } else { t.text_faint },
+            false,
         );
     };
     let suspend_armed = matches!(app.confirm, Some((_, ConfirmAction::SuspendToggle { .. })));
@@ -5368,6 +5312,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         eb.center().y + 5.0,
         14.0,
         Color::WHITE,
+        false,
     );
     // End tree (outlined danger, like Force kill: wider blast
     // radius than End task, same SIGTERM).
@@ -5412,6 +5357,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         } else {
             t.danger.with_alpha(if has_sel { 255 } else { 120 })
         },
+        false,
     );
     // Force tree (outlined danger; armed = filled, like End
     // tree, but the label keeps the SIGKILL distinction).
@@ -5456,6 +5402,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         } else {
             t.danger.with_alpha(if has_sel { 255 } else { 120 })
         },
+        false,
     );
     // Force kill (outlined danger).
     let fb2 = l.force_btn;
@@ -5487,6 +5434,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         fb2.center().y + 5.0,
         14.0,
         t.danger.with_alpha(if has_sel { 255 } else { 120 }),
+        false,
     );
 }
 
