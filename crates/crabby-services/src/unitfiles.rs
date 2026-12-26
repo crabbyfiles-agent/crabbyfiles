@@ -74,13 +74,23 @@ impl UnitFile {
     /// path units; empty for plain services.
     pub fn activation_summary(&self) -> String {
         use crate::units::UnitKind;
-        match self.kind() {
+        // Display boundary: fields are pub and parser values for
+        // listen/calendar/path directives are free-form enough to
+        // carry `token=…`; never join them verbatim into a summary.
+        // Cap the joins first so a hand-built unit with a huge
+        // list cannot make the summary allocate without bound.
+        let summary = match self.kind() {
             UnitKind::Socket => format!(
                 "listens on {} -> {}",
                 if self.socket_listen.is_empty() {
                     "nothing configured".to_string()
                 } else {
-                    self.socket_listen.join(", ")
+                    self.socket_listen
+                        .iter()
+                        .take(64)
+                        .map(|v| sanitize_text(&redact_free_text(v), 256))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 },
                 self.triggered_unit
             ),
@@ -88,9 +98,15 @@ impl UnitFile {
                 let mut when: Vec<String> = self
                     .timer_on_calendar
                     .iter()
-                    .map(|c| format!("OnCalendar={c}"))
+                    .take(64)
+                    .map(|c| sanitize_text(&redact_free_text(&format!("OnCalendar={c}")), 256))
                     .collect();
-                when.extend(self.timer_monotonic.iter().map(|(k, v)| format!("{k}={v}")));
+                when.extend(
+                    self.timer_monotonic
+                        .iter()
+                        .take(64)
+                        .map(|(k, v)| sanitize_text(&redact_free_text(&format!("{k}={v}")), 256)),
+                );
                 format!(
                     "{} -> {}{}",
                     if when.is_empty() {
@@ -113,13 +129,19 @@ impl UnitFile {
                 } else {
                     self.path_triggers
                         .iter()
-                        .map(|(k, v)| format!("{k}={v}"))
+                        .take(64)
+                        .map(|(k, v)| sanitize_text(&redact_free_text(&format!("{k}={v}")), 256))
                         .collect::<Vec<_>>()
                         .join(", ")
                 },
                 self.triggered_unit
             ),
             _ => String::new(),
+        };
+        if summary.is_empty() {
+            summary
+        } else {
+            sanitize_text(&redact_free_text(&summary), 512)
         }
     }
     pub fn startup(&self) -> Startup {
@@ -139,8 +161,16 @@ impl UnitFile {
         }
     }
     pub fn to_service(&self) -> Service {
-        let mut s = Service::new(&self.id, Backend::Systemd);
-        s.description = self.description.clone();
+        // Display boundary, as in activation_summary: a
+        // hand-built UnitFile must not smuggle a spoofed id or a
+        // credential-bearing description into a service row.
+        let id = if crate::validate_service_id(&self.id).is_ok() {
+            self.id.as_str()
+        } else {
+            ""
+        };
+        let mut s = Service::new(id, Backend::Systemd);
+        s.description = sanitize_text(&redact_exec(&self.description), 300);
         s.state = if self.masked {
             ServiceState::Stopped
         } else {
@@ -153,21 +183,50 @@ impl UnitFile {
         s
     }
     pub fn to_detail(&self) -> ServiceDetail {
+        fn deps(list: &[String]) -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            for dep in list.iter().take(1024) {
+                if out.len() >= MAX_DEPS {
+                    break;
+                }
+                if dep.contains('.')
+                    && crate::validate_service_id(dep).is_ok()
+                    && !out.contains(dep)
+                {
+                    out.push(dep.clone());
+                }
+            }
+            out
+        }
+        let path_ok = self.path.len() <= 4096
+            && self.path.chars().count() <= 1024
+            && !self
+                .path
+                .chars()
+                .any(|c| c.is_control() || crate::bundle::is_format_char(c));
         ServiceDetail {
-            id: self.id.clone(),
-            description: self.description.clone(),
+            id: if crate::validate_service_id(&self.id).is_ok() {
+                self.id.clone()
+            } else {
+                String::new()
+            },
+            description: sanitize_text(&redact_exec(&self.description), 300),
             load_state: if self.masked { "masked" } else { "unit-file" }.into(),
             active_state: "unknown".into(),
             sub_state: "offline".into(),
             unit_file_state: self.startup().label().to_ascii_lowercase(),
-            exec_start: self.exec_start.clone(),
-            fragment_path: self.path.clone(),
-            user: self.user.clone(),
-            requires: self.requires.clone(),
-            wants: self.wants.clone(),
-            after: self.after.clone(),
-            before: self.before.clone(),
-            conflicts: self.conflicts.clone(),
+            exec_start: redact_exec(&self.exec_start),
+            fragment_path: if path_ok {
+                sanitize_text(&redact_free_text(&self.path), 1024)
+            } else {
+                String::new()
+            },
+            user: clean_user(&self.user).unwrap_or_default(),
+            requires: deps(&self.requires),
+            wants: deps(&self.wants),
+            after: deps(&self.after),
+            before: deps(&self.before),
+            conflicts: deps(&self.conflicts),
             ..Default::default()
         }
     }
@@ -449,6 +508,29 @@ pub(crate) fn redact_exec(exec: &str) -> String {
         {
             push_out!("[redacted]".into());
             continue;
+        }
+        // Percent-encoded separators hide the assignment from
+        // the span scan (`?access_token%3Dhunter2`,
+        // `user%3Ahunter2@host`): the whole argument goes.
+        if let Some(pos) = folded.find("%3d") {
+            let key: String = folded[..pos]
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '-' | '_' | '.'))
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if is_cred_key(&key) {
+                push_out!("[redacted]".into());
+                continue;
+            }
+        }
+        if let Some(pos) = folded.find("%3a") {
+            if folded[pos..].contains('@') && !folded[..pos].contains("://") {
+                push_out!("[redacted]".into());
+                continue;
+            }
         }
         // Format/combining char as separator: folded key+value
         // concatenated (`--password\u{200b}value`) must not ride
@@ -881,7 +963,12 @@ fn clean_user(value: &str) -> Option<String> {
         .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
         && v.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '$'))
-        && !v.contains("..");
+        && !v.contains("..")
+        // A purely numeric User= is a uid: past uid_t range (or
+        // the 4294967295 invalid sentinel) systemd refuses it,
+        // so it must not stand as a plausible identity.
+        && (!v.bytes().all(|b| b.is_ascii_digit())
+            || v.parse::<u64>().is_ok_and(|uid| uid < 4_294_967_295));
     ok.then_some(v)
 }
 
@@ -997,16 +1084,54 @@ fn finalize_unit_file(u: &mut UnitFile, exec: &ExecParseState) {
     }
     if u.triggered_unit.is_empty() {
         if let Ok(name) = crate::units::parse_unit_name(&u.id.clone()) {
-            if matches!(
-                name.kind,
-                crate::units::UnitKind::Socket
-                    | crate::units::UnitKind::Timer
-                    | crate::units::UnitKind::Path
-            ) {
+            // A template socket/timer/path triggers the matching
+            // instance service, not one same-stem unit: minting
+            // `foo@.service` presented a template as the target.
+            if !name.is_template
+                && matches!(
+                    name.kind,
+                    crate::units::UnitKind::Socket
+                        | crate::units::UnitKind::Timer
+                        | crate::units::UnitKind::Path
+                )
+            {
                 u.triggered_unit = format!("{}.service", name.stem);
             }
         }
     }
+}
+
+/// Expand the unit-name specifiers this crate can model in an
+/// ExecStart binary/argv0 token (`%i`/`%I`/`%p`/`%n`/`%N`/`%%`).
+/// Runtime specifiers (`%u`, `%H`, …) return `None`: the binary
+/// identity is unproven, never the literal `%u` path.
+fn expand_unit_specifiers(token: &str, id: &str) -> Option<String> {
+    if !token.contains('%') {
+        return Some(token.to_string());
+    }
+    let name = crate::units::parse_unit_name(id).ok()?;
+    let instance = name.instance.as_deref().unwrap_or("");
+    let mut out = String::with_capacity(token.len().min(1024));
+    let mut chars = token.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+        } else {
+            match chars.next()? {
+                '%' => out.push('%'),
+                'i' => out.push_str(instance),
+                'I' => out.push_str(&crate::units::unescape_instance(instance)),
+                'p' => out.push_str(name.template.as_deref().unwrap_or(&name.stem)),
+                'n' => out.push_str(&name.id),
+                'N' => out.push_str(&name.stem),
+                _ => return None,
+            }
+        }
+        if out.len() > 1024 {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 fn parse_unit_text_into(u: &mut UnitFile, text: &str, exec: &mut ExecParseState) {
@@ -1095,33 +1220,86 @@ fn parse_unit_text_into(u: &mut UnitFile, text: &str, exec: &mut ExecParseState)
                                         || (c.is_whitespace() && !matches!(c, ' ' | '\t'))
                                 }) =>
                         {
-                            u.exec_start = redact_exec(rest);
+                            let prefix = &value[..value.len() - rest.len()];
                             let mut tokens = rest.split([' ', '\t']).filter(|t| !t.is_empty());
-                            if let Some(bin) = tokens.next() {
-                                if bin.chars().count() > 512 {
-                                    u.incomplete = true;
-                                    u.exec_binaries.clear();
-                                } else if !u.exec_binaries.iter().any(|b| b == bin) {
-                                    if u.exec_binaries.len() >= 64 {
+                            let bin_raw = tokens.next();
+                            // `@` prefix: argv[0] is the first
+                            // argument, not the binary path, and
+                            // systemd refuses `@` with no argv0.
+                            let argv0_raw = if prefix.contains('@') {
+                                tokens.next()
+                            } else {
+                                None
+                            };
+                            // Prefixes attach to the executable:
+                            // `ExecStart=-`, `ExecStart=- /bin/app`
+                            // and a relative binary are refused by
+                            // systemd, not runnable units with an
+                            // empty/relative identity.
+                            let syntax_ok = !rest.starts_with([' ', '\t'])
+                                && bin_raw.is_some_and(|b| {
+                                    b.starts_with('/') && !matches!(basename(b), "" | "." | "..")
+                                })
+                                && (!prefix.contains('@')
+                                    || argv0_raw.is_some_and(|a| !a.is_empty()));
+                            if !syntax_ok {
+                                exec.invalid = true;
+                                u.exec_start.clear();
+                                u.exec_argv0.clear();
+                                u.exec_binaries.clear();
+                            } else {
+                                u.exec_start = redact_exec(rest);
+                                let bin = bin_raw
+                                    .and_then(|b| expand_unit_specifiers(b, &u.id))
+                                    .filter(|b| {
+                                        b.starts_with('/')
+                                            && b.chars().count() <= 512
+                                            && !b.contains(['"', '\'', '\\'])
+                                            && !b
+                                                .split('/')
+                                                .skip(1)
+                                                .any(|c| matches!(c, "" | "." | ".."))
+                                    });
+                                match bin {
+                                    Some(bin) => {
+                                        if !u.exec_binaries.iter().any(|b| b == &bin) {
+                                            if u.exec_binaries.len() >= 64 {
+                                                u.incomplete = true;
+                                                u.exec_binaries.clear();
+                                            } else {
+                                                u.exec_binaries.push(bin);
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        // Quoting, a non-canonical
+                                        // path, an over-long binary
+                                        // or an unmodelled specifier:
+                                        // display stands, identity
+                                        // does not.
                                         u.incomplete = true;
                                         u.exec_binaries.clear();
-                                    } else {
-                                        u.exec_binaries.push(bin.to_string());
                                     }
                                 }
-                            }
-                            // `@` prefix: argv[0] is the first
-                            // argument, not the binary path.
-                            let prefix = &value[..value.len() - rest.len()];
-                            u.exec_argv0 = if prefix.contains('@') {
-                                tokens.next().unwrap_or_default().to_string()
-                            } else {
-                                String::new()
-                            };
-                            if exec.count > 1 {
-                                // Several commands: no single
-                                // argv[0] identity to match.
-                                u.exec_argv0.clear();
+                                u.exec_argv0 = match argv0_raw {
+                                    Some(a) => match expand_unit_specifiers(a, &u.id).filter(|a| {
+                                        !a.is_empty()
+                                            && a.chars().count() <= 512
+                                            && !a.contains(['"', '\'', '\\'])
+                                    }) {
+                                        Some(a) => a,
+                                        None => {
+                                            u.incomplete = true;
+                                            String::new()
+                                        }
+                                    },
+                                    None => String::new(),
+                                };
+                                if exec.count > 1 {
+                                    // Several commands: no single
+                                    // argv[0] identity to match.
+                                    u.exec_argv0.clear();
+                                }
                             }
                         }
                         _ => {
@@ -1231,6 +1409,12 @@ fn parse_unit_text_into(u: &mut UnitFile, text: &str, exec: &mut ExecParseState)
                     u.timer_on_calendar.clear();
                 } else if u.timer_on_calendar.len() < 64 {
                     if let Some(v) = clean_identity(value, 256, true) {
+                        // Stored for display, but a schedule this
+                        // crate cannot model (timezone suffix,
+                        // garbage) is not a fully known timer.
+                        if crate::units::parse_on_calendar(&v).is_err() {
+                            u.incomplete = true;
+                        }
                         u.timer_on_calendar.push(v);
                     } else {
                         u.incomplete = true;
@@ -1248,6 +1432,9 @@ fn parse_unit_text_into(u: &mut UnitFile, text: &str, exec: &mut ExecParseState)
                     u.timer_monotonic.retain(|(k, _)| k != key);
                 } else if u.timer_monotonic.len() < 64 {
                     if let Some(v) = clean_identity(value, 128, true) {
+                        if crate::units::parse_timespan_us(&v).is_none() {
+                            u.incomplete = true;
+                        }
                         u.timer_monotonic.push((key.to_string(), v));
                     } else {
                         u.incomplete = true;
@@ -1273,7 +1460,8 @@ fn parse_unit_text_into(u: &mut UnitFile, text: &str, exec: &mut ExecParseState)
                 if value.is_empty() {
                     u.path_triggers.retain(|(k, _)| k != key);
                 } else if u.path_triggers.len() < 64 {
-                    if let Some(v) = clean_identity(value, 512, true) {
+                    if let Some(v) = clean_identity(value, 512, true).filter(|v| v.starts_with('/'))
+                    {
                         u.path_triggers.push((key.to_string(), v));
                     } else {
                         u.incomplete = true;
@@ -1442,7 +1630,7 @@ pub fn enumerate_unit_files_report_in_kinds(
     // count. Any-owner wants dirs (`random.service.wants/…`)
     // marked units Enabled that no target wants at boot, and a
     // symlinked wants dir was followed wherever it pointed.
-    let mut enabled: HashSet<String> = HashSet::new();
+    let mut enabled_links: Vec<(String, PathBuf)> = Vec::new();
     for dir in dirs {
         let mut candidates: Vec<Candidate> = Vec::new();
         // An unreadable search dir is not an absent one: a
@@ -1498,11 +1686,11 @@ pub fn enumerate_unit_files_report_in_kinds(
                             {
                                 continue;
                             }
-                            if enabled.len() >= MAX_UNITS * 2 {
+                            if enabled_links.len() >= MAX_UNITS * 2 {
                                 truncated = true;
                                 continue;
                             }
-                            enabled.insert(link_name);
+                            enabled_links.push((link_name, link.path()));
                         }
                     }
                     continue;
@@ -1533,6 +1721,43 @@ pub fn enumerate_unit_files_report_in_kinds(
         }
         candidates.sort_by(|a, b| a.name.cmp(&b.name));
         per_dir.push(candidates);
+    }
+
+    // A wants symlink counts only if it resolves to a regular
+    // unit file of the same kind: a dangling link, a link to
+    // /dev/null (masked), a FIFO, or a link to an unrelated file
+    // (`a.service -> /etc/passwd`) is not enablement. The target
+    // may be the unit itself, an alias target in the search
+    // path, or the template an instance was enabled from
+    // (`foo@bar.service -> ../foo@.service`).
+    let mut enabled: HashSet<String> = HashSet::new();
+    for (link_name, link_path) in enabled_links {
+        let Ok(canonical) = std::fs::canonicalize(&link_path) else {
+            continue;
+        };
+        if !std::fs::metadata(&canonical).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        // Identity from the link's own target name (a further
+        // symlink hop to the real file keeps the unit name);
+        // existence/type from the canonical resolution above.
+        let target_name = std::fs::read_link(&link_path)
+            .ok()
+            .and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let (Ok(link), Ok(target)) = (
+            crate::units::parse_unit_name(&link_name),
+            crate::units::parse_unit_name(&target_name),
+        ) else {
+            continue;
+        };
+        if link.kind == target.kind
+            && (target_name == link_name
+                || candidate_names.contains(&target_name)
+                || (target.is_template && target.template == link.template))
+        {
+            enabled.insert(link_name);
+        }
     }
 
     let canonical_dirs: Vec<PathBuf> = dirs
@@ -1919,7 +2144,17 @@ pub fn apply_proc_evidence(
     units: &[UnitFile],
     procs: &[ProcEvidence],
 ) -> usize {
-    if procs.len() > 8192 {
+    // Hand-built inputs bypass the parser/scan caps: past these
+    // bounds attribution is not attempted at all (the nested
+    // unit x binary x proc scan must stay bounded).
+    if procs.len() > 8192
+        || units.len() > 16_384
+        || services.len() > 16_384
+        || units.iter().any(|u| u.exec_binaries.len() > 64)
+        || procs
+            .iter()
+            .any(|p| p.argv.len() > 64 || p.argv.first().is_some_and(|a| a.len() > 512))
+    {
         return 0;
     }
     fn unit_binaries(u: &UnitFile) -> Vec<String> {
@@ -1977,8 +2212,9 @@ pub fn apply_proc_evidence(
             *binary_owners.entry(base).or_default() += 1;
         }
     }
-    // Duplicate pid evidence with different argv/exe is
-    // contradictory: poison those pids entirely.
+    // Duplicate pid evidence with different argv/exe, or a
+    // different start time (PID reuse between the two reads),
+    // is contradictory: poison those pids entirely.
     let mut by_pid: HashMap<u32, &ProcEvidence> = HashMap::new();
     let mut poisoned_pids: HashSet<u32> = HashSet::new();
     for p in procs {
@@ -1986,7 +2222,12 @@ pub fn apply_proc_evidence(
             continue;
         }
         match by_pid.get(&p.pid) {
-            Some(prev) if prev.argv == p.argv && prev.exe == p.exe => {}
+            Some(prev)
+                if prev.argv == p.argv
+                    && prev.exe == p.exe
+                    && (prev.starttime.is_none()
+                        || p.starttime.is_none()
+                        || prev.starttime == p.starttime) => {}
             Some(_) => {
                 poisoned_pids.insert(p.pid);
             }
@@ -2045,8 +2286,18 @@ pub fn apply_proc_evidence(
                     }
                     continue;
                 }
-                let exe = p.exe.as_deref().filter(|e| !e.ends_with(" (deleted)"));
-                let exe_verified = exe.is_some_and(|e| exe_equivalent(e, bin));
+                // A deleted exe is proven identity, not an
+                // unreadable one: filtering it to `None` let
+                // `exec -a /usr/sbin/sshd /tmp/evil` (then
+                // unlinking evil) mint a weak argv0 match. It
+                // neither verifies nor weak-matches; it only
+                // proves a different (or gone) executable.
+                let exe_deleted = p.exe.as_deref().is_some_and(|e| e.ends_with(" (deleted)"));
+                let exe = p
+                    .exe
+                    .as_deref()
+                    .map(|e| e.strip_suffix(" (deleted)").unwrap_or(e));
+                let exe_verified = !exe_deleted && exe.is_some_and(|e| exe_equivalent(e, bin));
                 let argv0_exact = argv0 == bin.as_str();
                 let argv0_custom = !u.exec_argv0.is_empty() && argv0 == u.exec_argv0.as_str();
                 let same_basename = basename(argv0) == base
@@ -2054,6 +2305,14 @@ pub fn apply_proc_evidence(
                     || exe.is_some_and(|e| basename(e) == base)
                     || (!u.exec_argv0.is_empty() && basename(argv0) == basename(&u.exec_argv0));
                 if !same_basename && !exe_verified {
+                    continue;
+                }
+                if exe_deleted && exe.is_some_and(|e| exe_equivalent(e, bin)) {
+                    // The unit's own binary, deleted/replaced
+                    // under a running process: it may be this
+                    // service, so it blocks a weak match beside
+                    // it instead of being proven-different.
+                    blocked = true;
                     continue;
                 }
                 if exe_verified {
@@ -2085,23 +2344,24 @@ pub fn apply_proc_evidence(
                     // script, ...]: argv0 is the interpreter,
                     // argv1 the script. argv0 == script with an
                     // interpreter exe is `exec -a` spoofing.
-                    let interpreter = exe.is_some_and(|e| {
-                        let b = basename(e);
-                        (matches!(
-                            b,
-                            "sh" | "bash"
-                                | "dash"
-                                | "zsh"
-                                | "perl"
-                                | "ruby"
-                                | "node"
-                                | "php"
-                                | "python"
-                                | "python3"
-                        ) || b.starts_with("python3."))
-                            && basename(argv0) == b
-                            && p.argv.get(1).is_some_and(|a| a == bin.as_str())
-                    });
+                    let interpreter = !exe_deleted
+                        && exe.is_some_and(|e| {
+                            let b = basename(e);
+                            (matches!(
+                                b,
+                                "sh" | "bash"
+                                    | "dash"
+                                    | "zsh"
+                                    | "perl"
+                                    | "ruby"
+                                    | "node"
+                                    | "php"
+                                    | "python"
+                                    | "python3"
+                            ) || b.starts_with("python3."))
+                                && basename(argv0) == b
+                                && p.argv.get(1).is_some_and(|a| a == bin.as_str())
+                        });
                     if exe.is_none() || interpreter {
                         candidates.push(p.pid);
                     }
@@ -3414,7 +3674,7 @@ mod services5_resume1_tests {
         std::os::unix::fs::symlink("masked.service", high.join("chain.service")).unwrap();
         std::os::unix::fs::symlink("/dev/null", high.join("masked.service")).unwrap();
         std::os::unix::fs::symlink(
-            "../app.service",
+            "../../low/app.service",
             high.join("multi-user.target.wants/app-alias.service"),
         )
         .unwrap();
@@ -3510,5 +3770,218 @@ mod services5_resume1_tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn display_boundary_redacts_hand_built_units() {
+        let u = UnitFile {
+            id: "../../etc".into(),
+            description: "token=hunter2 \u{202e}evil".into(),
+            exec_start: "/bin/app --password=hunter2".into(),
+            path: "/x/\u{202e}app.service".into(),
+            user: "bad user!".into(),
+            requires: vec!["ok.target".into(), "../../etc".into(), "ok.target".into()],
+            ..Default::default()
+        };
+        let svc = u.to_service();
+        assert_eq!(svc.id, "");
+        assert!(!svc.description.contains("hunter2"), "{}", svc.description);
+        let detail = u.to_detail();
+        assert_eq!(detail.id, "");
+        assert!(
+            !detail.exec_start.contains("hunter2"),
+            "{}",
+            detail.exec_start
+        );
+        assert_eq!(detail.fragment_path, "");
+        assert_eq!(detail.user, "");
+        assert_eq!(detail.requires, ["ok.target"]);
+        // Parser-stored free-form directive values are display
+        // data too: a credential shape in them must not ride
+        // through the activation summary verbatim.
+        let timer = parse_unit_file("x.timer", "/x", "[Timer]\nOnCalendar=token=hunter2\n");
+        assert!(
+            !timer.activation_summary().contains("hunter2"),
+            "{}",
+            timer.activation_summary()
+        );
+        let path = parse_unit_file("x.path", "/x", "[Path]\nPathExists=/srv/token=hunter2\n");
+        assert!(
+            !path.activation_summary().contains("hunter2"),
+            "{}",
+            path.activation_summary()
+        );
+    }
+
+    #[test]
+    fn exec_start_syntax_and_specifier_identity() {
+        for bad in ["-", "- /bin/true", "@/bin/true", "daemon", "/"] {
+            let u = parse_unit_file("x.service", "/x", &format!("[Service]\nExecStart={bad}\n"));
+            assert_eq!(u.exec_start, "", "{bad:?} accepted: {u:?}");
+            assert!(u.incomplete, "{bad:?}");
+            assert!(u.exec_binaries.is_empty(), "{bad:?}");
+        }
+        let inst = parse_unit_file(
+            "worker@q1.service",
+            "/x",
+            "[Service]\nExecStart=@/usr/bin/worker-%i worker-%i --unit %n\n",
+        );
+        assert_eq!(inst.exec_binaries, ["/usr/bin/worker-q1"]);
+        assert_eq!(inst.exec_argv0, "worker-q1");
+        assert!(!inst.incomplete, "{inst:?}");
+        // Unmodelled specifier / non-canonical path: display
+        // stands, binary identity does not.
+        for exec in [
+            "/usr/bin/%u-worker",
+            "/usr/bin/../bin/true",
+            "/usr//bin/true",
+        ] {
+            let u = parse_unit_file("x.service", "/x", &format!("[Service]\nExecStart={exec}\n"));
+            assert!(u.incomplete, "{exec:?}: {u:?}");
+            assert!(u.exec_binaries.is_empty(), "{exec:?}");
+            assert!(!u.exec_start.is_empty(), "{exec:?}");
+        }
+        // Template socket triggers an instance service, not a
+        // same-stem template unit.
+        let tpl = parse_unit_file("foo@.socket", "/x", "[Socket]\nListenStream=8080\n");
+        assert_eq!(tpl.triggered_unit, "");
+        let inst = parse_unit_file("foo@bar.socket", "/x", "[Socket]\nListenStream=8080\n");
+        assert_eq!(inst.triggered_unit, "foo@bar.service");
+    }
+
+    #[test]
+    fn parser_uid_path_and_timer_honesty() {
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Service]\nUser=99999999999999999999\nExecStart=/bin/true\n",
+        );
+        assert_eq!(u.user, "");
+        assert!(u.incomplete);
+        let u = parse_unit_file("x.path", "/x", "[Path]\nPathExists=relative/path\n");
+        assert!(u.path_triggers.is_empty());
+        assert!(u.incomplete);
+        let u = parse_unit_file(
+            "x.timer",
+            "/x",
+            "[Timer]\nOnCalendar=banana\nOnBootSec=banana\n",
+        );
+        assert!(u.incomplete, "{u:?}");
+        assert_eq!(u.timer_on_calendar, ["banana"]);
+    }
+
+    #[test]
+    fn redact_percent_encoded_credential_separators() {
+        for exec in [
+            "/bin/app https://host/x?access_token%3Dhunter2",
+            "/bin/app user%3Ahunter2@db.example",
+            "/bin/app --config=password%3Dhunter2",
+        ] {
+            let out = redact_exec(exec);
+            assert!(!out.contains("hunter2"), "{exec:?} -> {out:?}");
+        }
+        // A percent-encoded colon in an ordinary URL path is
+        // not a credential.
+        let out = redact_exec("/bin/app https://host/a%3Ab");
+        assert!(out.contains("a%3Ab"), "{out:?}");
+    }
+
+    #[test]
+    fn proc_deleted_exe_starttime_and_caps() {
+        let unit = parse_unit_file(
+            "daemon.service",
+            "/x",
+            "[Service]\nExecStart=/usr/sbin/daemon -n\n",
+        );
+        let run = |units: &[UnitFile], procs: &[ProcEvidence]| {
+            let mut svcs: Vec<Service> = units.iter().map(UnitFile::to_service).collect();
+            apply_proc_evidence(&mut svcs, units, procs)
+        };
+        // Deleted spoof exe: proven different, not unreadable.
+        assert_eq!(
+            run(
+                &[unit.clone()],
+                &[proc_exe(
+                    10,
+                    "/usr/sbin/daemon",
+                    Some("/tmp/evil (deleted)")
+                )],
+            ),
+            0
+        );
+        // Deleted genuine exe blocks a weak match beside it.
+        assert_eq!(
+            run(
+                &[unit.clone()],
+                &[
+                    proc_exe(10, "./daemon", Some("/usr/sbin/daemon (deleted)")),
+                    proc_exe(11, "/usr/sbin/daemon", None),
+                ],
+            ),
+            0
+        );
+        // Same pid, different start time: PID reuse, poisoned.
+        let mut reused = proc_exe(12, "/usr/sbin/daemon", None);
+        reused.starttime = Some(2);
+        assert_eq!(
+            run(
+                &[unit.clone()],
+                &[proc_exe(12, "/usr/sbin/daemon", None), reused],
+            ),
+            0
+        );
+        // Hand-built caps: oversized argv / binary list refuse.
+        let mut fat_argv = proc_exe(13, "/usr/sbin/daemon", None);
+        fat_argv.argv = vec!["/usr/sbin/daemon".to_string(); 65];
+        assert_eq!(run(&[unit.clone()], &[fat_argv]), 0);
+        let mut fat_unit = unit.clone();
+        fat_unit.exec_binaries = vec!["/usr/sbin/daemon".to_string(); 65];
+        assert_eq!(
+            run(&[fat_unit], &[proc_exe(14, "/usr/sbin/daemon", None)]),
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enumeration_wants_link_must_resolve_to_unit_file() {
+        let base = temp_dir("wants-target");
+        let high = base.join("high");
+        let wants = high.join("multi-user.target.wants");
+        std::fs::create_dir_all(&wants).unwrap();
+        for name in [
+            "app.service",
+            "bad.service",
+            "maskedlink.service",
+            "dangling.service",
+            "worker@.service",
+            "worker@q1.service",
+        ] {
+            std::fs::write(
+                high.join(name),
+                "[Service]\nExecStart=/usr/bin/app\n[Install]\nWantedBy=multi-user.target\n",
+            )
+            .unwrap();
+        }
+        std::os::unix::fs::symlink("../app.service", wants.join("app.service")).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", wants.join("bad.service")).unwrap();
+        std::os::unix::fs::symlink("/dev/null", wants.join("maskedlink.service")).unwrap();
+        std::os::unix::fs::symlink("../gone.service", wants.join("dangling.service")).unwrap();
+        std::os::unix::fs::symlink("../worker@.service", wants.join("worker@q1.service")).unwrap();
+
+        let report = enumerate_unit_files_report_in_kinds(&[high], false);
+        let enabled = |id: &str| {
+            report
+                .units
+                .iter()
+                .find(|u| u.id == id)
+                .is_some_and(|u| u.enabled_link)
+        };
+        assert!(enabled("app.service"));
+        assert!(enabled("worker@q1.service"), "instance-from-template link");
+        assert!(!enabled("bad.service"), "link to unrelated file");
+        assert!(!enabled("maskedlink.service"), "link to /dev/null");
+        assert!(!enabled("dangling.service"), "dangling link");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

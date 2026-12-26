@@ -203,6 +203,18 @@ fn unescape_instance_raw(instance: &str) -> String {
 
 /// Decode systemd `\xHH` escapes in an instance name (`%I` semantics).
 pub fn unescape_instance(instance: &str) -> String {
+    // Bounded work for a hostile direct call: the result is
+    // sanitised to 256 chars below, so decoding megabytes of
+    // escapes first is pure waste. Cut on a char boundary.
+    let instance = if instance.len() > 4096 {
+        let mut end = 4096;
+        while !instance.is_char_boundary(end) {
+            end -= 1;
+        }
+        &instance[..end]
+    } else {
+        instance
+    };
     let b = instance.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -327,7 +339,16 @@ pub fn instantiate_template(
         }
         // Any other credential-shaped assignment (including in
         // comments) goes through exec redaction.
-        redacted.push(replaced.unwrap_or_else(|| crate::unitfiles::redact_free_text(line)));
+        let line = replaced.unwrap_or_else(|| crate::unitfiles::redact_free_text(line));
+        // Preview text must not carry control/format spoofing
+        // on ordinary lines either (redact_exec already
+        // sanitises the lines it handles; redact_free_text
+        // returns clean-looking lines verbatim).
+        redacted.push(
+            line.chars()
+                .filter(|c| *c == '\t' || (!c.is_control() && !crate::bundle::is_format_char(*c)))
+                .collect(),
+        );
     }
     let text = redacted.join("\n");
     Ok(InstantiatedUnit {
@@ -371,11 +392,20 @@ pub fn user_unit_dirs(
     xdg_runtime_dir: Option<&str>,
 ) -> Vec<PathBuf> {
     let abs = |v: Option<&str>| -> Option<PathBuf> {
-        v.filter(|v| v.len() <= 4096)
-            .map(PathBuf::from)
-            .filter(|p| {
-                p.is_absolute() && !p.components().any(|c| c == std::path::Component::ParentDir)
-            })
+        // Control/format characters in an env-supplied path are
+        // display spoofing (and never a real home/runtime dir):
+        // refuse the value whole instead of carrying it into
+        // every derived search path.
+        v.filter(|v| {
+            v.len() <= 4096
+                && !v
+                    .chars()
+                    .any(|c| c.is_control() || crate::bundle::is_format_char(c))
+        })
+        .map(PathBuf::from)
+        .filter(|p| {
+            p.is_absolute() && !p.components().any(|c| c == std::path::Component::ParentDir)
+        })
     };
     let mut out: Vec<PathBuf> = Vec::new();
     let mut push = |p: PathBuf| {
@@ -472,6 +502,8 @@ const MAX_GRAPH_CYCLE_NODES: usize = 8192;
 /// but absent from the start order, or vice versa).
 struct GraphUnit<'a> {
     id: &'a str,
+    kind: UnitKind,
+    is_template: bool,
     aliases: &'a [String],
     requires: &'a [String],
     wants: &'a [String],
@@ -513,9 +545,14 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
             input_truncated = true;
             break;
         }
-        if u.id.len() > 255
-            || crate::validate_service_id(&u.id).is_err()
-            || parse_unit_name(&u.id).is_err()
+        let parsed_name = if u.id.len() <= 255 && crate::validate_service_id(&u.id).is_ok() {
+            parse_unit_name(&u.id).ok()
+        } else {
+            None
+        };
+        if parsed_name
+            .as_ref()
+            .map_or(true, |n| n.kind == UnitKind::Unknown)
         {
             // An unvalidated id ("" from a refused parse, or a
             // directly constructed "../../etc") is not a graph
@@ -533,8 +570,11 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
         if u.incomplete {
             input_truncated = true;
         }
+        let parsed_name = parsed_name.expect("validated above");
         capped_units.push(GraphUnit {
             id: u.id.as_str(),
+            kind: parsed_name.kind,
+            is_template: parsed_name.is_template,
             aliases: capped(&u.aliases, &mut budget, &mut input_truncated),
             requires: capped(&u.requires, &mut budget, &mut input_truncated),
             wants: capped(&u.wants, &mut budget, &mut input_truncated),
@@ -555,9 +595,17 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
     for u in units {
         for alias in u.aliases {
             let alias = alias.as_str();
-            if alias.len() > 255
-                || crate::validate_service_id(alias).is_err()
-                || present.contains(alias)
+            // An alias names its unit under the same kind (and
+            // template-ness): `Alias=foo.timer` on a service, or
+            // a bare-template alias for a plain unit, is not an
+            // identity a dependency can resolve through.
+            let alias_name = if alias.len() <= 255 && crate::validate_service_id(alias).is_ok() {
+                parse_unit_name(alias).ok()
+            } else {
+                None
+            };
+            if present.contains(alias)
+                || alias_name.map_or(true, |n| n.kind != u.kind || n.is_template != u.is_template)
             {
                 alias_ambiguous.insert(alias);
                 continue;
@@ -1437,6 +1485,139 @@ fn journal_top_level(line: &str) -> Option<Vec<(String, JournalValue)>> {
         }
         None
     }
+    fn skip_ws(s: &str, pos: &mut usize) {
+        while s
+            .as_bytes()
+            .get(*pos)
+            .is_some_and(|b| b.is_ascii_whitespace())
+        {
+            *pos += 1;
+        }
+    }
+    fn parse_bare(s: &str, pos: &mut usize) -> Option<String> {
+        let bytes = s.as_bytes();
+        let start = *pos;
+        while bytes
+            .get(*pos)
+            .is_some_and(|b| !matches!(b, b',' | b'}' | b']') && !b.is_ascii_whitespace())
+        {
+            *pos += 1;
+        }
+        if start == *pos {
+            return None;
+        }
+        // Bare values must be strict JSON literals/numbers;
+        // `tru`/`01`/`+1` makes the whole line malformed
+        // evidence, not a field to silently ignore.
+        let bare = &s[start..*pos];
+        let valid = matches!(bare, "true" | "false" | "null") || {
+            let s = bare.strip_prefix('-').unwrap_or(bare);
+            let (int, rest) = match s.find(['.', 'e', 'E']) {
+                Some(i) => (&s[..i], &s[i..]),
+                None => (s, ""),
+            };
+            let int_ok = int == "0"
+                || (!int.is_empty()
+                    && !int.starts_with('0')
+                    && int.bytes().all(|b| b.is_ascii_digit()));
+            let rest_ok = if let Some(frac) = rest.strip_prefix('.') {
+                let (frac, exp) = match frac.find(['e', 'E']) {
+                    Some(i) => (&frac[..i], &frac[i..]),
+                    None => (frac, ""),
+                };
+                !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()) && exp_ok(exp)
+            } else {
+                exp_ok(rest)
+            };
+            fn exp_ok(exp: &str) -> bool {
+                if exp.is_empty() {
+                    return true;
+                }
+                let Some(digits) = exp[1..].strip_prefix(['+', '-']).or(Some(&exp[1..])) else {
+                    return false;
+                };
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            }
+            int_ok && rest_ok
+        };
+        valid.then(|| bare.to_string())
+    }
+    /// Strict JSON value at any depth. Bracket-counting the
+    /// nested value accepted `[1 2]`, `{"a" 1}`, `[tru]` and
+    /// trailing commas as a well-formed journal line; nested
+    /// grammar, duplicate keys and member caps are checked
+    /// here instead, and the value is still never promoted.
+    fn parse_value(s: &str, pos: &mut usize, depth: usize) -> Option<JournalValue> {
+        if depth > 128 {
+            return None;
+        }
+        skip_ws(s, pos);
+        match s.as_bytes().get(*pos) {
+            Some(b'"') => Some(JournalValue::Str(parse_string(s, pos)?)),
+            Some(b'{') => {
+                *pos += 1;
+                skip_ws(s, pos);
+                if s.as_bytes().get(*pos) == Some(&b'}') {
+                    *pos += 1;
+                    return Some(JournalValue::Nested);
+                }
+                let mut keys: Vec<String> = Vec::new();
+                loop {
+                    skip_ws(s, pos);
+                    let key = parse_string(s, pos)?;
+                    if keys.contains(&key) {
+                        return None;
+                    }
+                    keys.push(key);
+                    if keys.len() > 256 {
+                        return None;
+                    }
+                    skip_ws(s, pos);
+                    if s.as_bytes().get(*pos) != Some(&b':') {
+                        return None;
+                    }
+                    *pos += 1;
+                    parse_value(s, pos, depth + 1)?;
+                    skip_ws(s, pos);
+                    match s.as_bytes().get(*pos) {
+                        Some(b',') => *pos += 1,
+                        Some(b'}') => {
+                            *pos += 1;
+                            return Some(JournalValue::Nested);
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            Some(b'[') => {
+                *pos += 1;
+                skip_ws(s, pos);
+                if s.as_bytes().get(*pos) == Some(&b']') {
+                    *pos += 1;
+                    return Some(JournalValue::Nested);
+                }
+                let mut count = 0usize;
+                loop {
+                    parse_value(s, pos, depth + 1)?;
+                    count += 1;
+                    if count > 4096 {
+                        return None;
+                    }
+                    skip_ws(s, pos);
+                    match s.as_bytes().get(*pos) {
+                        Some(b',') => *pos += 1,
+                        Some(b']') => {
+                            *pos += 1;
+                            return Some(JournalValue::Nested);
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            Some(_) => Some(JournalValue::Bare(parse_bare(s, pos)?)),
+            None => None,
+        }
+    }
     ws(&mut pos);
     if bytes.get(pos) != Some(&b'{') {
         return None;
@@ -1461,99 +1642,7 @@ fn journal_top_level(line: &str) -> Option<Vec<(String, JournalValue)>> {
         }
         pos += 1;
         ws(&mut pos);
-        let value = match bytes.get(pos) {
-            Some(b'"') => JournalValue::Str(parse_string(line, &mut pos)?),
-            Some(b'{') | Some(b'[') => {
-                // Skip the nested value, respecting strings and
-                // bracket types: `[}` is malformed JSON, not a
-                // closed array (depth-only counting accepted it
-                // and promoted later fields as top-level).
-                let mut stack: Vec<u8> = Vec::new();
-                while let Some(&b) = bytes.get(pos) {
-                    match b {
-                        b'"' => {
-                            parse_string(line, &mut pos)?;
-                            continue;
-                        }
-                        b'{' | b'[' => {
-                            stack.push(b);
-                            if stack.len() > 128 {
-                                return None;
-                            }
-                        }
-                        b'}' | b']' => {
-                            let want = if b == b'}' { b'{' } else { b'[' };
-                            if stack.pop() != Some(want) {
-                                return None;
-                            }
-                            pos += 1;
-                            if stack.is_empty() {
-                                break;
-                            }
-                            continue;
-                        }
-                        _ => {}
-                    }
-                    pos += 1;
-                }
-                if !stack.is_empty() {
-                    return None;
-                }
-                JournalValue::Nested
-            }
-            Some(_) => {
-                let start = pos;
-                while bytes
-                    .get(pos)
-                    .is_some_and(|b| !matches!(b, b',' | b'}') && !b.is_ascii_whitespace())
-                {
-                    pos += 1;
-                }
-                if start == pos {
-                    return None;
-                }
-                // Bare values must be strict JSON literals/numbers;
-                // `tru`/`01`/`+1` makes the whole line malformed
-                // evidence, not a field to silently ignore.
-                let bare = &line[start..pos];
-                let valid = matches!(bare, "true" | "false" | "null") || {
-                    let s = bare.strip_prefix('-').unwrap_or(bare);
-                    let (int, rest) = match s.find(['.', 'e', 'E']) {
-                        Some(i) => (&s[..i], &s[i..]),
-                        None => (s, ""),
-                    };
-                    let int_ok = int == "0"
-                        || (!int.is_empty()
-                            && !int.starts_with('0')
-                            && int.bytes().all(|b| b.is_ascii_digit()));
-                    let rest_ok = if let Some(frac) = rest.strip_prefix('.') {
-                        let (frac, exp) = match frac.find(['e', 'E']) {
-                            Some(i) => (&frac[..i], &frac[i..]),
-                            None => (frac, ""),
-                        };
-                        !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()) && exp_ok(exp)
-                    } else {
-                        exp_ok(rest)
-                    };
-                    fn exp_ok(exp: &str) -> bool {
-                        if exp.is_empty() {
-                            return true;
-                        }
-                        let Some(digits) = exp[1..].strip_prefix(['+', '-']).or(Some(&exp[1..]))
-                        else {
-                            return false;
-                        };
-                        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-                    }
-                    int_ok && rest_ok
-                };
-                if !valid {
-                    return None;
-                }
-                JournalValue::Bare(bare.to_string())
-            }
-            None => return None,
-        };
+        let value = parse_value(line, &mut pos, 0)?;
         fields.push((key, value));
         if fields.len() > 256 {
             return None;
@@ -1605,7 +1694,11 @@ pub fn parse_journal_json_for_unit(text: &str, expected_unit: &str) -> Vec<Journ
 pub fn parse_journal_json_report_for_unit(text: &str, expected_unit: &str) -> JournalParseReport {
     // Invalid expectation (incl. "") must not retain unitless
     // entries as belonging to it.
-    if expected_unit.is_empty() || crate::validate_service_id(expected_unit).is_err() {
+    if expected_unit.is_empty()
+        || crate::validate_service_id(expected_unit).is_err()
+        || parse_unit_name(expected_unit)
+            .map_or(true, |n| n.kind == UnitKind::Unknown || n.is_template)
+    {
         let mut report = parse_journal_json_report(text);
         report.dropped += report.entries.len();
         report.entries.clear();
@@ -1639,7 +1732,10 @@ pub fn parse_journal_json_report(text: &str) -> JournalParseReport {
         let epoch_us = match field("__REALTIME_TIMESTAMP") {
             Some(JournalValue::Str(v)) => crate::parse_canonical_u64(v)
                 .and_then(|us| i64::try_from(us).ok())
-                .filter(|us| *us > 0),
+                // Past 9999-12-31 the modelled calendar cannot
+                // name the time; keeping it would let time_utc
+                // clamp a far-future stamp into a plausible one.
+                .filter(|us| *us > 0 && *us <= 253_402_300_799_000_000),
             _ => None,
         };
         let priority = match field("PRIORITY") {
@@ -1665,7 +1761,11 @@ pub fn parse_journal_json_report(text: &str) -> JournalParseReport {
             epoch_us,
             unit: sanitize_text(&unit, 255),
             priority,
-            message: redact_exec(&sanitize_text(&message, 2048)),
+            // Redact on the raw message first: sanitising
+            // first deletes the format char in
+            // `password\u{200b}hunter2`, joining key and secret
+            // into one token the redactor then keeps whole.
+            message: sanitize_text(&redact_exec(&message), 2048),
         })
     }
 
@@ -1697,7 +1797,10 @@ impl JournalEntry {
             4 => "warning",
             5 => "notice",
             6 => "info",
-            _ => "debug",
+            7 => "debug",
+            // Parser rejects >7; a hand-built entry must not
+            // present an out-of-range priority as debug.
+            _ => "unknown",
         }
     }
     pub fn time_utc(&self) -> Option<String> {
@@ -2535,5 +2638,95 @@ mod services5_resume1_tests {
         assert!(!out.text.contains("hunter2"), "{}", out.text);
         assert!(out.text.contains("Environment=<redacted>"));
         assert!(out.unexpanded.len() <= 64);
+    }
+
+    #[test]
+    fn journal_strict_nested_redaction_order_and_bounds() {
+        for bad in [
+            "{\"x\":[1 2],\"MESSAGE\":\"x\"}",
+            "{\"x\":{\"a\" 1},\"MESSAGE\":\"x\"}",
+            "{\"x\":[tru],\"MESSAGE\":\"x\"}",
+            "{\"x\":[1,],\"MESSAGE\":\"x\"}",
+            "{\"x\":{\"a\":1,\"a\":2},\"MESSAGE\":\"x\"}",
+            "{\"x\":[01],\"MESSAGE\":\"x\"}",
+        ] {
+            assert!(parse_journal_json(bad).is_empty(), "{bad}");
+        }
+        assert_eq!(
+            parse_journal_json("{\"x\":{\"a\":[1,true,null]},\"MESSAGE\":\"ok\"}").len(),
+            1
+        );
+        // Format char as the credential separator: redaction
+        // must see the raw message, not the sanitised join.
+        let entries = parse_journal_json("{\"MESSAGE\":\"password\\u200bhunter2\"}");
+        assert_eq!(entries.len(), 1);
+        assert!(
+            !entries[0].message.contains("hunter2"),
+            "{}",
+            entries[0].message
+        );
+        // Timestamp past the modelled calendar is absent, not
+        // clamped into 9999 by time_utc.
+        let entries = parse_journal_json(
+            "{\"MESSAGE\":\"x\",\"__REALTIME_TIMESTAMP\":\"253402300800000000\"}",
+        );
+        assert_eq!(entries[0].epoch_us, None);
+        let entries =
+            parse_journal_json("{\"MESSAGE\":\"x\",\"__REALTIME_TIMESTAMP\":\"1700000000000000\"}");
+        assert_eq!(entries[0].epoch_us, Some(1_700_000_000_000_000));
+        // Hand-built out-of-range priority is not "debug".
+        let entry = JournalEntry {
+            epoch_us: None,
+            unit: String::new(),
+            priority: 9,
+            message: String::new(),
+        };
+        assert_eq!(entry.priority_label(), "unknown");
+        // Unknown-kind / template expectations retain nothing.
+        let text = "{\"MESSAGE\":\"x\",\"_SYSTEMD_UNIT\":\"foo@.service\"}\n";
+        assert!(parse_journal_json_for_unit(text, "foo@.service").is_empty());
+        assert!(parse_journal_json_for_unit(text, "x.weird").is_empty());
+    }
+
+    #[test]
+    fn graph_alias_kind_and_unknown_node_refused() {
+        let mut real = unit("real.service");
+        real.aliases = vec!["alias.timer".into(), "alias@.service".into()];
+        let mut app = unit("app.service");
+        app.requires = vec!["alias.timer".into(), "alias@.service".into()];
+        let report = analyse_graph(&[real, app]);
+        assert!(report.truncated, "{report:?}");
+        assert_eq!(report.missing.len(), 2, "{:?}", report.missing);
+        assert!(
+            report.wanted_by_units.is_empty(),
+            "{:?}",
+            report.wanted_by_units
+        );
+        let report = analyse_graph(&[unit("x.weird")]);
+        assert!(report.truncated);
+        assert!(report.start_order.is_empty());
+    }
+
+    #[test]
+    fn user_dirs_spoof_chars_and_unescape_cap() {
+        let dirs = user_unit_dirs(Some("/home/u\u{202e}evil"), None, None, None);
+        assert!(
+            dirs.iter().all(|d| !d.to_string_lossy().contains("evil")),
+            "{dirs:?}"
+        );
+        assert!(dirs.contains(&PathBuf::from("/etc/systemd/user")));
+        assert!(unescape_instance(&"a".repeat(100_000)).chars().count() <= 256);
+    }
+
+    #[test]
+    fn instantiate_strips_control_and_format_chars() {
+        let out = instantiate_template(
+            "app@.service",
+            "one",
+            "[Service]\nWorkingDirectory=/srv/\u{202e}evil\nExecStart=/bin/app %i\n",
+        )
+        .unwrap();
+        assert!(!out.text.contains('\u{202e}'), "{}", out.text);
+        assert!(out.text.contains("ExecStart=/bin/app one"), "{}", out.text);
     }
 }

@@ -123,11 +123,22 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
         // Continuation: ` : NAME` (ASCII spaces only before `:`).
         if !key_raw.is_empty() && key_raw.bytes().all(|b| b == b' ') {
             if in_dependencies {
-                if let Some(value) = sc_value(value_raw) {
-                    if push_sc_dependencies(&mut cfg.dependencies, value) {
-                        cfg.incomplete = true;
+                match sc_value(value_raw) {
+                    Some(value) => {
+                        if push_sc_dependencies(&mut cfg.dependencies, value) {
+                            cfg.incomplete = true;
+                        }
                     }
+                    // Malformed continuation (` :  RPCSS`,
+                    // trailing space): its tokens were dropped,
+                    // so the dependency list is not complete.
+                    None => cfg.incomplete = true,
                 }
+            } else if bound {
+                // Orphan continuation outside a DEPENDENCIES
+                // block: dropped evidence inside a bound
+                // config, not a clean complete reading.
+                cfg.incomplete = true;
             }
             continue;
         }
@@ -143,8 +154,12 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
         }
         if key == "SERVICE_NAME" {
             if bound {
-                // A second service's block begins: this config
-                // is complete, nothing after it counts.
+                // A second service's block begins: nothing
+                // after it counts, and its mere presence means
+                // this output was not a single-service config
+                // (even when it is the last line, with no
+                // fields after it to trip the trailing check).
+                cfg.incomplete = true;
                 break;
             }
             // Exact header shape only: column zero, one space,
@@ -258,7 +273,14 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
                 cfg.binary_path = clean_exec(value);
                 cfg.incomplete |= cfg.binary_path.is_empty() && !value.is_empty();
             }
-            "DISPLAY_NAME" => cfg.display_name = clean_display(value),
+            "DISPLAY_NAME" => {
+                cfg.display_name = clean_display(value);
+                // Dropped (control/format-only) or truncated
+                // display text is not a complete reading, the
+                // same as a dropped binary path/account.
+                cfg.incomplete |= (cfg.display_name.is_empty() && !value.is_empty())
+                    || value.chars().count() > 300;
+            }
             "SERVICE_START_NAME" => {
                 cfg.account = clean_account(value);
                 cfg.incomplete |= cfg.account.is_empty() && !value.is_empty();
@@ -271,7 +293,26 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
             _ => {}
         }
     }
-    if lines.next().is_some() || !bound || cfg.startup == Startup::Unknown {
+    // SCM names are case-insensitive: a dependency on the
+    // service itself under different casing is a self-loop the
+    // graph's exact-match check would miss, minting a phantom
+    // distinct node. Drop it and flag the reading.
+    if bound
+        && cfg
+            .dependencies
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(&cfg.service_name))
+    {
+        cfg.dependencies
+            .retain(|d| !d.eq_ignore_ascii_case(&cfg.service_name));
+        cfg.incomplete = true;
+    }
+    // Trailing blank lines past the cap/break are not dropped
+    // evidence; any non-blank remainder is.
+    if lines.any(|l| !l.trim_matches([' ', '\t', '\r']).is_empty())
+        || !bound
+        || cfg.startup == Startup::Unknown
+    {
         cfg.incomplete = true;
     }
     cfg
@@ -351,7 +392,9 @@ fn push_sc_dependencies(deps: &mut Vec<String>, value: &str) -> bool {
             dropped = true;
             continue;
         }
-        if deps.iter().any(|d| d == token) {
+        // SCM names are case-insensitive: `RPCSS rpcss` is one
+        // dependency, not two graph nodes for the same service.
+        if deps.iter().any(|d| d.eq_ignore_ascii_case(token)) {
             continue;
         }
         if deps.len() >= 64 {
@@ -536,7 +579,16 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
             "state" => out.state = identity(value, 64),
             // Program text is executable text: redact any
             // credential-looking arguments before display.
-            "program" => out.program = clean_exec(&identity(value, 1024)),
+            // A value refused whole (format/control chars,
+            // over the cap) is dropped evidence: flag it
+            // instead of presenting an empty program as a
+            // complete detail.
+            "program" => {
+                out.program = clean_exec(&identity(value, 1024));
+                if out.program.is_empty() && !value.is_empty() {
+                    out.incomplete = true;
+                }
+            }
             "pid" => {
                 out.pid = canonical_u32(value);
                 if out.pid.is_none() {
@@ -566,9 +618,12 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
             _ => {}
         }
     }
-    if lines.next().is_some() || depth != 0 {
-        // Cut by the line cap, or the header block never
-        // closed: fields are a prefix, not the whole job.
+    if depth != 0 || lines.any(|l| !l.trim_matches([' ', '\t', '\r']).is_empty()) {
+        // Cut by the line cap, the header block never closed,
+        // or non-blank content follows it (a second block):
+        // fields are a prefix, not the whole job. Trailing
+        // blank lines alone are not dropped evidence and must
+        // not refuse an otherwise complete detail.
         out.incomplete = true;
     }
     // A bound block with no state, or running without a pid,
@@ -636,9 +691,21 @@ fn launchctl_not_found(text: &str) -> bool {
     // a secondary clause of a permission/domain error on the
     // same line is not evidence of absence.
     text.lines().any(|line| {
-        let lower = line.trim().to_ascii_lowercase();
-        lower.starts_with("could not find service")
-            || lower.starts_with("could not find specified service")
+        let lower = line
+            .trim()
+            .trim_start_matches('\u{feff}')
+            .to_ascii_lowercase();
+        // Word boundary after the phrase: `could not find
+        // serviceXYZ …` is a different sentence, not
+        // launchctl's not-found wording.
+        ["could not find service", "could not find specified service"]
+            .iter()
+            .any(|phrase| {
+                lower.strip_prefix(phrase).is_some_and(|rest| {
+                    rest.is_empty()
+                        || rest.starts_with(|c: char| c.is_whitespace() || c == '"' || c == ':')
+                })
+            })
     })
 }
 
@@ -2012,5 +2079,89 @@ mod services5_resume1_tests {
         let huge = "x".repeat(100_000);
         let out = sanitize_error_output(&huge);
         assert!(out.chars().count() <= 512);
+    }
+}
+
+#[cfg(test)]
+mod audit_resume1_tests {
+    use super::*;
+
+    #[test]
+    fn sc_malformed_or_orphan_continuation_is_incomplete() {
+        for bad in [
+            // Malformed continuation: tokens dropped.
+            "SERVICE_NAME: Svc\n        START_TYPE         : 2   AUTO_START\n        DEPENDENCIES       : RPCSS\n                             :  HTTP\n",
+            "SERVICE_NAME: Svc\n        START_TYPE         : 2   AUTO_START\n        DEPENDENCIES       : RPCSS\n                             : HTTP \n",
+            // Orphan continuation outside a dependencies block.
+            "SERVICE_NAME: Svc\n        START_TYPE         : 2   AUTO_START\n                             : HTTP\n",
+        ] {
+            let cfg = parse_sc_qc(bad);
+            assert!(cfg.incomplete, "{bad:?} -> {cfg:?}");
+        }
+        // Well-formed continuations stay complete.
+        let cfg = parse_sc_qc(
+            "SERVICE_NAME: Svc\n        START_TYPE         : 2   AUTO_START\n        DEPENDENCIES       : RPCSS\n                             : HTTP\n",
+        );
+        assert_eq!(cfg.dependencies, vec!["RPCSS", "HTTP"]);
+        assert!(!cfg.incomplete, "{cfg:?}");
+    }
+
+    #[test]
+    fn sc_case_insensitive_deps_and_self_dependency() {
+        let cfg = parse_sc_qc(
+            "SERVICE_NAME: Spooler\n        START_TYPE         : 2   AUTO_START\n        DEPENDENCIES       : RPCSS rpcss SPOOLER SENS\n",
+        );
+        assert_eq!(cfg.dependencies, vec!["RPCSS", "SENS"]);
+        assert!(cfg.incomplete, "self-dependency dropped: {cfg:?}");
+    }
+
+    #[test]
+    fn sc_second_block_and_dropped_display_are_incomplete() {
+        // Second header as the very last line still flags.
+        let cfg = parse_sc_qc(
+            "SERVICE_NAME: Spooler\n        START_TYPE         : 2   AUTO_START\nSERVICE_NAME: Fax\n",
+        );
+        assert!(cfg.incomplete, "{cfg:?}");
+        // Format-only display name dropped whole: incomplete.
+        let cfg = parse_sc_qc(
+            "SERVICE_NAME: Svc\n        START_TYPE         : 2   AUTO_START\n        DISPLAY_NAME       : \u{200b}\u{2060}\n",
+        );
+        assert!(cfg.incomplete, "{cfg:?}");
+        // Trailing blank lines alone do not flag a complete config.
+        let cfg =
+            parse_sc_qc("SERVICE_NAME: Svc\n        START_TYPE         : 2   AUTO_START\n\n\n");
+        assert!(!cfg.incomplete, "{cfg:?}");
+    }
+
+    #[test]
+    fn launchctl_trailing_blanks_and_dropped_program() {
+        let p = parse_launchctl_print(
+            "system/com.example = {\n\tstate = running\n\tprogram = /usr/sbin/sshd\n\tpid = 412\n}\n\n\n",
+        );
+        assert!(!p.incomplete, "{p:?}");
+        // A second block after the close still flags.
+        let p = parse_launchctl_print(
+            "system/com.example = {\n\tstate = running\n\tpid = 412\n}\nsystem/evil = {\n\tpid = 666\n}\n",
+        );
+        assert!(p.incomplete, "{p:?}");
+        assert_eq!(p.pid, Some(412));
+        // Format-spoofed program refused whole: incomplete,
+        // not an empty program presented as complete.
+        let p = parse_launchctl_print(
+            "system/com.example = {\n\tstate = running\n\tprogram = /usr/\u{200b}sbin/sshd\n\tpid = 412\n}\n",
+        );
+        assert_eq!(p.program, "");
+        assert!(p.incomplete, "{p:?}");
+    }
+
+    #[test]
+    fn launchctl_not_found_word_boundary_and_bom() {
+        assert!(launchctl_not_found(
+            "\u{feff}Could not find service \"x\" in domain for system"
+        ));
+        assert!(!launchctl_not_found(
+            "Could not find serviceXYZ in the registry"
+        ));
+        assert!(launchctl_not_found("could not find specified service"));
     }
 }

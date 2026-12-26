@@ -13,6 +13,12 @@ pub enum Locale {
 }
 
 pub fn parse_locale(s: &str) -> Option<Locale> {
+    // Length-capped first: a real locale spelling is a few
+    // dozen bytes; without this the language segment is
+    // lower-cased into a fresh allocation of input size.
+    if s.len() > 64 {
+        return None;
+    }
     // Shape-checked: `en-`, `en--US` and `-en` are not locales a
     // system reports; accepting them let a truncated/garbled
     // persisted value silently select a language. A suffix such
@@ -258,7 +264,21 @@ pub fn parse_prefs(text: &str) -> Prefs {
     // but mints no verdict. Query is data, so its edge spaces are
     // preserved exactly as the writer emitted them.
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for line in text.split('\n').take(1024) {
+    // Byte budget, not a line count: the old 1024-line cap made
+    // a recognisable prefs file (load cap 64 KiB, blank lines
+    // allowed by `looks_like_prefs`) silently lose every key
+    // after 1024 blank lines. Scanning stops once past the
+    // same 64 KiB the file path enforces, so hostile text is
+    // still bounded; the first line is always examined so a
+    // single over-long query still sanitises to its cap.
+    let mut scanned = 0usize;
+    for (i, line) in text.split('\n').enumerate() {
+        scanned = scanned
+            .saturating_add(line.len())
+            .saturating_add(usize::from(i > 0));
+        if i > 0 && scanned > PREFS_MAX_BYTES {
+            break;
+        }
         if line.contains('\r') {
             continue;
         }
@@ -439,10 +459,12 @@ fn check_existing_prefs(path: &std::path::Path) -> Result<(), String> {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => {
+            // Debug-escape the path: it comes from the
+            // environment and may carry control/newline bytes
+            // that must not inject into the error message.
             return Err(format!(
-                "refusing to overwrite preferences path {}: {e}",
-                path.display()
-            ))
+                "refusing to overwrite preferences path {path:?}: {e}"
+            ));
         }
     };
     if existing.len() > PREFS_MAX_BYTES {
@@ -505,24 +527,44 @@ fn load_prefs_at(path: &std::path::Path) -> Prefs {
     }
 }
 
+/// Create the prefs parent directory if needed. Refuses a
+/// symlinked parent chain (writing through
+/// `~/.config/crabby-services -> elsewhere` would drop the
+/// prefs file, and rename over a file, in a directory the user
+/// never chose), and a leaf directory we create is owner-only
+/// on Unix rather than umask-default world-readable — the
+/// 0600 file inside does not help if the directory listing
+/// and temp names are visible to everyone. A pre-existing
+/// directory's permissions are the user's choice and are
+/// left alone.
+fn ensure_prefs_parent(path: &std::path::Path) -> Result<(), String> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if !prefs_parent_chain_ok(path) {
+        return Err("refusing to save preferences through a symlinked directory".into());
+    }
+    #[cfg(unix)]
+    let leaf_existed = std::fs::symlink_metadata(parent).is_ok();
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    // Re-check the whole chain after creation: an ancestor
+    // swapped between the first check and create_dir_all
+    // redirects where the directory (and rename) lands.
+    if !prefs_parent_chain_ok(path) {
+        return Err("preferences directory is not a real directory".into());
+    }
+    #[cfg(unix)]
+    if !leaf_existed {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub fn save_prefs(p: &Prefs) -> Result<(), String> {
     let path = prefs_path().ok_or("no HOME for preferences")?;
-    // Refuse a symlinked parent component chain tail: writing
-    // through ~/.config/crabby-services -> elsewhere would drop
-    // the prefs file (and rename over a file) in a directory the
-    // user never chose. Existing parents must be real dirs.
-    if let Some(parent) = path.parent() {
-        if !prefs_parent_chain_ok(&path) {
-            return Err("refusing to save preferences through a symlinked directory".into());
-        }
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        // Re-check the whole chain after creation: an ancestor
-        // swapped between the first check and create_dir_all
-        // redirects where the directory (and rename) lands.
-        if !prefs_parent_chain_ok(&path) {
-            return Err("preferences directory is not a real directory".into());
-        }
-    }
+    ensure_prefs_parent(&path)?;
     // Never rename over an existing non-regular file, and never
     // clobber a regular file that is not recognisably ours when
     // the env override points somewhere unexpected: an existing
@@ -1161,6 +1203,61 @@ mod services5_resume1_tests {
             Prefs::default()
         );
         assert!(!prefs_parent_chain_ok(&base.join("link/prefs.txt")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod audit_resume1_tests {
+    use super::*;
+
+    #[test]
+    fn locale_length_capped() {
+        assert_eq!(parse_locale(&format!("en-{}", "a".repeat(200))), None);
+        assert_eq!(parse_locale("en_US.UTF-8"), Some(Locale::En));
+    }
+
+    #[test]
+    fn prefs_keys_after_many_blank_lines_still_parse() {
+        // Recognisable prefs (blank lines allowed, within the
+        // 64 KiB load cap) must not lose keys past line 1024.
+        let text = format!("{}theme=dark\nquery=ssh\n", "\n".repeat(2000));
+        assert!(looks_like_prefs(text.as_bytes()));
+        let p = parse_prefs(&text);
+        assert_eq!(p.theme, Some(ThemeChoice::Dark));
+        assert_eq!(p.query, "ssh");
+        // Past the byte budget scanning stops: keys after a
+        // huge filler line are not reached.
+        let text = format!("{}\ntheme=dark\n", "x".repeat(PREFS_MAX_BYTES + 1));
+        assert_eq!(parse_prefs(&text).theme, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prefs_parent_created_owner_only_existing_untouched() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = std::env::temp_dir().join(format!(
+            "crabby-services-audit-prefs-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let path = base.join("cfg/prefs.txt");
+        ensure_prefs_parent(&path).unwrap();
+        let mode = std::fs::metadata(base.join("cfg"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "new prefs dir is owner-only");
+        // A pre-existing directory keeps the user's permissions.
+        std::fs::set_permissions(base.join("cfg"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_prefs_parent(&path).unwrap();
+        let mode = std::fs::metadata(base.join("cfg"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

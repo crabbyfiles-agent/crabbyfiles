@@ -94,13 +94,20 @@ pub fn parse_systemd_dependencies(show_text: &str) -> UnitDependencies {
     let mut seen_keys: HashSet<&str> = HashSet::new();
     let mut lines = show_text.split('\n');
     for line in lines.by_ref().take(4096) {
+        // Detection-only normalisation for garbled key spellings:
+        // a BOM-prefixed or case-mangled recognised key is dropped
+        // evidence, so it must flag incompleteness exactly like a
+        // padded key instead of reading as a clean absent list.
+        let garbled_key = |k: &str| {
+            let k = k.trim_matches([' ', '\t', '\u{feff}']);
+            ["Requires", "Wants", "After", "Before", "Conflicts"]
+                .iter()
+                .any(|known| k.eq_ignore_ascii_case(known))
+        };
         let Some((key, value)) = line.split_once('=') else {
             // A bare recognised key with no `=` is garbled
             // dependency evidence, not an absent list.
-            if matches!(
-                line.trim_matches([' ', '\t']),
-                "Requires" | "Wants" | "After" | "Before" | "Conflicts"
-            ) {
+            if garbled_key(line) {
                 deps.incomplete = true;
             }
             continue;
@@ -109,10 +116,7 @@ pub fn parse_systemd_dependencies(show_text: &str) -> UnitDependencies {
             // A padded recognised key (` Requires=`, `Requires =`)
             // does not claim the key, but its tokens were dropped:
             // flag the reading incomplete rather than clean.
-            if matches!(
-                key.trim_matches([' ', '\t']),
-                "Requires" | "Wants" | "After" | "Before" | "Conflicts"
-            ) {
+            if garbled_key(key) {
                 deps.incomplete = true;
             }
             continue;
@@ -134,7 +138,16 @@ pub fn parse_systemd_dependencies(show_text: &str) -> UnitDependencies {
         let mut seen: HashSet<&str> = HashSet::new();
         let mut list: Vec<String> = Vec::new();
         if !malformed && !value.is_empty() {
-            for v in value.split(' ') {
+            // Bound tokens scanned, not just tokens kept: a line
+            // of millions of duplicate/invalid tokens otherwise
+            // keeps this parser busy long after the 256-entry
+            // list cap stopped admitting anything new.
+            for (scanned, v) in value.split(' ').enumerate() {
+                if scanned >= 4096 {
+                    deps.truncated = true;
+                    deps.incomplete = true;
+                    break;
+                }
                 if validate_service_id(v).is_ok() && v.contains('.') {
                     // A duplicate token carries no new information;
                     // dropping it is not incompleteness.
@@ -180,6 +193,12 @@ pub struct DependencyGraph {
     edges: HashSet<(String, String)>,
 }
 
+/// Graph size caps: a hostile unit set must not grow the graph
+/// (and every order/plan derived from it) without bound. Far
+/// above any real service count, far below memory trouble.
+const MAX_GRAPH_SERVICES: usize = 65_536;
+const MAX_GRAPH_EDGES: usize = 262_144;
+
 impl DependencyGraph {
     pub fn new() -> Self {
         Self::default()
@@ -187,6 +206,11 @@ impl DependencyGraph {
 
     pub fn add_service(&mut self, id: &str) -> Result<(), String> {
         validate_service_id(id)?;
+        if !self.deps.contains_key(id) && self.deps.len() >= MAX_GRAPH_SERVICES {
+            return Err(format!(
+                "dependency graph exceeds the {MAX_GRAPH_SERVICES}-service cap"
+            ));
+        }
         self.deps.entry(id.to_string()).or_default();
         Ok(())
     }
@@ -199,6 +223,26 @@ impl DependencyGraph {
         validate_service_id(dependency)?;
         if id == dependency {
             return Err(format!("{id} cannot depend on itself"));
+        }
+        // Caps checked before any mutation, so a refused edge
+        // leaves the graph exactly as it was (no half-added
+        // nodes for a later order to trip over).
+        let new_edge = !self
+            .edges
+            .contains(&(id.to_string(), dependency.to_string()));
+        if new_edge && self.edges.len() >= MAX_GRAPH_EDGES {
+            return Err(format!(
+                "dependency graph exceeds the {MAX_GRAPH_EDGES}-edge cap"
+            ));
+        }
+        let new_nodes = [id, dependency]
+            .iter()
+            .filter(|n| !self.deps.contains_key(**n))
+            .count();
+        if self.deps.len() + new_nodes > MAX_GRAPH_SERVICES {
+            return Err(format!(
+                "dependency graph exceeds the {MAX_GRAPH_SERVICES}-service cap"
+            ));
         }
         self.deps.entry(dependency.to_string()).or_default();
         if self.edges.insert((id.to_string(), dependency.to_string())) {
@@ -245,7 +289,7 @@ impl DependencyGraph {
         let mut marks: HashMap<&str, Mark> = HashMap::new();
         for target in targets {
             if !self.deps.contains_key(*target) {
-                return Err(format!("unknown service {target}"));
+                return Err(format!("unknown service {target:?}"));
             }
             if marks.get(target) == Some(&Mark::Done) {
                 continue;
@@ -272,7 +316,7 @@ impl DependencyGraph {
                         }
                         None => {
                             if !self.deps.contains_key(dep) {
-                                return Err(format!("unknown service {dep}"));
+                                return Err(format!("unknown service {dep:?}"));
                             }
                             pos.insert(dep, stack.len());
                             marks.insert(dep, Mark::Visiting);
@@ -313,7 +357,7 @@ impl DependencyGraph {
         let mut queue: Vec<String> = targets.iter().map(|s| s.to_string()).collect();
         while let Some(id) = queue.pop() {
             if !self.deps.contains_key(&id) {
-                return Err(format!("unknown service {id}"));
+                return Err(format!("unknown service {id:?}"));
             }
             if affected.insert(id.clone()) {
                 if let Some(ds) = dependents.get(id.as_str()) {
@@ -643,14 +687,24 @@ pub fn parse_restart_policy_checked(show_text: &str) -> (RestartPolicy, bool) {
     let mut unparseable_restart_sec = false;
     let mut lines = show_text.split('\n');
     for line in lines.by_ref().take(4096) {
+        // Detection-only normalisation (as in the dependency
+        // parser): a BOM-prefixed or case-mangled Restart= line
+        // is dropped evidence and must flag the reading, not
+        // silently leave the Never default looking complete.
+        let garbled_key = |k: &str| {
+            let k = k.trim().trim_matches('\u{feff}').trim();
+            ["Restart", "RestartSec"]
+                .iter()
+                .any(|known| k.eq_ignore_ascii_case(known))
+        };
         let Some((key, value)) = line.split_once('=') else {
-            if matches!(line.trim(), "Restart" | "RestartSec") {
+            if garbled_key(line) {
                 unparseable_restart_sec = true;
             }
             continue;
         };
         if !matches!(key, "Restart" | "RestartSec") {
-            if matches!(key.trim(), "Restart" | "RestartSec") {
+            if garbled_key(key) {
                 unparseable_restart_sec = true;
             }
             continue;
@@ -743,6 +797,7 @@ fn parse_systemd_span_secs_inner(s: &str) -> Option<(u64, bool)> {
     }
     let mut total = 0u64;
     let mut any = false;
+    let mut clamped = false;
     let mut seen_units: HashSet<&str> = HashSet::new();
     for (i, part) in s.split(' ').enumerate() {
         if i >= 64 || part.is_empty() {
@@ -818,20 +873,38 @@ fn parse_systemd_span_secs_inner(s: &str) -> Option<(u64, bool)> {
         if !seen_units.insert(unit) {
             return None;
         }
+        // An overflowing component clamps, but must not
+        // short-circuit validation of the rest of the span:
+        // `999…h garbage` is malformed, not a huge valid delay,
+        // and a duplicate unit after it is still a duplicate.
         let n = match parse_canonical_u64(num) {
             Some(n) => n,
             None if !num.is_empty()
                 && num.bytes().all(|b| b.is_ascii_digit())
                 && !num.starts_with('0') =>
             {
-                return Some((MAX_SPAN_SECS, true));
+                clamped = true;
+                // Pin the total at the cap directly: a huge
+                // sub-second component (`999…ms`, multiplier 0
+                // here) must not collapse back to a small total.
+                total = MAX_SPAN_SECS;
+                0
             }
             None => return None,
         };
-        total = total.saturating_add(n.saturating_mul(mult));
+        // Sub-second units divide (ceiling), they do not
+        // vanish: `60000ms` is a 60s delay, and treating it as
+        // 0 collapsed it to the caller's 1s floor — a rapid
+        // restart loop from a large configured delay.
+        let contribution = match unit {
+            "ms" => n.div_ceil(1_000),
+            "us" => n.div_ceil(1_000_000),
+            _ => n.saturating_mul(mult),
+        };
+        total = total.saturating_add(contribution);
         any = true;
     }
-    any.then_some((total.min(MAX_SPAN_SECS), total > MAX_SPAN_SECS))
+    any.then_some((total.min(MAX_SPAN_SECS), clamped || total > MAX_SPAN_SECS))
 }
 
 #[cfg(test)]
@@ -1342,5 +1415,86 @@ mod services4_resume1_tests {
         let many: Vec<String> = (0..300).map(|i| format!("u{i}.service")).collect();
         let d = parse_systemd_dependencies(&format!("Requires={}\n", many.join(" ")));
         assert!(d.truncated && d.incomplete);
+    }
+}
+
+#[cfg(test)]
+mod audit_resume1_tests {
+    use super::*;
+
+    #[test]
+    fn garbled_key_spellings_flag_incomplete() {
+        // BOM-prefixed / case-mangled keys mint nothing, do not
+        // claim the key, and flag the reading incomplete.
+        for bad in [
+            "\u{feff}Requires=evil.service\nRequires=db.service\n",
+            "requires=evil.service\nRequires=db.service\n",
+            "REQUIRES\nRequires=db.service\n",
+        ] {
+            let d = parse_systemd_dependencies(bad);
+            assert_eq!(d.requires, vec!["db.service"], "{bad:?}");
+            assert!(d.incomplete, "{bad:?} -> {d:?}");
+        }
+        let (p, flagged) = parse_restart_policy_checked("restart=always\n");
+        assert_eq!(p.mode, RestartMode::Never);
+        assert!(flagged);
+        let (p, flagged) = parse_restart_policy_checked("\u{feff}Restart=no\nRestart=always\n");
+        assert_eq!(p.mode, RestartMode::Always, "garbled line does not claim");
+        assert!(flagged);
+    }
+
+    #[test]
+    fn dependency_token_scan_is_bounded() {
+        // Millions of duplicates must not keep the parser
+        // scanning after the list cap stopped admitting entries.
+        let many = vec!["a.service"; 5000].join(" ");
+        let d = parse_systemd_dependencies(&format!("Requires={many}\n"));
+        assert_eq!(d.requires, vec!["a.service"]);
+        assert!(d.truncated && d.incomplete, "{d:?}");
+    }
+
+    #[test]
+    fn graph_caps_refuse_without_mutating() {
+        let mut g = DependencyGraph::new();
+        for i in 0..MAX_GRAPH_SERVICES {
+            g.add_service(&format!("s{i}.service")).unwrap();
+        }
+        assert!(g.add_service("one-more.service").is_err());
+        // Re-adding an existing service at the cap is fine, and a
+        // refused edge adds no nodes.
+        assert!(g.add_service("s0.service").is_ok());
+        assert!(g.add_dependency("s0.service", "ghost.service").is_err());
+        assert!(g.start_order(&["ghost.service"]).is_err());
+        assert!(g.add_dependency("s0.service", "s1.service").is_ok());
+    }
+
+    #[test]
+    fn span_overflow_still_validates_the_rest() {
+        // Overflow clamps only when the whole span is valid;
+        // trailing garbage / duplicate units make it malformed.
+        assert_eq!(parse_systemd_span_secs("999999999999999999h garbage"), None);
+        assert_eq!(parse_systemd_span_secs("999999999999999999h 1h"), None);
+        let p = parse_restart_policy("Restart=always\nRestartSec=999999999999999999h garbage\n");
+        assert_eq!(p.base_delay_secs, 3600, "malformed, not clamped: {p:?}");
+        // A huge sub-second component still clamps to the cap,
+        // never collapses to the 1s floor.
+        let p = parse_restart_policy("Restart=always\nRestartSec=999999999999999999ms\n");
+        assert_eq!(p.base_delay_secs, 366 * 86_400);
+        // Large sub-second spans convert, ceiling to whole secs.
+        assert_eq!(parse_systemd_span_secs("60000ms"), Some(60));
+        assert_eq!(parse_systemd_span_secs("1500ms"), Some(2));
+        assert_eq!(parse_systemd_span_secs("2000000us"), Some(2));
+        assert_eq!(parse_systemd_span_secs("500ms"), Some(1));
+    }
+
+    #[test]
+    fn unknown_service_error_escapes_hostile_id() {
+        let g = DependencyGraph::new();
+        let err = g.start_order(&["evil\nservice"]).unwrap_err();
+        assert!(!err.contains('\n'), "{err:?}");
+        let err = g
+            .stop_order(&["evil\u{1b}[31m"], &HashMap::new())
+            .unwrap_err();
+        assert!(!err.contains('\u{1b}'), "{err:?}");
     }
 }
