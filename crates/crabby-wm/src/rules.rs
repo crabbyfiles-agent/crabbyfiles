@@ -30,7 +30,9 @@
 //! cause backtracking blowups. Patterns and subjects are
 //! length-capped for the same reason.
 
-use crate::model::{Geo, Placement, SnapZone, Window, WindowState, Wm};
+use crate::model::{
+    Geo, Placement, SnapZone, Window, WindowState, Wm, MAX_MONITORS, MAX_WORKSPACES,
+};
 use crate::placement::StackLayer;
 
 /// Invisible-format characters (bidi controls, zero-width,
@@ -187,7 +189,7 @@ impl MatchKind {
 }
 
 /// One pattern tested against one field of a window.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Pattern {
     pub kind: MatchKind,
     pub text: String,
@@ -197,6 +199,20 @@ pub struct Pattern {
     /// pattern must never match: it would fire for a
     /// different app/title sharing the prefix.
     pub truncated: bool,
+}
+
+impl std::fmt::Debug for Pattern {
+    /// Pattern text is user-authored and, in a forged
+    /// record, unbounded: show shape, never the text.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pattern")
+            .field("kind", &self.kind)
+            .field("text", &"<redacted>")
+            .field("text_len", &self.text.len())
+            .field("case_sensitive", &self.case_sensitive)
+            .field("truncated", &self.truncated)
+            .finish()
+    }
 }
 
 impl Pattern {
@@ -327,7 +343,7 @@ pub fn glob_match(pattern: &str, subject: &str) -> bool {
 }
 
 /// Which workspace a rule sends a window to.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum WorkspaceTarget {
     /// Workspace display name (exact, case-insensitive).
     Name(String),
@@ -335,6 +351,16 @@ pub enum WorkspaceTarget {
     Index(usize),
     /// The workspace currently shown on the target monitor.
     Current,
+}
+
+impl std::fmt::Debug for WorkspaceTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WorkspaceTarget::Name(_) => f.debug_tuple("Name").field(&"<redacted>").finish(),
+            WorkspaceTarget::Index(n) => f.debug_tuple("Index").field(n).finish(),
+            WorkspaceTarget::Current => f.write_str("Current"),
+        }
+    }
 }
 
 /// Which monitor a rule prefers.
@@ -384,7 +410,7 @@ pub struct RuleActions {
 }
 
 /// One window rule.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct WindowRule {
     pub name: String,
     /// Higher wins per-field. Ties keep list order (later in
@@ -401,6 +427,23 @@ pub struct WindowRule {
     /// once-rules have fired via [`RuleSet::mark_fired`].
     pub once: bool,
     pub actions: RuleActions,
+}
+
+impl std::fmt::Debug for WindowRule {
+    /// The rule name is user content (display-cleaned in
+    /// traces, but a forged name is neither cleaned nor
+    /// bounded): redact it and let `Pattern` redact itself.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowRule")
+            .field("name", &"<redacted>")
+            .field("priority", &self.priority)
+            .field("enabled", &self.enabled)
+            .field("app", &self.app)
+            .field("title", &self.title)
+            .field("once", &self.once)
+            .field("actions", &self.actions)
+            .finish()
+    }
 }
 
 impl WindowRule {
@@ -578,7 +621,7 @@ fn rule_within_length_caps(rule: &WindowRule) -> bool {
 }
 
 /// The merged decision for one new window, plus the trace.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct ResolvedPlacement {
     pub workspace: Option<WorkspaceTarget>,
     pub monitor: Option<MonitorTarget>,
@@ -630,6 +673,39 @@ pub struct ResolvedPlacement {
     /// a mismatched apply. 0 = unbound (empty/default);
     /// `SEAL_REFUSED` = subject over the fingerprint cap.
     subject: u64,
+}
+
+impl std::fmt::Debug for ResolvedPlacement {
+    /// Never print the private seals, the subject
+    /// fingerprint, matched rule names or the trace: the
+    /// derived impl leaked all of them (including fields
+    /// that are private precisely so they cannot be copied
+    /// into a forged placement) into any stray log line.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedPlacement")
+            .field("workspace", &self.workspace)
+            .field("monitor", &self.monitor)
+            .field("floating", &self.floating)
+            .field("sticky", &self.sticky)
+            .field("always_on_top", &self.always_on_top)
+            .field("snap", &self.snap)
+            .field("initial_state", &self.initial_state)
+            .field("min_w", &self.min_w)
+            .field("min_h", &self.min_h)
+            .field("opacity_milli", &self.opacity_milli)
+            .field("layer", &self.layer)
+            .field("focus_on_open", &self.focus_on_open)
+            .field("follow_on_open", &self.follow_on_open)
+            .field("rect", &self.rect)
+            .field("matched_rules", &self.matched_rules.len())
+            .field("matched_indices", &self.matched_indices)
+            .field("trace", &self.trace.len())
+            .field("truncated", &self.truncated)
+            .field("seal", &"<redacted>")
+            .field("action_seal", &"<redacted>")
+            .field("subject", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Bounded fingerprint of a resolve subject. Over-cap
@@ -885,7 +961,7 @@ impl ResolvedPlacement {
 }
 
 /// A set of rules plus once-rule firing state.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RuleSet {
     pub rules: Vec<WindowRule>,
     fired_once: Vec<String>,
@@ -898,6 +974,19 @@ pub struct RuleSet {
     /// silent. Forged pub-vec growth is caught by the
     /// scan caps in those methods instead.
     dropped_rules: usize,
+}
+
+impl std::fmt::Debug for RuleSet {
+    /// Counts only: the derived impl printed every rule
+    /// and the private `set_id` bound into resolution seals.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuleSet")
+            .field("rules", &self.rules.len())
+            .field("fired_once", &self.fired_once.len())
+            .field("set_id", &"<redacted>")
+            .field("dropped_rules", &self.dropped_rules)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for RuleSet {
@@ -1243,11 +1332,21 @@ pub fn resolve_workspace(wm: &Wm, target: &WorkspaceTarget, monitor: u64) -> Opt
             // an over-cap target never matches, and a
             // workspace name too long to equal it is skipped
             // without a whole-string comparison.
-            if over_char_cap(name, MAX_WORKSPACE_TARGET_CHARS) {
+            // A hostile, empty or padded target name never
+            // resolves — not even against a forged workspace
+            // carrying that exact invisible/padded name,
+            // which would be a display-spoofed wrong target.
+            // (Validation flags these; direct callers of
+            // this resolver get the same refusal.)
+            if over_char_cap(name, MAX_WORKSPACE_TARGET_CHARS)
+                || has_hostile_text(name)
+                || name.trim() != name.as_str()
+                || name.is_empty()
+            {
                 return None;
             }
             let mut hit: Option<u64> = None;
-            for w in &wm.workspaces {
+            for w in wm.workspaces.iter().take(MAX_WORKSPACES) {
                 if w.name.len() > MAX_WORKSPACE_TARGET_CHARS * 4 {
                     continue;
                 }
@@ -1266,7 +1365,9 @@ pub fn resolve_workspace(wm: &Wm, target: &WorkspaceTarget, monitor: u64) -> Opt
             hit.and_then(|id| unique_ws(wm, id))
         }
         WorkspaceTarget::Index(n) => {
-            if *n == 0 {
+            // Past the workspace cap there is no workspace
+            // to resolve to, forged list or not.
+            if *n == 0 || *n > MAX_WORKSPACES {
                 None
             } else {
                 wm.workspaces
@@ -1292,15 +1393,26 @@ pub fn resolve_monitor(
     workspace: Option<u64>,
 ) -> Option<u64> {
     match target {
-        MonitorTarget::Primary => wm
-            .primary_monitor()
-            .map(|m| m.id)
-            .and_then(|id| unique_mon(wm, id)),
-        MonitorTarget::Index(n) => wm
-            .monitors
-            .get(n)
-            .map(|m| m.id)
-            .and_then(|id| unique_mon(wm, id)),
+        MonitorTarget::Primary => {
+            // Two monitors flagged primary (forged model)
+            // is ambiguous: picking the first sends the
+            // window to a display nobody designated.
+            if wm.monitors.iter().filter(|m| m.primary).take(2).count() > 1 {
+                return None;
+            }
+            wm.primary_monitor()
+                .map(|m| m.id)
+                .and_then(|id| unique_mon(wm, id))
+        }
+        MonitorTarget::Index(n) => {
+            if n >= MAX_MONITORS {
+                return None;
+            }
+            wm.monitors
+                .get(n)
+                .map(|m| m.id)
+                .and_then(|id| unique_mon(wm, id))
+        }
         // Pointer/WorkspaceMonitor name a specific monitor:
         // when it is unknown or absent the target is
         // missing, not the primary monitor (applying to
@@ -1496,10 +1608,25 @@ pub fn apply_to_window(
     let monitor_target: Option<Option<u64>> = resolved
         .monitor
         .map(|mt| resolve_monitor(wm, mt, pointer_monitor, ws_hint));
+    // Feasible means the model's own move will accept it:
+    // target workspace exists *and* is unambiguous, and
+    // the source monitor id is unambiguous (the move
+    // refuses both). Checking existence alone let the move
+    // fail after workspace/sticky/min-size had mutated.
+    let source_monitor_unique = wm
+        .monitors
+        .iter()
+        .filter(|m| m.id == win_monitor)
+        .take(2)
+        .count()
+        <= 1;
     let monitor_feasible = match monitor_target {
-        Some(Some(mid)) => wm
-            .monitor(mid)
-            .is_some_and(|m| wm.workspace(m.workspace).is_some()),
+        Some(Some(mid)) => {
+            source_monitor_unique
+                && wm.monitor(mid).is_some_and(|m| {
+                    wm.workspace(m.workspace).is_some() && unique_ws(wm, m.workspace).is_some()
+                })
+        }
         _ => false,
     };
     let prospective_monitor = match monitor_target {
@@ -1518,8 +1645,16 @@ pub fn apply_to_window(
     // (including a move blocked by a missing workspace),
     // they would fail after earlier fields mutated.
     let needs_monitor = resolved.snap.is_some() || resolved.initial_state.is_some();
-    let monitor_ok = wm.monitor(win_monitor).is_some() || monitor_will_move;
-    if state_infeasible || snap_infeasible || (needs_monitor && !monitor_ok) {
+    // Snap/state/float refuse an ambiguous monitor id, not
+    // just a missing one: existence of a first twin is not
+    // enough, or they fail after earlier fields mutated.
+    let monitor_ok =
+        (wm.monitor(win_monitor).is_some() && source_monitor_unique) || monitor_will_move;
+    // Floating an orphan window is feasible (no clamp);
+    // only an ambiguous source monitor makes it fail.
+    let float_infeasible =
+        resolved.snap.is_none() && resolved.floating == Some(true) && !source_monitor_unique;
+    if state_infeasible || snap_infeasible || (needs_monitor && !monitor_ok) || float_infeasible {
         return ApplyReport {
             refused: true,
             workspace_missing,
@@ -1550,6 +1685,9 @@ pub fn apply_to_window(
             report.workspace_missing = true;
         }
     }
+    let final_work_area = monitor_id
+        .and_then(|mid| wm.monitor(mid))
+        .map(|m| m.work_area);
     if let Some(w) = wm.window_mut(window_id) {
         if let Some(v) = resolved.sticky {
             w.sticky = v;
@@ -1568,7 +1706,21 @@ pub fn apply_to_window(
             w.min_h = w.min_h.max(v.clamp(1, 16384));
         }
         if let Some(rect) = resolved.rect {
-            w.rect = rect.sanitized();
+            // Clamp now, into the monitor the window will
+            // actually be on, and record the explicit rect
+            // as the restore geometry: recording it only in
+            // `rect` meant minimize/restore (or un-maximize
+            // after an initial Maximized, which saves the
+            // then-current rect) returned to the pre-rule
+            // rect, and an unclamped explicit rect could be
+            // saved as that restore geometry.
+            let rect = rect.sanitized();
+            let rect = match final_work_area {
+                Some(area) => rect.clamped_inside(area),
+                None => rect,
+            };
+            w.rect = rect;
+            w.restore_rect = rect;
             w.placement = Placement::Floating;
         }
     }
@@ -1626,10 +1778,18 @@ pub fn apply_to_window(
         wm.z_order.push(window_id);
     } else if resolved.always_on_top == Some(false) {
         wm.z_order.retain(|x| *x != window_id);
+        // Index once: a window lookup per z-order entry was
+        // quadratic on a forged stacking order.
+        let on_top: std::collections::HashSet<u64> = wm
+            .windows
+            .iter()
+            .filter(|w| w.always_on_top)
+            .map(|w| w.id)
+            .collect();
         let insert_at = wm
             .z_order
             .iter()
-            .rposition(|x| !wm.window(*x).is_some_and(|w| w.always_on_top))
+            .rposition(|x| !on_top.contains(x))
             .map(|i| i + 1)
             .unwrap_or(0);
         wm.z_order.insert(insert_at, window_id);
@@ -2779,5 +2939,115 @@ mod wm5_tests {
         .resolve(&app, &title);
         let report = apply_to_window(&mut wm, id, &resolved, None);
         assert!(report.workspace_missing && !report.want_focus && !report.want_follow);
+    }
+}
+
+#[cfg(test)]
+mod wm_depth_tests {
+    use super::*;
+    use crate::model::demo_wm;
+
+    #[test]
+    fn wm_depth_debug_redacts_seals_and_user_text() {
+        let set = RuleSet::new(vec![WindowRule::new("secret-rule-xyz")
+            .app(Pattern::exact("secret-app-xyz"))
+            .actions(RuleActions {
+                workspace: Some(WorkspaceTarget::Name("secret-ws-xyz".into())),
+                floating: Some(true),
+                ..Default::default()
+            })]);
+        let resolved = set.resolve("secret-app-xyz", "title");
+        for shown in [
+            format!("{set:?}"),
+            format!("{:?}", set.rules[0]),
+            format!("{resolved:?}"),
+        ] {
+            assert!(!shown.contains("secret-"), "{shown}");
+        }
+        // Seal verification is unaffected by the Debug shape.
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        // Subject binding: resolve for this window instead.
+        let (app, title) = {
+            let w = wm.window(id).unwrap();
+            (w.app.clone(), w.title.clone())
+        };
+        let set = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
+            floating: Some(true),
+            ..Default::default()
+        })]);
+        let resolved = set.resolve(&app, &title);
+        assert!(!set.apply_to_window(&mut wm, id, &resolved, None).refused);
+    }
+
+    #[test]
+    fn wm_depth_resolve_targets_refuse_hostile_and_over_cap() {
+        let mut wm = demo_wm();
+        let mon = wm.monitors[0].id;
+        // Forged workspace with a padded/hostile name must
+        // not be reachable by that exact spoofed name.
+        wm.workspaces[0].name = " Chat\u{202e}".into();
+        assert_eq!(
+            resolve_workspace(&wm, &WorkspaceTarget::Name(" Chat\u{202e}".into()), mon),
+            None
+        );
+        assert_eq!(
+            resolve_workspace(&wm, &WorkspaceTarget::Index(MAX_WORKSPACES + 1), mon),
+            None
+        );
+        assert_eq!(
+            resolve_monitor(&wm, MonitorTarget::Index(MAX_MONITORS), None, None),
+            None
+        );
+        // Two primaries: ambiguous, not first-wins.
+        wm.monitors[1].primary = true;
+        assert_eq!(
+            resolve_monitor(&wm, MonitorTarget::Primary, None, None),
+            None
+        );
+    }
+
+    #[test]
+    fn wm_depth_apply_rect_survives_minimize_restore() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        let (app, title) = {
+            let w = wm.window(id).unwrap();
+            (w.app.clone(), w.title.clone())
+        };
+        let set = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
+            rect: Some(Geo::new(50, 60, 400, 300)),
+            initial_state: Some(WindowState::Minimized),
+            ..Default::default()
+        })]);
+        let resolved = set.resolve(&app, &title);
+        let report = set.apply_to_window(&mut wm, id, &resolved, None);
+        assert!(!report.refused && !report.state_failed, "{report:?}");
+        wm.set_state(id, WindowState::Normal).unwrap();
+        assert_eq!(wm.window(id).unwrap().rect, Geo::new(50, 60, 400, 300));
+    }
+
+    #[test]
+    fn wm_depth_apply_ambiguous_source_monitor_refuses_whole() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        let (app, title, mon) = {
+            let w = wm.window(id).unwrap();
+            (w.app.clone(), w.title.clone(), w.monitor)
+        };
+        let dup = wm.monitors.iter().find(|m| m.id == mon).unwrap().clone();
+        wm.monitors.push(dup);
+        let before_sticky = wm.window(id).unwrap().sticky;
+        let set = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
+            sticky: Some(!before_sticky),
+            snap: Some(SnapZone::LeftHalf),
+            ..Default::default()
+        })]);
+        let resolved = set.resolve(&app, &title);
+        let report = set.apply_to_window(&mut wm, id, &resolved, None);
+        // Refused whole: the sticky field must not have
+        // mutated before the snap discovered the ambiguity.
+        assert!(report.refused, "{report:?}");
+        assert_eq!(wm.window(id).unwrap().sticky, before_sticky);
     }
 }
