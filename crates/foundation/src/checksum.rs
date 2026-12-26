@@ -19,14 +19,27 @@ pub fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
+/// Adler-32 (RFC 1950) as used by zlib/PNG.
+pub fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65521;
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + byte as u32) % MOD;
+        b = (b + a) % MOD;
+    }
+    (b << 16) | a
+}
+
 #[cfg(test)]
 mod tests {
-    use super::crc32;
+    use super::{adler32, crc32};
 
     #[test]
     fn known_vectors() {
         assert_eq!(crc32(b""), 0);
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
         assert_eq!(crc32(b"The quick brown fox jumps over the lazy dog"), 0x414f_a339);
+        assert_eq!(adler32(b""), 1);
+        assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
     }
 }
