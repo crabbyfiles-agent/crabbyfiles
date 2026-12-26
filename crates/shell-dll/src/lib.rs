@@ -1175,6 +1175,11 @@ struct Vp8lPrefix {
     /// header charges its exact tile instead.
     charge_units: u64,
     meta_tile: Option<u64>,
+    /// Color-cache bits when the prefix parsed far enough
+    /// to read them exactly (meta header reached); `None`
+    /// when a transform subimage hides them, in which
+    /// case the meta-group charge assumes the maximum.
+    cache_bits: Option<u32>,
 }
 
 /// Long run of the subtract-green entry pattern in
@@ -1232,9 +1237,16 @@ fn periodic_transform_flood(stream: &[u8], from: usize) -> bool {
     for period in 12..=160usize {
         let word_shift = period / 64;
         let bit_shift = (period % 64) as u32;
+        // Current suffix run of matched bits, and whether
+        // the original bits *inside that run* contain a
+        // one / a zero. Only run bits may be counted: a
+        // boundary word holding e.g. 0xFF before a long
+        // zero run must not make the constant zero run
+        // look non-constant (0xFF + 4095 zero bytes is
+        // flat entropy, not a transform flood).
         let mut run = 0usize;
-        let mut run_or = 0u64;
-        let mut run_and = u64::MAX;
+        let mut run_has_one = false;
+        let mut run_has_zero = false;
         for i in word_shift..words.len() {
             let shifted = if bit_shift == 0 {
                 words[i - word_shift]
@@ -1254,36 +1266,42 @@ fn periodic_transform_flood(stream: &[u8], from: usize) -> bool {
             }
             if matched == u64::MAX {
                 run += 64;
-                run_or |= words[i];
-                run_and &= words[i];
-                if run >= 1024 && run_or != 0 && run_and != u64::MAX {
+                run_has_one |= words[i] != 0;
+                run_has_zero |= words[i] != u64::MAX;
+                if run >= 1024 && run_has_one && run_has_zero {
                     return true;
                 }
                 continue;
             }
-            // Partial word: longest run may span the tail
-            // of the previous run plus leading ones here,
-            // or sit entirely inside this word.
+            // Partial word: the run may span the previous
+            // suffix plus the leading matched bits here.
+            // Only those leading bits of this word join
+            // the run, so mask before judging constancy.
             let leading = matched.trailing_ones() as usize;
-            if run + leading >= 1024 && run_or != 0 && run_and != u64::MAX {
-                return true;
+            if leading > 0 && run + leading >= 1024 {
+                let mask = if leading >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << leading) - 1
+                };
+                let bits = words[i] & mask;
+                if (run_has_one || bits != 0) && (run_has_zero || bits != mask) {
+                    return true;
+                }
             }
-            let mut inner = 0usize;
-            let mut m = matched;
-            while m != 0 {
-                m &= m << 1;
-                inner += 1;
-            }
-            if inner >= 1024 {
-                // Non-constant unless the whole word is
-                // constant, which a 1024-bit inner run in a
-                // single word cannot be (word is 64 bits).
-                return true;
-            }
+            // New suffix run: the trailing matched bits,
+            // judged on those bits alone.
             let trailing = matched.leading_ones() as usize;
             run = trailing;
-            run_or = if trailing > 0 { words[i] } else { 0 };
-            run_and = if trailing > 0 { words[i] } else { u64::MAX };
+            if trailing > 0 {
+                let mask = u64::MAX << (64 - trailing);
+                let bits = words[i] & mask;
+                run_has_one = bits != 0;
+                run_has_zero = bits != mask;
+            } else {
+                run_has_one = false;
+                run_has_zero = false;
+            }
         }
     }
     false
@@ -1294,6 +1312,7 @@ fn vp8l_prefix(stream: &[u8], headerless: bool) -> Vp8lPrefix {
         subtract_repeat: false,
         charge_units: 0,
         meta_tile: None,
+        cache_bits: None,
     };
     let mut bit_pos = if headerless { 0 } else { 40 };
     let mut read = |n: u32| -> Option<u32> {
@@ -1342,20 +1361,23 @@ fn vp8l_prefix(stream: &[u8], headerless: bool) -> Vp8lPrefix {
             },
         }
     }
-    // Cache-bits header, then meta-prefix presence.
-    match read(1) {
-        Some(1) => {
-            if read(4).is_none() {
-                return none;
-            }
-        }
-        Some(_) => {}
+    // Cache-bits header, then meta-prefix presence. The
+    // cache size widens the green alphabet of every meta
+    // Huffman group, so keep its exact value for the
+    // group charge below.
+    let cache_bits = match read(1) {
+        Some(1) => match read(4) {
+            Some(bits) => bits,
+            None => return none,
+        },
+        Some(_) => 0,
         None => return none,
-    }
+    };
     match read(1) {
         Some(1) => match read(3) {
             Some(bits) => Vp8lPrefix {
                 meta_tile: Some(1u64 << (bits + 2)),
+                cache_bits: Some(cache_bits),
                 ..none
             },
             None => none,
@@ -1428,6 +1450,7 @@ struct AlphInfo {
     header: u8,
     charge_units: u64,
     meta_tile: Option<u64>,
+    cache_bits: Option<u32>,
     over_budget: bool,
 }
 
@@ -1439,6 +1462,7 @@ fn alph_info(payload: &[u8]) -> Option<AlphInfo> {
             header,
             charge_units: prefix.charge_units,
             meta_tile: prefix.meta_tile,
+            cache_bits: prefix.cache_bits,
             over_budget: prefix.subtract_repeat,
         })
     } else {
@@ -1446,9 +1470,40 @@ fn alph_info(payload: &[u8]) -> Option<AlphInfo> {
             header,
             charge_units: 0,
             meta_tile: None,
+            cache_bits: None,
             over_budget: false,
         })
     }
+}
+
+/// Worst-case retained bytes for VP8L meta-prefix Huffman
+/// groups. The meta image's largest code selects the
+/// group count, so one meta pixel can demand all 65,536
+/// groups; the decoder retains every group (5 Huffman
+/// tables each) for the whole entropy decode. Per group
+/// the symbol vectors hold the full alphabets -- green
+/// 280 + color-cache (up to 2^11), red/blue/alpha 256
+/// each, distance 40, at 2 bytes per symbol: 392 MiB of
+/// symbols alone at cache_bits 11 (136 MiB with no
+/// cache), beside ~20 MiB of group structs (5 x 64 B),
+/// the Vec growth transient (half the final struct
+/// array), and per-allocation overhead for 5 allocations
+/// per group. A flat 32 MiB allowance classified that
+/// peak as light; charge the true worst case instead,
+/// so such streams decode exclusively (heavy) or refuse
+/// against the peak ceiling. `cache_bits` is exact when
+/// the prefix parse reached the meta header; behind a
+/// transform it is unknown and the maximum is assumed.
+fn meta_huffman_group_charge(cache_bits: Option<u32>) -> u64 {
+    const GROUPS: u64 = 65_536;
+    let cache_size = match cache_bits {
+        Some(0) => 0,
+        Some(bits) => 1u64 << bits.min(11),
+        None => 1u64 << 11,
+    };
+    let symbols_per_group = (280 + cache_size + 256 * 3 + 40) * 2;
+    let structs = GROUPS * 5 * 64;
+    GROUPS * symbols_per_group + structs + structs / 2 + GROUPS * 5 * 32
 }
 
 /// Peak bytes for one decoded WebP image chunk plus its
@@ -1503,14 +1558,13 @@ fn webp_image_peak_bytes(
             None => subimage(4)?.checked_mul(prefix.charge_units)?,
         };
         peak = peak.checked_add(extra)?;
-        // Meta-prefix Huffman groups: up to 65,536 groups x
-        // 5 retained tables (~20 MiB of structs plus symbol
-        // allocations) whenever a meta subimage is present
-        // or may hide behind a transform. Charge a fixed
-        // worst-case allowance so the light/heavy gate
-        // classification stays honest.
+        // Meta-prefix Huffman groups whenever a meta
+        // subimage is present or may hide behind a
+        // transform: charge the true retained worst case
+        // (see meta_huffman_group_charge), not a flat
+        // allowance the real peak dwarfs.
         if prefix.meta_tile.is_some() || prefix.charge_units > 0 {
-            peak = peak.checked_add(32 * 1024 * 1024)?;
+            peak = peak.checked_add(meta_huffman_group_charge(prefix.cache_bits))?;
         }
     }
     if let Some(alph) = alph {
@@ -1526,7 +1580,7 @@ fn webp_image_peak_bytes(
                     None => subimage(4)?.checked_mul(alph.charge_units)?,
                 };
                 let groups = if alph.meta_tile.is_some() || alph.charge_units > 0 {
-                    32 * 1024 * 1024
+                    meta_huffman_group_charge(alph.cache_bits)
                 } else {
                     0
                 };
@@ -2411,6 +2465,26 @@ fn ensure_decoder_registered() {
     windows_com::set_thumbnail_decoder(decode_thumbnail);
 }
 
+/// `DllGetClassObject` out-parameter postcondition, as a
+/// decision: `Some(hr)` is the final answer, `None` means
+/// a factory was produced with `S_OK` and the call may
+/// proceed. A null factory is failure whatever the
+/// platform claimed -- `S_OK` (or any other SUCCEEDED
+/// code such as `S_FALSE`) with a null `*out` is a
+/// false-ready factory Explorer would dereference, so it
+/// normalizes to `E_FAIL`; a genuine failure code passes
+/// through. A produced object under a non-`S_OK` code is
+/// likewise failure (the caller Releases it first).
+fn class_object_result(hr: HResult, produced_null: bool) -> Option<HResult> {
+    if produced_null {
+        Some(if hr < 0 { hr } else { windows_com::E_FAIL })
+    } else if hr != windows_com::S_OK {
+        Some(if hr < 0 { hr } else { windows_com::E_FAIL })
+    } else {
+        None
+    }
+}
+
 /// Standard COM entry point: Explorer asks for the class
 /// factory for our thumbnail-provider / preview-handler CLSID.
 /// The decoder is registered first so both handlers can decode.
@@ -2475,16 +2549,16 @@ pub unsafe extern "system" fn DllGetClassObject(
     // a non-null `*out` is a COM object per the platform
     // contract, released through its IUnknown vtable.
     let produced = unsafe { *out };
-    if hr != windows_com::S_OK && produced.is_null() {
-        // S_FALSE is a SUCCEEDED code: passing it through
-        // with a null factory is the false-ready outcome
+    if produced.is_null() {
+        // Null factory: failure whatever was claimed.
+        // S_OK/S_FALSE here is the false-ready outcome
         // this postcondition exists to prevent.
-        return if hr < 0 { hr } else { windows_com::E_FAIL };
+        return class_object_result(hr, true).unwrap_or(windows_com::E_FAIL);
     }
     // Only S_OK is success here: a positive non-S_OK code
     // (S_FALSE) with a produced object is a false-ready
     // factory, released and reported as failure below.
-    if hr != windows_com::S_OK && !produced.is_null() {
+    if hr != windows_com::S_OK {
         // Release under the panic guard with the vtable
         // pointer validated: this cleanup runs precisely
         // when the platform may have panicked mid-construction,
@@ -2504,7 +2578,7 @@ pub unsafe extern "system" fn DllGetClassObject(
             }
         });
         unsafe { *out = std::ptr::null_mut() };
-        return if hr < 0 { hr } else { windows_com::E_FAIL };
+        return class_object_result(hr, false).unwrap_or(windows_com::E_FAIL);
     }
     if cfg!(windows) && hr == windows_com::S_OK && requested == windows_com::CLSID_PREVIEW {
         // The preview window class points into this DLL for
@@ -3678,18 +3752,20 @@ mod shelldll6_tests {
             header: 1,
             charge_units: 0,
             meta_tile: Some(4),
+            cache_bits: Some(0),
             over_budget: false,
         };
         let (peak, raster) = webp_image_peak_bytes(b"VP8 ", &payload, Some(alph)).unwrap();
         let pixels = 16383u64;
         assert_eq!(raster, pixels * 4);
         // raster + VP8 planes/macroblocks + ALPH 8 B/px +
-        // exact subimage allowance.
+        // exact subimage allowance + meta-group worst case
+        // at cache_bits 0 (176 MiB).
         let mb_rows = 16383u64.div_ceil(16);
         let planes = 16 * (mb_rows * 16) + 2 * 8 * (mb_rows * 8) + mb_rows * 32;
         assert_eq!(
             peak,
-            raster + planes + pixels * 8 + 16384 + 32 * 1024 * 1024
+            raster + planes + pixels * 8 + 16384 + 176 * 1024 * 1024
         );
     }
 
@@ -4189,8 +4265,80 @@ mod shelldll8_tests {
         // Constant runs (flat-image entropy) are exempt.
         assert!(!periodic_transform_flood(&vec![0u8; 4096], 0));
         assert!(!periodic_transform_flood(&vec![0xFFu8; 4096], 0));
+        // Run boundaries: a non-constant boundary word
+        // must not poison the constant run beside it
+        // (period 12 over 0xFF + 4095 zero bytes matched
+        // as a long zero run whose first word held ones).
+        let mut boundary = vec![0xFFu8];
+        boundary.resize(4096, 0);
+        assert!(!periodic_transform_flood(&boundary, 0));
+        let mut boundary = vec![0u8; 4095];
+        boundary.push(0xFF);
+        assert!(!periodic_transform_flood(&boundary, 0));
+        let mut boundary = vec![0xFFu8; 2048];
+        boundary.push(0);
+        boundary.resize(4097, 0xFF);
+        assert!(!periodic_transform_flood(&boundary, 0));
+        // A real flood after a constant prefix still
+        // refuses: the boundary fix must not exempt it.
+        let mut prefixed = vec![0u8; 512];
+        prefixed.extend_from_slice(&stream);
+        assert!(periodic_transform_flood(&prefixed, 0));
         // Short streams defer.
         assert!(!periodic_transform_flood(&stream[..64], 0));
+    }
+
+    #[test]
+    fn class_object_s_ok_null_factory_is_failure() {
+        // S_OK with a null factory is false-ready: it must
+        // normalize to E_FAIL, like S_FALSE/null. Genuine
+        // failures pass through; only S_OK + produced
+        // proceeds.
+        assert_eq!(
+            class_object_result(windows_com::S_OK, true),
+            Some(windows_com::E_FAIL)
+        );
+        assert_eq!(
+            class_object_result(windows_com::S_FALSE, true),
+            Some(windows_com::E_FAIL)
+        );
+        assert_eq!(
+            class_object_result(windows_com::E_FAIL, true),
+            Some(windows_com::E_FAIL)
+        );
+        assert_eq!(
+            class_object_result(windows_com::S_FALSE, false),
+            Some(windows_com::E_FAIL)
+        );
+        assert_eq!(class_object_result(windows_com::S_OK, false), None);
+    }
+
+    #[test]
+    fn vp8l_meta_huffman_groups_charged_true_worst_case() {
+        // 16x16 VP8L, no transform, cache_bits 11, meta
+        // tile 4: 65,536 groups x full alphabets retain
+        // 432 MiB, so the peak is heavy, never light.
+        let payload = |prefix: u8| {
+            let mut payload = vec![0x2f];
+            let bits = 15u32 | (15 << 14);
+            payload.extend_from_slice(&bits.to_le_bytes());
+            payload.extend_from_slice(&[prefix, 0]);
+            payload
+        };
+        let (peak, _) = webp_image_peak_bytes(b"VP8L", &payload(0x76), None).unwrap();
+        assert_eq!(peak, 256 * 8 + 64 + 432 * 1024 * 1024);
+        assert!(peak > HEAVY_DECODE_BYTES);
+        // No color cache: exact cache_bits 0 charge is
+        // 176 MiB (136 MiB of symbols alone).
+        let (peak, _) = webp_image_peak_bytes(b"VP8L", &payload(0x04), None).unwrap();
+        assert_eq!(peak, 256 * 8 + 64 + 176 * 1024 * 1024);
+        // Meta hidden behind a predictor transform: cache
+        // size unknown, so the maximum charge applies.
+        let (peak, _) = webp_image_peak_bytes(b"VP8L", &payload(0x01), None).unwrap();
+        assert_eq!(peak, 256 * 8 + 128 + 432 * 1024 * 1024);
+        assert!(peak > HEAVY_DECODE_BYTES);
+        assert_eq!(meta_huffman_group_charge(None), 432 * 1024 * 1024);
+        assert_eq!(meta_huffman_group_charge(Some(0)), 176 * 1024 * 1024);
     }
 
     #[test]

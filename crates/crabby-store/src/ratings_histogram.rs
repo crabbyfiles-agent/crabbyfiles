@@ -53,10 +53,7 @@ fn inum(t: &str, w: &str) -> Result<i64, String> {
         .ok_or_else(|| format!("{w} wants a canonical whole number, got {t:?}"))
 }
 fn esc(t: &str) -> String {
-    t.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(t)
 }
 fn unesc(t: &str) -> Result<String, String> {
     crate::unesc_canonical(t, false)

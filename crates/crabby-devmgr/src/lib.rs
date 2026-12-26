@@ -162,7 +162,7 @@ impl Status {
 
 // ---------- device ----------
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Device {
     /// Stable id, e.g. `pci:0000:00:03.0`, `net:eth0`, `cpu:0`.
     pub id: String,
@@ -297,6 +297,50 @@ impl Device {
     }
 }
 
+/// Manual `Debug`: derived would print the raw id (win instance
+/// serial), sensitive property values, and every field quoting
+/// them. Every string is sanitized, capped and run through the
+/// device redactor; sensitive property values are masked whole
+/// and the property list is bounded.
+impl std::fmt::Debug for Device {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redactor = device_redactor(self);
+        let clean = |v: &str| redactor.redact(&sanitize_untrusted(v, 256));
+        let opt = |v: &Option<String>| v.as_deref().map(&clean);
+        let properties: Vec<(String, String)> = self
+            .properties
+            .iter()
+            .take(64)
+            .map(|(k, v)| {
+                (
+                    clean(k),
+                    if is_sensitive_property(k) {
+                        "[redacted]".to_string()
+                    } else {
+                        clean(v)
+                    },
+                )
+            })
+            .collect();
+        f.debug_struct("Device")
+            .field(
+                "id",
+                &redactor.redact_id(&sanitize_untrusted(&self.id, 256)),
+            )
+            .field("name", &clean(&self.name))
+            .field("category", &self.category)
+            .field("status", &self.status)
+            .field("manufacturer", &opt(&self.manufacturer))
+            .field("driver", &opt(&self.driver))
+            .field("bus", &clean(&self.bus))
+            .field("location", &clean(&self.location))
+            .field("sysfs_path", &opt(&self.sysfs_path))
+            .field("properties", &properties)
+            .field("properties_len", &self.properties.len())
+            .finish()
+    }
+}
+
 /// Redact a display/export/search field for one device: the
 /// `win:` instance serial AND every sensitive-property value
 /// (serial/MAC/UUID/...) the record carries, wherever the field
@@ -365,11 +409,30 @@ pub(crate) fn redact_bare_text(text: &str) -> String {
     crate::inventory::redact_secret_shapes(text)
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct DeviceFilter {
     pub category: Option<Category>,
     pub status: Option<Status>,
     pub query: String,
+}
+
+/// Manual `Debug`: the query is user text that may itself be a
+/// serial/secret being searched for; never echo it.
+impl std::fmt::Debug for DeviceFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceFilter")
+            .field("category", &self.category)
+            .field("status", &self.status)
+            .field(
+                "query",
+                &if self.query.is_empty() {
+                    String::new()
+                } else {
+                    "[redacted]".to_string()
+                },
+            )
+            .finish()
+    }
 }
 
 impl DeviceFilter {
@@ -770,17 +833,29 @@ fn list_sorted(dir: &Path) -> Vec<String> {
     names
 }
 
-fn driver_of(device_dir: &Path) -> Option<String> {
-    let target = std::fs::read_link(device_dir.join("driver")).ok()?;
+fn driver_of(sys: &Path, device_dir: &Path) -> Option<String> {
+    // Canonical containment, like read_trim: the `driver` symlink
+    // must resolve inside the enumeration root's drivers tree. A
+    // link escaping the root (fixture/hostile tree, swapped node)
+    // is not evidence a driver is bound, and its basename must
+    // not be reused as a module path by driver_version.
+    let root = std::fs::canonicalize(sys).ok()?;
+    let target = std::fs::canonicalize(device_dir.join("driver")).ok()?;
+    if !target.starts_with(&root) || !target.is_dir() {
+        return None;
+    }
     // A driver symlink must point into a drivers tree; any other
-    // target basename is not evidence a driver is bound.
+    // target basename is not evidence a driver is bound. Judged
+    // on the canonical path, so `drivers/../../elsewhere`
+    // spellings cannot fake the component.
     if !target.components().any(|c| c.as_os_str() == "drivers") {
         return None;
     }
     // Refuse non-UTF8 / sanitize-changing names: a lossy name
     // reused as a module path attributes another module's version.
     let name = target.file_name()?.to_str()?;
-    (!name.is_empty() && sanitize_untrusted(name, 257) == name).then(|| name.to_string())
+    (!name.is_empty() && name != "." && name != ".." && sanitize_untrusted(name, 257) == name)
+        .then(|| name.to_string())
 }
 
 fn driver_version(sys: &Path, driver: &Option<String>) -> Option<String> {
@@ -868,7 +943,7 @@ fn enumerate_bluetooth(sys: &Path, out: &mut Vec<Device>) {
         }
         let dir = base.join(&name);
         let address = read_trim(sys, &dir.join("address"));
-        let driver = driver_of(&dir);
+        let driver = driver_of(sys, &dir);
         out.push(Device {
             id: format!("bluetooth:{name}"),
             name: format!("Bluetooth adapter {name}"),
@@ -955,7 +1030,7 @@ fn enumerate_pci(sys: &Path, out: &mut Vec<Device>) {
             (Some(vn), _, _) => format!("{vn} {desc}"),
             (None, _, _) => desc.to_string(),
         };
-        let driver = driver_of(&dir);
+        let driver = driver_of(sys, &dir);
         let enabled = read_trim(sys, &dir.join("enable"));
         // Host bridges etc. report enable=0 with no driver bound; that
         // is "no driver", not a user-disabled device. An incomplete
@@ -1050,7 +1125,7 @@ fn enumerate_usb(sys: &Path, out: &mut Vec<Device>) {
             category: Category::Usb,
             status,
             manufacturer,
-            driver: driver_of(&dir),
+            driver: driver_of(sys, &dir),
             bus: "usb".into(),
             location: format!("USB {name}"),
             sysfs_path: Some(dir.to_string_lossy().into_owned()),
@@ -1074,7 +1149,7 @@ fn enumerate_net(sys: &Path, out: &mut Vec<Device>) {
         let dir = base.join(&name);
         let operstate = read_trim(sys, &dir.join("operstate"));
         let speed = read_trim(sys, &dir.join("speed")).filter(|s| s != "-1");
-        let driver = driver_of(&dir.join("device"));
+        let driver = driver_of(sys, &dir.join("device"));
         out.push(Device {
             id: format!("net:{name}"),
             name: format!("Network interface {name}"),
@@ -1132,7 +1207,7 @@ fn enumerate_block(sys: &Path, out: &mut Vec<Device>) {
             Some("1") => "Rotational disk",
             _ => "Disk drive",
         };
-        let driver = driver_of(&dir.join("device"));
+        let driver = driver_of(sys, &dir.join("device"));
         let display = match (&vendor, &model) {
             (Some(v), Some(m)) => format!("{v} {m}"),
             (None, Some(m)) => m.clone(),
@@ -1185,7 +1260,7 @@ fn enumerate_input(sys: &Path, out: &mut Vec<Device>) {
             category: Category::Input,
             status: Status::Working,
             manufacturer: None,
-            driver: driver_of(&dev),
+            driver: driver_of(sys, &dev),
             bus: "input".into(),
             location: format!("/dev/input/{name}"),
             sysfs_path: Some(dir.to_string_lossy().into_owned()),
@@ -1236,7 +1311,7 @@ fn enumerate_drm(sys: &Path, out: &mut Vec<Device>) {
     }
     for name in cards {
         let dir = base.join(name);
-        let driver = driver_of(&dir.join("device"));
+        let driver = driver_of(sys, &dir.join("device"));
         let connectors = connectors_by_card.get(name.as_str());
         out.push(Device {
             id: format!("drm:{name}"),
@@ -1301,7 +1376,7 @@ fn enumerate_sound(sys: &Path, proc_: &Path, out: &mut Vec<Device>) {
             category: Category::Audio,
             status: Status::Working,
             manufacturer: None,
-            driver: driver_of(&dir.join("device")),
+            driver: driver_of(sys, &dir.join("device")),
             bus: "sound".into(),
             location: format!("ALSA {name}"),
             sysfs_path: Some(dir.to_string_lossy().into_owned()),
@@ -1615,15 +1690,29 @@ pub struct AuditEntry {
 impl AuditEntry {
     /// Project onto the shared audit shape for suite-wide trails.
     pub fn to_shared(&self, at_unix: i64) -> crabby_agent_types::AuditEntry {
+        // Defense in depth: entries recorded through
+        // DeviceManager are already redacted, but AuditEntry's
+        // fields are public, so a hand-built entry must not carry
+        // a raw win serial / secret shape into the shared trail.
+        let raw_id = self.device_id.as_deref().unwrap_or("");
+        let redact = |v: &str| {
+            cap_audit_field(&redact_bare_text(&crate::inventory::redact_win_field(
+                raw_id, v,
+            )))
+        };
         let (ok, detail) = match &self.result {
-            Ok(m) => (true, m.clone()),
-            Err(m) => (false, m.clone()),
+            Ok(m) => (true, redact(m)),
+            Err(m) => (false, redact(m)),
         };
         let mut entry =
             crabby_agent_types::AuditEntry::new(at_unix, self.action.label(), detail, ok, "");
         entry.seq = self.seq;
-        entry.actor = self.actor.clone();
-        entry.target = self.device_id.clone().unwrap_or_default();
+        entry.actor = redact(&self.actor);
+        entry.target = self
+            .device_id
+            .as_deref()
+            .map(|id| cap_audit_field(&redact_bare_id(id)))
+            .unwrap_or_default();
         entry
     }
 }
@@ -2073,8 +2162,12 @@ impl DeviceManager {
                     (_, e) => e,
                 }
             });
+        // Actor pre-redacted against the full record too: an
+        // actor string quoting the device serial/MAC must not
+        // land in the trail beside the redacted name/result.
+        let actor_owned = device.map(|d| redact_device_field(d, actor));
         self.record_attempt(
-            actor,
+            actor_owned.as_deref().unwrap_or(actor),
             permission,
             action,
             device.map(|d| d.id.as_str()),
@@ -2099,7 +2192,10 @@ impl DeviceManager {
         self.seq += 1;
         self.audit.push(AuditEntry {
             seq: self.seq,
-            actor: cap_audit_field(actor),
+            actor: cap_audit_field(&redact_bare_text(&crate::inventory::redact_win_field(
+                device_id.unwrap_or(""),
+                actor,
+            ))),
             permission,
             action,
             device_id: device_id.map(|id| cap_audit_field(&redact_bare_id(id))),
@@ -2602,6 +2698,22 @@ pub fn is_sensitive_property(key: &str) -> bool {
         "disksignature",
         "fingerprint",
         "thumbprint",
+        "hardwareaddress",
+        "adapteraddress",
+        "networkaddress",
+        "linkaddress",
+        "bdaddr",
+        "productkey",
+        "licensekey",
+        "activationkey",
+        "accesskey",
+        "encryptionkey",
+        "masterkey",
+        // pin/psk/otp anywhere in the key (`device_pin`,
+        // `PIN code`, `otpCode`), not only as the exact key.
+        "pin",
+        "psk",
+        "otp",
     ];
     let mut norm = String::new(); // capped; exact-match forms only
     let mut flat_tail = String::new();
@@ -3080,7 +3192,6 @@ pub fn read_contained_text(
 
 /// Output of a bounded subprocess run.
 #[allow(dead_code)]
-#[derive(Debug)]
 pub(crate) struct BoundedOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -3090,6 +3201,21 @@ pub(crate) struct BoundedOutput {
     /// Capture was lost entirely (pipe held past grace), as
     /// opposed to capped truncation of a complete drain.
     pub capture_lost: bool,
+}
+
+/// Manual `Debug`: subprocess output can carry serials/secrets
+/// (e.g. a profiler dump); show lengths and outcome only.
+impl std::fmt::Debug for BoundedOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundedOutput")
+            .field("stdout_len", &self.stdout.len())
+            .field("stderr_len", &self.stderr.len())
+            .field("status", &self.status)
+            .field("timed_out", &self.timed_out)
+            .field("truncated", &self.truncated)
+            .field("capture_lost", &self.capture_lost)
+            .finish()
+    }
 }
 
 #[allow(dead_code)]
@@ -3333,7 +3459,7 @@ mod chunk3_args_tests {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Args {
     pub theme: Option<ThemeChoice>,
     pub render: Option<String>,
@@ -3345,6 +3471,42 @@ pub struct Args {
     pub locale: Option<Locale>,
     pub problems_only: bool,
     pub export: Option<String>,
+}
+
+/// Manual `Debug`: `render` is a filesystem path and `search`
+/// is user query text (possibly a serial being searched for);
+/// neither is echoed. Presence is still visible.
+impl std::fmt::Debug for Args {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Args")
+            .field("theme", &self.theme)
+            .field(
+                "render",
+                &self.render.as_ref().map(|_| "[redacted]".to_string()),
+            )
+            .field("once", &self.once)
+            .field("json", &self.json)
+            .field(
+                "search",
+                &if self.search.is_empty() {
+                    String::new()
+                } else {
+                    "[redacted]".to_string()
+                },
+            )
+            .field("category", &self.category)
+            .field("help", &self.help)
+            .field("locale", &self.locale)
+            .field("problems_only", &self.problems_only)
+            .field(
+                "export",
+                &self
+                    .export
+                    .as_deref()
+                    .map(|v| redact_bare_text(&sanitize_untrusted(v, 64))),
+            )
+            .finish()
+    }
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -5270,6 +5432,193 @@ mod depth_audit_tests {
         );
         assert!(read_contained_text(&base.join("root"), &base.join("root/escape"), 1024).is_none());
         assert!(read_contained_text(&base.join("root"), &base.join("root/alias"), 1024).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod reapply_tests {
+    use super::*;
+
+    fn dev() -> Device {
+        Device {
+            id: "win:USB\\VID_1\\SECRET123".into(),
+            name: "Hub SECRET123".into(),
+            category: Category::Usb,
+            status: Status::Working,
+            manufacturer: Some("SECRET123 corp".into()),
+            driver: Some("drv".into()),
+            bus: "usb".into(),
+            location: "port SECRET123".into(),
+            sysfs_path: Some("/sys/SECRET123".into()),
+            properties: vec![
+                ("Serial".into(), "SECRET123".into()),
+                ("MAC address".into(), "AA:BB:CC:DD:EE:FF".into()),
+                ("Notes".into(), "password=hunter2secret".into()),
+            ],
+        }
+    }
+
+    #[test]
+    fn debug_impls_are_redacted() {
+        let dbg = format!("{:?}", dev());
+        assert!(!dbg.contains("SECRET123"), "{dbg}");
+        assert!(!dbg.contains("AA:BB"), "{dbg}");
+        assert!(!dbg.contains("hunter2secret"), "{dbg}");
+        assert!(dbg.contains("Hub"), "{dbg}");
+
+        let args = Args {
+            render: Some("/home/someone/SECRET123.png".into()),
+            search: "SECRET123".into(),
+            ..Args::default()
+        };
+        let dbg = format!("{args:?}");
+        assert!(!dbg.contains("SECRET123"), "{dbg}");
+        assert!(!dbg.contains("someone"), "{dbg}");
+
+        let filter = DeviceFilter {
+            category: Some(Category::Usb),
+            status: None,
+            query: "SECRET123".into(),
+        };
+        let dbg = format!("{filter:?}");
+        assert!(!dbg.contains("SECRET123"), "{dbg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_output_debug_shows_lengths_only() {
+        let out = BoundedOutput {
+            stdout: b"SECRET123 stdout".to_vec(),
+            stderr: b"hunter2secret stderr".to_vec(),
+            status: std::process::Command::new("true").status().unwrap(),
+            timed_out: false,
+            truncated: false,
+            capture_lost: false,
+        };
+        let dbg = format!("{out:?}");
+        assert!(!dbg.contains("SECRET123"), "{dbg}");
+        assert!(!dbg.contains("hunter2secret"), "{dbg}");
+        assert!(dbg.contains("stdout_len"), "{dbg}");
+    }
+
+    struct Fake;
+    impl ActionExecutor for Fake {
+        fn execute(&mut self, _d: Option<&Device>, a: Action) -> Result<String, ActionError> {
+            Ok(format!("did {}", a.label()))
+        }
+    }
+
+    #[test]
+    fn audit_actor_redacted_and_to_shared_defends() {
+        let mut d = dev();
+        d.id = "usb:1-1".into();
+        d.status = Status::Disabled;
+        let mut mgr = DeviceManager::with_devices(vec![d], Box::new(Fake));
+        // Actor quoting the serial and carrying an assignment.
+        mgr.perform_action(
+            "agent SECRET123 password=hunter2secret",
+            Permission::Operator,
+            Some("usb:1-1"),
+            Action::Enable,
+            true,
+        )
+        .unwrap();
+        let entry = mgr.audit_log().last().unwrap();
+        assert!(!entry.actor.contains("SECRET123"), "{}", entry.actor);
+        assert!(!entry.actor.contains("hunter2secret"), "{}", entry.actor);
+
+        // Hand-built entry: to_shared must not carry raw values.
+        let raw = AuditEntry {
+            seq: 7,
+            actor: "agent SECRET123 password=hunter2secret".into(),
+            permission: Permission::Operator,
+            action: Action::Disable,
+            device_id: Some("win:USB\\VID_1\\SECRET123".into()),
+            device_name: Some("Hub SECRET123".into()),
+            result: Err("failed for SECRET123 token=tokvalue1".into()),
+        };
+        let shared = raw.to_shared(1_700_000_000);
+        for field in [&shared.actor, &shared.target, &shared.detail] {
+            assert!(!field.contains("SECRET123"), "{field}");
+            assert!(!field.contains("hunter2secret"), "{field}");
+            assert!(!field.contains("tokvalue1"), "{field}");
+        }
+        assert_eq!(shared.seq, 7);
+        assert!(!shared.ok);
+    }
+
+    #[test]
+    fn sensitive_key_families() {
+        for key in [
+            "Hardware address",
+            "Adapter address",
+            "Network address",
+            "Link address",
+            "bdaddr",
+            "BDADDR",
+            "Product key",
+            "License key",
+            "Activation key",
+            "Access key",
+            "Encryption key",
+            "Master key",
+            "device_pin",
+            "PIN code",
+            "pinCode",
+            "Wi-Fi PSK",
+            "psk_value",
+            "OTP code",
+            "otp_code",
+            "user_otp",
+        ] {
+            assert!(is_sensitive_property(key), "{key}");
+        }
+        for key in [
+            "PCI address",
+            "Link state",
+            "Product name",
+            "License type",
+            "Access level",
+            "Encryption type",
+            "Master volume",
+            "Adapter name",
+            "Network name",
+            "Hardware ID version",
+        ] {
+            // Hardware ID is sensitive via hardwareid; skip it here.
+            if key != "Hardware ID version" {
+                assert!(!is_sensitive_property(key), "{key}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn driver_of_requires_containment_in_sys_root() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-devmgr-driverof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sys = base.join("sys");
+        let devdir = sys.join("bus/pci/devices/0000:00:01.0");
+        let inside = sys.join("bus/pci/drivers/gooddrv");
+        let outside = base.join("outside/drivers/evildrv");
+        std::fs::create_dir_all(&devdir).unwrap();
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        // Escaping the root: refused even with a drivers component.
+        std::os::unix::fs::symlink(&outside, devdir.join("driver")).unwrap();
+        assert_eq!(driver_of(&sys, &devdir), None);
+        std::fs::remove_file(devdir.join("driver")).unwrap();
+        // Relative link inside the root: accepted.
+        std::os::unix::fs::symlink("../../drivers/gooddrv", devdir.join("driver")).unwrap();
+        assert_eq!(driver_of(&sys, &devdir).as_deref(), Some("gooddrv"));
+        // Inside the root but not a drivers tree: refused.
+        std::fs::remove_file(devdir.join("driver")).unwrap();
+        let not_driver = sys.join("bus/pci/devices/other");
+        std::fs::create_dir_all(&not_driver).unwrap();
+        std::os::unix::fs::symlink(&not_driver, devdir.join("driver")).unwrap();
+        assert_eq!(driver_of(&sys, &devdir), None);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
