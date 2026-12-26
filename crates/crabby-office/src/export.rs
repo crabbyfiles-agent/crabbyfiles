@@ -1468,16 +1468,18 @@ fn dv_date_operand(text: &str) -> String {
             parts[1].parse::<u32>(),
             parts[2].parse::<u32>(),
         ) {
-            // Days from civil (Howard Hinnant's algorithm),
-            // then offset to the Excel 1900 system (serial 1 =
-            // 1900-01-01, with the fictitious 1900-02-29).
-            let yy = if m <= 2 { y - 1 } else { y };
-            let era = yy.div_euclid(400);
-            let yoe = yy.rem_euclid(400);
-            let mp = ((m + 9) % 12) as i64;
-            let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
-            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-            let days = era * 146_097 + doe - 719_468; // since 1970-01-01
+            // Days from civil, then offset to the Excel 1900
+            // system (serial 1 = 1900-01-01, with the fictitious
+            // 1900-02-29). Preserve the legacy out-of-range month
+            // mapping (`mp = (m + 9) % 12`, year shifted only for
+            // `m <= 2`) while delegating the arithmetic: pick the
+            // canonical month with the same `mp`, and offset the
+            // year so foundation's own Jan/Feb shift lands on the
+            // same base year.
+            let mp = m.wrapping_add(9) % 12;
+            let canonical_month = if mp < 10 { mp + 3 } else { mp - 9 };
+            let canonical_year = y + i64::from(canonical_month <= 2) - i64::from(m <= 2);
+            let days = foundation::time::days_from_civil(canonical_year, canonical_month, d);
             let serial = days + 25_569; // 1970-01-01 = serial 25569
             if serial >= 1 {
                 return serial.to_string();
