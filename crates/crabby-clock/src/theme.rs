@@ -16,15 +16,10 @@
 //! which shared token fills which clock role. The
 //! [`Pal`] for suite components comes from the shared
 //! `app_pal_with_accent` bridge — no local palette fork, and
-//! high contrast is never overridden. One bridge gap is
-//! repaired here, not forked: the shared bridge sets
-//! `Pal::key_op` to a white chrome-track wash (its docs name
-//! Clock's `Btn::Op` keys as the case that does not
-//! read on it; Clock's stepper/day-toggle surfaces read
-//! through the same slot), so [`ClockDesign::pal`] re-points
-//! `key_op` at the teal secondary surface below, exactly as
-//! Clock repaired it locally. Flagged
-//! to the chief as a shared-bridge inconsistency.
+//! high contrast is never overridden. The bridge's `key_op`
+//! is the teal secondary surface (split from the chrome
+//! theme-switcher track token), so Clock's stepper/day-toggle
+//! surfaces read through it with no local repair.
 //!
 //! Token naming mirrors the shared scheme (`color.surface.*`
 //! / `space.*` / `radius.*` / `motion.*` / `density.*`);
@@ -312,11 +307,8 @@ impl ClockDesign {
 
     /// The shared [`Pal`] for suite components, via the
     /// shared accent bridge (high contrast and reduced
-    /// transparency honoured there, never tinted over),
-    /// with the one documented bridge gap repaired:
-    /// `key_op` is re-pointed from the bridge's white
-    /// chrome-track wash to the teal secondary surface, and
-    /// the resting key/field/chip fills are made opaque
+    /// transparency honoured there, never tinted over).
+    /// The resting key/field/chip fills are made opaque
     /// blends so toggle ink contrast is exact in Dark/Glass
     /// (the bridge card token is a translucent overlay).
     /// In high contrast the AAA palette returns untouched.
@@ -326,7 +318,6 @@ impl ClockDesign {
             return pal;
         }
         pal.key = self.surface_key;
-        pal.key_op = self.surface_key_op;
         pal.field = self.surface_field;
         pal.chip = self.chip;
         pal.paper = self.surface_dialog;
