@@ -40,7 +40,7 @@ pub mod problem;
 pub use inventory::{
     compare_driver_versions, diff_inventories, export_inventory_csv, export_inventory_json,
     parse_driver_date, problem_code, problem_code_devices, stale_drivers, status_counts,
-    DeviceChange, DriverAge, InventoryDiff, ProblemCode,
+    DeviceChange, DriverAge, InventoryDiff, ProblemCode, EXPORT_MAX_ROWS,
 };
 pub use problem::{
     assess_device, assess_devices, find_duplicates, known_problem_codes, lookup_problem_code,
@@ -304,6 +304,12 @@ impl Device {
 /// through name/location/manufacturer/search/audit/export
 /// because only the win segment was ever masked.
 pub(crate) fn device_redactor(d: &Device) -> crate::inventory::FieldRedactor {
+    // Past the evidence scan bound a sensitive row could hide
+    // anywhere in the list; fail closed instead of rescanning an
+    // unbounded property list on every display/diagnose call.
+    if d.properties.len() > 8192 {
+        return crate::inventory::FieldRedactor::overflow();
+    }
     crate::inventory::FieldRedactor::from_values(
         crate::inventory::win_serial_segment(&d.id)
             .into_iter()
@@ -322,8 +328,10 @@ pub(crate) fn device_redactor(d: &Device) -> crate::inventory::FieldRedactor {
 pub(crate) fn devices_redactor<'a>(
     devices: impl Iterator<Item = &'a Device>,
 ) -> crate::inventory::FieldRedactor {
-    let devices: Vec<&Device> = devices.collect();
-    crate::inventory::FieldRedactor::from_values(devices.iter().flat_map(|d| {
+    // Streamed, not collected: collecting every device (and a
+    // Vec per device) made the redactor allocate proportionally
+    // to the whole batch before its own needle caps could trip.
+    crate::inventory::FieldRedactor::from_values(devices.flat_map(|d| {
         crate::inventory::win_serial_segment(&d.id)
             .into_iter()
             .chain(
@@ -332,7 +340,6 @@ pub(crate) fn devices_redactor<'a>(
                     .filter(|(k, _)| is_sensitive_property(k))
                     .map(|(_, v)| v.as_str()),
             )
-            .collect::<Vec<_>>()
     }))
 }
 
@@ -548,7 +555,7 @@ pub fn pci_location(address: &str) -> String {
             return format!("PCI bus {bus}, device {device}, function {function}");
         }
     }
-    format!("PCI {address}")
+    format!("PCI {}", sanitize_untrusted(address, 256))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1893,49 +1900,60 @@ struct UndoRecord {
     device_name: Option<String>,
 }
 fn device_identity(d: &Device) -> String {
-    // Length-prefixed stable identity fields (delimiter-joined
-    // fields collided across boundaries). Volatile fields
+    // Hashed identity: the undo stack retains this for the life
+    // of the manager, so it must not retain raw serial/MAC/unique
+    // values, nor clone/sort/join an unbounded duplicate-row set
+    // into a retained string. Two independent 64-bit FNV streams
+    // over length-prefixed fields; duplicate identity rows are
+    // combined order-independently (count + xor + sum of per-value
+    // hashes), so a differing duplicate changes the identity
+    // instead of hiding behind the first copy. Volatile fields
     // (name/driver/manufacturer) are excluded: a refresh after
-    // disable unbinds the driver and must not void undo. Serial /
-    // MAC / unique-id properties are included so an identical-
-    // model swap does not match.
-    // Every value of each identity key counts: a duplicate row
-    // with a differing serial/MAC changes identity instead of
-    // hiding behind the first copy.
-    let all = |key: &str| {
-        let mut vals: Vec<&str> = d
-            .properties
-            .iter()
-            .filter(|(k, _)| k == key)
-            .map(|(_, v)| v.as_str())
-            .collect();
-        vals.sort();
-        vals.join("\u{1}")
-    };
-    let vendor_dev = all("Vendor / device ID");
-    let vendor_prod = all("Vendor / product ID");
-    let serial = all("Serial");
-    let mac = all("MAC address");
-    let addr = all("Address");
-    let unique = all("Unique ID");
-    let fields = [
+    // disable unbinds the driver and must not void undo.
+    fn hash_field(h: &mut (u64, u64), bytes: &[u8]) {
+        for b in (bytes.len() as u64).to_le_bytes().iter().chain(bytes) {
+            h.0 = (h.0 ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
+            h.1 = (h.1 ^ u64::from(*b).rotate_left(23)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    let mut h = (0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64);
+    for f in [
         d.bus.as_str(),
         d.location.as_str(),
-        vendor_dev.as_str(),
-        vendor_prod.as_str(),
         d.sysfs_path.as_deref().unwrap_or(""),
-        serial.as_str(),
-        mac.as_str(),
-        addr.as_str(),
-        unique.as_str(),
-    ];
-    let mut out = String::new();
-    for f in fields {
-        out.push_str(&format!("{}:{f};", f.len()));
+    ] {
+        hash_field(&mut h, f.as_bytes());
     }
-    out
+    const IDENTITY_KEYS: [&str; 6] = [
+        "Vendor / device ID",
+        "Vendor / product ID",
+        "Serial",
+        "MAC address",
+        "Address",
+        "Unique ID",
+    ];
+    // One pass over the property list, not one per key.
+    let mut agg = [(0u64, (0u64, 0u64), (0u64, 0u64)); 6];
+    for (k, v) in &d.properties {
+        if let Some(i) = IDENTITY_KEYS.iter().position(|key| k == key) {
+            let mut vh = (0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64);
+            hash_field(&mut vh, v.as_bytes());
+            let (count, xor, sum) = &mut agg[i];
+            *count += 1;
+            xor.0 ^= vh.0;
+            xor.1 ^= vh.1;
+            sum.0 = sum.0.wrapping_add(vh.0);
+            sum.1 = sum.1.wrapping_add(vh.1);
+        }
+    }
+    for (key, (count, xor, sum)) in IDENTITY_KEYS.iter().zip(agg) {
+        hash_field(&mut h, key.as_bytes());
+        for n in [count, xor.0, xor.1, sum.0, sum.1] {
+            hash_field(&mut h, &n.to_le_bytes());
+        }
+    }
+    format!("{:016x}{:016x}", h.0, h.1)
 }
-
 pub struct DeviceManager {
     devices: Vec<Device>,
     audit: Vec<AuditEntry>,
@@ -2044,13 +2062,13 @@ impl DeviceManager {
                 // free-text variants redacted, keep typed ones as-is.
                 match (device, e) {
                     (Some(d), ActionError::NotApplicable(m)) => {
-                        ActionError::NotApplicable(redact_device_field(d, &m))
+                        ActionError::NotApplicable(cap_audit_field(&redact_device_field(d, &m)))
                     }
                     (Some(d), ActionError::Failed(m)) => {
-                        ActionError::Failed(redact_device_field(d, &m))
+                        ActionError::Failed(cap_audit_field(&redact_device_field(d, &m)))
                     }
                     (Some(d), ActionError::NotImplemented(m)) => {
-                        ActionError::NotImplemented(redact_device_field(d, &m))
+                        ActionError::NotImplemented(cap_audit_field(&redact_device_field(d, &m)))
                     }
                     (_, e) => e,
                 }
@@ -2181,7 +2199,7 @@ impl DeviceManager {
             if self.devices.iter().filter(|d| d.id == id).count() > 1 {
                 let err = ActionError::NotApplicable(format!(
                     "ambiguous device id {}: multiple records; refusing to act on an arbitrary one",
-                    redact_bare_id(id)
+                    cap_audit_field(&redact_bare_id(id))
                 ));
                 self.record_attempt(actor, permission, action, Some(id), None, &Err(err.clone()));
                 return Err(err);
@@ -2191,7 +2209,7 @@ impl DeviceManager {
             Some(id) => match self.get_device(id).cloned() {
                 Some(d) => Some(d),
                 None => {
-                    let err = ActionError::NotFound(redact_bare_id(id));
+                    let err = ActionError::NotFound(cap_audit_field(&redact_bare_id(id)));
                     self.record_attempt(
                         actor,
                         permission,
@@ -2332,25 +2350,29 @@ impl DeviceManager {
             // executor; redact like the Ok message and audit copy.
             match (device, e) {
                 (Some(d), ActionError::NotApplicable(m)) => {
-                    ActionError::NotApplicable(redact_device_field(d, &m))
+                    ActionError::NotApplicable(cap_audit_field(&redact_device_field(d, &m)))
                 }
                 (Some(d), ActionError::Failed(m)) => {
-                    ActionError::Failed(redact_device_field(d, &m))
+                    ActionError::Failed(cap_audit_field(&redact_device_field(d, &m)))
                 }
                 (Some(d), ActionError::NotImplemented(m)) => {
-                    ActionError::NotImplemented(redact_device_field(d, &m))
+                    ActionError::NotImplemented(cap_audit_field(&redact_device_field(d, &m)))
                 }
                 (Some(d), ActionError::NotFound(m)) => {
-                    ActionError::NotFound(redact_device_field(d, &m))
+                    ActionError::NotFound(cap_audit_field(&redact_device_field(d, &m)))
                 }
-                (None, ActionError::Failed(m)) => ActionError::Failed(redact_bare_text(&m)),
+                (None, ActionError::Failed(m)) => {
+                    ActionError::Failed(cap_audit_field(&redact_bare_text(&m)))
+                }
                 (None, ActionError::NotApplicable(m)) => {
-                    ActionError::NotApplicable(redact_bare_text(&m))
+                    ActionError::NotApplicable(cap_audit_field(&redact_bare_text(&m)))
                 }
                 (None, ActionError::NotImplemented(m)) => {
-                    ActionError::NotImplemented(redact_bare_text(&m))
+                    ActionError::NotImplemented(cap_audit_field(&redact_bare_text(&m)))
                 }
-                (None, ActionError::NotFound(m)) => ActionError::NotFound(redact_bare_id(&m)),
+                (None, ActionError::NotFound(m)) => {
+                    ActionError::NotFound(cap_audit_field(&redact_bare_id(&m)))
+                }
                 (_, e) => e,
             }
         })?;
@@ -2360,7 +2382,7 @@ impl DeviceManager {
         ));
         Ok(ActionOutcome {
             action,
-            device_id: device.map(|d| redact_device_field(d, &d.id)),
+            device_id: device.map(|d| cap_audit_field(&redact_device_field(d, &d.id))),
             message,
             undoable: action.inverse().is_some(),
         })
@@ -2430,7 +2452,7 @@ impl DeviceManager {
                         // (pushing it back would poison the stack).
                         let err = ActionError::NotApplicable(format!(
                             "undo target {} no longer matches the device that was acted on; refusing to act on a replacement",
-                            redact_bare_id(id)
+                            cap_audit_field(&redact_bare_id(id))
                         ));
                         self.record_attempt(
                             actor,
@@ -2732,11 +2754,23 @@ pub enum ThemeChoice {
 /// Collect argv as UTF-8 strings. `std::env::args()` panics on a
 /// non-UTF8 argument; a usage error is the honest refusal.
 pub fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
-    args.map(|a| {
-        a.into_string()
-            .map_err(|_| "argument is not valid UTF-8".to_string())
-    })
-    .collect()
+    // Bounded collect (mirrors parse_args' per-argument cap): an
+    // unbounded argv iterator must not be materialized whole
+    // before the parser can refuse it.
+    let mut out = Vec::new();
+    for a in args {
+        if out.len() >= 64 {
+            return Err("too many arguments".to_string());
+        }
+        if a.len() > 8192 {
+            return Err("argument is oversized".to_string());
+        }
+        out.push(
+            a.into_string()
+                .map_err(|_| "argument is not valid UTF-8".to_string())?,
+        );
+    }
+    Ok(out)
 }
 
 /// Refuse a render destination written through a symlink: the file
@@ -3013,6 +3047,13 @@ pub fn read_contained_text(
     if !canon.starts_with(&root) {
         return None;
     }
+    // Capture the canonical inode *before* opening: comparing
+    // the handle against a fresh stat of the path afterwards
+    // would bless an intermediate-component swap that redirected
+    // the open outside the root (both would name the swapped-in
+    // file). A hardlink must not smuggle an outside inode in.
+    #[cfg(unix)]
+    let canon_md = std::fs::metadata(&canon).ok()?;
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -3025,13 +3066,9 @@ pub fn read_contained_text(
     if !md.is_file() {
         return None;
     }
-    // The opened file must be the canonicalized one (an
-    // intermediate swap after canonicalize must not redirect),
-    // and a hardlink must not smuggle an outside inode in.
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        let canon_md = std::fs::metadata(&canon).ok()?;
         if md.dev() != canon_md.dev() || md.ino() != canon_md.ino() || md.nlink() > 1 {
             return None;
         }
@@ -5079,5 +5116,160 @@ mod devmgr7_tests {
             devices.iter().map(|d| &d.properties).collect::<Vec<_>>()
         )
         .contains("SERIAL00000"),);
+    }
+}
+
+#[cfg(test)]
+mod depth_audit_tests {
+    use super::*;
+
+    fn dev(props: Vec<(String, String)>) -> Device {
+        Device {
+            id: "usb:1-1".into(),
+            name: "Hub".into(),
+            category: Category::Usb,
+            status: Status::Working,
+            manufacturer: Some("Acme".into()),
+            driver: Some("hub".into()),
+            bus: "usb".into(),
+            location: "Port 1".into(),
+            sysfs_path: Some("/sys/bus/usb/devices/1-1".into()),
+            properties: props,
+        }
+    }
+
+    #[test]
+    fn undo_identity_is_hashed_bounded_and_duplicate_sensitive() {
+        let a = dev(vec![
+            ("Serial".into(), "SECRET123".into()),
+            ("MAC address".into(), "aa:bb:cc:dd:ee:ff".into()),
+        ]);
+        let id = device_identity(&a);
+        assert_eq!(id.len(), 32);
+        assert!(!id.contains("SECRET123") && !id.contains("aa:bb"));
+        // Duplicate-row order does not matter; a differing
+        // duplicate copy does.
+        let reordered = dev(vec![
+            ("MAC address".into(), "aa:bb:cc:dd:ee:ff".into()),
+            ("Serial".into(), "SECRET123".into()),
+        ]);
+        assert_eq!(device_identity(&reordered), id);
+        let mut swapped = a.clone();
+        swapped
+            .properties
+            .push(("Serial".into(), "OTHER999".into()));
+        assert_ne!(device_identity(&swapped), id);
+        // Mega-values hash to the same bounded identity shape.
+        let mega = dev(vec![("Serial".into(), "S".repeat(100_000))]);
+        assert_eq!(device_identity(&mega).len(), 32);
+    }
+
+    #[test]
+    fn over_bound_property_list_fails_closed() {
+        let mut props: Vec<(String, String)> =
+            (0..8193).map(|i| (format!("k{i}"), "v".into())).collect();
+        props.push(("Serial".into(), "SECRET123".into()));
+        let mut d = dev(props);
+        d.name = "Hub SECRET123".into();
+        assert_eq!(d.display_name(), "[redacted]");
+        assert!(!d.matches("SECRET123"));
+    }
+
+    #[test]
+    fn utf8_args_and_pci_location_are_bounded() {
+        let many = (0..100).map(|i| std::ffi::OsString::from(format!("--x{i}")));
+        assert!(utf8_args(many).is_err());
+        let huge = [std::ffi::OsString::from("x".repeat(9_000))];
+        assert!(utf8_args(huge.into_iter()).is_err());
+        let loc = pci_location(&format!("\u{1b}[31m{}", "x".repeat(5_000)));
+        assert!(!loc.contains('\u{1b}'));
+        assert!(loc.chars().count() <= 260, "{}", loc.chars().count());
+        assert_eq!(
+            pci_location("0000:00:03.0"),
+            "PCI bus 0, device 3, function 0"
+        );
+    }
+
+    struct HugeExecutor;
+    impl ActionExecutor for HugeExecutor {
+        fn execute(
+            &mut self,
+            _device: Option<&Device>,
+            action: Action,
+        ) -> Result<String, ActionError> {
+            if action == Action::Disable {
+                Err(ActionError::Failed(format!(
+                    "\u{1b}[31m{}",
+                    "e".repeat(5_000)
+                )))
+            } else {
+                Ok(format!("\u{1b}[31m{}", "m".repeat(5_000)))
+            }
+        }
+    }
+
+    #[test]
+    fn outcome_and_error_text_are_capped() {
+        let mut d = dev(vec![]);
+        d.status = Status::Disabled;
+        d.id = format!("usb:{}", "x".repeat(5_000));
+        let id = d.id.clone();
+        let mut mgr = DeviceManager::with_devices(vec![d], Box::new(HugeExecutor));
+        let out = mgr
+            .perform_action(
+                "actor",
+                Permission::Operator,
+                Some(&id),
+                Action::Enable,
+                true,
+            )
+            .expect("enable outcome");
+        assert!(out.message.chars().count() <= AUDIT_FIELD_CAP);
+        assert!(!out.message.contains('\u{1b}'));
+        assert!(out.device_id.unwrap().chars().count() <= AUDIT_FIELD_CAP);
+        let err = mgr
+            .perform_action(
+                "actor",
+                Permission::Operator,
+                Some(&id),
+                Action::Disable,
+                true,
+            )
+            .expect_err("disable error");
+        let text = err.to_string();
+        assert!(text.chars().count() <= AUDIT_FIELD_CAP, "{}", text.len());
+        assert!(!text.contains('\u{1b}'));
+        // Attempted mega-id in a not-found error is capped too.
+        let err = mgr
+            .perform_action(
+                "actor",
+                Permission::Operator,
+                Some(&"y".repeat(5_000)),
+                Action::Enable,
+                true,
+            )
+            .expect_err("not found");
+        assert!(err.to_string().chars().count() <= AUDIT_FIELD_CAP + 32);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn contained_read_refuses_escape_and_hardlink() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-devmgr-contained-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("root")).unwrap();
+        std::fs::write(base.join("root/inside"), "inside-value").unwrap();
+        std::fs::write(base.join("outside"), "outside-value").unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), base.join("root/escape")).unwrap();
+        std::fs::write(base.join("root/linked"), "linked-value").unwrap();
+        std::fs::hard_link(base.join("root/linked"), base.join("root/alias")).unwrap();
+        assert_eq!(
+            read_contained_text(&base.join("root"), &base.join("root/inside"), 1024).as_deref(),
+            Some("inside-value")
+        );
+        assert!(read_contained_text(&base.join("root"), &base.join("root/escape"), 1024).is_none());
+        assert!(read_contained_text(&base.join("root"), &base.join("root/alias"), 1024).is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

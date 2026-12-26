@@ -41,10 +41,23 @@ impl Locale {
         }
     }
     pub fn from_env() -> Locale {
+        // Bounded env read: a mega-value is not cloned whole
+        // just for parse() to refuse it by length. An over-long
+        // set value still decides (English), it does not fall
+        // through to the next variable.
+        fn bounded(name: &str) -> Option<String> {
+            let v = std::env::var_os(name)?;
+            if v.len() > 64 {
+                // Deciding sentinel (English), distinct from a
+                // genuinely empty value, which falls through.
+                return Some("C".to_string());
+            }
+            v.into_string().ok()
+        }
         Self::from_env_values(
-            std::env::var("CRABBY_LOCALE").ok().as_deref(),
-            std::env::var("LC_ALL").ok().as_deref(),
-            std::env::var("LANG").ok().as_deref(),
+            bounded("CRABBY_LOCALE").as_deref(),
+            bounded("LC_ALL").as_deref(),
+            bounded("LANG").as_deref(),
         )
     }
     /// Precedence: `LC_ALL` wins over the app override and
@@ -327,14 +340,9 @@ impl Prefs {
                     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
                     let f = std::fs::OpenOptions::new()
                         .read(true)
-                        .custom_flags(
-                            crate::libc_o_nofollow()
-                                | if cfg!(target_os = "macos") {
-                                    0x0004
-                                } else {
-                                    0o4000
-                                },
-                        ) // O_NONBLOCK
+                        // Shared flag values: the Linux O_NONBLOCK
+                        // value is O_EXCL on macOS/BSD.
+                        .custom_flags(crate::libc_o_nofollow() | crate::libc_o_nonblock())
                         .open(&p)
                         .ok()?;
                     let md = f.metadata().ok()?;
@@ -1019,5 +1027,24 @@ mod resume2_tests {
         std::fs::hard_link(&path, dir.join("alias.conf")).unwrap();
         assert!(prefs.save_to(&path).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod depth_audit_tests {
+    use super::*;
+
+    #[test]
+    fn locale_env_precedence_and_bounds() {
+        // Empty falls through; a set invalid/over-long value decides.
+        assert_eq!(
+            Locale::from_env_values(Some("fr"), Some(""), Some("de")),
+            Locale::Fr
+        );
+        assert_eq!(
+            Locale::from_env_values(Some("fr"), Some(&"x".repeat(100)), Some("de")),
+            Locale::En
+        );
+        assert_eq!(Locale::parse(&"f".repeat(100)), None);
     }
 }
