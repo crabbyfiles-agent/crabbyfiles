@@ -325,7 +325,10 @@ pub use version_range::{
     MAX_OPTIONAL_RELATIONS, MAX_RANGE_TEXT_LEN, MAX_UNION_ALTERNATIVES,
 };
 
-pub use delta::{apply_delta, create_delta, inspect_delta, is_worthwhile, DeltaError, DeltaHeader};
+pub use delta::{
+    apply_delta, apply_delta_streaming, create_delta, inspect_delta, is_worthwhile, DeltaError,
+    DeltaHeader,
+};
 pub use remote::{
     accept_fetched_manifest, cached_manifest_epoch, check_remote_updates,
     check_remote_updates_gated, check_remote_updates_gated_report,

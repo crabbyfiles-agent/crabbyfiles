@@ -56,7 +56,7 @@
 
 use std::fmt;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 use crabby_core::net::{HttpClient, Url};
@@ -1594,13 +1594,66 @@ pub fn plan_download(
     }
 }
 
+/// Create the scratch file a delta reconstruction streams
+/// into, directly under `stage_root` (created if needed).
+/// Same discipline as [`write_atomic_with`]'s temp: a unique
+/// pid+counter name opened `create_new`, so a pre-planted
+/// file or symlink at a guessed name is never followed or
+/// truncated — that name is simply skipped for the next one.
+/// The caller owns removal on every path. The handle is
+/// read+write so the verified reconstruction can be seeked
+/// back and staged from the same open file.
+fn create_delta_reconstruction_temp(stage_root: &Path) -> Result<(PathBuf, fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    fs::create_dir_all(stage_root)?;
+    for _ in 0..128 {
+        let tmp = stage_root.join(format!(
+            ".delta-reconstruct-{}-{}.tmp",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        match options.open(&tmp) {
+            Ok(file) => {
+                // A full artifact copy, however transient:
+                // keep it owner-only where modes exist.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+                }
+                return Ok((tmp, file));
+            }
+            // Name already taken (stale temp, another writer,
+            // planted symlink): never touch it, try the next.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    invalid("could not create a unique delta reconstruction temp file")
+}
+
 /// Download the signed delta for `entry`, apply it to the
 /// installed artifact bytes, and stage the reconstructed target.
 /// Every layer is verified: delta size+SHA-256 against the signed
-/// descriptor, base hash inside the delta header, and the
-/// reconstructed target against the signed entry (via
-/// [`stage_artifact_bytes`]). On any failure nothing is staged
+/// descriptor, base hash inside the delta header, the
+/// reconstructed target hash inside the delta, and the staged
+/// copy again against the signed entry (via
+/// [`stage_artifact_reader`]). On any failure nothing is staged
 /// and the caller falls back to [`download_and_stage`].
+///
+/// The reconstruction streams into a temp file under
+/// `stage_root` (removed on every path, success included), so
+/// the reconstructed target is never held whole in memory.
+/// Honest residual: `base_bytes` is still buffered by the
+/// caller and the delta body is still buffered by the HTTP
+/// client / local read; only the target stopped being a
+/// whole-artifact `Vec`. `progress` tracks the delta download,
+/// is checked once more for cancellation before the bounded
+/// local reconstruction, and then tracks the staging copy
+/// (over the artifact size) inside [`stage_artifact_reader`].
 pub fn download_delta_and_stage(
     client: &HttpClient,
     entry: &ManifestEntry,
@@ -1668,9 +1721,45 @@ pub fn download_delta_and_stage(
         read_file_with_progress(&path, delta_entry.size_bytes, progress)?
     };
     verify_bytes(&pseudo_entry, &delta_bytes)?;
-    let target = delta::apply_delta(base_bytes, &delta_bytes)
+    // Cancellation check before the bounded local
+    // reconstruction (which itself reports no progress; the
+    // staging copy after it does).
+    prog.advance_to(delta_bytes.len() as u64);
+    if !progress(prog) {
+        return Err(RemoteError::Cancelled);
+    }
+    // Same symlink discipline as staging before writing
+    // anything under the root; checked again after creating
+    // the root, so a root planted as a symlink in between is
+    // refused before the temp file is created in it.
+    ensure_no_symlink_components(stage_root, &entry.app_id, &entry.version)?;
+    fs::create_dir_all(stage_root)?;
+    ensure_no_symlink_components(stage_root, &entry.app_id, &entry.version)?;
+    let (temp_path, mut temp_file) = create_delta_reconstruction_temp(stage_root)?;
+    let staged = (|| -> Result<StagedInstall> {
+        delta::apply_delta_streaming(
+            &mut io::Cursor::new(base_bytes),
+            &mut io::Cursor::new(delta_bytes.as_slice()),
+            &mut temp_file,
+        )
         .map_err(|e| RemoteError::Invalid(e.to_string()))?;
-    stage_artifact_bytes(entry, &target, stage_root, &delta_entry.url)
+        temp_file.seek(SeekFrom::Start(0))?;
+        stage_artifact_reader(
+            entry,
+            &mut temp_file,
+            stage_root,
+            &delta_entry.url,
+            progress,
+        )
+    })();
+    // The temp holds a full artifact copy: remove it on every
+    // path (close first, where an open handle blocks removal).
+    // Best-effort like write_atomic_with's temp cleanup — a
+    // removal failure must not turn a verified stage into a
+    // reported failure, nor mask the real error.
+    drop(temp_file);
+    let _ = fs::remove_file(&temp_path);
+    staged
 }
 
 // ------------------------------------------------------ manifest cache
@@ -3275,6 +3364,87 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, RemoteError::HashMismatch { .. }), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1741_delta_stage_leaves_no_reconstruction_temp() {
+        // Local relative delta: reconstruction streams to a
+        // temp under the stage root, which must be gone after
+        // both a successful stage and a refused reconstruction.
+        let mut base = vec![0u8; 128 * 1024];
+        for (i, b) in base.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(31) >> 3) as u8;
+        }
+        let mut target = base.clone();
+        target[50_000..50_040].copy_from_slice(&[0xEE; 40]);
+        let delta_bytes = delta::create_delta(&base, &target);
+        let dir = temp_dir("chief1741-delta-temp");
+        let base_dir = dir.join("dist");
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::write(base_dir.join("update.crabdlt"), &delta_bytes).unwrap();
+        let mut entry = entry_for("full.bin".into(), &target);
+        entry.deltas.push(crate::DeltaEntry {
+            from_version: Version::parse("0.1.3").unwrap(),
+            from_sha256_hex: hex_encode(&foundation::crypto::sha256(&base)),
+            size_bytes: delta_bytes.len() as u64,
+            sha256_hex: hex_encode(&foundation::crypto::sha256(&delta_bytes)),
+            url: "update.crabdlt".into(),
+        });
+        let delta_entry = entry.deltas[0].clone();
+        let stage_root = dir.join("stage");
+        let staged = download_delta_and_stage(
+            &HttpClient::default(),
+            &entry,
+            &delta_entry,
+            &base,
+            &stage_root,
+            Some(&base_dir),
+            &mut |_| true,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&staged.staged_path).unwrap(), target);
+        let leftovers: Vec<_> = fs::read_dir(&stage_root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("delta-reconstruct"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp left behind: {leftovers:?}");
+
+        // A delta whose own signed size/hash match but whose
+        // reconstruction fails (tampered target hash in the
+        // header): refused, nothing staged, temp still removed.
+        let mut bad_delta = delta_bytes.clone();
+        bad_delta[8 + 8 + 32 + 8] ^= 0xff;
+        fs::write(base_dir.join("update.crabdlt"), &bad_delta).unwrap();
+        let mut bad_entry = delta_entry.clone();
+        bad_entry.sha256_hex = hex_encode(&foundation::crypto::sha256(&bad_delta));
+        let stage_root2 = dir.join("stage2");
+        let err = download_delta_and_stage(
+            &HttpClient::default(),
+            &entry,
+            &bad_entry,
+            &base,
+            &stage_root2,
+            Some(&base_dir),
+            &mut |_| true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RemoteError::Invalid(_)), "{err}");
+        let leftovers: Vec<_> = fs::read_dir(&stage_root2)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("delta-reconstruct"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp left behind: {leftovers:?}");
+        assert!(
+            pending_staged(&stage_root2, &entry.app_id, &entry.version)
+                .unwrap()
+                .is_none(),
+            "failed reconstruction must stage nothing"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

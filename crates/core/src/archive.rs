@@ -513,11 +513,25 @@ impl BitWriter {
         }
         self.bits(rev, n);
     }
-    fn finish(mut self) -> Vec<u8> {
+    /// Drain the completed bytes, keeping any partial byte in
+    /// progress: DEFLATE blocks are bit-packed back to back with
+    /// no byte alignment between them, so a streaming writer
+    /// must carry the partial byte across blocks.
+    fn take_bytes(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.out)
+    }
+    /// Pad the partial byte with zero bits and drain every
+    /// remaining byte (end of the whole DEFLATE stream).
+    fn finish_bytes(&mut self) -> Vec<u8> {
         if self.nbits > 0 {
             self.out.push((self.cur & 0xFF) as u8);
+            self.cur = 0;
+            self.nbits = 0;
         }
-        self.out
+        std::mem::take(&mut self.out)
+    }
+    fn finish(mut self) -> Vec<u8> {
+        self.finish_bytes()
     }
 }
 
@@ -542,14 +556,23 @@ pub fn deflate(data: &[u8]) -> Vec<u8> {
 /// tiers differ in match search, which is where most of the
 /// ratio lives on typical text.
 pub fn deflate_level(data: &[u8], level: u8) -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    emit_deflate_block(&mut bw, data, level, true);
+    bw.finish()
+}
+
+/// Emit one fixed-Huffman DEFLATE block for `data` into `bw`.
+/// Matches are searched only within `data`, so a stream split
+/// into blocks (see [`DeflateStreamWriter`]) cannot reference
+/// bytes from earlier blocks.
+fn emit_deflate_block(bw: &mut BitWriter, data: &[u8], level: u8, final_block: bool) {
     let max_chain: usize = match level {
         0..=2 => 1,
         3..=6 => 32,
         _ => 256,
     };
     let lazy = level >= 3;
-    let mut bw = BitWriter::new();
-    bw.bits(1, 1); // BFINAL
+    bw.bits(u32::from(final_block), 1); // BFINAL
     bw.bits(1, 2); // BTYPE = fixed Huffman
     const HASH_SIZE: usize = 1 << 15;
     let mut head = vec![usize::MAX; HASH_SIZE];
@@ -657,7 +680,7 @@ pub fn deflate_level(data: &[u8], level: u8) -> Vec<u8> {
             }
             // Keep the match; positions inside it register below.
             let end = i + best_len;
-            emit_match(&mut bw, best_len, best_dist);
+            emit_match(bw, best_len, best_dist);
             let mut j = i + 1;
             while j < end {
                 insert(&mut head, &mut prev, j);
@@ -668,7 +691,7 @@ pub fn deflate_level(data: &[u8], level: u8) -> Vec<u8> {
         }
         if best_len >= 3 {
             let end = i + best_len;
-            emit_match(&mut bw, best_len, best_dist);
+            emit_match(bw, best_len, best_dist);
             let mut j = i;
             while j < end {
                 insert(&mut head, &mut prev, j);
@@ -687,7 +710,81 @@ pub fn deflate_level(data: &[u8], level: u8) -> Vec<u8> {
     }
     let (code, n) = fixed_lit_code(256);
     bw.huff(code, n);
-    bw.finish()
+}
+
+/// Streaming DEFLATE compressor (RFC 1951, fixed Huffman):
+/// input is buffered in bounded 256 KiB chunks and each full
+/// chunk is emitted as one non-final block, so peak memory is
+/// one chunk plus its compressed form regardless of stream
+/// length. [`finish`](Self::finish) emits the buffered tail
+/// (possibly empty) as the final block, which keeps empty
+/// input and exact chunk multiples valid.
+///
+/// Honest limit: LZ77 matches are searched only within the
+/// current 256 KiB chunk, never back into earlier chunks, so
+/// the ratio on data with repeats farther apart than a chunk
+/// is worse than one-shot [`deflate_level`] over the whole
+/// input. Incompressible data expands by at most about an
+/// eighth (9-bit fixed-Huffman literals) plus a few bytes of
+/// block overhead per chunk.
+pub struct DeflateStreamWriter<W: io::Write> {
+    inner: W,
+    level: u8,
+    buf: Vec<u8>,
+    bw: BitWriter,
+}
+
+/// Input chunk buffered by [`DeflateStreamWriter`] before a
+/// block is emitted.
+const DEFLATE_STREAM_CHUNK: usize = 256 * 1024;
+
+impl<W: io::Write> DeflateStreamWriter<W> {
+    /// DEFLATE effort as in [`deflate_level`] (1 fast, 6
+    /// normal, 9 maximum).
+    pub fn new(inner: W, level: u8) -> Self {
+        Self {
+            inner,
+            level,
+            buf: Vec::with_capacity(DEFLATE_STREAM_CHUNK),
+            bw: BitWriter::new(),
+        }
+    }
+
+    /// Emit the buffered tail as the final block, flush, and
+    /// return the inner writer.
+    pub fn finish(mut self) -> io::Result<W> {
+        emit_deflate_block(&mut self.bw, &self.buf, self.level, true);
+        self.buf.clear();
+        let bytes = self.bw.finish_bytes();
+        self.inner.write_all(&bytes)?;
+        self.inner.flush()?;
+        Ok(self.inner)
+    }
+}
+
+impl<W: io::Write> io::Write for DeflateStreamWriter<W> {
+    fn write(&mut self, mut input: &[u8]) -> io::Result<usize> {
+        let total = input.len();
+        while !input.is_empty() {
+            let take = (DEFLATE_STREAM_CHUNK - self.buf.len()).min(input.len());
+            self.buf.extend_from_slice(&input[..take]);
+            input = &input[take..];
+            if self.buf.len() == DEFLATE_STREAM_CHUNK {
+                emit_deflate_block(&mut self.bw, &self.buf, self.level, false);
+                self.buf.clear();
+                let bytes = self.bw.take_bytes();
+                self.inner.write_all(&bytes)?;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Flushes the inner writer only; buffered input is not
+    /// forced into a block (call [`finish`](Self::finish) to
+    /// terminate the stream).
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 // ---------- ZIP container ----------
@@ -2246,6 +2343,392 @@ impl ZipWriter {
         out.extend_from_slice(&sat32(cd_offset).to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out
+    }
+}
+
+/// Metadata retained per streamed entry for the central
+/// directory; entry payloads are never held in memory.
+struct ZipStreamEntry {
+    name: String,
+    method: u16,
+    crc: u32,
+    compressed: u64,
+    uncompressed: u64,
+    offset: u64,
+    modified_unix: Option<i64>,
+}
+
+/// Writer wrapper counting the bytes that pass through it, so
+/// a streamed entry's compressed size is known without
+/// buffering its payload.
+struct CountingWriter<W: io::Write> {
+    inner: W,
+    count: u64,
+}
+impl<W: io::Write> io::Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.count += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Streaming ZIP writer for entries whose size is not known
+/// up front (or that are too large to hold in memory, unlike
+/// [`ZipWriter`]). Each local header is written before its
+/// content with general-purpose flag bit 3 (data descriptor)
+/// and the UTF-8 name flag set (`0x0808`), CRC and sizes zero
+/// in the local header, and a ZIP64 extra field (`0x0001`,
+/// 16 zero bytes) so the data descriptor after the content
+/// carries 8-byte compressed/uncompressed sizes and entries
+/// over 4 GiB work; version needed is therefore 45 for every
+/// entry. Directory entries follow the same shape for
+/// uniformity: stored method, no content, and a descriptor
+/// with zero CRC and sizes. The central directory is written
+/// by [`finish`](Self::finish) from retained metadata only,
+/// with ZIP64 extras/EOCD emitted when a field saturates.
+///
+/// Honest limit: because the method is chosen before the
+/// content is seen, a deflated entry cannot fall back to
+/// stored the way [`ZipWriter`] does when compression would
+/// expand it. Expansion is bounded (see
+/// [`DeflateStreamWriter`]: at most about an eighth plus a
+/// few bytes per 256 KiB block), so callers who know data is
+/// incompressible should pass `compress: false`.
+///
+/// After any I/O error mid-entry the archive is incomplete:
+/// further adds and `finish` refuse with `InvalidData`
+/// instead of emitting a central directory that would not
+/// match the bytes already written. A refused entry name
+/// (over `u16::MAX` bytes) writes nothing and does not
+/// poison the writer.
+pub struct ZipStreamWriter<W: io::Write> {
+    inner: W,
+    entries: Vec<ZipStreamEntry>,
+    /// Bytes written to `inner` so far (next local-header or
+    /// central-directory offset).
+    offset: u64,
+    level: u8,
+    failed: bool,
+}
+
+impl<W: io::Write> ZipStreamWriter<W> {
+    pub fn new(inner: W) -> Self {
+        Self {
+            inner,
+            entries: Vec::new(),
+            offset: 0,
+            level: 6,
+            failed: false,
+        }
+    }
+
+    /// DEFLATE effort for compressed entries (1 fast, 6
+    /// normal, 9 maximum; see [`deflate_level`]).
+    pub fn set_level(&mut self, level: u8) {
+        self.level = level;
+    }
+
+    fn check_usable(&self) -> io::Result<()> {
+        if self.failed {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "zip stream writer already failed; archive is incomplete",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Backslash-to-slash normalization as in [`ZipWriter`],
+    /// refusing names too long for the u16 name-length field.
+    fn normalize_name(name: &str, dir: bool) -> io::Result<String> {
+        let mut n = name.replace('\\', "/");
+        if dir && !n.ends_with('/') {
+            n.push('/');
+        }
+        if n.len() > u16::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "zip entry name exceeds 65535 bytes",
+            ));
+        }
+        Ok(n)
+    }
+
+    fn write_counted(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.inner.write_all(bytes)?;
+        self.offset += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// Local header with zero CRC/sizes and a zeroed ZIP64
+    /// extra (the descriptor after the content carries the
+    /// real values), plus DOS time and the UT extra field,
+    /// mirroring [`ZipWriter`]'s time handling.
+    fn write_local_header(
+        &mut self,
+        name: &str,
+        method: u16,
+        modified_unix: Option<i64>,
+    ) -> io::Result<()> {
+        let (dos_time, dos_date) = unix_to_dos_datetime(modified_unix);
+        let mut extra = Vec::with_capacity(20 + 9);
+        extra.extend_from_slice(&0x0001u16.to_le_bytes());
+        extra.extend_from_slice(&16u16.to_le_bytes());
+        extra.extend_from_slice(&[0u8; 16]);
+        extra.extend_from_slice(&ut_extra_field(modified_unix));
+        let mut header = Vec::with_capacity(30 + name.len() + extra.len());
+        header.extend_from_slice(b"PK\x03\x04");
+        header.extend_from_slice(&45u16.to_le_bytes()); // version needed (ZIP64)
+        header.extend_from_slice(&0x0808u16.to_le_bytes()); // data descriptor + UTF-8
+        header.extend_from_slice(&method.to_le_bytes());
+        header.extend_from_slice(&dos_time.to_le_bytes());
+        header.extend_from_slice(&dos_date.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes()); // crc (in descriptor)
+        header.extend_from_slice(&0u32.to_le_bytes()); // compressed (in descriptor)
+        header.extend_from_slice(&0u32.to_le_bytes()); // uncompressed (in descriptor)
+        header.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        header.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+        header.extend_from_slice(name.as_bytes());
+        header.extend_from_slice(&extra);
+        self.write_counted(&header)
+    }
+
+    /// Data descriptor with signature and 8-byte sizes (the
+    /// local ZIP64 extra is what licenses the wide fields).
+    fn write_descriptor(&mut self, crc: u32, compressed: u64, uncompressed: u64) -> io::Result<()> {
+        let mut descriptor = Vec::with_capacity(24);
+        descriptor.extend_from_slice(b"PK\x07\x08");
+        descriptor.extend_from_slice(&crc.to_le_bytes());
+        descriptor.extend_from_slice(&compressed.to_le_bytes());
+        descriptor.extend_from_slice(&uncompressed.to_le_bytes());
+        self.write_counted(&descriptor)
+    }
+
+    /// Directory entry carrying its source modification time
+    /// (Unix seconds), written with a zeroed data descriptor
+    /// like every other streamed entry.
+    pub fn add_dir_with_mtime(&mut self, name: &str, modified_unix: Option<i64>) -> io::Result<()> {
+        self.check_usable()?;
+        let name = Self::normalize_name(name, true)?;
+        let offset = self.offset;
+        let result = (|| {
+            self.write_local_header(&name, 0, modified_unix)?;
+            self.write_descriptor(0, 0, 0)
+        })();
+        if result.is_err() {
+            self.failed = true;
+            return result;
+        }
+        self.entries.push(ZipStreamEntry {
+            name,
+            method: 0,
+            crc: 0,
+            compressed: 0,
+            uncompressed: 0,
+            offset,
+            modified_unix,
+        });
+        Ok(())
+    }
+
+    /// Stream one file entry from `reader` in 64 KiB reads,
+    /// returning the uncompressed byte count. `compress`
+    /// selects DEFLATE (method 8) over stored (method 0) up
+    /// front; see the type docs for the no-fallback limit.
+    pub fn add_file_reader(
+        &mut self,
+        name: &str,
+        reader: &mut dyn io::Read,
+        compress: bool,
+        modified_unix: Option<i64>,
+    ) -> io::Result<u64> {
+        self.check_usable()?;
+        let name = Self::normalize_name(name, false)?;
+        let method: u16 = if compress { 8 } else { 0 };
+        let offset = self.offset;
+        let result = (|| {
+            self.write_local_header(&name, method, modified_unix)?;
+            let counting = CountingWriter {
+                inner: &mut self.inner,
+                count: 0,
+            };
+            let mut crc = 0xFFFF_FFFFu32;
+            let mut uncompressed = 0u64;
+            let mut buf = [0u8; 64 * 1024];
+            // Feed one sink type per branch; both report the
+            // compressed byte count through the counting writer.
+            let compressed = if compress {
+                let mut sink = DeflateStreamWriter::new(counting, self.level);
+                loop {
+                    let n = read_retry(reader, &mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    crc = crc32_update(crc, &buf[..n]);
+                    uncompressed += n as u64;
+                    io::Write::write_all(&mut sink, &buf[..n])?;
+                }
+                sink.finish()?.count
+            } else {
+                let mut sink = counting;
+                loop {
+                    let n = read_retry(reader, &mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    crc = crc32_update(crc, &buf[..n]);
+                    uncompressed += n as u64;
+                    io::Write::write_all(&mut sink, &buf[..n])?;
+                }
+                sink.count
+            };
+            self.offset += compressed;
+            let crc = crc ^ 0xFFFF_FFFF;
+            self.write_descriptor(crc, compressed, uncompressed)?;
+            Ok::<(u32, u64, u64), io::Error>((crc, compressed, uncompressed))
+        })();
+        let (crc, compressed, uncompressed) = match result {
+            Ok(values) => values,
+            Err(e) => {
+                self.failed = true;
+                return Err(e);
+            }
+        };
+        self.entries.push(ZipStreamEntry {
+            name,
+            method,
+            crc,
+            compressed,
+            uncompressed,
+            offset,
+            modified_unix,
+        });
+        Ok(uncompressed)
+    }
+
+    /// Write the central directory (plus ZIP64 EOCD record
+    /// and locator when the entry count, directory size, or
+    /// directory offset saturates its classic field), flush,
+    /// and return the inner writer.
+    pub fn finish(mut self) -> io::Result<W> {
+        self.check_usable()?;
+        const SAT32: u64 = 0xFFFF_FFFF;
+        let sat32 = |v: u64| -> u32 {
+            if v >= SAT32 {
+                0xFFFF_FFFF
+            } else {
+                v as u32
+            }
+        };
+        let cd_offset = self.offset;
+        let mut cd_size = 0u64;
+        for entry in &self.entries {
+            let (dos_time, dos_date) = unix_to_dos_datetime(entry.modified_unix);
+            // ZIP64 extra in spec order, each value present
+            // only when its classic field saturates.
+            let mut extra = Vec::new();
+            if entry.uncompressed >= SAT32 || entry.compressed >= SAT32 || entry.offset >= SAT32 {
+                let mut body = Vec::new();
+                if entry.uncompressed >= SAT32 {
+                    body.extend_from_slice(&entry.uncompressed.to_le_bytes());
+                }
+                if entry.compressed >= SAT32 {
+                    body.extend_from_slice(&entry.compressed.to_le_bytes());
+                }
+                if entry.offset >= SAT32 {
+                    body.extend_from_slice(&entry.offset.to_le_bytes());
+                }
+                extra.extend_from_slice(&0x0001u16.to_le_bytes());
+                extra.extend_from_slice(&(body.len() as u16).to_le_bytes());
+                extra.extend_from_slice(&body);
+            }
+            extra.extend_from_slice(&ut_extra_field(entry.modified_unix));
+            let mut central = Vec::with_capacity(46 + entry.name.len() + extra.len());
+            central.extend_from_slice(b"PK\x01\x02");
+            central.extend_from_slice(&45u16.to_le_bytes()); // version made by
+            central.extend_from_slice(&45u16.to_le_bytes()); // version needed
+            central.extend_from_slice(&0x0808u16.to_le_bytes());
+            central.extend_from_slice(&entry.method.to_le_bytes());
+            central.extend_from_slice(&dos_time.to_le_bytes());
+            central.extend_from_slice(&dos_date.to_le_bytes());
+            central.extend_from_slice(&entry.crc.to_le_bytes());
+            central.extend_from_slice(&sat32(entry.compressed).to_le_bytes());
+            central.extend_from_slice(&sat32(entry.uncompressed).to_le_bytes());
+            central.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes()); // comment
+            central.extend_from_slice(&0u16.to_le_bytes()); // disk
+            central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            let ext_attrs: u32 = if entry.name.ends_with('/') {
+                0o40775 << 16 | 0x10
+            } else {
+                0o100644 << 16
+            };
+            central.extend_from_slice(&ext_attrs.to_le_bytes());
+            central.extend_from_slice(&sat32(entry.offset).to_le_bytes());
+            central.extend_from_slice(entry.name.as_bytes());
+            central.extend_from_slice(&extra);
+            cd_size += central.len() as u64;
+            self.inner.write_all(&central)?;
+        }
+        let count = self.entries.len() as u64;
+        let need64 = count >= 0xFFFF || cd_size >= SAT32 || cd_offset >= SAT32;
+        if need64 {
+            let record_offset = cd_offset + cd_size;
+            let mut tail = Vec::with_capacity(56 + 20 + 22);
+            // ZIP64 end of central directory record (56 bytes).
+            tail.extend_from_slice(b"PK\x06\x06");
+            tail.extend_from_slice(&44u64.to_le_bytes()); // record size - 12
+            tail.extend_from_slice(&45u16.to_le_bytes()); // version made by
+            tail.extend_from_slice(&45u16.to_le_bytes()); // version needed
+            tail.extend_from_slice(&0u32.to_le_bytes()); // disk
+            tail.extend_from_slice(&0u32.to_le_bytes()); // cd disk
+            tail.extend_from_slice(&count.to_le_bytes());
+            tail.extend_from_slice(&count.to_le_bytes());
+            tail.extend_from_slice(&cd_size.to_le_bytes());
+            tail.extend_from_slice(&cd_offset.to_le_bytes());
+            // ZIP64 locator (20 bytes).
+            tail.extend_from_slice(b"PK\x06\x07");
+            tail.extend_from_slice(&0u32.to_le_bytes());
+            tail.extend_from_slice(&record_offset.to_le_bytes());
+            tail.extend_from_slice(&1u32.to_le_bytes()); // total disks
+            self.inner.write_all(&tail)?;
+        }
+        // Classic EOCD, saturating only the fields that need
+        // the ZIP64 record above.
+        let mut eocd = Vec::with_capacity(22);
+        eocd.extend_from_slice(b"PK\x05\x06");
+        eocd.extend_from_slice(&0u16.to_le_bytes());
+        eocd.extend_from_slice(&0u16.to_le_bytes());
+        let count16 = if count >= 0xFFFF {
+            0xFFFF
+        } else {
+            count as u16
+        };
+        eocd.extend_from_slice(&count16.to_le_bytes());
+        eocd.extend_from_slice(&count16.to_le_bytes());
+        eocd.extend_from_slice(&sat32(cd_size).to_le_bytes());
+        eocd.extend_from_slice(&sat32(cd_offset).to_le_bytes());
+        eocd.extend_from_slice(&0u16.to_le_bytes());
+        self.inner.write_all(&eocd)?;
+        self.inner.flush()?;
+        Ok(self.inner)
+    }
+}
+
+/// One `read` retrying on `Interrupted`, as `read_exact`
+/// does internally; other errors propagate.
+fn read_retry(reader: &mut dyn io::Read, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
     }
 }
 
@@ -4021,5 +4504,159 @@ mod chief1725_tests {
             );
         }
         assert!(safe_join(Path::new("/tmp/dest"), "report.txt").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod chief1741_tests {
+    use super::*;
+    use std::io::Write as _;
+
+    /// Deterministic pseudo-random bytes (xorshift64), effectively
+    /// incompressible for fixed-Huffman DEFLATE.
+    fn pseudo_random(len: usize, mut state: u64) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as u8
+            })
+            .collect()
+    }
+
+    fn deflate_streamed(data: &[u8], level: u8) -> Vec<u8> {
+        let mut w = DeflateStreamWriter::new(Vec::new(), level);
+        // Odd write sizes so chunk boundaries fall mid-write.
+        for piece in data.chunks(65_537) {
+            w.write_all(piece).unwrap();
+        }
+        w.finish().unwrap()
+    }
+
+    #[test]
+    fn chief1741_deflate_stream_roundtrip() {
+        let repetitive: Vec<u8> = b"streaming crabby archives ".repeat(30_000);
+        assert!(repetitive.len() > 700 * 1024);
+        let random = pseudo_random(750_000, 0x1234_5678_9abc_def0);
+        for data in [
+            Vec::new(),
+            b"a".to_vec(),
+            b"small input, one final block".to_vec(),
+            vec![b'x'; DEFLATE_STREAM_CHUNK],
+            vec![b'y'; DEFLATE_STREAM_CHUNK * 2],
+            repetitive.clone(),
+            random,
+        ] {
+            let compressed = deflate_streamed(&data, 6);
+            assert_eq!(inflate(&compressed).unwrap(), data, "len {}", data.len());
+        }
+        // Repetitive multi-chunk data still compresses hard, and
+        // a single-block stream is byte-identical to one-shot.
+        assert!(deflate_streamed(&repetitive, 6).len() < repetitive.len() / 10);
+        let small = b"byte identical to deflate_level".repeat(40);
+        assert_eq!(deflate_streamed(&small, 6), deflate_level(&small, 6));
+        assert_eq!(deflate_streamed(&[], 6), deflate_level(&[], 6));
+        // Other levels roundtrip across a chunk boundary too.
+        let boundary = pseudo_random(DEFLATE_STREAM_CHUNK + 3, 42);
+        for level in [1u8, 9] {
+            let compressed = deflate_streamed(&boundary, level);
+            assert_eq!(inflate(&compressed).unwrap(), boundary);
+        }
+    }
+
+    #[test]
+    fn chief1741_zip_stream_roundtrip() {
+        let large: Vec<u8> = b"large compressible payload ".repeat(30_000);
+        assert!(large.len() > 700 * 1024);
+        let incompressible = pseudo_random(100_000, 0x0bad_5eed_0bad_5eed);
+        let mut w = ZipStreamWriter::new(Vec::new());
+        w.set_level(6);
+        w.add_dir_with_mtime("docs", Some(1_700_000_000)).unwrap();
+        let n = w
+            .add_file_reader("docs/empty.txt", &mut &b""[..], true, Some(1_709_251_199))
+            .unwrap();
+        assert_eq!(n, 0);
+        let small = b"stored small file";
+        let n = w
+            .add_file_reader("docs\\small.bin", &mut &small[..], false, None)
+            .unwrap();
+        assert_eq!(n, small.len() as u64);
+        let n = w
+            .add_file_reader("large.txt", &mut &large[..], true, Some(1_700_000_001))
+            .unwrap();
+        assert_eq!(n, large.len() as u64);
+        let n = w
+            .add_file_reader("random.bin", &mut &incompressible[..], false, None)
+            .unwrap();
+        assert_eq!(n, incompressible.len() as u64);
+        let zip = w.finish().unwrap();
+
+        // Data descriptors present (one per entry at least; the
+        // stored random payload could contain the signature).
+        let descriptors = zip.windows(4).filter(|s| *s == b"PK\x07\x08").count();
+        assert!(descriptors >= 5, "descriptors: {descriptors}");
+        // First local header: version 45, flags 0x0808, zero
+        // CRC/sizes, ZIP64 extra with 16 zero bytes.
+        assert_eq!(&zip[0..4], b"PK\x03\x04");
+        assert_eq!(u16::from_le_bytes(zip[4..6].try_into().unwrap()), 45);
+        assert_eq!(u16::from_le_bytes(zip[6..8].try_into().unwrap()), 0x0808);
+        assert_eq!(&zip[14..26], &[0u8; 12]);
+        let name_len = u16::from_le_bytes(zip[26..28].try_into().unwrap()) as usize;
+        let extra_at = 30 + name_len;
+        assert_eq!(
+            u16::from_le_bytes(zip[extra_at..extra_at + 2].try_into().unwrap()),
+            0x0001
+        );
+        assert_eq!(
+            u16::from_le_bytes(zip[extra_at + 2..extra_at + 4].try_into().unwrap()),
+            16
+        );
+        assert_eq!(&zip[extra_at + 4..extra_at + 20], &[0u8; 16]);
+
+        let entries = list_zip(&zip).unwrap();
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0].name, "docs/");
+        assert!(entries[0].is_dir);
+        assert_eq!(entries[0].method, 0);
+        assert_eq!(entries[0].modified_unix, Some(1_700_000_000));
+        assert_eq!(entries[1].name, "docs/empty.txt");
+        assert_eq!(entries[1].method, 8);
+        assert_eq!(entries[1].uncompressed_size, 0);
+        assert_eq!(entries[1].modified_unix, Some(1_709_251_199));
+        assert_eq!(entries[2].name, "docs/small.bin");
+        assert_eq!(entries[2].method, 0);
+        assert_eq!(entries[3].method, 8);
+        assert_eq!(entries[3].uncompressed_size, large.len() as u64);
+        assert!(entries[3].compressed_size < large.len() as u64 / 10);
+        assert_eq!(entries[3].modified_unix, Some(1_700_000_001));
+        assert_eq!(entries[4].method, 0);
+        assert_eq!(entries[4].compressed_size, incompressible.len() as u64);
+        for entry in &entries {
+            assert_eq!(entry.flags, 0x0808);
+        }
+        assert_eq!(read_zip_entry(&zip, &entries[1]).unwrap(), Vec::<u8>::new());
+        assert_eq!(read_zip_entry(&zip, &entries[2]).unwrap(), small);
+        assert_eq!(read_zip_entry(&zip, &entries[3]).unwrap(), large);
+        assert_eq!(read_zip_entry(&zip, &entries[4]).unwrap(), incompressible);
+    }
+
+    #[test]
+    fn chief1741_zip_stream_rejects_overlong_name() {
+        let mut w = ZipStreamWriter::new(Vec::new());
+        let long = "a".repeat(u16::MAX as usize + 1);
+        let err = w
+            .add_file_reader(&long, &mut &b"x"[..], false, None)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let err = w.add_dir_with_mtime(&long, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // Nothing was written and the writer is not poisoned.
+        w.add_file_reader("ok.txt", &mut &b"fine"[..], true, None)
+            .unwrap();
+        let zip = w.finish().unwrap();
+        let entries = list_zip(&zip).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(read_zip_entry(&zip, &entries[0]).unwrap(), b"fine");
     }
 }

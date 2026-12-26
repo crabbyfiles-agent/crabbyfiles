@@ -6,6 +6,31 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1741 cycle 2026-12-26: streaming ZIP + delta apply
+
+- ZIP compression streams end to end: new core
+  `DeflateStreamWriter` (256 KiB chunks as non-final
+  fixed-Huffman blocks; matches searched within a chunk)
+  and `ZipStreamWriter` (local header first, data
+  descriptor with ZIP64 sizes, central directory from
+  metadata only), and the app's ZIP compress now streams
+  file -> temp sibling -> rename like TAR.GZ, with
+  progress/cancel between files and no partial archive
+  left behind. Honest limit: streaming deflate has no
+  stored fallback, so incompressible files may expand
+  slightly; 7Z remains whole-archive.
+- Store delta apply streams: new `apply_delta_streaming`
+  stream-hashes the base, streams copy/literal ops in
+  64 KiB chunks with incremental target SHA-256, and
+  refuses wrong base, out-of-bounds ops, truncation and
+  trailing bytes exactly like `apply_delta`.
+  `download_delta_and_stage` reconstructs into a
+  create-new temp file and stages via
+  `stage_artifact_reader`, so the reconstructed artifact
+  is never held whole; the installed base bytes and the
+  delta body remain buffered until the HTTP client grows
+  a streaming response body.
+
 ### Chief 1711 cycle 2026-12-26: aggregate cache/reading bounds, streaming store stage
 
 - Service-worker Cache Storage gains aggregate bounds

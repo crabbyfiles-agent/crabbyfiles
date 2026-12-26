@@ -10,9 +10,10 @@
 //! progress dialog (shared `JobWorker` machinery with File
 //! Tools): bytes/percent/elapsed/ETA, Esc/Cancel stops between
 //! entries, a cancelled compress writes no archive (temp file +
-//! rename on success only; TAR.GZ compress streams each file
-//! through 1 MiB gzip members, so its memory stays bounded
-//! however large the sources), and a cancelled extract leaves the
+//! rename on success only; ZIP and TAR.GZ compress stream each
+//! file from disk — TAR.GZ through 1 MiB gzip members — so
+//! their memory stays bounded however large the sources, while
+//! 7Z remains whole-archive), and a cancelled extract leaves the
 //! files already written in place and says how many. Encrypted
 //! extraction still prompts first-class: the job reports
 //! password-required/wrong-password as typed outcomes and the
@@ -72,7 +73,7 @@ use crabby_core::archive::{
     create_contained_dir, detect_format, extract_archive_with_password_progress_and_report,
     list_archive_with_password, prepare_dest, read_archive_entry_with_password,
     write_contained_file, ArchiveEntry, ArchiveError, ArchiveFormat, ExtractionBudget,
-    ExtractionReport, MtimeRestorer, ZipWriter,
+    ExtractionReport, MtimeRestorer, ZipStreamWriter,
 };
 use crabby_core::archive_browse::{normalize_archive_entry_name, ArchiveTree, BrowseRow};
 use crabby_core::password_prompt::{
@@ -468,29 +469,89 @@ pub(crate) fn compress_zip(paths: &[PathBuf], dest: &Path) -> Result<usize, Stri
     compress_zip_progress(paths, dest, &mut |_, _| true).map_err(|e| e.to_string())
 }
 
-/// [`compress_zip`] with progress and cancellation between
-/// files; a cancelled compress writes nothing.
+/// [`compress_zip`] with progress and cancellation.
+///
+/// Like TAR.GZ (and unlike 7Z, which remains whole-archive via
+/// [`compress_progress`]), this streams end to end: each source
+/// file is copied from disk through the ZIP writer into the
+/// temp sibling as it is deflated, so memory stays bounded
+/// however large the sources or the archive. The user-visible
+/// contract is the same as the shared driver: progress ticks
+/// before each file (cancellation there, at the indeterminate
+/// finalize, or just before the rename discards everything), a
+/// destination that appeared meanwhile is never overwritten,
+/// and cancel or failure leaves neither `dest` nor the temp
+/// file behind.
+///
+/// Honest limits: progress and cancellation are checked
+/// between files, not mid-file, so one huge file deflates to
+/// completion before a cancel takes effect. Streaming also
+/// means the stored-vs-deflated choice cannot be made after
+/// seeing the whole file, so deflate may slightly expand an
+/// incompressible file instead of falling back to stored.
 pub(crate) fn compress_zip_progress(
     paths: &[PathBuf],
     dest: &Path,
     progress: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<usize, CompressError> {
-    compress_progress(
-        paths,
-        dest,
-        progress,
-        ZipWriter::new(),
-        |writer, arc, src, is_dir| {
-            if is_dir {
-                writer.add_dir_with_mtime(arc, mtime_of(src));
-            } else {
-                let bytes = std::fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
-                writer.add_file_with_mtime(arc, &bytes, true, mtime_of(src));
+    use std::io::Write as _;
+
+    let items = collect_for_compress(paths).map_err(CompressError::Failed)?;
+    let total = compress_total(&items);
+    let temp = partial_temp_path(dest);
+    let mut done: u64 = 0;
+    let result = (|| -> Result<usize, CompressError> {
+        let failed = |path: &Path, e: std::io::Error| {
+            CompressError::Failed(format!("{}: {e}", path.display()))
+        };
+        let file = std::fs::File::create(&temp).map_err(|e| failed(&temp, e))?;
+        let mut writer = ZipStreamWriter::new(std::io::BufWriter::new(file));
+        for (arc, src, is_dir) in &items {
+            if *is_dir {
+                writer
+                    .add_dir_with_mtime(arc, mtime_of(src))
+                    .map_err(|e| failed(src, e))?;
+                continue;
             }
-            Ok(())
-        },
-        |writer| writer.finish(),
-    )
+            if !progress(done, total) {
+                return Err(CompressError::Cancelled);
+            }
+            let mut source = std::fs::File::open(src).map_err(|e| failed(src, e))?;
+            // Count what was actually stored, not the metadata
+            // length `total` was summed from: if the file changed
+            // size since collection, progress is advisory and
+            // may not land exactly on `total` before finalize.
+            let stored = writer
+                .add_file_reader(arc, &mut source, true, mtime_of(src))
+                .map_err(|e| failed(src, e))?;
+            done += stored;
+        }
+        // Finalize: write the central directory, indeterminate
+        // until it lands; a cancel here still discards everything.
+        if !progress(done, 0) {
+            return Err(CompressError::Cancelled);
+        }
+        let mut sink = writer.finish().map_err(|e| failed(dest, e))?;
+        sink.flush().map_err(|e| failed(dest, e))?;
+        drop(sink); // close the temp file before renaming it
+        if !progress(done, total) {
+            return Err(CompressError::Cancelled);
+        }
+        if dest.exists() {
+            return Err(CompressError::Failed(format!(
+                "{} already exists",
+                dest.display()
+            )));
+        }
+        std::fs::rename(&temp, dest).map_err(|e| failed(dest, e))?;
+        Ok(items.len())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    } else {
+        let _ = progress(total, total);
+    }
+    result
 }
 
 /// Compress `paths` into a new TAR.GZ at `dest`.
@@ -501,11 +562,12 @@ pub(crate) fn compress_tar_gz(paths: &[PathBuf], dest: &Path) -> Result<usize, S
 
 /// [`compress_tar_gz`] with progress and cancellation.
 ///
-/// Unlike ZIP/7Z (whole-archive via [`compress_progress`]), this
-/// streams end to end: each source file is copied from disk
-/// through the tar writer into 1 MiB gzip members written to the
-/// temp sibling as they fill, so memory stays bounded however
-/// large the sources or the archive. The user-visible contract
+/// Like ZIP (and unlike 7Z, whole-archive via
+/// [`compress_progress`]), this streams end to end: each source
+/// file is copied from disk through the tar writer into 1 MiB
+/// gzip members written to the temp sibling as they fill, so
+/// memory stays bounded however large the sources or the
+/// archive. The user-visible contract
 /// is the same as the shared driver: progress ticks before each
 /// file (cancellation there, at the indeterminate finalize, or
 /// just before the rename discards everything), a destination
@@ -3653,6 +3715,60 @@ mod tests {
         let existing = dir.join("existing.tar.gz");
         std::fs::write(&existing, b"keep me").unwrap();
         let err = compress_tar_gz(&[src], &existing).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep me");
+
+        // No partial temp files from any of the three runs.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("crabby-partial"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1741_zip_streaming_large_cancel_and_existing_dest() {
+        let dir = tempdir("chief1741-zip-stream");
+        // >700 KiB repetitive source: streamed deflate must
+        // roundtrip byte-exact through the normal
+        // listing/extract path.
+        let block: Vec<u8> = (0..4096u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let payload = block.repeat(200); // 819_200 bytes
+        let src = dir.join("big.bin");
+        std::fs::write(&src, &payload).unwrap();
+        let empty = dir.join("empty.txt");
+        std::fs::write(&empty, b"").unwrap();
+
+        let dest = dir.join("out.zip");
+        let count = compress_zip(&[src.clone(), empty.clone()], &dest).unwrap();
+        assert_eq!(count, 2);
+        let data = std::fs::read(&dest).unwrap();
+        let entries = list_archive_with_password(&data, None).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["big.bin", "empty.txt"]);
+        let out = dir.join("extracted");
+        let written = extract_all(&data, &entries, &out, None, None).unwrap();
+        assert_eq!(written.written.len(), 2);
+        assert_eq!(std::fs::read(out.join("big.bin")).unwrap(), payload);
+        assert!(std::fs::read(out.join("empty.txt")).unwrap().is_empty());
+
+        // Cancel at the indeterminate finalize (after streaming):
+        // no dest, no partial temp left behind.
+        let cancelled = dir.join("cancelled.zip");
+        let result = compress_zip_progress(&[src.clone()], &cancelled, &mut |_, total| total != 0);
+        assert!(matches!(result, Err(CompressError::Cancelled)));
+        assert!(!cancelled.exists());
+
+        // A destination that already exists is refused at rename
+        // time and left byte-identical.
+        let existing = dir.join("existing.zip");
+        std::fs::write(&existing, b"keep me").unwrap();
+        let err = compress_zip(&[src], &existing).unwrap_err();
         assert!(err.contains("already exists"), "{err}");
         assert_eq!(std::fs::read(&existing).unwrap(), b"keep me");
 

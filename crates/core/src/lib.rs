@@ -241,8 +241,8 @@ pub use archive::{
     inflate_consumed, inflate_consumed_capped, list_archive, list_zip, mtime_warning_summary,
     open_contained_file, prepare_dest, read_archive_entry, read_zip_entry, safe_join,
     write_contained_file, write_zip_file, ArchiveEntry, ArchiveError, ArchiveFormat,
-    ExtractionBudget, ExtractionLimits, ExtractionReport, MtimeRestorer, MtimeWarning, ZipEntry,
-    ZipWriter,
+    DeflateStreamWriter, ExtractionBudget, ExtractionLimits, ExtractionReport, MtimeRestorer,
+    MtimeWarning, ZipEntry, ZipStreamWriter, ZipWriter,
 };
 pub use bzip2::{decode_bzip2, is_bzip2};
 pub use cab::{is_cab, list_cab, read_cab_entry, CabCompression, CabEntry};
