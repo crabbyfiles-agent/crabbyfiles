@@ -85,7 +85,8 @@ use crabby_suite_ui::{
     app_palette, A11yKey, A11yKeyOutcome, AppPalette, HitMeta, Hits, SuiteA11y, Text,
 };
 use foundation::{Color, Point, Rect};
-use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
+use platform::{create_window, Event, Key, Modifiers, MouseButton, Window, WindowConfig};
+use render::framebuffer::{partial_present_region, DamageSet};
 use render::{Framebuffer, Image, Painter};
 use ui::{Theme, ThemeKind};
 
@@ -6835,6 +6836,38 @@ fn apply_render_state(app: &mut App, state: &str) {
     }
 }
 
+/// Damage-present decision: `None` = full present,
+/// `Some(region)` = present only that region.
+fn present_region_for(damage: &DamageSet, pw: u32, ph: u32) -> Option<(u32, u32, u32, u32)> {
+    partial_present_region(damage, pw, ph)
+}
+
+/// Present `fb` against the previously presented frame:
+/// region-only when damage is bounded, skip identical frames,
+/// full present as fallback. Buffers swap; draw() repaints fully.
+fn present_damage(
+    window: &mut dyn Window,
+    fb: &mut Framebuffer,
+    presented: &mut Framebuffer,
+    pw: u32,
+    ph: u32,
+) {
+    if fb.width() != pw.max(1) || fb.height() != ph.max(1) {
+        fb.resize(pw.max(1), ph.max(1));
+    }
+    if presented.width() != pw.max(1) || presented.height() != ph.max(1) {
+        presented.resize(pw.max(1), ph.max(1));
+    }
+    let damage = fb.compute_damage(presented);
+    if !damage.is_empty() {
+        match present_region_for(&damage, pw, ph) {
+            Some(region) => window.present_region(fb.pixels(), pw, ph, region),
+            None => window.present(fb.pixels(), pw, ph),
+        }
+    }
+    std::mem::swap(fb, presented);
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args = parse_args();
@@ -7199,6 +7232,9 @@ fn main() {
     // click/keyboard/AT command already has a registry.
     sync_a11y(&mut app, w as f32, h as f32);
     let mut last_title = String::new();
+    // Reused frame buffers (previously allocated per present).
+    let mut fb = Framebuffer::new(w.max(1), h.max(1));
+    let mut presented = Framebuffer::new(w.max(1), h.max(1));
     loop {
         let timeout = if app.anim.is_some() || app.slideshow {
             Duration::from_millis(50)
@@ -7290,9 +7326,11 @@ fn main() {
                         }
                         let scale = window.scale_factor();
                         let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-                        let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+                        if fb.width() != pw.max(1) || fb.height() != ph.max(1) {
+                            fb.resize(pw.max(1), ph.max(1));
+                        }
                         draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
-                        window.present(fb.pixels(), pw, ph);
+                        present_damage(&mut *window, &mut fb, &mut presented, pw, ph);
                     }
                     continue;
                 }
@@ -7448,9 +7486,11 @@ fn main() {
             }
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+            if fb.width() != pw.max(1) || fb.height() != ph.max(1) {
+                fb.resize(pw.max(1), ph.max(1));
+            }
             draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
-            window.present(fb.pixels(), pw, ph);
+            present_damage(&mut *window, &mut fb, &mut presented, pw, ph);
         }
     }
 }
@@ -7458,6 +7498,20 @@ fn main() {
 #[cfg(test)]
 mod gui_wiring_tests {
     use super::*;
+
+    #[test]
+    fn damage_present_region_decision() {
+        let a = Framebuffer::new(64, 48);
+        let b = Framebuffer::new(64, 48);
+        assert!(a.compute_damage(&b).is_empty());
+        let mut c = Framebuffer::new(64, 48);
+        c.set_pixel(10, 12, Color::WHITE);
+        let region = present_region_for(&c.compute_damage(&b), 64, 48).expect("small");
+        assert!(region.2 < 64 && region.3 < 48, "{region:?}");
+        let mut d = Framebuffer::new(64, 48);
+        d.fill(Color::WHITE);
+        assert!(present_region_for(&d.compute_damage(&b), 64, 48).is_none());
+    }
 
     #[test]
     fn display_scale_framebuffer_dimensions_and_sublinear_layout() {
