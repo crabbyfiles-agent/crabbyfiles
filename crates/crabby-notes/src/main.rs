@@ -6767,14 +6767,9 @@ fn main() {
         return;
     }
     let explicit_theme = args.theme.or_else(|| {
-        std::env::var("CRABBY_NOTES_THEME").ok().and_then(|v| {
-            match v.to_ascii_lowercase().as_str() {
-                "light" => Some(ThemeKind::Light),
-                "dark" => Some(ThemeKind::Dark),
-                "glass" => Some(ThemeKind::Glass),
-                _ => None,
-            }
-        })
+        std::env::var("CRABBY_NOTES_THEME")
+            .ok()
+            .and_then(|v| theme_from_str(&v))
     });
     let kind = explicit_theme.unwrap_or(ThemeKind::Light);
 
