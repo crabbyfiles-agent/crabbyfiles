@@ -312,6 +312,24 @@ fn echo_bounded(v: &str) -> String {
     }
 }
 
+/// Hostile app/action names must not forge status lines or
+/// spoof direction: strip controls/bidi marks, cap length.
+fn status_safe(v: &str) -> String {
+    let cleaned: String = v
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        })
+        .take(64)
+        .collect();
+    if cleaned.trim().is_empty() {
+        "(unnamed)".into()
+    } else {
+        cleaned
+    }
+}
+
 struct App {
     kind: ThemeKind,
     accent: AccentChoice,
@@ -391,7 +409,7 @@ impl App {
                     center = loaded;
                     store_sync = Some(sync);
                     status = if existed {
-                        format!("Loaded from {}.", path.display())
+                        format!("Loaded from {}.", echo_bounded(&path.display().to_string()))
                     } else {
                         "No store yet; notifications you receive will be saved.".into()
                     };
@@ -771,6 +789,12 @@ impl App {
         // Any activation may mutate the center; the next draw
         // recomputes counts/groups instead of serving stale.
         self.invalidate_derived();
+        // Modal first: stale hits (theme/tab/group/accent/
+        // refresh) must not act behind an open dialog.
+        if self.dialog != Dialog::None && !id.starts_with("dialog-") && !id.starts_with("confirm-")
+        {
+            return;
+        }
         if id == "accent" {
             self.accent = self.accent.next();
             self.status = format!("{} accent", self.accent.name());
@@ -799,7 +823,9 @@ impl App {
         }
         if let Some(app_id) = id.strip_prefix("toggle-group:") {
             let app_id = hit_dec(app_id);
-            if !self.collapsed_groups.remove(&app_id) {
+            if !self.collapsed_groups.remove(&app_id)
+                && self.center.items().iter().any(|n| n.app_id == app_id)
+            {
                 self.collapsed_groups.insert(app_id);
             }
             return;
@@ -809,11 +835,6 @@ impl App {
                 self.tab = n.min(TABS.len() - 1);
                 self.scroll = 0.0;
             }
-            return;
-        }
-        // Dialogs swallow everything except their own controls.
-        if self.dialog != Dialog::None && !id.starts_with("dialog-") && !id.starts_with("confirm-")
-        {
             return;
         }
         match id {
@@ -910,38 +931,44 @@ impl App {
         match verb {
             "card" => {
                 if let Ok(nid) = a.parse::<u64>() {
-                    self.selected = Some(nid);
-                    self.center.mark_read(nid);
+                    if self.center.get(nid).is_some() {
+                        self.selected = Some(nid);
+                        self.center.mark_read(nid);
+                    }
                 }
             }
             "details" | "toast-open" => {
                 if let Ok(nid) = a.parse::<u64>() {
-                    self.selected = Some(nid);
-                    self.dialog = Dialog::Details(nid);
-                    self.toast = None;
+                    if self.center.get(nid).is_some() {
+                        self.selected = Some(nid);
+                        self.dialog = Dialog::Details(nid);
+                        self.toast = None;
+                    }
                 }
             }
             "dismiss" => {
                 if let Ok(nid) = a.parse::<u64>() {
                     if self.center.dismiss(nid, now) {
                         self.status = "Dismissed. It is in History.".into();
+                        if self.toast == Some(nid) {
+                            self.toast = None;
+                        }
+                        self.persist();
                     }
-                    if self.toast == Some(nid) {
-                        self.toast = None;
-                    }
-                    self.persist();
                 }
             }
             "snooze" => {
                 if let Ok(nid) = a.parse::<u64>() {
                     match self.center.snooze(nid, 15, now) {
-                        Ok(_) => self.status = "Snoozed for 15 minutes.".into(),
+                        Ok(_) => {
+                            self.status = "Snoozed for 15 minutes.".into();
+                            if self.toast == Some(nid) {
+                                self.toast = None;
+                            }
+                            self.persist();
+                        }
                         Err(e) => self.status = e,
                     }
-                    if self.toast == Some(nid) {
-                        self.toast = None;
-                    }
-                    self.persist();
                 }
             }
             "action" => {
@@ -950,7 +977,7 @@ impl App {
                         Ok(action) => {
                             self.status = format!(
                                 "Action \"{}\" recorded. App callback is not wired yet.",
-                                action.label
+                                status_safe(&action.label)
                             );
                         }
                         Err(e) => self.status = e,
@@ -974,7 +1001,7 @@ impl App {
                     b,
                     "allowed" | "banners" | "allow_in_focus" | "keep_history" | "digest" | "sound"
                 ) {
-                    self.status = format!("Unknown permission field {b}.");
+                    self.status = format!("Unknown permission field {}.", echo_bounded(b));
                     return;
                 }
                 if !self.center.can_store_permission(a) {
@@ -991,7 +1018,8 @@ impl App {
                     match self.center.set_app_digest(a, &app_name, on) {
                         Ok(dropped) => {
                             self.status = format!(
-                                "{app_name}: Digest {}{}.",
+                                "{}: Digest {}{}.",
+                                status_safe(&app_name),
                                 if on { "on" } else { "off" },
                                 if dropped > 0 {
                                     format!(" ({dropped} queued dropped)")
@@ -1028,7 +1056,11 @@ impl App {
                         ("Keep history", perm.keep_history)
                     }
                 };
-                self.status = format!("{app_name}: {label} {}.", if value { "on" } else { "off" });
+                self.status = format!(
+                    "{}: {label} {}.",
+                    status_safe(&app_name),
+                    if value { "on" } else { "off" }
+                );
                 self.persist();
             }
             "digest-flush" => {
@@ -1052,12 +1084,18 @@ impl App {
             }
             "dialog-snooze" => {
                 if let Dialog::Details(nid) = self.dialog {
-                    let mins: i64 = a.parse().unwrap_or(15);
+                    let mins: i64 = a.parse().unwrap_or(-1);
+                    if !(1..=10_080).contains(&mins) {
+                        self.status = "Snooze length out of range.".into();
+                        return;
+                    }
                     match self.center.snooze(nid, mins, now) {
-                        Ok(_) => self.status = format!("Snoozed for {mins} minutes."),
+                        Ok(_) => {
+                            self.status = format!("Snoozed for {mins} minutes.");
+                            self.persist();
+                        }
                         Err(e) => self.status = e,
                     }
-                    self.persist();
                 }
                 self.dialog = Dialog::None;
             }
@@ -1067,7 +1105,7 @@ impl App {
                         Ok(action) => {
                             self.status = format!(
                                 "Action \"{}\" recorded. App callback is not wired yet.",
-                                action.label
+                                status_safe(&action.label)
                             );
                         }
                         Err(e) => self.status = e,
@@ -1089,7 +1127,7 @@ impl App {
             .selected
             .and_then(|s| ids.iter().position(|i| *i == s))
             .unwrap_or(0);
-        let next = (idx as i32 + delta).clamp(0, ids.len() as i32 - 1) as usize;
+        let next = (idx as i64 + i64::from(delta)).clamp(0, ids.len() as i64 - 1) as usize;
         self.selected = Some(ids[next]);
         self.center.mark_read(ids[next]);
     }
@@ -4059,7 +4097,43 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
     check_render_destination(dest)?;
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
+            // Level by level: create_dir_all through a
+            // symlinked ancestor creates dirs in the target
+            // before any recheck can refuse.
+            let mut cur = std::path::PathBuf::new();
+            for comp in parent.components() {
+                cur.push(comp);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(m) if m.file_type().is_symlink() => {
+                        check_render_destination(dest)?;
+                        if !cur.is_dir() {
+                            return Err(format!(
+                                "refusing symlinked render parent {}",
+                                cur.display()
+                            ));
+                        }
+                    }
+                    Ok(m) if !m.is_dir() => {
+                        return Err(format!(
+                            "render parent is not a directory: {}",
+                            cur.display()
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        std::fs::create_dir(&cur)
+                            .map_err(|e| format!("create render parent: {e}"))?;
+                        let m = std::fs::symlink_metadata(&cur)
+                            .map_err(|e| format!("create render parent: {e}"))?;
+                        if m.file_type().is_symlink() || !m.is_dir() {
+                            return Err(format!(
+                                "refusing symlinked render parent {}",
+                                cur.display()
+                            ));
+                        }
+                    }
+                }
+            }
             check_render_destination(dest)?;
         }
     }
@@ -4101,17 +4175,34 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
             ));
         }
     }
+    #[cfg(unix)]
+    {
+        // Existing file may be world-readable; screenshots
+        // can carry notification titles. Tighten before write.
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("write screenshot png: {e}"))?;
+    }
     file.set_len(0)
         .and_then(|()| file.write_all(png))
         .map_err(|e| format!("write screenshot png: {e}"))
 }
 
 fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
-    args.map(|a| {
-        a.into_string()
-            .map_err(|_| "argument is not valid UTF-8".to_string())
-    })
-    .collect()
+    let mut out = Vec::new();
+    for a in args {
+        if out.len() >= 128 {
+            return Err("too many arguments (try --help)".into());
+        }
+        if a.len() > 16_384 {
+            return Err("argument too long".into());
+        }
+        out.push(
+            a.into_string()
+                .map_err(|_| "argument is not valid UTF-8".to_string())?,
+        );
+    }
+    Ok(out)
 }
 
 const HELP: &str = "\
@@ -4253,7 +4344,9 @@ fn run_serve_dbus(
                     if line.len() > 4096 {
                         // Drain the rest of the overlong line.
                         let mut sink = String::new();
-                        while !line.ends_with('\n') {
+                        let mut drained = 0usize;
+                        while !line.ends_with('\n') && drained <= 1_048_576 {
+                            drained += 4096;
                             sink.clear();
                             match reader.by_ref().take(4096).read_line(&mut sink) {
                                 Ok(0) => break,
@@ -4611,6 +4704,9 @@ fn main() {
     // values fail before a headless mode can act.
     fn env_utf8(name: &str) -> Result<Option<String>, String> {
         match std::env::var(name) {
+            Ok(v) if v.len() > 16_384 => {
+                Err(format!("{name} value too long; refusing to ignore it"))
+            }
             Ok(v) => Ok(Some(v)),
             Err(std::env::VarError::NotPresent) => Ok(None),
             Err(std::env::VarError::NotUnicode(_)) => {
@@ -5692,6 +5788,38 @@ mod third_pass_tests {
         app.activate(&format!("clear-group:{}", hit_enc("a:b")));
         assert!(app.center.items().iter().all(|n| n.app_id == "a"));
         assert_eq!(app.center.items().len(), 1);
+    }
+
+    #[test]
+    fn modal_dialog_blocks_stale_hits_and_forged_ids() {
+        let mut app = App::new(
+            ThemeKind::Light,
+            true,
+            None,
+            None,
+            LocalClock::FixedOffsetMin(-300),
+            true,
+        );
+        let id = app.center.items()[0].id;
+        app.dialog = Dialog::Details(id);
+        app.activate("tab:2");
+        assert_eq!(app.tab, 0);
+        app.activate("theme:dark");
+        assert!(matches!(app.kind, ThemeKind::Light));
+        app.dialog = Dialog::None;
+        app.selected = Some(id);
+        app.activate("details:999999999");
+        assert_eq!(app.selected, Some(id));
+        assert!(matches!(app.dialog, Dialog::None));
+        app.activate("toggle-group:no-such-app");
+        assert!(app.collapsed_groups.is_empty());
+        app.dialog = Dialog::Details(id);
+        app.activate("dialog-snooze:999999999");
+        assert!(matches!(app.dialog, Dialog::Details(_)));
+        assert!(status_safe("a\u{202e}b\nc")
+            .chars()
+            .all(|c| !c.is_control()));
+        assert!(utf8_args((0..200).map(|_| std::ffi::OsString::from("x"))).is_err());
     }
 
     #[test]
