@@ -1116,6 +1116,104 @@ pub fn stage_artifact_bytes(
     })
 }
 
+/// Streaming twin of [`stage_artifact_bytes`]: copy `reader`
+/// to the staged artifact in 64 KiB chunks, hashing the exact
+/// bytes written, and rename into place only on an exact
+/// size + SHA-256 match against the signed entry. A 512 MiB
+/// artifact is never held whole (peak is one chunk); at most
+/// `size + 1` bytes are read, so an oversized source is
+/// refused without being consumed unbounded. `progress`
+/// returning `false` cancels: the temp is removed and any
+/// prior staged artifact stays intact. On any mismatch
+/// nothing is staged (marker is written only after success).
+pub fn stage_artifact_reader(
+    entry: &ManifestEntry,
+    reader: &mut dyn Read,
+    stage_root: &Path,
+    source_label: &str,
+    progress: &mut dyn FnMut(DownloadProgress) -> bool,
+) -> Result<StagedInstall> {
+    ensure_not_revoked(entry)?;
+    ensure_artifact_size(entry.size_bytes, &format!("artifact for {}", entry.app_id))?;
+    if source_label.chars().count() > crate::MAX_ARTIFACT_URL_CHARS
+        || source_label
+            .chars()
+            .any(|c| c.is_control() || crate::is_format_char(c))
+    {
+        return invalid("source label is not marker-safe");
+    }
+    ensure_no_symlink_components(stage_root, &entry.app_id, &entry.version)?;
+    let dir = stage_dir_for(stage_root, &entry.app_id, &entry.version)?;
+    let staged_path = dir.join("artifact.bin");
+    ensure_space(
+        stage_root,
+        SpaceRequirement::for_entry(entry, None)
+            .single_copy_bytes()
+            .saturating_add(existing_len(&staged_path)),
+    )?;
+    let expected_sha = entry.sha256_hex.to_ascii_lowercase();
+    write_atomic_with(&staged_path, |file| {
+        use std::io::Write as _;
+        let mut hasher = foundation::crypto::Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut prefix = [0u8; 4];
+        let mut prefix_len = 0usize;
+        let mut total = 0u64;
+        let limit = entry.size_bytes.saturating_add(1);
+        let mut prog = DownloadProgress::new(entry.size_bytes);
+        while total < limit {
+            let want = ((limit - total).min(buf.len() as u64)) as usize;
+            let n = reader.read(&mut buf[..want])?;
+            if n == 0 {
+                break;
+            }
+            let chunk = &buf[..n];
+            hasher.update(chunk);
+            if prefix_len < prefix.len() {
+                let take = (prefix.len() - prefix_len).min(n);
+                prefix[prefix_len..prefix_len + take].copy_from_slice(&chunk[..take]);
+                prefix_len += take;
+            }
+            file.write_all(chunk)?;
+            total += n as u64;
+            prog.advance_to(total.min(entry.size_bytes));
+            if !progress(prog) {
+                return Err(RemoteError::Cancelled);
+            }
+        }
+        let actual = hex_encode(&hasher.finalize());
+        if total != entry.size_bytes || actual != expected_sha {
+            return Err(RemoteError::HashMismatch {
+                expected: expected_sha.clone(),
+                actual,
+            });
+        }
+        Ok(
+            (prefix_len == 4 && &prefix == b"\x7fELF")
+                || (prefix_len >= 2 && &prefix[..2] == b"MZ"),
+        )
+    })?;
+    write_atomic(
+        &dir.join("staged.txt"),
+        marker_text(
+            &entry.app_id,
+            &entry.version,
+            &entry.sha256_hex.to_ascii_lowercase(),
+            entry.size_bytes,
+            source_label,
+        )
+        .as_bytes(),
+    )?;
+    Ok(StagedInstall {
+        app_id: entry.app_id.clone(),
+        version: entry.version.clone(),
+        sha256_hex: entry.sha256_hex.to_ascii_lowercase(),
+        size_bytes: entry.size_bytes,
+        staged_path,
+        stage_dir: dir,
+    })
+}
+
 /// Read a verified staged install back, re-hashing the artifact.
 /// A tampered/corrupt stage is an error, never silently trusted.
 pub fn pending_staged(
@@ -1363,13 +1461,16 @@ pub fn download_and_stage(
     if !progress(prog) {
         return Err(RemoteError::Cancelled);
     }
-    let bytes = if entry.url.contains("://") {
+    if entry.url.contains("://") {
+        // Network bodies are still whole in memory: the HTTP
+        // client has no streaming response body yet (labeled
+        // residual). Local files stream end to end below.
         let body = fetch_bytes(client, &entry.url, entry.size_bytes)?;
         prog.advance_to(body.len() as u64);
         if !progress(prog) {
             return Err(RemoteError::Cancelled);
         }
-        body
+        stage_artifact_bytes(entry, &body, stage_root, &entry.url)
     } else {
         let base = base_dir.ok_or_else(|| {
             RemoteError::Invalid(format!(
@@ -1378,9 +1479,13 @@ pub fn download_and_stage(
             ))
         })?;
         let path = resolve_relative(base, &entry.url)?;
-        read_file_with_progress(&path, entry.size_bytes, progress)?
-    };
-    stage_artifact_bytes(entry, &bytes, stage_root, &entry.url)
+        // Single no-follow/nonblocking open (FIFO/device inside
+        // the base refuses promptly), then stream file -> stage
+        // temp with incremental hash; never whole in memory.
+        let mut file = crate::open_regular_nofollow(&path)
+            .map_err(|e| RemoteError::Io(format!("{}: {e}", path.display())))?;
+        stage_artifact_reader(entry, &mut file, stage_root, &entry.url, progress)
+    }
 }
 
 fn resolve_relative(base: &Path, rel: &str) -> Result<PathBuf> {
@@ -3707,6 +3812,66 @@ mod tests {
                 .is_err()
         );
         assert!(!dir.join("stage2").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1711_stage_reader_streams_verifies_and_cancels() {
+        let dir = temp_dir("chief1711-stage-reader");
+        let mut artifact: Vec<u8> = (0..200 * 1024).map(|i| (i % 251) as u8).collect();
+        artifact[..4].copy_from_slice(b"\x7fELF");
+        let entry = entry_for("artifacts/a.bin".into(), &artifact);
+        let stage = dir.join("stage");
+        // Multi-chunk stream stages exact bytes, progress seen.
+        let mut seen = 0u64;
+        let staged = stage_artifact_reader(
+            &entry,
+            &mut std::io::Cursor::new(artifact.clone()),
+            &stage,
+            "test",
+            &mut |p| {
+                seen = seen.max(p.downloaded);
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, artifact.len() as u64);
+        assert_eq!(fs::read(&staged.staged_path).unwrap(), artifact);
+        // Hash mismatch: refused, prior staged copy intact.
+        let mut bad = artifact.clone();
+        bad[150 * 1024] ^= 0xff;
+        assert!(stage_artifact_reader(
+            &entry,
+            &mut std::io::Cursor::new(bad),
+            &stage,
+            "test",
+            &mut |_| true,
+        )
+        .is_err());
+        assert_eq!(fs::read(&staged.staged_path).unwrap(), artifact);
+        // Oversized source refused after size+1, not consumed whole.
+        let mut over = artifact.clone();
+        over.extend_from_slice(&vec![7u8; 1024 * 1024]);
+        let mut cursor = std::io::Cursor::new(over);
+        assert!(stage_artifact_reader(&entry, &mut cursor, &stage, "test", &mut |_| true).is_err());
+        assert!(cursor.position() <= artifact.len() as u64 + 1);
+        // Cancel mid-stream: Cancelled, prior staged intact, no temp.
+        let err = stage_artifact_reader(
+            &entry,
+            &mut std::io::Cursor::new(artifact.clone()),
+            &stage,
+            "test",
+            &mut |_| false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RemoteError::Cancelled));
+        assert_eq!(fs::read(&staged.staged_path).unwrap(), artifact);
+        let mut names: Vec<String> = fs::read_dir(staged.staged_path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["artifact.bin", "staged.txt"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

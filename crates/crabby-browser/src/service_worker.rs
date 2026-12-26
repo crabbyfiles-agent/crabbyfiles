@@ -718,6 +718,21 @@ pub const MAX_SYNC_TAGS: usize = 64;
 pub const MAX_SYNC_TAG_CHARS: usize = 256;
 pub const SERVICE_WORKERS_FILE: &str = "service-workers.txt";
 const MAX_SW_FILE_BYTES: u64 = 96 * 1024 * 1024;
+/// Aggregate serialized budget across ALL origins and worker
+/// scripts. Per-origin caps alone cannot bound the file: one
+/// origin at the 64 MiB body cap hex-encodes to 128 MiB, over
+/// the 96 MiB load bound, so `save()` could write a file
+/// `open_service_workers` then refuses whole (every
+/// registration and cache lost). Mutations that would push
+/// the estimated serialized size past this budget are refused
+/// (cache_put / register) or skipped (load), keeping save and
+/// load symmetric. Margin covers line framing not estimated.
+pub const MAX_SW_SERIALIZED_BYTES: usize = 92 * 1024 * 1024;
+/// Aggregate cache entries across all origins (per-origin cap
+/// times unbounded origins was likewise unbounded).
+pub const MAX_CACHE_ENTRIES_TOTAL: usize = 16_384;
+/// Origins holding Cache Storage (empty storages included).
+pub const MAX_CACHE_ORIGINS: usize = 512;
 
 // ------------------------------------------------------------------
 // Process-wide store: registrations + Cache Storage + claimed
@@ -815,6 +830,69 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// Length of `escape_field(s)` without building it.
+fn escaped_len(s: &str) -> usize {
+    s.len()
+        + s.bytes()
+            .filter(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r'))
+            .count()
+}
+
+/// Estimated serialized size of one cache entry line: origin,
+/// cache name and URL escaped, headers escaped, body hex
+/// (2 chars/byte), plus framing.
+fn entry_serialized_len(origin: &str, name: &str, url: &str, resp: &CachedResponse) -> usize {
+    escaped_len(origin)
+        + escaped_len(name)
+        + escaped_len(url)
+        + resp
+            .headers
+            .iter()
+            .map(|(n, v)| escaped_len(n) + escaped_len(v) + 2)
+            .sum::<usize>()
+        + resp.body.len() * 2
+        + 32
+}
+
+impl SwStore {
+    /// Estimated bytes `save()` would write for registrations,
+    /// claims, preload/sync lines and every origin's caches.
+    fn serialized_estimate(&self) -> usize {
+        let mut total = 0usize;
+        for reg in self.registry.registrations() {
+            for worker in [&reg.installing, &reg.waiting, &reg.active]
+                .into_iter()
+                .flatten()
+            {
+                total += escaped_len(&reg.scope)
+                    + escaped_len(&worker.script_url)
+                    + escaped_len(&worker.script_source)
+                    + 64;
+            }
+            total += escaped_len(&reg.scope) + escaped_len(&reg.navigation_preload_header) + 32;
+            for tag in &reg.sync_tags {
+                total += escaped_len(&reg.scope) + escaped_len(tag) + 16;
+            }
+        }
+        for scope in &self.claimed {
+            total += escaped_len(scope) + 16;
+        }
+        for (origin, storage) in &self.caches {
+            for cache in storage.caches_snapshot() {
+                total += escaped_len(origin) + escaped_len(&cache.name) + 16;
+                for (url, resp) in cache.entries_snapshot() {
+                    total += entry_serialized_len(origin, &cache.name, &url, &resp);
+                }
+            }
+        }
+        total
+    }
+
+    fn total_cache_entries(&self) -> usize {
+        self.caches.values().map(|s| s.entry_count()).sum()
+    }
+}
+
 fn state_name(state: WorkerState) -> &'static str {
     match state {
         WorkerState::Installing => "installing",
@@ -905,6 +983,13 @@ impl SwStore {
                 }
             }
         }
+        if text.len() as u64 > MAX_SW_FILE_BYTES {
+            // Should be unreachable given the aggregate budget
+            // enforced on mutation/load; if some path slipped
+            // past, keeping the previous loadable file beats
+            // replacing it with one load refuses whole.
+            return;
+        }
         let tmp = dir.join("service-workers.txt.tmp");
         let target = dir.join(SERVICE_WORKERS_FILE);
         let write = (|| -> std::io::Result<()> {
@@ -979,6 +1064,11 @@ pub fn open_service_workers(dir: &std::path::Path) -> std::io::Result<()> {
                         };
                         let source = unescape_field(fields[6]);
                         if source.len() > MAX_WORKER_SCRIPT_BYTES || !is_secure_context(&scope) {
+                            continue;
+                        }
+                        if loaded.serialized_estimate() + escaped_len(&source) + escaped_len(&scope)
+                            > MAX_SW_SERIALIZED_BYTES
+                        {
                             continue;
                         }
                         loaded.registry.next_id += 1;
@@ -1059,7 +1149,11 @@ pub fn open_service_workers(dir: &std::path::Path) -> std::io::Result<()> {
                     Some("CACHE") if fields.len() == 3 => {
                         let origin = unescape_field(fields[1]);
                         let name = unescape_field(fields[2]);
-                        let _ = loaded.caches.entry(origin).or_default().open(&name);
+                        if loaded.caches.contains_key(&origin)
+                            || loaded.caches.len() < MAX_CACHE_ORIGINS
+                        {
+                            let _ = loaded.caches.entry(origin).or_default().open(&name);
+                        }
                     }
                     Some("ENTRY") if fields.len() == 7 => {
                         let origin = unescape_field(fields[1]);
@@ -1082,6 +1176,25 @@ pub fn open_service_workers(dir: &std::path::Path) -> std::io::Result<()> {
                         let Some(body) = hex_decode(fields[6]) else {
                             continue;
                         };
+                        if !loaded.caches.contains_key(&origin)
+                            && loaded.caches.len() >= MAX_CACHE_ORIGINS
+                        {
+                            continue;
+                        }
+                        if loaded.total_cache_entries() >= MAX_CACHE_ENTRIES_TOTAL {
+                            continue;
+                        }
+                        let candidate = CachedResponse {
+                            status,
+                            headers: headers.clone(),
+                            body: body.clone(),
+                        };
+                        if loaded.serialized_estimate()
+                            + entry_serialized_len(&origin, &name, &url, &candidate)
+                            > MAX_SW_SERIALIZED_BYTES
+                        {
+                            continue;
+                        }
                         let storage = loaded.caches.entry(origin).or_default();
                         if storage.bytes() + body.len() > MAX_CACHE_BYTES_PER_ORIGIN
                             || storage.entry_count() >= MAX_CACHE_ENTRIES_PER_ORIGIN
@@ -1128,6 +1241,11 @@ pub fn sw_register(
         return Err(format!(
             "service worker registration limit reached ({MAX_REGISTRATIONS})"
         ));
+    }
+    if store.serialized_estimate() + escaped_len(&script_source) + escaped_len(&request.scope)
+        > MAX_SW_SERIALIZED_BYTES
+    {
+        return Err("service worker storage budget exceeded (aggregate)".into());
     }
     let hash = hash_script(script_source.as_bytes());
     let outcome = store
@@ -1302,6 +1420,11 @@ pub fn clear_service_workers_for_origin(origin: &str) -> (usize, usize) {
 
 pub fn cache_storage_open(origin: &str, name: &str) -> Result<(), String> {
     let mut store = lock_sw();
+    if !store.caches.contains_key(origin) && store.caches.len() >= MAX_CACHE_ORIGINS {
+        return Err(format!(
+            "Cache Storage quota exceeded ({MAX_CACHE_ORIGINS} origins)"
+        ));
+    }
     store
         .caches
         .entry(origin.to_string())
@@ -1382,11 +1505,16 @@ pub fn cache_put(
     response: CachedResponse,
 ) -> Result<(), String> {
     let mut store = lock_sw();
-    let storage = store.caches.entry(origin.to_string()).or_default();
-    let replaced = storage
-        .get(name)
-        .and_then(|c| c.match_url(url, false))
-        .map(|old| url.len() + old.body.len())
+    let replaced = store
+        .caches
+        .get(origin)
+        .map(|storage| {
+            storage
+                .get(name)
+                .and_then(|c| c.match_url(url, false))
+                .map(|old| url.len() + old.body.len())
+        })
+        .flatten()
         .unwrap_or(0);
     let added = url.len()
         + response.body.len()
@@ -1395,14 +1523,50 @@ pub fn cache_put(
             .iter()
             .map(|(n, v)| n.len() + v.len())
             .sum::<usize>();
-    if storage.bytes() - replaced.min(storage.bytes()) + added > MAX_CACHE_BYTES_PER_ORIGIN {
+    let origin_bytes = store.caches.get(origin).map(|s| s.bytes()).unwrap_or(0);
+    if origin_bytes - replaced.min(origin_bytes) + added > MAX_CACHE_BYTES_PER_ORIGIN {
         return Err("Cache Storage quota exceeded (64 MiB per origin)".into());
     }
-    if replaced == 0 && storage.entry_count() >= MAX_CACHE_ENTRIES_PER_ORIGIN {
+    if replaced == 0
+        && store
+            .caches
+            .get(origin)
+            .map(|s| s.entry_count())
+            .unwrap_or(0)
+            >= MAX_CACHE_ENTRIES_PER_ORIGIN
+    {
         return Err(format!(
             "Cache Storage quota exceeded ({MAX_CACHE_ENTRIES_PER_ORIGIN} entries per origin)"
         ));
     }
+    // Aggregate bounds across origins: total entries, origin
+    // count, and the serialized-file budget (hex bodies make
+    // the per-origin byte cap alone exceed the load bound).
+    if !store.caches.contains_key(origin) && store.caches.len() >= MAX_CACHE_ORIGINS {
+        return Err(format!(
+            "Cache Storage quota exceeded ({MAX_CACHE_ORIGINS} origins)"
+        ));
+    }
+    if replaced == 0 && store.total_cache_entries() >= MAX_CACHE_ENTRIES_TOTAL {
+        return Err(format!(
+            "Cache Storage quota exceeded ({MAX_CACHE_ENTRIES_TOTAL} entries total)"
+        ));
+    }
+    let replaced_serialized = store
+        .caches
+        .get(origin)
+        .and_then(|s| s.get(name))
+        .and_then(|c| c.match_url(url, false))
+        .map(|old| entry_serialized_len(origin, name, url, old))
+        .unwrap_or(0);
+    let added_serialized = entry_serialized_len(origin, name, url, &response);
+    if store.serialized_estimate() - replaced_serialized.min(store.serialized_estimate())
+        + added_serialized
+        > MAX_SW_SERIALIZED_BYTES
+    {
+        return Err("Cache Storage quota exceeded (aggregate storage budget)".into());
+    }
+    let storage = store.caches.entry(origin.to_string()).or_default();
     storage.open(name)?.put(method, url, response)?;
     store.save();
     Ok(())
@@ -2195,5 +2359,45 @@ mod tests {
         let (clients, queued, tags) = sw_live_counts();
         assert_eq!((clients, queued, tags), (0, 0, 1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1711_aggregate_serialized_budget_covers_hex_bodies() {
+        // One origin at the per-origin body cap hex-encodes
+        // past the whole-file load bound: the aggregate budget
+        // must catch what the per-origin cap cannot.
+        let big = CachedResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: vec![0u8; MAX_CACHE_BYTES_PER_ORIGIN],
+        };
+        let len = entry_serialized_len("https://a.example", "c", "https://a.example/x", &big);
+        assert!(len > MAX_SW_SERIALIZED_BYTES);
+        assert!(MAX_SW_SERIALIZED_BYTES < MAX_SW_FILE_BYTES as usize);
+        // Estimate sums across origins, not per origin.
+        let mut store = SwStore::default();
+        for origin in ["https://a.example", "https://b.example"] {
+            let storage = store.caches.entry(origin.into()).or_default();
+            storage
+                .open("c")
+                .unwrap()
+                .put(
+                    "GET",
+                    "https://x.example/",
+                    CachedResponse {
+                        status: 200,
+                        headers: vec![("x-a".into(), "b".into())],
+                        body: vec![1u8; 1000],
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(store.total_cache_entries(), 2);
+        assert!(store.serialized_estimate() > 4000);
+        assert!(store.serialized_estimate() < MAX_SW_SERIALIZED_BYTES);
+        // Escaped-length estimate matches the real escaper.
+        for text in ["plain", "a\\tb", "x\ty\nz\rw", "\\\\"] {
+            assert_eq!(escaped_len(text), escape_field(text).len(), "{text:?}");
+        }
     }
 }

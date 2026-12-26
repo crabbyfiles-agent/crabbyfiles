@@ -60,6 +60,14 @@ pub const MAX_SNAPSHOT_PARAGRAPHS: usize = 40;
 pub const MAX_SNAPSHOT_PARA_CHARS: usize = 2_000;
 pub const MAX_SNAPSHOT_CHARS: usize = 24_000;
 const MAX_SERIALIZED_BYTES: usize = 8 * 1024 * 1024;
+/// Aggregate snapshot+favicon budget kept on load. Per-item
+/// caps alone (5,000 items x 24k snapshot chars, 96k favicon
+/// b64) exceed the 8 MiB serialized bound by >10x, so a list
+/// built entirely through the public API could serialize to a
+/// file `deserialize` refuses whole. `serialize` therefore
+/// guarantees its output fits (see there) and load drops
+/// snapshots/icons past this aggregate instead of the list.
+pub const MAX_AGGREGATE_SNAPSHOT_BYTES: usize = 6 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadingItem {
@@ -967,7 +975,17 @@ impl ReadingList {
     /// (record-separator joined, escaped as one field). v1
     /// (7 fields) and v2 (8 fields) files still load.
     pub fn serialize(&self) -> String {
-        let mut out = String::from("crabby-reading-list v3\n");
+        // Build each line in three degradable forms so the
+        // output can be guaranteed within MAX_SERIALIZED_BYTES
+        // (the load bound): full, snapshot dropped, snapshot +
+        // favicon dropped. Items are newest-first; degradation
+        // and, in the last resort, omission start from the
+        // oldest item, so recent saves keep their offline
+        // snapshot longest. Without this a full list of
+        // snapshot-bearing items serialized past the bound and
+        // the next load returned an empty list.
+        let header = "crabby-reading-list v3\n";
+        let mut lines: Vec<[String; 3]> = Vec::with_capacity(self.items.len());
         for item in &self.items {
             let read = item
                 .read_unix
@@ -990,8 +1008,8 @@ impl ReadingList {
                 )),
                 None => "-".to_string(),
             };
-            out.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            let base = format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 item.id,
                 item.added_unix,
                 read,
@@ -999,9 +1017,35 @@ impl ReadingList {
                 escape(&item.title),
                 escape(&item.tags.join(",")),
                 escape(&item.note),
-                snapshot,
-                favicon,
-            ));
+            );
+            lines.push([
+                format!("{base}\t{snapshot}\t{favicon}\n"),
+                format!("{base}\t-\t{favicon}\n"),
+                format!("{base}\t-\t-\n"),
+            ]);
+        }
+        let mut level = vec![0usize; lines.len()];
+        let mut total: usize = header.len() + lines.iter().map(|l| l[0].len()).sum::<usize>();
+        for target in [1usize, 2] {
+            let mut i = lines.len();
+            while total > MAX_SERIALIZED_BYTES && i > 0 {
+                i -= 1;
+                if level[i] < target {
+                    total -= lines[i][level[i]].len();
+                    level[i] = target;
+                    total += lines[i][target].len();
+                }
+            }
+        }
+        let mut keep = lines.len();
+        while total > MAX_SERIALIZED_BYTES && keep > 0 {
+            keep -= 1;
+            total -= lines[keep][level[keep]].len();
+        }
+        let mut out = String::with_capacity(total);
+        out.push_str(header);
+        for (line, lvl) in lines.iter().take(keep).zip(&level) {
+            out.push_str(&line[*lvl]);
         }
         out
     }
@@ -1021,6 +1065,7 @@ impl ReadingList {
             | Some("crabby-reading-list v3") => {}
             _ => return list,
         }
+        let mut aggregate_snapshot_bytes = 0usize;
         let mut seen_ids = std::collections::HashSet::new();
         let mut seen_urls = std::collections::HashSet::new();
         for line in lines {
@@ -1064,14 +1109,31 @@ impl ReadingList {
             // breach or hash mismatch drops the snapshot,
             // never the item.
             let snapshot = if fields.len() >= 8 && fields[7] != "-" {
-                parse_snapshot_field(&unescape(fields[7]))
+                parse_snapshot_field(&unescape(fields[7])).filter(|snap| {
+                    let bytes: usize = snap.paragraphs.iter().map(|p| p.len()).sum();
+                    if aggregate_snapshot_bytes + bytes > MAX_AGGREGATE_SNAPSHOT_BYTES {
+                        false
+                    } else {
+                        aggregate_snapshot_bytes += bytes;
+                        true
+                    }
+                })
             } else {
                 None
             };
             // Favicon field (v3): malformation or hash
             // mismatch drops the icon, never the item.
             let favicon = if fields.len() == 9 && fields[8] != "-" {
-                parse_favicon_field(&unescape(fields[8]))
+                parse_favicon_field(&unescape(fields[8])).filter(|fav| {
+                    if aggregate_snapshot_bytes + fav.png_base64.len()
+                        > MAX_AGGREGATE_SNAPSHOT_BYTES
+                    {
+                        false
+                    } else {
+                        aggregate_snapshot_bytes += fav.png_base64.len();
+                        true
+                    }
+                })
             } else {
                 None
             };
@@ -1745,5 +1807,39 @@ mod tests {
             .unwrap();
         assert!(list.export_snapshot_html(bare).is_none());
         assert!(list.export_snapshot_html(9999).is_none());
+    }
+
+    #[test]
+    fn chief1711_serialize_never_exceeds_load_bound() {
+        // 400 snapshot-bearing items: per-item caps allow this,
+        // raw serialization would be ~9.6 MB > 8 MiB load bound
+        // and deserialize would return an empty list.
+        let mut list = ReadingList::new();
+        let para = "word ".repeat(400); // 2000 chars
+        let paras: Vec<String> = (0..12).map(|_| para.clone()).collect();
+        for i in 0..400 {
+            list.save_with_metadata(
+                &format!("https://example.com/a{i}"),
+                &format!("Article {i}"),
+                &paras,
+                1000 + i,
+            )
+            .unwrap();
+        }
+        assert_eq!(list.snapshot_count(), 400);
+        let text = list.serialize();
+        assert!(
+            text.len() <= MAX_SERIALIZED_BYTES,
+            "serialized {} > bound",
+            text.len()
+        );
+        let back = ReadingList::deserialize(&text);
+        // Every item survives; only oldest snapshots degrade.
+        assert_eq!(back.len(), 400);
+        assert!(back.snapshot_count() > 0);
+        assert!(back.snapshot_count() < 400);
+        // Newest (front) keeps its snapshot, oldest loses it.
+        assert!(back.items().first().unwrap().snapshot.is_some());
+        assert!(back.items().last().unwrap().snapshot.is_none());
     }
 }

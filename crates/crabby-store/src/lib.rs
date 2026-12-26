@@ -336,10 +336,10 @@ pub use remote::{
     load_cached_validators, parse_pubkey_hex, parse_retry_after, pending_staged, plan_download,
     redact_url_for_display, remote_config_from_env, require_secure_url, resolve_remote_config,
     resolve_remote_config_with_mirrors, save_cached_manifest, save_cached_validators,
-    stage_artifact_bytes, uninstall_artifact, CachedManifest, DownloadPlan, FetchOutcome,
-    GatedCheckReport, InstalledArtifact, RemoteConfig, RemoteError, StagedInstall, Validators,
-    ENV_MANIFEST_MIRRORS, MAX_MANIFEST_MIRRORS, STORE_MANIFEST_MIRRORS, STORE_MANIFEST_URL,
-    STORE_PUBLIC_KEY,
+    stage_artifact_bytes, stage_artifact_reader, uninstall_artifact, CachedManifest, DownloadPlan,
+    FetchOutcome, GatedCheckReport, InstalledArtifact, RemoteConfig, RemoteError, StagedInstall,
+    Validators, ENV_MANIFEST_MIRRORS, MAX_MANIFEST_MIRRORS, STORE_MANIFEST_MIRRORS,
+    STORE_MANIFEST_URL, STORE_PUBLIC_KEY,
 };
 
 // ------------------------------------------------------------------ version

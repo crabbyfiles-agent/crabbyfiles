@@ -6,6 +6,31 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1711 cycle 2026-12-26: aggregate cache/reading bounds, streaming store stage
+
+- Service-worker Cache Storage gains aggregate bounds
+  across all origins: a 92 MiB serialized-file budget
+  (hex-encoded bodies made even one origin at the 64 MiB
+  per-origin cap exceed the 96 MiB load bound, so save
+  could write a file load refused whole), 16,384 total
+  entries and 512 origins, enforced on `cache_put`,
+  registration and load; `save()` also refuses to replace
+  a loadable file with an oversized one.
+- Reading list `serialize()` now guarantees output within
+  the 8 MiB load bound (per-item snapshot/favicon caps
+  alone allowed >10x that, and an over-bound file loaded
+  as an empty list): oldest snapshots degrade first, then
+  favicons, then oldest items; load applies a 6 MiB
+  aggregate snapshot/favicon budget, dropping payloads
+  rather than items.
+- Store staging streams: new `stage_artifact_reader`
+  copies a reader to the staged artifact in 64 KiB chunks
+  with incremental SHA-256, renaming only on exact
+  size+hash, progress/cancel preserved, prior staged copy
+  intact on any refusal; local-file `download_and_stage`
+  uses it end to end. Network/delta bodies remain buffered
+  until the HTTP client grows a streaming response body.
+
 ### Chief 1611 cycle 2026-12-26: streaming TAR.GZ + store install, cache/crash bounds
 
 - TAR.GZ compression streams end to end: new core
