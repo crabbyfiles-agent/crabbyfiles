@@ -700,21 +700,10 @@ pub struct ManualDateTime {
 }
 
 pub fn is_leap_year(y: i32) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+    foundation::time::days_in_month(i64::from(y), 2) == 29
 }
 pub fn days_in_month(year: i32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
+    foundation::time::days_in_month(i64::from(year), month)
 }
 impl ManualDateTime {
     pub fn is_valid(self) -> bool {

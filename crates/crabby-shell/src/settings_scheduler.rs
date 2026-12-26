@@ -62,22 +62,11 @@ pub fn civil_from_days(z: i64) -> (i32, u32, u32) {
 }
 
 pub fn is_leap(year: i32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    foundation::time::days_in_month(i64::from(year), 2) == 29
 }
 
 pub fn days_in_month(year: i32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
+    foundation::time::days_in_month(i64::from(year), month)
 }
 
 /// Weekday 0 = Sunday .. 6 = Saturday. 1970-01-01 was Thursday.
