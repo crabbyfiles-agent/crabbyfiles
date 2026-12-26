@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use crabby_firewall::*;
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::radius_token;
+use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -32,10 +32,12 @@ use ui::{Theme, ThemeKind};
 // Thin field mapping over the shared suite-ui palette
 // (`app_palette` + chrome `Pal`); no per-app colour copy.
 // Shared density/FramePacer/DamageSet are picked up, not forked.
-/// `motion.*` adoption: sidebar/command-bar hover now
-/// fades via the shared `ui::HoverMap`
-/// (`motion.hover-in` 120ms / `motion.hover-out`
-/// 180ms; reduced motion snaps), ticked by the event
+/// `motion.*` adoption: sidebar/command-bar hover fades
+/// via the shared suite-ui `HoverFades` / `hover_fill`
+/// helper (`motion.hover-in` 120ms / `motion.hover-out`
+/// 180ms; reduced motion snaps; slot category 0 =
+/// sidebar profile buttons, 1 = command-bar elements —
+/// theme buttons 0..2, refresh 16), ticked by the event
 /// loop, which caps its wait at the frame interval
 /// while a fade animates. The event-loop sleep cap
 /// below remains a wakeup bound — how long the loop
@@ -44,23 +46,6 @@ use ui::{Theme, ThemeKind};
 /// it stays a named local constant rather than
 /// borrowing a motion token with the wrong meaning.
 const TICK_WAKEUP_CAP: Duration = Duration::from_millis(250);
-
-/// Register `slot`'s hover state for this frame and return its
-/// current fade factor (0.0..=1.0). Called unconditionally for
-/// every sidebar/command element so fade-out progresses after
-/// the pointer leaves; slot category 0 = sidebar elements,
-/// 1 = command-bar elements (theme buttons 0..2, other
-/// buttons 16+).
-fn hover_fade(app: &App, slot: (u8, usize), hovered: bool) -> f32 {
-    app.hover_fades.borrow_mut().set(slot, hovered)
-}
-
-/// Hover fill colour at fade factor `fade`: the existing hover
-/// colour with its alpha scaled, so a settled fade is
-/// pixel-identical to the old instant hover fill.
-fn hover_fill(color: Color, fade: f32) -> Color {
-    color.scale_alpha(fade)
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AccentChoice {
@@ -521,12 +506,11 @@ struct App {
     selected: Option<String>,
     scroll: usize,
     hover: Point,
-    /// Per-element sidebar/command-bar hover fades, keyed
-    /// by (category, index) in the shared `ui::HoverMap`
-    /// (`motion.hover-in` 120ms / `motion.hover-out`
-    /// 180ms; reduced motion snaps). `RefCell` because
-    /// draw registers hover through `&App`.
-    hover_fades: RefCell<ui::HoverMap<(u8, usize)>>,
+    /// Per-element sidebar/command-bar hover fades via
+    /// the shared suite-ui `HoverFades` (`motion.hover-in`
+    /// 120ms / `motion.hover-out` 180ms; reduced motion
+    /// snaps).
+    hover_fades: HoverFades,
     status: String,
     dialog: Option<Dialog>,
     locale: bundle::Locale,
@@ -559,9 +543,7 @@ impl App {
             selected: None,
             scroll: 0,
             hover: Point::new(-100.0, -100.0),
-            hover_fades: RefCell::new(ui::HoverMap::new(
-                crabby_suite_ui::SuiteA11y::load().reduced_motion(),
-            )),
+            hover_fades: HoverFades::new(crabby_suite_ui::SuiteA11y::load().reduced_motion()),
             status: String::new(),
             dialog: None,
             locale: bundle::Locale::En,
@@ -1413,8 +1395,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     {
         let b = l.sidebar_btns[i];
         let active = app.profile_filter == *prof;
-        let fade = hover_fade(
-            app,
+        let fade = app.hover_fades.fade(
             (0, i),
             !active && b.contains(app.hover) && app.dialog.is_none(),
         );
@@ -1527,8 +1508,7 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     .enumerate()
     {
         let b = l.theme_btns[i];
-        let fade = hover_fade(
-            app,
+        let fade = app.hover_fades.fade(
             (1, i),
             app.theme.kind != *kind && b.contains(app.hover) && app.dialog.is_none(),
         );
@@ -1559,7 +1539,9 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
     let r = l.refresh_btn;
-    let fade = hover_fade(app, (1, 16), r.contains(app.hover) && app.dialog.is_none());
+    let fade = app
+        .hover_fades
+        .fade((1, 16), r.contains(app.hover) && app.dialog.is_none());
     if fade > 0.001 {
         p.rounded_rect(
             Rect::new(r.x() + 2.0, r.y() + 2.0, r.width() - 4.0, r.height() - 4.0),
@@ -3354,7 +3336,7 @@ fn main() {
     loop {
         let hover_dt = hover_last_tick.elapsed();
         hover_last_tick = Instant::now();
-        if app.hover_fades.borrow_mut().tick(hover_dt.as_secs_f32()) {
+        if app.hover_fades.tick(hover_dt.as_secs_f32()) {
             for pt in [hover_prev, app.hover] {
                 damage.add_rect(DamageRect::new(
                     (pt.x - 220.0) as i32,
@@ -3369,7 +3351,7 @@ fn main() {
             .wait_duration(Instant::now())
             .unwrap_or(TICK_WAKEUP_CAP)
             .min(TICK_WAKEUP_CAP);
-        if app.hover_fades.borrow().animating() {
+        if app.hover_fades.animating() {
             wait = wait.min(suite::motion::FRAME_INTERVAL);
         }
         match window.next_event(wait) {
@@ -3844,13 +3826,13 @@ mod firewall_ui_tests {
         assert_eq!(hover_fill(color, 0.0).a, 0);
         assert_eq!(hover_fill(color, 0.5).a, 100);
         assert_eq!(hover_fill(color, 1.0), color);
-        let mut map: ui::HoverMap<(u8, usize)> = ui::HoverMap::new(false);
-        assert_eq!(map.set((0, 0), true), 0.0);
-        assert!(map.tick(0.05));
-        let value = map.value(&(0, 0));
+        let fades = HoverFades::new(false);
+        assert_eq!(fades.fade((0, 0), true), 0.0);
+        assert!(fades.tick(0.05));
+        let value = fades.value((0, 0));
         assert!(value > 0.0 && value < 1.0, "mid-fade value {value}");
-        let mut reduced: ui::HoverMap<(u8, usize)> = ui::HoverMap::new(true);
-        assert_eq!(reduced.set((1, 16), true), 1.0);
+        let reduced = HoverFades::new(true);
+        assert_eq!(reduced.fade((1, 16), true), 1.0);
         assert!(!reduced.animating());
     }
     #[test]
