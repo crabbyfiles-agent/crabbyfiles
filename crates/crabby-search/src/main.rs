@@ -50,9 +50,9 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    breakpoint, content, control_token, dialog, elevation, hover_fill, icon_token, panel_size,
-    radius_token, row_pitch, row_pitch_token, scrim_alpha, shadow_alpha, sidebar_token, stroke,
-    wash_alpha, HoverFades,
+    border_alpha, breakpoint, content, control_token, dialog, elevation, hover_fill, icon_token,
+    ink_alpha, panel_size, radius_token, row_pitch, row_pitch_token, scrim_alpha, shadow_alpha,
+    sidebar_token, stroke, wash_alpha, HoverFades,
 };
 
 use std::path::PathBuf;
@@ -1222,7 +1222,7 @@ fn draw_clipped(
         badge_r,
         radius_token(12.0),
         stroke::HAIRLINE,
-        pal.accent.with_alpha(160),
+        pal.accent.with_alpha(border_alpha::STANDARD),
     );
     text.draw_center(
         &mut p,
@@ -1404,9 +1404,9 @@ fn draw_sidebar(
         28.0,
         72.0,
         12.5,
-        Color::WHITE.with_alpha(200),
+        Color::WHITE.with_alpha(ink_alpha::STRONG),
     );
-    let white_a = Color::WHITE.with_alpha(200);
+    let white_a = Color::WHITE.with_alpha(ink_alpha::STRONG);
     text.draw(p, "CATEGORIES", 28.0, 112.0, 12.0, white_a);
     for (i, chip) in CHIPS.iter().enumerate() {
         let r = l.nav[i];
@@ -1766,21 +1766,25 @@ fn draw_confirm_dialog(
 /// severity colour; the rest stay quiet chrome.
 fn chip_colors(tone: ChipTone, pal: &Pal) -> (Color, Color, Color) {
     match tone {
-        ChipTone::Scope => (pal.accent_soft, pal.accent.with_alpha(160), pal.accent_ink),
+        ChipTone::Scope => (
+            pal.accent_soft,
+            pal.accent.with_alpha(border_alpha::STANDARD),
+            pal.accent_ink,
+        ),
         ChipTone::Term | ChipTone::Phrase | ChipTone::Overflow => (pal.chip, pal.border, pal.muted),
         ChipTone::Exclusion => (
             pal.danger.with_alpha(wash_alpha::CHIP),
-            pal.danger.with_alpha(120),
+            pal.danger.with_alpha(border_alpha::CHIP_SOFT),
             pal.danger,
         ),
         ChipTone::Operator => (
             pal.warn.with_alpha(wash_alpha::CHIP),
-            pal.warn.with_alpha(120),
+            pal.warn.with_alpha(border_alpha::CHIP_SOFT),
             pal.warn,
         ),
         ChipTone::Conversion => (
             pal.good.with_alpha(wash_alpha::CHIP),
-            pal.good.with_alpha(120),
+            pal.good.with_alpha(border_alpha::CHIP_SOFT),
             pal.good,
         ),
         ChipTone::Error => (
@@ -1791,7 +1795,7 @@ fn chip_colors(tone: ChipTone, pal: &Pal) -> (Color, Color, Color) {
         ChipTone::Warning => (pal.warn.with_alpha(wash_alpha::TINT), pal.warn, pal.warn),
         ChipTone::Info => (
             pal.info.with_alpha(wash_alpha::CHIP),
-            pal.info.with_alpha(120),
+            pal.info.with_alpha(border_alpha::CHIP_SOFT),
             pal.info,
         ),
         ChipTone::Fix | ChipTone::Relaxation | ChipTone::Suggestion => {
@@ -1967,7 +1971,7 @@ fn draw_list(
                 r,
                 radius_token(12.0),
                 stroke::HAIRLINE,
-                pal.accent.with_alpha(160),
+                pal.accent.with_alpha(border_alpha::STANDARD),
             );
             p.rounded_rect(
                 Rect::new(r.x(), r.y() + 8.0, 4.0, r.height() - 16.0),
@@ -4225,6 +4229,13 @@ mod search6_tests {
         assert_eq!(wash_alpha::CHIP, 28);
         assert_eq!(wash_alpha::TINT, 36);
         assert_eq!(wash_alpha::STATUS, 30);
+    }
+
+    #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(border_alpha::STANDARD, 160);
+        assert_eq!(ink_alpha::STRONG, 200);
+        assert_eq!(border_alpha::CHIP_SOFT, 120);
     }
 
     #[test]

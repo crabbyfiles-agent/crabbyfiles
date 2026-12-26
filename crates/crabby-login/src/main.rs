@@ -29,9 +29,9 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    breakpoint, content, control_token, dialog, elevation, hover_fill, icon_token, panel_size,
-    radius_token, row_pitch, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha,
-    HoverFades,
+    border_alpha, breakpoint, content, control_token, dialog, elevation, hover_fill, icon_token,
+    ink_alpha, panel_size, radius_token, row_pitch, scrim_alpha, shadow_alpha, sidebar_token,
+    stroke, wash_alpha, HoverFades,
 };
 
 use std::time::{Duration, Instant};
@@ -2119,7 +2119,7 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
     // Accent keyline along the top edge.
     p.fill_rect(
         Rect::new(x + 24.0, y + 1.0, w - 48.0, 2.0),
-        pal.accent.with_alpha(170),
+        pal.accent.with_alpha(border_alpha::KEYLINE),
     );
     p.pop_clip();
 }
@@ -2175,7 +2175,7 @@ fn draw_caps_chip_label(
             chip,
             radius_token(8.0),
             stroke::HAIRLINE,
-            pal.border.with_alpha(150),
+            pal.border.with_alpha(border_alpha::CHIP),
         );
         text.draw_center(
             p,
@@ -2207,7 +2207,7 @@ fn draw_clipped(
     if app.a11y.high_contrast {
         pal.muted = pal.ink;
         pal.faint = pal.muted;
-        pal.border = pal.ink.with_alpha(160);
+        pal.border = pal.ink.with_alpha(border_alpha::STANDARD);
     }
     let glass = app.kind == ThemeKind::Glass;
     app.hits.clear();
@@ -2424,7 +2424,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, right: f32, pal
         Point::new(dot.x() + 12.0, dot.y() + 12.0),
         9.0,
         stroke::FINE,
-        Color::WHITE.with_alpha(160),
+        Color::WHITE.with_alpha(border_alpha::STANDARD),
     );
     app.hits.push(dot, "accent-cycle");
     let labels = [
@@ -2552,7 +2552,7 @@ fn draw_greeter_panel(
         chip,
         radius_token(11.0),
         stroke::HAIRLINE,
-        pal.accent_ink.with_alpha(150),
+        pal.accent_ink.with_alpha(border_alpha::CHIP),
     );
     text.draw_center(
         p,
@@ -2611,8 +2611,18 @@ fn draw_greeter_panel(
         // Layered avatar: soft halo, accent disc, white ring.
         p.circle(center, 40.0, pal.accent.with_alpha(wash_alpha::TINT));
         p.circle(center, 34.0, pal.accent);
-        p.circle_border(center, 34.0, stroke::FOCUS, Color::WHITE.with_alpha(200));
-        p.circle_border(center, 40.0, stroke::FINE, pal.accent.with_alpha(120));
+        p.circle_border(
+            center,
+            34.0,
+            stroke::FOCUS,
+            Color::WHITE.with_alpha(border_alpha::RING),
+        );
+        p.circle_border(
+            center,
+            40.0,
+            stroke::FINE,
+            pal.accent.with_alpha(border_alpha::RING_SOFT),
+        );
         text.draw_center(
             p,
             &clean(&user.initials(), 4),
@@ -3544,7 +3554,7 @@ fn dialog_button(
             r,
             radius_token(9.0),
             stroke::HAIRLINE,
-            Color::WHITE.with_alpha(60),
+            Color::WHITE.with_alpha(border_alpha::GLASS),
         );
         text.draw_center(
             p,
@@ -3609,7 +3619,7 @@ fn draw_signed_in_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
             r.x() + 96.0,
             r.y() + 82.0 + i as f32 * 20.0,
             13.5,
-            Color::WHITE.with_alpha(205),
+            Color::WHITE.with_alpha(ink_alpha::BODY),
         );
     }
     let btn = Rect::new(
@@ -3686,7 +3696,7 @@ fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
             r.x() + 96.0,
             r.y() + 82.0 + i as f32 * 20.0,
             13.5,
-            Color::WHITE.with_alpha(205),
+            Color::WHITE.with_alpha(ink_alpha::BODY),
         );
     }
     let by = r.y() + 344.0 - 58.0;
@@ -5574,6 +5584,17 @@ mod ui_overhaul_tests {
         assert_eq!(wash_alpha::TINT, 36);
         assert_eq!(scrim_alpha::LIGHT, 90);
         assert_eq!(wash_alpha::CARD, 22);
+    }
+
+    #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(border_alpha::KEYLINE, 170);
+        assert_eq!(border_alpha::CHIP, 150);
+        assert_eq!(border_alpha::STANDARD, 160);
+        assert_eq!(border_alpha::RING, 200);
+        assert_eq!(border_alpha::RING_SOFT, 120);
+        assert_eq!(border_alpha::GLASS, 60);
+        assert_eq!(ink_alpha::BODY, 205);
     }
 
     #[test]

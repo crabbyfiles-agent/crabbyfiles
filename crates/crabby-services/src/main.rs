@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use crabby_services::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    app_palette, app_palette_with_accent, load_shared_accent, scrim_alpha, shadow_alpha,
-    sidebar_token, wash_alpha, AccentChoice,
+    app_palette, app_palette_with_accent, border_alpha, ink_alpha, load_shared_accent, scrim_alpha,
+    shadow_alpha, sidebar_token, wash_alpha, AccentChoice,
 };
 use crabby_suite_ui::{
     content, control_token, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
@@ -1348,7 +1348,7 @@ fn draw_clipped(
         28.0,
         72.0,
         12.5,
-        Color::WHITE.with_alpha(200),
+        Color::WHITE.with_alpha(ink_alpha::STRONG),
     );
     draw_sidebar(app, text, &mut p, &l);
 
@@ -1397,7 +1397,7 @@ fn draw_clipped(
                 badge,
                 radius_token(11.0),
                 stroke::HAIRLINE,
-                warn(app).with_alpha(180),
+                warn(app).with_alpha(border_alpha::BADGE),
             );
             text.draw_center(
                 &mut p,
@@ -1528,7 +1528,7 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 
 fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = app_palette(app.theme.kind);
-    let white_a = Color::WHITE.with_alpha(200);
+    let white_a = Color::WHITE.with_alpha(ink_alpha::STRONG);
     text.draw(p, "FILTERS", 28.0, 112.0, 12.0, white_a);
     for (i, filter) in StateFilter::ALL.iter().enumerate() {
         let r = l.nav[i];
@@ -2166,7 +2166,11 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 r,
                 radius_token(10.0),
                 stroke::HAIRLINE,
-                t.border.with_alpha(if available { 255 } else { 110 }),
+                t.border.with_alpha(if available {
+                    255
+                } else {
+                    border_alpha::DISABLED
+                }),
             );
         }
         let fg = if destructive && available {
@@ -3525,6 +3529,13 @@ mod services_ui_tests {
         assert_eq!(wash_alpha::CONTROL, 110);
         assert_eq!(wash_alpha::TINT_STRONG, 40);
         assert_eq!(scrim_alpha::STRONG, 150);
+    }
+
+    #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(ink_alpha::STRONG, 200);
+        assert_eq!(border_alpha::BADGE, 180);
+        assert_eq!(border_alpha::DISABLED, 110);
     }
 
     #[test]

@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 use crabby_firewall::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    breakpoint, content, control_token, dialog, elevation, hover_fill, icon_token, panel_size,
-    radius_token, row_pitch, row_pitch_token, scrim_alpha, shadow_alpha, sidebar_token, stroke,
-    wash_alpha, HoverFades,
+    border_alpha, breakpoint, content, control_token, dialog, elevation, hover_fill, icon_token,
+    ink_alpha, panel_size, radius_token, row_pitch, row_pitch_token, scrim_alpha, shadow_alpha,
+    sidebar_token, stroke, wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -168,7 +168,7 @@ fn tokens(kind: ThemeKind, accent: AccentChoice) -> Tokens {
         bg_bottom: app.bg_bottom,
         sidebar: app.sidebar,
         sidebar_ink: Color::WHITE,
-        sidebar_muted: Color::WHITE.with_alpha(172),
+        sidebar_muted: Color::WHITE.with_alpha(ink_alpha::SIDEBAR_MUTED),
         panel: app.card,
         panel2: app.content,
         ink: app.ink,
@@ -1477,7 +1477,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         card,
         radius_token(14.0),
         stroke::HAIRLINE,
-        Color::WHITE.with_alpha(36),
+        Color::WHITE.with_alpha(border_alpha::FAINT),
     );
     text.draw(
         p,
@@ -3790,7 +3790,10 @@ mod firewall_ui_tests {
             assert_eq!(tk.bg_bottom, app.bg_bottom);
             assert_eq!(tk.sidebar, app.sidebar);
             assert_eq!(tk.sidebar_ink, Color::WHITE);
-            assert_eq!(tk.sidebar_muted, Color::WHITE.with_alpha(172));
+            assert_eq!(
+                tk.sidebar_muted,
+                Color::WHITE.with_alpha(ink_alpha::SIDEBAR_MUTED)
+            );
             assert_eq!(tk.panel, app.card);
             assert_eq!(tk.panel2, app.content);
             assert_eq!(tk.ink, app.ink);
@@ -3961,6 +3964,12 @@ mod firewall_ui_tests {
         assert_eq!(wash_alpha::PANEL_HOVER, 160);
         assert_eq!(wash_alpha::TINT, 36);
         assert_eq!(scrim_alpha::MEDIUM, 120);
+    }
+
+    #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(ink_alpha::SIDEBAR_MUTED, 172);
+        assert_eq!(border_alpha::FAINT, 36);
     }
 
     #[test]

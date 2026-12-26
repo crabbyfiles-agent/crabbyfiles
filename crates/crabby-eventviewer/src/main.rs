@@ -26,8 +26,8 @@ use crabby_eventviewer::Event as LogEvent;
 use crabby_eventviewer::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    app_palette, app_palette_with_accent, load_shared_accent, scrim_alpha, shadow_alpha,
-    sidebar_token, wash_alpha, AccentChoice,
+    app_palette, app_palette_with_accent, border_alpha, ink_alpha, load_shared_accent, scrim_alpha,
+    shadow_alpha, sidebar_token, wash_alpha, AccentChoice,
 };
 use crabby_suite_ui::{
     content, control_token, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
@@ -1224,7 +1224,9 @@ fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, danger:
         radius_token(10.0),
         stroke::HAIRLINE,
         if danger {
-            suite::palette(app.theme.kind).danger.with_alpha(160)
+            suite::palette(app.theme.kind)
+                .danger
+                .with_alpha(border_alpha::STANDARD)
         } else {
             pal.line
         },
@@ -1436,7 +1438,7 @@ fn draw_clipped(
         28.0,
         72.0,
         12.5,
-        Color::WHITE.with_alpha(175),
+        Color::WHITE.with_alpha(ink_alpha::SIDEBAR),
     );
     draw_sidebar(app, text, &mut p, &l);
 
@@ -1630,7 +1632,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = app_palette_with_accent(app.theme.kind, app.accent);
     let accent_fill = pal.accent;
-    let white_a = Color::WHITE.with_alpha(175);
+    let white_a = Color::WHITE.with_alpha(ink_alpha::SIDEBAR);
     text.draw(p, tr(app.locale, Msg::Sources), 28.0, 112.0, 12.0, white_a);
 
     let page = visible_sources(l);
@@ -1808,7 +1810,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             note.x() + 12.0,
             note.y() + 22.0 + i as f32 * 16.0,
             12.0,
-            Color::WHITE.with_alpha(200),
+            Color::WHITE.with_alpha(ink_alpha::STRONG),
         );
     }
 }
@@ -2149,7 +2151,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         pill,
         radius_token(13.0),
         stroke::HAIRLINE,
-        level_color(e.level, t).with_alpha(140),
+        level_color(e.level, t).with_alpha(border_alpha::MEDIUM),
     );
     level_icon(
         text,
@@ -2301,7 +2303,7 @@ fn draw_confirm_dialog(app: &App, text: &Text, p: &mut Painter, l: &Layout, w: f
         r,
         radius_token(10.0),
         stroke::HAIRLINE,
-        danger.with_alpha(180),
+        danger.with_alpha(border_alpha::BADGE),
     );
     text.draw_center(
         p,
@@ -3534,6 +3536,15 @@ mod audit_resume1_main_tests {
         assert_eq!(wash_alpha::TINT_STRONG, 40);
         assert_eq!(wash_alpha::TRACK, 90);
         assert_eq!(scrim_alpha::MEDIUM_SOFT, 110);
+    }
+
+    #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(border_alpha::STANDARD, 160);
+        assert_eq!(ink_alpha::SIDEBAR, 175);
+        assert_eq!(ink_alpha::STRONG, 200);
+        assert_eq!(border_alpha::MEDIUM, 140);
+        assert_eq!(border_alpha::BADGE, 180);
     }
 
     #[test]

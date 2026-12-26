@@ -109,9 +109,9 @@ pub mod scrim_alpha {
 /// panels, named by surface role. Colour stays at call
 /// sites (accent, danger, warn, panel and white washes are
 /// per-surface choices); only the alpha is tokenised here.
-/// Border strokes, text ink, opaque (255) fills and
-/// icon/data-viz detail alphas are deliberately not on
-/// this scale. Values are nominal 0..=255 alphas and do
+/// Border strokes and text ink live on
+/// [`border_alpha`] / [`ink_alpha`]; opaque (255) fills
+/// and icon/data-viz detail alphas are not on this scale. Values are nominal 0..=255 alphas and do
 /// not scale by density. Near-duplicate levels (and
 /// same-value roles such as [`TRACK`] / [`DISABLED`]) are
 /// preserved exactly rather than reconciled.
@@ -167,6 +167,85 @@ pub mod wash_alpha {
     pub const LOCKED: u8 = 140;
     /// Hover row panel wash (firewall).
     pub const PANEL_HOVER: u8 = 160;
+}
+
+/// `color.border.alpha.*` scale: the exact border, divider,
+/// keyline and ring stroke opacities the system apps already
+/// drew, named by surface role. Colour stays at call sites;
+/// only alpha is tokenised. Icon/data-viz detail strokes,
+/// decorative wallpaper alphas and opaque (255) borders are
+/// deliberately not on this scale. Values are nominal
+/// 0..=255 alphas and do not scale by density.
+/// Near-duplicate and same-value role levels are preserved
+/// exactly rather than reconciled.
+pub mod border_alpha {
+    /// Faint glass-card border (firewall).
+    pub const FAINT: u8 = 36;
+    /// Sidebar divider (launcher).
+    pub const DIVIDER: u8 = 45;
+    /// Glass button border (login).
+    pub const GLASS: u8 = 60;
+    /// Soft divider / pin / top-highlight stroke.
+    pub const SOFT: u8 = 90;
+    /// Unavailable control border (services).
+    pub const DISABLED: u8 = 110;
+    /// Soft semantic chip border (search).
+    pub const CHIP_SOFT: u8 = 120;
+    /// Soft avatar outer ring (lock/login).
+    pub const RING_SOFT: u8 = 120;
+    /// Stronger divider (security audit list).
+    pub const DIVIDER_STRONG: u8 = 130;
+    /// Selected / severity / pill border.
+    pub const MEDIUM: u8 = 140;
+    /// Chip / banner border.
+    pub const CHIP: u8 = 150;
+    /// Standard accent / semantic / high-contrast border.
+    pub const STANDARD: u8 = 160;
+    /// Accent top keyline / danger button border.
+    pub const KEYLINE: u8 = 170;
+    /// Badge / danger-action border.
+    pub const BADGE: u8 = 180;
+    /// Avatar inner ring (lock/login).
+    pub const RING: u8 = 200;
+}
+
+/// `color.ink.alpha.*` scale: the exact translucent text
+/// and glyph ink opacities the system apps already drew,
+/// named by role. Colour stays at call sites; only alpha
+/// is tokenised. Opaque (255) ink and icon/data-viz detail
+/// alphas are deliberately not on this scale. Values are
+/// nominal 0..=255 alphas and do not scale by density.
+/// Near-duplicate levels are preserved exactly rather than
+/// reconciled.
+pub mod ink_alpha {
+    /// Disabled action ink (devmgr).
+    pub const DISABLED: u8 = 120;
+    /// Placeholder ink (disk dialog).
+    pub const PLACEHOLDER: u8 = 140;
+    /// Muted count ink (launcher hero).
+    pub const MUTED: u8 = 150;
+    /// Faint timestamp ink (notifications toast).
+    pub const FAINT: u8 = 160;
+    /// Muted sidebar ink (devmgr/firewall).
+    pub const SIDEBAR_MUTED: u8 = 172;
+    /// Sidebar section ink (event viewer).
+    pub const SIDEBAR: u8 = 175;
+    /// Muted taskbar ink (launcher).
+    pub const MUTED_STRONG: u8 = 180;
+    /// Subtitle ink (disk/launcher).
+    pub const SUBTITLE: u8 = 190;
+    /// Strong sidebar / note / close-glyph ink.
+    pub const STRONG: u8 = 200;
+    /// Dialog / toast body ink.
+    pub const BODY: u8 = 205;
+    /// Card body ink (launcher).
+    pub const CARD: u8 = 210;
+    /// Active on-accent ink (launcher).
+    pub const ON_ACCENT: u8 = 210;
+    /// Bright sidebar ink (security).
+    pub const SIDEBAR_BRIGHT: u8 = 225;
+    /// Active navigation ink (security).
+    pub const NAV: u8 = 235;
 }
 
 /// `stroke.width.*` scale: the exact border / line /
@@ -1069,6 +1148,38 @@ mod tests {
         assert_eq!(wash_alpha::SURFACE, 120);
         assert_eq!(wash_alpha::LOCKED, 140);
         assert_eq!(wash_alpha::PANEL_HOVER, 160);
+    }
+
+    #[test]
+    fn border_ink_alpha_scales_pinned() {
+        assert_eq!(border_alpha::FAINT, 36);
+        assert_eq!(border_alpha::DIVIDER, 45);
+        assert_eq!(border_alpha::GLASS, 60);
+        assert_eq!(border_alpha::SOFT, 90);
+        assert_eq!(border_alpha::DISABLED, 110);
+        assert_eq!(border_alpha::CHIP_SOFT, 120);
+        assert_eq!(border_alpha::RING_SOFT, 120);
+        assert_eq!(border_alpha::DIVIDER_STRONG, 130);
+        assert_eq!(border_alpha::MEDIUM, 140);
+        assert_eq!(border_alpha::CHIP, 150);
+        assert_eq!(border_alpha::STANDARD, 160);
+        assert_eq!(border_alpha::KEYLINE, 170);
+        assert_eq!(border_alpha::BADGE, 180);
+        assert_eq!(border_alpha::RING, 200);
+        assert_eq!(ink_alpha::DISABLED, 120);
+        assert_eq!(ink_alpha::PLACEHOLDER, 140);
+        assert_eq!(ink_alpha::MUTED, 150);
+        assert_eq!(ink_alpha::FAINT, 160);
+        assert_eq!(ink_alpha::SIDEBAR_MUTED, 172);
+        assert_eq!(ink_alpha::SIDEBAR, 175);
+        assert_eq!(ink_alpha::MUTED_STRONG, 180);
+        assert_eq!(ink_alpha::SUBTITLE, 190);
+        assert_eq!(ink_alpha::STRONG, 200);
+        assert_eq!(ink_alpha::BODY, 205);
+        assert_eq!(ink_alpha::CARD, 210);
+        assert_eq!(ink_alpha::ON_ACCENT, 210);
+        assert_eq!(ink_alpha::SIDEBAR_BRIGHT, 225);
+        assert_eq!(ink_alpha::NAV, 235);
     }
 
     #[test]

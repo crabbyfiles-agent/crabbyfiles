@@ -24,9 +24,9 @@ use std::time::{Duration, Instant};
 use crabby_diskmgr::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    content, control_token, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
-    row_pitch, row_pitch_token, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha,
-    HoverFades,
+    border_alpha, content, control_token, dialog, elevation, hover_fill, icon_token, ink_alpha,
+    panel_size, radius_token, row_pitch, row_pitch_token, scrim_alpha, shadow_alpha, sidebar_token,
+    stroke, wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -1745,7 +1745,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
         p.fill_rect(
             Rect::new(r.x() + 8.0, r.y() + 1.0, (r.width() - 16.0).max(0.0), 1.0),
-            Color::WHITE.with_alpha(90),
+            Color::WHITE.with_alpha(border_alpha::SOFT),
         );
         if selected {
             p.border(r, radius_token(8.0), stroke::STRONG, Color::WHITE);
@@ -1776,7 +1776,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 r.x() + 16.0,
                 r.center().y + 16.0,
                 11.0,
-                fg.with_alpha(190),
+                fg.with_alpha(ink_alpha::SUBTITLE),
             );
             text.draw_right(
                 p,
@@ -2438,7 +2438,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             btn,
             radius_token(10.0),
             stroke::HAIRLINE,
-            tk.danger.with_alpha(170),
+            tk.danger.with_alpha(border_alpha::KEYLINE),
         );
         draw_lock_icon(
             p,
@@ -2594,7 +2594,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             {
                 tk.good
             } else {
-                tk.danger.with_alpha(160)
+                tk.danger.with_alpha(border_alpha::STANDARD)
             },
         );
         if d.typed.is_empty() {
@@ -2604,7 +2604,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 input.x() + 14.0,
                 input.center().y + 5.0,
                 15.0,
-                muted.with_alpha(140),
+                muted.with_alpha(ink_alpha::PLACEHOLDER),
             );
         } else {
             text.draw(
@@ -2654,7 +2654,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         cancel,
         radius_token(10.0),
         stroke::HAIRLINE,
-        muted.with_alpha(160),
+        muted.with_alpha(border_alpha::STANDARD),
     );
     text.draw_center(
         p,
@@ -3587,6 +3587,15 @@ mod audit_disk3_gui_tests {
         assert_eq!(wash_alpha::HOVER_TINT, 30);
         assert_eq!(scrim_alpha::STRONG, 150);
         assert_eq!(wash_alpha::DISABLED, 90);
+    }
+
+    #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(border_alpha::SOFT, 90);
+        assert_eq!(ink_alpha::SUBTITLE, 190);
+        assert_eq!(border_alpha::KEYLINE, 170);
+        assert_eq!(border_alpha::STANDARD, 160);
+        assert_eq!(ink_alpha::PLACEHOLDER, 140);
     }
 
     #[test]

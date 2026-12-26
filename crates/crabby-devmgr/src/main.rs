@@ -31,9 +31,9 @@ use std::time::{Duration, Instant};
 use crabby_devmgr::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    content, control_token, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
-    row_pitch, row_pitch_token, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha,
-    HoverFades,
+    border_alpha, content, control_token, dialog, elevation, hover_fill, icon_token, ink_alpha,
+    panel_size, radius_token, row_pitch, row_pitch_token, scrim_alpha, shadow_alpha, sidebar_token,
+    stroke, wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -2536,7 +2536,7 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 r,
                 radius_token(12.0),
                 stroke::HAIRLINE,
-                tk.accent.with_alpha(140),
+                tk.accent.with_alpha(border_alpha::MEDIUM),
             );
         } else if r.contains(app.hover) {
             p.rounded_rect(r, radius_token(12.0), tk.surface_panel2);
@@ -2716,7 +2716,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         y += 22.0 + (vlines.len().saturating_sub(1) as f32) * 16.0;
         p.fill_rect(
             Rect::new(x, divider_y, inner_w, 1.0),
-            tk.border.with_alpha(90),
+            tk.border.with_alpha(border_alpha::SOFT),
         );
     }
     if shown_rows < rows.len() {
@@ -2749,7 +2749,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         card,
         radius_token(14.0),
         stroke::HAIRLINE,
-        sev_color.with_alpha(140),
+        sev_color.with_alpha(border_alpha::MEDIUM),
     );
     p.rounded_rect(Rect::new(x, diag_top, 4.0, diag_h), 2.0, sev_color);
     text.draw(p, "DIAGNOSIS", x + 14.0, diag_top + 22.0, 10.5, sev_color);
@@ -2811,8 +2811,11 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ub,
         urad,
         stroke::HAIRLINE,
-        tk.danger
-            .with_alpha(if uninstall_block.is_none() { 255 } else { 90 }),
+        tk.danger.with_alpha(if uninstall_block.is_none() {
+            255
+        } else {
+            border_alpha::SOFT
+        }),
     );
     text.draw_center(
         p,
@@ -2820,8 +2823,11 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ub.center().x,
         ub.center().y + 5.0,
         13.5,
-        tk.danger
-            .with_alpha(if uninstall_block.is_none() { 255 } else { 120 }),
+        tk.danger.with_alpha(if uninstall_block.is_none() {
+            255
+        } else {
+            ink_alpha::DISABLED
+        }),
     );
     let update_block = action_block_reason(dev, Action::UpdateDriver, app.permission);
     if let Some(reason) = toggle_block
@@ -2890,7 +2896,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             r.right() - 20.0 - keys_w,
             r.center().y + 4.5,
             12.0,
-            Color::WHITE.with_alpha(172),
+            Color::WHITE.with_alpha(ink_alpha::SIDEBAR_MUTED),
         );
     }
 }
@@ -4308,6 +4314,14 @@ mod devmgr_ui_tests {
         assert_eq!(wash_alpha::TINT, 36);
         assert_eq!(wash_alpha::CARD, 22);
         assert_eq!(scrim_alpha::MEDIUM, 120);
+    }
+
+    #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(border_alpha::MEDIUM, 140);
+        assert_eq!(border_alpha::SOFT, 90);
+        assert_eq!(ink_alpha::DISABLED, 120);
+        assert_eq!(ink_alpha::SIDEBAR_MUTED, 172);
     }
 
     #[test]

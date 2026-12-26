@@ -30,8 +30,9 @@ use crabby_security::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::chrome::Hits;
 use crabby_suite_ui::{
-    app_palette, app_palette_with_accent, load_shared_accent, scrim_alpha, shadow_alpha,
-    sidebar_token, wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, SuiteA11y,
+    app_palette, app_palette_with_accent, border_alpha, ink_alpha, load_shared_accent, scrim_alpha,
+    shadow_alpha, sidebar_token, wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta,
+    SuiteA11y,
 };
 use crabby_suite_ui::{
     breakpoint, content, control_token, dialog, elevation, hover_fill, icon_token, panel_size,
@@ -1742,7 +1743,7 @@ fn pill(text: &Text, p: &mut Painter, label: &str, right: f32, cy: f32, color: C
         r,
         radius_token(13.0),
         stroke::HAIRLINE,
-        color.with_alpha(160),
+        color.with_alpha(border_alpha::STANDARD),
     );
     p.circle(Point::new(r.x() + 13.0, cy), 4.0, color);
     text.draw(p, label, r.x() + 22.0, cy + 4.5, 12.0, color);
@@ -2191,7 +2192,7 @@ fn draw_clipped(
         28.0,
         78.0,
         12.5,
-        Color::WHITE.with_alpha(225),
+        Color::WHITE.with_alpha(ink_alpha::SIDEBAR_BRIGHT),
     );
     text.draw(
         &mut p,
@@ -2199,7 +2200,7 @@ fn draw_clipped(
         28.0,
         96.0,
         12.5,
-        Color::WHITE.with_alpha(225),
+        Color::WHITE.with_alpha(ink_alpha::SIDEBAR_BRIGHT),
     );
     for (i, page) in Page::ALL.into_iter().enumerate() {
         let r = l.nav[i];
@@ -2216,7 +2217,7 @@ fn draw_clipped(
         let col = if active {
             pal.on_accent
         } else {
-            Color::WHITE.with_alpha(235)
+            Color::WHITE.with_alpha(ink_alpha::NAV)
         };
         icon_nav(&mut p, page, r.x() + 26.0, r.center().y, col);
         text.draw(
@@ -2271,7 +2272,7 @@ fn draw_clipped(
         28.0,
         foot.y() + 37.0,
         11.5,
-        Color::WHITE.with_alpha(225),
+        Color::WHITE.with_alpha(ink_alpha::SIDEBAR_BRIGHT),
     );
     button(
         app,
@@ -2622,7 +2623,7 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 Point::new(list.x() + 18.0, ry),
                 Point::new(list.right() - 18.0, ry),
                 stroke::HAIRLINE,
-                t.border.with_alpha(140),
+                t.border.with_alpha(border_alpha::MEDIUM),
             );
         }
         let cy = ry + row_h / 2.0;
@@ -3114,7 +3115,7 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 Point::new(audit.x() + 16.0, y - 18.0),
                 Point::new(audit.right() - 16.0, y - 18.0),
                 stroke::HAIRLINE,
-                t.border.with_alpha(130),
+                t.border.with_alpha(border_alpha::DIVIDER_STRONG),
             );
         }
         let col = match e.decision.as_str() {
@@ -5965,6 +5966,15 @@ mod security_ui_tests {
         assert_eq!(wash_alpha::LOCKED, 140);
         assert_eq!(wash_alpha::STATUS, 30);
         assert_eq!(scrim_alpha::MEDIUM, 120);
+    }
+
+    #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(border_alpha::STANDARD, 160);
+        assert_eq!(ink_alpha::SIDEBAR_BRIGHT, 225);
+        assert_eq!(ink_alpha::NAV, 235);
+        assert_eq!(border_alpha::MEDIUM, 140);
+        assert_eq!(border_alpha::DIVIDER_STRONG, 130);
     }
 
     #[test]
