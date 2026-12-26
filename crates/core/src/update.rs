@@ -733,7 +733,11 @@ pub fn check_for_update(
         return Err(UpdateError::NotConfigured);
     }
     require_secure_url(manifest_url)?;
-    let response = client
+    // Cap while reading, not after: a hostile manifest URL
+    // must not buffer unbounded before the size check.
+    let mut capped = client.clone();
+    capped.max_body_bytes = capped.max_body_bytes.min(MAX_MANIFEST_BYTES as u64);
+    let response = capped
         .get(manifest_url)
         .map_err(|e| UpdateError::Network(e.to_string()))?;
     if !response.is_success() {
@@ -792,7 +796,13 @@ pub fn download_and_stage(
     stage_dir: &Path,
 ) -> Result<StagedUpdate> {
     require_secure_url(&artifact.url)?;
-    let response = client
+    // The signed size is the exact cap: one byte more is
+    // refused while reading, never buffered then compared.
+    let mut capped = client.clone();
+    capped.max_body_bytes = capped
+        .max_body_bytes
+        .min(artifact.size.min(MAX_ARTIFACT_BYTES));
+    let response = capped
         .get(&artifact.url)
         .map_err(|e| UpdateError::Network(e.to_string()))?;
     if !response.is_success() {

@@ -4833,8 +4833,8 @@ impl AgentApi {
                 already_satisfied.push(app.app_id.clone());
                 continue;
             }
-            let bytes = by_id[app.app_id.as_str()].to_vec();
-            match self.install(&app.app_id, &bytes, true, now) {
+            let bytes = by_id[app.app_id.as_str()];
+            match self.install(&app.app_id, bytes, true, now) {
                 Ok(state) => installed.push((
                     app.app_id.clone(),
                     state

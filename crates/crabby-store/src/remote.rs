@@ -526,10 +526,11 @@ fn is_retryable_status(status: u16) -> bool {
 /// GET with manual redirect handling: each hop is validated
 /// with [`require_secure_url`] *before* it is requested,
 /// bodies are capped at `max_bytes`, and only 2xx is
-/// success. The underlying client buffers the whole body
-/// (no streaming in `HttpClient` yet), so callers report
-/// progress as start/complete for network downloads rather
-/// than inventing intermediate numbers.
+/// success. The cap is pushed into the client so it is
+/// enforced while reading, not after buffering; the body is
+/// still whole in memory (no streaming response yet), so
+/// callers report progress as start/complete for network
+/// downloads rather than inventing intermediate numbers.
 pub fn fetch_bytes(client: &HttpClient, url: &str, max_bytes: u64) -> Result<Vec<u8>> {
     match fetch_bytes_conditional(client, url, max_bytes, &Validators::default())? {
         FetchOutcome::Body { bytes, .. } => Ok(bytes),
@@ -565,6 +566,7 @@ pub fn fetch_bytes_conditional(
     // downgrade hop is refused before any bytes are requested.
     let mut hop_client = client.clone();
     hop_client.follow_redirects = false;
+    hop_client.max_body_bytes = hop_client.max_body_bytes.min(max_bytes);
     for _ in 0..=MAX_REDIRECTS {
         let mut headers: Vec<(String, String)> = Vec::new();
         if send_validators {

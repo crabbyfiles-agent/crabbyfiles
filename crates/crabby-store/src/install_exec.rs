@@ -629,6 +629,9 @@ pub fn execute_install_batch(
                 .map_err(|e| e.to_string())?;
             stage_artifact_bytes(entry, &bytes, &home.join("stage"), "batch-install")
                 .map_err(|e| e.to_string())?;
+            // install_staged re-reads the staged artifact;
+            // do not hold both 512 MiB copies at once.
+            drop(bytes);
             install_staged(&home.join("stage"), &home.join("install"), entry)
                 .map_err(|e| e.to_string())?;
             Ok(())

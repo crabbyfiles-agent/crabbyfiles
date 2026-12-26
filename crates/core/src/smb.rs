@@ -3187,6 +3187,10 @@ impl SmbClient {
         Ok(all)
     }
 
+    /// Whole-file reads are capped like SFTP/FTP/HTTP
+    /// (1 GiB): a lying or growing server cannot buffer
+    /// without bound. `end_of_file` over the cap is refused
+    /// up front; bytes actually read are judged too.
     pub fn read_file(&mut self, path: &str) -> SmbResult<Vec<u8>> {
         let created = self.create(&CreateRequest::open_read(path))?;
         let chunk = self
@@ -3195,11 +3199,20 @@ impl SmbClient {
             .map(|s| s.max_read_size)
             .unwrap_or(64 * 1024)
             .clamp(4096, 1024 * 1024);
+        const MAX_SMB_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+        if created.end_of_file > MAX_SMB_FILE_BYTES {
+            let _ = self.close(&created.file_id);
+            return Err(SmbError::Malformed("file exceeds 1073741824 byte cap"));
+        }
         let mut data = Vec::new();
         loop {
             let part = self.read(&created.file_id, data.len() as u64, chunk)?;
             if part.is_empty() {
                 break;
+            }
+            if data.len() as u64 + part.len() as u64 > MAX_SMB_FILE_BYTES {
+                let _ = self.close(&created.file_id);
+                return Err(SmbError::Malformed("file exceeds 1073741824 byte cap"));
             }
             data.extend_from_slice(&part);
             if created.end_of_file > 0 && data.len() as u64 >= created.end_of_file {

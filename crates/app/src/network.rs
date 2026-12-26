@@ -1270,7 +1270,13 @@ impl RemoteSession {
                     format!("{base_path}/{}/", percent_encode(dir))
                 };
                 let url_string = format!("{}://{}{}", url.scheme, url.host_header(), url.path);
-                let resp = client.get(&url_string).map_err(|e| {
+                // A listing is not a file download: cap it
+                // like a DAV PROPFIND while reading.
+                let mut listing_client = client.clone();
+                listing_client.max_body_bytes = listing_client
+                    .max_body_bytes
+                    .min(crabby_core::MAX_DAV_LISTING_BYTES);
+                let resp = listing_client.get(&url_string).map_err(|e| {
                     let (auth, unreachable) = classify_net(&e);
                     OpError::classified(
                         i18n::tf(

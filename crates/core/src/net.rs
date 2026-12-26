@@ -370,6 +370,42 @@ impl HttpResponse {
     }
 }
 
+/// Default ceiling for one HTTP response body held in memory.
+/// Matches the SFTP whole-file precedent (`sftp::MAX_FILE_BYTES`)
+/// so Explorer DAV/HTTP downloads do not regress; callers that
+/// know a tighter bound (manifest, listing, signed artifact,
+/// store fetch) set [`HttpClient::max_body_bytes`] down.
+pub const MAX_HTTP_BODY_BYTES: u64 = 1024 * 1024 * 1024;
+/// One status/header/reply line from a remote server.
+pub const MAX_NET_LINE_BYTES: u64 = 64 * 1024;
+/// Whole HTTP response head (status + headers).
+pub const MAX_HTTP_HEAD_BYTES: u64 = 1024 * 1024;
+pub const MAX_HTTP_HEADERS: usize = 256;
+/// FTP listing transfer (MLSD/LIST): ~320 B/entry at the
+/// 100,000-entry walk budget.
+pub const MAX_FTP_LISTING_BYTES: u64 = 32 * 1024 * 1024;
+/// One FTP file transfer held in memory (SFTP precedent).
+pub const MAX_FTP_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+/// Whole multi-line FTP control reply (FEAT/MLST payloads).
+pub const MAX_FTP_REPLY_BYTES: u64 = 1024 * 1024;
+/// DAV PROPFIND / HTTP listing body.
+pub const MAX_DAV_LISTING_BYTES: u64 = 32 * 1024 * 1024;
+
+fn is_cap_error(e: &NetError) -> bool {
+    matches!(e, NetError::Invalid(m) if m.contains("byte cap"))
+}
+
+/// Read one line, refusing a line longer than `cap` bytes
+/// (judged by bytes actually read, never a declared length).
+fn read_line_capped<R: BufRead>(reader: &mut R, cap: u64, what: &str) -> Result<String> {
+    let mut line = String::new();
+    reader.by_ref().take(cap + 1).read_line(&mut line)?;
+    if line.len() as u64 > cap {
+        return invalid(format!("{what} exceeds {cap} byte cap"));
+    }
+    Ok(line)
+}
+
 #[derive(Clone, Debug)]
 pub struct HttpClient {
     pub timeout: Duration,
@@ -383,6 +419,12 @@ pub struct HttpClient {
     /// Trust roots for `https://`; `None` loads the system bundle
     /// (cached per process). Set this to pin a private CA.
     pub tls_roots: Option<RootStore>,
+    /// Ceiling for one response body, enforced while reading
+    /// (declared `Content-Length` over the cap is refused
+    /// before the body is read; undeclared/chunked bodies are
+    /// cut at cap+1 and refused). Default
+    /// [`MAX_HTTP_BODY_BYTES`].
+    pub max_body_bytes: u64,
 }
 
 impl Default for HttpClient {
@@ -393,6 +435,7 @@ impl Default for HttpClient {
             max_redirects: 10,
             follow_redirects: true,
             tls_roots: None,
+            max_body_bytes: MAX_HTTP_BODY_BYTES,
         }
     }
 }
@@ -437,6 +480,12 @@ pub fn build_http_request(
 
 /// Decode a `Transfer-Encoding: chunked` body.
 pub fn decode_chunked(data: &[u8]) -> Result<Vec<u8>> {
+    decode_chunked_capped(data, MAX_HTTP_BODY_BYTES)
+}
+
+/// [`decode_chunked`] refusing a decoded body over `cap` bytes,
+/// checked before each chunk is copied out.
+pub fn decode_chunked_capped(data: &[u8], cap: u64) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut pos = 0;
     loop {
@@ -496,6 +545,9 @@ pub fn decode_chunked(data: &[u8]) -> Result<Vec<u8>> {
             .ok_or_else(|| NetError::Invalid("chunk size overflow".into()))?;
         if end > data.len() {
             return invalid("truncated chunk body");
+        }
+        if out.len() as u64 + size as u64 > cap {
+            return invalid(format!("response body exceeds {cap} byte cap"));
         }
         out.extend_from_slice(&data[pos..end]);
         pos = end;
@@ -578,8 +630,7 @@ impl HttpClient {
         ))?;
         let mut reader = BufReader::new(stream);
 
-        let mut status_line = String::new();
-        reader.read_line(&mut status_line)?;
+        let status_line = read_line_capped(&mut reader, MAX_NET_LINE_BYTES, "status line")?;
         let mut parts = status_line.trim_end().splitn(3, ' ');
         let _version = parts.next().unwrap_or("");
         let status: u16 = parts
@@ -589,10 +640,17 @@ impl HttpClient {
         let reason = parts.next().unwrap_or("").to_string();
 
         let mut response_headers = Vec::new();
+        let mut head_bytes = status_line.len() as u64;
         loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line)? == 0 {
+            let line = read_line_capped(&mut reader, MAX_NET_LINE_BYTES, "header line")?;
+            if line.is_empty() {
                 break;
+            }
+            head_bytes += line.len() as u64;
+            if head_bytes > MAX_HTTP_HEAD_BYTES || response_headers.len() >= MAX_HTTP_HEADERS {
+                return invalid(format!(
+                    "response head exceeds {MAX_HTTP_HEAD_BYTES} byte cap"
+                ));
             }
             let line = line.trim_end_matches(['\r', '\n']);
             if line.is_empty() {
@@ -610,18 +668,44 @@ impl HttpClient {
                 .map(|(_, v)| v.clone())
         };
         let no_body = method == "HEAD" || status == 204 || status == 304 || status < 200;
+        let chunked =
+            header("Transfer-Encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+        let cap = self.max_body_bytes;
         let mut raw = Vec::new();
         if !no_body {
-            if let Some(len) = header("Content-Length").and_then(|v| v.parse::<u64>().ok()) {
-                reader.take(len).read_to_end(&mut raw)?;
+            if chunked {
+                // Framing rides on top of the body: allow a
+                // bounded overhead, then judge the decoded
+                // body against the cap itself.
+                let raw_cap = cap
+                    .saturating_add(cap / 16)
+                    .saturating_add(MAX_NET_LINE_BYTES);
+                reader.by_ref().take(raw_cap + 1).read_to_end(&mut raw)?;
+                if raw.len() as u64 > raw_cap {
+                    return invalid(format!("response body exceeds {cap} byte cap"));
+                }
+            } else if let Some(len) =
+                header("Content-Length").and_then(|v| v.trim().parse::<u64>().ok())
+            {
+                if len > cap {
+                    return invalid(format!("response body exceeds {cap} byte cap"));
+                }
+                reader.by_ref().take(len).read_to_end(&mut raw)?;
+                if (raw.len() as u64) < len {
+                    return invalid(format!(
+                        "truncated response body: {len} bytes declared, {} received",
+                        raw.len()
+                    ));
+                }
             } else {
-                reader.read_to_end(&mut raw)?;
+                reader.by_ref().take(cap + 1).read_to_end(&mut raw)?;
+                if raw.len() as u64 > cap {
+                    return invalid(format!("response body exceeds {cap} byte cap"));
+                }
             }
         }
-        let body = if header("Transfer-Encoding")
-            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
-        {
-            decode_chunked(&raw)?
+        let body = if chunked {
+            decode_chunked_capped(&raw, cap)?
         } else {
             raw
         };
@@ -768,7 +852,9 @@ impl DavClient {
                 "application/xml; charset=utf-8".to_string(),
             ),
         ];
-        let response = self.http.request(
+        let mut http = self.http.clone();
+        http.max_body_bytes = http.max_body_bytes.min(MAX_DAV_LISTING_BYTES);
+        let response = http.request(
             "PROPFIND",
             &self.url_string(path),
             &headers,
@@ -881,9 +967,15 @@ impl DavClient {
             None => format!("bytes={start}-"),
         };
         let headers = vec![("Range".to_string(), range)];
-        let response = self
-            .http
-            .request("GET", &self.url_string(path), &headers, None)?;
+        // A bounded range caps the body at the range length; a
+        // server ignoring Range and returning 200 with more
+        // than asked is refused instead of buffered whole.
+        // Open-ended ranges keep the client cap.
+        let mut http = self.http.clone();
+        if let Some(end) = end {
+            http.max_body_bytes = http.max_body_bytes.min(end - start + 1);
+        }
+        let response = http.request("GET", &self.url_string(path), &headers, None)?;
         if response.status != 206 && response.status != 200 {
             return Err(NetError::Http {
                 status: response.status,
@@ -1397,10 +1489,15 @@ impl FtpClient {
     fn read_reply(&mut self) -> Result<(u16, String)> {
         let mut code: Option<u16> = None;
         let mut message = String::new();
+        let mut reply_bytes: u64 = 0;
         loop {
-            let mut line = String::new();
-            if self.reader.read_line(&mut line)? == 0 {
+            let line = read_line_capped(&mut self.reader, MAX_NET_LINE_BYTES, "ftp reply line")?;
+            if line.is_empty() {
                 return invalid("ftp server closed connection");
+            }
+            reply_bytes += line.len() as u64;
+            if reply_bytes > MAX_FTP_REPLY_BYTES {
+                return invalid(format!("ftp reply exceeds {MAX_FTP_REPLY_BYTES} byte cap"));
             }
             let line = line.trim_end_matches(['\r', '\n']);
             if line.len() >= 3 && line[..3].chars().all(|c| c.is_ascii_digit()) {
@@ -1527,16 +1624,27 @@ impl FtpClient {
         connect(&host, port, self.timeout)
     }
 
-    /// Run a transfer command over a fresh passive data connection.
-    fn transfer(&mut self, command: &str) -> Result<Vec<u8>> {
+    /// Run a transfer command over a fresh passive data
+    /// connection, refusing a transfer over `cap` bytes
+    /// (cut at cap+1, judged by bytes actually read).
+    fn transfer(&mut self, command: &str, cap: u64) -> Result<Vec<u8>> {
         let mut data = self.passive_connect()?;
         let (code, message) = self.command(command)?;
         if code != 150 && code != 125 {
             return Err(NetError::Ftp { code, message });
         }
         let mut bytes = Vec::new();
-        data.read_to_end(&mut bytes)?;
+        Read::by_ref(&mut data)
+            .take(cap + 1)
+            .read_to_end(&mut bytes)?;
         drop(data);
+        if bytes.len() as u64 > cap {
+            // Drain the final reply so the session stays usable
+            // for the next item; a cap refusal is per-transfer,
+            // not a broken session.
+            let _ = self.read_reply();
+            return invalid(format!("ftp transfer exceeds {cap} byte cap"));
+        }
         let (code, message) = self.read_reply()?;
         if code != 226 && code != 250 {
             return Err(NetError::Ftp { code, message });
@@ -1618,7 +1726,7 @@ impl FtpClient {
                     Some(p) => format!("MLSD {p}"),
                     None => "MLSD".to_string(),
                 };
-                match self.transfer(&command) {
+                match self.transfer(&command, MAX_FTP_LISTING_BYTES) {
                     Ok(bytes) => {
                         let text = String::from_utf8_lossy(&bytes);
                         return Ok(text.lines().filter_map(parse_mlsd_line).collect());
@@ -1637,7 +1745,7 @@ impl FtpClient {
             Some(p) => format!("LIST {p}"),
             None => "LIST".to_string(),
         };
-        let bytes = self.transfer(&command)?;
+        let bytes = self.transfer(&command, MAX_FTP_LISTING_BYTES)?;
         let text = String::from_utf8_lossy(&bytes);
         Ok(text.lines().filter_map(parse_list_line).collect())
     }
@@ -1680,11 +1788,18 @@ impl FtpClient {
         if path.is_empty() || path.contains(['\r', '\n']) {
             return invalid(format!("bad ftp path: {path:?}"));
         }
+        self.retr_from_capped(path, offset, MAX_FTP_FILE_BYTES)
+    }
+
+    fn retr_from_capped(&mut self, path: &str, offset: u64, cap: u64) -> Result<Vec<u8>> {
+        if path.is_empty() || path.contains(['\r', '\n']) {
+            return invalid(format!("bad ftp path: {path:?}"));
+        }
         self.expect("TYPE I", &[200])?;
         if offset > 0 {
             self.expect(&format!("REST {offset}"), &[350])?;
         }
-        self.transfer(&format!("RETR {path}"))
+        self.transfer(&format!("RETR {path}"), cap)
     }
 
     /// Size of `path` in bytes via RFC 3659 `SIZE` (`213 <bytes>`),
@@ -1708,19 +1823,31 @@ impl FtpClient {
     }
 
     pub fn stor(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        self.stor_reader(path, &mut io::Cursor::new(data))?;
+        Ok(())
+    }
+
+    /// [`Self::stor`] streaming from `reader` in chunks, so a
+    /// large local file is never held whole in memory. Returns
+    /// the bytes copied. A mid-stream read error surfaces after
+    /// the partial transfer, like a dropped connection.
+    pub fn stor_reader(&mut self, path: &str, reader: &mut dyn Read) -> Result<u64> {
+        if path.is_empty() || path.contains(['\r', '\n']) {
+            return invalid(format!("bad ftp path: {path:?}"));
+        }
         self.expect("TYPE I", &[200])?;
         let mut stream = self.passive_connect()?;
         let (code, message) = self.command(&format!("STOR {path}"))?;
         if code != 150 && code != 125 {
             return Err(NetError::Ftp { code, message });
         }
-        stream.write_all(data)?;
+        let copied = io::copy(reader, &mut stream)?;
         drop(stream);
         let (code, message) = self.read_reply()?;
         if code != 226 && code != 250 {
             return Err(NetError::Ftp { code, message });
         }
-        Ok(())
+        Ok(copied)
     }
 
     pub fn delete(&mut self, path: &str) -> Result<()> {
@@ -1812,8 +1939,9 @@ impl FtpClient {
     /// transport-level failure aborts the rest of the walk, since
     /// the session can no longer be trusted. Only upfront
     /// validation (missing/non-directory local path, empty or
-    /// CR/LF remote path) returns `Err`. Files are read whole
-    /// into memory, like [`FtpClient::stor`]. When FEAT
+    /// CR/LF remote path) returns `Err`. Files stream from
+    /// disk in chunks ([`FtpClient::stor_reader`]), never
+    /// held whole in memory. When FEAT
     /// advertises MFMT, each uploaded file's local modification
     /// time is restored on the server (counted in
     /// [`FtpUploadReport::mtimes_preserved`]); without the
@@ -1922,11 +2050,14 @@ impl FtpClient {
                     return false;
                 }
             } else if file_type.is_file() {
-                match std::fs::read(entry.path()) {
-                    Ok(data) => match self.stor(&child_remote, &data) {
-                        Ok(()) => {
+                // Open (regular, non-blocking) before STOR so
+                // the common unreadable-file error still sends
+                // nothing; then stream, never whole-file.
+                match foundation::fs::open_regular_nonblocking(&entry.path(), true) {
+                    Ok(mut file) => match self.stor_reader(&child_remote, &mut file) {
+                        Ok(copied) => {
                             report.files_uploaded += 1;
-                            report.bytes_uploaded += data.len() as u64;
+                            report.bytes_uploaded += copied;
                             if !self.preserve_upload_mtime(&entry.path(), &child_remote, report) {
                                 return false;
                             }
@@ -2148,6 +2279,10 @@ impl FtpClient {
                 report.errors.push(format!("{remote}: {e}"));
                 return true;
             }
+            Err(e) if is_cap_error(&e) => {
+                report.errors.push(format!("{remote}: {e}"));
+                return true;
+            }
             Err(e) => {
                 report.errors.push(format!("{remote}: {e}"));
                 return false;
@@ -2264,6 +2399,9 @@ impl FtpClient {
                     Err(e @ NetError::Ftp { .. }) => {
                         report.errors.push(format!("{child_remote}: {e}"));
                     }
+                    Err(e) if is_cap_error(&e) => {
+                        report.errors.push(format!("{child_remote}: {e}"));
+                    }
                     Err(e) => {
                         report.errors.push(format!("{child_remote}: {e}"));
                         return false;
@@ -2291,9 +2429,15 @@ impl FtpClient {
         report: &mut FtpDownloadReport,
     ) -> bool {
         use std::io::Write as _;
-        let tail = match self.retr_from(remote, local_len) {
+        let tail = match self.retr_from_capped(remote, local_len, entry.size - local_len) {
             Ok(tail) => tail,
             Err(e @ NetError::Ftp { .. }) => {
+                report
+                    .errors
+                    .push(format!("{remote}: resume refused, partial file kept: {e}"));
+                return true;
+            }
+            Err(e) if is_cap_error(&e) => {
                 report
                     .errors
                     .push(format!("{remote}: resume refused, partial file kept: {e}"));
@@ -2398,6 +2542,10 @@ impl FtpClient {
         let mut entries = match self.list(Some(remote)) {
             Ok(entries) => entries,
             Err(e @ NetError::Ftp { .. }) => {
+                report.errors.push(format!("{remote}: {e}"));
+                return true;
+            }
+            Err(e) if is_cap_error(&e) => {
                 report.errors.push(format!("{remote}: {e}"));
                 return true;
             }
@@ -3079,6 +3227,69 @@ mod tests {
         assert_eq!(decode_chunked(data).unwrap(), b"Wikipedia");
         assert!(decode_chunked(b"zz\r\nabc\r\n").is_err());
         assert!(decode_chunked(b"5\r\nab").is_err());
+    }
+
+    #[test]
+    fn chief1541net_http_body_over_cap_refused() {
+        // Declared length over cap: refused before reading.
+        let (base, _) = mock_http(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n".to_vec());
+        let mut client = HttpClient::default();
+        client.max_body_bytes = 10;
+        let err = client.get(&format!("{base}/x")).unwrap_err();
+        assert!(err.to_string().contains("byte cap"), "{err}");
+        // Undeclared (EOF-delimited) over cap: cut at cap+1.
+        let (base, _) = mock_http(|_| {
+            let mut r = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+            r.extend_from_slice(&[b'x'; 50]);
+            r
+        });
+        let err = client.get(&format!("{base}/x")).unwrap_err();
+        assert!(err.to_string().contains("byte cap"), "{err}");
+        // Chunked decoded body over cap.
+        let (base, _) =
+            mock_http(|_| b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n32\r\n".to_vec());
+        // (truncated chunk is also an error; cap path is unit-tested below)
+        assert!(client.get(&format!("{base}/x")).is_err());
+        assert!(decode_chunked_capped(b"5\r\nhello\r\n0\r\n\r\n", 4).is_err());
+        assert_eq!(
+            decode_chunked_capped(b"5\r\nhello\r\n0\r\n\r\n", 5).unwrap(),
+            b"hello"
+        );
+        // Exactly at cap passes; short body vs declared is refused.
+        let (base, _) =
+            mock_http(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec());
+        client.max_body_bytes = 5;
+        assert_eq!(client.get(&format!("{base}/x")).unwrap().body, b"hello");
+        let (base, _) = mock_http(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhi".to_vec());
+        client.max_body_bytes = 100;
+        let err = client.get(&format!("{base}/x")).unwrap_err();
+        assert!(err.to_string().contains("truncated"), "{err}");
+        // Oversized header line refused.
+        let (base, _) = mock_http(|_| {
+            let mut r = b"HTTP/1.1 200 OK\r\nX-Big: ".to_vec();
+            r.extend_from_slice(&[b'y'; 70 * 1024]);
+            r.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
+            r
+        });
+        let err = client.get(&format!("{base}/x")).unwrap_err();
+        assert!(err.to_string().contains("byte cap"), "{err}");
+    }
+
+    #[test]
+    fn chief1541net_ftp_transfer_cap_and_stor_reader() {
+        let (port, _commands, uploaded) = mock_ftp();
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        // RETR body (5 bytes) over a 4-byte cap: refused, and
+        // the session stays usable for the next transfer.
+        let err = ftp.retr_from_capped("hello.txt", 0, 4).unwrap_err();
+        assert!(err.to_string().contains("byte cap"), "{err}");
+        assert_eq!(ftp.retr("hello.txt").unwrap(), b"hello");
+        // Streaming STOR from a reader, bytes counted.
+        let mut reader = io::Cursor::new(vec![9u8, 8, 7, 6]);
+        assert_eq!(ftp.stor_reader("up.bin", &mut reader).unwrap(), 4);
+        assert_eq!(*uploaded.lock().unwrap(), vec![9, 8, 7, 6]);
+        ftp.quit();
     }
 
     #[test]

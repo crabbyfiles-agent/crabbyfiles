@@ -6,6 +6,35 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1541 cycle 2026-12-26: network body caps + streaming FTP upload
+
+- HTTP response bodies are now capped while reading
+  (`HttpClient::max_body_bytes`, default 1 GiB matching the
+  SFTP whole-file precedent): a declared `Content-Length`
+  over the cap is refused before the body is read,
+  undeclared bodies are cut at cap+1, chunked bodies are
+  judged decoded (`decode_chunked_capped`), a short body
+  against its declared length is refused as truncated, and
+  the status/header head is bounded (64 KiB lines, 256
+  headers, 1 MiB head). Callers tighten the cap: update
+  manifest 1 MiB, signed artifact exactly its signed size,
+  store fetch its existing `max_bytes`, DAV PROPFIND and
+  HTTP autoindex listings 32 MiB, bounded DAV range reads
+  exactly the range length.
+- FTP transfers are capped while reading: listings 32 MiB,
+  files 1 GiB, resume tails exactly the missing bytes; a
+  cap refusal drains the final reply so the session stays
+  usable and folder walks report it per item instead of
+  aborting. Control replies are bounded (64 KiB lines,
+  1 MiB whole reply). FTP folder upload streams each file
+  from disk (`stor_reader`) instead of reading it whole.
+- SMB whole-file reads cap at 1 GiB, refused up front from
+  the declared end-of-file and judged by bytes read.
+- Store batch install drops the artifact bytes before
+  `install_staged` re-reads the staged copy (no two
+  512 MiB copies resident), and the agent batch path no
+  longer clones each artifact to install it.
+
 ### Chief 1511 cycle 2026-12-26: bounded-read sweep leg 5
 
 - Archive extract/open now read bounded at the existing
