@@ -1,5 +1,5 @@
-//! Shared token-plus-offset helpers for spacing and type,
-//! plus the `elevation.*` shadow scale.
+//! Shared token-plus-offset helpers for spacing, type and
+//! icon size, plus the `elevation.*` shadow scale.
 //!
 //! This is the single owner of the `space_token` /
 //! `type_token` pair that the system apps (devmgr, diskmgr,
@@ -27,6 +27,11 @@
 //!   `current_density().text()` (UI scale x text scale);
 //!   scaling here would double-apply. It is pixel-identical
 //!   at every density and text-scale responsive downstream.
+//! * [`icon_token`] returns a density-scaled length (token
+//!   and offset scaled by the icon/UI-scale sliders),
+//!   pixel-identical to the literal at default density —
+//!   the painter's HiDPI scale is a separate device-pixel
+//!   conversion and does not double-apply.
 
 use crate::chrome::type_scale;
 use crate::density::{metrics, Metrics};
@@ -232,6 +237,41 @@ pub fn type_token_with(scale: f32, nominal: f32) -> f32 {
         type_scale::MICRO
     };
     (base + (nominal - base)) * scale
+}
+
+/// `icon.*` token-plus-offset helper: resolve a nominal
+/// icon size (mark/glyph radius or tile diameter — the
+/// unit stays whatever the draw call already used) to a
+/// density-scaled token, preserving its offset from the
+/// band base. App icon sizes sit below, between and above
+/// the shared scale (`icon` / `icon_lg` / `icon_tile` =
+/// 20/28/44 at 100% density), so a nominal size resolves
+/// as the nearest shared token at or below it plus its
+/// offset, with the offset scaled by the same factor as
+/// the token. Pixel-identical at default density; honours
+/// the icon/UI-scale sliders instead of freezing literals.
+/// Icon-internal geometry (stroke widths, proportional
+/// detail inside a glyph) and layout positions stay
+/// literal at call sites — they are geometry, not icon
+/// size tokens.
+pub fn icon_token(nominal: f32) -> f32 {
+    icon_token_with(metrics(), nominal)
+}
+
+/// [`icon_token`] against explicit [`Metrics`] (see its
+/// docs for the band/offset semantics).
+pub fn icon_token_with(m: Metrics, nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    let (token, base) = if nominal >= 44.0 {
+        (m.icon_tile, 44.0)
+    } else if nominal >= 28.0 {
+        (m.icon_lg, 28.0)
+    } else {
+        (m.icon, 20.0)
+    };
+    (token + (nominal - base) * (token / base)).max(0.0)
 }
 
 /// One `elevation.*` shadow level: the nominal vertical
@@ -449,6 +489,58 @@ mod tests {
         for scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0] {
             assert_eq!(type_token_with(scale, 14.0), 0.0);
         }
+    }
+
+    #[test]
+    fn icon_token_offset_preserves_nominal_and_scales() {
+        // Icon slider clamps at 75..=200, so build the
+        // 200%/50% equivalents by scaling the icon tokens
+        // of the default metrics directly.
+        let at = |factor: f32| {
+            let mut m = UiDensity::default().metrics();
+            m.icon *= factor;
+            m.icon_lg *= factor;
+            m.icon_tile *= factor;
+            m
+        };
+        // Default density: pixel-identical to the literals
+        // (mark radii below the scale, tile diameters on
+        // and above it).
+        for nominal in [8.0, 9.0, 13.0, 18.0, 20.0, 26.0, 28.0, 34.0, 44.0, 48.0] {
+            assert_eq!(icon_token_with(at(1.0), nominal), nominal);
+        }
+        // Exact token sizes resolve to the shared tokens.
+        assert_eq!(icon_token_with(at(1.0), 20.0), at(1.0).icon);
+        assert_eq!(icon_token_with(at(1.0), 28.0), at(1.0).icon_lg);
+        assert_eq!(icon_token_with(at(1.0), 44.0), at(1.0).icon_tile);
+        // Token and offset scale together, below-band too.
+        assert_eq!(icon_token_with(at(2.0), 9.0), 18.0);
+        assert_eq!(icon_token_with(at(0.5), 9.0), 4.5);
+        assert_eq!(icon_token_with(at(2.0), 34.0), 68.0);
+        assert_eq!(icon_token_with(at(0.5), 34.0), 17.0);
+        assert_eq!(icon_token_with(at(0.0), 34.0), 0.0);
+        // Band boundaries and just below each band resolve
+        // through the lower band with the offset preserved.
+        for nominal in [19.5, 20.0, 27.5, 28.0, 43.5, 44.0] {
+            assert_eq!(icon_token_with(at(1.0), nominal), nominal);
+            assert_eq!(icon_token_with(at(2.0), nominal), nominal * 2.0);
+            assert_eq!(icon_token_with(at(0.5), nominal), nominal / 2.0);
+        }
+        // Non-finite / zero / negative are zero size.
+        for nominal in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -9.0] {
+            assert_eq!(icon_token_with(at(1.0), nominal), 0.0);
+        }
+        // The current-metrics wrapper reads the global
+        // density: icon 200% doubles a 9 nominal.
+        let _guard = TEST_DENSITY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_current(UiDensity::default());
+        assert_eq!(icon_token(9.0), 9.0);
+        set_current(UiDensity {
+            icon_scale_pct: 200,
+            ..Default::default()
+        });
+        assert_eq!(icon_token(9.0), 18.0);
+        set_current(UiDensity::default());
     }
 
     #[test]
