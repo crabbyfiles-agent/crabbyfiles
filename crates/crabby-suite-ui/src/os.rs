@@ -83,7 +83,12 @@ impl ChromeText for crate::chrome::Text {
 /// `color.stroke.strong`, `text`/`muted`/`faint` =
 /// `color.text.ink`/`color.text.muted`/`color.text.faint`,
 /// `shadow` = `color.elevation.shadow`, `danger` =
-/// `color.semantic.danger`. Remaining fields: `accent_soft` =
+/// `color.semantic.danger` (note: the `OsTokens` danger
+/// values are the OS-chrome reds and deliberately differ from
+/// `Pal::danger`'s suite-content reds per theme — same token
+/// name, surface-specific values, pinned in `lib` tests;
+/// do not copy one into the other). Remaining fields:
+/// `accent_soft` =
 /// `color.accent.soft` (translucent accent wash; cf.
 /// `Pal::accent_soft`, a different value), `acrylic`/
 /// `acrylic_strong` = `color.surface.acrylic`/
@@ -726,8 +731,11 @@ pub fn draw_snap_hint(p: &mut Painter, area: Rect, tok: &OsTokens) {
             40.0,
             10.0,
         );
-        p.rounded_rect(cell, 3.0, if i == 0 { tok.accent } else { tok.hover });
-        p.border(cell, 3.0, 1.0, tok.stroke);
+        // Cell radius follows the radius slider:
+        // radius_sm - 1 (3.0 at default density, as before).
+        let cell_rad = (m.radius_sm - 1.0).max(0.0);
+        p.rounded_rect(cell, cell_rad, if i == 0 { tok.accent } else { tok.hover });
+        p.border(cell, cell_rad, 1.0, tok.stroke);
     }
 }
 

@@ -25,8 +25,12 @@ use ui::{ThemeKind, UiScaleSettings};
 use crate::palette::AppPalette;
 
 pub const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
-#[allow(dead_code)]
-pub const NAVY: Color = Color::rgb(0x10, 0x24, 0x3e);
+/// Brand navy anchor: alias of the single owner,
+/// `crate::palette::NAVY` (the value the `AppPalette` Light
+/// chrome/sidebar surfaces derive from), wired not copied so
+/// the two spellings cannot drift. Apps should normally read
+/// resolved palette tokens (`Pal`/`AppPalette`), not anchors.
+pub const NAVY: Color = crate::palette::NAVY;
 pub const TITLE_H: f32 = 48.0;
 pub const STATUS_H: f32 = 28.0;
 /// Density-scaled title-bar height (layout code should use this,
@@ -78,18 +82,22 @@ pub mod type_scale {
 /// compatibility; they do not follow the user's radius/UI-scale
 /// sliders. Drawing code should use the scaled accessors
 /// (`radius::control()` etc.), which read the same density
-/// metrics every shared component uses. (`PILL` was also simply
-/// wrong: chips/pills are `chip_h / 2` = 13 at default density,
-/// not 11.)
+/// metrics every shared component uses. The nominal literals
+/// have one owner, `crate::os::RADIUS_*`; these constants alias
+/// them (wired, not copied) so the spellings cannot drift.
+/// (`PILL` previously read 11 — simply wrong, since chips/pills
+/// are `chip_h / 2` = 13 at default density; it now carries
+/// the correct nominal value, still deprecated in favour of
+/// the scaled [`pill`] accessor.)
 pub mod radius {
     #[deprecated(note = "nominal 100% value; use radius::control() for density-scaled")]
-    pub const CONTROL: f32 = 6.0;
+    pub const CONTROL: f32 = crate::os::RADIUS_MD;
     #[deprecated(note = "nominal 100% value; use radius::card() for density-scaled")]
-    pub const CARD: f32 = 8.0;
+    pub const CARD: f32 = crate::os::RADIUS_LG;
     #[deprecated(note = "nominal 100% value; use radius::dialog() for density-scaled")]
-    pub const DIALOG: f32 = 12.0;
-    #[deprecated(note = "stale value; use radius::pill() (chip_h / 2)")]
-    pub const PILL: f32 = 11.0;
+    pub const DIALOG: f32 = crate::os::RADIUS_XL;
+    #[deprecated(note = "nominal 100% value; use radius::pill() for density-scaled")]
+    pub const PILL: f32 = 13.0;
 
     /// `radius.sm` — density-scaled small radius (Metrics
     /// `radius_sm`); the step the semantic accessors skipped.
@@ -1442,7 +1450,10 @@ pub fn draw_scrollbar(
     } else {
         pos.clamp(0.0, 1.0)
     };
-    p.rounded_rect(track, 3.0, pal.divider);
+    // Track/thumb radius follows the radius slider:
+    // radius_sm - 1 (3.0 at default density, as before).
+    let rad = (crate::density::metrics().radius_sm - 1.0).max(0.0);
+    p.rounded_rect(track, rad, pal.divider);
     // The 28px minimum thumb never exceeds its track, and the
     // cross-axis inset never makes a negative-size thumb.
     let thumb = if vertical {
@@ -1464,7 +1475,7 @@ pub fn draw_scrollbar(
             th,
         )
     };
-    p.rounded_rect(thumb, 3.0, pal.faint.with_alpha(170));
+    p.rounded_rect(thumb, rad, pal.faint.with_alpha(170));
 }
 
 /// Window caption controls (minimize / maximize / close) for

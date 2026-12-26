@@ -34,9 +34,15 @@ use ui::{ContrastMode, Preference, ThemeKind};
 use crate::a11y::SuiteA11y;
 use crate::chrome::{self, Pal};
 
-// Brand anchors for the surface derivations below. Private:
-// apps read the resolved `color.*` tokens, not the anchors.
-const NAVY: Color = Color::rgb(0x12, 0x2a, 0x45);
+// Brand anchors for the surface derivations below. Private
+// to the crate: apps read the resolved `color.*` tokens, not
+// the anchors. `NAVY` is the single navy owner for the whole
+// crate — `chrome::NAVY` (re-exported at the crate root) and
+// the Terminal glyph ink in `icons` alias this value, so the
+// brand navy cannot split into per-module copies again (it
+// had: chrome/icons carried a dead 0x10243e while the live
+// AppPalette surfaces derived from this 0x122a45).
+pub(crate) const NAVY: Color = Color::rgb(0x12, 0x2a, 0x45);
 const NAVY_DEEP: Color = Color::rgb(0x0d, 0x1f, 0x36);
 const PAPER: Color = Color::rgb(0xf7, 0xf2, 0xe9);
 const PAPER_CARD: Color = Color::rgb(0xff, 0xfd, 0xf8);
