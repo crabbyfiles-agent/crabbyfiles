@@ -60,15 +60,55 @@ pub fn envelope_command_requested(args: &Args) -> bool {
         || args.recovery_share_inspect.is_some()
 }
 
+/// Bounded single-open read of a small user-named text file
+/// (credential / recovery-shares). The path is the user's
+/// own choice, so a symlink to a regular file is followed;
+/// what must not happen is the old metadata-then-
+/// `read_to_string` race: a FIFO swapped in after the size
+/// check hanging the open, or a file growing past the cap
+/// being materialised whole. `O_NONBLOCK` (Unix) makes a
+/// FIFO open return promptly, the opened handle must be a
+/// regular file, and at most `cap + 1` bytes are read
+/// before refusing by name. Contents are secret material
+/// and are never echoed in errors.
+fn read_small_text_file(path: &str, cap: u64, what: &str) -> Result<String> {
+    use std::io::Read as _;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // O_NONBLOCK only: follow the user's symlink, never
+        // block on a FIFO/device swapped in at the path.
+        #[cfg(target_os = "linux")]
+        opts.custom_flags(0o4000);
+        #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd"))]
+        opts.custom_flags(0x0004);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > cap {
+        return invalid(format!("{what}: {path} is not a small regular file"));
+    }
+    let mut buf = Vec::new();
+    file.take(cap + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > cap {
+        return invalid(format!("{what}: {path} is not a small regular file"));
+    }
+    String::from_utf8(buf)
+        .map_err(|_| BackupError::Invalid(format!("{what}: {path} is not UTF-8 text")))
+}
+
 /// Read a shares file: one share per line, blank lines and
 /// `#` comment lines ignored, bounded size/count. Share text
 /// is secret material and is never echoed in errors.
 fn read_shares_file(path: &str, what: &str) -> Result<Vec<String>> {
-    let meta = fs::metadata(path)?;
-    if !meta.is_file() || meta.len() > 64 * 1024 {
-        return invalid(format!("{what}: {path} is not a small regular shares file"));
-    }
-    let text = fs::read_to_string(path)?;
+    let text = read_small_text_file(path, 64 * 1024, what).map_err(|e| match e {
+        BackupError::Invalid(_) => {
+            BackupError::Invalid(format!("{what}: {path} is not a small regular shares file"))
+        }
+        other => other,
+    })?;
     let shares: Vec<String> = text
         .lines()
         .map(str::trim)
@@ -124,13 +164,12 @@ fn secret(
         return Ok(Some(value));
     }
     if let Some(path) = file {
-        let meta = fs::metadata(path)?;
-        if !meta.is_file() || meta.len() > 8192 {
-            return invalid(format!(
+        let mut text = read_small_text_file(path, 8192, what).map_err(|e| match e {
+            BackupError::Invalid(_) => BackupError::Invalid(format!(
                 "{what}: credential file {path} is not a small regular file"
-            ));
-        }
-        let mut text = fs::read_to_string(path)?;
+            )),
+            other => other,
+        })?;
         if text.ends_with('\n') {
             text.pop();
             if text.ends_with('\r') {
@@ -1330,6 +1369,41 @@ mod tests {
         scrub_remove(&hard);
         assert!(!hard.exists());
         assert_eq!(fs::read(&victim).unwrap(), b"keep me exactly");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn small_text_file_refuses_oversize_and_fifo() {
+        // Chief 0641: credential/shares reads are single-open
+        // bounded; oversize and a planted FIFO refuse promptly
+        // instead of materialising whole or hanging, while a
+        // user symlink to a regular file still reads.
+        let d = dir("smalltext");
+        let big = d.join("big.txt");
+        fs::write(&big, vec![b'x'; 8193]).unwrap();
+        assert!(read_small_text_file(big.to_str().unwrap(), 8192, "test").is_err());
+        let ok = d.join("ok.txt");
+        fs::write(&ok, "secret\n").unwrap();
+        assert_eq!(
+            read_small_text_file(ok.to_str().unwrap(), 8192, "test").unwrap(),
+            "secret\n"
+        );
+        #[cfg(unix)]
+        {
+            let link = d.join("link.txt");
+            std::os::unix::fs::symlink(&ok, &link).unwrap();
+            assert_eq!(
+                read_small_text_file(link.to_str().unwrap(), 8192, "test").unwrap(),
+                "secret\n"
+            );
+            let fifo = d.join("fifo");
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            assert!(read_small_text_file(fifo.to_str().unwrap(), 8192, "test").is_err());
+        }
         let _ = fs::remove_dir_all(&d);
     }
 }
