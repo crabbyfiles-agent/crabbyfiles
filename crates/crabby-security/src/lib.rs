@@ -6270,6 +6270,13 @@ pub const MAX_AUDIT_ENTRIES: usize = 100_000;
 /// fails and decisions ride on an unpersistable chain.
 pub const MAX_AUDIT_SERIALIZED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_AUDIT_FIELD: usize = 1024;
+/// Worst-case serialized size of one audit entry: every
+/// field is char-capped in `append` (actor 64, action 128,
+/// target 512, detail [`MAX_AUDIT_FIELD`]) at at most 4
+/// bytes per char escaped, plus seq/unix/decision and both
+/// 64-hex hashes — under 7 KiB; 8 KiB is the reserve unit
+/// capacity checks hold back per entry they promise.
+pub const MAX_AUDIT_ENTRY_BYTES: usize = 8192;
 const AUDIT_HEADER: &str = "# crabby-security audit v2\n";
 
 #[derive(Clone)]
@@ -6639,8 +6646,21 @@ impl AuditLog {
     /// entry-count and serialized-size caps. Authorization
     /// paths check this first: no audit capacity, no action.
     pub fn can_append(&self) -> bool {
-        self.entries.len() < MAX_AUDIT_ENTRIES
-            && self.serialized_bytes.saturating_add(8192) <= MAX_AUDIT_SERIALIZED_BYTES
+        self.can_append_n(1)
+    }
+    /// Room for `n` more worst-case entries under BOTH caps.
+    /// Multi-entry actions (quarantine intent + outcome)
+    /// reserve every entry up front: checking the count cap
+    /// alone let a byte-full log (within one entry of
+    /// [`MAX_AUDIT_SERIALIZED_BYTES`], far under
+    /// [`MAX_AUDIT_ENTRIES`]) pass the gate, silently drop
+    /// the intent entry, and still move the file unaudited.
+    pub fn can_append_n(&self, n: usize) -> bool {
+        self.entries.len().saturating_add(n) <= MAX_AUDIT_ENTRIES
+            && self
+                .serialized_bytes
+                .saturating_add(n.saturating_mul(MAX_AUDIT_ENTRY_BYTES))
+                <= MAX_AUDIT_SERIALIZED_BYTES
     }
     pub fn entries(&self) -> &[AuditEntry] {
         &self.entries
@@ -6749,6 +6769,7 @@ impl AuditLog {
     /// Returns whether the entry was recorded. `false` means
     /// the log is full (count or bytes) and the action is
     /// unaudited: callers must not proceed as if it were.
+    #[must_use = "false means the log is full and the action is unaudited; gate or surface it"]
     pub fn append_local(&mut self, action: &str, target: &str, detail: &str) -> bool {
         let before = self.entries.len();
         self.append("user", action, target, &Decision::Allow, detail);
@@ -8712,7 +8733,7 @@ mod tests {
             &Decision::Deny("no".into()),
             "denied",
         );
-        log.append_local("privacy.set", "crash-reports", "on");
+        assert!(log.append_local("privacy.set", "crash-reports", "on"));
         assert!(log.verify().is_ok());
         assert_eq!(log.tail(2).len(), 2);
 
@@ -9950,13 +9971,12 @@ mod security3_tests {
     #[test]
     fn audit_append_caps_at_max_entries() {
         let mut log = AuditLog::new();
-        log.append_local("act", "t", "d");
+        assert!(log.append_local("act", "t", "d"));
         let head = log.entries()[0].clone();
         while log.entries.len() < MAX_AUDIT_ENTRIES {
             log.entries.push(head.clone());
         }
-        let returned = log.append_local("act2", "t", "d");
-        let _ = returned;
+        assert!(!log.append_local("act2", "t", "d"));
         assert_eq!(log.entries().len(), MAX_AUDIT_ENTRIES);
     }
 
@@ -10796,6 +10816,40 @@ mod security_depth_hardening_tests {
         // Missing final LF / CRLF is not writer grammar.
         assert!(AuditLog::parse(log.serialize().trim_end()).is_err());
         assert!(AuditLog::parse(&log.serialize().replace('\n', "\r\n")).is_err());
+    }
+
+    #[test]
+    fn audit_byte_full_log_refuses_capacity_under_entry_cap() {
+        // Byte-full but count-light: the exact shape that
+        // slipped the old count-only quarantine gate.
+        let mut log = AuditLog::new();
+        assert!(log.append_local("act", "tgt", "detail"));
+        log.serialized_bytes = MAX_AUDIT_SERIALIZED_BYTES - 10;
+        assert!(log.entries().len() < MAX_AUDIT_ENTRIES);
+        assert!(!log.can_append(), "one worst-case entry no longer fits");
+        assert!(!log.can_append_n(2));
+        let before = log.entries().len();
+        assert!(
+            !log.append_local("security.quarantine.intent", "/tmp/x", "sha256 abc"),
+            "append_local must report the drop, not pretend success"
+        );
+        assert_eq!(log.entries().len(), before, "nothing was recorded");
+        // Exactly one reserve unit of room: one entry fits,
+        // a two-entry action (intent + outcome) does not.
+        log.serialized_bytes = MAX_AUDIT_SERIALIZED_BYTES - MAX_AUDIT_ENTRY_BYTES;
+        assert!(log.can_append());
+        assert!(!log.can_append_n(2));
+        log.serialized_bytes = MAX_AUDIT_SERIALIZED_BYTES - 2 * MAX_AUDIT_ENTRY_BYTES;
+        assert!(log.can_append_n(2));
+        // Count cap binds the same way.
+        let mut log = AuditLog::new();
+        assert!(log.append_local("act", "t", "d"));
+        let head = log.entries()[0].clone();
+        while log.entries.len() < MAX_AUDIT_ENTRIES - 1 {
+            log.entries.push(head.clone());
+        }
+        assert!(log.can_append());
+        assert!(!log.can_append_n(2));
     }
 
     #[test]
