@@ -2078,10 +2078,40 @@ pub fn write_pivot_to_sheet(
     origin: CellAddr,
 ) -> Result<(u32, u32), String> {
     use crate::sheet::{Cell, CellFormat, NumFmt};
+    // Same hostile-table posture as the renderers: public
+    // fields bypass the builder caps, so refuse past the
+    // render caps before scanning or writing the rectangle,
+    // and refuse shapes the sheet layout cannot represent
+    // (ragged keys/cells would silently overwrite value
+    // cells; no row fields leaves no column for the
+    // grand-total label beside its value).
+    table.check_renderable()?;
+    if table.row_field_names.is_empty() {
+        return Err("pivot sheet write refused: no row fields".into());
+    }
+    if table
+        .rows
+        .iter()
+        .any(|r| r.key.len() != table.row_field_names.len() || r.cells.len() > table.col_count())
+        || table.col_totals.len() > table.col_count()
+    {
+        return Err("pivot sheet write refused: ragged row key/cells".into());
+    }
     let (rows, cols) = table.dimensions();
-    let (rows, cols) = (rows as u32, cols as u32);
-    for row in origin.row..origin.row + rows {
-        for col in origin.col..origin.col + cols {
+    let (rows, cols) = (
+        u32::try_from(rows).map_err(|_| "pivot sheet write refused: too many rows".to_string())?,
+        u32::try_from(cols).map_err(|_| "pivot sheet write refused: too many cols".to_string())?,
+    );
+    let end_row = origin
+        .row
+        .checked_add(rows)
+        .ok_or("pivot sheet write refused: origin row overflows the sheet")?;
+    let end_col = origin
+        .col
+        .checked_add(cols)
+        .ok_or("pivot sheet write refused: origin col overflows the sheet")?;
+    for row in origin.row..end_row {
+        for col in origin.col..end_col {
             if sheet
                 .cells
                 .get(&CellAddr::new(col, row))
@@ -2559,6 +2589,32 @@ mod tests {
         let err = table.to_csv().unwrap_err();
         assert!(err.contains("render cap"), "{err}");
         assert!(table.render_text().is_err());
+
+        // Sheet materialisation: same cap, nothing written;
+        // ragged/empty shapes and an overflowing origin are
+        // refused by name instead of overwriting or wrapping.
+        let mut sheet = Sheet::new("Pivot");
+        let err = write_pivot_to_sheet(&table, &mut sheet, CellAddr::new(0, 0)).unwrap_err();
+        assert!(err.contains("render cap"), "{err}");
+        assert!(sheet.cells.is_empty());
+        table.col_labels.clear();
+        table.rows = vec![PivotRow {
+            key: vec!["a".into(), "b".into()],
+            cells: vec![Some(1.0)],
+            total: Some(1.0),
+            source_rows: 1,
+        }];
+        table.row_field_names = vec!["Region".into()];
+        let err = write_pivot_to_sheet(&table, &mut sheet, CellAddr::new(0, 0)).unwrap_err();
+        assert!(err.contains("ragged"), "{err}");
+        table.rows[0].key = vec!["a".into()];
+        let err = write_pivot_to_sheet(&table, &mut sheet, CellAddr::new(u32::MAX, 0)).unwrap_err();
+        assert!(err.contains("overflows"), "{err}");
+        table.row_field_names.clear();
+        table.rows[0].key.clear();
+        let err = write_pivot_to_sheet(&table, &mut sheet, CellAddr::new(0, 0)).unwrap_err();
+        assert!(err.contains("no row fields"), "{err}");
+        assert!(sheet.cells.is_empty());
 
         // Few cells, megabyte labels: same refusal by bytes.
         table.col_labels.clear();
