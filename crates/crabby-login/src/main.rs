@@ -31,7 +31,7 @@ use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
     border_alpha, breakpoint, content, control_token, dialog, elevation, hover_fill, icon_token,
     ink_alpha, panel_size, radius_token, row_pitch, scrim_alpha, shadow_alpha, sidebar_token,
-    stroke, wash_alpha, HoverFades,
+    space_token, stroke, type_token, wash_alpha, HoverFades,
 };
 
 use std::time::{Duration, Instant};
@@ -2106,11 +2106,11 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
     // Fine dot field in the top corners (wallpaper texture).
     for row in 0..5 {
         for col in 0..9 {
-            let dx = x + 22.0 + col as f32 * 16.0;
+            let dx = x + space_token(22.0) + col as f32 * 16.0;
             let dy = y + h - 34.0 - row as f32 * 16.0;
             p.circle(Point::new(dx, dy), 1.6, pal.ink.with_alpha(26));
             p.circle(
-                Point::new(x + w - 22.0 - col as f32 * 16.0, dy),
+                Point::new(x + w - space_token(22.0) - col as f32 * 16.0, dy),
                 1.6,
                 pal.ink.with_alpha(26),
             );
@@ -2118,7 +2118,7 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
     }
     // Accent keyline along the top edge.
     p.fill_rect(
-        Rect::new(x + 24.0, y + 1.0, w - 48.0, 2.0),
+        Rect::new(x + space_token(24.0), y + 1.0, w - space_token(48.0), 2.0),
         pal.accent.with_alpha(border_alpha::KEYLINE),
     );
     p.pop_clip();
@@ -2166,7 +2166,7 @@ fn draw_caps_chip_label(
             label,
             chip.x() + 26.0,
             chip.y() + 18.0,
-            11.5,
+            type_token(11.5),
             pal.warn,
             true,
         );
@@ -2182,7 +2182,7 @@ fn draw_caps_chip_label(
             label,
             chip.x() + 26.0,
             chip.y() + 18.0,
-            11.5,
+            type_token(11.5),
             pal.faint,
             false,
         );
@@ -2241,7 +2241,14 @@ fn draw_clipped(
             icon_token(9.0),
             accent_fill(app),
         );
-        text.draw_bold(&mut p, "Crabby Login", 56.0, 42.0, 17.0, Color::WHITE);
+        text.draw_bold(
+            &mut p,
+            "Crabby Login",
+            56.0,
+            42.0,
+            type_token(17.0),
+            Color::WHITE,
+        );
         text.draw(
             &mut p,
             if app.greetd {
@@ -2253,7 +2260,7 @@ fn draw_clipped(
             },
             56.0,
             62.0,
-            12.0,
+            type_token(12.0),
             pal.on_chrome_muted,
         );
         // Section rows: Sign in is the live surface (coral
@@ -2268,9 +2275,9 @@ fn draw_clipped(
         ];
         for (i, label) in sections.iter().enumerate() {
             let row = Rect::new(
-                14.0,
+                space_token(14.0),
                 96.0 + i as f32 * row_pitch::NAV_COMPACT,
-                sidebar_w - 28.0,
+                sidebar_w - space_token(28.0),
                 control_token(36.0),
             );
             // No instant hover fill existed here; fade in the
@@ -2300,9 +2307,9 @@ fn draw_clipped(
             text.draw_bold(
                 &mut p,
                 label,
-                row.x() + 16.0,
+                row.x() + space_token(16.0),
                 row.y() + 23.0,
-                13.5,
+                type_token(13.5),
                 if i == 0 {
                     Color::WHITE
                 } else {
@@ -2327,9 +2334,9 @@ fn draw_clipped(
             text.draw(
                 &mut p,
                 line,
-                22.0,
+                space_token(22.0),
                 h - 84.0 + i as f32 * 20.0,
-                11.5,
+                type_token(11.5),
                 pal.on_chrome_muted,
             );
         }
@@ -2337,7 +2344,14 @@ fn draw_clipped(
     let (cx0, cw) = content_layout(w - sidebar_w);
     let x0 = sidebar_w + cx0;
     // Header + command pill: accent dot | Light/Dark/Glass.
-    text.draw_bold(&mut p, "Welcome", x0 + 20.0, 42.0, 22.0, pal.ink);
+    text.draw_bold(
+        &mut p,
+        "Welcome",
+        x0 + space_token(20.0),
+        42.0,
+        type_token(22.0),
+        pal.ink,
+    );
     text.draw(
         &mut p,
         if app.greetd {
@@ -2349,21 +2363,31 @@ fn draw_clipped(
         } else {
             "Preview only: does not log you in"
         },
-        x0 + 20.0,
+        x0 + space_token(20.0),
         64.0,
-        12.5,
+        type_token(12.5),
         pal.muted,
     );
-    draw_command_bar(app, text, &mut p, x0 + cw - 20.0, &pal);
+    draw_command_bar(app, text, &mut p, x0 + cw - space_token(20.0), &pal);
     let cy = 84.0;
-    let ch = (h - cy - 56.0).max(200.0);
-    let avail = cw - 32.0;
+    let ch = (h - cy - space_token(12.0) - 32.0 - space_token(12.0)).max(200.0);
+    let avail = cw - space_token(32.0);
     let left_w = panel_size::CREDENTIAL_W
         .min((avail * 0.44).max(300.0))
         .min((avail - 220.0).max(160.0));
-    draw_greeter_panel(app, text, &mut p, x0 + 16.0, cy, left_w, ch, &pal, glass);
-    let rx = x0 + 16.0 + left_w + 16.0;
-    let rw = (x0 + cw - 16.0 - rx).max(120.0);
+    draw_greeter_panel(
+        app,
+        text,
+        &mut p,
+        x0 + space_token(16.0),
+        cy,
+        left_w,
+        ch,
+        &pal,
+        glass,
+    );
+    let rx = x0 + space_token(16.0) + left_w + space_token(16.0);
+    let rw = (x0 + cw - space_token(16.0) - rx).max(120.0);
     draw_side_cards(app, text, &mut p, rx, cy, rw, ch, &pal, glass);
     if app.ui_state != UiState::Normal && app.ui_state != UiState::Dialog {
         draw_state_overlay(app, text, &mut p, w, h, &pal);
@@ -2375,7 +2399,12 @@ fn draw_clipped(
         draw_power_dialog(app, text, &mut p, w, h, &pal);
     }
     // Footer status pill.
-    let pill = Rect::new(x0 + 16.0, h - 44.0, cw - 32.0, control_token(32.0));
+    let pill = Rect::new(
+        x0 + space_token(16.0),
+        h - 32.0 - space_token(12.0),
+        cw - space_token(32.0),
+        control_token(32.0),
+    );
     p.rounded_rect(pill, radius_token(16.0), pal.sidebar);
     p.circle(
         Point::new(pill.x() + 18.0, pill.y() + 16.0),
@@ -2384,10 +2413,14 @@ fn draw_clipped(
     );
     text.draw(
         &mut p,
-        &text.fit(&clean(&app.status, 240), 12.0, pill.width() - 320.0),
-        pill.x() + 30.0,
+        &text.fit(
+            &clean(&app.status, 240),
+            type_token(12.0),
+            pill.width() - space_token(320.0),
+        ),
+        pill.x() + space_token(30.0),
         pill.y() + 20.0,
-        12.0,
+        type_token(12.0),
         Color::WHITE,
     );
     text.draw_right(
@@ -2397,9 +2430,9 @@ fn draw_clipped(
         } else {
             "Preview only: does not log you in"
         },
-        pill.right() - 16.0,
+        pill.right() - space_token(16.0),
         pill.y() + 20.0,
-        12.0,
+        type_token(12.0),
         pal.on_chrome_muted,
         false,
     );
@@ -2414,7 +2447,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, right: f32, pal
     let pill_w = 320.0;
     let pill = Rect::new(right - pill_w, 20.0, pill_w, control_token(40.0));
     p.rounded_rect(pill, radius_token(20.0), pal.sidebar);
-    let dot = Rect::new(pill.x() + 8.0, pill.y() + 8.0, 24.0, 24.0);
+    let dot = Rect::new(pill.x() + space_token(8.0), pill.y() + 8.0, 24.0, 24.0);
     p.circle(
         Point::new(dot.x() + 12.0, dot.y() + 12.0),
         9.0,
@@ -2435,7 +2468,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, right: f32, pal
     let seg_w = 84.0;
     for (i, (label, kind)) in labels.iter().enumerate() {
         let r = Rect::new(
-            pill.x() + 44.0 + i as f32 * (seg_w + 4.0),
+            pill.x() + space_token(44.0) + i as f32 * (seg_w + 4.0),
             pill.y() + 6.0,
             seg_w,
             control_token(28.0),
@@ -2463,7 +2496,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, right: f32, pal
             label,
             r.x() + seg_w / 2.0,
             r.y() + 19.0,
-            12.5,
+            type_token(12.5),
             if app.kind == *kind {
                 pal.on_accent
             } else {
@@ -2505,14 +2538,28 @@ fn draw_state_overlay(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, p
         icon_token(9.0),
         pal.accent,
     );
-    text.draw_bold(p, title, card.x() + 66.0, card.y() + 50.0, 18.0, pal.ink);
-    text.draw(p, body, card.x() + 66.0, card.y() + 80.0, 13.0, pal.muted);
+    text.draw_bold(
+        p,
+        title,
+        card.x() + space_token(66.0),
+        card.y() + 50.0,
+        type_token(18.0),
+        pal.ink,
+    );
+    text.draw(
+        p,
+        body,
+        card.x() + space_token(66.0),
+        card.y() + 80.0,
+        type_token(13.0),
+        pal.muted,
+    );
     text.draw(
         p,
         "Render QA state - labelled, not live data.",
-        card.x() + 66.0,
+        card.x() + space_token(66.0),
         card.y() + 160.0,
-        11.5,
+        type_token(11.5),
         pal.faint,
     );
 }
@@ -2541,8 +2588,8 @@ fn draw_greeter_panel(
     } else {
         "PREVIEW ONLY"
     };
-    let cw = text.width(chip_label, 11.0) + 18.0;
-    let chip = Rect::new(x + 14.0, y + 12.0, cw, control_token(22.0));
+    let cw = text.width(chip_label, type_token(11.0)) + space_token(18.0);
+    let chip = Rect::new(x + space_token(14.0), y + 12.0, cw, control_token(22.0));
     p.rounded_rect(
         chip,
         radius_token(11.0),
@@ -2559,11 +2606,16 @@ fn draw_greeter_panel(
         chip_label,
         chip.x() + cw / 2.0,
         y + 27.0,
-        11.0,
+        type_token(11.0),
         pal.accent_ink,
         true,
     );
-    let toggle = Rect::new(x + w - 14.0 - 84.0, y + 10.0, 84.0, control_token(26.0));
+    let toggle = Rect::new(
+        x + w - space_token(14.0) - 84.0,
+        y + 10.0,
+        84.0,
+        control_token(26.0),
+    );
     chrome::button(
         text,
         p,
@@ -2572,7 +2624,7 @@ fn draw_greeter_panel(
         Btn::Normal,
         pal,
         toggle.contains(app.hover),
-        12.0,
+        type_token(12.0),
     );
     app.hits.push(toggle, "hour12");
 
@@ -2583,7 +2635,7 @@ fn draw_greeter_panel(
         &format_time(&local, app.hour12, false),
         cx,
         y + 82.0,
-        54.0 * ts,
+        type_token(54.0) * ts,
         pal.ink,
         true,
     );
@@ -2592,7 +2644,7 @@ fn draw_greeter_panel(
         &format_date_long(&local),
         cx,
         y + 108.0,
-        15.5 * ts,
+        type_token(15.5) * ts,
         pal.muted,
         false,
     );
@@ -2601,7 +2653,7 @@ fn draw_greeter_panel(
         &format!("Local time ({})", app.offset_source.label()),
         cx,
         y + 126.0,
-        11.5,
+        type_token(11.5),
         pal.faint,
         false,
     );
@@ -2628,7 +2680,7 @@ fn draw_greeter_panel(
             &clean(&user.initials(), 4),
             cx,
             y + 176.0,
-            22.0,
+            type_token(22.0),
             Color::WHITE,
             true,
         );
@@ -2637,7 +2689,7 @@ fn draw_greeter_panel(
             &clean(&user.display_name, 64),
             cx,
             y + 218.0,
-            21.0 * ts,
+            type_token(21.0) * ts,
             pal.ink,
             true,
         );
@@ -2652,10 +2704,10 @@ fn draw_greeter_panel(
         );
         text.draw_center(
             p,
-            &text.fit(&sub, 12.5, w - 40.0),
+            &text.fit(&sub, type_token(12.5), w - space_token(40.0)),
             cx,
             y + 238.0,
-            12.5,
+            type_token(12.5),
             pal.muted,
             false,
         );
@@ -2708,13 +2760,13 @@ fn draw_greeter_panel(
         // Visible PAM prompt: the answer is shown, by
         // definition. The fitted copy is wiped after drawing
         // instead of being dropped with the answer in it.
-        let mut fitted = text.fit(visible, 16.0, 280.0);
+        let mut fitted = text.fit(visible, type_token(16.0), 280.0);
         text.draw_center(
             p,
             &fitted,
             cx + 14.0,
             field.y() + 31.0,
-            16.0,
+            type_token(16.0),
             pal.ink,
             false,
         );
@@ -2732,7 +2784,7 @@ fn draw_greeter_panel(
             },
             cx + 14.0,
             field.y() + 31.0,
-            16.0,
+            type_token(16.0),
             pal.faint,
             false,
         );
@@ -2757,7 +2809,7 @@ fn draw_greeter_panel(
                 &format!("+{}", entry.len() - dots),
                 start + dots as f32 * spacing,
                 field.y() + 29.0,
-                12.0,
+                type_token(12.0),
                 pal.muted,
             );
         }
@@ -2785,7 +2837,7 @@ fn draw_greeter_panel(
         Btn::Normal,
         pal,
         kind_btn.contains(app.hover),
-        13.0,
+        type_token(13.0),
     );
     app.hits.push(kind_btn, "kind-toggle");
     if app.demo {
@@ -2806,7 +2858,7 @@ fn draw_greeter_panel(
             },
             pal,
             r.contains(app.hover),
-            13.0,
+            type_token(13.0),
         );
         app.hits.push(r, "reject-toggle");
     } else {
@@ -2819,7 +2871,7 @@ fn draw_greeter_panel(
             },
             cx + 12.0,
             y + 335.0,
-            12.5,
+            type_token(12.5),
             pal.faint,
         );
     }
@@ -2837,7 +2889,12 @@ fn draw_greeter_panel(
             _ => (pal.danger, true),
         };
         for (i, line) in text
-            .wrap(&announcement, 12.5 * ts, (w - 48.0).max(80.0), 2)
+            .wrap(
+                &announcement,
+                type_token(12.5) * ts,
+                (w - space_token(48.0)).max(80.0),
+                2,
+            )
             .iter()
             .enumerate()
         {
@@ -2846,7 +2903,7 @@ fn draw_greeter_panel(
                 line,
                 cx,
                 y + 358.0 + i as f32 * 16.0,
-                12.5 * ts,
+                type_token(12.5) * ts,
                 color,
                 bold,
             );
@@ -2872,7 +2929,16 @@ fn draw_greeter_panel(
             } else {
                 Btn::Normal
             };
-            chrome::button(text, p, r, label, style, pal, r.contains(app.hover), 17.0);
+            chrome::button(
+                text,
+                p,
+                r,
+                label,
+                style,
+                pal,
+                r.contains(app.hover),
+                type_token(17.0),
+            );
             let id = match *label {
                 "Clear" => "pin:clear".to_string(),
                 "Back" => "pin:back".to_string(),
@@ -2881,7 +2947,7 @@ fn draw_greeter_panel(
             app.hits.push(r, id);
         }
     } else {
-        let panel_h = (h - 146.0 - 378.0 - 12.0).clamp(60.0, 181.0);
+        let panel_h = (h - 146.0 - 378.0 - space_token(12.0)).clamp(60.0, 181.0);
         let panel = Rect::new(
             cx - panel_size::PIN_PANEL_W / 2.0,
             pad_y,
@@ -2925,10 +2991,10 @@ fn draw_greeter_panel(
         {
             text.draw_center(
                 p,
-                &text.fit(line, 13.5, 308.0),
+                &text.fit(line, type_token(13.5), 308.0),
                 cx,
                 pad_y + 32.0 + i as f32 * 20.0,
-                13.5,
+                type_token(13.5),
                 pal.muted,
                 false,
             );
@@ -2954,7 +3020,7 @@ fn draw_greeter_panel(
             ("Face / fingerprint: not wired", None, false),
         ];
         let widths = [104.0f32, 72.0, 196.0];
-        let total: f32 = widths.iter().sum::<f32>() + 16.0;
+        let total: f32 = widths.iter().sum::<f32>() + space_token(16.0);
         let mut ox = cx - total / 2.0;
         for (i, (label, id, selected)) in options.iter().enumerate() {
             let r = Rect::new(ox, oy, widths[i], control_token(34.0));
@@ -2970,12 +3036,12 @@ fn draw_greeter_panel(
                 },
                 pal,
                 r.contains(app.hover) && id.is_some(),
-                12.5,
+                type_token(12.5),
             );
             if let Some(id) = id {
                 app.hits.push(r, *id);
             }
-            ox += widths[i] + 8.0;
+            ox += widths[i] + space_token(8.0);
         }
     }
     let remaining = app.controller.current_lockout().remaining_secs(now);
@@ -2994,7 +3060,7 @@ fn draw_greeter_panel(
             &format!("Try again in {}", format_countdown(remaining)),
             cx,
             signin.y() + 29.0,
-            15.0,
+            type_token(15.0),
             pal.muted,
             true,
         );
@@ -3012,16 +3078,20 @@ fn draw_greeter_panel(
                 focused: app.power.phase == PowerPhase::Idle
                     && app.controller.phase == GreeterPhase::Greeter,
             },
-            16.0,
+            type_token(16.0),
         );
         app.hits.push(signin, "signin");
     }
     text.draw_center(
         p,
-        &text.fit(&clean(&app.controller.users_source, 120), 11.5, w - 32.0),
+        &text.fit(
+            &clean(&app.controller.users_source, 120),
+            type_token(11.5),
+            w - space_token(32.0),
+        ),
         cx,
         y + h - 40.0,
-        11.5,
+        type_token(11.5),
         pal.faint,
         false,
     );
@@ -3034,7 +3104,7 @@ fn draw_greeter_panel(
         },
         cx,
         y + h - 18.0,
-        11.5,
+        type_token(11.5),
         pal.faint,
         false,
     );
@@ -3059,13 +3129,17 @@ fn draw_side_cards(
         196.0
     };
     chrome::card(p, Rect::new(x, y, w, users_h), pal, glass);
-    chrome::heading(text, p, "Users", x + 16.0, y + 28.0, pal);
+    chrome::heading(text, p, "Users", x + space_token(16.0), y + 28.0, pal);
     text.draw_right(
         p,
-        &text.fit(&clean(&app.controller.users_source, 120), 11.5, w - 140.0),
-        x + w - 16.0,
+        &text.fit(
+            &clean(&app.controller.users_source, 120),
+            type_token(11.5),
+            w - space_token(140.0),
+        ),
+        x + w - space_token(16.0),
         y + 28.0,
-        11.5,
+        type_token(11.5),
         pal.faint,
         false,
     );
@@ -3080,9 +3154,9 @@ fn draw_side_cards(
         .take(3)
     {
         let row = Rect::new(
-            x + 12.0,
+            x + space_token(12.0),
             ry,
-            w - 24.0,
+            w - space_token(24.0),
             if h < breakpoint::SHORT_H {
                 control_token(36.0)
             } else {
@@ -3101,16 +3175,20 @@ fn draw_side_cards(
             &clean(&u.initials(), 4),
             row.x() + 26.0,
             ry + 27.0,
-            11.0,
+            type_token(11.0),
             Color::WHITE,
             true,
         );
         text.draw_bold(
             p,
-            &text.fit(&clean(&u.display_name, 64), 14.5, w - 160.0),
-            row.x() + 52.0,
+            &text.fit(
+                &clean(&u.display_name, 64),
+                type_token(14.5),
+                w - space_token(160.0),
+            ),
+            row.x() + space_token(52.0),
             ry + 20.0,
-            14.5,
+            type_token(14.5),
             pal.ink,
         );
         text.draw(
@@ -3125,21 +3203,21 @@ fn draw_side_cards(
                     ),
                     96,
                 ),
-                12.0,
-                w - 160.0,
+                type_token(12.0),
+                w - space_token(160.0),
             ),
-            row.x() + 52.0,
+            row.x() + space_token(52.0),
             ry + 37.0,
-            12.0,
+            type_token(12.0),
             pal.muted,
         );
         if selected {
             text.draw_right(
                 p,
                 "Selected",
-                row.x() + row.width() - 14.0,
+                row.x() + row.width() - space_token(14.0),
                 ry + 27.0,
-                12.0,
+                type_token(12.0),
                 pal.accent_ink,
                 true,
             );
@@ -3160,32 +3238,39 @@ fn draw_side_cards(
                 (user_start + 3).min(app.controller.users.len()),
                 app.controller.users.len()
             ),
-            x + 16.0,
+            x + space_token(16.0),
             y + users_h - 8.0,
-            11.5,
+            type_token(11.5),
             pal.faint,
         );
     }
 
     // Sessions.
-    let sy = y + users_h + 12.0;
+    let sy = y + users_h + space_token(12.0);
     let sessions_h = if h < breakpoint::SHORT_H {
         156.0
     } else {
         188.0
     };
     chrome::card(p, Rect::new(x, sy, w, sessions_h), pal, glass);
-    chrome::heading(text, p, "Desktop session", x + 16.0, sy + 28.0, pal);
+    chrome::heading(
+        text,
+        p,
+        "Desktop session",
+        x + space_token(16.0),
+        sy + 28.0,
+        pal,
+    );
     text.draw_right(
         p,
         &text.fit(
             &clean(&app.controller.sessions_source, 120),
-            11.5,
-            w - 220.0,
+            type_token(11.5),
+            w - space_token(220.0),
         ),
-        x + w - 16.0,
+        x + w - space_token(16.0),
         sy + 28.0,
-        11.5,
+        type_token(11.5),
         pal.faint,
         false,
     );
@@ -3204,9 +3289,9 @@ fn draw_side_cards(
         .take(3)
     {
         let row = Rect::new(
-            x + 12.0,
+            x + space_token(12.0),
             ry,
-            w - 24.0,
+            w - space_token(24.0),
             if h < breakpoint::SHORT_H {
                 control_token(36.0)
             } else {
@@ -3230,7 +3315,7 @@ fn draw_side_cards(
             if selected { pal.accent_ink } else { pal.border },
         );
         // Monitor glyph: screen + stand.
-        let mx = row.x() + 16.0;
+        let mx = row.x() + space_token(16.0);
         p.border(
             Rect::new(mx, ry + 8.0, 26.0, 17.0),
             3.0,
@@ -3245,10 +3330,14 @@ fn draw_side_cards(
         );
         text.draw_bold(
             p,
-            &text.fit(&clean(&s.name, 64), 14.0, w - 260.0),
-            row.x() + 54.0,
+            &text.fit(
+                &clean(&s.name, 64),
+                type_token(14.0),
+                w - space_token(260.0),
+            ),
+            row.x() + space_token(54.0),
             ry + 23.0,
-            14.0,
+            type_token(14.0),
             pal.ink,
         );
         let right = clean(
@@ -3262,9 +3351,9 @@ fn draw_side_cards(
         text.draw_right(
             p,
             &right,
-            row.x() + row.width() - 14.0,
+            row.x() + row.width() - space_token(14.0),
             ry + 23.0,
-            12.0,
+            type_token(12.0),
             pal.muted,
             false,
         );
@@ -3285,22 +3374,31 @@ fn draw_side_cards(
                 (session_start + 3).min(app.controller.sessions.len()),
                 app.controller.sessions.len()
             ),
-            x + 16.0,
+            x + space_token(16.0),
             sy + sessions_h - 10.0,
-            11.5,
+            type_token(11.5),
             pal.faint,
         );
     }
 
     // Language/keyboard + accessibility + power.
-    let by = sy + sessions_h + 12.0;
+    let by = sy + sessions_h + space_token(12.0);
     let bh = y + h - by;
     chrome::card(p, Rect::new(x, by, w, bh), pal, glass);
-    let col_w = (w - 48.0) / 2.0;
-    chrome::heading(text, p, "Language and keyboard", x + 16.0, by + 28.0, pal);
+    let col_w = (w - space_token(48.0)) / 2.0;
+    chrome::heading(
+        text,
+        p,
+        "Language and keyboard",
+        x + space_token(16.0),
+        by + 28.0,
+        pal,
+    );
     // Globe glyph.
     let g = Point::new(
-        x + 16.0 + text.width("Language and keyboard", 13.5) + 30.0,
+        x + space_token(16.0)
+            + text.width("Language and keyboard", type_token(13.5))
+            + space_token(30.0),
         by + 22.0,
     );
     p.circle_border(g, 8.0, stroke::GLYPH, pal.muted);
@@ -3324,9 +3422,26 @@ fn draw_side_cards(
                    row_y: f32,
                    prev: &str,
                    next: &str| {
-        text.draw(p, label, x + 16.0, row_y + 21.0, 13.0, pal.muted);
-        let minus = Rect::new(x + 16.0 + col_w - 150.0, row_y, 34.0, control_token(30.0));
-        let plus = Rect::new(x + 16.0 + col_w - 34.0, row_y, 34.0, control_token(30.0));
+        text.draw(
+            p,
+            label,
+            x + space_token(16.0),
+            row_y + 21.0,
+            type_token(13.0),
+            pal.muted,
+        );
+        let minus = Rect::new(
+            x + space_token(16.0) + col_w - 150.0,
+            row_y,
+            34.0,
+            control_token(30.0),
+        );
+        let plus = Rect::new(
+            x + space_token(16.0) + col_w - 34.0,
+            row_y,
+            34.0,
+            control_token(30.0),
+        );
         chrome::button(
             text,
             p,
@@ -3335,7 +3450,7 @@ fn draw_side_cards(
             Btn::Normal,
             pal,
             minus.contains(app.hover),
-            15.0,
+            type_token(15.0),
         );
         chrome::button(
             text,
@@ -3345,16 +3460,16 @@ fn draw_side_cards(
             Btn::Normal,
             pal,
             plus.contains(app.hover),
-            15.0,
+            type_token(15.0),
         );
         app.hits.push(minus, prev);
         app.hits.push(plus, next);
         text.draw_center(
             p,
-            &text.fit(&value, 12.5, 76.0),
-            x + 16.0 + col_w - 75.0,
+            &text.fit(&value, type_token(12.5), 76.0),
+            x + space_token(16.0) + col_w - 75.0,
             row_y + 20.0,
-            12.5,
+            type_token(12.5),
             pal.ink,
             true,
         );
@@ -3403,15 +3518,15 @@ fn draw_side_cards(
         text.draw(
             p,
             line,
-            x + 16.0,
+            x + space_token(16.0),
             by + 140.0 + i as f32 * 19.0,
-            12.0,
+            type_token(12.0),
             pal.faint,
         );
     }
 
     // Accessibility column.
-    let ax = x + 32.0 + col_w;
+    let ax = x + space_token(32.0) + col_w;
     chrome::heading(text, p, "Accessibility", ax, by + 28.0, pal);
     let toggles: [(&str, bool, &str); 7] = [
         ("Large text", app.a11y.large_text, "a11y-large"),
@@ -3422,10 +3537,10 @@ fn draw_side_cards(
         ("On-screen kbd", app.a11y.on_screen_keyboard, "a11y-osk"),
         ("Magnifier", app.a11y.magnifier, "a11y-magnifier"),
     ];
-    let bw = (col_w - 8.0) / 2.0;
+    let bw = (col_w - space_token(8.0)) / 2.0;
     for (i, (label, on, id)) in toggles.iter().enumerate() {
         let r = Rect::new(
-            ax + (i % 2) as f32 * (bw + 8.0),
+            ax + (i % 2) as f32 * (bw + space_token(8.0)),
             by + 44.0 + (i / 2) as f32 * 40.0,
             bw,
             control_token(32.0),
@@ -3438,7 +3553,7 @@ fn draw_side_cards(
             if *on { Btn::Selected } else { Btn::Normal },
             pal,
             r.contains(app.hover),
-            12.0,
+            type_token(12.0),
         );
         app.hits.push(r, *id);
     }
@@ -3452,14 +3567,22 @@ fn draw_side_cards(
             },
             ax,
             by + 44.0 + 4.0 * 40.0 + 14.0,
-            11.5,
+            type_token(11.5),
             pal.faint,
         );
     }
 
     // Power row.
     let py = by + bh - 78.0;
-    p.fill_rect(Rect::new(x + 16.0, py - 12.0, w - 32.0, 1.0), pal.border);
+    p.fill_rect(
+        Rect::new(
+            x + space_token(16.0),
+            py - space_token(12.0),
+            w - space_token(32.0),
+            1.0,
+        ),
+        pal.border,
+    );
     // Power glyph: ring + stem.
     let pc = Point::new(x + 26.0, py + 20.0);
     p.circle_border(pc, 10.0, stroke::GLYPH_BOLD, pal.danger);
@@ -3469,7 +3592,14 @@ fn draw_side_cards(
         stroke::GLYPH_HEAVY,
         pal.danger,
     );
-    text.draw_bold(p, "Power", x + 46.0, py + 25.0, 13.5, pal.ink);
+    text.draw_bold(
+        p,
+        "Power",
+        x + space_token(46.0),
+        py + 25.0,
+        type_token(13.5),
+        pal.ink,
+    );
     text.draw(
         p,
         if app.greetd {
@@ -3477,12 +3607,12 @@ fn draw_side_cards(
         } else {
             "Plan + confirm, never executed here"
         },
-        x + 46.0,
+        x + space_token(46.0),
         py + 43.0,
-        11.5,
+        type_token(11.5),
         pal.faint,
     );
-    let mut bx = x + w - 16.0 - 118.0 * 3.0 - 16.0;
+    let mut bx = x + w - space_token(16.0) - 118.0 * 3.0 - space_token(16.0);
     for (label, id) in [
         ("Sleep", "power:sleep"),
         ("Restart", "power:restart"),
@@ -3497,10 +3627,10 @@ fn draw_side_cards(
             Btn::Danger,
             pal,
             r.contains(app.hover),
-            13.5,
+            type_token(13.5),
         );
         app.hits.push(r, id);
-        bx += 126.0;
+        bx += 118.0 + space_token(8.0);
     }
 }
 
@@ -3540,7 +3670,7 @@ fn dialog_button(
             label,
             r.x() + r.width() / 2.0,
             r.y() + 27.0,
-            14.5,
+            type_token(14.5),
             Color::WHITE,
             true,
         );
@@ -3561,7 +3691,7 @@ fn dialog_button(
             label,
             r.x() + r.width() / 2.0,
             r.y() + 27.0,
-            14.5,
+            type_token(14.5),
             Color::WHITE,
             false,
         );
@@ -3572,7 +3702,7 @@ fn dialog_button(
 fn draw_signed_in_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
     let dw = dialog::STANDARD
         .width
-        .min((w - dialog::EDGE_MARGIN).max(200.0));
+        .min((w - space_token(dialog::EDGE_MARGIN)).max(200.0));
     let r = opaque_dialog(p, w, h, dw, dialog::STANDARD.height, pal);
     chrome::crab_mark(
         p,
@@ -3583,9 +3713,9 @@ fn draw_signed_in_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
     text.draw_bold(
         p,
         "Preview only: does not log you in",
-        r.x() + 96.0,
+        r.x() + space_token(96.0),
         r.y() + 52.0,
-        19.0,
+        type_token(19.0),
         Color::WHITE,
     );
     let user = clean(
@@ -3615,16 +3745,16 @@ fn draw_signed_in_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
     for (i, line) in lines.iter().enumerate() {
         text.draw(
             p,
-            &text.fit(line, 13.5, dw - 120.0),
-            r.x() + 96.0,
+            &text.fit(line, type_token(13.5), dw - space_token(120.0)),
+            r.x() + space_token(96.0),
             r.y() + 82.0 + i as f32 * 20.0,
-            13.5,
+            type_token(13.5),
             Color::WHITE.with_alpha(ink_alpha::BODY),
         );
     }
     let btn = Rect::new(
-        r.x() + dw - 16.0 - 170.0,
-        r.y() + 300.0 - 58.0,
+        r.x() + dw - space_token(16.0) - 170.0,
+        r.y() + 300.0 - 42.0 - space_token(16.0),
         170.0,
         control_token(42.0),
     );
@@ -3634,7 +3764,7 @@ fn draw_signed_in_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
 fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
     let dw = dialog::POWER
         .width
-        .min((w - dialog::EDGE_MARGIN).max(200.0));
+        .min((w - space_token(dialog::EDGE_MARGIN)).max(200.0));
     let r = opaque_dialog(p, w, h, dw, dialog::POWER.height, pal);
     let (action, confirming) = match app.power.phase {
         PowerPhase::Confirming(a) => (a, true),
@@ -3655,7 +3785,14 @@ fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
     } else {
         format!("{} planned - not executed", action.label())
     };
-    text.draw_bold(p, &title, r.x() + 96.0, r.y() + 52.0, 19.0, Color::WHITE);
+    text.draw_bold(
+        p,
+        &title,
+        r.x() + space_token(96.0),
+        r.y() + 52.0,
+        type_token(19.0),
+        Color::WHITE,
+    );
     let mut lines: Vec<String> = Vec::new();
     if confirming {
         if app.greetd {
@@ -3671,13 +3808,18 @@ fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
         lines.push("this greeter claims no count for them.".into());
         if let Some(warning) = app.power.warning() {
             lines.push(String::new());
-            for l in text.wrap(&clean(&warning, 240), 13.5, dw - 120.0, 3) {
+            for l in text.wrap(
+                &clean(&warning, 240),
+                type_token(13.5),
+                dw - space_token(120.0),
+                3,
+            ) {
                 lines.push(l);
             }
         }
         lines.push(String::new());
         lines.push("Production plan:".into());
-        for l in text.wrap(action.plan(), 12.5, dw - 120.0, 3) {
+        for l in text.wrap(action.plan(), type_token(12.5), dw - space_token(120.0), 3) {
             lines.push(l);
         }
     } else {
@@ -3685,7 +3827,7 @@ fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
         lines.push("executed. A real greeter would now hand".into());
         lines.push("off to logind / Winlogon / loginwindow.".into());
         lines.push(String::new());
-        for l in text.wrap(action.plan(), 12.5, dw - 120.0, 3) {
+        for l in text.wrap(action.plan(), type_token(12.5), dw - space_token(120.0), 3) {
             lines.push(l);
         }
     }
@@ -3693,22 +3835,27 @@ fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
         text.draw(
             p,
             line,
-            r.x() + 96.0,
+            r.x() + space_token(96.0),
             r.y() + 82.0 + i as f32 * 20.0,
-            13.5,
+            type_token(13.5),
             Color::WHITE.with_alpha(ink_alpha::BODY),
         );
     }
-    let by = r.y() + 344.0 - 58.0;
+    let by = r.y() + 344.0 - 42.0 - space_token(16.0);
     if confirming {
         let cancel = Rect::new(
-            r.x() + dw - 16.0 - 150.0 - 12.0 - 170.0,
+            r.x() + dw - space_token(16.0) - 150.0 - space_token(12.0) - 170.0,
             by,
             150.0,
             control_token(42.0),
         );
         dialog_button(app, text, p, cancel, "Cancel", false, "power-cancel", pal);
-        let confirm = Rect::new(r.x() + dw - 16.0 - 170.0, by, 170.0, control_token(42.0));
+        let confirm = Rect::new(
+            r.x() + dw - space_token(16.0) - 170.0,
+            by,
+            170.0,
+            control_token(42.0),
+        );
         dialog_button(
             app,
             text,
@@ -3720,7 +3867,12 @@ fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
             pal,
         );
     } else {
-        let ok = Rect::new(r.x() + dw - 16.0 - 150.0, by, 150.0, control_token(42.0));
+        let ok = Rect::new(
+            r.x() + dw - space_token(16.0) - 150.0,
+            by,
+            150.0,
+            control_token(42.0),
+        );
         dialog_button(app, text, p, ok, "OK", true, "power-ok", pal);
     }
 }
@@ -5584,6 +5736,61 @@ mod ui_overhaul_tests {
         assert_eq!(wash_alpha::TINT, 36);
         assert_eq!(scrim_alpha::LIGHT, 90);
         assert_eq!(wash_alpha::CARD, 22);
+    }
+
+    #[test]
+    fn type_token_identity_and_token_equality() {
+        use crabby_suite_ui::type_scale as ts;
+        // Nominal sizes preserved exactly (token + offset).
+        for nominal in [
+            11.0, 12.0, 13.0, 13.5, 14.0, 15.0, 16.0, 17.0, 26.0, 32.0, 40.0,
+        ] {
+            assert_eq!(type_token(nominal), nominal);
+        }
+        // Exact token sizes name their token.
+        assert_eq!(type_token(11.0), ts::MICRO);
+        assert_eq!(type_token(12.0), ts::CAPTION);
+        assert_eq!(type_token(13.5), ts::BODY_SM);
+        assert_eq!(type_token(14.0), ts::BODY);
+        assert_eq!(type_token(16.0), ts::TITLE);
+        assert_eq!(type_token(32.0), ts::DISPLAY);
+        // Invalid sizes fail closed.
+        assert_eq!(type_token(f32::NAN), 0.0);
+        assert_eq!(type_token(0.0), 0.0);
+        assert_eq!(type_token(-12.0), 0.0);
+    }
+
+    #[test]
+    fn space_token_offset_preserves_nominal_and_scales() {
+        // Login call sites use the per-app copy of the
+        // shared `space.*` token-plus-offset helper.
+        assert_eq!(
+            super::space_token(16.0),
+            crabby_suite_ui::space_token_with(crabby_suite_ui::density_metrics(), 16.0)
+        );
+        // The padding slider clamps to 60..=160, so build
+        // the 200%/50% equivalents by scaling the space
+        // tokens of the default metrics directly.
+        let at = |factor: f32| {
+            let mut m = crabby_suite_ui::UiDensity::default().metrics();
+            m.space_xs *= factor;
+            m.space_sm *= factor;
+            m.space_md *= factor;
+            m.space_lg *= factor;
+            m.space_xl *= factor;
+            m
+        };
+        // Default density: pixel-identical to the literals.
+        for nominal in [8.0, 12.0, 16.0, 18.0, 24.0, 28.0, 48.0] {
+            assert_eq!(crabby_suite_ui::space_token_with(at(1.0), nominal), nominal);
+        }
+        // Padding scales token and offset together.
+        assert_eq!(crabby_suite_ui::space_token_with(at(2.0), 16.0), 32.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(2.0), 18.0), 36.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(0.5), 16.0), 8.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), f32::NAN), 0.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), 0.0), 0.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), -8.0), 0.0);
     }
 
     #[test]
