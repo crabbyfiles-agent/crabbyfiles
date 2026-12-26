@@ -3224,24 +3224,84 @@ impl SmbClient {
     }
 
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> SmbResult<()> {
+        self.write_file_reader(path, &mut io::Cursor::new(data))
+            .map(|_| ())
+    }
+
+    /// Stream a file from `reader` (create/truncate), returning the
+    /// number of bytes written. The input is never held whole in
+    /// memory: one buffer of the negotiated write size (clamped to
+    /// 4 KiB..=1 MiB) is reused, and partial server writes are
+    /// retried until each chunk is fully stored. The handle is
+    /// always closed; on error the original error wins over a close
+    /// error. Bytes already read from `reader` before a reader
+    /// error are still sent before that error is surfaced, so the
+    /// remote file holds exactly the prefix the reader produced.
+    pub fn write_file_reader(&mut self, path: &str, reader: &mut dyn Read) -> SmbResult<u64> {
         let created = self.create(&CreateRequest::create_write(path))?;
+        let result = self.write_handle_reader(&created.file_id, reader);
+        match result {
+            Ok(written) => {
+                self.close(&created.file_id)?;
+                Ok(written)
+            }
+            Err(e) => {
+                let _ = self.close(&created.file_id);
+                Err(e)
+            }
+        }
+    }
+
+    fn write_handle_reader(&mut self, file_id: &FileId, reader: &mut dyn Read) -> SmbResult<u64> {
         let chunk = self
             .server
             .as_ref()
             .map(|s| s.max_write_size)
             .unwrap_or(64 * 1024)
             .clamp(4096, 1024 * 1024) as usize;
-        let mut offset = 0usize;
-        while offset < data.len() {
-            let end = (offset + chunk).min(data.len());
-            let written = self.write(&created.file_id, offset as u64, &data[offset..end])? as usize;
-            if written == 0 {
-                let _ = self.close(&created.file_id);
-                return Err(SmbError::Malformed("zero-length write"));
+        let mut buf = vec![0u8; chunk];
+        let mut offset: u64 = 0;
+        loop {
+            // Fill one chunk; short reads are coalesced, an
+            // interrupted read is retried, and a reader error after
+            // a partial fill still sends that prefix.
+            let mut filled = 0usize;
+            let mut reader_error: Option<io::Error> = None;
+            let mut eof = false;
+            while filled < buf.len() {
+                match reader.read(&mut buf[filled..]) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => {
+                        reader_error = Some(e);
+                        break;
+                    }
+                }
             }
-            offset += written;
+            // Write the chunk fully, honouring partial writes.
+            let mut sent = 0usize;
+            while sent < filled {
+                let written = self.write(file_id, offset + sent as u64, &buf[sent..filled])?;
+                if written == 0 {
+                    return Err(SmbError::Malformed("zero-length write"));
+                }
+                if written as usize > filled - sent {
+                    return Err(SmbError::Malformed("write count exceeds request"));
+                }
+                sent += written as usize;
+            }
+            offset += filled as u64;
+            if let Some(e) = reader_error {
+                return Err(SmbError::Io(e));
+            }
+            if eof {
+                return Ok(offset);
+            }
         }
-        self.close(&created.file_id)
     }
     /// Raw QUERY_INFO: returns the output buffer for `class`.
     pub fn query_info(
@@ -3400,6 +3460,7 @@ impl SmbClient {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
     use std::thread;
 
     fn hex(b: &[u8]) -> String {
@@ -3817,6 +3878,16 @@ mod tests {
         EncryptedResponse,
     }
 
+    /// What the mock observed, for upload tests: bytes stored at
+    /// their WRITE offsets, plus CREATE/CLOSE counts.
+    #[derive(Default)]
+    struct MockCapture {
+        file: Vec<u8>,
+        creates: usize,
+        closes: usize,
+        writes: usize,
+    }
+
     #[derive(Clone)]
     struct MockConfig {
         dialect: u16,
@@ -3828,6 +3899,10 @@ mod tests {
         cipher_id: Option<u16>,
         signing_id: Option<u16>,
         tamper: Tamper,
+        /// Cap bytes accepted per WRITE (`Some(0)` = zero writes),
+        /// to exercise partial-write handling.
+        write_cap: Option<u32>,
+        capture: Option<Arc<Mutex<MockCapture>>>,
     }
     impl Default for MockConfig {
         fn default() -> Self {
@@ -3839,6 +3914,8 @@ mod tests {
                 cipher_id: Some(negotiate_context::CIPHER_AES128_GCM),
                 signing_id: Some(negotiate_context::SIGNING_AES_CMAC),
                 tamper: Tamper::None,
+                write_cap: None,
+                capture: None,
             }
         }
     }
@@ -4113,19 +4190,24 @@ mod tests {
                         }
                         .encode()
                     }
-                    cmd::CREATE => CreateResponse {
-                        oplock_level: 0,
-                        create_action: 1,
-                        creation_time: 0,
-                        last_access_time: 0,
-                        last_write_time: 0,
-                        change_time: 0,
-                        allocation_size: 4096,
-                        end_of_file: 5,
-                        file_attributes: file_attributes::ARCHIVE,
-                        file_id: [7; 16],
+                    cmd::CREATE => {
+                        if let Some(capture) = &config.capture {
+                            capture.lock().unwrap().creates += 1;
+                        }
+                        CreateResponse {
+                            oplock_level: 0,
+                            create_action: 1,
+                            creation_time: 0,
+                            last_access_time: 0,
+                            last_write_time: 0,
+                            change_time: 0,
+                            allocation_size: 4096,
+                            end_of_file: 5,
+                            file_attributes: file_attributes::ARCHIVE,
+                            file_id: [7; 16],
+                        }
+                        .encode()
                     }
-                    .encode(),
                     cmd::QUERY_DIRECTORY => {
                         let entries = vec![
                             DirEntry {
@@ -4165,13 +4247,27 @@ mod tests {
                     .encode(),
                     cmd::WRITE => {
                         let len = rd_u32(&packet.body, 4).unwrap();
+                        let accepted = config.write_cap.map_or(len, |cap| len.min(cap));
+                        if let Some(capture) = &config.capture {
+                            let offset = rd_u64(&packet.body, 8).unwrap() as usize;
+                            let data = &packet.body[48..48 + accepted as usize];
+                            let mut capture = capture.lock().unwrap();
+                            capture.writes += 1;
+                            if capture.file.len() < offset + data.len() {
+                                capture.file.resize(offset + data.len(), 0);
+                            }
+                            capture.file[offset..offset + data.len()].copy_from_slice(data);
+                        }
                         WriteResponse {
-                            count: len,
+                            count: accepted,
                             remaining: 0,
                         }
                         .encode()
                     }
                     cmd::CLOSE => {
+                        if let Some(capture) = &config.capture {
+                            capture.lock().unwrap().closes += 1;
+                        }
                         let mut body = vec![0u8; 60];
                         put_u16(&mut body, 0, 60);
                         body
@@ -4660,6 +4756,154 @@ mod tests {
         );
         assert!(decode_query_info_response(&[0, 0]).is_err());
         assert!(FileBasicInfo::decode(&[0; 8]).is_err());
+    }
+
+    /// Reader that yields at most `max_read` bytes per call and,
+    /// once `fail_at` bytes have been produced, errors instead of
+    /// signalling EOF.
+    struct Chief1811Reader {
+        data: Vec<u8>,
+        pos: usize,
+        max_read: usize,
+        fail_at: usize,
+    }
+    impl Read for Chief1811Reader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.fail_at {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "chief1811 reader boom",
+                ));
+            }
+            let n = (self.data.len() - self.pos)
+                .min(out.len())
+                .min(self.max_read)
+                .min(self.fail_at - self.pos);
+            out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn chief1811_write_file_reader_streams_large_and_empty() {
+        let capture = Arc::new(Mutex::new(MockCapture::default()));
+        let config = MockConfig {
+            capture: Some(capture.clone()),
+            ..MockConfig::default()
+        };
+        let (port, server) = spawn_mock(config);
+        let mut client = login(port, SmbOptions::default()).unwrap();
+        // Larger than the negotiated 64 KiB write chunk, fed in
+        // short reads; the mock stores bytes at their offsets.
+        let data: Vec<u8> = (0..200_003u32).map(|i| (i % 251) as u8).collect();
+        let mut reader = Chief1811Reader {
+            data: data.clone(),
+            pos: 0,
+            max_read: 1000,
+            fail_at: usize::MAX,
+        };
+        let written = client.write_file_reader("stream.bin", &mut reader).unwrap();
+        assert_eq!(written, data.len() as u64);
+        {
+            let capture = capture.lock().unwrap();
+            assert_eq!(capture.file, data);
+            assert_eq!(capture.creates, 1);
+            assert_eq!(capture.closes, 1);
+            assert!(capture.writes >= 4, "writes: {}", capture.writes);
+        }
+
+        let mut empty = io::Cursor::new(Vec::new());
+        assert_eq!(
+            client.write_file_reader("empty.bin", &mut empty).unwrap(),
+            0
+        );
+        {
+            let capture = capture.lock().unwrap();
+            assert_eq!(capture.creates, 2);
+            assert_eq!(capture.closes, 2);
+        }
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn chief1811_write_file_reader_partial_and_zero_writes() {
+        // Server accepts only 7000 bytes per WRITE: the client must
+        // retry the remainder of each chunk at the right offset.
+        let capture = Arc::new(Mutex::new(MockCapture::default()));
+        let config = MockConfig {
+            write_cap: Some(7000),
+            capture: Some(capture.clone()),
+            ..MockConfig::default()
+        };
+        let (port, server) = spawn_mock(config);
+        let mut client = login(port, SmbOptions::default()).unwrap();
+        let data: Vec<u8> = (0..150_001u32).map(|i| (i % 241) as u8).collect();
+        let mut reader = io::Cursor::new(data.clone());
+        let written = client
+            .write_file_reader("partial.bin", &mut reader)
+            .unwrap();
+        assert_eq!(written, data.len() as u64);
+        {
+            let capture = capture.lock().unwrap();
+            assert_eq!(capture.file, data);
+            assert_eq!(capture.closes, 1);
+            assert!(capture.writes > 10, "writes: {}", capture.writes);
+        }
+        drop(client);
+        server.join().unwrap();
+
+        // A zero-length write is an error, and the handle is closed.
+        let capture = Arc::new(Mutex::new(MockCapture::default()));
+        let config = MockConfig {
+            write_cap: Some(0),
+            capture: Some(capture.clone()),
+            ..MockConfig::default()
+        };
+        let (port, server) = spawn_mock(config);
+        let mut client = login(port, SmbOptions::default()).unwrap();
+        let mut reader = io::Cursor::new(b"hello".to_vec());
+        match client.write_file_reader("zero.bin", &mut reader) {
+            Err(SmbError::Malformed(m)) => assert_eq!(m, "zero-length write"),
+            other => panic!("expected zero-length write error, got {other:?}"),
+        }
+        assert_eq!(capture.lock().unwrap().closes, 1);
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn chief1811_write_file_reader_reader_error_closes() {
+        let capture = Arc::new(Mutex::new(MockCapture::default()));
+        let config = MockConfig {
+            capture: Some(capture.clone()),
+            ..MockConfig::default()
+        };
+        let (port, server) = spawn_mock(config);
+        let mut client = login(port, SmbOptions::default()).unwrap();
+        // Errors after producing a prefix larger than one chunk:
+        // the prefix is stored, the handle is closed, and the
+        // reader error surfaces without hanging.
+        let data: Vec<u8> = (0..70_000u32).map(|i| (i % 239) as u8).collect();
+        let mut reader = Chief1811Reader {
+            data: data.clone(),
+            pos: 0,
+            max_read: usize::MAX,
+            fail_at: data.len(),
+        };
+        match client.write_file_reader("broken.bin", &mut reader) {
+            Err(SmbError::Io(e)) => assert!(e.to_string().contains("chief1811"), "{e}"),
+            other => panic!("expected reader Io error, got {other:?}"),
+        }
+        {
+            let capture = capture.lock().unwrap();
+            assert_eq!(capture.file, data);
+            assert_eq!(capture.creates, 1);
+            assert_eq!(capture.closes, 1);
+        }
+        drop(client);
+        server.join().unwrap();
     }
 
     #[test]
