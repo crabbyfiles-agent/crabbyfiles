@@ -1279,7 +1279,7 @@ pub struct IsoWeekDate {
 }
 
 fn gregorian_leap(year: i64) -> bool {
-    year.rem_euclid(4) == 0 && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0)
+    foundation::time::days_in_month(year, 2) == 29
 }
 
 /// Weeks in an ISO year: 53 when Jan 1 is a Thursday, or a
