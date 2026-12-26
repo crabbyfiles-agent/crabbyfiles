@@ -519,12 +519,15 @@ pub fn health_summary(devices: &[Device]) -> HealthSummary {
     // Ids are untrusted enumeration text: sanitize, drop empties,
     // dedupe (keeping the highest-severity occurrence, which sorts
     // first) and cap the list. Counts above remain exact.
+    // HashSet membership: a Vec scan made dedupe O(cap) string
+    // compares per attention device in a large inventory.
     let mut seen: Vec<String> = Vec::new();
+    let mut seen_set: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut truncated = false;
     let batch = crate::devices_redactor(devices.iter());
     for (_, d) in attention {
         let clean = crate::sanitize_untrusted(&batch.redact_id(&d.id), 256);
-        if clean.is_empty() || seen.contains(&clean) {
+        if clean.is_empty() || seen_set.contains(&clean) {
             truncated = true;
             continue;
         }
@@ -532,6 +535,7 @@ pub fn health_summary(devices: &[Device]) -> HealthSummary {
             truncated = true;
             break;
         }
+        seen_set.insert(clean.clone());
         seen.push(clean);
     }
     s.attention_ids = seen;
@@ -940,5 +944,45 @@ mod flag_composition_tests {
         let d = diagnose(&dev(Status::Working, vec![]));
         assert_eq!(d.headline, "Working properly");
         assert_eq!(d.severity, Severity::Ok);
+    }
+}
+
+#[cfg(test)]
+mod depth_audit_tests {
+    use super::*;
+
+    fn dev(id: &str, status: Status) -> Device {
+        Device {
+            id: id.into(),
+            name: "Device".into(),
+            category: Category::Network,
+            status,
+            manufacturer: Some("Acme".into()),
+            driver: Some("drv".into()),
+            bus: "pci".into(),
+            location: "slot".into(),
+            sysfs_path: None,
+            properties: vec![],
+        }
+    }
+
+    #[test]
+    fn health_attention_dedupe_cap_and_counts_stay_exact() {
+        let mut devices: Vec<Device> = (0..ATTENTION_IDS_CAP + 50)
+            .map(|i| dev(&format!("pci:{i}"), Status::NoDriver))
+            .collect();
+        // Duplicates of an early id do not consume cap slots.
+        devices.push(dev("pci:0", Status::NoDriver));
+        devices.push(dev("pci:0", Status::Disabled));
+        let s = health_summary(&devices);
+        assert_eq!(s.total, ATTENTION_IDS_CAP + 52);
+        assert_eq!(s.problem, ATTENTION_IDS_CAP + 51);
+        assert_eq!(s.warning, 1);
+        assert_eq!(s.attention_ids.len(), ATTENTION_IDS_CAP);
+        assert!(s.attention_truncated);
+        assert_eq!(
+            s.attention_ids.iter().filter(|id| *id == "pci:0").count(),
+            1
+        );
     }
 }

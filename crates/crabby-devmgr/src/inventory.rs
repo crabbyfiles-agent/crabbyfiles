@@ -180,12 +180,25 @@ fn device_changes(prev: &Device, d: &Device) -> Vec<String> {
 pub fn diff_inventories(before: &[Device], after: &[Device]) -> InventoryDiff {
     // Empty ids carry no identity: each such record is its own
     // added/removed entry, never grouped as copies of one device.
+    // A mega-id groups by length+128-bit hash, never cloned whole
+    // into a map key (the displayed label is capped separately).
+    fn id_key(id: &str) -> String {
+        if id.len() <= 2048 {
+            return id.to_string();
+        }
+        let (mut h1, mut h2) = (0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64);
+        for b in id.bytes() {
+            h1 = (h1 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            h2 = (h2 ^ u64::from(b).rotate_left(23)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("\u{0}long-id-{}-{h1:016x}{h2:016x}", id.len())
+    }
     let mut old: BTreeMap<String, Vec<&Device>> = BTreeMap::new();
     for (i, d) in before.iter().enumerate() {
         let key = if d.id.is_empty() {
             format!("\u{0}empty-old-{i}")
         } else {
-            d.id.clone()
+            id_key(&d.id)
         };
         old.entry(key).or_default().push(d);
     }
@@ -194,7 +207,7 @@ pub fn diff_inventories(before: &[Device], after: &[Device]) -> InventoryDiff {
         let key = if d.id.is_empty() {
             format!("\u{0}empty-new-{i}")
         } else {
-            d.id.clone()
+            id_key(&d.id)
         };
         new.entry(key).or_default().push(d);
     }
@@ -285,7 +298,7 @@ fn normalize_path(s: &str) -> String {
     // Lexically resolve `.`/`..`/duplicate separators so alias
     // spellings of one sysfs node group together; an overlong or
     // sanitize-changing path carries no identity (empty).
-    if s.chars().count() > 1024 || crate::sanitize_untrusted(s, 1025) != s {
+    if s.chars().take(1025).count() > 1024 || crate::sanitize_untrusted(s, 1025) != s {
         return String::new();
     }
     let t = s.trim();
@@ -857,7 +870,7 @@ pub fn problem_code_devices(devices: &[Device]) -> Vec<(String, u32, Option<Prob
 
 /// Export caps: rows and per-field length, with an explicit
 /// truncation marker instead of a silently shortened inventory.
-pub(crate) const EXPORT_MAX_ROWS: usize = 10_000;
+pub const EXPORT_MAX_ROWS: usize = 10_000;
 pub(crate) const EXPORT_MAX_FIELD: usize = 512;
 pub(crate) const TRUNCATION_MARKER: &str = "\u{2026}[truncated]";
 
@@ -1047,6 +1060,12 @@ impl Ac {
 /// prefixes/long mixed tokens) wherever they appear, even under
 /// a benign property key or in a peer device's name.
 pub(crate) fn redact_secret_shapes(field: &str) -> String {
+    // Fail closed past the scan bound instead of allocating a
+    // range per token in an unbounded field; every caller caps
+    // its field far below this, so only hostile records trip it.
+    if field.chars().take(8193).count() > 8192 {
+        return "[redacted]".into();
+    }
     let bytes = field.as_bytes();
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     let is_hex = |b: u8| b.is_ascii_hexdigit();
@@ -1089,7 +1108,8 @@ pub(crate) fn redact_secret_shapes(field: &str) -> String {
                 i += 1;
             }
             let tok = &field[start..i];
-            let lower = tok.to_ascii_lowercase();
+            // Prefix probe without lowercasing (allocating) a
+            // potentially huge token whole.
             let known_prefix = [
                 "ghp_",
                 "gho_",
@@ -1108,8 +1128,10 @@ pub(crate) fn redact_secret_shapes(field: &str) -> String {
                 "asia",
             ]
             .iter()
-            .any(|p| lower.starts_with(p))
-                && tok.len() >= 12;
+            .any(|p| {
+                tok.get(..p.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(p))
+            }) && tok.len() >= 12;
             let long_hex = tok.len() >= 32
                 && tok.bytes().all(|b| b.is_ascii_hexdigit())
                 && tok.bytes().any(|b| b.is_ascii_digit())
@@ -1152,11 +1174,30 @@ pub(crate) struct FieldRedactor {
     exact_overflow: bool,
 }
 impl FieldRedactor {
+    /// A redactor that fails closed on every field: used when the
+    /// sensitive-value set itself is past the scan bound, so no
+    /// field can be proven clean.
+    pub(crate) fn overflow() -> FieldRedactor {
+        FieldRedactor {
+            ac: Ac::default(),
+            rev_ac: Ac::default(),
+            exact: Vec::new(),
+            exact_overflow: true,
+        }
+    }
     pub(crate) fn from_values<'a>(values: impl Iterator<Item = &'a str>) -> FieldRedactor {
+        // Bounded needle set: an unbounded sensitive-value list
+        // (or one mega-value) previously built an Aho-Corasick
+        // trie proportional to it on every display/export call.
+        // Past the caps the redactor fails closed (whole field
+        // redacted) rather than skipping needles it could not
+        // afford to store. Caps sit above the largest legitimate
+        // batch (10k exported rows / a full profiler parse).
+        const MAX_PATTERNS: usize = 65_536;
+        const MAX_PATTERN_CHARS: usize = 262_144;
         let mut seen: HashSet<Vec<char>> = HashSet::new();
-        let mut patterns: Vec<Vec<char>> = Vec::new();
+        let mut pattern_chars = 0usize;
         let mut exact_seen: HashSet<String> = HashSet::new();
-        let mut exact: Vec<String> = Vec::new();
         let mut exact_chars = 0usize;
         let mut exact_overflow = false;
         for v in values {
@@ -1164,30 +1205,65 @@ impl FieldRedactor {
             if v.is_empty() {
                 continue;
             }
-            let needle: Vec<char> = v.chars().filter_map(fold_alnum).collect();
+            // Bounded needle construction: never collect a
+            // mega-value whole just to discover it is over cap.
+            let needle: Vec<char> = v
+                .chars()
+                .filter_map(fold_alnum)
+                .take(MAX_PATTERN_CHARS + 1)
+                .collect();
             if needle.is_empty() {
-                if exact_seen.insert(v.to_string()) {
-                    exact_chars += v.chars().count();
-                    if exact.len() >= 128 || exact_chars > 8192 {
-                        exact_overflow = true;
-                    } else {
-                        exact.push(v.to_string());
-                    }
+                // Un-foldable value: exact matching, capped by
+                // count and total chars, checked *before* cloning
+                // it into the set (the set itself was unbounded).
+                if v.len() > 8192 * 4 {
+                    // Definitely over the exact-char cap; refuse
+                    // before hashing/cloning the mega-value.
+                    exact_overflow = true;
+                    break;
                 }
-            } else if seen.insert(needle.clone()) {
-                patterns.push(needle);
+                let chars = v.chars().count();
+                if !exact_seen.contains(v) {
+                    if exact_seen.len() >= 128 || exact_chars.saturating_add(chars) > 8192 {
+                        exact_overflow = true;
+                        break;
+                    }
+                    exact_chars += chars;
+                    exact_seen.insert(v.to_string());
+                }
+            } else if !seen.contains(&needle) {
+                if seen.len() >= MAX_PATTERNS
+                    || pattern_chars.saturating_add(needle.len()) > MAX_PATTERN_CHARS
+                {
+                    exact_overflow = true;
+                    break;
+                }
+                pattern_chars += needle.len();
+                seen.insert(needle);
             }
         }
+        if exact_overflow {
+            return FieldRedactor::overflow();
+        }
+        let patterns: Vec<Vec<char>> = seen.into_iter().collect();
         FieldRedactor {
             rev_ac: Ac::build(&patterns, true),
             ac: Ac::build(&patterns, false),
-            exact,
+            exact: exact_seen.into_iter().collect(),
             exact_overflow,
         }
     }
     pub(crate) fn redact(&self, field: &str) -> String {
         if field.is_empty() {
             return String::new();
+        }
+        // Bounded scan: the span/norm/range vectors are per-char,
+        // so an unbounded field (a mega-id/name/message reaching
+        // redact before its caller's cap) amplified several-fold.
+        // Past the bound the field fails closed whole; every
+        // legitimate caller caps far below it.
+        if field.chars().take(8193).count() > 8192 {
+            return "[redacted]".into();
         }
         if self.exact_overflow {
             // Too many un-foldable needles to scan honestly:
@@ -1271,6 +1347,9 @@ impl FieldRedactor {
     /// Redact a device id: win instance segment masked whole,
     /// then every needle/shape in the remainder.
     pub(crate) fn redact_id(&self, id: &str) -> String {
+        if id.chars().take(8193).count() > 8192 {
+            return "[redacted]".into();
+        }
         if win_serial_segment(id).is_some() {
             let trimmed = id.trim_end_matches('\\');
             let masked = match trimmed.rfind('\\') {
@@ -1285,16 +1364,31 @@ impl FieldRedactor {
 
 fn redact_exact_value(seg: &str, field: &str) -> String {
     let mut out = field.replace(seg, "[redacted]");
-    let seg_chars: Vec<char> = seg.chars().collect();
-    if seg_chars.len() >= 4 {
-        for k in (4..seg_chars.len()).rev() {
-            let prefix: String = seg_chars[..k].iter().collect();
-            if let Some(head) = out.strip_suffix(&prefix) {
+    // Boundary partials, longest first. Slice the segment at
+    // precomputed char boundaries instead of collecting a fresh
+    // prefix/suffix String per length (quadratic in segment
+    // length, repeated for every exported field), and never try
+    // a partial longer than the field it must fit inside.
+    let seg_chars = seg.chars().count();
+    let max_k = seg_chars
+        .saturating_sub(1)
+        .min(out.chars().take(seg_chars).count());
+    if seg_chars >= 4 && max_k >= 4 {
+        // Only the boundary windows a partial can occupy:
+        // prefix bounds for k <= max_k, suffix starts likewise.
+        let prefix_bounds: Vec<usize> =
+            seg.char_indices().map(|(i, _)| i).take(max_k + 1).collect();
+        let suffix_starts: Vec<usize> = seg
+            .char_indices()
+            .map(|(i, _)| i)
+            .skip(seg_chars - max_k)
+            .collect();
+        for k in (4..=max_k).rev() {
+            if let Some(head) = out.strip_suffix(&seg[..prefix_bounds[k]]) {
                 out = format!("{head}[redacted]");
                 break;
             }
-            let suffix: String = seg_chars[seg_chars.len() - k..].iter().collect();
-            if let Some(tail) = out.strip_prefix(&suffix) {
+            if let Some(tail) = out.strip_prefix(&seg[suffix_starts[max_k - k]..]) {
                 out = format!("[redacted]{tail}");
                 break;
             }
@@ -1325,6 +1419,9 @@ pub(crate) fn win_serial_segment(id: &str) -> Option<&str> {
 /// `aa:bb:..`) cannot slip the serial past, and a partial serial
 /// left at a truncation boundary is redacted too.
 pub(crate) fn redact_win_field(device_id: &str, field: &str) -> String {
+    if field.chars().take(8193).count() > 8192 {
+        return "[redacted]".into();
+    }
     let Some(seg) = win_serial_segment(device_id) else {
         return field.to_string();
     };
@@ -2079,5 +2176,78 @@ mod devmgr6_tests {
         for g in &groups {
             assert!(!g.reason.contains("SECRET123"), "{}", g.reason);
         }
+    }
+}
+
+#[cfg(test)]
+mod depth_audit_tests {
+    use super::*;
+
+    fn dev(id: &str, name: &str) -> Device {
+        Device {
+            id: id.into(),
+            name: name.into(),
+            category: Category::Usb,
+            status: Status::Working,
+            manufacturer: None,
+            driver: None,
+            bus: "usb".into(),
+            location: "Port 1".into(),
+            sysfs_path: None,
+            properties: vec![],
+        }
+    }
+
+    #[test]
+    fn redactor_needle_set_is_capped_and_fails_closed() {
+        // One mega-value: bounded construction, whole-field refusal
+        // instead of a trie proportional to the value.
+        let mega = "A".repeat(300_000);
+        let r = FieldRedactor::from_values(std::iter::once(mega.as_str()));
+        assert_eq!(r.redact("ordinary field"), "[redacted]");
+        // Many distinct values past the pattern-char cap likewise.
+        let many: Vec<String> = (0..30_000).map(|i| format!("SERIAL{i:08}XYZ")).collect();
+        let r = FieldRedactor::from_values(many.iter().map(|v| v.as_str()));
+        assert_eq!(r.redact("ordinary field"), "[redacted]");
+        // A normal set still redacts only the needle.
+        let r = FieldRedactor::from_values(std::iter::once("SECRET123"));
+        assert_eq!(r.redact("hub SECRET123 here"), "hub [redacted] here");
+    }
+
+    #[test]
+    fn redact_unbounded_field_fails_closed() {
+        let r = FieldRedactor::from_values(std::iter::once("SECRET123"));
+        assert_eq!(r.redact(&"x".repeat(9_000)), "[redacted]");
+        assert_eq!(r.redact_id(&"x".repeat(9_000)), "[redacted]");
+        assert_eq!(redact_secret_shapes(&"x".repeat(9_000)), "[redacted]");
+        // Known-prefix token still masked without a lowercase copy.
+        assert_eq!(
+            redact_secret_shapes("tok GHP_abcdefghijklmnop end"),
+            "tok [redacted] end"
+        );
+    }
+
+    #[test]
+    fn exact_partial_redaction_still_works_for_long_segment() {
+        // Long un-foldable segment: boundary partials at either
+        // end redact, unrelated short fields pass through.
+        let seg = "漢".repeat(4_000);
+        let r = FieldRedactor::from_values(std::iter::once(seg.as_str()));
+        assert_eq!(r.redact("plain field"), "plain field");
+        let tail_partial = format!("name {}", "漢".repeat(10));
+        assert_eq!(r.redact(&tail_partial), "name [redacted]");
+        let head_partial = format!("{} name", "漢".repeat(10));
+        assert_eq!(r.redact(&head_partial), "[redacted] name");
+    }
+
+    #[test]
+    fn diff_mega_ids_group_without_cloning_or_leaking() {
+        let id = format!("usb:{}", "x".repeat(5_000));
+        let before = vec![dev(&id, "Hub")];
+        let after = vec![dev(&id, "Hub renamed")];
+        let diff = diff_inventories(&before, &after);
+        assert_eq!(diff.changed.len(), 1, "{diff:?}");
+        assert!(diff.changed[0].id.chars().count() <= 256);
+        assert_eq!(diff_inventories(&before, &before).unchanged, 1);
     }
 }

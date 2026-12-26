@@ -250,7 +250,10 @@ const DIALOG_MIN_H: f32 = dialog::STANDARD_SM.height + 20.0;
 /// cap length in chars. Used for every untrusted string that reaches
 /// stdout, stderr, the status line or the confirmation dialog.
 fn sanitize_terminal(text: &str, max_chars: usize) -> String {
+    // Bounded scan, like the library sanitizer: a field of
+    // millions of format chars is not walked whole for a cap.
     text.chars()
+        .take(max_chars.saturating_mul(8).saturating_add(1024))
         .filter(|c| {
             !c.is_control()
                 && !matches!(
@@ -284,7 +287,7 @@ fn search_within_caps(query: &str) -> bool {
 fn search_candidate(query: &str, add: &str) -> Result<String, ()> {
     // Refuse over-cap input whole: sanitizing with a truncating
     // cap first silently accepted the first 512 chars of a paste.
-    if add.chars().count() > SEARCH_MAX_CHARS {
+    if add.chars().take(SEARCH_MAX_CHARS + 1).count() > SEARCH_MAX_CHARS {
         return Err(());
     }
     // Control/format chars become spaces, never join tokens.
@@ -495,6 +498,35 @@ fn undo_decision(
     }
 }
 
+/// Mirror sync for a direct Rescan: the library consumes the
+/// newest recorded-uninstall undo record when a rescan reverses
+/// it, so the mirrored target stack must drop that entry too --
+/// otherwise Ctrl+Z arms against the stale uninstall target and
+/// executes whatever older record is actually on top.
+fn mirror_after_direct_rescan(targets: &mut Vec<UndoTarget>) {
+    if let Some(pos) = targets
+        .iter()
+        .rposition(|t| t.inverse == Some(Action::Rescan))
+    {
+        targets.remove(pos);
+    }
+}
+
+/// Whether an undo result consumed/dropped the library record
+/// (mirror pops) or refused and kept it (mirror stays). Only
+/// the library's two record-dropping NotApplicable messages
+/// count as consumed; a can-perform/executor refusal keeps the
+/// record for a later retry.
+fn undo_mirror_consumed(result: &Result<ActionOutcome, ActionError>) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(ActionError::NotApplicable(m)) => {
+            m == "nothing to undo" || m.starts_with("undo target ")
+        }
+        Err(_) => false,
+    }
+}
+
 /// Selection after a filter/refresh/action change: keep it when
 /// still visible, else first visible, else none; scroll clamped so
 /// a full page is shown when possible.
@@ -572,10 +604,17 @@ fn action_block_reason(dev: &Device, action: Action, permission: Permission) -> 
 /// parent-directory fsync is reported, not hidden.
 fn export_status(count: usize, dest: &str, dir_sync_error: Option<&str>) -> String {
     let dest = sanitize_terminal(dest, 256);
+    // The CSV itself caps rows (with an in-file truncation
+    // marker); the status must not claim "all" past the cap.
+    let exported = if count > EXPORT_MAX_ROWS {
+        format!("{EXPORT_MAX_ROWS} of {count} devices (export row cap)")
+    } else {
+        format!("all {count} devices")
+    };
     match dir_sync_error {
-        None => format!("Exported all {count} devices to {dest}"),
+        None => format!("Exported {exported} to {dest}"),
         Some(e) => format!(
-            "Exported all {count} devices to {dest}, but syncing its directory failed: {}",
+            "Exported {exported} to {dest}, but syncing its directory failed: {}",
             sanitize_terminal(e, 160)
         ),
     }
@@ -696,17 +735,14 @@ fn validate_modes(
 struct Text {
     font: Option<Font>,
     cache: RefCell<HashMap<(char, u32), (AlphaBitmap, f32)>>,
-    /// Perf: measured widths keyed by (hash, len, size bits);
-    /// device names repeat every frame, measuring is O(chars).
-    widths: RefCell<HashMap<(u64, u32, u32), f32>>,
-    /// Perf: fitted (ellipsized) strings, same key + max bits.
-    fits: RefCell<HashMap<(u64, u32, u32, u32), String>>,
-}
-fn text_key(s: &str, size: f32) -> (u64, u32, u32) {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
-    (h.finish(), s.len() as u32, size.to_bits())
+    /// Perf: measured widths keyed by (text, size bits); device
+    /// names repeat every frame, measuring is O(chars). Exact
+    /// string keys, not hash-only: a hash collision must not
+    /// return another device's fitted name.
+    widths: RefCell<HashMap<String, (u32, f32)>>,
+    /// Perf: fitted (ellipsized) strings, keyed by text with
+    /// (size bits, max bits, fitted) checked on hit.
+    fits: RefCell<HashMap<String, (u32, u32, String)>>,
 }
 impl Text {
     fn load() -> Self {
@@ -732,10 +768,12 @@ impl Text {
     }
     fn width(&self, s: &str, size: f32) -> f32 {
         let size = size * crabby_suite_ui::current_density().text();
-        let key = text_key(s, size);
-        if let Some(w) = self.widths.borrow().get(&key) {
-            return *w;
+        if let Some((bits, w)) = self.widths.borrow().get(s) {
+            if *bits == size.to_bits() {
+                return *w;
+            }
         }
+        let key = s.to_string();
         let w = self
             .font
             .as_ref()
@@ -745,7 +783,7 @@ impl Text {
         if widths.len() >= 4096 {
             widths.clear();
         }
-        widths.insert(key, w);
+        widths.insert(key, (size.to_bits(), w));
         w
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
@@ -790,11 +828,12 @@ impl Text {
     }
     fn fit(&self, s: &str, size: f32, max: f32) -> String {
         // Cached: fit() was O(n^2) measure calls per row per frame.
-        let (h, len, sb) = text_key(s, size);
-        let key = (h, len, sb, max.to_bits());
-        if let Some(f) = self.fits.borrow().get(&key) {
-            return f.clone();
+        if let Some((sb, mb, f)) = self.fits.borrow().get(s) {
+            if *sb == size.to_bits() && *mb == max.to_bits() {
+                return f.clone();
+            }
         }
+        let key = s.to_string();
         let out = if self.width(s, size) <= max {
             s.to_string()
         } else {
@@ -812,7 +851,7 @@ impl Text {
         if fits.len() >= 2048 {
             fits.clear();
         }
-        fits.insert(key, out.clone());
+        fits.insert(key, (size.to_bits(), max.to_bits(), out.clone()));
         out
     }
     /// Greedy word wrap into at most `max_lines` fitted lines.
@@ -1507,9 +1546,14 @@ impl App {
         // An intervening action pushes a new undo record; a stale
         // armed confirmation must not confirm it sight-unseen.
         self.disarm_undo();
+        // Display identity only (the library owns execution):
+        // store the redacted id, never the raw win serial, for
+        // the undo-arm status line.
         let target = UndoTarget {
             inverse: action.inverse(),
-            id: device_id.clone(),
+            id: device_id
+                .as_deref()
+                .and_then(|id| self.mgr.get_device(id).map(|d| d.display_id())),
             name: device_id
                 .as_deref()
                 .and_then(|id| self.mgr.get_device(id))
@@ -1540,6 +1584,8 @@ impl App {
                 if self.undo_targets.len() > 512 {
                     self.undo_targets.drain(..self.undo_targets.len() - 512);
                 }
+            } else if action == Action::Rescan {
+                mirror_after_direct_rescan(&mut self.undo_targets);
             }
         }
         // Reflect the new hardware state honestly, then reconcile
@@ -1552,7 +1598,7 @@ impl App {
     fn undo(&mut self) {
         let target = self.undo_targets.last().cloned().unwrap_or(UndoTarget {
             inverse: None,
-            id: self.selected.clone(),
+            id: self.selected_device().map(|d| d.display_id()),
             name: self
                 .selected_device()
                 .map(|d| d.display_name())
@@ -1599,11 +1645,8 @@ impl App {
         let result = self.mgr.undo_last("local user", self.permission, true);
         // Keep the mirrored target stack in sync with the library:
         // a consumed/dropped record pops, a refused one stays.
-        match &result {
-            Ok(_) | Err(ActionError::NotApplicable(_)) => {
-                self.undo_targets.pop();
-            }
-            Err(_) => {}
+        if undo_mirror_consumed(&result) {
+            self.undo_targets.pop();
         }
         let status = match result {
             Ok(outcome) => outcome.message,
@@ -2723,19 +2766,17 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         tk.ink_muted,
     );
 
-    let mut rows: Vec<(String, String)> = vec![
-        (
-            "Manufacturer".into(),
-            dev.manufacturer.clone().unwrap_or_else(|| "—".into()),
-        ),
-        (
-            "Driver".into(),
-            dev.driver.clone().unwrap_or_else(|| "None bound".into()),
-        ),
-        ("Location".into(), dev.location.clone()),
-        ("Device ID".into(), dev.id.clone()),
+    // Borrowed rows: cloning every property per frame was pure
+    // churn for the handful of rows that fit the pane.
+    let manufacturer = dev.manufacturer.as_deref().unwrap_or("—");
+    let driver = dev.driver.as_deref().unwrap_or("None bound");
+    let mut rows: Vec<(&str, &str)> = vec![
+        ("Manufacturer", manufacturer),
+        ("Driver", driver),
+        ("Location", dev.location.as_str()),
+        ("Device ID", dev.id.as_str()),
     ];
-    rows.extend(dev.properties.iter().cloned());
+    rows.extend(dev.properties.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     let rows_top = cat_y + 44.0;
     let diag_h = 124.0;
     let diag_top = l.update_btn.y() - space_token(38.0) - diag_h;
@@ -3361,6 +3402,15 @@ fn print_once(args: &Args) -> bool {
                 vis.len(),
                 mgr.devices().len()
             ));
+        }
+        // Unfiltered export borrows the inventory; only a
+        // filtered subset needs owned copies for the slice API.
+        if vis.len() == mgr.devices().len() {
+            return print_stdout(&if kind == "csv" {
+                export_csv(mgr.devices())
+            } else {
+                export_text(mgr.devices())
+            });
         }
         let owned: Vec<Device> = vis.iter().map(|d| (*d).clone()).collect();
         return print_stdout(&if kind == "csv" {
@@ -4698,5 +4748,98 @@ mod control_token_tests {
                 nominal * 2.0
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod depth_audit_tests {
+    use super::*;
+
+    fn target(inverse: Option<Action>, id: &str) -> UndoTarget {
+        UndoTarget {
+            inverse,
+            id: Some(id.into()),
+            name: id.into(),
+        }
+    }
+
+    #[test]
+    fn direct_rescan_mirror_drops_only_newest_uninstall() {
+        let mut targets = vec![
+            target(Some(Action::Enable), "a"),
+            target(Some(Action::Rescan), "b"),
+            target(Some(Action::Disable), "c"),
+            target(Some(Action::Rescan), "d"),
+        ];
+        mirror_after_direct_rescan(&mut targets);
+        let ids: Vec<&str> = targets.iter().filter_map(|t| t.id.as_deref()).collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+        // No recorded uninstall: mirror untouched.
+        let mut targets = vec![target(Some(Action::Enable), "a")];
+        mirror_after_direct_rescan(&mut targets);
+        assert_eq!(targets.len(), 1);
+    }
+
+    #[test]
+    fn undo_mirror_consumed_only_when_record_dropped() {
+        let outcome = ActionOutcome {
+            action: Action::Enable,
+            device_id: None,
+            message: "done".into(),
+            undoable: false,
+        };
+        assert!(undo_mirror_consumed(&Ok(outcome)));
+        assert!(undo_mirror_consumed(&Err(ActionError::NotApplicable(
+            "nothing to undo".into()
+        ))));
+        assert!(undo_mirror_consumed(&Err(ActionError::NotApplicable(
+            "undo target x no longer matches the device that was acted on; refusing to act on a replacement".into()
+        ))));
+        // A refused inverse keeps the library record, so the
+        // mirror must keep its target too.
+        assert!(!undo_mirror_consumed(&Err(ActionError::NotApplicable(
+            "Device is not disabled".into()
+        ))));
+        assert!(!undo_mirror_consumed(&Err(ActionError::Failed(
+            "boom".into()
+        ))));
+    }
+
+    #[test]
+    fn export_status_discloses_row_cap() {
+        let s = export_status(EXPORT_MAX_ROWS + 5, "/home/u/devmgr-inventory.csv", None);
+        assert!(
+            s.contains(&format!("{EXPORT_MAX_ROWS} of {}", EXPORT_MAX_ROWS + 5)),
+            "{s}"
+        );
+        assert!(!s.contains("all"), "{s}");
+        let s = export_status(3, "/home/u/devmgr-inventory.csv", None);
+        assert!(s.contains("all 3 devices"), "{s}");
+    }
+
+    #[test]
+    fn sanitize_and_search_inputs_are_bounded() {
+        // Millions of format chars do not need a whole scan to
+        // produce a capped, clean status string.
+        let evil = format!("{}\u{1b}[31mName", "\u{200b}".repeat(100_000));
+        let clean = sanitize_terminal(&evil, 16);
+        assert!(!clean.contains('\u{1b}'));
+        assert!(clean.chars().count() <= 16);
+        assert!(search_candidate("", &"a".repeat(100_000)).is_err());
+    }
+
+    #[test]
+    fn text_fit_cache_is_exact_per_string() {
+        let text = Text {
+            font: None,
+            cache: RefCell::new(HashMap::new()),
+            widths: RefCell::new(HashMap::new()),
+            fits: RefCell::new(HashMap::new()),
+        };
+        let a = text.fit("aaaaaaaaaa", 10.0, 10_000.0);
+        let b = text.fit("bbbbbbbbbb", 10.0, 10_000.0);
+        assert_eq!(a, "aaaaaaaaaa");
+        assert_eq!(b, "bbbbbbbbbb");
+        assert_eq!(text.fit("aaaaaaaaaa", 10.0, 10_000.0), a);
     }
 }
