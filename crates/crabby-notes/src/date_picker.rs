@@ -42,18 +42,7 @@ pub fn is_leap_year(year: i64) -> bool {
 }
 
 pub fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
+    foundation::time::days_in_month(year, month)
 }
 
 /// Days from civil date (Howard Hinnant's algorithm); inverse of
