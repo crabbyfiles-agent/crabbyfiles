@@ -2022,25 +2022,36 @@ pub struct Filter {
 
 impl Filter {
     pub fn matches(&self, e: &Event) -> bool {
-        self.matches_terms(e, &self.compiled_terms())
+        match self.compiled_terms() {
+            Some(terms) => self.matches_terms(e, &terms),
+            // Over-limit query matches nothing (fail closed).
+            None => false,
+        }
     }
 
     /// Deduped lowercase query terms, compiled once per query
-    /// instead of rebuilt for every event.
-    fn compiled_terms(&self) -> Vec<(String, Vec<usize>)> {
+    /// instead of rebuilt for every event. `None` when the query
+    /// exceeds the same bounds the agent/CLI paths enforce
+    /// ([`MAX_QUERY_LEN`] bytes, 64 distinct terms): silently
+    /// dropping terms past the cap widened the filter, matching
+    /// events the dropped terms would have excluded.
+    fn compiled_terms(&self) -> Option<Vec<(String, Vec<usize>)>> {
+        if self.query.len() > MAX_QUERY_LEN {
+            return None;
+        }
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut terms: Vec<(String, Vec<usize>)> = Vec::new();
         for t in self.query.split_whitespace() {
-            if terms.len() >= 64 {
-                break;
-            }
             let t = t.to_ascii_lowercase();
             if seen.insert(t.clone()) {
+                if terms.len() >= 64 {
+                    return None;
+                }
                 let lps = crate::correlate::kmp_table(&t);
                 terms.push((t, lps));
             }
         }
-        terms
+        Some(terms)
     }
 
     fn matches_terms(&self, e: &Event, terms: &[(String, Vec<usize>)]) -> bool {
@@ -2072,8 +2083,7 @@ impl Filter {
             return true;
         }
         // Allocation-free ASCII-CI search per field (no lowered
-        // haystack copy per event). Agent paths refuse >64 terms
-        // in check_filter; direct callers pay per-term KMP.
+        // haystack copy per event).
         terms.iter().all(|(term, lps)| {
             crate::correlate::ascii_ci_contains_lps(&e.message, term, lps)
                 || crate::correlate::ascii_ci_contains_lps(&e.provider, term, lps)
@@ -2085,7 +2095,10 @@ impl Filter {
 
 /// Filtered events, newest first (sort_key, then load id).
 pub fn query_events<'a>(events: &'a [Event], filter: &Filter) -> Vec<&'a Event> {
-    let terms = filter.compiled_terms();
+    let Some(terms) = filter.compiled_terms() else {
+        // Over-limit query: no events, never a widened filter.
+        return Vec::new();
+    };
     let mut out: Vec<&Event> = events
         .iter()
         .filter(|e| filter.matches_terms(e, &terms))
@@ -5903,5 +5916,57 @@ mod event7_tests {
         let report = crate::correlation::timeline_report(&[], 0);
         assert!(!report.truncated);
         assert_eq!(report.dropped_events, 0);
+    }
+}
+
+#[cfg(test)]
+mod filter_depth_tests {
+    use super::*;
+
+    fn ev(message: &str) -> Event {
+        Event {
+            id: 1,
+            time: String::new(),
+            sort_key: 1_700_000_000,
+            level: Level::Info,
+            source: "journal".into(),
+            provider: "svc".into(),
+            pid: None,
+            message: message.into(),
+            raw: String::new(),
+        }
+    }
+
+    #[test]
+    fn over_limit_query_fails_closed_not_widened() {
+        // 64 distinct terms all present: matches. A 65th term the
+        // event lacks must exclude it — dropping the term past
+        // the cap used to widen the filter into a match.
+        let terms: Vec<String> = (0..64).map(|i| format!("term{i}")).collect();
+        let event = ev(&terms.join(" "));
+        let at_cap = Filter {
+            query: terms.join(" "),
+            ..Default::default()
+        };
+        assert!(at_cap.matches(&event));
+        let over_cap = Filter {
+            query: format!("{} absentterm", terms.join(" ")),
+            ..Default::default()
+        };
+        assert!(!over_cap.matches(&event));
+        assert!(query_events(std::slice::from_ref(&event), &over_cap).is_empty());
+        // Duplicate occurrences past 64 are still 64 distinct.
+        let dupes = Filter {
+            query: format!("{} {}", terms.join(" "), terms.join(" ")),
+            ..Default::default()
+        };
+        assert!(dupes.matches(&event));
+        // Over the byte cap: no match, even for a present term.
+        let long = Filter {
+            query: format!("term0 {}", "x".repeat(MAX_QUERY_LEN)),
+            ..Default::default()
+        };
+        assert!(!long.matches(&event));
+        assert!(query_events(std::slice::from_ref(&event), &long).is_empty());
     }
 }

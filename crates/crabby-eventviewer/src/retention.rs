@@ -422,9 +422,13 @@ fn json_string_field<'a>(obj: &'a str, key: &str) -> Option<(String, &'a str)> {
     let needle = format!("\"{key}\": \"");
     let rest = obj.strip_prefix(&needle)?;
     let mut out = String::new();
+    // Track the char count incrementally: recounting
+    // `out.chars().count()` per input char made importing a
+    // max-size (65,536-char) field quadratic (~2B char steps).
+    let mut out_chars = 0usize;
     let mut chars = rest.char_indices();
     while let Some((i, c)) = chars.next() {
-        if out.chars().count() > 65_536 {
+        if out_chars > 65_536 {
             return None;
         }
         match c {
@@ -464,6 +468,7 @@ fn json_string_field<'a>(obj: &'a str, key: &str) -> Option<(String, &'a str)> {
             c if c.is_control() => return None,
             _ => out.push(c),
         }
+        out_chars += 1;
     }
     None
 }
@@ -888,5 +893,29 @@ mod hardening_tests {
             let is_last_ok = bad.ends_with(']') && !bad.ends_with("]\n");
             assert_eq!(import_events_json(&bad).is_ok(), is_last_ok, "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod import_depth_tests {
+    use super::*;
+
+    #[test]
+    fn json_import_max_size_field_boundary() {
+        // Exactly at the 65,536-char field cap imports; one char
+        // past it refuses whole. Escaped chars count once each.
+        let wrap = |message: &str| {
+            format!(
+                "[\n  {{\"time\": \"t\", \"level\": \"Info\", \"source\": \"s\", \"provider\": \"p\", \"pid\": 5, \"message\": \"{message}\"}}\n]\n"
+            )
+        };
+        let max = "a".repeat(65_536);
+        let back = import_events_json(&wrap(&max)).unwrap();
+        assert_eq!(back[0].message.len(), 65_536);
+        assert!(import_events_json(&wrap(&format!("{max}a"))).is_err());
+        let escaped = "\\u0061".repeat(65_536);
+        let back = import_events_json(&wrap(&escaped)).unwrap();
+        assert_eq!(back[0].message.len(), 65_536);
+        assert!(import_events_json(&wrap(&format!("{escaped}\\u0061"))).is_err());
     }
 }

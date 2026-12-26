@@ -28,20 +28,100 @@ fn truncate_to(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
+/// One encoded character at the start of `s`: percent-encoding
+/// (`%77`), a JSON unicode escape (`\u0077`), or an HTML entity
+/// (`&#119;`, `&#x77;`, `&equals;`, `&colon;`). Returns the
+/// decoded character and bytes consumed. Log pipelines that
+/// JSON/HTML/URL-encode a record encode the key and separator
+/// too; matching only the literal spelling leaked the value.
+fn escape_at(s: &str) -> Option<(char, usize)> {
+    let bytes = s.as_bytes();
+    match bytes.first()? {
+        b'%' if bytes.len() >= 3
+            && bytes[1].is_ascii_hexdigit()
+            && bytes[2].is_ascii_hexdigit() =>
+        {
+            let byte = u8::from_str_radix(&s[1..3], 16).ok()?;
+            Some((byte as char, 3))
+        }
+        b'\\'
+            if s.starts_with("\\u")
+                && bytes.len() >= 6
+                && bytes[2..6].iter().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            let cp = u32::from_str_radix(&s[2..6], 16).ok()?;
+            Some((char::from_u32(cp)?, 6))
+        }
+        b'&' => {
+            if let Some(rest) = s.strip_prefix("&#x").or_else(|| s.strip_prefix("&#X")) {
+                let hex_len = rest.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+                let cp = u32::from_str_radix(rest.get(..hex_len)?, 16).ok()?;
+                if rest[hex_len..].starts_with(';') {
+                    Some((char::from_u32(cp)?, 3 + hex_len + 1))
+                } else {
+                    None
+                }
+            } else if let Some(rest) = s.strip_prefix("&#") {
+                let dec_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+                let cp: u32 = rest.get(..dec_len)?.parse().ok()?;
+                if rest[dec_len..].starts_with(';') {
+                    Some((char::from_u32(cp)?, 2 + dec_len + 1))
+                } else {
+                    None
+                }
+            } else if s.starts_with("&equals;") {
+                Some(('=', 8))
+            } else if s.starts_with("&colon;") {
+                Some((':', 7))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Decode every [`escape_at`] form in a key before matching, so
+/// `pass\u0077ord`, `pass&#119;ord` and `pass%77ord` are the
+/// credential field they spell. Percent-decoding is byte-wise
+/// first so `%C3%A4` reassembles into `ä` for the accent fold.
+fn decode_key_escapes(key: &str) -> String {
+    if !key.contains(['%', '\\', '&']) {
+        return key.to_string();
+    }
+    let mut bytes: Vec<u8> = Vec::with_capacity(key.len());
+    let mut rest = key;
+    while !rest.is_empty() {
+        if rest.starts_with('%') {
+            if let Some((byte, len)) = escape_at(rest).map(|(c, n)| (c as u32, n)) {
+                if byte <= 0xff {
+                    bytes.push(byte as u8);
+                    rest = &rest[len..];
+                    continue;
+                }
+            }
+        } else if let Some((c, len)) = escape_at(rest) {
+            let mut buf = [0u8; 4];
+            bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            rest = &rest[len..];
+            continue;
+        }
+        let c = rest.chars().next().unwrap_or('\u{fffd}');
+        let mut buf = [0u8; 4];
+        bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        rest = &rest[c.len_utf8()..];
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// Is this key name credential-bearing? Matching is by whole
 /// key segment (split on `-`/`_`/`.` and camelCase humps), so
 /// `sessionId`, `x-api-key` and `user_password` match while
 /// `monkey`, `passage` and `shipping` do not.
 fn sensitive_key(key: &str) -> bool {
-    // Percent-encoded separators and accented spellings
-    // (access%5Ftoken, pässword) must not defeat matching.
-    let decoded = key
-        .replace("%5F", "_")
-        .replace("%5f", "_")
-        .replace("%2D", "-")
-        .replace("%2d", "-")
-        .replace("%2E", ".")
-        .replace("%2e", ".");
+    // Encoded spellings (access%5Ftoken, pass\u0077ord,
+    // pässword) must not defeat matching.
+    let decoded = decode_key_escapes(key);
     let fold = |c: char| match c {
         'à'..='å' | 'À'..='Å' => 'a',
         'è'..='ë' | 'È'..='Ë' => 'e',
@@ -335,7 +415,27 @@ fn redact_sensitive(input: &str) -> String {
             let mut spaces = 0usize;
             while j < bytes.len() && j - key_start < 64 {
                 let b = bytes[j];
-                if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'%') {
+                // Encoded key characters are part of the key
+                // (pass\u0077ord, pass&#119;ord); an encoded
+                // separator ends it (password%3Dx, password&#61;x)
+                // so the separator logic below can see it.
+                if matches!(b, b'%' | b'\\' | b'&') {
+                    match escape_at(&input[j..]) {
+                        Some((ch, len))
+                            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') =>
+                        {
+                            j += len;
+                            continue;
+                        }
+                        Some(_) => break,
+                        None if b == b'%' => {
+                            j += 1;
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
+                if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') {
                     j += 1;
                 } else if b >= 0x80 {
                     let ch_len = input[j..].chars().next().map_or(1, |ch| ch.len_utf8());
@@ -348,7 +448,7 @@ fn redact_sensitive(input: &str) -> String {
                     } else {
                         break;
                     }
-                } else if b == b' '
+                } else if matches!(b, b' ' | b'\t')
                     && spaces < 2
                     && j + 1 < bytes.len()
                     && (bytes[j + 1].is_ascii_alphabetic() || bytes[j + 1] >= 0x80)
@@ -379,13 +479,35 @@ fn redact_sensitive(input: &str) -> String {
             while sep_at < bytes.len() && matches!(bytes[sep_at], b' ' | b'\t' | b'\n' | b'\r') {
                 sep_at += 1;
             }
-            // Fullwidth separators (password＝x / password：x).
-            let fullwidth_sep =
-                input[sep_at..].starts_with('\u{ff1d}') || input[sep_at..].starts_with('\u{ff1a}');
-            let has_sep = sep_at < bytes.len()
-                && (matches!(bytes[sep_at], b'=' | b':') || fullwidth_sep)
-                && !(bytes[sep_at] == b':' && input[sep_at..].starts_with("://"));
-            let sep_len = if fullwidth_sep { 3 } else { 1 };
+            // Separators beyond `=`/`:`: fullwidth (password＝x),
+            // assignment/arrow spellings (password=>x, password->x,
+            // password:=x), escaped (password\=x), and encoded
+            // (password%3Dx, password&#61;x, password\u003dx).
+            // Redacting only the operator token leaked the value
+            // after it.
+            let sep_rest = &input[sep_at..];
+            let sep_len = if sep_rest.starts_with('\u{ff1d}') || sep_rest.starts_with('\u{ff1a}') {
+                Some(3)
+            } else if ["=>", "->", ":=", "=:", "==", "\\=", "\\:"]
+                .iter()
+                .any(|op| sep_rest.starts_with(op))
+            {
+                Some(2)
+            } else if sep_at < bytes.len() && matches!(bytes[sep_at], b'=' | b':') {
+                Some(1)
+            } else {
+                escape_at(sep_rest)
+                    .filter(|(ch, _)| matches!(ch, '=' | ':'))
+                    .map(|(_, len)| len)
+            };
+            let has_sep = sep_len.is_some()
+                && !(sep_at < bytes.len() && bytes[sep_at] == b':' && sep_rest.starts_with("://"));
+            let sep_len = sep_len.unwrap_or(1);
+            let decoded_key: std::borrow::Cow<'_, str> = if key.contains(['%', '\\', '&']) {
+                decode_key_escapes(key).into()
+            } else {
+                key.into()
+            };
             if !key.is_empty() && has_sep && sensitive_key(key) {
                 let mut value_at = sep_at + sep_len;
                 while value_at < bytes.len()
@@ -393,12 +515,28 @@ fn redact_sensitive(input: &str) -> String {
                 {
                     value_at += 1;
                 }
+                // Spaced operator chain (password = > x,
+                // password: = x): the operator is not the value;
+                // consuming only it leaked the secret after it.
+                loop {
+                    let rest = &input[value_at..];
+                    let op_len = ["=>", "->", ">", ":", "="].iter().find_map(|op| {
+                        rest.strip_prefix(op)
+                            .filter(|tail| tail.starts_with([' ', '\t']))
+                            .map(|_| op.len())
+                    });
+                    let Some(op_len) = op_len else { break };
+                    value_at += op_len;
+                    while value_at < bytes.len() && matches!(bytes[value_at], b' ' | b'\t') {
+                        value_at += 1;
+                    }
+                }
                 if value_at < bytes.len()
                     && !matches!(bytes[value_at], b',' | b';' | b'}' | b']' | b')')
                 {
                     out.push_str(&input[i..value_at]);
                     out.push_str("<redacted>");
-                    if key.eq_ignore_ascii_case("authorization") {
+                    if decoded_key.eq_ignore_ascii_case("authorization") {
                         // Whole header value, quoted or not, plus
                         // a credential wrapped onto the next line
                         // (Authorization: Bearer\n<cred>).
@@ -422,9 +560,9 @@ fn redact_sensitive(input: &str) -> String {
                             }
                         }
                         i = end;
-                    } else if key.eq_ignore_ascii_case("cookie")
-                        || key.eq_ignore_ascii_case("set-cookie")
-                        || key.eq_ignore_ascii_case("setcookie")
+                    } else if decoded_key.eq_ignore_ascii_case("cookie")
+                        || decoded_key.eq_ignore_ascii_case("set-cookie")
+                        || decoded_key.eq_ignore_ascii_case("setcookie")
                     {
                         i = input[value_at..]
                             .find('\n')
@@ -432,9 +570,9 @@ fn redact_sensitive(input: &str) -> String {
                             .unwrap_or(input.len());
                     } else if matches!(bytes[value_at], b'"' | b'\'') {
                         i = quoted_value_end(input, value_at);
-                    } else if key.eq_ignore_ascii_case("cookie")
-                        || key.eq_ignore_ascii_case("set-cookie")
-                        || key.eq_ignore_ascii_case("setcookie")
+                    } else if decoded_key.eq_ignore_ascii_case("cookie")
+                        || decoded_key.eq_ignore_ascii_case("set-cookie")
+                        || decoded_key.eq_ignore_ascii_case("setcookie")
                     {
                         // Cookie headers carry many name=value
                         // pairs separated by ';': redacting only
@@ -443,7 +581,7 @@ fn redact_sensitive(input: &str) -> String {
                             .find('\n')
                             .map(|at| value_at + at)
                             .unwrap_or(input.len());
-                    } else if key.eq_ignore_ascii_case("authorization") {
+                    } else if decoded_key.eq_ignore_ascii_case("authorization") {
                         i = input[value_at..]
                             .find('\n')
                             .map(|at| value_at + at)
@@ -459,7 +597,7 @@ fn redact_sensitive(input: &str) -> String {
                         // unquoted multi-word secret must not leak
                         // after the first word. Consume to , ; or
                         // newline for passphrase-like keys.
-                        let kl = key.to_ascii_lowercase();
+                        let kl = decoded_key.to_ascii_lowercase();
                         if kl.contains("password")
                             || kl.contains("passphrase")
                             || kl.contains("secret")
@@ -536,22 +674,31 @@ fn redact_sensitive(input: &str) -> String {
                     "updated",
                     "created",
                 ];
-                let words: Vec<&str> = key.split(' ').collect();
+                let words: Vec<&str> = key.split_whitespace().collect();
                 for take in (1..=words.len().min(2)).rev() {
                     let cand = words[..take].join(" ");
                     if !sensitive_key(&cand) {
                         continue;
                     }
+                    // Any whitespace run separates key and value
+                    // (password\thunter2, password  hunter2, a
+                    // value wrapped to the next line), with an
+                    // optional "is" in between. Exactly-one-space
+                    // matching leaked every other spelling; the
+                    // STOP list still keeps ordinary prose.
                     let mut value_at = key_start + cand.len();
-                    // Optional "is" between key and value.
                     let rest = &input[value_at..];
-                    let after_is = rest.strip_prefix(" is ").map(|r| input.len() - r.len());
-                    if let Some(at) = after_is {
-                        value_at = at;
-                    } else if rest.starts_with(' ') {
-                        value_at += 1;
-                    } else {
+                    let ws = rest.len() - rest.trim_start_matches([' ', '\t', '\n', '\r']).len();
+                    if ws == 0 {
                         continue;
+                    }
+                    value_at += ws;
+                    if let Some(tail) = input[value_at..].strip_prefix("is") {
+                        let ws2 =
+                            tail.len() - tail.trim_start_matches([' ', '\t', '\n', '\r']).len();
+                        if ws2 > 0 {
+                            value_at += 2 + ws2;
+                        }
                     }
                     if value_at >= bytes.len() {
                         continue;
@@ -579,7 +726,7 @@ fn redact_sensitive(input: &str) -> String {
                 continue;
             }
             // Bare Bearer/Basic scheme: `Bearer <cred>`.
-            let first_word = key.split(' ').next().unwrap_or("");
+            let first_word = key.split_whitespace().next().unwrap_or("");
             let lower_key = first_word.to_ascii_lowercase();
             if quote.is_none() && (lower_key == "bearer" || lower_key == "basic") {
                 let mut value_at = key_start + first_word.len();
@@ -846,9 +993,27 @@ fn value_placeholder(v: &str) -> Option<&'static str> {
 }
 
 fn fingerprint_token(token: &str) -> String {
-    if token.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']')) == "<redacted>"
+    if token.trim_matches(|c: char| {
+        matches!(
+            c,
+            ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\''
+        )
+    }) == "<redacted>"
     {
         return "<redacted>".into();
+    }
+    // `encoded-key=<redacted>` / `key%3D<redacted>`: the marker
+    // is the value; core-trimming below ate its closing `>` and
+    // digit-collapsing mangled the encoded key around it.
+    if let Some(at) = token.find("<redacted>") {
+        let (prefix, suffix) = token.split_at(at);
+        if suffix["<redacted>".len()..]
+            .chars()
+            .all(|c| matches!(c, ',' | ';' | ')' | ']' | '}' | '"' | '\''))
+        {
+            let prefix = prefix.trim_start_matches(['{', '[', '(', '"', '\'']);
+            return format!("{}<redacted>", collapse_digits_lower(prefix));
+        }
     }
     let core = token.trim_matches(|c: char| {
         matches!(
@@ -1835,5 +2000,58 @@ mod audit_fix_tests {
             days_from_civil(i64::MAX, u32::MAX, u32::MAX),
             days_from_civil(9999, 12, 31)
         );
+    }
+}
+
+#[cfg(test)]
+mod masking_depth_tests {
+    use super::*;
+
+    #[test]
+    fn encoded_and_operator_separated_secrets_redacted() {
+        // Every spelling a JSON/HTML/URL-encoding pipeline or a
+        // logfmt/arrow assignment produces must mask the value;
+        // each of these leaked `hunter…secret` before.
+        let cases = [
+            r#"{"pass\u0077ord": "hunter2secret"}"#,
+            "pass&#119;ord=hunter2secret",
+            "pass&#x77;ord=hunter2secret",
+            "password%3Dhunter2secret",
+            "password&#61;hunter2secret",
+            "password&equals;hunter2secret",
+            r"password\u003dhunter2secret",
+            r"password\=hunter2secret",
+            "password=>hunter2secret",
+            "password -> hunter2secret",
+            "password:=hunter2secret",
+            "password = > hunter2secret",
+            "password: = hunter2secret",
+            "password\thunter2secret",
+            "password  hunter2secret",
+            "password is  hunter2secret",
+            "password\nhunter2secret",
+            "api\tkey\thunter2secret",
+            "token%3Ahunter2secret",
+        ];
+        for msg in cases {
+            let fp = fingerprint(msg);
+            assert!(!fp.contains("hunter"), "{msg:?} -> {fp:?} leaks");
+            assert!(fp.contains("<redacted>"), "{msg:?} -> {fp:?}");
+        }
+    }
+
+    #[test]
+    fn prose_after_sensitive_words_not_redacted() {
+        for (msg, kept) in [
+            ("password expired for user", "expired"),
+            ("password\tpolicy updated", "policy"),
+            ("password\nexpired yesterday", "expired"),
+            ("token bucket empty", "bucket"),
+            ("monkey => banana shipping=fast", "banana"),
+            ("status => ok", "ok"),
+        ] {
+            let fp = fingerprint(msg);
+            assert!(fp.contains(kept), "{msg:?} -> {fp:?} over-redacted");
+        }
     }
 }
