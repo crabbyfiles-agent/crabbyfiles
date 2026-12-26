@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use crabby_devmgr::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+    elevation, hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -1758,8 +1758,8 @@ fn draw_panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
         p.shadow(
             r,
             radius,
-            Point::new(0.0, 6.0),
-            18.0,
+            elevation::CARD.offset(),
+            elevation::CARD.blur,
             Color::BLACK.with_alpha(shadow_alpha::CARD),
         );
         p.glass_panel(r, radius, tk.surface_panel, 6.0);
@@ -1767,8 +1767,8 @@ fn draw_panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
         p.shadow(
             r,
             radius,
-            Point::new(0.0, 2.0),
-            8.0,
+            elevation::RESTING.offset(),
+            elevation::RESTING.blur,
             Color::BLACK.with_alpha(shadow_alpha::RESTING),
         );
         p.rounded_rect(r, radius, tk.surface_panel);
@@ -2098,8 +2098,8 @@ fn draw_header(
     p.shadow(
         l.command_bar,
         radius_token(20.0),
-        Point::new(0.0, 3.0),
-        10.0,
+        elevation::PILL.offset(),
+        elevation::PILL.blur,
         Color::BLACK.with_alpha(shadow_alpha::FLOATING),
     );
     if app.theme.is_glass() {
@@ -2914,8 +2914,8 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, state: 
     p.shadow(
         d,
         radius_token(16.0),
-        Point::new(0.0, 10.0),
-        28.0,
+        elevation::DIALOG.offset(),
+        elevation::DIALOG.blur,
         Color::BLACK.with_alpha(shadow_alpha::DIALOG),
     );
     // Opaque content surface from the shared palette.
@@ -4279,5 +4279,27 @@ mod devmgr_ui_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod elevation_token_tests {
+    use super::elevation;
+
+    #[test]
+    fn elevation_levels_preserve_shadow_pairs() {
+        // Shared elevation.* levels pin the exact nominal
+        // (offset, blur) pairs this app drew before adoption;
+        // the painter applies UI scale downstream.
+        for (level, offset_y, blur) in [
+            (elevation::RESTING, 2.0, 8.0),
+            (elevation::PILL, 3.0, 10.0),
+            (elevation::CARD, 6.0, 18.0),
+            (elevation::DIALOG, 10.0, 28.0),
+        ] {
+            assert_eq!(level.offset_y, offset_y);
+            assert_eq!(level.blur, blur);
+            assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
+        }
     }
 }
