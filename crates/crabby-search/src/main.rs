@@ -49,7 +49,9 @@
 //! host plan (spawn chains, trash, new folder; demo dry-runs).
 
 use crabby_suite_ui::chrome;
-use crabby_suite_ui::{hover_fill, radius_token, shadow_alpha, HoverFades};
+use crabby_suite_ui::{
+    hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+};
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -1626,7 +1628,10 @@ fn draw_confirm_dialog(
     pal: &Pal,
 ) {
     let app_pal = app_palette(app.kind);
-    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(90));
+    p.fill_rect(
+        Rect::new(0.0, 0.0, w, h),
+        Color::BLACK.with_alpha(scrim_alpha::LIGHT),
+    );
     let dw = 540.0_f32.min(w - 48.0);
     let dh = 260.0;
     let panel = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
@@ -1708,15 +1713,31 @@ fn chip_colors(tone: ChipTone, pal: &Pal) -> (Color, Color, Color) {
         ChipTone::Scope => (pal.accent_soft, pal.accent.with_alpha(160), pal.accent_ink),
         ChipTone::Term | ChipTone::Phrase | ChipTone::Overflow => (pal.chip, pal.border, pal.muted),
         ChipTone::Exclusion => (
-            pal.danger.with_alpha(28),
+            pal.danger.with_alpha(wash_alpha::CHIP),
             pal.danger.with_alpha(120),
             pal.danger,
         ),
-        ChipTone::Operator => (pal.warn.with_alpha(28), pal.warn.with_alpha(120), pal.warn),
-        ChipTone::Conversion => (pal.good.with_alpha(28), pal.good.with_alpha(120), pal.good),
-        ChipTone::Error => (pal.danger.with_alpha(36), pal.danger, pal.danger),
-        ChipTone::Warning => (pal.warn.with_alpha(36), pal.warn, pal.warn),
-        ChipTone::Info => (pal.info.with_alpha(28), pal.info.with_alpha(120), pal.info),
+        ChipTone::Operator => (
+            pal.warn.with_alpha(wash_alpha::CHIP),
+            pal.warn.with_alpha(120),
+            pal.warn,
+        ),
+        ChipTone::Conversion => (
+            pal.good.with_alpha(wash_alpha::CHIP),
+            pal.good.with_alpha(120),
+            pal.good,
+        ),
+        ChipTone::Error => (
+            pal.danger.with_alpha(wash_alpha::TINT),
+            pal.danger,
+            pal.danger,
+        ),
+        ChipTone::Warning => (pal.warn.with_alpha(wash_alpha::TINT), pal.warn, pal.warn),
+        ChipTone::Info => (
+            pal.info.with_alpha(wash_alpha::CHIP),
+            pal.info.with_alpha(120),
+            pal.info,
+        ),
         ChipTone::Fix | ChipTone::Relaxation | ChipTone::Suggestion => {
             (pal.accent_soft, pal.accent, pal.accent_ink)
         }
@@ -2075,7 +2096,7 @@ fn draw_preview(
     p.rounded_rect(
         Rect::new(chip_x, y + 84.0, sw, 22.0),
         radius_token(11.0),
-        status_color(item.status, pal).with_alpha(30),
+        status_color(item.status, pal).with_alpha(wash_alpha::STATUS),
     );
     text.draw(
         p,
@@ -4130,6 +4151,14 @@ mod search6_tests {
     #[test]
     fn shadow_alpha_levels_pinned() {
         assert_eq!(shadow_alpha::RAISED, 60);
+    }
+
+    #[test]
+    fn scrim_wash_alpha_levels_pinned() {
+        assert_eq!(scrim_alpha::LIGHT, 90);
+        assert_eq!(wash_alpha::CHIP, 28);
+        assert_eq!(wash_alpha::TINT, 36);
+        assert_eq!(wash_alpha::STATUS, 30);
     }
 
     #[test]
