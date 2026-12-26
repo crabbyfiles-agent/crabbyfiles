@@ -760,15 +760,7 @@ pub fn dos_datetime_to_unix(time: u16, date: u16) -> Option<i64> {
     if day == 0 || day > days_in_month {
         return None;
     }
-    // Days from civil date (Howard Hinnant's algorithm), relative
-    // to 1970-01-01.
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = ((month + 9) % 12) as i64;
-    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
+    let days = foundation::time::days_from_civil(year, month, day);
     Some(days * 86400 + hour * 3600 + minute * 60 + second)
 }
 
@@ -790,17 +782,7 @@ fn unix_to_dos_datetime(modified_unix: Option<i64>) -> (u16, u16) {
     let t = t - t.rem_euclid(2);
     let days = t.div_euclid(86400);
     let secs = t.rem_euclid(86400);
-    // Civil date from days (Howard Hinnant's algorithm).
-    let z = days + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
+    let (year, month, day) = foundation::time::civil_from_days(days);
     let time = ((secs / 3600) as u16) << 11
         | (((secs % 3600) / 60) as u16) << 5
         | ((secs % 60) / 2) as u16;
