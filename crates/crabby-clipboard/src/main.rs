@@ -1528,7 +1528,9 @@ CRABBY_CLIPBOARD_RENDER_STATE=insights|transform-preview|
 search|sensitive|pinned|watch|revealed|a11y-focus|empty|
 no-matches|manual-entry|color-detail|code-filter|url-detail|
 locale-fr
-renders those states.
+renders those states. Env CRABBY_CLIPBOARD_ACCENT=
+coral|teal|navy overrides the shared appearance.accent
+family for screenshot QA.
 ";
 
 /// Headless screenshot states (issue #11). Each drives the
@@ -1831,6 +1833,9 @@ fn main() {
             .or_else(|| std::env::var_os("CRABBY_CLIPBOARD_STORE").map(PathBuf::from))
     };
     i18n::set_current(args.locale.unwrap_or_else(Locale::from_env));
+    // Shared density/scale/text settings drive chrome text,
+    // buttons and rows (Text::load publishes them once too).
+    crabby_suite_ui::load_and_publish_density();
     let mut app = App::new(kind, demo, store);
     let text = Text::load();
 
@@ -1870,13 +1875,25 @@ fn main() {
             }
         }
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+        // Shared PNG encoder (suite-ui owner; the clipboard
+        // lib re-export is no longer used by the GUI).
         let png = crabby_suite_ui::encode_png_argb(fb.pixels(), w, h);
+        if png.is_empty() {
+            eprintln!("crabby-clipboard: render encoding failed; nothing written");
+            std::process::exit(1);
+        }
         if let Some(parent) = PathBuf::from(&path).parent() {
             if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    eprintln!("crabby-clipboard: cannot create {}: {e}", parent.display());
+                    std::process::exit(1);
+                }
             }
         }
-        std::fs::write(&path, png).expect("write screenshot png");
+        if let Err(e) = std::fs::write(&path, png) {
+            eprintln!("crabby-clipboard: cannot write {path}: {e}");
+            std::process::exit(1);
+        }
         println!("rendered {path} ({w}x{h})");
         return;
     }
@@ -1907,11 +1924,44 @@ fn main() {
     } else {
         None
     };
+    // Shared damage + pacing (same pickup as Paint/Text
+    // Editor/Terminal/Calculator/Clock): two retained
+    // framebuffers swapped after each present. draw()
+    // repaints every region over an opaque background, so
+    // the back buffer needs no clearing; `compute_damage`
+    // against the previously presented frame gives exact
+    // device-pixel damage (empty = skip the present,
+    // full/near-full = full present via the shared
+    // partial-present policy, never downgraded). The pacer
+    // only ever delays a present — `dirty` is never cleared
+    // without presenting.
+    let mut back: Option<Framebuffer> = None;
+    let mut presented: Option<Framebuffer> = None;
+    let mut pacer = suite::motion::frame_pacer();
     let mut dirty = true;
+    // True when this iteration's redraw was triggered by
+    // pointer motion alone (hover): those presents are
+    // paced to display rate; discrete actions present
+    // immediately.
+    let mut pointer_dirty = false;
+    let mut hover_last_tick = Instant::now();
     let mut last_poll = Instant::now();
     let mut last_prune = Instant::now();
     loop {
-        match window.next_event(Duration::from_millis(100)) {
+        // Advance hover fades; while animating cap the wait
+        // at the frame interval so fade-out progresses.
+        let hover_animating = app
+            .hover_fades
+            .tick(hover_last_tick.elapsed().as_secs_f32());
+        hover_last_tick = Instant::now();
+        if hover_animating {
+            dirty = true;
+        }
+        match window.next_event(Duration::from_millis(if hover_animating {
+            16
+        } else {
+            100
+        })) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
                 w = width;
@@ -1920,6 +1970,9 @@ fn main() {
             }
             Some(Event::MouseMove { x, y, .. }) => {
                 app.hover = Point::new(x as f32, y as f32);
+                if !dirty {
+                    pointer_dirty = true;
+                }
                 dirty = true;
             }
             Some(Event::MouseDown {
@@ -2022,12 +2075,46 @@ fn main() {
             window.request_clipboard_text();
         }
         if dirty {
+            // Frame pacing (shared pacer, suite motion
+            // token): cap pointer-motion presents at display
+            // rate instead of pointer-event rate. The wait
+            // only delays; the redraw below still happens in
+            // full, so no damage is lost or downgraded.
+            if pointer_dirty {
+                pacer.request_redraw();
+                if let Some(wait) = pacer.wait_duration(Instant::now()) {
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait);
+                    }
+                }
+            }
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
-            window.present(fb.pixels(), pw, ph);
+            let (pw, ph) = (pw.max(1), ph.max(1));
+            let fb = back.get_or_insert_with(|| Framebuffer::new(pw, ph));
+            if fb.width() != pw || fb.height() != ph {
+                *fb = Framebuffer::new(pw, ph);
+            }
+            let prev = presented.get_or_insert_with(|| Framebuffer::new(pw, ph));
+            if prev.width() != pw || prev.height() != ph {
+                *prev = Framebuffer::new(pw, ph);
+            }
+            draw(&mut app, &text, fb, w as f32, h as f32, scale);
+            let damage = fb.compute_damage(prev);
+            if !damage.is_empty() {
+                match render::framebuffer::partial_present_region(&damage, pw, ph) {
+                    Some(region) => window.present_region(fb.pixels(), pw, ph, region),
+                    None => window.present(fb.pixels(), pw, ph),
+                }
+            }
+            // The just-drawn frame is now the presented one
+            // (also when damage was empty: it is identical);
+            // the old presented buffer becomes the next back
+            // buffer and is fully repainted next frame.
+            std::mem::swap(&mut back, &mut presented);
+            pacer.record_present(Instant::now());
             dirty = false;
+            pointer_dirty = false;
         }
     }
     app.persist();
@@ -2742,5 +2829,38 @@ mod gui_wiring_tests {
         combined.census = Some(InventoryKind::Sql);
         assert!(run_exchange(&combined).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_damage_drives_partial_present() {
+        use render::framebuffer::{partial_present_region, DamageRect, DamageSet};
+        // The shared policy the present loop wires in:
+        // empty damage presents nothing, small damage
+        // presents its region, full-frame damage falls back
+        // to a full present (never downgraded).
+        assert_eq!(partial_present_region(&DamageSet::new(), 100, 100), None);
+        let mut dmg = DamageSet::new();
+        dmg.add_rect(DamageRect::new(10, 10, 20, 20));
+        assert_eq!(
+            partial_present_region(&dmg, 100, 100),
+            Some((10, 10, 20, 20))
+        );
+        let mut full = DamageSet::new();
+        full.add_rect(DamageRect::new(0, 0, 100, 100));
+        assert_eq!(partial_present_region(&full, 100, 100), None);
+        // Identical frames damage nothing; a status change
+        // damages only a partial region.
+        let text = Text::load();
+        let mut app = App::new(ThemeKind::Light, true, None);
+        let mut a = Framebuffer::new(1280, 820);
+        let mut b = Framebuffer::new(1280, 820);
+        draw(&mut app, &text, &mut a, 1280.0, 820.0, 1.0);
+        draw(&mut app, &text, &mut b, 1280.0, 820.0, 1.0);
+        assert!(b.compute_damage(&a).is_empty());
+        app.status = "damage probe".into();
+        draw(&mut app, &text, &mut b, 1280.0, 820.0, 1.0);
+        let dmg = b.compute_damage(&a);
+        assert!(!dmg.is_empty());
+        assert!(partial_present_region(&dmg, 1280, 820).is_some());
     }
 }
