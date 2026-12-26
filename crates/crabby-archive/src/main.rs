@@ -108,6 +108,7 @@ use crabby_archive::{
     Result as ArchiveResult, SortKey,
 };
 use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::chrome::{parse_render_size, DamagePresenter, PresentDecision};
 use crabby_suite_ui::{
     A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, Hits, HoverFades, SuiteA11y, Text,
 };
@@ -161,24 +162,6 @@ fn contrast_ratio(a: Color, b: Color) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
-/// Strict `CRABBY_ARCHIVE_RENDER_SIZE` parse: exactly
-/// `<digits>x<digits>`, no spaces/signs/leading zeros, within
-/// sane window bounds. Anything else is refused, never
-/// guessed (mirrors PDF).
-fn parse_render_size(v: &str) -> Option<(u32, u32)> {
-    let (w, h) = v.split_once('x')?;
-    let parse = |t: &str| -> Option<u32> {
-        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        if t.len() > 1 && t.starts_with('0') {
-            return None;
-        }
-        t.parse().ok()
-    };
-    let (w, h) = (parse(w)?, parse(h)?);
-    ((640..=5120).contains(&w) && (480..=2880).contains(&h)).then_some((w, h))
-}
 /// Density-scaled (was const 52.0 at 100%).
 fn title_h() -> f32 {
     52.0 / 56.0 * crabby_suite_ui::density_metrics().title_h
@@ -2589,18 +2572,11 @@ fn main() {
     // click/keyboard/AT command already has a registry.
     build_hits(&mut app, w as f32, h as f32);
     app.a11y.sync_hits(&app.hits);
-    // Shared damage + pacing (same pickup as the sibling
-    // overhauls): two retained framebuffers swapped after
-    // each present. draw() repaints every region over an
-    // opaque background, so the back buffer needs no
-    // clearing; `compute_damage` against the previously
-    // presented frame gives exact device-pixel damage
-    // (empty = skip the present, full/near-full = full
-    // present via the shared partial-present policy, never
-    // downgraded). The pacer only ever delays a present —
-    // `dirty` is never cleared without presenting.
-    let mut back: Option<Framebuffer> = None;
-    let mut presented: Option<Framebuffer> = None;
+    // Shared damage presenter + pacing: reused buffers
+    // hoisted above the loop inside the presenter, identical
+    // frames skip present. The pacer only ever delays a
+    // present — `dirty` is never cleared without presenting.
+    let mut presenter = DamagePresenter::new(w, h);
     let mut pacer = suite::motion::frame_pacer();
     let mut dirty = true;
     // Pointer-motion-only redraws (hover) are paced to
@@ -2714,23 +2690,22 @@ fn main() {
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
             let (pw, ph) = (pw.max(1), ph.max(1));
-            let fb = back.get_or_insert_with(|| Framebuffer::new(pw, ph));
-            if fb.width() != pw || fb.height() != ph {
-                *fb = Framebuffer::new(pw, ph);
-            }
-            let prev = presented.get_or_insert_with(|| Framebuffer::new(pw, ph));
-            if prev.width() != pw || prev.height() != ph {
-                *prev = Framebuffer::new(pw, ph);
-            }
-            draw(&mut app, &text, fb, w as f32, h as f32, scale);
-            let damage = fb.compute_damage(prev);
-            if !damage.is_empty() {
-                match render::framebuffer::partial_present_region(&damage, pw, ph) {
-                    Some(region) => window.present_region(fb.pixels(), pw, ph, region),
-                    None => window.present(fb.pixels(), pw, ph),
+            draw(
+                &mut app,
+                &text,
+                presenter.frame(pw, ph),
+                w as f32,
+                h as f32,
+                scale,
+            );
+            let (decision, pixels) = presenter.finish(pw, ph);
+            match decision {
+                PresentDecision::Skip => {}
+                PresentDecision::Region(x, y, rw, rh) => {
+                    window.present_region(pixels, pw, ph, (x, y, rw, rh))
                 }
+                PresentDecision::Full => window.present(pixels, pw, ph),
             }
-            std::mem::swap(&mut back, &mut presented);
             pacer.record_present(Instant::now());
             dirty = false;
             pointer_dirty = false;
@@ -3410,23 +3385,6 @@ mod gui_wiring_tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn shared_damage_drives_partial_present() {
-        use render::framebuffer::{partial_present_region, DamageRect, DamageSet};
-        assert_eq!(partial_present_region(&DamageSet::new(), 100, 100), None);
-        let mut dmg = DamageSet::new();
-        dmg.add_rect(DamageRect::new(10, 10, 20, 20));
-        assert!(partial_present_region(&dmg, 1280, 800).is_some());
-        let mut full = DamageSet::new();
-        full.add_rect(DamageRect::new(0, 0, 1280, 800));
-        // Full damage is never downgraded to a partial present.
-        assert_eq!(partial_present_region(&full, 1280, 800), None);
-        // Identical frames produce empty damage (skip present).
-        let a = Framebuffer::new(64, 64);
-        let b = Framebuffer::new(64, 64);
-        assert!(b.compute_damage(&a).is_empty());
     }
 
     #[test]
