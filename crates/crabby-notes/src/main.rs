@@ -65,6 +65,7 @@ use crabby_notes::{
     View, WindowSize, MAX_ENEX_BYTES, WEEKDAY_HEADERS,
 };
 use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::chrome::hex;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y, Text, CRAB};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
@@ -210,9 +211,6 @@ struct Pal {
     shadow: Color,
     on_accent: Color,
     active_pill: Color,
-}
-fn hex(v: u32) -> Color {
-    Color::from_argb_u32(0xff00_0000 | v)
 }
 /// Local tokens: unified Crabby surfaces from the shared
 /// `app_palette` single owner, unless the accessibility surface
