@@ -18,6 +18,7 @@ pub mod geometry;
 pub mod i18n;
 pub mod p256;
 pub mod text;
+pub mod time;
 pub mod tls;
 pub mod tls_client;
 pub mod verify;
