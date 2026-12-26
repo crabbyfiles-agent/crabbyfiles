@@ -30,7 +30,7 @@ use crabby_suite_ui::{
     app_palette, app_palette_with_accent, load_shared_accent, scrim_alpha, shadow_alpha,
     wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, Hits, SuiteA11y,
 };
-use crabby_suite_ui::{elevation, hover_fill, radius_token, HoverFades};
+use crabby_suite_ui::{elevation, hover_fill, icon_token, radius_token, HoverFades};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -1057,7 +1057,12 @@ fn draw_clipped(
     // Deep navy sidebar in every theme (shared chrome tokens):
     // small 18px crab mark, no tile, coral-active sections.
     p.rounded_rect_gradient(l.sidebar, 0.0, pal.chrome, pal.chrome_bottom);
-    suite::crab_mark(&mut p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
+    suite::crab_mark(
+        &mut p,
+        Point::new(34.0, 36.0),
+        icon_token(9.0),
+        accent_fill(app),
+    );
     text.draw(&mut p, "Recovery", 54.0, 42.0, 17.0, Color::WHITE);
     text.draw(
         &mut p,
@@ -1201,7 +1206,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     suite::crab_mark(
         p,
         Point::new(card.center().x, card.y() + 52.0),
-        13.0,
+        icon_token(13.0),
         accent_fill(app),
     );
     let (title, body) = match app.ui_state {
@@ -4754,5 +4759,30 @@ mod elevation_token_tests {
             assert_eq!(level.blur, blur);
             assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
         }
+    }
+}
+
+#[cfg(test)]
+mod icon_token_tests {
+    #[test]
+    fn icon_token_preserves_nominal_sizes_and_scales() {
+        // Shared icon.* tokens pin the exact nominal sizes
+        // this app drew before adoption; pixel-identical at
+        // default density, icon slider scales token+offset.
+        let at = |icon_scale_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                icon_scale_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [9.0, 13.0] {
+            assert_eq!(crabby_suite_ui::icon_token_with(at(100), nominal), nominal);
+            assert_eq!(
+                crabby_suite_ui::icon_token_with(at(200), nominal),
+                nominal * 2.0
+            );
+        }
+        assert_eq!(crabby_suite_ui::icon_token_with(at(100), f32::NAN), 0.0);
     }
 }
