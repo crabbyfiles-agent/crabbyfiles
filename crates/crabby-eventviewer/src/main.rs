@@ -26,7 +26,8 @@ use crabby_eventviewer::Event as LogEvent;
 use crabby_eventviewer::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    app_palette, app_palette_with_accent, load_shared_accent, shadow_alpha, AccentChoice,
+    app_palette, app_palette_with_accent, load_shared_accent, scrim_alpha, shadow_alpha,
+    wash_alpha, AccentChoice,
 };
 use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
 use crabby_text::{AlphaBitmap, Font};
@@ -1183,7 +1184,14 @@ fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, danger:
     // danger buttons are tinted fills with danger ink.
     let (fill, ink) = if danger {
         let d = suite::palette(app.theme.kind).danger;
-        (d.with_alpha(if hover { 52 } else { 36 }), d)
+        (
+            d.with_alpha(if hover {
+                wash_alpha::HOVER_STRONG
+            } else {
+                wash_alpha::TINT
+            }),
+            d,
+        )
     } else if hover {
         (pal.teal_soft, pal.ink)
     } else {
@@ -1988,7 +1996,11 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEv
         } else if r.contains(app.hover) && app.confirm_clear.is_none() {
             p.rounded_rect(r, radius_token(8.0), pal.teal_soft);
         } else if idx % 2 == 1 && !t.is_glass() {
-            p.rounded_rect(r, radius_token(8.0), pal.teal_soft.with_alpha(40));
+            p.rounded_rect(
+                r,
+                radius_token(8.0),
+                pal.teal_soft.with_alpha(wash_alpha::TINT_STRONG),
+            );
         }
         let base = r.center().y + 5.0;
         level_icon(
@@ -2039,7 +2051,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEv
             4.0,
             l.rows_area.height() - 12.0,
         );
-        p.rounded_rect(track, 2.0, t.border.with_alpha(90));
+        p.rounded_rect(track, 2.0, t.border.with_alpha(wash_alpha::TRACK));
         let thumb_h = (track.height() * page as f32 / vis.len() as f32).max(28.0);
         let max_scroll = vis.len() - page;
         let frac = app.scroll.min(max_scroll) as f32 / max_scroll as f32;
@@ -2085,7 +2097,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     p.rounded_rect(
         pill,
         radius_token(13.0),
-        level_color(e.level, t).with_alpha(36),
+        level_color(e.level, t).with_alpha(wash_alpha::TINT),
     );
     p.border(
         pill,
@@ -2175,7 +2187,10 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 /// translucency) for clearing the view.
 fn draw_confirm_dialog(app: &App, text: &Text, p: &mut Painter, l: &Layout, w: f32, h: f32) {
     let t = &app.theme;
-    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    p.fill_rect(
+        Rect::new(0.0, 0.0, w, h),
+        Color::BLACK.with_alpha(scrim_alpha::MEDIUM_SOFT),
+    );
     let d = l.dialog;
     p.shadow(
         d,
@@ -2231,7 +2246,11 @@ fn draw_confirm_dialog(app: &App, text: &Text, p: &mut Painter, l: &Layout, w: f
     // Filled danger confirm.
     let r = l.dialog_clear;
     let danger = suite::palette(t.kind).danger;
-    p.rounded_rect(r, radius_token(10.0), danger.with_alpha(52));
+    p.rounded_rect(
+        r,
+        radius_token(10.0),
+        danger.with_alpha(wash_alpha::HOVER_STRONG),
+    );
     p.border(r, radius_token(10.0), 1.0, danger.with_alpha(180));
     text.draw_center(
         p,
@@ -3455,6 +3474,15 @@ mod audit_resume1_main_tests {
     #[test]
     fn shadow_alpha_levels_pinned() {
         assert_eq!(shadow_alpha::DIALOG, 140);
+    }
+
+    #[test]
+    fn scrim_wash_alpha_levels_pinned() {
+        assert_eq!(wash_alpha::HOVER_STRONG, 52);
+        assert_eq!(wash_alpha::TINT, 36);
+        assert_eq!(wash_alpha::TINT_STRONG, 40);
+        assert_eq!(wash_alpha::TRACK, 90);
+        assert_eq!(scrim_alpha::MEDIUM_SOFT, 110);
     }
 
     #[test]
