@@ -6,6 +6,29 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1041 cycle 2026-12-26: Shell blocking-open reads closed
+
+- The last bounded-but-blocking `File::open` sites in
+  crabby-shell (checked settings loader, apply/change
+  journals, history tail, nav history, profiles,
+  notification snooze/digest prefix reads, taskbar
+  progress seam, workspace layout store) now use the
+  shared single-open non-blocking regular-only helpers,
+  dropping their metadata-then-open races. Caps, prefix/
+  tail semantics, fallbacks, and error vocabulary are
+  preserved; a FIFO/device at any of these paths refuses
+  promptly instead of hanging the shell, and symlinks to
+  regular files still load where they did before.
+- The remaining hand-rolled non-blocking opens (config
+  watcher, taskbar pins, applet state, TZif, session
+  status, portal screenshot magic check) dedup onto the
+  same core helper, so `core::open_regular_nonblocking`
+  is the shell's only production read open. No-follow
+  readers keep refusing symlinks; their steady-state
+  refusal wording is unchanged.
+- Loopback IPP roundtrip replies are capped while
+  reading (1 MiB / 64 KiB) instead of after slurping.
+
 ### Chief 1011 cycle 2026-12-26: Shell bounded reads finished
 
 - Every remaining production `read_to_string`/`fs::read` in
