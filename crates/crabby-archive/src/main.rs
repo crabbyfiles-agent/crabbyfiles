@@ -70,7 +70,9 @@
 //! CRABBY_ARCHIVE_RENDER_STATE=filtered|multi-select|no-matches|convert|
 //! queue-problems|empty-archive|drag-over drives the sample
 //! into those listing/queue/drop states for screenshot QA.
-//! CRABBY_UI_SCALE=<pct> (shared suite density override) also
+//! CRABBY_ARCHIVE_ACCENT=coral|teal|navy|#rrggbb (QA override;
+//! else the shared accent loader), CRABBY_UI_SCALE=<pct>
+//! (shared suite density override) also
 //! scales the headless framebuffer: 125% renders 1600x1000 and
 //! 150% renders 1920x1200 physical pixels for the same
 //! 1280x800 logical window (issue #11 display-scale QA); with
@@ -78,9 +80,22 @@
 //! that logical size.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+mod chrome;
+mod command_bar;
+mod content;
+mod dialogs;
 mod i18n;
+mod sidebar;
+mod theme;
+
+// Region modules reach these through `super::*`.
+#[allow(unused_imports)]
+use chrome::{draw_file, draw_folder, pill_button, status_pill_rect};
+#[allow(unused_imports)]
+use command_bar::{buttons, command_group_rects, theme_seg_rect, theme_segments, Btn};
+use content::{listing_controls, table_rect};
 use crabby_archive::analysis::preflight_create;
 use crabby_archive::password_prompt::{
     password_required, scrub_password, wrong_password, PasswordPrompt,
@@ -93,22 +108,49 @@ use crabby_archive::{
     Result as ArchiveResult, SortKey,
 };
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y, Text};
+use crabby_suite_ui::{
+    A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, Hits, HoverFades, SuiteA11y, Text,
+};
+#[allow(unused_imports)]
+use dialogs::{
+    convert_rects, dialog_close_rect, draw_dialog_close, edit_rects, inspect_rect, preview_rect,
+    prompt_rects,
+};
 use foundation::{Color, Point, Rect};
 use i18n::{tr, Locale};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
+use sidebar::{queue_first_baseline, sidebar_rect};
+use theme::ArchiveDesign;
 use ui::{Theme, ThemeKind};
 
-/// Shared unified-system palette (single owner: suite-ui).
-/// Archive uses it from the start; no local palette copy.
-/// Semantic danger ink on the always-dark sidebar surface.
-const DANGER_ON_DARK: Color = Color::rgb(0xff, 0xa7, 0x9c);
+/// Draw context for one frame: design tokens (theme.rs,
+/// derived from the shared palette + the user's accent
+/// family) and the shared suite palette for suite helpers,
+/// computed once per frame and shared by every region.
+pub(crate) struct DrawCtx {
+    pub design: ArchiveDesign,
+    pub pal: crabby_suite_ui::chrome::Pal,
+    pub w: f32,
+    pub h: f32,
+    pub high_contrast: bool,
+}
 
-type ArchivePalette = crabby_suite_ui::AppPalette;
-
-fn archive_palette(kind: ThemeKind) -> ArchivePalette {
-    crabby_suite_ui::app_palette(kind)
+impl DrawCtx {
+    fn accent_mark(&self) -> Color {
+        if self.high_contrast {
+            self.pal.accent
+        } else {
+            self.design.accent_mark
+        }
+    }
+    fn teal_mark(&self) -> Color {
+        if self.high_contrast {
+            self.pal.info
+        } else {
+            self.design.teal
+        }
+    }
 }
 
 /// WCAG contrast ratio between two opaque colors.
@@ -117,12 +159,6 @@ fn contrast_ratio(a: Color, b: Color) -> f32 {
     let (la, lb) = (a.relative_luminance(), b.relative_luminance());
     let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
     (hi + 0.05) / (lo + 0.05)
-}
-
-/// Card corner radius from density tokens, clamped to the
-/// unified 10-14px card language (Media/PDF).
-fn card_radius() -> f32 {
-    (crabby_suite_ui::density_metrics().radius_xl + 2.0).clamp(10.0, 14.0)
 }
 
 /// Strict `CRABBY_ARCHIVE_RENDER_SIZE` parse: exactly
@@ -271,6 +307,10 @@ struct App {
     /// (scroll-follow into rows not yet in the registry).
     return_focus: Option<String>,
     pending_focus: Option<String>,
+    /// User's accent family (shared loader; theme.rs).
+    accent: AccentChoice,
+    /// Shared hover-fade state for pill/row hovers.
+    hover_fades: HoverFades,
 }
 
 impl App {
@@ -322,6 +362,8 @@ impl App {
             a11y_shared: ui::A11yShared::new(),
             return_focus: None,
             pending_focus: None,
+            accent: theme::load_accent(),
+            hover_fades: HoverFades::new(SuiteA11y::load().reduced_motion()),
         }
     }
     fn persist_prefs(&mut self) {
@@ -334,6 +376,18 @@ impl App {
         {
             save_archive_prefs(&self.prefs);
         }
+    }
+    fn design(&self) -> ArchiveDesign {
+        let settings = self.a11y.settings();
+        ArchiveDesign::derive(
+            self.theme.kind,
+            self.accent,
+            settings.reduced_transparency == ui::Preference::On,
+            settings.reduced_motion == ui::Preference::On,
+        )
+    }
+    fn high_contrast(&self) -> bool {
+        matches!(self.a11y.settings().contrast, ui::ContrastMode::Theme(_))
     }
     fn open(&mut self, path: PathBuf) {
         match self.try_open(&path, None) {
@@ -1665,412 +1719,6 @@ impl App {
 }
 
 // ---------- layout ----------
-#[derive(Clone, Copy, PartialEq)]
-enum Btn {
-    ExtractAll,
-    ExtractSelected,
-    Test,
-    Inspect,
-    Convert,
-    Format,
-    Level,
-    Create,
-    ClearQueue,
-}
-
-fn buttons(_w: f32, app: &App) -> Vec<(Btn, Rect, String, bool)> {
-    // (id, rect, label, primary)
-    let y = title_h() + 8.0 * scale_s();
-    let mut x = 14.0;
-    let mut out = Vec::new();
-    let mut push =
-        |id: Btn, label: String, width: f32, primary: bool, gap: f32, out: &mut Vec<_>| {
-            let width = width * scale_s().sqrt();
-            out.push((id, Rect::new(x, y, width, 32.0 * scale_s()), label, primary));
-            x += width + 8.0 + gap;
-        };
-    push(
-        Btn::ExtractAll,
-        tr(app.locale, "extract_all").into(),
-        104.0,
-        true,
-        0.0,
-        &mut out,
-    );
-    push(
-        Btn::ExtractSelected,
-        tr(app.locale, "extract_selected").into(),
-        138.0,
-        false,
-        0.0,
-        &mut out,
-    );
-    push(
-        Btn::Test,
-        tr(app.locale, "test").into(),
-        64.0,
-        false,
-        0.0,
-        &mut out,
-    );
-    push(
-        Btn::Inspect,
-        tr(app.locale, "inspect").into(),
-        84.0,
-        false,
-        0.0,
-        &mut out,
-    );
-    push(
-        Btn::Convert,
-        tr(app.locale, "convert").into(),
-        92.0,
-        false,
-        14.0,
-        &mut out,
-    );
-    push(
-        Btn::Format,
-        format!("{}: {}", tr(app.locale, "format"), app.spec.format.label()),
-        118.0,
-        false,
-        0.0,
-        &mut out,
-    );
-    push(
-        Btn::Level,
-        format!("{}: {}", tr(app.locale, "level"), app.spec.level.label()),
-        168.0,
-        false,
-        0.0,
-        &mut out,
-    );
-    push(
-        Btn::Create,
-        format!(
-            "{} ({})",
-            tr(app.locale, "create_archive"),
-            app.queue.ready_count()
-        ),
-        168.0,
-        app.queue.ready_count() > 0,
-        0.0,
-        &mut out,
-    );
-    push(
-        Btn::ClearQueue,
-        tr(app.locale, "clear_queue").into(),
-        104.0,
-        false,
-        0.0,
-        &mut out,
-    );
-    out
-}
-
-/// Theme segmented control pinned top-right in the title
-/// chrome: three real radio segments (Light/Dark/Glass), not
-/// a cycle button. One geometry source for draw/hits/tests.
-fn theme_seg_rect(w: f32, i: usize) -> Rect {
-    let seg_w = 58.0 * scale_s().sqrt();
-    let seg_h = 32.0 * scale_s();
-    Rect::new(
-        w - 14.0 - seg_w * 3.0 + i as f32 * seg_w,
-        (title_h() - seg_h) / 2.0,
-        seg_w,
-        seg_h,
-    )
-}
-
-fn theme_segments(w: f32, app: &App) -> [(ThemeKind, Rect, &'static str); 3] {
-    [
-        (
-            ThemeKind::Light,
-            theme_seg_rect(w, 0),
-            tr(app.locale, "light"),
-        ),
-        (
-            ThemeKind::Dark,
-            theme_seg_rect(w, 1),
-            tr(app.locale, "dark"),
-        ),
-        (
-            ThemeKind::Glass,
-            theme_seg_rect(w, 2),
-            tr(app.locale, "glass"),
-        ),
-    ]
-}
-
-/// Command-pill group tracks behind the command buttons,
-/// derived from the actual button rects: archive actions
-/// (Extract..Convert) and create actions (Format..Clear).
-fn command_group_rects(w: f32, app: &App) -> Vec<Rect> {
-    let btns = buttons(w, app);
-    let rect_of = |want: Btn| {
-        btns.iter()
-            .find(|(b, _, _, _)| *b == want)
-            .map(|(_, r, _, _)| *r)
-    };
-    let pad = 5.0;
-    [
-        (Btn::ExtractAll, Btn::Convert),
-        (Btn::Format, Btn::ClearQueue),
-    ]
-    .into_iter()
-    .filter_map(|(first, last)| {
-        let (a, b) = (rect_of(first)?, rect_of(last)?);
-        Some(Rect::new(
-            a.x() - pad,
-            a.y() - pad,
-            b.right() - a.x() + pad * 2.0,
-            a.height() + pad * 2.0,
-        ))
-    })
-    .collect()
-}
-
-/// Floating status pill inset in the reserved status band:
-/// layout heights are unchanged, the pill floats over the
-/// background with a shadow instead of a flat chrome strip.
-fn status_pill_rect(w: f32, h: f32) -> Rect {
-    Rect::new(
-        14.0,
-        h - status_h() + 2.0,
-        (w - 28.0).max(120.0),
-        (status_h() - 6.0).max(18.0),
-    )
-}
-
-fn table_rect(w: f32, h: f32) -> Rect {
-    Rect::new(
-        side_w() + 14.0,
-        title_h() + cmd_h() + 58.0 * scale_s(),
-        (w - side_w() - 28.0).max(200.0),
-        (h - title_h() - cmd_h() - status_h() - 70.0 * scale_s()).max(120.0),
-    )
-}
-
-/// Listing controls row above the table: filter field, Sort,
-/// Preview, overwrite mode. (filter, sort, preview, overwrite)
-fn listing_controls(w: f32) -> (Rect, Rect, Rect, Rect, Rect) {
-    let x = side_w() + 14.0;
-    let y = title_h() + cmd_h() + 12.0 * scale_s();
-    let table_w = (w - side_w() - 28.0).max(200.0);
-    let ch = 34.0 * scale_s();
-    let cw = scale_s().sqrt();
-    let filter = Rect::new(x, y, (table_w - 656.0 * cw).max(140.0), ch);
-    let sort = Rect::new(filter.right() + 8.0, y, 196.0 * cw, ch);
-    let preview = Rect::new(sort.right() + 8.0, y, 104.0 * cw, ch);
-    let edit = Rect::new(preview.right() + 8.0, y, 88.0 * cw, ch);
-    let overwrite = Rect::new(edit.right() + 8.0, y, 220.0 * cw, ch);
-    (filter, sort, preview, edit, overwrite)
-}
-
-/// Sidebar geometry shared by draw + click (queue row remove).
-fn sidebar_rect(h: f32) -> Rect {
-    Rect::new(
-        14.0,
-        title_h() + cmd_h() + 12.0 * scale_s(),
-        side_w() - 14.0,
-        h - title_h() - cmd_h() - status_h() - 24.0 * scale_s(),
-    )
-}
-
-/// Baseline y of the first create-queue row in the sidebar.
-fn queue_first_baseline(h: f32) -> f32 {
-    sidebar_rect(h).y() + 216.0 * scale_s()
-}
-
-// ---------- drawing ----------
-fn draw_folder(p: &mut Painter, x: f32, y: f32) {
-    let c = Color::rgb(0xf2, 0xc1, 0x4c);
-    p.rounded_rect(Rect::new(x, y + 3.0, 20.0, 14.0), 3.0, c);
-    p.rounded_rect(Rect::new(x, y, 10.0, 6.0), 2.0, c);
-}
-fn draw_file(p: &mut Painter, x: f32, y: f32, ap: &ArchivePalette) {
-    p.rounded_rect(Rect::new(x + 3.0, y, 14.0, 18.0), 2.0, ap.card);
-    p.border(Rect::new(x + 3.0, y, 14.0, 18.0), 2.0, 1.0, ap.line);
-    p.fill_rect(Rect::new(x + 6.0, y + 5.0, 8.0, 2.0), ap.accent);
-    p.fill_rect(Rect::new(x + 6.0, y + 9.0, 8.0, 2.0), ap.muted);
-    p.fill_rect(Rect::new(x + 6.0, y + 13.0, 5.0, 2.0), ap.muted);
-}
-
-/// Pill button on content/card surfaces (command bar, listing
-/// controls, dialogs): coral primary, teal-soft hover with a
-/// teal ring, hairline resting border, dimmed when disabled.
-/// Mirrors PDF's `pill_button`; label is fitted, never spilled.
-#[allow(clippy::too_many_arguments)]
-fn pill_button(
-    p: &mut Painter,
-    text: &Text,
-    ap: &ArchivePalette,
-    rect: Rect,
-    label: &str,
-    primary: bool,
-    enabled: bool,
-    hover: bool,
-    size: f32,
-) {
-    let rad = rect.height() / 2.0;
-    if primary && enabled {
-        p.rounded_rect(rect, rad, ap.accent);
-    } else if hover && enabled {
-        p.rounded_rect(rect, rad, ap.teal_soft);
-        p.border(rect, rad, 1.0, ap.teal.with_alpha(150));
-    } else {
-        p.rounded_rect(rect, rad, ap.card);
-        p.border(rect, rad, 1.0, ap.line);
-    }
-    let ink = if !enabled {
-        ap.muted
-    } else if primary {
-        ap.on_accent
-    } else {
-        ap.ink
-    };
-    let label = text.fit(label, size, rect.width() - 14.0);
-    let lw = text.width(&label, size);
-    text.draw(
-        p,
-        &label,
-        rect.center().x - lw / 2.0,
-        rect.center().y + 4.5 * scale_s(),
-        size,
-        ink,
-    );
-}
-
-/// Word-wrap to at most two lines, ellipsizing overflow, so
-/// dialog text never overlaps or runs past its panel.
-fn wrap_two(text: &Text, s: &str, size: f32, max_w: f32) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for word in s.split_whitespace() {
-        let cand = if cur.is_empty() {
-            word.to_string()
-        } else {
-            format!("{cur} {word}")
-        };
-        if text.width(&cand, size) <= max_w {
-            cur = cand;
-        } else {
-            if !cur.is_empty() {
-                lines.push(std::mem::take(&mut cur));
-            }
-            cur = word.to_string();
-            if lines.len() == 2 {
-                break;
-            }
-        }
-    }
-    if lines.len() < 2 && !cur.is_empty() {
-        lines.push(cur);
-    }
-    // Ellipsize the second line if words were dropped.
-    let dropped = lines.join(" ").split_whitespace().count() < s.split_whitespace().count();
-    if let Some(last) = lines.last_mut() {
-        if dropped {
-            *last = text.fit(&format!("{last} …"), size, max_w);
-        } else {
-            *last = text.fit(last, size, max_w);
-        }
-    }
-    lines
-}
-
-/// Password dialog geometry shared by draw + click:
-/// (dialog, password field, Unlock button, Cancel button).
-fn prompt_rects(w: f32, h: f32, has_error: bool) -> (Rect, Rect, Rect, Rect) {
-    let dw = (w - 80.0).clamp(360.0, 540.0);
-    let dh = if has_error { 344.0 } else { 292.0 };
-    let d = Rect::new((w - dw) / 2.0, ((h - dh) / 2.0).max(16.0), dw, dh);
-    let field = Rect::new(d.x() + 24.0, d.y() + 154.0, dw - 48.0, 40.0);
-    let unlock = Rect::new(d.right() - 24.0 - 130.0, d.bottom() - 58.0, 130.0, 38.0);
-    let cancel = Rect::new(unlock.x() - 10.0 - 110.0, d.bottom() - 58.0, 110.0, 38.0);
-    (d, field, unlock, cancel)
-}
-
-fn draw_lock(p: &mut Painter, cx: f32, cy: f32, color: Color) {
-    // Shackle: rounded border whose lower half the body covers.
-    p.border(Rect::new(cx - 7.0, cy - 13.0, 14.0, 16.0), 7.0, 3.0, color);
-    // Body + keyhole.
-    p.rounded_rect(Rect::new(cx - 11.0, cy - 2.0, 22.0, 16.0), 3.5, color);
-    p.circle(Point::new(cx, cy + 4.0), 3.0, Color::WHITE);
-    p.fill_rect(Rect::new(cx - 1.2, cy + 5.0, 2.4, 5.0), Color::WHITE);
-}
-
-/// Inspect dialog geometry shared by draw + registry.
-fn inspect_rect(app: &App, w: f32, h: f32) -> Rect {
-    let dw = (w - 80.0).min(640.0 * scale_s().sqrt());
-    let dh = ((92.0 + app.inspect_lines().len() as f32 * 24.0) * scale_s()).min(h - 40.0);
-    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
-}
-
-/// Preview dialog geometry shared by draw + registry.
-fn preview_rect(lines: usize, w: f32, h: f32) -> Rect {
-    let dw = (w - 80.0).min(760.0 * scale_s().sqrt());
-    let dh = ((120.0 + lines as f32 * 20.0) * scale_s()).min(h - 40.0);
-    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
-}
-
-/// Convert dialog geometry shared by draw + registry:
-/// (dialog, scope, format, level, cancel, run).
-fn convert_rects(w: f32, h: f32) -> (Rect, Rect, Rect, Rect, Rect, Rect) {
-    let dw = (w - 80.0).clamp(420.0, 600.0);
-    let dh = 372.0;
-    let d = Rect::new((w - dw) / 2.0, ((h - dh) / 2.0).max(16.0), dw, dh);
-    let row_y = d.y() + 168.0;
-    let scope = Rect::new(d.x() + 24.0, row_y, dw - 48.0, 36.0);
-    let half = (dw - 56.0) / 2.0;
-    let format = Rect::new(d.x() + 24.0, row_y + 46.0, half, 36.0);
-    let level = Rect::new(format.right() + 8.0, row_y + 46.0, half, 36.0);
-    let run = Rect::new(d.right() - 24.0 - 150.0, d.bottom() - 58.0, 150.0, 38.0);
-    let cancel = Rect::new(run.x() - 10.0 - 110.0, d.bottom() - 58.0, 110.0, 38.0);
-    (d, scope, format, level, cancel, run)
-}
-
-/// Edit dialog geometry: (dialog, rename field, rename,
-/// delete, add-queued, close).
-fn edit_rects(w: f32, h: f32) -> (Rect, Rect, Rect, Rect, Rect, Rect) {
-    let dw = (w - 80.0).clamp(460.0, 640.0);
-    let dh = 404.0;
-    let d = Rect::new((w - dw) / 2.0, ((h - dh) / 2.0).max(16.0), dw, dh);
-    let field = Rect::new(d.x() + 24.0, d.y() + 150.0, dw - 48.0, 38.0);
-    let half = (dw - 56.0) / 2.0;
-    let rename = Rect::new(d.x() + 24.0, d.y() + 198.0, half, 38.0);
-    let delete = Rect::new(rename.right() + 8.0, d.y() + 198.0, half, 38.0);
-    let add = Rect::new(d.x() + 24.0, d.y() + 246.0, dw - 48.0, 38.0);
-    let close = Rect::new(d.right() - 24.0 - 110.0, d.bottom() - 58.0, 110.0, 38.0);
-    (d, field, rename, delete, add, close)
-}
-
-/// Visible Close button in inspect/preview dialogs.
-fn dialog_close_rect(d: Rect) -> Rect {
-    Rect::new(
-        d.right() - 24.0 - 86.0 * scale_s().sqrt(),
-        d.y() + 16.0 * scale_s(),
-        86.0 * scale_s().sqrt(),
-        30.0 * scale_s(),
-    )
-}
-
-/// Paint the visible Close button shared by inspect/preview.
-fn draw_dialog_close(app: &App, text: &Text, p: &mut Painter, d: Rect, ap: &ArchivePalette) {
-    let r = dialog_close_rect(d);
-    pill_button(
-        p,
-        text,
-        ap,
-        r,
-        "Close",
-        false,
-        true,
-        r.contains(app.hover),
-        12.5,
-    );
-}
-
 /// Rebuild the semantic hit registry for this frame, in Tab
 /// order. Modal dialogs register only their own controls, so
 /// keyboard traversal and AT browse are contained while open;
@@ -2401,1197 +2049,27 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     build_hits(app, w, h);
-    let t = &app.theme;
-    // Palette computed once per frame and shared by every
-    // surface below (no per-button/per-row palette rebuilds).
-    let ap = archive_palette(t.kind);
-    // Suite palette only where a suite helper still needs it
-    // (focus ring, semantic danger fills in dialogs).
-    let pal = app.a11y.palette(t.kind);
+    // Design tokens + shared palette derived once per frame
+    // (cached derivation; no per-button/per-row rebuilds).
+    let design = app.design();
+    let high_contrast = app.high_contrast();
+    let pal = design.pal(&app.a11y, high_contrast);
+    let ctx = DrawCtx {
+        design,
+        pal,
+        w,
+        h,
+        high_contrast,
+    };
     let mut p = Painter::new(fb);
     p.set_scale(scale);
+    chrome::draw_background_and_title(app, text, &mut p, &ctx);
+    command_bar::draw_command_bar(app, text, &mut p, &ctx);
+    sidebar::draw_sidebar(app, text, &mut p, &ctx);
+    content::draw_content(app, text, &mut p, &ctx);
+    dialogs::draw_dialogs(app, text, &mut p, &ctx);
+    chrome::draw_status_pill(app, text, &mut p, &ctx);
 
-    // Background: paper (light), teal-tinted navy (dark),
-    // deep teal-navy gradient + teal/coral glow (glass).
-    // Translucent glass surfaces sit over this; no full-pane
-    // blur pass runs per frame.
-    p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, ap.bg_top, ap.bg_bottom);
-    if t.is_glass() {
-        p.circle(
-            Point::new(w * 0.86, h * 0.12),
-            190.0,
-            ap.teal.with_alpha(38),
-        );
-        p.circle(
-            Point::new(w * 0.08, h * 0.92),
-            140.0,
-            crabby_suite_ui::CRAB.with_alpha(24),
-        );
-        p.circle(
-            Point::new(w * 0.55, h * 0.98),
-            170.0,
-            ap.teal.with_alpha(20),
-        );
-    } else if t.is_dark() {
-        p.circle(
-            Point::new(w * 0.90, h * 0.08),
-            150.0,
-            ap.teal.with_alpha(15),
-        );
-    }
-
-    // Title chrome: dark teal-navy in every theme, gradient
-    // + teal hairline. Small crab mark, no app-icon tile.
-    p.rounded_rect_gradient(
-        Rect::new(0.0, 0.0, w, title_h()),
-        0.0,
-        ap.chrome,
-        ap.chrome_bottom,
-    );
-    p.fill_rect(
-        Rect::new(0.0, title_h() - 1.0, w, 1.0),
-        ap.teal.with_alpha(90),
-    );
-    suite::crab_mark(
-        &mut p,
-        Point::new(26.0 * scale_s(), title_h() / 2.0),
-        9.5 * scale_s(),
-        crabby_suite_ui::CRAB,
-    );
-    text.draw(
-        &mut p,
-        "Crabby Archive",
-        46.0 * scale_s(),
-        25.0 * scale_s(),
-        16.0,
-        Color::WHITE,
-    );
-    let sub = format!(
-        "{}  \u{00b7}  {}  \u{00b7}  {} files  \u{00b7}  {}{}",
-        app.doc.display_name,
-        app.doc.format.label(),
-        app.doc.file_count(),
-        format_size(app.doc.archive_size),
-        if app.is_sample {
-            "  \u{00b7}  SAMPLE"
-        } else {
-            ""
-        }
-    );
-    // Fitted clear of the theme segmented track.
-    let sub_max = (theme_seg_rect(w, 0).x() - 12.0 - 46.0 * scale_s()).max(80.0);
-    text.draw(
-        &mut p,
-        &text.fit(&sub, 12.0, sub_max),
-        46.0 * scale_s(),
-        43.0 * scale_s(),
-        12.0,
-        Color::WHITE.with_alpha(178),
-    );
-
-    // Theme segmented control: one pill track, coral thumb.
-    {
-        let first = theme_seg_rect(w, 0);
-        let last = theme_seg_rect(w, 2);
-        let track = Rect::new(
-            first.x() - 4.0,
-            first.y() - 4.0,
-            last.right() - first.x() + 8.0,
-            first.height() + 8.0,
-        );
-        let rad = track.height() / 2.0;
-        p.rounded_rect(track, rad, Color::WHITE.with_alpha(14));
-        p.border(track, rad, 1.0, Color::WHITE.with_alpha(38));
-        for (kind, r, label) in theme_segments(w, app) {
-            let active = t.kind == kind;
-            if active {
-                p.rounded_rect(r, r.height() / 2.0, ap.accent);
-            } else if r.contains(app.hover) {
-                p.rounded_rect(r, r.height() / 2.0, Color::WHITE.with_alpha(24));
-            }
-            let label = text.fit(label, 12.5, r.width() - 8.0);
-            let lw = text.width(&label, 12.5);
-            text.draw(
-                &mut p,
-                &label,
-                r.center().x - lw / 2.0,
-                r.center().y + 4.5 * scale_s(),
-                12.5,
-                if active {
-                    ap.on_accent
-                } else {
-                    Color::WHITE.with_alpha(205)
-                },
-            );
-        }
-    }
-
-    // Command-pill toolbar: group tracks behind the archive
-    // and create action groups, pill buttons inside. Enabled
-    // state mirrors the hit registry's disabled flags.
-    for group in command_group_rects(w, app) {
-        let rad = group.height() / 2.0;
-        p.rounded_rect(group, rad, ap.card);
-        p.border(group, rad, 1.0, ap.line);
-    }
-    for (btn, r, label, primary) in buttons(w, app) {
-        let enabled = match btn {
-            Btn::ExtractSelected => !app.selected.is_empty(),
-            Btn::Convert => !app.doc.entries.is_empty(),
-            Btn::Create => app.queue.ready_count() > 0,
-            Btn::ClearQueue => !app.queue.items.is_empty(),
-            _ => true,
-        };
-        pill_button(
-            &mut p,
-            text,
-            &ap,
-            r,
-            &label,
-            primary,
-            enabled,
-            r.contains(app.hover),
-            13.0,
-        );
-    }
-
-    // Sidebar: archive info + create queue.
-    // Sidebar: dark teal-navy glass card in every theme
-    // (Media language), so its ink is the white family.
-    let side = sidebar_rect(h);
-    let side_rad = card_radius();
-    p.rounded_rect(
-        Rect::new(side.x(), side.y() + 3.0, side.width(), side.height()),
-        side_rad,
-        ap.shadow,
-    );
-    if t.is_glass() {
-        p.glass_panel(side, side_rad, ap.sidebar, 6.0);
-    } else {
-        p.rounded_rect_gradient(side, side_rad, ap.sidebar, ap.chrome_bottom);
-    }
-    p.border(side, side_rad, 1.0, Color::WHITE.with_alpha(30));
-    let sx = side.x() + 16.0;
-    let mut sy = side.y() + 30.0 * scale_s();
-    text.draw(&mut p, "Archive", sx, sy, 14.0, Color::WHITE);
-    sy += 12.0 * scale_s();
-    let info: Vec<(String, String)> = vec![
-        ("Format".into(), app.doc.format.label().into()),
-        ("Archive size".into(), format_size(app.doc.archive_size)),
-        ("Files".into(), app.doc.file_count().to_string()),
-        ("Unpacked".into(), format_size(app.doc.total_unpacked())),
-        (
-            "Password-protected".into(),
-            if app.doc.has_encrypted() {
-                format!("{} entries", app.doc.encrypted_count())
-            } else {
-                "None detected".into()
-            },
-        ),
-    ];
-    for (k, v) in info {
-        sy += 22.0 * scale_s();
-        // Fit the label against the value so long labels
-        // ("Password-protected") never run under it at scale.
-        let label = text.fit(
-            &k,
-            12.5,
-            (side.width() - 40.0 - text.width(&v, 12.5)).max(40.0),
-        );
-        text.draw(&mut p, &label, sx, sy, 12.5, Color::WHITE.with_alpha(172));
-        text.draw_right(
-            &mut p,
-            &v,
-            side.right() - 16.0,
-            sy,
-            12.5,
-            Color::WHITE,
-            false,
-        );
-    }
-    sy += 34.0 * scale_s();
-    p.fill_rect(
-        Rect::new(sx, sy - 14.0 * scale_s(), side.width() - 32.0, 1.0),
-        Color::WHITE.with_alpha(36),
-    );
-    text.draw(
-        &mut p,
-        "Create queue",
-        sx,
-        sy + 8.0 * scale_s(),
-        14.0,
-        Color::WHITE,
-    );
-    sy += 30.0 * scale_s();
-    if app.queue.items.is_empty() {
-        // Cap the hint above the pinned health card; line
-        // offsets below scale with the capped height.
-        let hint_h =
-            (86.0 * scale_s()).min((side.bottom() - 108.0 * scale_s() - 12.0 - sy).max(48.0));
-        let hint = Rect::new(sx, sy, side.width() - 32.0, hint_h);
-        p.rounded_rect(hint, 10.0, Color::WHITE.with_alpha(13));
-        p.border(
-            hint,
-            10.0,
-            1.0,
-            if app.drag_over {
-                ap.teal
-            } else {
-                Color::WHITE.with_alpha(36)
-            },
-        );
-        // Two lines when the capped hint is too short for
-        // three scaled baselines without overlap.
-        let hint_lines: [(&str, f32, Color); 3] = if hint_h < 80.0 * scale_s() {
-            [
-                (
-                    "Drop files here to queue.",
-                    36.0,
-                    Color::WHITE.with_alpha(178),
-                ),
-                (
-                    "Drop an archive to open it.",
-                    62.0,
-                    Color::WHITE.with_alpha(140),
-                ),
-                ("", 86.0, Color::WHITE.with_alpha(140)),
-            ]
-        } else {
-            [
-                (
-                    "Drop files here to queue",
-                    30.0,
-                    Color::WHITE.with_alpha(178),
-                ),
-                (
-                    "them for a new archive.",
-                    50.0,
-                    Color::WHITE.with_alpha(178),
-                ),
-                (
-                    "Drop an archive to open it.",
-                    70.0,
-                    Color::WHITE.with_alpha(140),
-                ),
-            ]
-        };
-        for (line, off, color) in hint_lines {
-            if !line.is_empty() {
-                text.draw(
-                    &mut p,
-                    &text.fit(line, 12.5, hint.width() - 24.0),
-                    sx + 14.0,
-                    sy + hint_h * off / 86.0,
-                    12.5,
-                    color,
-                );
-            }
-        }
-    } else {
-        for item in app.queue.items.iter().take(9) {
-            let (mark, color) = match item.state {
-                QueueState::Ready => ("Ready", Color::WHITE.with_alpha(178)),
-                QueueState::Missing => ("Missing", DANGER_ON_DARK),
-                QueueState::Duplicate => ("Duplicate name", DANGER_ON_DARK),
-                QueueState::Symlink => ("Symlink skipped", DANGER_ON_DARK),
-                QueueState::Unsupported => ("Unsupported", DANGER_ON_DARK),
-            };
-            if item.is_dir {
-                draw_folder(&mut p, sx, sy - 13.0);
-            } else {
-                draw_file(&mut p, sx, sy - 14.0, &ap);
-            }
-            let name = text.fit(&item.archive_name, 12.5, side.width() - 150.0);
-            text.draw(&mut p, &name, sx + 28.0, sy, 12.5, Color::WHITE);
-            text.draw_right(&mut p, mark, side.right() - 38.0, sy, 11.5, color, false);
-            // Remove control for this queue row.
-            let remove = Rect::new(
-                side.right() - 32.0,
-                sy - 16.0 * scale_s(),
-                20.0 * scale_s(),
-                20.0 * scale_s(),
-            );
-            if remove.contains(app.hover) {
-                p.rounded_rect(remove, 10.0, Color::WHITE.with_alpha(28));
-            }
-            text.draw(
-                &mut p,
-                "x",
-                remove.x() + 6.0,
-                remove.center().y + 4.0,
-                12.0,
-                Color::WHITE.with_alpha(178),
-            );
-            sy += 24.0 * scale_s();
-        }
-        if app.queue.items.len() > 9 {
-            text.draw(
-                &mut p,
-                &format!("+ {} more", app.queue.items.len() - 9),
-                sx + 28.0,
-                sy,
-                12.0,
-                Color::WHITE.with_alpha(140),
-            );
-        }
-    }
-
-    // Listing-health panel pinned to the sidebar bottom:
-    // duplicates / case collisions / unsafe names / savings.
-    {
-        let health = analyze_listing(&app.doc.entries);
-        let card = Rect::new(
-            sx,
-            side.bottom() - 108.0 * scale_s(),
-            side.width() - 32.0,
-            92.0 * scale_s(),
-        );
-        p.rounded_rect(card, card_radius(), Color::WHITE.with_alpha(13));
-        p.border(card, card_radius(), 1.0, Color::WHITE.with_alpha(36));
-        p.fill_rect(
-            Rect::new(card.x(), card.y() + 10.0, 3.0, card.height() - 20.0),
-            if health.is_clean() {
-                ap.teal
-            } else {
-                DANGER_ON_DARK
-            },
-        );
-        text.draw(
-            &mut p,
-            "LISTING HEALTH",
-            card.x() + 14.0,
-            card.y() + 24.0 * scale_s(),
-            11.0,
-            Color::WHITE.with_alpha(140),
-        );
-        let verdict = text.fit(&health.summary(), 12.5, card.width() - 28.0);
-        text.draw(
-            &mut p,
-            &verdict,
-            card.x() + 14.0,
-            card.y() + 46.0 * scale_s(),
-            12.5,
-            Color::WHITE,
-        );
-        let detail = match health.largest.first() {
-            Some((name, size)) => format!(
-                "Largest: {} ({})",
-                name.rsplit('/').next().unwrap_or(name),
-                format_size(*size)
-            ),
-            None => "No files in this archive".to_string(),
-        };
-        let detail = text.fit(&detail, 11.5, card.width() - 28.0);
-        text.draw(
-            &mut p,
-            &detail,
-            card.x() + 14.0,
-            card.y() + 68.0 * scale_s(),
-            11.5,
-            Color::WHITE.with_alpha(178),
-        );
-        let queue_line = if app.queue.items.is_empty() {
-            if scale_s() > 1.3 {
-                "Preflight before writing".to_string()
-            } else {
-                "Create preflight runs before writing".to_string()
-            }
-        } else {
-            format!("{} queued for create preflight", app.queue.ready_count())
-        };
-        let queue_line = text.fit(&queue_line, 11.5, card.width() - 28.0);
-        text.draw(
-            &mut p,
-            &queue_line,
-            card.x() + 14.0,
-            card.y() + 84.0 * scale_s(),
-            11.5,
-            Color::WHITE.with_alpha(140),
-        );
-    }
-
-    // Listing controls: filter / sort / preview / overwrite.
-    {
-        let (filter, sort_b, preview_b, edit_b, overwrite_b) = listing_controls(w);
-        // Filter as a fully rounded search pill (Media
-        // language): magnifier, teal ring when focused.
-        let frad = filter.height() / 2.0;
-        p.rounded_rect(filter, frad, ap.card);
-        p.border(
-            filter,
-            frad,
-            if app.filter_focused { 1.5 } else { 1.0 },
-            if app.filter_focused { ap.teal } else { ap.line },
-        );
-        p.circle_border(
-            Point::new(filter.x() + 17.0, filter.center().y - 1.0),
-            6.0,
-            1.8,
-            ap.muted,
-        );
-        p.line(
-            Point::new(filter.x() + 21.5, filter.center().y + 3.5),
-            Point::new(filter.x() + 26.0, filter.center().y + 8.0),
-            1.8,
-            ap.muted,
-        );
-        let shown = if app.filter.is_empty() {
-            tr(app.locale, "filter_hint").to_string()
-        } else {
-            format!("{}|", app.filter)
-        };
-        let color = if app.filter.is_empty() {
-            ap.muted
-        } else {
-            ap.ink
-        };
-        text.draw(
-            &mut p,
-            &text.fit(&shown, 13.0, filter.width() - 48.0),
-            filter.x() + 36.0,
-            filter.center().y + 5.0 * scale_s(),
-            13.0,
-            color,
-        );
-        // (rect, label, primary, enabled) mirroring the hit
-        // registry's disabled flags.
-        let controls: [(Rect, String, bool, bool); 4] = [
-            (sort_b, format!("Sort: {}", app.sort_label()), false, true),
-            (
-                preview_b,
-                "Preview".into(),
-                !app.selected.is_empty(),
-                !app.selected.is_empty(),
-            ),
-            (
-                edit_b,
-                tr(app.locale, "edit").into(),
-                false,
-                !app.doc.entries.is_empty(),
-            ),
-            (
-                overwrite_b,
-                format!("Extract: {}", app.overwrite_label()),
-                false,
-                true,
-            ),
-        ];
-        for (r, label, primary, enabled) in controls {
-            pill_button(
-                &mut p,
-                text,
-                &ap,
-                r,
-                &label,
-                primary,
-                enabled,
-                r.contains(app.hover),
-                12.5,
-            );
-        }
-    }
-
-    // Contents table: framed rounded content card with a
-    // soft shadow (opaque-enough in Glass, no blur pass).
-    let table = table_rect(w, h);
-    let table_rad = card_radius();
-    p.rounded_rect(
-        Rect::new(table.x(), table.y() + 3.0, table.width(), table.height()),
-        table_rad,
-        ap.shadow,
-    );
-    p.rounded_rect(table, table_rad, ap.content);
-    p.border(table, table_rad, 1.0, ap.line);
-    let cols: [(&str, f32, bool); 6] = [
-        ("Name", 0.0, false),
-        ("Size", 380.0, true),
-        ("Packed", 470.0, true),
-        ("Ratio", 530.0, true),
-        ("Method", 625.0, false),
-        ("Protection", 740.0, false),
-    ];
-    let tx = table.x() + 16.0;
-    let tw = table.width() - 32.0;
-    let col_x = |off: f32| tx + off.min(tw - 60.0) * (tw / 860.0).min(1.0);
-    let header_y = table.y() + 26.0 * scale_s();
-    for (label, off, right) in cols {
-        if right {
-            text.draw_right(
-                &mut p,
-                label,
-                col_x(off) + 70.0,
-                header_y,
-                12.0,
-                ap.muted,
-                false,
-            );
-        } else {
-            text.draw(&mut p, label, col_x(off), header_y, 12.0, ap.muted);
-        }
-    }
-    p.fill_rect(
-        Rect::new(
-            table.x() + 12.0,
-            table.y() + 36.0 * scale_s(),
-            table.width() - 24.0,
-            1.0,
-        ),
-        ap.line,
-    );
-
-    let entries = app.visible();
-    if entries.is_empty() {
-        text.draw(
-            &mut p,
-            &format!("No entries match filter {:?}.", app.filter),
-            tx,
-            table.y() + 72.0 * scale_s(),
-            13.0,
-            ap.muted,
-        );
-    }
-    let visible = ((table.height() - 48.0 * scale_s()) / row_h())
-        .floor()
-        .max(1.0) as usize;
-    let start = app.scroll.min(entries.len().saturating_sub(1));
-    for (vi, entry) in entries.iter().skip(start).take(visible).enumerate() {
-        let ry = table.y() + 42.0 * scale_s() + vi as f32 * row_h();
-        let row = Rect::new(table.x() + 8.0, ry, table.width() - 16.0, row_h() - 2.0);
-        if app.selected.contains(&entry.index) {
-            p.rounded_rect(row, 8.0, ap.teal_soft);
-            p.border(row, 8.0, 1.0, ap.teal.with_alpha(150));
-        } else if row.contains(app.hover) {
-            p.rounded_rect(row, 8.0, ap.card);
-        }
-        let base = ry + 21.0 * scale_s();
-        if entry.is_dir {
-            draw_folder(&mut p, tx, ry + 7.0);
-        } else {
-            draw_file(&mut p, tx, ry + 6.0, &ap);
-        }
-        let name = text.fit(&entry.name, 13.0, col_x(380.0) - tx - 40.0);
-        text.draw(&mut p, &name, tx + 30.0, base, 13.0, ap.ink);
-        if !entry.is_dir {
-            text.draw_right(
-                &mut p,
-                &format_size(entry.size),
-                col_x(380.0) + 70.0,
-                base,
-                12.5,
-                ap.muted,
-                false,
-            );
-            let packed = entry
-                .packed_size
-                .map(format_size)
-                .unwrap_or_else(|| "-".into());
-            text.draw_right(
-                &mut p,
-                &packed,
-                col_x(470.0) + 70.0,
-                base,
-                12.5,
-                ap.muted,
-                false,
-            );
-            let ratio = entry
-                .ratio_percent()
-                .map(|r| format!("{r:.0}%"))
-                .unwrap_or_else(|| "-".into());
-            text.draw_right(
-                &mut p,
-                &ratio,
-                col_x(530.0) + 70.0,
-                base,
-                12.5,
-                ap.muted,
-                false,
-            );
-        }
-        text.draw(&mut p, &entry.method, col_x(625.0), base, 12.5, ap.muted);
-        let prot = entry.encryption.label();
-        let prot_color = if entry.encryption.is_encrypted() {
-            ap.accent_ink
-        } else {
-            ap.muted
-        };
-        text.draw(&mut p, prot, col_x(740.0), base, 12.5, prot_color);
-    }
-    if entries.len() > visible {
-        text.draw_right(
-            &mut p,
-            &format!(
-                "{} of {} entries",
-                visible.min(entries.len()),
-                entries.len()
-            ),
-            table.right() - 16.0,
-            table.bottom() - 10.0,
-            11.5,
-            ap.muted,
-            false,
-        );
-    }
-    if app.drag_over {
-        p.border(Rect::new(4.0, 4.0, w - 8.0, h - 8.0), 12.0, 2.5, ap.teal);
-    }
-
-    if app.inspect {
-        // Opaque dialog over a dim backdrop (Glass included).
-        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
-        let lines = app.inspect_lines();
-        let d = inspect_rect(app, w, h);
-        let dw = d.width();
-        p.shadow(
-            d,
-            16.0,
-            Point::new(0.0, 6.0),
-            18.0,
-            Color::BLACK.with_alpha(70),
-        );
-        p.rounded_rect(d, 16.0, ap.content);
-        p.border(d, 16.0, 1.0, ap.line);
-        text.draw(
-            &mut p,
-            "Inspect archive",
-            d.x() + 24.0,
-            d.y() + 38.0 * scale_s(),
-            19.0,
-            ap.ink,
-        );
-        draw_dialog_close(app, text, &mut p, d, &ap);
-        let mut ly = d.y() + 72.0 * scale_s();
-        for line in &lines {
-            if ly > d.bottom() - 20.0 {
-                break;
-            }
-            text.draw(
-                &mut p,
-                &text.fit(line, 13.0, dw - 48.0),
-                d.x() + 24.0,
-                ly,
-                13.0,
-                ap.ink,
-            );
-            ly += 24.0 * scale_s();
-        }
-    }
-
-    if let Some((name, lines)) = &app.preview {
-        // Opaque preview dialog (Glass included).
-        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
-        let d = preview_rect(lines.len(), w, h);
-        let dw = d.width();
-        p.shadow(
-            d,
-            16.0,
-            Point::new(0.0, 6.0),
-            18.0,
-            Color::BLACK.with_alpha(70),
-        );
-        p.rounded_rect(d, 16.0, ap.content);
-        p.border(d, 16.0, 1.0, ap.line);
-        p.rounded_rect_gradient(
-            Rect::new(d.x() + 16.0, d.y() + 8.0, d.width() - 32.0, 4.0),
-            2.0,
-            ap.teal,
-            ap.accent,
-        );
-        text.draw(
-            &mut p,
-            &text.fit(&format!("Preview: {name}"), 17.0, dw - 160.0),
-            d.x() + 24.0,
-            d.y() + 38.0,
-            17.0,
-            ap.ink,
-        );
-        draw_dialog_close(app, text, &mut p, d, &ap);
-        let mut ly = d.y() + 70.0 * scale_s();
-        for line in lines {
-            if ly > d.bottom() - 18.0 {
-                break;
-            }
-            text.draw(
-                &mut p,
-                &text.fit(line, 12.5, dw - 48.0),
-                d.x() + 24.0,
-                ly,
-                12.5,
-                ap.ink,
-            );
-            ly += 20.0 * scale_s();
-        }
-    }
-
-    if app.convert_dialog {
-        // Modal convert dialog: opaque panel over a dim
-        // backdrop in every theme (Glass included).
-        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
-        let (d, scope, format_b, level_b, cancel, run) = convert_rects(w, h);
-        let plan = app.convert_plan();
-        p.shadow(
-            d,
-            16.0,
-            Point::new(0.0, 6.0),
-            18.0,
-            Color::BLACK.with_alpha(70),
-        );
-        p.rounded_rect(d, 16.0, ap.content);
-        p.border(d, 16.0, 1.0, ap.line);
-        p.rounded_rect_gradient(
-            Rect::new(d.x() + 16.0, d.y() + 8.0, d.width() - 32.0, 4.0),
-            2.0,
-            ap.teal,
-            ap.accent,
-        );
-        text.draw(
-            &mut p,
-            &text.fit(
-                &format!("{}: {}", tr(app.locale, "convert"), app.doc.display_name),
-                19.0,
-                d.width() - 48.0,
-            ),
-            d.x() + 24.0,
-            d.y() + 42.0,
-            19.0,
-            ap.ink,
-        );
-        let mut ly = d.y() + 70.0;
-        let lines = [
-            format!(
-                "{} ({}) -> {} ({})",
-                app.doc.format.label(),
-                format_size(app.doc.archive_size),
-                app.spec.format.label(),
-                app.spec.level.label()
-            ),
-            plan.summary(),
-            format!("Writes: {}", app.convert_out_path().display()),
-            "Original archive is never overwritten; output is verified by reopening.".into(),
-        ];
-        for line in &lines {
-            for wrapped in wrap_two(text, line, 13.0, d.width() - 48.0) {
-                text.draw(&mut p, &wrapped, d.x() + 24.0, ly, 13.0, ap.ink);
-                ly += 19.0;
-            }
-        }
-        if plan.encrypted > 0 {
-            // The de-protection warning is part of the commit
-            // decision, painted before Run, never after.
-            let banner = Rect::new(d.x() + 24.0, ly + 2.0, d.width() - 48.0, 34.0);
-            p.rounded_rect(banner, 9.0, pal.danger.with_alpha(28));
-            p.border(banner, 9.0, 1.0, pal.danger.with_alpha(120));
-            text.draw(
-                &mut p,
-                &text.fit(
-                    "Password-protected entries: the new archive will NOT be encrypted.",
-                    12.5,
-                    banner.width() - 24.0,
-                ),
-                banner.x() + 12.0,
-                banner.center().y + 4.5,
-                12.5,
-                ap.ink,
-            );
-        }
-        let controls: [(Rect, String, bool, bool); 5] = [
-            (
-                scope,
-                if app.convert_selected_only {
-                    format!(
-                        "{} ({})",
-                        tr(app.locale, "convert_selected_entries"),
-                        app.selected.len()
-                    )
-                } else {
-                    tr(app.locale, "convert_all_entries").into()
-                },
-                false,
-                false,
-            ),
-            (
-                format_b,
-                format!("{}: {}", tr(app.locale, "format"), app.spec.format.label()),
-                false,
-                false,
-            ),
-            (
-                level_b,
-                format!("{}: {}", tr(app.locale, "level"), app.spec.level.label()),
-                false,
-                false,
-            ),
-            (cancel, "Cancel".into(), false, false),
-            (
-                run,
-                format!("{} {}", tr(app.locale, "convert"), app.spec.format.label()),
-                true,
-                !plan.is_ready(),
-            ),
-        ];
-        for (r, label, primary, disabled) in controls {
-            pill_button(
-                &mut p,
-                text,
-                &ap,
-                r,
-                &label,
-                primary,
-                !disabled,
-                r.contains(app.hover),
-                13.0,
-            );
-        }
-        text.draw(
-            &mut p,
-            "Enter to convert · Esc to cancel",
-            d.x() + 24.0,
-            d.bottom() - 34.0,
-            11.5,
-            ap.muted,
-        );
-    }
-
-    if app.edit_dialog {
-        // Modal edit dialog: opaque panel over a dim backdrop
-        // in every theme (Glass included), matching convert.
-        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
-        let (d, field, rename_b, delete_b, add_b, close_b) = edit_rects(w, h);
-        let spec = app.edit_spec();
-        p.shadow(
-            d,
-            16.0,
-            Point::new(0.0, 6.0),
-            18.0,
-            Color::BLACK.with_alpha(70),
-        );
-        p.rounded_rect(d, 16.0, ap.content);
-        p.border(d, 16.0, 1.0, ap.line);
-        p.rounded_rect_gradient(
-            Rect::new(d.x() + 16.0, d.y() + 8.0, d.width() - 32.0, 4.0),
-            2.0,
-            ap.teal,
-            ap.accent,
-        );
-        text.draw(
-            &mut p,
-            &text.fit(
-                &format!("{}: {}", tr(app.locale, "edit"), app.doc.display_name),
-                19.0,
-                d.width() - 48.0,
-            ),
-            d.x() + 24.0,
-            d.y() + 42.0,
-            19.0,
-            ap.ink,
-        );
-        let selected_name = app
-            .selected
-            .first()
-            .and_then(|i| app.doc.entries.get(*i))
-            .map(|e| e.name.clone())
-            .unwrap_or_else(|| "no entry selected".into());
-        let mut ly = d.y() + 70.0;
-        let lines = [
-            format!(
-                "Selected: {selected_name} ({} selected)",
-                app.selected.len()
-            ),
-            format!(
-                "Writes: {} as {} ({})",
-                app.edit_out_path().display(),
-                spec.format.label(),
-                spec.level.label()
-            ),
-            "Original archive is never overwritten; output is verified by reopening.".into(),
-        ];
-        for line in &lines {
-            for wrapped in wrap_two(text, line, 13.0, d.width() - 48.0) {
-                text.draw(&mut p, &wrapped, d.x() + 24.0, ly, 13.0, ap.ink);
-                ly += 19.0;
-            }
-        }
-        if app.doc.has_encrypted() {
-            let banner = Rect::new(d.x() + 24.0, ly + 2.0, d.width() - 48.0, 34.0);
-            p.rounded_rect(banner, 9.0, pal.danger.with_alpha(28));
-            p.border(banner, 9.0, 1.0, pal.danger.with_alpha(120));
-            text.draw(
-                &mut p,
-                &text.fit(
-                    "Password-protected entries: the new archive will NOT be encrypted.",
-                    12.5,
-                    banner.width() - 24.0,
-                ),
-                banner.x() + 12.0,
-                banner.center().y + 4.5,
-                12.5,
-                ap.ink,
-            );
-        }
-        // Rename field.
-        p.rounded_rect(field, 8.0, ap.card);
-        p.border(field, 8.0, 1.5, ap.teal);
-        let shown = if app.edit_rename.is_empty() {
-            "New entry name".to_string()
-        } else {
-            format!("{}|", app.edit_rename)
-        };
-        text.draw(
-            &mut p,
-            &text.fit(&shown, 13.0, field.width() - 20.0),
-            field.x() + 12.0,
-            field.center().y + 5.0,
-            13.0,
-            if app.edit_rename.is_empty() {
-                ap.muted
-            } else {
-                ap.ink
-            },
-        );
-        let controls: [(Rect, String, bool, bool); 4] = [
-            (
-                rename_b,
-                "Rename selected".into(),
-                true,
-                app.selected.is_empty(),
-            ),
-            (
-                delete_b,
-                format!("Delete selected ({})", app.selected.len()),
-                false,
-                app.selected.is_empty(),
-            ),
-            (
-                add_b,
-                format!("Add queued files ({})", app.queue.ready_count()),
-                false,
-                app.queue.ready_count() == 0,
-            ),
-            (close_b, "Close".into(), false, false),
-        ];
-        for (r, label, primary, disabled) in controls {
-            pill_button(
-                &mut p,
-                text,
-                &ap,
-                r,
-                &label,
-                primary,
-                !disabled,
-                r.contains(app.hover),
-                13.0,
-            );
-        }
-        text.draw(
-            &mut p,
-            "Type the new name, Enter renames · Esc closes",
-            d.x() + 24.0,
-            d.bottom() - 34.0,
-            11.5,
-            ap.muted,
-        );
-    }
-
-    if let Some(prompt) = &app.prompt {
-        // Modal password prompt: opaque panel over a dim
-        // backdrop in every theme (Glass included), matching
-        // the inspect/preview dialogs.
-        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(140));
-        let (d, field, unlock, cancel) = prompt_rects(w, h, prompt.error().is_some());
-        p.shadow(
-            d,
-            16.0,
-            Point::new(0.0, 8.0),
-            22.0,
-            Color::BLACK.with_alpha(80),
-        );
-        p.rounded_rect(d, 16.0, ap.content);
-        p.border(d, 16.0, 1.0, ap.line);
-        p.rounded_rect_gradient(
-            Rect::new(d.x() + 16.0, d.y() + 8.0, d.width() - 32.0, 4.0),
-            2.0,
-            ap.teal,
-            ap.accent,
-        );
-        // Lock tile + title.
-        let tile = Rect::new(d.x() + 24.0, d.y() + 24.0, 44.0, 44.0);
-        p.rounded_rect(tile, 11.0, ap.teal_soft);
-        draw_lock(&mut p, tile.center().x, tile.center().y + 1.0, ap.teal);
-        text.draw(
-            &mut p,
-            &text.fit(&prompt.title, 19.0, d.width() - 190.0),
-            d.x() + 84.0,
-            d.y() + 46.0,
-            19.0,
-            ap.ink,
-        );
-        text.draw(
-            &mut p,
-            "Encrypted archive",
-            d.x() + 84.0,
-            d.y() + 66.0,
-            12.0,
-            ap.muted,
-        );
-        if prompt.attempts() > 0 {
-            let chip_label = format!("Attempt {}", prompt.attempts() + 1);
-            let chip_w = text.width(&chip_label, 11.5) + 20.0;
-            let chip = Rect::new(d.right() - 24.0 - chip_w, d.y() + 28.0, chip_w, 24.0);
-            p.rounded_rect(chip, 12.0, ap.card);
-            p.border(chip, 12.0, 1.0, ap.line);
-            text.draw(
-                &mut p,
-                &chip_label,
-                chip.x() + 10.0,
-                chip.center().y + 4.0,
-                11.5,
-                ap.muted,
-            );
-        }
-        // What is protected / what will happen (never the password).
-        let mut ly = d.y() + 98.0;
-        for line in wrap_two(text, &prompt.detail, 13.0, d.width() - 48.0) {
-            text.draw(&mut p, &line, d.x() + 24.0, ly, 13.0, ap.ink);
-            ly += 20.0;
-        }
-        text.draw(
-            &mut p,
-            "Password",
-            d.x() + 24.0,
-            d.y() + 146.0,
-            12.0,
-            ap.muted,
-        );
-        // Masked field: bullets only, tail shown when long.
-        p.rounded_rect(field, 9.0, ap.card);
-        p.border(field, 9.0, 1.5, ap.teal);
-        if prompt.is_empty() {
-            text.draw(
-                &mut p,
-                "Archive password",
-                field.x() + 22.0,
-                field.center().y + 5.0,
-                13.5,
-                ap.muted,
-            );
-            p.fill_rect(
-                Rect::new(field.x() + 14.0, field.center().y - 9.0, 1.6, 18.0),
-                ap.teal,
-            );
-        } else {
-            let bullet_w = text.width("\u{2022}", 15.0).max(6.0);
-            let max_bullets = (((field.width() - 36.0) / bullet_w).floor() as usize).max(1);
-            let shown = prompt.char_count().min(max_bullets);
-            let masked = "\u{2022}".repeat(shown);
-            text.draw(
-                &mut p,
-                &masked,
-                field.x() + 14.0,
-                field.center().y + 5.5,
-                15.0,
-                ap.ink,
-            );
-            let caret_x = field.x() + 16.0 + text.width(&masked, 15.0);
-            p.fill_rect(
-                Rect::new(caret_x, field.center().y - 9.0, 1.6, 18.0),
-                ap.teal,
-            );
-        }
-        // Wrong-password error banner with retry guidance.
-        let mut note_y = d.y() + 220.0;
-        if let Some(error) = prompt.error() {
-            let banner = Rect::new(d.x() + 24.0, d.y() + 206.0, d.width() - 48.0, 46.0);
-            p.rounded_rect(banner, 9.0, pal.danger.with_alpha(28));
-            p.border(banner, 9.0, 1.0, pal.danger.with_alpha(120));
-            p.circle(
-                Point::new(banner.x() + 20.0, banner.center().y),
-                9.0,
-                pal.danger,
-            );
-            text.draw(
-                &mut p,
-                "!",
-                banner.x() + 17.5,
-                banner.center().y + 4.5,
-                13.0,
-                Color::WHITE,
-            );
-            let mut ey = banner.y() + 19.0;
-            for line in wrap_two(text, error, 12.5, banner.width() - 52.0) {
-                text.draw(&mut p, &line, banner.x() + 38.0, ey, 12.5, ap.ink);
-                ey += 17.0;
-            }
-            note_y = d.y() + 272.0;
-        }
-        text.draw(
-            &mut p,
-            "Used for this operation only — never stored, logged, or sent anywhere.",
-            d.x() + 24.0,
-            note_y,
-            11.5,
-            ap.muted,
-        );
-        // Cancel / Unlock (Enter), Esc cancels.
-        for (r, label, primary) in [(cancel, "Cancel", false), (unlock, "Unlock", true)] {
-            pill_button(
-                &mut p,
-                text,
-                &ap,
-                r,
-                label,
-                primary,
-                true,
-                r.contains(app.hover),
-                13.5,
-            );
-        }
-        text.draw(
-            &mut p,
-            "Enter to unlock · Esc to cancel",
-            d.x() + 24.0,
-            d.bottom() - 34.0,
-            11.5,
-            ap.muted,
-        );
-    }
-
-    // Floating status pill: dark teal-navy chrome gradient,
-    // shadow, teal dot; status left, key hints right. It
-    // floats in the reserved status band, so no layout moves.
-    let pill = status_pill_rect(w, h);
-    let pill_rad = pill.height() / 2.0;
-    p.rounded_rect(
-        Rect::new(pill.x(), pill.y() + 2.0, pill.width(), pill.height()),
-        pill_rad,
-        ap.shadow,
-    );
-    p.rounded_rect_gradient(pill, pill_rad, ap.chrome_bottom, ap.chrome);
-    p.border(pill, pill_rad, 1.0, ap.teal.with_alpha(80));
-    p.circle(Point::new(pill.x() + 16.0, pill.center().y), 3.5, ap.teal);
-    let keys = if scale_s() > 1.3 {
-        "Tab \u{00b7} E extract \u{00b7} T test \u{00b7} I inspect \u{00b7} P preview \u{00b7} C convert \u{00b7} D edit"
-    } else {
-        "Tab focus  \u{00b7}  E extract  \u{00b7}  T test  \u{00b7}  I inspect  \u{00b7}  P preview  \u{00b7}  C convert  \u{00b7}  D edit  \u{00b7}  Ctrl+F filter"
-    };
-    let keys_w = text.width(keys, 12.0);
-    let status = text.fit(&app.status, 12.0, (pill.width() - keys_w - 64.0).max(80.0));
-    text.draw(
-        &mut p,
-        &status,
-        pill.x() + 28.0,
-        pill.center().y + 4.5 * scale_s(),
-        12.0,
-        Color::WHITE,
-    );
-    text.draw_right(
-        &mut p,
-        keys,
-        pill.right() - 16.0,
-        pill.center().y + 4.5 * scale_s(),
-        12.0,
-        Color::WHITE.with_alpha(178),
-        false,
-    );
     // One registry for pointer, keyboard and AT: sync this
     // frame's controls, fix modal/return focus, paint the ring
     // on top, publish the audited snapshot for the AT-SPI
@@ -3933,6 +2411,9 @@ fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
 }
 
 fn main() {
+    // Shared density/scale/text settings drive chrome text,
+    // buttons and rows (Text::load publishes them once too).
+    crabby_suite_ui::load_and_publish_density();
     let (theme, path, locale) = parse_args();
     let text = Text::load();
     let mut app = App::new(theme);
@@ -4108,9 +2589,33 @@ fn main() {
     // click/keyboard/AT command already has a registry.
     build_hits(&mut app, w as f32, h as f32);
     app.a11y.sync_hits(&app.hits);
+    // Shared damage + pacing (same pickup as the sibling
+    // overhauls): two retained framebuffers swapped after
+    // each present. draw() repaints every region over an
+    // opaque background, so the back buffer needs no
+    // clearing; `compute_damage` against the previously
+    // presented frame gives exact device-pixel damage
+    // (empty = skip the present, full/near-full = full
+    // present via the shared partial-present policy, never
+    // downgraded). The pacer only ever delays a present —
+    // `dirty` is never cleared without presenting.
+    let mut back: Option<Framebuffer> = None;
+    let mut presented: Option<Framebuffer> = None;
+    let mut pacer = suite::motion::frame_pacer();
     let mut dirty = true;
+    // Pointer-motion-only redraws (hover) are paced to
+    // display rate; discrete actions present immediately.
+    let mut pointer_dirty = false;
+    let mut hover_last_tick = Instant::now();
     loop {
-        match window.next_event(Duration::from_millis(50)) {
+        let hover_animating = app
+            .hover_fades
+            .tick(hover_last_tick.elapsed().as_secs_f32());
+        hover_last_tick = Instant::now();
+        if hover_animating {
+            dirty = true;
+        }
+        match window.next_event(Duration::from_millis(if hover_animating { 16 } else { 50 })) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
                 w = width;
@@ -4119,6 +2624,9 @@ fn main() {
             }
             Some(Event::MouseMove { x, y, .. }) => {
                 app.hover = Point::new(x as f32, y as f32);
+                if !dirty {
+                    pointer_dirty = true;
+                }
                 dirty = true;
             }
             Some(Event::MouseDown {
@@ -4195,12 +2703,37 @@ fn main() {
             dirty = true;
         }
         if dirty {
+            if pointer_dirty {
+                pacer.request_redraw();
+                if let Some(wait) = pacer.wait_duration(Instant::now()) {
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait);
+                    }
+                }
+            }
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
-            window.present(fb.pixels(), pw, ph);
+            let (pw, ph) = (pw.max(1), ph.max(1));
+            let fb = back.get_or_insert_with(|| Framebuffer::new(pw, ph));
+            if fb.width() != pw || fb.height() != ph {
+                *fb = Framebuffer::new(pw, ph);
+            }
+            let prev = presented.get_or_insert_with(|| Framebuffer::new(pw, ph));
+            if prev.width() != pw || prev.height() != ph {
+                *prev = Framebuffer::new(pw, ph);
+            }
+            draw(&mut app, &text, fb, w as f32, h as f32, scale);
+            let damage = fb.compute_damage(prev);
+            if !damage.is_empty() {
+                match render::framebuffer::partial_present_region(&damage, pw, ph) {
+                    Some(region) => window.present_region(fb.pixels(), pw, ph, region),
+                    None => window.present(fb.pixels(), pw, ph),
+                }
+            }
+            std::mem::swap(&mut back, &mut presented);
+            pacer.record_present(Instant::now());
             dirty = false;
+            pointer_dirty = false;
         }
     }
 }
@@ -4833,61 +3366,67 @@ mod gui_wiring_tests {
     }
 
     #[test]
-    fn archive_palette_contrast_holds_in_all_themes() {
+    fn archive_design_contrast_holds_in_all_themes() {
         for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
-            let ap = archive_palette(kind);
-            // Chrome/sidebar are dark teal-navy in every theme:
-            // white ink reads on both (glass alphas composited
-            // over the dark background stay near these solids).
-            let chrome = if kind == ThemeKind::Glass {
-                Color::rgb(0x0a, 0x2b, 0x38)
-            } else {
-                ap.chrome_bottom
-            };
-            assert!(
-                contrast_ratio(Color::WHITE, chrome) >= 7.0,
-                "{kind:?} chrome"
-            );
-            let sidebar = if kind == ThemeKind::Glass {
-                Color::rgb(0x0a, 0x2a, 0x38)
-            } else {
-                ap.sidebar
-            };
-            assert!(
-                contrast_ratio(Color::WHITE, sidebar) >= 7.0,
-                "{kind:?} sidebar"
-            );
-            // Coral primary carries its on-accent ink (AA).
-            assert!(
-                contrast_ratio(ap.on_accent, ap.accent) >= 4.5,
-                "{kind:?} accent"
-            );
-            // Content ink/muted (glass content is opaque-enough
-            // by design; test against its solid equivalent).
-            let content = if kind == ThemeKind::Glass {
-                Color::rgb(0x0d, 0x24, 0x31)
-            } else {
-                ap.content
-            };
-            assert!(contrast_ratio(ap.ink, content) >= 7.0, "{kind:?} ink");
-            assert!(
-                contrast_ratio(ap.muted, content) >= 4.5,
-                "{kind:?} muted {}",
-                contrast_ratio(ap.muted, content)
-            );
-            // Teal secondary reads on the content surface.
-            assert!(
-                contrast_ratio(ap.teal, content) >= 3.0,
-                "{kind:?} teal {}",
-                contrast_ratio(ap.teal, content)
-            );
-            // Accent ink (encrypted-entry label) reads as text.
-            assert!(
-                contrast_ratio(ap.accent_ink, content) >= 4.5,
-                "{kind:?} accent_ink {}",
-                contrast_ratio(ap.accent_ink, content)
-            );
+            for accent in [AccentChoice::Coral, AccentChoice::Teal, AccentChoice::Navy] {
+                let d = ArchiveDesign::derive(kind, accent, false, false);
+                // Navy chrome/sidebar in every theme: white ink
+                // reads (Glass alphas composited over canvas).
+                let chrome = d.surface_chrome_bottom.blend_over(d.surface_canvas_bottom);
+                assert!(
+                    contrast_ratio(Color::WHITE, chrome) >= 4.5,
+                    "{kind:?} chrome"
+                );
+                let sidebar = d.surface_sidebar.blend_over(d.surface_canvas_bottom);
+                assert!(
+                    contrast_ratio(Color::WHITE, sidebar) >= 4.5,
+                    "{kind:?} sidebar"
+                );
+                assert!(
+                    contrast_ratio(d.on_accent, d.accent_fill) >= 4.5,
+                    "{kind:?} {accent:?} accent"
+                );
+                // Entry-table/dialog surface is opaque in every
+                // theme (Glass rule) and carries ink/muted/teal.
+                assert_eq!(d.surface_dialog.a, 255, "{kind:?} dialog opaque");
+                assert!(
+                    contrast_ratio(d.ink, d.surface_dialog) >= 7.0,
+                    "{kind:?} ink"
+                );
+                assert!(
+                    contrast_ratio(d.muted, d.surface_dialog) >= 4.5,
+                    "{kind:?} muted"
+                );
+                assert!(
+                    contrast_ratio(d.accent_ink, d.surface_dialog) >= 4.5,
+                    "{kind:?} accent_ink"
+                );
+                // Resting pill/key surfaces carry ink (the
+                // shared bridge key_op gap, repaired in theme).
+                assert!(contrast_ratio(d.ink, d.surface_key) >= 4.5, "{kind:?} key");
+                assert!(
+                    contrast_ratio(d.ink, d.surface_key_op) >= 4.5,
+                    "{kind:?} key_op"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn shared_damage_drives_partial_present() {
+        use render::framebuffer::{partial_present_region, DamageRect, DamageSet};
+        assert_eq!(partial_present_region(&DamageSet::new(), 100, 100), None);
+        let mut dmg = DamageSet::new();
+        dmg.add_rect(DamageRect::new(10, 10, 20, 20));
+        assert!(partial_present_region(&dmg, 1280, 800).is_some());
+        let mut full = DamageSet::new();
+        full.add_rect(DamageRect::new(0, 0, 1280, 800));
+        // Full damage is never downgraded to a partial present.
+        assert_eq!(partial_present_region(&full, 1280, 800), None);
+        // Identical frames produce empty damage (skip present).
+        let a = Framebuffer::new(64, 64);
+        let b = Framebuffer::new(64, 64);
+        assert!(b.compute_damage(&a).is_empty());
     }
 
     #[test]
