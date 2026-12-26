@@ -87,10 +87,10 @@ use crabby_media::{
     RecentlyPlayed, RepeatMode, ScanOptions, SortOrder, Track, VideoDecoder,
 };
 use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::chrome::{parse_render_size, DamagePresenter, PresentDecision};
 use crabby_suite_ui::{app_palette, AppPalette, Text, CRAB, NAVY};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
-use render::framebuffer::{partial_present_region, DamageSet};
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
@@ -1084,23 +1084,6 @@ fn render_dimensions_for(logical: (u32, u32), ui_scale_pct: u16) -> (u32, u32, f
         (logical.1 as f32 * scale).round() as u32,
         scale,
     )
-}
-/// Strict `CRABBY_MEDIA_RENDER_SIZE` parse: exactly
-/// `<digits>x<digits>`, no spaces/signs/leading zeros, within
-/// sane window bounds. Anything else is refused, never guessed.
-fn parse_render_size(v: &str) -> Option<(u32, u32)> {
-    let (w, h) = v.split_once('x')?;
-    let parse = |t: &str| -> Option<u32> {
-        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        if t.len() > 1 && t.starts_with('0') {
-            return None;
-        }
-        t.parse().ok()
-    };
-    let (w, h) = (parse(w)?, parse(h)?);
-    ((640..=5120).contains(&w) && (480..=2880).contains(&h)).then_some((w, h))
 }
 /// Density-scaled (was const 52.0 at 100%).
 fn title_h() -> f32 {
@@ -4941,13 +4924,6 @@ fn parse_probe_args(args: &[String]) -> Result<ProbeArgs, String> {
     Ok(parsed)
 }
 
-/// Damage-present decision: `None` = present the full frame,
-/// `Some(region)` = present only that region. Empty damage is
-/// handled by the caller (skip present entirely).
-fn present_region_for(damage: &DamageSet, pw: u32, ph: u32) -> Option<(u32, u32, u32, u32)> {
-    partial_present_region(damage, pw, ph)
-}
-
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -5110,9 +5086,9 @@ fn main() {
     };
     let (mut w, mut h) = window.size();
     let mut last_tick = Instant::now();
-    let mut fb = Framebuffer::new(w.max(1), h.max(1));
-    // Previously presented frame, for shared damage computation.
-    let mut presented = Framebuffer::new(w.max(1), h.max(1));
+    // Shared damage presenter: reused buffers hoisted above
+    // the loop, identical frames skip present.
+    let mut presenter = DamagePresenter::new(w, h);
     let mut needs_draw = true;
     loop {
         let event = window.next_event(Duration::from_millis(250));
@@ -5177,25 +5153,22 @@ fn main() {
         needs_draw = false;
         let scale = window.scale_factor();
         let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-        if fb.width() != pw.max(1) || fb.height() != ph.max(1) {
-            fb.resize(pw.max(1), ph.max(1));
-        }
-        if presented.width() != pw.max(1) || presented.height() != ph.max(1) {
-            presented.resize(pw.max(1), ph.max(1));
-        }
-        draw(&app, &text, &mut fb, w as f32, h as f32, scale);
-        // Shared damage wiring: present only the changed region,
-        // skip identical frames, full present as fallback. The
-        // drawn frame becomes the presented one; the old buffer
-        // is fully repainted by draw() next frame.
-        let damage = fb.compute_damage(&presented);
-        if !damage.is_empty() {
-            match present_region_for(&damage, pw, ph) {
-                Some(region) => window.present_region(fb.pixels(), pw, ph, region),
-                None => window.present(fb.pixels(), pw, ph),
+        draw(
+            &app,
+            &text,
+            presenter.frame(pw, ph),
+            w as f32,
+            h as f32,
+            scale,
+        );
+        let (decision, pixels) = presenter.finish(pw, ph);
+        match decision {
+            PresentDecision::Skip => {}
+            PresentDecision::Region(x, y, rw, rh) => {
+                window.present_region(pixels, pw, ph, (x, y, rw, rh))
             }
+            PresentDecision::Full => window.present(pixels, pw, ph),
         }
-        std::mem::swap(&mut fb, &mut presented);
     }
     app.save_state_now();
 }
@@ -5222,27 +5195,6 @@ mod tests {
             assert_eq!(w * 800, h * 1280, "aspect at {pct}%");
             assert!((scale - pct as f32 / 100.0).abs() < f32::EPSILON);
         }
-    }
-
-    #[test]
-    fn damage_present_region_decision() {
-        // Identical frames: empty damage, caller skips present.
-        let a = Framebuffer::new(64, 48);
-        let b = Framebuffer::new(64, 48);
-        assert!(a.compute_damage(&b).is_empty());
-        // Small change: bounded region, not full frame.
-        let mut c = Framebuffer::new(64, 48);
-        c.set_pixel(10, 12, Color::WHITE);
-        let damage = c.compute_damage(&b);
-        assert!(!damage.is_empty());
-        let region = present_region_for(&damage, 64, 48).expect("small region");
-        assert!(region.2 < 64 && region.3 < 48, "{region:?}");
-        assert!(region.0 <= 10 && region.1 <= 12);
-        // Full-frame change: fall back to full present.
-        let mut d = Framebuffer::new(64, 48);
-        d.fill(Color::WHITE);
-        let damage = d.compute_damage(&b);
-        assert!(present_region_for(&damage, 64, 48).is_none());
     }
 
     #[test]
