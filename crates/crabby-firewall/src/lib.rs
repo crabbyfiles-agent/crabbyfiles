@@ -5833,10 +5833,7 @@ pub(crate) fn cap_audit_field(text: &str) -> String {
 
 /// Current Unix time in seconds (0 before epoch / on clock failure).
 pub fn now_unix_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    foundation::time::now_unix()
 }
 
 /// Age of a snapshot in seconds; `None` when unstamped (0) or future.
