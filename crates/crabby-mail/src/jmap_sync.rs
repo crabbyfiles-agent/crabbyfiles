@@ -726,14 +726,7 @@ pub fn parse_jmap_date(text: &str) -> Option<i64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
         return None;
     }
-    // Days since epoch (civil calendar algorithm).
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
+    let days = foundation::time::days_from_civil(year, month as u32, day as u32);
     let mut unix = days * 86400 + hour * 3600 + min * 60 + sec;
     // Offset suffix: Z or +HH:MM / -HH:MM (fractional seconds
     // may precede it).
