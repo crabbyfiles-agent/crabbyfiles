@@ -364,12 +364,18 @@ fn emit_stdout(text: &str) -> Option<i32> {
 /// Bare ids without `/`/`:` or a marker prefix pass through.
 fn encode_selected_for_prefs(selected: Option<&str>) -> Option<String> {
     let selected = selected?;
+    if selected.is_empty() {
+        return None;
+    }
     let needs = selected.contains('/')
         || selected.contains(':')
         || selected.starts_with("crabby-sel2:")
         || selected.starts_with("crabby-launchd:");
     if !needs {
-        return Some(selected.to_string());
+        // Same 255-byte prefs cap as the encoded form: a bare
+        // over-long id must not be handed to the prefs writer
+        // to be silently dropped (or, worse, truncated).
+        return (selected.len() <= 255).then(|| selected.to_string());
     }
     let mut out = String::from("crabby-sel2:");
     for c in selected.chars() {
@@ -387,6 +393,11 @@ fn encode_selected_for_prefs(selected: Option<&str>) -> Option<String> {
 
 fn decode_selected_from_prefs(selected: Option<&str>) -> Option<String> {
     let selected = selected?;
+    if selected.is_empty() {
+        // An empty selection is no selection: Some("") blocked
+        // the first-row auto-select and matched no service.
+        return None;
+    }
     if let Some(rest) = selected.strip_prefix("crabby-sel2:") {
         let mut out = String::new();
         let mut chars = rest.chars();
@@ -401,7 +412,7 @@ fn decode_selected_from_prefs(selected: Option<&str>) -> Option<String> {
                 out.push(c);
             }
         }
-        return Some(out);
+        return (!out.is_empty()).then_some(out);
     }
     // Legacy marker: only the exact shapes the old encoder
     // produced from a launchd key decode; anything else is a
@@ -514,6 +525,78 @@ fn discovery_failure(source_note: &str) -> Option<&str> {
         .then_some(source_note)
 }
 
+/// Plain-text output (--once/--detail/stderr notes) carries
+/// backend-supplied strings: a description or error containing
+/// ESC/newline/bidi controls could spoof rows or drive the
+/// terminal. Replace controls/format chars, cap by chars with
+/// an honest ellipsis marker.
+fn terminal_line(s: &str, cap: usize) -> String {
+    let mut out = String::new();
+    let mut n = 0usize;
+    let mut truncated = false;
+    for c in s.chars() {
+        if n >= cap {
+            truncated = true;
+            break;
+        }
+        n += 1;
+        out.push(if c.is_control() || is_format_char(c) {
+            '\u{fffd}'
+        } else {
+            c
+        });
+    }
+    if truncated {
+        out.push('\u{2026}');
+    }
+    out
+}
+
+fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}' | '\u{feff}')
+}
+
+/// Search-box input: pasted control/bidi/format chars would
+/// make the displayed query differ from the matched query
+/// (and persist into prefs). Keep only printable text.
+fn sanitize_query_text(s: &str, room: usize) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() && !is_format_char(*c))
+        .take(room)
+        .collect()
+}
+
+/// Join a detail list for --detail, capped with the remainder
+/// named rather than silently dropped or printed unbounded.
+fn join_capped(v: &[String], cap: usize) -> String {
+    let shown: Vec<String> = v.iter().take(cap).map(|s| terminal_line(s, 256)).collect();
+    if v.len() > cap {
+        format!("{} \u{2026} (+{} more)", shown.join(", "), v.len() - cap)
+    } else {
+        shown.join(", ")
+    }
+}
+
+/// Effective first visible row: scroll may exceed the last
+/// full page after a refresh shrinks the list; draw, click
+/// and wheel must all agree on the same clamped start or a
+/// click selects a row other than the one drawn there.
+fn clamped_scroll(scroll: usize, n: usize, page: usize) -> usize {
+    scroll.min(n.saturating_sub(page.max(1)))
+}
+
+fn wheel_scroll(scroll: usize, delta_y: f32, n: usize, page: usize) -> usize {
+    if !delta_y.is_finite() {
+        return clamped_scroll(scroll, n, page);
+    }
+    let max_scroll = n.saturating_sub(page.max(1)) as i64;
+    let step = (delta_y * 3.0).round().clamp(-1e9, 1e9) as i64;
+    (clamped_scroll(scroll, n, page) as i64 + step).clamp(0, max_scroll) as usize
+}
+
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
 struct Text {
     font: Option<Font>,
@@ -540,15 +623,21 @@ impl Text {
         self.font
             .as_ref()
             .map(|f| f.measure(s, size))
-            .unwrap_or(s.len() as f32 * size * 0.55)
+            .unwrap_or(s.chars().count() as f32 * size * 0.55)
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
         let size = size * crabby_suite_ui::current_density().text();
+        if !size.is_finite() || size <= 0.0 || !x.is_finite() || !baseline.is_finite() {
+            return;
+        }
         let Some(font) = &self.font else { return };
         let k = p.scale();
+        let k = if k.is_finite() && k > 0.0 { k } else { 1.0 };
         let ds = size * k;
         let mut pen = x;
-        for ch in s.chars() {
+        // Bounded glyph work per call: callers fit() first, but
+        // a hostile un-fitted string must not rasterize forever.
+        for ch in s.chars().take(4096) {
             let key = (ch, (ds * 16.0).round() as u32);
             let mut cache = self.cache.borrow_mut();
             if cache.len() > 4096 {
@@ -594,40 +683,63 @@ impl Text {
         self.draw(p, s, cx - self.width(s, size) / 2.0, baseline, size, color);
     }
     fn fit(&self, s: &str, size: f32, max: f32) -> String {
+        // No room (or a NaN budget, whose comparisons would
+        // pass everything) shows nothing, not the full string
+        // or an ellipsis wider than the budget.
+        if !max.is_finite() || max <= 0.0 || !size.is_finite() || size <= 0.0 {
+            return String::new();
+        }
         // Linear, bounded scan: re-measuring the growing prefix per
         // char is quadratic on long dependency lists/descriptions.
         let ellipsis_w = self.width("\u{2026}", size);
         let mut out = String::new();
+        let mut widths: Vec<f32> = Vec::new();
         let mut w = 0.0f32;
         let mut truncated = false;
         for ch in s.chars().take(4096) {
             let mut buf = [0u8; 4];
             let cw = self.width(ch.encode_utf8(&mut buf), size);
-            if w + cw > max {
+            if !cw.is_finite() || w + cw > max {
                 truncated = true;
                 break;
             }
             w += cw;
+            widths.push(cw);
             out.push(ch);
         }
         if !truncated && s.chars().nth(4096).is_some() {
             truncated = true;
         }
         if truncated {
-            while w + ellipsis_w > max && out.pop().is_some() {
-                // Recompute only on the (short) visible prefix.
-                w = self.width(&out, size);
+            if ellipsis_w > max {
+                return String::new();
+            }
+            // Pop by tracked widths: recomputing width(&out)
+            // per pop is quadratic on zero-width-char strings.
+            while w + ellipsis_w > max {
+                match widths.pop() {
+                    Some(cw) => {
+                        w -= cw;
+                        out.pop();
+                    }
+                    None => break,
+                }
             }
             out.push('\u{2026}');
         }
         out
     }
     fn wrap(&self, s: &str, size: f32, max: f32, max_lines: usize) -> Vec<String> {
+        if max_lines == 0 || !max.is_finite() || max <= 0.0 || !size.is_finite() || size <= 0.0 {
+            return Vec::new();
+        }
         let mut lines: Vec<String> = Vec::new();
         let mut cur = String::new();
         let mut cur_w = 0.0f32;
         let space_w = self.width(" ", size);
-        for word in s.split_whitespace().take(1024) {
+        let mut truncated = false;
+        let mut words = s.split_whitespace();
+        for word in words.by_ref().take(1024) {
             let word_w = self.width(word, size);
             let trial_w = if cur.is_empty() {
                 word_w
@@ -640,20 +752,41 @@ impl Text {
                 }
                 cur.push_str(word);
                 cur_w = trial_w;
+            } else if lines.len() + 1 >= max_lines {
+                // No room for this word: mark truncation
+                // instead of silently dropping the tail.
+                truncated = true;
+                break;
             } else {
                 lines.push(std::mem::take(&mut cur));
                 cur = word.to_string();
                 cur_w = word_w;
-                if lines.len() == max_lines {
-                    break;
-                }
             }
+        }
+        if words.next().is_some() {
+            truncated = true;
         }
         if lines.len() < max_lines && !cur.is_empty() {
             lines.push(cur);
+        } else if !cur.is_empty() && lines.len() >= max_lines {
+            truncated = true;
         }
-        if let Some(last) = lines.last_mut() {
-            *last = self.fit(last, size, max);
+        // Every line is fitted: a single word wider than the
+        // panel previously overflowed on all but the last line.
+        for line in &mut lines {
+            *line = self.fit(line, size, max);
+        }
+        if truncated {
+            if let Some(last) = lines.last_mut() {
+                let base = last.strip_suffix('\u{2026}').unwrap_or(last).to_string();
+                *last = self.fit(&format!("{base}\u{2026}"), size, max);
+                if !last.is_empty() && !last.ends_with('\u{2026}') {
+                    // fit() ate the marker to make room; force
+                    // an honest truncation sign if any room.
+                    let room = self.fit(&base, size, max * 0.9);
+                    *last = format!("{room}\u{2026}");
+                }
+            }
         }
         lines
     }
@@ -697,6 +830,10 @@ struct App {
     /// snaps).
     hover_fades: HoverFades,
     status: String,
+    /// Severity tracked at assignment, not sniffed from
+    /// substrings at draw time (new error wordings silently
+    /// rendered as info; info containing "failed" as error).
+    status_is_error: bool,
     gate: ConfirmationGate,
     /// When the pending confirmation was armed (expiry).
     pending_since: Option<Instant>,
@@ -727,6 +864,19 @@ struct App {
     render_dialog: Option<PendingAction>,
 }
 
+fn demo_detail(id: &str) -> ServiceDetail {
+    ServiceDetail {
+        id: id.to_string(),
+        requires: vec!["demo-network".into()],
+        wants: vec!["demo-logging".into()],
+        after: vec!["demo-network".into(), "demo-filesystem".into()],
+        conflicts: vec!["demo-shutdown".into()],
+        exec_start: "/usr/lib/demo/service --foreground".into(),
+        fragment_path: format!("/usr/lib/systemd/system/{id}.service (demo)"),
+        ..Default::default()
+    }
+}
+
 impl App {
     fn new(theme: Theme, demo: bool, theme_choice: Option<ThemeChoice>) -> Self {
         let prefs = if demo { Prefs::default() } else { load_prefs() };
@@ -749,6 +899,7 @@ impl App {
             hover: Point::new(-100.0, -100.0),
             hover_fades: HoverFades::new(crabby_suite_ui::SuiteA11y::load().reduced_motion()),
             status: String::new(),
+            status_is_error: false,
             gate: ConfirmationGate::new(),
             pending_since: None,
             enter_down: false,
@@ -773,6 +924,11 @@ impl App {
         app
     }
 
+    fn set_status(&mut self, msg: String, is_error: bool) {
+        self.status = msg;
+        self.status_is_error = is_error;
+    }
+
     fn refresh(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         if self.demo {
@@ -780,7 +936,20 @@ impl App {
             sort_services(&mut self.services);
             self.backend = Backend::Systemd;
             self.source_note = "demo data (not real services)".into();
-            self.detail = None;
+            self.detail_error = None;
+            if let Some(key) = &self.selected {
+                if !self.services.iter().any(|s| &s.identity_key() == key) {
+                    self.selected = None;
+                    self.gate.cancel();
+                }
+            }
+            let n = self.visible().len();
+            self.scroll = self.scroll.min(n.saturating_sub(1));
+            // Reload the demo detail like the real path: it
+            // was dropped on every demo refresh, so the pane
+            // silently lost deps/exec until reselection.
+            self.detail = self.selected_service().map(|svc| demo_detail(&svc.id));
+            self.sync_pending_tracking();
             return;
         }
         let d = discover();
@@ -791,8 +960,15 @@ impl App {
             if !self.services.iter().any(|s| &s.identity_key() == key) {
                 self.selected = None;
                 self.detail = None;
+                self.detail_error = None;
                 self.gate.cancel();
             }
+        }
+        if self.selected.is_none() {
+            // No selection: a previous service's detail/error
+            // must not linger under the empty pane.
+            self.detail = None;
+            self.detail_error = None;
         }
         let n = self.visible().len();
         self.scroll = self.scroll.min(n.saturating_sub(1));
@@ -844,12 +1020,19 @@ impl App {
     /// Expire an armed confirmation older than CONFIRM_EXPIRY.
     /// Returns true when one was dropped.
     fn expire_pending(&mut self, now: Instant) -> bool {
-        if self.gate.pending().is_some() && pending_expired(self.pending_since, now) {
+        // Fail closed: a pending action whose arm time was
+        // lost must not stay confirmable forever.
+        if self.gate.pending().is_some()
+            && (self.pending_since.is_none() || pending_expired(self.pending_since, now))
+        {
             self.gate.cancel();
             self.sync_pending_tracking();
-            self.status = format!(
-                "Confirmation expired after {} seconds; no change was made \u{2014} request the action again",
-                CONFIRM_EXPIRY.as_secs()
+            self.set_status(
+                format!(
+                    "Confirmation expired after {} seconds; no change was made \u{2014} request the action again",
+                    CONFIRM_EXPIRY.as_secs()
+                ),
+                true,
             );
             true
         } else {
@@ -860,7 +1043,7 @@ impl App {
     fn cancel_pending(&mut self) {
         self.gate.cancel();
         self.sync_pending_tracking();
-        self.status = "Cancelled; no change was made".into();
+        self.set_status("Cancelled; no change was made".into(), false);
     }
 
     fn persist(&mut self) {
@@ -874,15 +1057,26 @@ impl App {
             selected: encode_selected_for_prefs(self.selected.as_deref()),
             locale: self.saved_locale,
         }) {
-            Ok(()) => self.persist_error_shown = false,
+            Ok(()) => self.note_persist_success(),
             Err(e) => {
                 if !self.persist_error_shown {
                     self.persist_error_shown = true;
-                    self.status = format!("Could not save preferences: {e}");
+                    self.set_status(format!("Could not save preferences: {e}"), true);
                 }
             }
         }
     }
+    fn note_persist_success(&mut self) {
+        if self.persist_error_shown {
+            self.persist_error_shown = false;
+            // A later successful save must not leave the
+            // stale failure in the status bar.
+            if self.status.starts_with("Could not save preferences") {
+                self.set_status(String::new(), false);
+            }
+        }
+    }
+
     fn ensure_derived(&self) {
         let stale = {
             let d = self.derived.borrow();
@@ -891,13 +1085,24 @@ impl App {
             })
         };
         if stale {
+            // Index by pointer offset into the same slice
+            // (filter_services returns refs into it): the old
+            // per-row position() scan was O(n^2) on a large
+            // list and unwrap_or(0) would alias row 0.
+            let base = self.services.as_ptr() as usize;
+            let stride = std::mem::size_of::<Service>();
             let visible = filter_services(&self.services, &self.query, self.filter)
                 .iter()
-                .map(|svc| {
+                .filter_map(|svc| {
+                    let off = (*svc as *const Service as usize).checked_sub(base)?;
+                    if stride == 0 || off % stride != 0 {
+                        return None;
+                    }
+                    let idx = off / stride;
                     self.services
-                        .iter()
-                        .position(|s| std::ptr::eq(s, *svc))
-                        .unwrap_or(0)
+                        .get(idx)
+                        .is_some_and(|s| std::ptr::eq(s, *svc))
+                        .then_some(idx)
                 })
                 .collect();
             *self.derived.borrow_mut() = Some(Derived {
@@ -954,6 +1159,12 @@ impl App {
     }
 
     fn select(&mut self, key: &str) {
+        if self.selected.as_deref() == Some(key) && self.detail.is_some() {
+            // Reselecting the same row (click, PageDown at the
+            // end, held Down) must not re-run the detail query
+            // or re-save prefs (fsync) on every repeat.
+            return;
+        }
         if self.selected.as_deref() != Some(key) {
             self.gate.cancel();
             self.sync_pending_tracking();
@@ -966,16 +1177,7 @@ impl App {
         let id = id.as_str();
         self.detail_error = None;
         self.detail = if self.demo {
-            Some(ServiceDetail {
-                id: id.to_string(),
-                requires: vec!["demo-network".into()],
-                wants: vec!["demo-logging".into()],
-                after: vec!["demo-network".into(), "demo-filesystem".into()],
-                conflicts: vec!["demo-shutdown".into()],
-                exec_start: "/usr/lib/demo/service --foreground".into(),
-                fragment_path: format!("/usr/lib/systemd/system/{id}.service (demo)"),
-                ..Default::default()
-            })
+            Some(demo_detail(id))
         } else {
             match self
                 .selected_service()
@@ -990,6 +1192,23 @@ impl App {
                 None => None,
             }
         };
+        if let Some(i) = self
+            .focus_action
+            .filter(|_| self.status.starts_with("Focused action:"))
+        {
+            // The focused-action status must name the service
+            // it would now act on, not the previous selection.
+            if let Some(action) = Action::ALL.get(i) {
+                self.set_status(
+                    format!(
+                        "Focused action: {} on {} (Enter to request, confirmation still required)",
+                        action.label(),
+                        id
+                    ),
+                    false,
+                );
+            }
+        }
         self.persist();
     }
 
@@ -998,17 +1217,27 @@ impl App {
         if vis.is_empty() {
             return;
         }
+        let page = page.max(1);
         let cur = self
             .selected
             .as_ref()
-            .and_then(|key| vis.iter().position(|s| &s.identity_key() == key))
-            .unwrap_or(0) as i32;
-        let next = (cur + delta).clamp(0, vis.len() as i32 - 1) as usize;
-        let key = vis[next].identity_key();
-        self.select(&key);
+            .and_then(|key| vis.iter().position(|s| &s.identity_key() == key));
+        let next = match cur {
+            Some(cur) => (cur as i64 + delta as i64).clamp(0, vis.len() as i64 - 1) as usize,
+            // Selection hidden by search/filter: Down lands on
+            // the first visible row, Up on the last, instead
+            // of treating the hidden row as index 0 and
+            // skipping the first visible service.
+            None if delta < 0 => vis.len() - 1,
+            None => 0,
+        };
+        if cur != Some(next) {
+            let key = vis[next].identity_key();
+            self.select(&key);
+        }
         if next < self.scroll {
             self.scroll = next;
-        } else if next >= self.scroll + page {
+        } else if next >= self.scroll.saturating_add(page) {
             self.scroll = next + 1 - page;
         }
     }
@@ -1017,12 +1246,14 @@ impl App {
     /// dialog. Nothing executes here.
     fn request(&mut self, action: Action) {
         if self.demo {
-            self.status =
-                "Demo data: actions are disabled and nothing was changed on this system".into();
+            self.set_status(
+                "Demo data: actions are disabled and nothing was changed on this system".into(),
+                true,
+            );
             return;
         }
         let Some(svc) = self.selected_service().cloned() else {
-            self.status = "Select a service first".into();
+            self.set_status("Select a service first".into(), true);
             return;
         };
         match self.gate.request(&svc, action) {
@@ -1031,9 +1262,9 @@ impl App {
                 // Armed by (or during) a held Enter: its auto-repeat
                 // must not confirm. Release + fresh press required.
                 self.enter_suppressed = self.enter_down;
-                self.status.clear();
+                self.set_status(String::new(), false);
             }
-            Err(e) => self.status = e,
+            Err(e) => self.set_status(e, true),
         }
     }
 
@@ -1044,16 +1275,22 @@ impl App {
         if !text.available() {
             // No font: the dialog renders without any text.
             // Confirming blind is refused.
-            self.status = "Text rendering is unavailable, so the confirmation cannot be shown; \
+            self.set_status(
+                "Text rendering is unavailable, so the confirmation cannot be shown; \
                  nothing was executed \u{2014} press Escape to cancel"
-                .into();
+                    .into(),
+                true,
+            );
             return;
         }
         if !dialog_fits(w, h) {
-            self.status = format!(
-                "Window too small to show the full confirmation (need at least {}x{}); \
-                 enlarge it or press Escape \u{2014} nothing was executed",
-                DIALOG_MIN_W as u32, DIALOG_MIN_H as u32
+            self.set_status(
+                format!(
+                    "Window too small to show the full confirmation (need at least {}x{}); \
+                     enlarge it or press Escape \u{2014} nothing was executed",
+                    DIALOG_MIN_W as u32, DIALOG_MIN_H as u32
+                ),
+                true,
             );
             return;
         }
@@ -1062,9 +1299,12 @@ impl App {
             .pending()
             .is_some_and(|p| confirm_text_fits(p, w, &|s, size| text.width(s, size)));
         if !exact {
-            self.status = "Confirmation text is too long to show exactly; \
+            self.set_status(
+                "Confirmation text is too long to show exactly; \
                  nothing was executed \u{2014} press Escape to cancel"
-                .into();
+                    .into(),
+                true,
+            );
             return;
         }
         // Bind to the current incarnation: if the selected
@@ -1072,17 +1312,27 @@ impl App {
         // gate refuses instead of acting on the new one.
         let result = match self.selected_service().cloned() {
             Some(current) => self.gate.confirm_current(self.backend, &current),
-            None => Err("Selected service is no longer present; nothing was executed".into()),
+            None => {
+                // Vanished target: disarm, do not leave a
+                // confirmable dialog for a service that is gone.
+                self.gate.cancel();
+                Err("Selected service is no longer present; nothing was executed".into())
+            }
         };
         self.sync_pending_tracking();
-        self.status = match result {
-            Ok(msg) => msg,
-            Err(e) => e,
-        };
+        let is_error = result.is_err();
+        self.set_status(
+            match result {
+                Ok(msg) => msg,
+                Err(e) => e,
+            },
+            is_error,
+        );
         self.refresh();
         if !self.demo {
             if let Some(note) = discovery_failure(&self.source_note) {
-                self.status = format!("{} (refresh degraded: {note})", self.status);
+                let msg = format!("{} (refresh degraded: {note})", self.status);
+                self.set_status(msg, true);
             }
         }
     }
@@ -1218,10 +1468,13 @@ fn layout_content(w: f32, h: f32) -> Layout {
 fn dialog_layout(w: f32, h: f32) -> (Rect, Rect, Rect) {
     let dw = dialog::CONFIRM_LG
         .width
-        .min(w - space_token(dialog::EDGE_MARGIN));
+        .min(w - space_token(dialog::EDGE_MARGIN))
+        .max(0.0);
     // Tall enough for a 3-line consequence plus undo and
-    // administrator lines above the button row.
-    let dh = dialog::CONFIRM_LG.height;
+    // administrator lines above the button row; clamped to
+    // the window so Cancel stays on-screen in a tiny window
+    // (confirming is still refused below DIALOG_MIN_*).
+    let dh = dialog::CONFIRM_LG.height.min(h.max(0.0));
     let panel = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
     let confirm = Rect::new(
         panel.right() - space_token(24.0) - 150.0,
@@ -1239,7 +1492,58 @@ fn dialog_layout(w: f32, h: f32) -> (Rect, Rect, Rect) {
 }
 
 fn page_size(l: &Layout) -> usize {
-    (((l.table.height() - header_h()) / row_h()).floor() as usize).max(1)
+    let rows = (l.table.height() - header_h()) / row_h();
+    if rows.is_finite() && rows > 0.0 {
+        (rows.floor() as usize).max(1)
+    } else {
+        1
+    }
+}
+
+/// Rects a hover/fade repaint must cover: the full table row
+/// (not just +-280px around the pointer, which left stale
+/// row-highlight ends), sidebar nav, command pill, action
+/// buttons, and the dialog buttons while armed.
+fn hover_damage_rects(w: f32, h: f32, dialog_open: bool) -> Vec<Rect> {
+    let l = layout_content(w, h);
+    let mut rects = vec![
+        l.table,
+        Rect::new(
+            l.nav[0].x(),
+            l.nav[0].y(),
+            l.nav[0].width(),
+            l.nav[5].bottom() - l.nav[0].y(),
+        ),
+        Rect::new(
+            l.accent_btn.x() - space_token(8.0),
+            16.0,
+            l.refresh_btn.right() - l.accent_btn.x() + space_token(16.0),
+            control_token(44.0),
+        ),
+        Rect::new(
+            l.action_btns[0].x(),
+            l.action_btns[0].y(),
+            l.detail.width(),
+            l.action_btns[6].bottom() - l.action_btns[0].y(),
+        ),
+    ];
+    if dialog_open {
+        let (_, cancel, confirm) = dialog_layout(w, h);
+        rects.push(cancel);
+        rects.push(confirm);
+    }
+    rects
+}
+
+fn add_hover_damage(damage: &mut DamageSet, w: f32, h: f32, dialog_open: bool) {
+    for r in hover_damage_rects(w, h, dialog_open) {
+        damage.add_rect(DamageRect::new(
+            r.x().floor() as i32,
+            r.y().floor() as i32,
+            r.width().ceil().max(0.0) as i32,
+            r.height().ceil().max(0.0) as i32,
+        ));
+    }
 }
 
 // ---------- drawing ----------
@@ -1499,15 +1803,19 @@ fn draw_clipped(
             t.text,
         );
     }
-    // Active filter summary beside search.
+    // Active filter summary beside search, fitted to the
+    // content edge so a narrow window does not paint it
+    // across the detail pane.
+    let summary = format!(
+        "{} \u{b7} {} shown",
+        app.filter.label(),
+        app.visible().len()
+    );
+    let summary_x = sr.right() + space_token(16.0);
     text.draw(
         &mut p,
-        &format!(
-            "{} \u{b7} {} shown",
-            app.filter.label(),
-            app.visible().len()
-        ),
-        sr.right() + space_token(16.0),
+        &text.fit(&summary, type_token(13.0), l.content.right() - summary_x),
+        summary_x,
         sr.center().y + 5.0,
         type_token(13.0),
         accent_ink(app),
@@ -1747,20 +2055,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, shown: u
     } else {
         app.status.clone()
     };
-    let is_error = !app.status.is_empty()
-        && [
-            "Could not",
-            "privileges",
-            "expired",
-            "too small",
-            "too long to show exactly",
-            "Could not save preferences",
-            "degraded",
-            "failed",
-            "Release Enter",
-        ]
-        .iter()
-        .any(|m| app.status.contains(m));
+    let is_error = !app.status.is_empty() && app.status_is_error;
     p.circle(
         Point::new(l.status_bar.x() + 20.0, l.status_bar.center().y),
         4.0,
@@ -1818,7 +2113,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout, c: &Counts) {
         p.circle(Point::new(r.x() + 22.0, r.y() + 22.0), 5.0, *color);
         text.draw(
             p,
-            label,
+            &text.fit(label, type_token(12.0), r.width() - space_token(44.0)),
             r.x() + space_token(36.0),
             r.y() + 27.0,
             type_token(12.0),
@@ -1835,7 +2130,11 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout, c: &Counts) {
         let num_w = text.width(&value.to_string(), type_token(30.0));
         text.draw(
             p,
-            sub,
+            &text.fit(
+                sub,
+                type_token(12.0),
+                r.right() - space_token(8.0) - (r.x() + space_token(24.0) + num_w),
+            ),
             r.x() + space_token(24.0) + num_w,
             r.y() + 62.0,
             type_token(12.0),
@@ -1903,6 +2202,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
     }
 
     let page = page_size(l);
+    let start = clamped_scroll(app.scroll, vis.len(), page);
     let rows_y = l.table.y() + header_h();
     p.push_clip(Rect::new(
         l.table.x() + 1.0,
@@ -1910,8 +2210,8 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
         l.table.width() - 2.0,
         l.table.height() - header_h() - 4.0,
     ));
-    for (i, svc) in vis.iter().skip(app.scroll).take(page).enumerate() {
-        let idx = app.scroll + i;
+    for (i, svc) in vis.iter().skip(start).take(page).enumerate() {
+        let idx = start + i;
         let r = Rect::new(
             l.table.x() + 6.0,
             rows_y + 4.0 + i as f32 * row_h(),
@@ -2004,7 +2304,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
         p.rounded_rect(track, 2.0, t.border.with_alpha(wash_alpha::TRACK));
         let thumb_h = (track.height() * page as f32 / vis.len() as f32).max(28.0);
         let max_scroll = vis.len() - page;
-        let frac = app.scroll.min(max_scroll) as f32 / max_scroll as f32;
+        let frac = start.min(max_scroll) as f32 / max_scroll as f32;
         p.rounded_rect(
             Rect::new(
                 track.x(),
@@ -2048,7 +2348,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let Some(svc) = app.selected_service() else {
         text.draw(
             p,
-            labels(app.locale).no_selection,
+            &text.fit(labels(app.locale).no_selection, type_token(16.0), inner_w),
             x,
             l.detail.y() + 36.0,
             type_token(16.0),
@@ -2056,7 +2356,11 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
         text.draw(
             p,
-            "Select a service to see its details and controls.",
+            &text.fit(
+                "Select a service to see its details and controls.",
+                type_token(13.0),
+                inner_w,
+            ),
             x,
             l.detail.y() + 60.0,
             type_token(13.0),
@@ -2173,8 +2477,10 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         }
     }
     let btn_top = l.action_btns[0].y();
-    for (label, value) in &fields {
+    let mut hidden_fields = 0usize;
+    for (idx, (label, value)) in fields.iter().enumerate() {
         if y > btn_top - 30.0 {
+            hidden_fields = fields.len() - idx;
             break;
         }
         text.draw(p, label, x, y, type_token(13.0), t.text_muted);
@@ -2190,6 +2496,30 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         y += 18.0;
     }
 
+    if hidden_fields > 0 {
+        // Fields that do not fit are named as hidden, not
+        // silently dropped (deps/exec were unreachable at
+        // common window heights with no sign they existed).
+        let ty = y.min(btn_top - 10.0);
+        if ty > l.detail.y() + 90.0 {
+            text.draw(
+                p,
+                &text.fit(
+                    &format!(
+                        "\u{2026} {hidden_fields} more detail field{} not shown (enlarge window)",
+                        if hidden_fields == 1 { "" } else { "s" }
+                    ),
+                    type_token(12.0),
+                    inner_w,
+                ),
+                x,
+                ty,
+                type_token(12.0),
+                t.text_faint,
+            );
+            y = ty + 18.0;
+        }
+    }
     if let Some(err) = &app.detail_error {
         if y < btn_top - 30.0 {
             let msg = text.fit(
@@ -2278,12 +2608,13 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         } else {
             t.text_faint
         };
-        let label_w = text.width(action.label(), type_token(14.0));
+        let label = text.fit(action.label(), type_token(14.0), r.width() - 36.0);
+        let label_w = text.width(&label, type_token(14.0));
         let start_x = r.center().x - (label_w + 24.0) / 2.0;
         action_icon(p, *action, start_x + 7.0, r.center().y, fg);
         text.draw(
             p,
-            action.label(),
+            &label,
             start_x + 24.0,
             r.center().y + 5.0,
             type_token(14.0),
@@ -2506,16 +2837,21 @@ fn click(app: &mut App, text: &Text, x: f32, y: f32, w: f32, h: f32) {
     // Action buttons are drawn last (topmost): in a small
     // window they overlap the chips/search area, and the
     // visible button must be the one that receives the click.
-    for (i, action) in Action::ALL.iter().enumerate() {
-        if l.action_btns[i].contains(pt) {
-            app.request(*action);
-            return;
+    // Buttons are only drawn with a selection; without one
+    // this area is empty detail pane and must not be an
+    // invisible click target.
+    if app.selected_service().is_some() {
+        for (i, action) in Action::ALL.iter().enumerate() {
+            if l.action_btns[i].contains(pt) {
+                app.request(*action);
+                return;
+            }
         }
     }
     if l.accent_btn.contains(pt) {
         app.accent = app.accent.next();
         app.theme = services_theme(app.theme.kind, app.accent);
-        app.status = format!("Accent: {}", app.accent.name());
+        app.set_status(format!("Accent: {}", app.accent.name()), false);
         return;
     }
     for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
@@ -2537,7 +2873,9 @@ fn click(app: &mut App, text: &Text, x: f32, y: f32, w: f32, h: f32) {
     }
     if l.refresh_btn.contains(pt) {
         app.refresh();
-        app.status = app.refresh_status();
+        let degraded = !app.demo && discovery_failure(&app.source_note).is_some();
+        let msg = app.refresh_status();
+        app.set_status(msg, degraded);
         return;
     }
     for (i, filter) in StateFilter::ALL.iter().enumerate() {
@@ -2549,16 +2887,20 @@ fn click(app: &mut App, text: &Text, x: f32, y: f32, w: f32, h: f32) {
         }
     }
     if l.table.contains(pt) && y > l.table.y() + header_h() {
-        let idx = app.scroll
-            + ((y - l.table.y() - header_h() - 4.0) / row_h())
-                .floor()
-                .max(0.0) as usize;
-        // Blank strip below the last drawn row must not select
-        // the first (invisible) row of the next page.
-        if idx >= app.scroll + page_size(&l) {
+        let page = page_size(&l);
+        let vis = app.visible();
+        // Same clamped start draw_table used, so the clicked
+        // row is the row drawn under the pointer.
+        let start = clamped_scroll(app.scroll, vis.len(), page);
+        let row = ((y - l.table.y() - header_h() - 4.0) / row_h())
+            .floor()
+            .max(0.0);
+        if !row.is_finite() || row >= page as f32 {
+            // Blank strip below the last drawn row must not
+            // select the first (invisible) row of next page.
             return;
         }
-        let vis = app.visible();
+        let idx = start + row as usize;
         if let Some(svc) = vis.get(idx) {
             let key = svc.identity_key();
             app.select(&key);
@@ -2614,7 +2956,12 @@ fn print_once(json: bool) -> i32 {
         let c = counts(&d.services);
         out.push_str(&format!(
             "Crabby Services \u{2014} {} \u{b7} {} services \u{b7} {} running \u{b7} {} stopped \u{b7} {} failed \u{b7} {} enabled\n",
-            d.source_note, c.total, c.running, c.stopped, c.failed, c.enabled
+            terminal_line(&d.source_note, 256),
+            c.total,
+            c.running,
+            c.stopped,
+            c.failed,
+            c.enabled
         ));
         out.push_str(&format!(
             "{:<36} {:<10} {:<10} {}\n",
@@ -2622,11 +2969,11 @@ fn print_once(json: bool) -> i32 {
         ));
         for s in d.services.iter().take(40) {
             out.push_str(&format!(
-                "{:<36.36} {:<10} {:<10} {:.60}\n",
-                s.id,
+                "{:<36} {:<10} {:<10} {}\n",
+                terminal_line(&s.id, 36),
                 s.state.label(),
                 s.startup.label(),
-                s.description
+                terminal_line(&s.description, 60)
             ));
         }
         if d.services.len() > 40 {
@@ -2640,8 +2987,9 @@ fn print_once(json: bool) -> i32 {
     // not a successful listing, even though the table printed.
     if let Some(note) = discovery_failure(&d.source_note) {
         eprintln!(
-            "crabby-services: discovery failed or degraded: {note}; \
+            "crabby-services: discovery failed or degraded: {}; \
              {} above may be empty or incomplete",
+            terminal_line(note, 256),
             if json { "JSON" } else { "table" }
         );
         return 1;
@@ -2800,8 +3148,9 @@ fn main() {
         }
         if let Some(note) = discovery_failure(&d.source_note) {
             eprintln!(
-                "crabby-services: discovery failed or degraded: {note}; \
-                 CSV above may be empty or incomplete"
+                "crabby-services: discovery failed or degraded: {}; \
+                 CSV above may be empty or incomplete",
+                terminal_line(note, 256)
             );
             std::process::exit(1);
         }
@@ -2833,31 +3182,32 @@ fn main() {
             Ok(det) => {
                 let out = format!(
                     "{} \u{2014} {}\nstate {}/{} startup {} exec {}\nrequires: {}\nwants: {}\nafter: {}\nbefore: {}\nconflicts: {}\n",
-                    det.id,
-                    det.description,
-                    det.active_state,
-                    det.sub_state,
-                    det.unit_file_state,
-                    det.exec_start,
-                    det.requires.join(", "),
-                    det.wants.join(", "),
-                    det.after.join(", "),
-                    det.before.join(", "),
-                    det.conflicts.join(", ")
+                    terminal_line(&det.id, 256),
+                    terminal_line(&det.description, 512),
+                    terminal_line(&det.active_state, 64),
+                    terminal_line(&det.sub_state, 64),
+                    terminal_line(&det.unit_file_state, 64),
+                    terminal_line(&det.exec_start, 1024),
+                    join_capped(&det.requires, 64),
+                    join_capped(&det.wants, 64),
+                    join_capped(&det.after, 64),
+                    join_capped(&det.before, 64),
+                    join_capped(&det.conflicts, 64)
                 );
                 if let Some(code) = emit_stdout(&out) {
                     std::process::exit(code);
                 }
                 if let Some(note) = degraded {
                     eprintln!(
-                        "crabby-services: discovery degraded: {note}; detail above may be incomplete"
+                        "crabby-services: discovery degraded: {}; detail above may be incomplete",
+                        terminal_line(note, 256)
                     );
                     std::process::exit(1);
                 }
                 std::process::exit(0);
             }
             Err(e) => {
-                eprintln!("crabby-services: {e}");
+                eprintln!("crabby-services: {}", terminal_line(&e, 512));
                 std::process::exit(1);
             }
         }
@@ -2953,7 +3303,6 @@ fn main() {
     let mut pending = PendingRedraw::default();
     pending.request_full();
     let mut hover_last_tick = Instant::now();
-    let mut hover_prev = app.hover;
     loop {
         if app.expire_pending(Instant::now()) {
             app.swallow_next_input = true;
@@ -2969,14 +3318,15 @@ fn main() {
         let hover_dt = hover_now.duration_since(hover_last_tick).as_secs_f32();
         hover_last_tick = hover_now;
         if app.hover_fades.tick(hover_dt) {
-            for pt in [hover_prev, app.hover] {
-                damage.add_rect(DamageRect::new(
-                    (pt.x - 280.0) as i32,
-                    (pt.y - 48.0) as i32,
-                    560,
-                    96,
-                ));
-            }
+            // Cover every fading element, not just the last
+            // two pointer points: a fast A->B->C move left
+            // A's fade stuck at a stale alpha.
+            add_hover_damage(
+                &mut damage,
+                w as f32,
+                h as f32,
+                app.gate.pending().is_some(),
+            );
             pending.invalidate_region();
         }
         let mut wait = pacer
@@ -2995,20 +3345,16 @@ fn main() {
                 pending.request_full();
             }
             Some(Event::MouseMove { x, y, .. }) => {
-                let old = app.hover;
-                hover_prev = old;
                 app.hover = Point::new(x as f32, y as f32);
-                if app.gate.pending().is_none() {
-                    for pt in [old, app.hover] {
-                        damage.add_rect(DamageRect::new(
-                            (pt.x - 280.0) as i32,
-                            (pt.y - 48.0) as i32,
-                            560,
-                            96,
-                        ));
-                    }
-                    pending.invalidate_region();
-                }
+                // Also while the dialog is armed: its Cancel
+                // hover fill otherwise never repainted.
+                add_hover_damage(
+                    &mut damage,
+                    w as f32,
+                    h as f32,
+                    app.gate.pending().is_some(),
+                );
+                pending.invalidate_region();
             }
             Some(Event::MouseDown {
                 x,
@@ -3029,9 +3375,7 @@ fn main() {
                 } else if !app.expire_pending(Instant::now()) && app.gate.pending().is_none() {
                     let page = page_size(&layout_content(w as f32, h as f32));
                     let n = app.visible().len();
-                    let max_scroll = n.saturating_sub(page);
-                    let step = (delta_y * 3.0).round() as i32;
-                    app.scroll = (app.scroll as i32 + step).clamp(0, max_scroll as i32) as usize;
+                    app.scroll = wheel_scroll(app.scroll, delta_y, n, page);
                     pending.request_full();
                 }
             }
@@ -3040,11 +3384,16 @@ fn main() {
                     app.swallow_next_input = false;
                 } else if !app.expire_pending(Instant::now()) && app.gate.pending().is_none() {
                     // Cap before appending: a huge text event
-                    // must not allocate into the query whole.
+                    // must not allocate into the query whole;
+                    // control/format chars are dropped so the
+                    // shown query is the matched query.
                     let room = 200usize.saturating_sub(app.query.chars().count());
-                    app.query.extend(s.chars().take(room));
-                    app.scroll = 0;
-                    app.persist();
+                    let added = sanitize_query_text(&s, room);
+                    if !added.is_empty() {
+                        app.query.push_str(&added);
+                        app.scroll = 0;
+                        app.persist();
+                    }
                     pending.request_full();
                 }
             }
@@ -3055,6 +3404,10 @@ fn main() {
             }) => {
                 app.enter_down = false;
                 app.enter_suppressed = false;
+                // A release is not an activating input aimed
+                // at the expired dialog; the next press is a
+                // fresh, deliberate one.
+                app.swallow_next_input = false;
             }
             Some(Event::Key {
                 key,
@@ -3076,7 +3429,10 @@ fn main() {
                 } else if app.gate.pending().is_some() {
                     match key {
                         Key::Enter if app.enter_suppressed => {
-                            app.status = "Release Enter, then press it again to confirm".into();
+                            app.set_status(
+                                "Release Enter, then press it again to confirm".into(),
+                                true,
+                            );
                         }
                         Key::Enter => app.confirm(&text, w as f32, h as f32),
                         Key::Escape => app.cancel_pending(),
@@ -3089,6 +3445,7 @@ fn main() {
                             app.query.clear();
                             app.filter = StateFilter::All;
                             app.scroll = 0;
+                            app.focus_action = None;
                             app.persist();
                         }
                         Key::Backspace => {
@@ -3107,23 +3464,43 @@ fn main() {
                                 Some(i) => (i + 1) % n,
                             });
                             if let Some(i) = app.focus_action {
-                                app.status = format!("Focused action: {} (Enter to request, confirmation still required)", Action::ALL[i].label());
+                                let target = app
+                                    .selected_service()
+                                    .map(|svc| svc.id.clone())
+                                    .unwrap_or_else(|| "no service".into());
+                                app.set_status(
+                                    format!(
+                                        "Focused action: {} on {} (Enter to request, confirmation still required)",
+                                        Action::ALL[i].label(),
+                                        target
+                                    ),
+                                    false,
+                                );
                             }
                         }
                         Key::Enter | Key::Space => {
                             if key == Key::Enter && app.enter_suppressed {
-                                app.status = "Release Enter, then press it again to request".into();
+                                app.set_status(
+                                    "Release Enter, then press it again to request".into(),
+                                    true,
+                                );
                             } else if let Some(i) = app.focus_action {
                                 app.request(Action::ALL[i]);
                             }
                         }
                         Key::F(5) => {
                             app.refresh();
-                            app.status = app.refresh_status();
+                            let degraded =
+                                !app.demo && discovery_failure(&app.source_note).is_some();
+                            let msg = app.refresh_status();
+                            app.set_status(msg, degraded);
                         }
                         Key::Char('r') if modifiers.primary() => {
                             app.refresh();
-                            app.status = app.refresh_status();
+                            let degraded =
+                                !app.demo && discovery_failure(&app.source_note).is_some();
+                            let msg = app.refresh_status();
+                            app.set_status(msg, degraded);
                         }
                         _ => {}
                     }
@@ -3909,5 +4286,201 @@ mod control_token_tests {
                 nominal * 2.0
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod services_audit_tests {
+    use super::*;
+
+    fn text() -> Text {
+        Text {
+            font: None,
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    #[test]
+    fn fit_and_wrap_fail_closed_and_mark_truncation() {
+        let t = text();
+        assert_eq!(t.fit("hello", 10.0, f32::NAN), "");
+        assert_eq!(t.fit("hello", 10.0, -5.0), "");
+        assert_eq!(t.fit("hello", 10.0, 1.0), "");
+        assert!(t.wrap("one two", 10.0, 40.0, 0).is_empty());
+        assert!(t.wrap("one two", 10.0, f32::NAN, 2).is_empty());
+        // Dropped tail is marked, not silent.
+        let lines = t.wrap("one two three four", 10.0, 40.0, 2);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].ends_with('\u{2026}'), "{lines:?}");
+        // A word wider than the panel is fitted on every line.
+        let lines = t.wrap("abcdefghij kl", 10.0, 30.0, 3);
+        assert!(lines.iter().all(|l| t.width(l, 10.0) <= 30.0), "{lines:?}");
+        assert!(lines[0].ends_with('\u{2026}'), "{lines:?}");
+        // Exact fit gains no spurious ellipsis.
+        assert_eq!(
+            t.wrap("one two", 10.0, 40.0, 1),
+            vec!["one two".to_string()]
+        );
+    }
+
+    #[test]
+    fn terminal_and_query_sanitizers_strip_controls() {
+        let out = terminal_line("a\u{1b}[31m\nb\u{202e}c", 100);
+        assert!(!out.contains('\u{1b}') && !out.contains('\n') && !out.contains('\u{202e}'));
+        assert_eq!(terminal_line("abcdef", 3), "abc\u{2026}");
+        assert_eq!(sanitize_query_text("a\nb\u{200b}c", 10), "abc");
+        assert_eq!(sanitize_query_text("abc", 1), "a");
+        let joined = join_capped(&["a\nb".into(), "c".into(), "d".into()], 2);
+        assert!(
+            joined.contains("+1 more") && !joined.contains('\n'),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn selected_encoding_empty_and_overlong_refused() {
+        assert_eq!(encode_selected_for_prefs(Some("")), None);
+        assert_eq!(encode_selected_for_prefs(Some(&"a".repeat(300))), None);
+        assert_eq!(decode_selected_from_prefs(Some("")), None);
+        assert_eq!(decode_selected_from_prefs(Some("crabby-sel2:")), None);
+    }
+
+    #[test]
+    fn scroll_clamp_and_wheel_hostile_delta() {
+        assert_eq!(clamped_scroll(99, 10, 3), 7);
+        assert_eq!(clamped_scroll(2, 10, 3), 2);
+        assert_eq!(clamped_scroll(5, 0, 3), 0);
+        assert_eq!(wheel_scroll(99, f32::NAN, 10, 3), 7);
+        assert_eq!(wheel_scroll(0, f32::INFINITY, 10, 3), 0);
+        assert_eq!(wheel_scroll(0, 1e9, 10, 3), 7);
+        assert_eq!(wheel_scroll(7, -1e9, 10, 3), 0);
+    }
+
+    #[test]
+    fn demo_refresh_keeps_detail_and_clears_stale_error() {
+        let mut app = App::new(theme_from(ThemeChoice::Dark), true, None);
+        assert!(app.detail.is_some());
+        app.detail_error = Some("stale".into());
+        app.refresh();
+        assert!(app.detail.is_some(), "demo detail dropped on refresh");
+        assert!(app.detail_error.is_none());
+        app.selected = None;
+        app.detail_error = Some("stale".into());
+        app.refresh();
+        assert!(app.detail.is_none() && app.detail_error.is_none());
+    }
+
+    #[test]
+    fn invisible_action_buttons_are_not_click_targets() {
+        let mut app = App::new(theme_from(ThemeChoice::Dark), true, None);
+        app.selected = None;
+        app.detail = None;
+        app.set_status("keep".into(), false);
+        let l = layout_content(1100.0, 720.0);
+        let c = l.action_btns[0].center();
+        click(&mut app, &text(), c.x, c.y, 1100.0, 720.0);
+        assert_eq!(app.status, "keep");
+        assert!(app.gate.pending().is_none());
+        // With a selection the same button is live (demo refusal).
+        let mut app = App::new(theme_from(ThemeChoice::Dark), true, None);
+        click(&mut app, &text(), c.x, c.y, 1100.0, 720.0);
+        assert!(app.status.contains("Demo data") && app.status_is_error);
+    }
+
+    #[test]
+    fn move_selection_from_hidden_selection_lands_on_edge_row() {
+        let mut app = App::new(theme_from(ThemeChoice::Dark), true, None);
+        app.filter = StateFilter::Running;
+        let first = app.visible().first().unwrap().identity_key();
+        let last = app.visible().last().unwrap().identity_key();
+        let hidden = app
+            .services
+            .iter()
+            .find(|s| s.state == ServiceState::Failed)
+            .unwrap()
+            .identity_key();
+        app.selected = Some(hidden.clone());
+        app.move_selection(1, 10);
+        assert_eq!(app.selected.as_deref(), Some(first.as_str()));
+        app.selected = Some(hidden);
+        app.move_selection(-1, 10);
+        assert_eq!(app.selected.as_deref(), Some(last.as_str()));
+    }
+
+    #[test]
+    fn reselect_same_row_is_noop() {
+        let mut app = App::new(theme_from(ThemeChoice::Dark), true, None);
+        let key = app.selected.clone().unwrap();
+        app.detail = Some(demo_detail("sentinel"));
+        app.set_status("keep".into(), false);
+        app.select(&key);
+        assert_eq!(app.detail.as_ref().unwrap().id, "sentinel");
+        assert_eq!(app.status, "keep");
+    }
+
+    #[test]
+    fn pending_without_arm_time_expires_closed() {
+        let mut app = App::new(theme_from(ThemeChoice::Dark), true, None);
+        let key = app
+            .services
+            .iter()
+            .find(|s| s.state.is_running())
+            .unwrap()
+            .identity_key();
+        app.select(&key);
+        app.demo = false;
+        for svc in &mut app.services {
+            svc.load_state = "loaded".into();
+        }
+        app.request(Action::Stop);
+        assert!(app.gate.pending().is_some());
+        app.pending_since = None;
+        assert!(app.expire_pending(Instant::now()));
+        assert!(app.gate.pending().is_none() && app.status_is_error);
+    }
+
+    #[test]
+    fn status_severity_tracked_and_persist_recovery_clears() {
+        let mut app = App::new(theme_from(ThemeChoice::Dark), true, None);
+        app.set_status("0 failed services".into(), false);
+        assert!(!app.status_is_error);
+        app.persist_error_shown = true;
+        app.set_status("Could not save preferences: boom".into(), true);
+        app.note_persist_success();
+        assert!(app.status.is_empty() && !app.status_is_error);
+        assert!(!app.persist_error_shown);
+    }
+
+    #[test]
+    fn hover_damage_covers_table_and_dialog_buttons() {
+        let rects = hover_damage_rects(1100.0, 720.0, true);
+        let l = layout_content(1100.0, 720.0);
+        assert!(rects.iter().any(|r| r.width() >= l.table.width()));
+        let (_, cancel, confirm) = dialog_layout(1100.0, 720.0);
+        for btn in [cancel, confirm] {
+            assert!(
+                rects.iter().any(|r| r.x() == btn.x()
+                    && r.y() == btn.y()
+                    && r.width() == btn.width()
+                    && r.height() == btn.height()),
+                "dialog button not in hover damage"
+            );
+        }
+        let (panel, cancel, _) = dialog_layout(320.0, 240.0);
+        assert!(panel.width() >= 0.0 && panel.bottom() <= 240.0);
+        assert!(cancel.bottom() <= 240.0);
+    }
+
+    #[test]
+    fn derived_visible_indices_match_filter() {
+        let mut app = App::new(theme_from(ThemeChoice::Dark), true, None);
+        app.query = "demo".into();
+        let got: Vec<String> = app.visible().iter().map(|s| s.id.clone()).collect();
+        let want: Vec<String> = filter_services(&app.services, "demo", StateFilter::All)
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+        assert_eq!(got, want);
+        assert!(!got.is_empty());
     }
 }
