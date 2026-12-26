@@ -45,6 +45,7 @@ use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y, Text, CRAB};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
+use render::framebuffer::{partial_present_region, DamageSet};
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
@@ -16189,6 +16190,12 @@ fn run_cli(args: &[String]) -> Option<i32> {
     }
 }
 
+/// Damage-present decision: `None` = full present,
+/// `Some(region)` = present only that region.
+fn present_region_for(damage: &DamageSet, pw: u32, ph: u32) -> Option<(u32, u32, u32, u32)> {
+    partial_present_region(damage, pw, ph)
+}
+
 fn main() {
     // Non-UTF8 argv is a usage error, never a panic.
     let mut args: Vec<String> = Vec::new();
@@ -16649,6 +16656,10 @@ fn main() {
         None
     };
     let mut last = Instant::now();
+    // Reused frame buffers (previously allocated per frame); `presented`
+    // holds the previously presented frame for damage comparison.
+    let mut fb = Framebuffer::new(w.max(1), h.max(1));
+    let mut presented = Framebuffer::new(w.max(1), h.max(1));
     loop {
         let mut dirty = true;
         match window.next_event(Duration::from_millis(50)) {
@@ -16728,9 +16739,21 @@ fn main() {
         if dirty {
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+            if fb.width() != pw.max(1) || fb.height() != ph.max(1) {
+                fb.resize(pw.max(1), ph.max(1));
+            }
+            if presented.width() != pw.max(1) || presented.height() != ph.max(1) {
+                presented.resize(pw.max(1), ph.max(1));
+            }
             draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
-            window.present(fb.pixels(), pw, ph);
+            let damage = fb.compute_damage(&presented);
+            if !damage.is_empty() {
+                match present_region_for(&damage, pw, ph) {
+                    Some(region) => window.present_region(fb.pixels(), pw, ph, region),
+                    None => window.present(fb.pixels(), pw, ph),
+                }
+            }
+            std::mem::swap(&mut fb, &mut presented);
         }
     }
 }
@@ -16738,6 +16761,20 @@ fn main() {
 #[cfg(test)]
 mod gui_wiring_tests {
     use super::*;
+
+    #[test]
+    fn damage_present_region_decision() {
+        let a = Framebuffer::new(64, 48);
+        let b = Framebuffer::new(64, 48);
+        assert!(a.compute_damage(&b).is_empty());
+        let mut c = Framebuffer::new(64, 48);
+        c.set_pixel(10, 12, Color::WHITE);
+        let region = present_region_for(&c.compute_damage(&b), 64, 48).expect("small");
+        assert!(region.2 < 64 && region.3 < 48, "{region:?}");
+        let mut d = Framebuffer::new(64, 48);
+        d.fill(Color::WHITE);
+        assert!(present_region_for(&d.compute_damage(&b), 64, 48).is_none());
+    }
 
     #[test]
     fn channel_lines_assess_switch_and_refuse_unverified_rollback() {
