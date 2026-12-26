@@ -29,7 +29,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    elevation, hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, wash_alpha,
+    HoverFades,
 };
 
 use std::time::{Duration, Instant};
@@ -2219,7 +2220,12 @@ fn draw_clipped(
         } else {
             p.fill_rect(sidebar, pal.sidebar);
         }
-        chrome::crab_mark(&mut p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
+        chrome::crab_mark(
+            &mut p,
+            Point::new(34.0, 36.0),
+            icon_token(9.0),
+            accent_fill(app),
+        );
         text.draw_bold(&mut p, "Crabby Login", 56.0, 42.0, 17.0, Color::WHITE);
         text.draw(
             &mut p,
@@ -2471,7 +2477,7 @@ fn draw_state_overlay(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, p
     chrome::crab_mark(
         p,
         Point::new(card.x() + 40.0, card.y() + 44.0),
-        9.0,
+        icon_token(9.0),
         pal.accent,
     );
     text.draw_bold(p, title, card.x() + 66.0, card.y() + 50.0, 18.0, pal.ink);
@@ -3473,7 +3479,12 @@ fn dialog_button(
 fn draw_signed_in_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
     let dw = 560.0f32.min((w - 48.0).max(200.0));
     let r = opaque_dialog(p, w, h, dw, 300.0, pal);
-    chrome::crab_mark(p, Point::new(r.x() + 52.0, r.y() + 58.0), 9.0, pal.accent);
+    chrome::crab_mark(
+        p,
+        Point::new(r.x() + 52.0, r.y() + 58.0),
+        icon_token(9.0),
+        pal.accent,
+    );
     text.draw_bold(
         p,
         "Preview only: does not log you in",
@@ -5509,5 +5520,30 @@ mod elevation_token_tests {
             assert_eq!(level.blur, blur);
             assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
         }
+    }
+}
+
+#[cfg(test)]
+mod icon_token_tests {
+    #[test]
+    fn icon_token_preserves_nominal_sizes_and_scales() {
+        // Shared icon.* tokens pin the exact nominal sizes
+        // this app drew before adoption; pixel-identical at
+        // default density, icon slider scales token+offset.
+        let at = |icon_scale_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                icon_scale_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [9.0] {
+            assert_eq!(crabby_suite_ui::icon_token_with(at(100), nominal), nominal);
+            assert_eq!(
+                crabby_suite_ui::icon_token_with(at(200), nominal),
+                nominal * 2.0
+            );
+        }
+        assert_eq!(crabby_suite_ui::icon_token_with(at(100), f32::NAN), 0.0);
     }
 }
