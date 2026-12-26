@@ -24,7 +24,7 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, wash_alpha,
+    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke, wash_alpha,
     HoverFades,
 };
 
@@ -1254,7 +1254,7 @@ fn draw_clipped(
                 p.rounded_rect(r, radius_token(18.0), app_pal.teal_soft);
             } else {
                 p.rounded_rect(r, radius_token(18.0), app_pal.content.with_alpha(255));
-                p.border(r, radius_token(18.0), 1.0, app_pal.line);
+                p.border(r, radius_token(18.0), stroke::HAIRLINE, app_pal.line);
             }
             text.draw_center(
                 &mut p,
@@ -1449,9 +1449,9 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         44.0,
     );
     p.rounded_rect(pill_r, radius_token(22.0), app_pal.content.with_alpha(255));
-    p.border(pill_r, radius_token(22.0), 1.0, app_pal.line);
+    p.border(pill_r, radius_token(22.0), stroke::HAIRLINE, app_pal.line);
     p.circle(l.accent_btn.center(), 10.0, accent_fill(app));
-    p.circle_border(l.accent_btn.center(), 10.0, 1.5, app_pal.line);
+    p.circle_border(l.accent_btn.center(), 10.0, stroke::RING, app_pal.line);
     app.hits.push(l.accent_btn, "accent");
     for (i, name) in ["Light", "Dark", "Glass"].into_iter().enumerate() {
         let r = l.theme_btns[i];
@@ -1507,7 +1507,12 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         radius_token(18.0),
         app_pal.content.with_alpha(255),
     );
-    p.border(l.status_bar, radius_token(18.0), 1.0, app_pal.line);
+    p.border(
+        l.status_bar,
+        radius_token(18.0),
+        stroke::HAIRLINE,
+        app_pal.line,
+    );
     p.circle(
         Point::new(l.status_bar.x() + 20.0, l.status_bar.center().y),
         4.0,
@@ -1550,7 +1555,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let cx = l.content_x + l.content_w / 2.0;
     let card = Rect::new(cx - 300.0, l.content_y + 120.0, 600.0, 220.0);
     p.rounded_rect(card, radius_token(18.0), app_pal.content.with_alpha(255));
-    p.border(card, radius_token(18.0), 1.0, app_pal.line);
+    p.border(card, radius_token(18.0), stroke::HAIRLINE, app_pal.line);
     chrome::crab_mark(
         p,
         Point::new(card.center().x, card.y() + 52.0),
@@ -1627,7 +1632,7 @@ fn toggle(
         if on { pal.accent } else { pal.chip },
     );
     if !on {
-        p.border(r, radius_token(12.0), 1.0, pal.border);
+        p.border(r, radius_token(12.0), stroke::HAIRLINE, pal.border);
     }
     let knob_x = if on { r.x() + 34.0 } else { r.x() + 12.0 };
     p.circle(Point::new(knob_x, y + 12.0), 9.0, Color::WHITE);
@@ -1877,7 +1882,7 @@ fn draw_inbox(
         // Drawn bell: dome, clapper, slash-free (empty, not muted).
         let c = Point::new(lx + lw / 2.0, y + 62.0);
         p.circle(c, 26.0, pal.chip);
-        p.circle_border(c, 26.0, 1.5, pal.border);
+        p.circle_border(c, 26.0, stroke::RING, pal.border);
         p.rounded_rect(
             Rect::new(c.x - 11.0, c.y - 14.0, 22.0, 24.0),
             radius_token(10.0),
@@ -1981,26 +1986,26 @@ fn draw_inbox(
                     p.line(
                         Point::new(c.x - 3.0, c.y - 5.0),
                         Point::new(c.x + 4.0, c.y),
-                        1.8,
+                        stroke::EMPHASIS,
                         ink,
                     );
                     p.line(
                         Point::new(c.x + 4.0, c.y),
                         Point::new(c.x - 3.0, c.y + 5.0),
-                        1.8,
+                        stroke::EMPHASIS,
                         ink,
                     );
                 } else {
                     p.line(
                         Point::new(c.x - 5.0, c.y - 3.0),
                         Point::new(c.x, c.y + 4.0),
-                        1.8,
+                        stroke::EMPHASIS,
                         ink,
                     );
                     p.line(
                         Point::new(c.x, c.y + 4.0),
                         Point::new(c.x + 5.0, c.y - 3.0),
-                        1.8,
+                        stroke::EMPHASIS,
                         ink,
                     );
                 }
@@ -2058,7 +2063,7 @@ fn draw_inbox(
             let pill = Rect::new(lx + 18.0, cy - 4.0, pill_w, 22.0);
             if pill.y() < y + h {
                 p.rounded_rect(pill, radius_token(11.0), pal.chip);
-                p.border(pill, radius_token(11.0), 1.0, pal.border);
+                p.border(pill, radius_token(11.0), stroke::HAIRLINE, pal.border);
                 text.draw_center(
                     p,
                     &label,
@@ -2115,7 +2120,7 @@ fn draw_notification_card(
         // Teal-soft selected wash + accent edge (shared tokens).
         p.rounded_rect(r, radius_token(10.0), pal.selected);
         p.rounded_rect(Rect::new(x, y + 10.0, 3.0, h - 20.0), 1.5, pal.accent);
-        p.border(r, radius_token(10.0), 1.8, pal.accent);
+        p.border(r, radius_token(10.0), stroke::EMPHASIS, pal.accent);
     }
     // Urgency stripe.
     p.rounded_rect(
@@ -2470,7 +2475,7 @@ fn draw_apps(
                     if *on { pal.accent } else { pal.chip },
                 );
                 if !on {
-                    p.border(sr, radius_token(12.0), 1.0, pal.border);
+                    p.border(sr, radius_token(12.0), stroke::HAIRLINE, pal.border);
                 }
                 let knob_x = if *on { sr.x() + 34.0 } else { sr.x() + 12.0 };
                 p.circle(Point::new(knob_x, cy + 31.0), 9.0, Color::WHITE);
@@ -2534,7 +2539,12 @@ fn draw_platform(
             radius_token(12.0),
             pal.warn.with_alpha(wash_alpha::WARN_CHIP),
         );
-        p.border(chip, radius_token(12.0), 1.0, pal.warn.with_alpha(150));
+        p.border(
+            chip,
+            radius_token(12.0),
+            stroke::HAIRLINE,
+            pal.warn.with_alpha(150),
+        );
         text.draw_center(
             p,
             label,
@@ -2603,7 +2613,7 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
     // Opaque navy sidebar token in every theme.
     let app_pal = app_palette(app.kind);
     p.rounded_rect(r, radius_token(14.0), app_pal.sidebar.with_alpha(255));
-    p.border(r, radius_token(14.0), 1.4, app_pal.accent);
+    p.border(r, radius_token(14.0), stroke::SOFT, app_pal.accent);
     avatar(
         text,
         p,
@@ -2631,13 +2641,13 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
     p.line(
         Point::new(cx - 5.0, cy - 5.0),
         Point::new(cx + 5.0, cy + 5.0),
-        2.0,
+        stroke::FOCUS,
         Color::WHITE.with_alpha(200),
     );
     p.line(
         Point::new(cx + 5.0, cy - 5.0),
         Point::new(cx - 5.0, cy + 5.0),
-        2.0,
+        stroke::FOCUS,
         Color::WHITE.with_alpha(200),
     );
     app.hits
@@ -2738,7 +2748,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                 radius_token(16.0),
                 app_palette(app.kind).content.with_alpha(255),
             );
-            p.border(r, radius_token(16.0), 1.0, pal.border);
+            p.border(r, radius_token(16.0), stroke::HAIRLINE, pal.border);
             avatar(
                 text,
                 p,
@@ -2987,7 +2997,7 @@ fn confirm_dialog(
         radius_token(16.0),
         app_palette(app.kind).content.with_alpha(255),
     );
-    p.border(r, radius_token(16.0), 1.0, pal.border);
+    p.border(r, radius_token(16.0), stroke::HAIRLINE, pal.border);
     chrome::crab_mark(
         p,
         Point::new(x + 36.0, y + 40.0),
@@ -5780,5 +5790,22 @@ mod icon_token_tests {
             );
         }
         assert_eq!(crabby_suite_ui::icon_token_with(at(100), f32::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod stroke_token_tests {
+    use super::stroke;
+
+    #[test]
+    fn stroke_width_levels_pinned() {
+        // Shared stroke.width.* levels pin the exact nominal
+        // widths this app drew before adoption; the painter
+        // applies UI scale downstream.
+        assert_eq!(stroke::HAIRLINE, 1.0);
+        assert_eq!(stroke::SOFT, 1.4);
+        assert_eq!(stroke::RING, 1.5);
+        assert_eq!(stroke::EMPHASIS, 1.8);
+        assert_eq!(stroke::FOCUS, 2.0);
     }
 }

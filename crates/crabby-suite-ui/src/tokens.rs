@@ -1,5 +1,6 @@
 //! Shared token-plus-offset helpers for spacing, type and
-//! icon size, plus the `elevation.*` shadow scale.
+//! icon size, plus the `elevation.*` shadow scale and the
+//! `stroke.width.*` stroke scale.
 //!
 //! This is the single owner of the `space_token` /
 //! `type_token` pair that the system apps (devmgr, diskmgr,
@@ -158,6 +159,62 @@ pub mod wash_alpha {
     pub const LOCKED: u8 = 140;
     /// Hover row panel wash (firewall).
     pub const PANEL_HOVER: u8 = 160;
+}
+
+/// `stroke.width.*` scale: the exact border / line /
+/// circle-ring stroke widths the system apps already drew,
+/// named by role so a future reconciliation has one place
+/// to land. Colour stays at call sites; only the width is
+/// tokenised here. Values are nominal: `Painter::border` /
+/// `line` / `circle_border` already multiply the width by
+/// the UI scale, so scaling here would double-apply —
+/// exactly like [`elevation`]. Pixel-identical at every
+/// density. Proportional widths derived from a glyph size
+/// (e.g. `s * 0.16`) stay literal at call sites — they are
+/// geometry, not stroke tokens. Near-duplicate levels are
+/// preserved exactly rather than reconciled.
+pub mod stroke {
+    /// Hairline border / divider stroke (resting surfaces).
+    pub const HAIRLINE: f32 = 1.0;
+    /// Fine ring / glyph detail stroke.
+    pub const FINE: f32 = 1.2;
+    /// Soft ring / decorative arc stroke.
+    pub const SOFT: f32 = 1.4;
+    /// Accent-button ring / resting ring stroke.
+    pub const RING: f32 = 1.5;
+    /// Glyph stroke (category/section icons).
+    pub const GLYPH: f32 = 1.6;
+    /// Emphasis stroke (selected border, icon outline).
+    pub const EMPHASIS: f32 = 1.8;
+    /// Focus / strong glyph stroke.
+    pub const FOCUS: f32 = 2.0;
+    /// Bold glyph stroke (check marks, icon detail).
+    pub const GLYPH_BOLD: f32 = 2.2;
+    /// Heavy check / glyph stroke.
+    pub const CHECK: f32 = 2.4;
+    /// Strong selected-row border stroke.
+    pub const STRONG: f32 = 2.5;
+    /// Heaviest glyph stroke (magnifier, shield detail).
+    pub const GLYPH_HEAVY: f32 = 2.6;
+    /// Magnifier handle stroke (search glyph).
+    pub const HANDLE: f32 = 2.8;
+    /// Display glyph stroke (power/arrow marks).
+    pub const DISPLAY: f32 = 3.0;
+    /// Bold display glyph stroke (power stem).
+    pub const DISPLAY_BOLD: f32 = 4.0;
+    /// Score-arc stroke (security gauge segments).
+    pub const ARC: f32 = 9.0;
+}
+
+/// `stroke.width.*` helper for an off-scale stroke: name a
+/// nominal width, preserving it exactly (the painter
+/// applies UI scale downstream). Non-finite or negative
+/// widths fail closed to a zero-width (invisible) stroke.
+pub fn stroke_token(nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal < 0.0 {
+        return 0.0;
+    }
+    nominal
 }
 
 /// `space.*` token-plus-offset helper: resolve a nominal
@@ -454,6 +511,34 @@ mod tests {
         assert_eq!(wash_alpha::SURFACE, 120);
         assert_eq!(wash_alpha::LOCKED, 140);
         assert_eq!(wash_alpha::PANEL_HOVER, 160);
+    }
+
+    #[test]
+    fn stroke_width_scale_pinned() {
+        // Levels pin the exact widths the apps already drew;
+        // the painter applies UI scale downstream.
+        assert_eq!(stroke::HAIRLINE, 1.0);
+        assert_eq!(stroke::FINE, 1.2);
+        assert_eq!(stroke::SOFT, 1.4);
+        assert_eq!(stroke::RING, 1.5);
+        assert_eq!(stroke::GLYPH, 1.6);
+        assert_eq!(stroke::EMPHASIS, 1.8);
+        assert_eq!(stroke::FOCUS, 2.0);
+        assert_eq!(stroke::GLYPH_BOLD, 2.2);
+        assert_eq!(stroke::CHECK, 2.4);
+        assert_eq!(stroke::STRONG, 2.5);
+        assert_eq!(stroke::GLYPH_HEAVY, 2.6);
+        assert_eq!(stroke::HANDLE, 2.8);
+        assert_eq!(stroke::DISPLAY, 3.0);
+        assert_eq!(stroke::DISPLAY_BOLD, 4.0);
+        assert_eq!(stroke::ARC, 9.0);
+        // Off-scale widths pass through nominally; invalid
+        // widths fail closed to zero.
+        assert_eq!(stroke_token(1.75), 1.75);
+        assert_eq!(stroke_token(0.0), 0.0);
+        for nominal in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            assert_eq!(stroke_token(nominal), 0.0);
+        }
     }
 
     #[test]
