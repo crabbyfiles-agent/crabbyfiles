@@ -29,8 +29,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke, wash_alpha,
-    HoverFades,
+    content, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke,
+    wash_alpha, HoverFades,
 };
 
 use std::time::{Duration, Instant};
@@ -155,7 +155,7 @@ fn accent_fill(app: &App) -> Color {
 }
 /// Content column cap: centred at desktop, full-frame laptop.
 fn content_layout(w: f32) -> (f32, f32) {
-    let cw = w.min(1720.0);
+    let cw = w.min(content::STANDARD);
     ((w - cw) / 2.0, cw)
 }
 /// Pending redraw flags hoisted outside the event loop: hover
@@ -5582,5 +5582,18 @@ mod stroke_token_tests {
         assert_eq!(stroke::GLYPH_HEAVY, 2.6);
         assert_eq!(stroke::DISPLAY, 3.0);
         assert_eq!(stroke::DISPLAY_BOLD, 4.0);
+    }
+}
+
+#[cfg(test)]
+mod content_token_tests {
+    use super::content;
+
+    #[test]
+    fn content_max_width_level_pinned() {
+        // Shared layout.content.max-width.* level pins the
+        // exact nominal cap this app used before adoption;
+        // density does not scale a readability measure.
+        assert_eq!(content::STANDARD, 1720.0);
     }
 }
