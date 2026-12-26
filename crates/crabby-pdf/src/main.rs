@@ -453,10 +453,7 @@ struct App {
 }
 
 fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    foundation::time::now_unix_u64()
 }
 
 impl App {
