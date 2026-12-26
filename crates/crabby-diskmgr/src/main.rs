@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use crabby_diskmgr::*;
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
+use crabby_suite_ui::{hover_fill, radius_token, shadow_alpha, HoverFades};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -986,7 +986,7 @@ fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
             radius,
             Point::new(0.0, 6.0),
             18.0,
-            Color::BLACK.with_alpha(80),
+            Color::BLACK.with_alpha(shadow_alpha::CARD),
         );
         p.glass_panel(r, radius, tk.panel, 6.0);
     } else {
@@ -995,7 +995,7 @@ fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
             radius,
             Point::new(0.0, 2.0),
             8.0,
-            Color::BLACK.with_alpha(28),
+            Color::BLACK.with_alpha(shadow_alpha::RESTING),
         );
         p.rounded_rect(r, radius, tk.panel);
     }
@@ -1071,7 +1071,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         radius_token(20.0),
         Point::new(0.0, 3.0),
         10.0,
-        Color::BLACK.with_alpha(36),
+        Color::BLACK.with_alpha(shadow_alpha::FLOATING),
     );
     if t.is_glass() {
         p.glass_panel(l.header_pill, radius_token(20.0), tk.chrome, 6.0);
@@ -2255,7 +2255,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         radius_token(26.0),
         Point::new(0.0, 3.0),
         10.0,
-        Color::BLACK.with_alpha(36),
+        Color::BLACK.with_alpha(shadow_alpha::FLOATING),
     );
     p.rounded_rect(pill, radius_token(26.0), tk.chrome);
     p.border(pill, radius_token(26.0), 1.0, tk.border);
@@ -2428,7 +2428,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         radius_token(16.0),
         Point::new(0.0, 10.0),
         28.0,
-        Color::BLACK.with_alpha(160),
+        Color::BLACK.with_alpha(shadow_alpha::DIALOG_STRONG),
     );
     p.rounded_rect(r, radius_token(16.0), surface);
     p.border(
@@ -3507,6 +3507,14 @@ mod audit_disk3_gui_tests {
         // Reduced motion snaps straight to full.
         let reduced = HoverFades::new(true);
         assert_eq!(reduced.fade((1, 0), true), 1.0);
+    }
+
+    #[test]
+    fn shadow_alpha_levels_pinned() {
+        assert_eq!(shadow_alpha::RESTING, 28);
+        assert_eq!(shadow_alpha::FLOATING, 36);
+        assert_eq!(shadow_alpha::CARD, 80);
+        assert_eq!(shadow_alpha::DIALOG_STRONG, 160);
     }
 
     #[test]

@@ -160,9 +160,9 @@ fn identity_of(md: &fs::Metadata) -> Option<(u64, u64)> {
 /// partial would let the resume writer's torn-tail truncation
 /// and appends rewrite that victim through the shared inode
 /// (the symlink case is refused separately; a hard link
-/// passes every symlink check). See [`crate::is_single_link`]
-/// for the Unix-only link-count check and its Windows
-/// residual.
+/// passes every symlink check). The metadata pre-check sees
+/// the count on Unix; the opened-handle check
+/// ([`crate::file_is_single_link`]) covers Windows too.
 use crate::is_single_link as single_link;
 
 /// The partial directory itself must be a real directory:
@@ -264,7 +264,7 @@ impl CheckpointWriter {
         let mut file = opts.open(&path)?;
         let opened = file.metadata()?;
         if !opened.is_file()
-            || !single_link(&opened)
+            || !crate::file_is_single_link(&file)
             || identity_of(&opened) != identity_of(&checked)
         {
             return invalid(format!(
@@ -477,7 +477,8 @@ pub fn load_checkpoint(partial_dir: &Path) -> Option<Checkpoint> {
         return None;
     }
     let file = open_regular_no_follow(&path).ok()?;
-    if identity_of(&file.metadata().ok()?) != identity_of(&md) {
+    if !crate::file_is_single_link(&file) || identity_of(&file.metadata().ok()?) != identity_of(&md)
+    {
         return None;
     }
     // Bounded read: metadata length is a hint, not a promise --
@@ -510,7 +511,8 @@ pub fn checkpoint_file_count(partial_dir: &Path) -> Option<usize> {
         return None;
     }
     let file = open_regular_no_follow(&path).ok()?;
-    if identity_of(&file.metadata().ok()?) != identity_of(&md) {
+    if !crate::file_is_single_link(&file) || identity_of(&file.metadata().ok()?) != identity_of(&md)
+    {
         return None;
     }
     let mut reader = file.take(MAX_CHECKPOINT_BYTES + 1);
@@ -1016,7 +1018,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn hardlinked_checkpoint_is_never_adopted_or_appended() {
         let dir = TempDir::new("hardlink");
         let (job, _src) = job_with_files(&dir, &[("a.txt", b"alpha".as_slice())]);

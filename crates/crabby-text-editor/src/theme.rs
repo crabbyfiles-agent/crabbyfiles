@@ -437,6 +437,7 @@ impl TextEditorDesign {
             field: self.surface_field,
             key: self.surface_card,
             key_op: self.chip,
+            chrome_track: Color::WHITE.with_alpha(14),
             hover: self.hover,
             pressed: self.pressed,
             accent: self.accent_fill,
@@ -484,6 +485,7 @@ impl TextEditorDesign {
         pal.field = Color::WHITE.with_alpha(22);
         pal.key = Color::WHITE.with_alpha(20);
         pal.key_op = Color::WHITE.with_alpha(14);
+        pal.chrome_track = Color::WHITE.with_alpha(14);
         pal.hover = self.sidebar_hover;
         pal.pressed = Color::WHITE.with_alpha(40);
         pal.accent_ink = ink_on(self.accent, self.surface_sidebar);

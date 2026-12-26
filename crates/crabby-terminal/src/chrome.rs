@@ -11,70 +11,7 @@
 
 use super::*;
 use crate::theme::LOGO_PX;
-
-/// The small crab mark, drawn vectorially at any size and
-/// designed for [`LOGO_PX`]: coral shell, raised claws, eye
-/// stalks, side legs. Same mark as Paint/Text Editor (each
-/// app still carries a copy — flagged for the chief as a
-/// shared-extraction candidate). `ink` is the body colour
-/// (the accent); eyes stay paper-white with navy pupils.
-pub(crate) fn draw_crab_mark(p: &mut Painter, r: Rect, ink: Color) {
-    let (x, y, w, h) = (r.x(), r.y(), r.width(), r.height());
-    let cx = x + w / 2.0;
-    for i in 0..3 {
-        let t = i as f32;
-        let ly = y + h * (0.60 + t * 0.12);
-        let lw = (w * 0.07).max(1.1);
-        p.line(
-            Point::new(cx - w * 0.26, ly),
-            Point::new(x + w * 0.03, ly + h * 0.11),
-            lw,
-            ink,
-        );
-        p.line(
-            Point::new(cx + w * 0.26, ly),
-            Point::new(x + w * 0.97, ly + h * 0.11),
-            lw,
-            ink,
-        );
-    }
-    for side in [-1.0f32, 1.0] {
-        p.line(
-            Point::new(cx + side * w * 0.24, y + h * 0.52),
-            Point::new(cx + side * w * 0.38, y + h * 0.34),
-            (w * 0.08).max(1.2),
-            ink,
-        );
-        p.circle(
-            Point::new(cx + side * w * 0.40, y + h * 0.28),
-            w * 0.14,
-            ink,
-        );
-    }
-    p.rounded_rect(
-        Rect::new(x + w * 0.20, y + h * 0.38, w * 0.60, h * 0.42),
-        w * 0.22,
-        ink,
-    );
-    for dx in [-0.12f32, 0.12] {
-        p.line(
-            Point::new(cx + w * dx, y + h * 0.42),
-            Point::new(cx + w * dx, y + h * 0.22),
-            (w * 0.06).max(1.0),
-            ink,
-        );
-        p.circle(
-            Point::new(cx + w * dx, y + h * 0.18),
-            w * 0.085,
-            Color::WHITE,
-        );
-        p.circle(
-            Point::new(cx + w * dx, y + h * 0.18),
-            w * 0.042,
-            Color::rgb(0x0d, 0x26, 0x50),
-        );
-    }
-}
+pub(crate) use crabby_suite_ui::draw_crab_mark;
 
 /// Window surround: cream paper in Light, deep navy in
 /// Dark, deep-sea gradient in Glass (the frost needs

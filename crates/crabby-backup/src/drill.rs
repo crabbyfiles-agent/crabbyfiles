@@ -1259,7 +1259,7 @@ pub fn append_drill_record(job_dir: &std::path::Path, record: &DrillRecord) -> R
     // writing: a hard link swapped in after the check above
     // must not be appended through.
     let opened = f.metadata().map_err(|e| e.to_string())?;
-    if !opened.is_file() || !crate::is_single_link(&opened) {
+    if !opened.is_file() || !crate::file_is_single_link(&f) {
         return Err(format!(
             "refusing to append drill history: {} is not a regular single-link file",
             path.display()
@@ -1807,7 +1807,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "x");
         let _ = std::fs::remove_dir_all(&dir);
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn drill_history_refuses_hardlinked_log() {
         let dir =

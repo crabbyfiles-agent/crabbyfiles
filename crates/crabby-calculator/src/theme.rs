@@ -16,13 +16,9 @@
 //! which shared token fills which calculator role. The
 //! [`Pal`] for suite components comes from the shared
 //! `app_pal_with_accent` bridge — no local palette fork, and
-//! high contrast is never overridden. One bridge gap is
-//! repaired here, not forked: the shared bridge sets
-//! `Pal::key_op` to a white chrome-track wash (its docs name
-//! Calculator's `Btn::Op` keys as the case that does not
-//! read on it), so [`CalculatorDesign::pal`] re-points
-//! `key_op` at the teal operator-key surface below. Flagged
-//! to the chief as a shared-bridge inconsistency.
+//! high contrast is never overridden. The bridge's `key_op`
+//! is the teal operator-key surface (split from the chrome
+//! theme-switcher track token), so no local repair is needed.
 //!
 //! Token naming mirrors the shared scheme (`color.surface.*`
 //! / `space.*` / `radius.*` / `motion.*` / `density.*`);
@@ -310,11 +306,8 @@ impl CalculatorDesign {
 
     /// The shared [`Pal`] for suite components, via the
     /// shared accent bridge (high contrast and reduced
-    /// transparency honoured there, never tinted over),
-    /// with the one documented bridge gap repaired:
-    /// `key_op` is re-pointed from the bridge's white
-    /// chrome-track wash to the operator-key surface, and
-    /// the resting key/field/chip fills are made opaque
+    /// transparency honoured there, never tinted over).
+    /// The resting key/field/chip fills are made opaque
     /// blends so keypad ink contrast is exact in Dark/Glass
     /// (the bridge card token is a translucent overlay).
     /// In high contrast the AAA palette returns untouched.
@@ -324,7 +317,6 @@ impl CalculatorDesign {
             return pal;
         }
         pal.key = self.surface_key;
-        pal.key_op = self.surface_key_op;
         pal.field = self.surface_field;
         pal.chip = self.chip;
         pal.paper = self.surface_dialog;
@@ -416,7 +408,7 @@ mod tests {
                 );
             }
             // Digit and operator keys carry ink in every
-            // theme/accent (the shared bridge key_op gap).
+            // theme/accent.
             for (name, bg) in [("key", d.surface_key), ("key_op", d.surface_key_op)] {
                 assert_eq!(bg.a, 255, "{:?} {name} opaque", d.kind);
                 assert!(

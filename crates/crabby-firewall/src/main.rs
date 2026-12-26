@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use crabby_firewall::*;
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
+use crabby_suite_ui::{hover_fill, radius_token, shadow_alpha, HoverFades};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -1292,7 +1292,7 @@ fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
             radius,
             Point::new(0.0, 6.0),
             18.0,
-            Color::BLACK.with_alpha(90),
+            Color::BLACK.with_alpha(shadow_alpha::CARD_STRONG),
         );
         p.glass_panel(r, radius, tk.panel, 6.0);
     } else {
@@ -2393,7 +2393,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
         radius_token(16.0),
         Point::new(0.0, 10.0),
         28.0,
-        Color::BLACK.with_alpha(140),
+        Color::BLACK.with_alpha(shadow_alpha::DIALOG),
     );
     // Opaque shared content surface (Glass content is
     // translucent in the palette; dialogs never are).
@@ -3835,6 +3835,12 @@ mod firewall_ui_tests {
         assert_eq!(reduced.fade((1, 16), true), 1.0);
         assert!(!reduced.animating());
     }
+    #[test]
+    fn shadow_alpha_levels_pinned() {
+        assert_eq!(shadow_alpha::CARD_STRONG, 90);
+        assert_eq!(shadow_alpha::DIALOG, 140);
+    }
+
     #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         // Firewall call sites resolve to the shared suite-ui helper.

@@ -47,8 +47,6 @@
 //! AT-SPI bridge on Unix so AT can browse roles and invoke
 //! actions. Not yet verified with a real screen reader.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -67,8 +65,7 @@ use crabby_notes::{
     View, WindowSize, MAX_ENEX_BYTES, WEEKDAY_HEADERS,
 };
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
-use crabby_text::{AlphaBitmap, Font};
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y, Text};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -105,7 +102,7 @@ fn card_h() -> f32 {
 
 /// Effective text multiplier (UI scale x text slider). Layout
 /// offsets that were tuned in base px must multiply by this,
-/// exactly like glyph sizes do in `Text::draw_styled`.
+/// exactly like glyph sizes do in shared `Text::draw`.
 fn text_scale() -> f32 {
     crabby_suite_ui::current_density().text()
 }
@@ -181,129 +178,8 @@ fn parse_reminder_at(text: &str) -> Option<i64> {
     Some(days * 86_400 + hour * 3600 + minute * 60 + second)
 }
 
-// ---------- text (same glyph-cache approach as the explorer/shell) ----------
-struct Text {
-    font: Option<Font>,
-    cache: RefCell<HashMap<(char, u32), (AlphaBitmap, f32)>>,
-}
-impl Text {
-    fn load() -> Self {
-        // Shared density/scale/text settings (Shell/Explorer
-        // Settings) drive this app's text, buttons and rows.
-        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
-        DENSITY_ONCE.call_once(|| {
-            crabby_suite_ui::load_and_publish_density();
-        });
-        Self {
-            font: crabby_text::load_ui_font(),
-            cache: RefCell::new(HashMap::new()),
-        }
-    }
-    fn width(&self, s: &str, size: f32) -> f32 {
-        let size = size * crabby_suite_ui::current_density().text();
-        self.font
-            .as_ref()
-            .map(|f| f.measure(s, size))
-            .unwrap_or(s.len() as f32 * size * 0.55)
-    }
-    fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
-        self.draw_styled(p, s, x, baseline, size, color, false);
-    }
-    fn draw_styled(
-        &self,
-        p: &mut Painter,
-        s: &str,
-        x: f32,
-        baseline: f32,
-        size: f32,
-        color: Color,
-        bold: bool,
-    ) {
-        // Scale here, once: width() already measures at the
-        // scaled size, so drawing unscaled glyphs while
-        // advancing the pen by scaled widths stretched word
-        // spacing at 125%/150% (issue #11 scale QA).
-        let size = size * text_scale();
-        let Some(font) = &self.font else { return };
-        let k = p.scale();
-        let ds = size * k;
-        let mut pen = x;
-        for ch in s.chars() {
-            let key = (ch, (ds * 16.0).round() as u32);
-            let mut cache = self.cache.borrow_mut();
-            if !cache.contains_key(&key) {
-                let gid = font.glyph_id(ch);
-                let adv = font.advance(gid) * size / font.units_per_em() as f32;
-                cache.insert(key, (font.rasterize(gid, ds), adv));
-            }
-            let (bmp, adv) = &cache[&key];
-            let adv = *adv;
-            p.glyph_at(
-                bmp,
-                pen + bmp.left as f32 / k,
-                baseline - bmp.top as f32 / k,
-                color,
-            );
-            if bold {
-                p.glyph_at(
-                    bmp,
-                    pen + bmp.left as f32 / k + 0.7,
-                    baseline - bmp.top as f32 / k,
-                    color,
-                );
-            }
-            drop(cache);
-            pen += adv;
-        }
-    }
-    fn fit(&self, s: &str, size: f32, max: f32) -> String {
-        if max <= 0.0 {
-            return String::new();
-        }
-        if self.width(s, size) <= max {
-            return s.into();
-        }
-        let mut out = String::new();
-        for ch in s.chars() {
-            if self.width(&out, size) + self.width("…", size) > max {
-                break;
-            }
-            out.push(ch);
-        }
-        out.push('…');
-        out
-    }
-    /// Word-wrap plain text to at most `max_lines` lines.
-    fn wrap_plain(&self, s: &str, size: f32, max_w: f32, max_lines: usize) -> Vec<String> {
-        let mut lines: Vec<String> = Vec::new();
-        let mut cur = String::new();
-        for word in s.split_whitespace() {
-            let trial = if cur.is_empty() {
-                word.to_string()
-            } else {
-                format!("{cur} {word}")
-            };
-            if self.width(&trial, size) <= max_w || cur.is_empty() {
-                cur = trial;
-            } else {
-                lines.push(std::mem::take(&mut cur));
-                cur = word.to_string();
-                if lines.len() == max_lines {
-                    break;
-                }
-            }
-        }
-        if lines.len() < max_lines && !cur.is_empty() {
-            lines.push(cur);
-        }
-        if lines.len() == max_lines {
-            if let Some(last) = lines.last_mut() {
-                *last = self.fit(last, size, max_w);
-            }
-        }
-        lines
-    }
-}
+// Text rendering uses the shared `crabby_suite_ui::Text`
+// (single glyph-cache owner; no local copy).
 
 // ---------- palette: shared suite tokens (neutral OS chrome) ----------
 #[derive(Clone, Copy)]
@@ -3757,13 +3633,13 @@ fn draw_titlebar(
     p.border(pill, design::RADIUS_PILL, 1.0, pal.divider);
     let cy = title_h() / 2.0;
     crab_mark(p, Point::new(38.0, cy), design::LOGO_PX / 2.0);
-    text.draw_styled(p, "Crabby Notes", 66.0, cy + 6.0, 16.0, pal.on_chrome, true);
+    text.draw_bold(p, "Crabby Notes", 66.0, cy + 6.0, 16.0, pal.on_chrome);
     let mut x = 66.0 + text.width("Crabby Notes", 16.0) + 14.0;
     if app.demo {
         let label = "DEMO DATA";
         let bw = text.width(label, 10.5) + 16.0;
         p.rounded_rect(Rect::new(x, cy - 10.0, bw, 20.0), 10.0, pal.accent);
-        text.draw_styled(p, label, x + 8.0, cy + 3.5, 10.5, Color::WHITE, true);
+        text.draw_bold(p, label, x + 8.0, cy + 3.5, 10.5, Color::WHITE);
         x += bw + 12.0;
     }
     let sub = text.fit(
@@ -3794,19 +3670,33 @@ fn draw_titlebar(
             p.rounded_rect(r, design::RADIUS_PILL, pal.hover);
         }
         let tw = text.width(label, 13.0);
-        text.draw_styled(
-            p,
-            label,
-            r.center().x - tw / 2.0,
-            r.center().y + 4.5,
-            13.0,
-            if active {
-                pal.on_accent
-            } else {
-                pal.on_chrome_muted
-            },
-            active,
-        );
+        if active {
+            text.draw_bold(
+                p,
+                label,
+                r.center().x - tw / 2.0,
+                r.center().y + 4.5,
+                13.0,
+                if active {
+                    pal.on_accent
+                } else {
+                    pal.on_chrome_muted
+                },
+            )
+        } else {
+            text.draw(
+                p,
+                label,
+                r.center().x - tw / 2.0,
+                r.center().y + 4.5,
+                13.0,
+                if active {
+                    pal.on_accent
+                } else {
+                    pal.on_chrome_muted
+                },
+            )
+        };
     }
 }
 
@@ -3860,15 +3750,11 @@ fn nav_row(
         );
     }
     let label = text.fit(label, 13.5, r.width() - 84.0);
-    text.draw_styled(
-        p,
-        &label,
-        r.x() + 38.0,
-        r.center().y + 4.5,
-        13.5,
-        row_ink,
-        active,
-    );
+    if active {
+        text.draw_bold(p, &label, r.x() + 38.0, r.center().y + 4.5, 13.5, row_ink)
+    } else {
+        text.draw(p, &label, r.x() + 38.0, r.center().y + 4.5, 13.5, row_ink)
+    };
     let count_s = count.to_string();
     let cw = text.width(&count_s, 12.0);
     text.draw(
@@ -3883,7 +3769,7 @@ fn nav_row(
 }
 
 fn section_label(text: &Text, p: &mut Painter, pal: &Pal, x: f32, y: f32, label: &str) {
-    text.draw_styled(p, label, x, y, 10.5, pal.on_chrome_muted, true);
+    text.draw_bold(p, label, x, y, 10.5, pal.on_chrome_muted);
 }
 
 fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal, glass: bool) {
@@ -3942,14 +3828,13 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
         },
     );
     p.border(nb_rect, design::RADIUS_PILL, 1.0, pal.divider);
-    text.draw_styled(
+    text.draw_bold(
         p,
         app.tr(ChromeKey::NewNotebook),
         nb_rect.x() + 10.0,
         nb_rect.center().y + 4.0,
         11.5,
         pal.on_chrome,
-        true,
     );
     y += 22.0;
     let notebooks = app.store.notebooks.clone();
@@ -4095,14 +3980,13 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
         19.0,
         (new_note_rect(l.list).x() - l.list.x() - 24.0).max(40.0),
     );
-    text.draw_styled(
+    text.draw_bold(
         p,
         &heading,
         l.list.x() + 16.0,
         l.list.y() + 14.0 + control_h() * 0.55,
         19.0,
         pal.ink,
-        true,
     );
     let count_label = format!(
         "{} {}  ·  {}",
@@ -4167,14 +4051,13 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
         6.0,
         Color::WHITE,
     );
-    text.draw_styled(
+    text.draw_bold(
         p,
         app.tr(ChromeKey::NewNote),
         nr.x() + 32.0,
         nr.center().y + 4.5,
         13.5,
         Color::WHITE,
-        true,
     );
 
     // Search field.
@@ -4229,7 +4112,7 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
             app.tr(ChromeKey::NothingHere)
         };
         for (i, line) in text
-            .wrap_plain(msg, 13.0, l.list.width() - 48.0, 3)
+            .wrap(msg, 13.0, l.list.width() - 48.0, 3)
             .iter()
             .enumerate()
         {
@@ -4303,14 +4186,13 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
             14.5,
             r.width() - (if note.pinned { 52.0 } else { 28.0 }),
         );
-        text.draw_styled(
+        text.draw_bold(
             p,
             &title,
             r.x() + 14.0,
             r.y() + 24.0 * text_scale(),
             14.5,
             pal.ink,
-            true,
         );
         // Searching shows the ranked hit snippet (centred on the
         // match) instead of the generic excerpt, plus its score
@@ -4321,7 +4203,7 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
             _ => note.excerpt(150),
         };
         for (i, line) in text
-            .wrap_plain(&excerpt, 12.5, r.width() - 28.0, 2)
+            .wrap(&excerpt, 12.5, r.width() - 28.0, 2)
             .iter()
             .enumerate()
         {
@@ -4478,7 +4360,7 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         );
     }
     let title = text.fit(note.display_title(), 24.0, title_w);
-    text.draw_styled(p, &title, x, l.editor.y() + 40.0, 24.0, pal.ink, true);
+    text.draw_bold(p, &title, x, l.editor.y() + 40.0, 24.0, pal.ink);
     if app.focus == Focus::Title {
         let before = &app.title_buf.text()[..app.title_buf.cursor()];
         let cx = x + text.width(before, 24.0).min(title_w);
@@ -4838,15 +4720,25 @@ fn draw_panel_tabs(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal:
                 pal.chip
             },
         );
-        text.draw_styled(
-            p,
-            label,
-            r.x() + 10.0,
-            r.y() + 15.5,
-            11.5,
-            if active { Color::WHITE } else { pal.ink },
-            active,
-        );
+        if active {
+            text.draw_bold(
+                p,
+                label,
+                r.x() + 10.0,
+                r.y() + 15.5,
+                11.5,
+                if active { Color::WHITE } else { pal.ink },
+            )
+        } else {
+            text.draw(
+                p,
+                label,
+                r.x() + 10.0,
+                r.y() + 15.5,
+                11.5,
+                if active { Color::WHITE } else { pal.ink },
+            )
+        };
         app.panel_rects.push((r, id.to_string()));
         if header.compact {
             x += w + 8.0;
@@ -4880,21 +4772,31 @@ fn panel_button(
     p.border(r, 8.0, 1.0, pal.border);
     let shown = text.fit(label, 12.0, r.width() - 16.0);
     let tw = text.width(&shown, 12.0);
-    text.draw_styled(
-        p,
-        &shown,
-        r.center().x - tw / 2.0,
-        r.center().y + 4.0,
-        12.0,
-        if accent { Color::WHITE } else { pal.ink },
-        accent,
-    );
+    if accent {
+        text.draw_bold(
+            p,
+            &shown,
+            r.center().x - tw / 2.0,
+            r.center().y + 4.0,
+            12.0,
+            if accent { Color::WHITE } else { pal.ink },
+        )
+    } else {
+        text.draw(
+            p,
+            &shown,
+            r.center().x - tw / 2.0,
+            r.center().y + 4.0,
+            12.0,
+            if accent { Color::WHITE } else { pal.ink },
+        )
+    };
     app.panel_rects.push((r, id));
 }
 
 fn panel_heading(text: &Text, p: &mut Painter, x: f32, y: f32, label: &str, pal: &Pal) {
     p.fill_rect(Rect::new(x, y - 11.0, 3.0, 14.0), CRAB);
-    text.draw_styled(p, label, x + 10.0, y, 12.5, pal.ink, true);
+    text.draw_bold(p, label, x + 10.0, y, 12.5, pal.ink);
 }
 
 fn panel_row(
@@ -4918,7 +4820,7 @@ fn panel_row(
     );
     p.border(r, 9.0, 1.0, pal.border);
     let title = text.fit(title, 13.0, r.width() - 24.0);
-    text.draw_styled(p, &title, r.x() + 12.0, r.y() + 21.0, 13.0, pal.ink, true);
+    text.draw_bold(p, &title, r.x() + 12.0, r.y() + 21.0, 13.0, pal.ink);
     let sub = text.fit(sub, 11.5, r.width() - 24.0);
     text.draw(p, &sub, r.x() + 12.0, r.y() + 39.0, 11.5, pal.muted);
     if let Some(id) = goto {
@@ -4959,7 +4861,7 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
         Panel::Remind => app.tr(ChromeKey::Reminders),
         Panel::Health => app.tr(ChromeKey::LibraryHealth),
     };
-    text.draw_styled(p, title, r.x() + 18.0, r.y() + 30.0, 16.0, pal.ink, true);
+    text.draw_bold(p, title, r.x() + 18.0, r.y() + 30.0, 16.0, pal.ink);
     let close = Rect::new(r.right() - 80.0, r.y() + 12.0, 62.0, 28.0);
     panel_button(
         app,
@@ -5040,14 +4942,13 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                     rev.display_label(),
                     if rev.pinned { "  ·  pinned" } else { "" }
                 );
-                text.draw_styled(
+                text.draw_bold(
                     p,
                     &text.fit(&label, 13.5, inner_w - 24.0),
                     x + 12.0,
                     y + 22.0,
                     13.5,
                     pal.ink,
-                    true,
                 );
                 let sub = format!(
                     "{}  ·  {} words  ·  {}",
@@ -5276,21 +5177,20 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
             ];
             for (label, value) in rows {
                 text.draw(p, label, x, y + 14.0, 13.0, pal.muted);
-                text.draw_styled(
+                text.draw_bold(
                     p,
                     &value,
                     x + inner_w - text.width(&value, 13.5),
                     y + 14.0,
                     13.5,
                     pal.ink,
-                    true,
                 );
                 y += 24.0;
             }
             y += 2.0;
             panel_heading(text, p, x, y + 8.0, app.tr(ChromeKey::Attachments), pal);
             y += 20.0;
-            for line in text.wrap_plain(&audit.summary(), 12.0, inner_w, 3) {
+            for line in text.wrap(&audit.summary(), 12.0, inner_w, 3) {
                 text.draw(p, &line, x, y + 14.0, 12.0, pal.muted);
                 y += 18.0;
             }
@@ -5508,14 +5408,13 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                 }
                 let title = app.picker.title();
                 let tw = text.width(&title, 13.0);
-                text.draw_styled(
+                text.draw_bold(
                     p,
                     &title,
                     x + nav_w * 2.0 + 8.0 + (title_w - tw).max(0.0) / 2.0,
                     y + 19.0,
                     13.0,
                     pal.ink,
-                    true,
                 );
                 for (i, (label, id)) in [(">", "picker:next-month"), (">>", "picker:next-year")]
                     .into_iter()
@@ -5568,23 +5467,41 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                     }
                     let label = cell.day.to_string();
                     let lw = text.width(&label, 12.0);
-                    text.draw_styled(
-                        p,
-                        &label,
-                        rect.x() + (rect.width() - lw) / 2.0,
-                        rect.y() + 16.5,
-                        12.0,
-                        if cell.is_selected {
-                            Color::WHITE
-                        } else if !cell.selectable {
-                            pal.faint
-                        } else if cell.in_month {
-                            pal.ink
-                        } else {
-                            pal.muted
-                        },
-                        cell.is_selected || cell.is_today,
-                    );
+                    if cell.is_selected || cell.is_today {
+                        text.draw_bold(
+                            p,
+                            &label,
+                            rect.x() + (rect.width() - lw) / 2.0,
+                            rect.y() + 16.5,
+                            12.0,
+                            if cell.is_selected {
+                                Color::WHITE
+                            } else if !cell.selectable {
+                                pal.faint
+                            } else if cell.in_month {
+                                pal.ink
+                            } else {
+                                pal.muted
+                            },
+                        )
+                    } else {
+                        text.draw(
+                            p,
+                            &label,
+                            rect.x() + (rect.width() - lw) / 2.0,
+                            rect.y() + 16.5,
+                            12.0,
+                            if cell.is_selected {
+                                Color::WHITE
+                            } else if !cell.selectable {
+                                pal.faint
+                            } else if cell.in_month {
+                                pal.ink
+                            } else {
+                                pal.muted
+                            },
+                        )
+                    };
                     if cell.selectable {
                         app.panel_rects.push((
                             rect,
@@ -5613,15 +5530,7 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                     if id == "picker:hour-up" {
                         let shown = format!("{:02}", app.picker.hour);
                         let sw = text.width(&shown, 13.0);
-                        text.draw_styled(
-                            p,
-                            &shown,
-                            tx + (34.0 - sw) / 2.0,
-                            y + 20.0,
-                            13.0,
-                            pal.ink,
-                            true,
-                        );
+                        text.draw_bold(p, &shown, tx + (34.0 - sw) / 2.0, y + 20.0, 13.0, pal.ink);
                         tx += 34.0;
                     }
                     panel_button(
@@ -5636,21 +5545,13 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                     );
                     tx += step_w + 4.0;
                 }
-                text.draw_styled(p, ":", tx, y + 20.0, 13.0, pal.ink, true);
+                text.draw_bold(p, ":", tx, y + 20.0, 13.0, pal.ink);
                 tx += 12.0;
                 for (label, id) in [("-", "picker:minute-down"), ("+", "picker:minute-up")] {
                     if id == "picker:minute-up" {
                         let shown = format!("{:02}", app.picker.minute);
                         let sw = text.width(&shown, 13.0);
-                        text.draw_styled(
-                            p,
-                            &shown,
-                            tx + (34.0 - sw) / 2.0,
-                            y + 20.0,
-                            13.0,
-                            pal.ink,
-                            true,
-                        );
+                        text.draw_bold(p, &shown, tx + (34.0 - sw) / 2.0, y + 20.0, 13.0, pal.ink);
                         tx += 34.0;
                     }
                     panel_button(
@@ -5839,7 +5740,7 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
             }
             // Honest limit, in the panel where it matters.
             let note = "In-app only: no background alert while Notes is closed; overdue reminders wait here and in the sidebar.";
-            let lines = text.wrap_plain(note, 11.0, inner_w, 3);
+            let lines = text.wrap(note, 11.0, inner_w, 3);
             let start = (r.bottom() - 40.0).max(y + 12.0);
             // Only when every line fits inside the panel: with
             // the date picker above, a full pending list leaves
@@ -6010,14 +5911,13 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
             let tag_pages = tags.len().div_ceil(3).max(1);
             app.tag_page = app.tag_page.min(tag_pages - 1);
             for (tag, count) in tags.iter().skip(app.tag_page * 3).take(3) {
-                text.draw_styled(
+                text.draw_bold(
                     p,
                     &text.fit(&format!("#{tag} ({count})"), 12.5, half - 8.0),
                     x,
                     y + 21.0,
                     12.5,
                     pal.ink,
-                    true,
                 );
                 let bw = (half - 8.0) / 2.0;
                 panel_button(
@@ -6242,7 +6142,7 @@ fn wrap_spans(text: &Text, spans: &[Span], size: f32, max_w: f32) -> Vec<Vec<(St
     let mut cur_w = 0.0f32;
     for span in spans {
         for word in span.text.split_whitespace() {
-            let ww = text.width(word, size);
+            let ww = text.width_styled(word, size, span.bold);
             let extra = if cur.is_empty() { ww } else { space_w + ww };
             if cur_w + extra > max_w && !cur.is_empty() {
                 lines.push(std::mem::take(&mut cur));
@@ -6291,15 +6191,19 @@ fn draw_span_lines(
                     Rect::new(
                         pen - 3.0,
                         y - eff + 2.0,
-                        text.width(word, size) + 6.0,
+                        text.width_styled(word, size, span.bold) + 6.0,
                         eff + 6.0,
                     ),
                     4.0,
                     pal.code_bg,
                 );
             }
-            text.draw_styled(p, word, pen, y, size, color, span.bold);
-            let ww = text.width(word, size);
+            if span.bold {
+                text.draw_bold(p, word, pen, y, size, color)
+            } else {
+                text.draw(p, word, pen, y, size, color)
+            };
+            let ww = text.width_styled(word, size, span.bold);
             if span.link.is_some() {
                 p.fill_rect(Rect::new(pen, y + 3.0, ww, 1.2), hex(0x2f6fed));
             }
@@ -6392,7 +6296,7 @@ fn draw_block(
         } => {
             let indent = *depth as f32 * 22.0;
             let label = format!("{number}.");
-            text.draw_styled(p, &label, x + indent, y + 15.0 * ts, 14.5, CRAB, true);
+            text.draw_bold(p, &label, x + indent, y + 15.0 * ts, 14.5, CRAB);
             draw_span_lines(
                 text,
                 p,
@@ -6458,7 +6362,7 @@ fn draw_block(
             } else {
                 language.as_str()
             };
-            text.draw_styled(p, label, x + 14.0, y + 24.0 * ts, 11.0, pal.faint, true);
+            text.draw_bold(p, label, x + 14.0, y + 24.0 * ts, 11.0, pal.faint);
             for (i, line) in lines.iter().enumerate() {
                 let line = text.fit(line, 13.0, w - 28.0);
                 text.draw(
@@ -6513,7 +6417,7 @@ fn draw_block(
                     Some(crabby_notes::Align::Right) => x + (i + 1) as f32 * col_w - tw - 10.0,
                     _ => x + i as f32 * col_w + 10.0,
                 };
-                text.draw_styled(p, &label, cx, y + 24.0 * ts, 13.5, pal.ink, true);
+                text.draw_bold(p, &label, cx, y + 24.0 * ts, 13.5, pal.ink);
             }
             let mut cy = y + 4.0 + row_h;
             for row in rows {
@@ -6548,7 +6452,7 @@ fn draw_block(
                 alt.clone()
             };
             let label = text.fit(&label, 14.5, w - 32.0);
-            text.draw_styled(p, &label, x + 16.0, y + 30.0 * ts, 14.5, pal.ink, true);
+            text.draw_bold(p, &label, x + 16.0, y + 30.0 * ts, 14.5, pal.ink);
             let sub = match title {
                 Some(t) => format!("{src} - {t}"),
                 None => src.clone(),

@@ -643,8 +643,9 @@ impl Text {
 /// `border`/`border_strong`/`divider`/`stroke_strong` =
 /// `color.stroke.line`/`color.stroke.strong`/
 /// `color.stroke.divider`/`color.stroke.strong`, `chip`/`field`/
-/// `key`/`key_op` = `color.surface.chip`/`color.surface.field`/
-/// `color.surface.key`/`color.surface.key-op`, `hover`/
+/// `key`/`key_op`/`chrome_track` = `color.surface.chip`/
+/// `color.surface.field`/`color.surface.key`/
+/// `color.surface.key-op`/`color.surface.chrome-track`, `hover`/
 /// `pressed`/`selected` = `color.surface.hover`/
 /// `color.surface.pressed`/`color.surface.selected`, `accent`/
 /// `accent_top`/`accent_soft` = `color.accent.primary` (+
@@ -694,7 +695,15 @@ pub struct Pal {
     pub chip: Color,
     pub field: Color,
     pub key: Color,
+    /// Operator-key fill (`Btn::Op`, content context: paired
+    /// with `ink`, must read on content surfaces).
     pub key_op: Color,
+    /// Theme-switcher track fill on chrome (chrome context:
+    /// paired with `on_chrome`; on the bridged navy chrome
+    /// this is a white wash). Split from `key_op`, which
+    /// previously served both contexts and read in neither
+    /// bridged Light case.
+    pub chrome_track: Color,
     pub hover: Color,
     pub pressed: Color,
     /// Primary-action fill (deepened crab so white bold text meets
@@ -763,6 +772,7 @@ pub fn palette(kind: ThemeKind) -> Pal {
             field: hex(0xffffff),
             key: hex(0xfbfbfb),
             key_op: hex(0xf3f3f3),
+            chrome_track: hex(0xf3f3f3),
             hover: hex(0xf0f0f0),
             pressed: hex(0xe6e6e6),
             accent: hex(0xb93f0c),
@@ -813,6 +823,7 @@ pub fn palette(kind: ThemeKind) -> Pal {
             field: hex(0x2d2d2d),
             key: hex(0x2d2d2d),
             key_op: hex(0x262626),
+            chrome_track: hex(0x262626),
             hover: hex(0x383838),
             pressed: hex(0x242424),
             accent: hex(0xb93f0c),
@@ -863,6 +874,7 @@ pub fn palette(kind: ThemeKind) -> Pal {
             field: Color::WHITE.with_alpha(22),
             key: Color::WHITE.with_alpha(28),
             key_op: Color::WHITE.with_alpha(16),
+            chrome_track: Color::WHITE.with_alpha(16),
             hover: Color::WHITE.with_alpha(38),
             pressed: Color::WHITE.with_alpha(16),
             accent: hex(0xb93f0c),
@@ -917,8 +929,11 @@ impl Pal {
     /// `divider`/`border_strong`/`stroke_strong` (ink/line
     /// steps), `focus` (accent lightened so the ring reads
     /// ≥3:1 on both paper content and the navy chrome in
-    /// Light), and the chrome-context fills `key_op`/
-    /// `surface3` (white washes: the title-bar theme-switcher
+    /// Light), `key_op` (the teal operator-key surface:
+    /// `teal_soft` composited opaque over the content
+    /// surface, so `Btn::Op` ink contrast is exact), and
+    /// the chrome-context fills `chrome_track`/`surface3`
+    /// (white washes: the title-bar theme-switcher
     /// track/active segment on the always-dark chrome, with
     /// `on_chrome` white and `on_chrome_muted` white tinted
     /// toward `teal`). Only the semantic inks with no app
@@ -931,11 +946,11 @@ impl Pal {
     /// chrome/sidebar only (never the Light paper `bg`), and
     /// `accent_ink`/`info` are content-surface inks — on the
     /// Light navy chrome they are decorative-only (e.g. the
-    /// status-bar dot), never text. `key_op` is a chrome
-    /// track fill here, so `Btn::Op` (which pairs `key_op`
-    /// with content `ink`) does not read on the bridged
-    /// Light palette; no current `Pal` app but Calculator
-    /// uses `Btn::Op`, and it does not use this bridge.
+    /// status-bar dot), never text. `key_op` (content,
+    /// `Btn::Op`) and `chrome_track` (chrome, theme-switcher
+    /// track) are separate tokens: they were one white-wash
+    /// token until Calculator/Clock each had to repair it
+    /// locally for operator keys.
     pub fn from_app_palette(app: &AppPalette, base: &Pal) -> Pal {
         let bg_solid = app.bg_bottom.with_alpha(255);
         let content_solid = app.content.blend_over(bg_solid);
@@ -961,7 +976,8 @@ impl Pal {
             chip: app.ink.with_alpha(18),
             field: app.card,
             key: app.card,
-            key_op: Color::WHITE.with_alpha(20),
+            key_op: app.teal_soft.blend_over(content_solid),
+            chrome_track: Color::WHITE.with_alpha(20),
             hover: app.teal_soft.scale_alpha(0.65),
             pressed: app.teal.with_alpha(48),
             accent: app.accent,
@@ -1592,6 +1608,77 @@ pub fn crab_mark(p: &mut Painter, c: Point, s: f32, color: Color) {
     p.circle(Point::new(x + s * 0.36, y - s * 0.92), s * 0.16, color);
 }
 
+/// The small crab mark, drawn vectorially at any size and
+/// designed for the 18px logo size the overhauled apps use:
+/// coral shell, raised claws, eye stalks, side legs. `ink` is
+/// the body colour (the accent); eyes stay paper-white with
+/// navy pupils. Single shared owner — Paint, Text Editor,
+/// Terminal, Calculator and Clock each carried a byte-identical
+/// copy until this extraction; do not fork it per app. (The
+/// older mono [`crab_mark`] above remains for title-bar tiles
+/// that draw the mark in one ink.)
+pub fn draw_crab_mark(p: &mut Painter, r: Rect, ink: Color) {
+    let (x, y, w, h) = (r.x(), r.y(), r.width(), r.height());
+    let cx = x + w / 2.0;
+    // Legs under the shell, three a side angled down-out.
+    for i in 0..3 {
+        let t = i as f32;
+        let ly = y + h * (0.60 + t * 0.12);
+        let lw = (w * 0.07).max(1.1);
+        p.line(
+            Point::new(cx - w * 0.26, ly),
+            Point::new(x + w * 0.03, ly + h * 0.11),
+            lw,
+            ink,
+        );
+        p.line(
+            Point::new(cx + w * 0.26, ly),
+            Point::new(x + w * 0.97, ly + h * 0.11),
+            lw,
+            ink,
+        );
+    }
+    // Claw arms + claws.
+    for side in [-1.0f32, 1.0] {
+        p.line(
+            Point::new(cx + side * w * 0.24, y + h * 0.52),
+            Point::new(cx + side * w * 0.38, y + h * 0.34),
+            (w * 0.08).max(1.2),
+            ink,
+        );
+        p.circle(
+            Point::new(cx + side * w * 0.40, y + h * 0.28),
+            w * 0.14,
+            ink,
+        );
+    }
+    // Shell: wide rounded body.
+    p.rounded_rect(
+        Rect::new(x + w * 0.20, y + h * 0.38, w * 0.60, h * 0.42),
+        w * 0.22,
+        ink,
+    );
+    // Eye stalks + eyes.
+    for dx in [-0.12f32, 0.12] {
+        p.line(
+            Point::new(cx + w * dx, y + h * 0.42),
+            Point::new(cx + w * dx, y + h * 0.22),
+            (w * 0.06).max(1.0),
+            ink,
+        );
+        p.circle(
+            Point::new(cx + w * dx, y + h * 0.18),
+            w * 0.085,
+            Color::WHITE,
+        );
+        p.circle(
+            Point::new(cx + w * dx, y + h * 0.18),
+            w * 0.042,
+            Color::rgb(0x0d, 0x26, 0x50),
+        );
+    }
+}
+
 /// Title bar: flat mica/charcoal chrome (frosted in Glass), the
 /// crab mark on a solid accent app-icon tile, app title +
 /// subtitle, and a segmented Light/Dark/Glass switcher on the
@@ -1674,7 +1761,7 @@ pub fn draw_titlebar(
         bw * 3.0 + 8.0,
         bh + 8.0,
     );
-    p.rounded_rect(track, m.radius_md, pal.key_op);
+    p.rounded_rect(track, m.radius_md, pal.chrome_track);
     p.border(track, m.radius_md, 1.0, pal.divider);
     let mut x = track.x() + 4.0;
     for (label, k) in labels {
@@ -1876,7 +1963,7 @@ pub fn draw_os_header_ex(
         theme_btns[2].right() - theme_btns[0].x(),
         theme_btns[0].height(),
     );
-    p.rounded_rect(seg, m.radius_lg, pal.key_op);
+    p.rounded_rect(seg, m.radius_lg, pal.chrome_track);
     p.border(seg, m.radius_lg, 1.0, pal.divider);
     for (i, (label, k)) in [
         ("Light", ThemeKind::Light),
