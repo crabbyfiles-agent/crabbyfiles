@@ -24,9 +24,9 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    breakpoint, content, control_token, dialog, elevation, hover_fill, icon_token, panel_size,
-    radius_token, row_pitch, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha,
-    HoverFades,
+    border_alpha, breakpoint, content, control_token, dialog, elevation, hover_fill, icon_token,
+    ink_alpha, panel_size, radius_token, row_pitch, scrim_alpha, shadow_alpha, sidebar_token,
+    stroke, wash_alpha, HoverFades,
 };
 
 use std::path::PathBuf;
@@ -825,7 +825,7 @@ fn draw_pin_button(
             r,
             radius_token(11.5),
             stroke::HAIRLINE,
-            Color::WHITE.with_alpha(90),
+            Color::WHITE.with_alpha(border_alpha::SOFT),
         );
         draw_pin_glyph(
             p,
@@ -847,7 +847,12 @@ fn draw_pin_button(
             pal.accent.with_alpha(shadow_alpha::GLOW),
         );
         p.circle(c, 13.5, pal.accent);
-        p.circle_border(c, 13.5, stroke::HAIRLINE, Color::WHITE.with_alpha(90));
+        p.circle_border(
+            c,
+            13.5,
+            stroke::HAIRLINE,
+            Color::WHITE.with_alpha(border_alpha::SOFT),
+        );
         draw_pin_glyph(p, c, 7.5, pal.on_accent);
         r
     } else {
@@ -1086,9 +1091,9 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal:
         28.0,
         72.0,
         12.5,
-        Color::WHITE.with_alpha(200),
+        Color::WHITE.with_alpha(ink_alpha::STRONG),
     );
-    let white_a = Color::WHITE.with_alpha(200);
+    let white_a = Color::WHITE.with_alpha(ink_alpha::STRONG);
     text.draw(p, "SECTIONS", 28.0, 112.0, 12.0, white_a);
     let (total, pinned_n, recent_n, frequent_n, categories) = {
         let d = app.derived();
@@ -1136,7 +1141,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal:
             cy += 6.0;
             p.fill_rect(
                 Rect::new(28.0, cy, sidebar.width() - 56.0, 1.0),
-                Color::WHITE.with_alpha(45),
+                Color::WHITE.with_alpha(border_alpha::DIVIDER),
             );
             cy += 10.0;
             text.draw(p, "CATEGORIES", 28.0, cy + 12.0, 10.5, white_a);
@@ -1448,7 +1453,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
             card.x() + 32.0,
             card.y() + 88.0 + i as f32 * 20.0,
             13.5,
-            Color::WHITE.with_alpha(210),
+            Color::WHITE.with_alpha(ink_alpha::CARD),
         );
     }
     if !cmd.is_empty() {
@@ -1612,7 +1617,7 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
             r,
             radius_token(12.0),
             stroke::HAIRLINE,
-            pal.accent.with_alpha(140),
+            pal.accent.with_alpha(border_alpha::MEDIUM),
         );
         text.draw_center(
             p,
@@ -2202,7 +2207,7 @@ fn draw_linux_sidebar(
             cy += 8.0;
             p.fill_rect(
                 Rect::new(x + 14.0, cy, w - 28.0, 1.0),
-                Color::WHITE.with_alpha(45),
+                Color::WHITE.with_alpha(border_alpha::DIVIDER),
             );
             cy += 10.0;
             text.draw(p, "CATEGORIES", x + 16.0, cy + 12.0, 10.5, muted);
@@ -2237,7 +2242,7 @@ fn draw_linux_sidebar(
             cy + 22.0,
             12.0,
             if active {
-                pal.on_accent.with_alpha(210)
+                pal.on_accent.with_alpha(ink_alpha::ON_ACCENT)
             } else {
                 muted
             },
@@ -2317,7 +2322,7 @@ fn draw_crabby_home(
         hero,
         radius_token(12.0),
         stroke::HAIRLINE,
-        pal.accent.with_alpha(160),
+        pal.accent.with_alpha(border_alpha::STANDARD),
     );
     chrome::crab_mark(
         p,
@@ -2343,7 +2348,7 @@ fn draw_crabby_home(
         x + 92.0,
         y + 64.0,
         13.0,
-        Color::WHITE.with_alpha(190),
+        Color::WHITE.with_alpha(ink_alpha::SUBTITLE),
     );
     text.draw_right(
         p,
@@ -2351,7 +2356,7 @@ fn draw_crabby_home(
         x + w - 20.0,
         y + 64.0,
         12.0,
-        Color::WHITE.with_alpha(150),
+        Color::WHITE.with_alpha(ink_alpha::MUTED),
         false,
     );
 
@@ -2732,7 +2737,7 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
         x + w - 16.0,
         y + TASKBAR_H / 2.0 + 5.0,
         12.5,
-        Color::WHITE.with_alpha(180),
+        Color::WHITE.with_alpha(ink_alpha::MUTED_STRONG),
         false,
     );
 }
@@ -3510,6 +3515,20 @@ mod args_tests {
         assert_eq!(wash_alpha::TINT, 36);
         assert_eq!(wash_alpha::RESTING, 20);
         assert_eq!(wash_alpha::HOVER_TINT, 30);
+    }
+
+    #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(border_alpha::SOFT, 90);
+        assert_eq!(ink_alpha::STRONG, 200);
+        assert_eq!(border_alpha::DIVIDER, 45);
+        assert_eq!(ink_alpha::CARD, 210);
+        assert_eq!(border_alpha::MEDIUM, 140);
+        assert_eq!(ink_alpha::ON_ACCENT, 210);
+        assert_eq!(border_alpha::STANDARD, 160);
+        assert_eq!(ink_alpha::SUBTITLE, 190);
+        assert_eq!(ink_alpha::MUTED, 150);
+        assert_eq!(ink_alpha::MUTED_STRONG, 180);
     }
 
     #[test]
