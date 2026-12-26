@@ -545,7 +545,10 @@ const REMOTE_WALK_MAX_ENTRIES: usize = 100_000;
 trait RemoteTreeOps {
     fn tree_list(&mut self, rel: &str) -> Result<Vec<RemoteEntry>, String>;
     fn tree_download(&mut self, rel: &str) -> Result<Vec<u8>, String>;
-    fn tree_upload(&mut self, rel: &str, data: &[u8]) -> Result<(), String>;
+    /// Stream one local file to `rel`; returns bytes sent.
+    /// Implementations must not hold the file whole in memory
+    /// (the test fake may, it is in-memory by design).
+    fn tree_upload_file(&mut self, rel: &str, local: &Path) -> Result<u64, String>;
     fn tree_mkdir(&mut self, rel: &str) -> Result<(), String>;
     /// Delete one file/link, or one (already emptied) directory
     /// when `is_dir`. Never recursive itself.
@@ -714,14 +717,13 @@ fn upload_tree_inner(
                 progress,
             );
         } else if file_type.is_file() {
-            match std::fs::read(entry.path()) {
-                Ok(data) => match ops.tree_upload(&child_rel, &data) {
-                    Ok(()) => {
-                        report.files_uploaded += 1;
-                        report.bytes_uploaded += data.len() as u64;
-                    }
-                    Err(e) => report.errors.push(format!("{child_rel}: {e}")),
-                },
+            // Streamed: a large file in the tree is never held
+            // whole in memory (chief1811).
+            match ops.tree_upload_file(&child_rel, &entry.path()) {
+                Ok(sent) => {
+                    report.files_uploaded += 1;
+                    report.bytes_uploaded += sent;
+                }
                 Err(e) => report.errors.push(format!("{child_rel}: {e}")),
             }
         } else {
@@ -1348,21 +1350,30 @@ impl RemoteSession {
         }
     }
 
-    fn upload(&mut self, rel: &str, data: &[u8]) -> Result<(), String> {
+    /// Stream one local file to `rel` on every writable
+    /// protocol (DAV/FTP/SMB/SFTP all have reader uploads now),
+    /// so a large file is never held whole in memory.
+    /// Returns bytes sent.
+    fn upload_file(&mut self, rel: &str, local: &Path) -> Result<u64, String> {
+        let mut file = std::fs::File::open(local).map_err(|e| e.to_string())?;
+        let len = file.metadata().map_err(|e| e.to_string())?.len();
         let full = self.full(rel);
+        let failed =
+            |e: &dyn std::fmt::Display| i18n::tf("net.upload_failed", &[("error", &e.to_string())]);
         match &mut self.client {
             Client::Dav(dav) => dav
-                .put(rel, data)
-                .map_err(|e| i18n::tf("net.upload_failed", &[("error", &e.to_string())])),
+                .put_reader(rel, &mut file, len)
+                .map(|()| len)
+                .map_err(|e| failed(&e)),
             Client::Ftp(ftp) => ftp
-                .stor(&format!("/{}", full), data)
-                .map_err(|e| i18n::tf("net.upload_failed", &[("error", &e.to_string())])),
+                .stor_reader(&format!("/{}", full), &mut file)
+                .map_err(|e| failed(&e)),
             Client::Smb(smb) => smb
-                .write_file(&full.replace('/', "\\"), data)
-                .map_err(|e| i18n::tf("net.upload_failed", &[("error", &e.to_string())])),
+                .write_file_reader(&full.replace('/', "\\"), &mut file)
+                .map_err(|e| failed(&e)),
             Client::Sftp(sftp) => sftp
-                .write_file(&full, data)
-                .map_err(|e| i18n::tf("net.upload_failed", &[("error", &e.to_string())])),
+                .write_file_reader(&full, &mut file)
+                .map_err(|e| failed(&e)),
             Client::Http { .. } => Err(i18n::t("net.http_read_only")),
         }
     }
@@ -1546,8 +1557,8 @@ impl RemoteTreeOps for RemoteSession {
     fn tree_download(&mut self, rel: &str) -> Result<Vec<u8>, String> {
         self.download(rel)
     }
-    fn tree_upload(&mut self, rel: &str, data: &[u8]) -> Result<(), String> {
-        self.upload(rel, data)
+    fn tree_upload_file(&mut self, rel: &str, local: &Path) -> Result<u64, String> {
+        self.upload_file(rel, local)
     }
     fn tree_mkdir(&mut self, rel: &str) -> Result<(), String> {
         self.mkdir(rel)
@@ -2460,15 +2471,10 @@ impl SessionOp {
                         }
                         continue;
                     }
-                    match std::fs::read(src) {
-                        Ok(bytes) => {
-                            let rel = join_remote(&session.dir, &name);
-                            match session.upload(&rel, &bytes) {
-                                Ok(()) => done += 1,
-                                Err(e) => errors.push(e),
-                            }
-                        }
-                        Err(e) => errors.push(format!("{name}: {e}")),
+                    let rel = join_remote(&session.dir, &name);
+                    match session.upload_file(&rel, src) {
+                        Ok(_) => done += 1,
+                        Err(e) => errors.push(e),
                     }
                 }
                 session.refresh();
@@ -4834,7 +4840,7 @@ mod tests {
                 _ => Err(format!("no such file: {rel}")),
             }
         }
-        fn tree_upload(&mut self, rel: &str, data: &[u8]) -> Result<(), String> {
+        fn tree_upload_file(&mut self, rel: &str, local: &Path) -> Result<u64, String> {
             if self.fail_upload.contains(rel) {
                 return Err("permission denied".to_string());
             }
@@ -4842,8 +4848,10 @@ mod tests {
             if !parent.is_empty() && self.nodes.get(&parent) != Some(&FakeNode::Dir) {
                 return Err(format!("parent missing: {parent}"));
             }
-            self.file(rel, data);
-            Ok(())
+            let data = std::fs::read(local).map_err(|e| e.to_string())?;
+            let sent = data.len() as u64;
+            self.file(rel, &data);
+            Ok(sent)
         }
         fn tree_mkdir(&mut self, rel: &str) -> Result<(), String> {
             if self.nodes.contains_key(rel) {
@@ -4926,6 +4934,31 @@ mod tests {
         assert!(errors.contains("back\\slash.txt"), "{errors}");
         #[cfg(unix)]
         assert!(errors.contains("link.txt"), "{errors}");
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn chief1811_upload_tree_large_file_bytes_counted_exact() {
+        // The walker hands the ops layer a path, not bytes, so a
+        // file far past any chunk size uploads without the tree
+        // walk buffering it; the report counts streamed bytes.
+        let local = tree_tempdir("upload-large");
+        let payload: Vec<u8> = (0..200_003u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(local.join("big.bin"), &payload).unwrap();
+        std::fs::write(local.join("empty.bin"), b"").unwrap();
+        let mut fake = FakeTree::default();
+        let report = upload_tree(&mut fake, "Photos", &local, true, &mut |_, _| true).unwrap();
+        assert_eq!(report.files_uploaded, 2);
+        assert_eq!(report.bytes_uploaded, payload.len() as u64);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(
+            fake.nodes.get("Photos/big.bin"),
+            Some(&FakeNode::File(payload))
+        );
+        assert_eq!(
+            fake.nodes.get("Photos/empty.bin"),
+            Some(&FakeNode::File(Vec::new()))
+        );
         let _ = std::fs::remove_dir_all(&local);
     }
 

@@ -4076,20 +4076,20 @@ impl App {
             // artifact is on disk and the signed manifest carries a
             // delta from exactly its version+hash; otherwise the
             // full verified download.
-            let base_bytes = if allow_delta {
+            let mut base_artifact = if allow_delta {
                 installed_version.as_ref().and_then(|v| {
-                    // Bounded nofollow read: a FIFO/symlink/
-                    // oversize file swapped in at the installed
-                    // artifact path must not hang or OOM the
-                    // download thread; any refusal just falls
-                    // back to the full verified download.
-                    read_bounded_path(
+                    // Bounded nofollow open + stream hash: a
+                    // FIFO/symlink/oversize file swapped in at
+                    // the installed artifact path must not hang
+                    // or OOM the download thread, and the base
+                    // is never held whole; any refusal just
+                    // falls back to the full verified download.
+                    open_base_artifact(
                         &home
                             .join("install")
                             .join(&app_id)
                             .join(&v.raw)
                             .join("artifact.bin"),
-                        MAX_ARTIFACT_BYTES,
                         "installed artifact",
                     )
                     .ok()
@@ -4097,9 +4097,7 @@ impl App {
             } else {
                 None
             };
-            let base_sha = base_bytes
-                .as_ref()
-                .map(|b| hex_encode(&foundation::crypto::sha256(b)));
+            let base_sha = base_artifact.as_ref().map(|(_, sha)| sha.clone());
             let plan = plan_download(
                 &manifest_entry,
                 installed_version.as_ref(),
@@ -4113,8 +4111,8 @@ impl App {
                 ));
                 !cancel.load(Ordering::SeqCst)
             };
-            let result = match (&plan, &base_bytes) {
-                (DownloadPlan::Delta(d), Some(base)) => download_delta_and_stage(
+            let result = match (&plan, &mut base_artifact) {
+                (DownloadPlan::Delta(d), Some((base, _))) => download_delta_and_stage_reader(
                     &client,
                     &manifest_entry,
                     d,
@@ -13315,6 +13313,41 @@ fn read_bounded_path(path: &std::path::Path, max: u64, what: &str) -> Result<Vec
     Ok(buf)
 }
 
+/// Open a delta base artifact without buffering it: single
+/// nofollow regular-file open, stream-hashed in 64 KiB chunks
+/// under the artifact cap. Returns the open file (position at
+/// EOF; the reader API seeks to 0) and its SHA-256 hex, so
+/// delta planning and staging never hold the installed
+/// artifact whole in memory (chief1811).
+fn open_base_artifact(
+    path: &std::path::Path,
+    what: &str,
+) -> Result<(std::fs::File, String), String> {
+    use std::io::Read as _;
+    let shown = path.display();
+    let mut file =
+        open_regular_nofollow(path).map_err(|e| format!("cannot read {what} {shown}: {e}"))?;
+    let mut hasher = foundation::crypto::Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|e| format!("cannot read {what} {shown}: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > MAX_ARTIFACT_BYTES {
+            return Err(format!(
+                "{what} {shown} exceeds {MAX_ARTIFACT_BYTES} byte cap"
+            ));
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok((file, hex_encode(&hasher.finalize())))
+}
+
 /// Portability bundle text: bounded nofollow read at the
 /// bundle cap `parse_bundle` enforces, UTF-8 checked here so
 /// a hostile oversize/FIFO/symlink bundle refuses before it
@@ -15770,13 +15803,14 @@ fn run_cli(args: &[String]) -> Option<i32> {
                         .into(),
                 );
             }
-            let base_bytes = match arg_value(args, "--base-file") {
-                Some(path) => Some(read_bounded(path, MAX_ARTIFACT_BYTES, "--base-file")?),
+            let mut base_artifact = match arg_value(args, "--base-file") {
+                Some(path) => Some(open_base_artifact(
+                    std::path::Path::new(path),
+                    "--base-file",
+                )?),
                 None => None,
             };
-            let base_sha = base_bytes
-                .as_ref()
-                .map(|b| hex_encode(&foundation::crypto::sha256(b)));
+            let base_sha = base_artifact.as_ref().map(|(_, sha)| sha.clone());
             let installed_version = match arg_value(args, "--from-version") {
                 Some(raw) => Some(
                     canonical_version(raw).ok_or_else(|| format!("bad --from-version {raw:?}"))?,
@@ -15784,14 +15818,14 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 None => None,
             };
             let plan = plan_download(&entry, installed_version.as_ref(), base_sha.as_deref());
-            if let (DownloadPlan::Delta(d), Some(base)) = (&plan, &base_bytes) {
+            if let (DownloadPlan::Delta(d), Some((base, _))) = (&plan, &mut base_artifact) {
                 println!(
                     "delta update: {} instead of {} (saves {})",
                     format_bytes(d.size_bytes),
                     format_bytes(entry.size_bytes),
                     format_bytes(entry.size_bytes - d.size_bytes)
                 );
-                let staged = download_delta_and_stage(
+                let staged = download_delta_and_stage_reader(
                     &client,
                     &entry,
                     d,

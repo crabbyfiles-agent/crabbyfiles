@@ -6,6 +6,34 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1811 cycle 2026-12-26: streaming network upload + store delta reader
+
+- Network upload streams on every writable protocol: new
+  core `HttpClient::request_reader` (declared length,
+  exact-size reader enforced, body redirects never
+  replayed empty/partial) with WebDAV
+  `put_reader`/`put_conditional_reader`, SFTP
+  `write_file_reader` (pipelined, drained and closed on
+  error) and SMB `write_file_reader` (partial writes
+  retried, always closed), joining FTP `stor_reader`.
+  The app's single-file and recursive folder uploads now
+  hand the protocol layer a file path instead of bytes,
+  so large uploads are never held whole in memory.
+  Honest limit: streamed download still buffers (capped)
+  on DAV/SFTP/SMB/HTTP; no real-server proof yet, mock
+  servers only.
+- Store delta staging takes a reader base: new
+  `download_delta_and_stage_reader` stream-hashes the
+  installed base, streams the delta into a create-new
+  owner-only temp with incremental SHA-256 and exact
+  signed-size enforcement before applying, and removes
+  both temps on every path. The store UI and CLI now
+  open the installed/`--base-file` artifact once
+  (nofollow, stream-hashed) instead of buffering it.
+  Honest limit: an HTTP delta body is still buffered by
+  `fetch_bytes` until the HTTP client grows a streaming
+  response body; local deltas stream end to end.
+
 ### Chief 1741 cycle 2026-12-26: streaming ZIP + delta apply
 
 - ZIP compression streams end to end: new core
