@@ -18,7 +18,8 @@
 //!   alpha scaling; the single owner replacing the per-app
 //!   `hover_fade` / `hover_fill` copies.
 //! * [`tokens`] — shared token-plus-offset helpers
-//!   ([`space_token`] density-scaled, [`type_token`] nominal)
+//!   ([`space_token`] density-scaled, [`type_token`] nominal,
+//!   [`shadow_alpha`] elevation opacity scale)
 //!   replacing the per-app copies, mirroring [`radius_token`].
 //!
 //! Glass rule (suite-wide): only chrome is translucent. Content
@@ -91,7 +92,7 @@ pub use palette::{
     app_palette_with_accent, load_shared_accent, AccentChoice, AppPalette,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
-pub use tokens::{space_token, space_token_with, type_token, type_token_with};
+pub use tokens::{shadow_alpha, space_token, space_token_with, type_token, type_token_with};
 pub use ui::{Density, DensityMetrics, UiScaleSettings};
 
 pub use a11y::{settings_from_shared_config, A11yKey, A11yKeyOutcome, SuiteA11y};
@@ -122,6 +123,7 @@ mod token_tests {
             space_token_with,
             type_token,
             type_token_with,
+            shadow_alpha::CARD,
         );
         let _ = type_scale::BODY;
         let _ = app_palette(ThemeKind::Light);
