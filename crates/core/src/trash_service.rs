@@ -611,7 +611,11 @@ pub fn parse_proc_status_uid(status: &str) -> Option<u32> {
 pub fn current_uid() -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
-        let mut file = fs::File::open("/proc/self/status").ok()?;
+        let mut file = foundation::fs::open_regular_nonblocking(
+            std::path::Path::new("/proc/self/status"),
+            true,
+        )
+        .ok()?;
         let mut bytes = Vec::new();
         Read::by_ref(&mut file)
             .take(64 * 1024)
@@ -857,7 +861,7 @@ pub fn scan_recycle_bin(dir: &Path) -> io::Result<Vec<RecycleBinEntry>> {
         let Some(rest) = name.strip_prefix("$I") else {
             continue;
         };
-        let Ok(mut file) = fs::File::open(entry.path()) else {
+        let Ok(mut file) = foundation::fs::open_regular_nofollow(&entry.path()) else {
             continue;
         };
         let mut bytes = Vec::new();
@@ -1378,7 +1382,7 @@ impl Trash {
     /// Read the `directorysizes` cache (empty when absent).
     pub fn directory_sizes(&self) -> Vec<DirectorySize> {
         let path = self.root().join("directorysizes");
-        let Ok(mut file) = fs::File::open(&path) else {
+        let Ok(mut file) = foundation::fs::open_regular_nofollow(&path) else {
             return Vec::new();
         };
         let mut bytes = Vec::new();
@@ -1596,7 +1600,9 @@ fn linux_mount_point(canonical: &Path) -> Option<PathBuf> {
     {
         for (table, is_mountinfo) in [("/proc/self/mountinfo", true), ("/proc/self/mounts", false)]
         {
-            let Ok(mut file) = fs::File::open(table) else {
+            let Ok(mut file) =
+                foundation::fs::open_regular_nonblocking(std::path::Path::new(table), true)
+            else {
                 continue;
             };
             let mut bytes = Vec::new();
@@ -2270,7 +2276,9 @@ pub fn stats_of_rooted(entries: &[RootedTrashEntry]) -> TrashStats {
 #[cfg(target_os = "linux")]
 fn linux_mount_entries() -> Vec<crate::volumes::MountEntry> {
     for (table, is_mountinfo) in [("/proc/self/mountinfo", true), ("/proc/self/mounts", false)] {
-        let Ok(mut file) = fs::File::open(table) else {
+        let Ok(mut file) =
+            foundation::fs::open_regular_nonblocking(std::path::Path::new(table), true)
+        else {
             continue;
         };
         let mut bytes = Vec::new();
