@@ -55,9 +55,13 @@ const MAX_SANITIZE_SCAN_CHARS: usize = 8192;
 /// (with an ellipsis when truncated). Pure and total: any
 /// input, however hostile, yields a safe single-line label.
 pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
     let mut out = String::new();
     let mut chars = 0usize;
     let mut pending_space = false;
+    let mut combining_run = 0usize;
     let mut iter = text.chars();
     for _ in 0..MAX_SANITIZE_SCAN_CHARS {
         let Some(c) = iter.next() else { break };
@@ -100,12 +104,44 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
                     | '\u{0890}' | '\u{0891}' | '\u{08E2}'
                     | '\u{110BD}' | '\u{110CD}'
             );
-        if c.is_whitespace() {
+        if c.is_whitespace() || matches!(c, '\u{2028}' | '\u{2029}') {
+            // Line/paragraph separators separate words; they
+            // must not glue two words into a different label.
             pending_space = !out.is_empty();
+            combining_run = 0;
             continue;
         }
         if hostile {
             continue;
+        }
+        // Private-use codepoints render as missing/invisible
+        // glyphs here: a label made of them is a spoof, not
+        // a name.
+        if matches!(
+            c,
+            '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}'
+        ) {
+            continue;
+        }
+        // Combining marks need a base and a sane stack: a
+        // leading mark attaches to whatever precedes the
+        // label in the UI, and a long stack (zalgo) paints
+        // outside its row. Two stacked marks (e.g. Vietnamese
+        // tone + vowel) stay.
+        if matches!(
+            c,
+            '\u{0300}'..='\u{036F}'
+                | '\u{1AB0}'..='\u{1AFF}'
+                | '\u{1DC0}'..='\u{1DFF}'
+                | '\u{20D0}'..='\u{20FF}'
+                | '\u{FE20}'..='\u{FE2F}'
+        ) {
+            combining_run += 1;
+            if out.is_empty() || pending_space || combining_run > 2 {
+                continue;
+            }
+        } else {
+            combining_run = 0;
         }
         if pending_space {
             if chars >= max_chars {
@@ -206,7 +242,16 @@ impl AccessNode {
         let label = sanitize_display_text(&self.label, MAX_LABEL_CHARS);
         let value = sanitize_display_text(&self.value, MAX_LABEL_CHARS);
         let detail = sanitize_display_text(&self.detail, MAX_LABEL_CHARS * 2);
-        let mut out = format!("{label}, {}, {value}", self.role.label());
+        let label = if label.is_empty() {
+            "Unlabelled".to_string()
+        } else {
+            label
+        };
+        let mut out = if value.is_empty() {
+            format!("{label}, {}", self.role.label())
+        } else {
+            format!("{label}, {}, {value}", self.role.label())
+        };
         if !detail.is_empty() {
             out.push_str(". ");
             out.push_str(&detail);
@@ -246,7 +291,7 @@ fn node(
 /// `MAX_LABEL_CHARS - suffix_len` so node()'s re-sanitise
 /// cannot truncate the distinguishing suffix away.
 fn disambiguated_label(clean: &str, index: usize) -> String {
-    let suffix = format!(" ({})", index + 1);
+    let suffix = format!(" ({})", index.saturating_add(1));
     let base = sanitize_display_text(clean, MAX_LABEL_CHARS.saturating_sub(suffix.len()));
     format!("{base}{suffix}")
 }
@@ -303,7 +348,12 @@ pub fn accessibility_tree(
     // tree shows the idle power buttons, matching
     // snapshot/diagnostics (proof17).
     let modal = power.confirmation_pending(now_unix);
-    let bg = !modal;
+    // The planned-power and signed-in dialogs are modal in
+    // the binary too: background nodes must not stay
+    // enabled/focusable behind them, and their own button
+    // (OK / Back to greeter) must exist in the tree.
+    let planned = matches!(power.phase, PowerPhase::PlannedNotExecuted(_));
+    let bg = !modal && !planned && !signed_in;
     let mut nodes = vec![node(
         "status:greeter".into(),
         AccessRole::Status,
@@ -519,7 +569,10 @@ pub fn accessibility_tree(
             "sign-in unavailable in this state"
         } else if let Some(reason) = blocked {
             reason
-        } else if controller.entry.is_submittable() {
+        } else if secure || controller.entry.is_submittable() {
+            // In greetd mode Sign in with an empty entry is
+            // how the PAM prompt is requested; announcing it
+            // disabled/"enter a credential first" is false.
             "ready"
         } else {
             "enter a credential first"
@@ -529,7 +582,7 @@ pub fn accessibility_tree(
         } else {
             "Preview only: does not log you in"
         },
-        bg && blocked.is_none() && controller.entry.is_submittable(),
+        bg && blocked.is_none() && (secure || controller.entry.is_submittable()),
         bg,
     ));
     nodes.push(node(
@@ -585,6 +638,9 @@ pub fn accessibility_tree(
         PowerPhase::Confirming(action) => {
             // Modal confirmation replaces the power buttons;
             // background nodes above are disabled/non-focusable.
+            // Cancel precedes confirm in focus order (as it
+            // does visually), so stepping from nowhere lands
+            // on the safe choice, never on confirm.
             let detail = power.warning_at(now_unix).unwrap_or_else(|| {
                 if secure {
                     format!(
@@ -596,20 +652,20 @@ pub fn accessibility_tree(
                 }
             });
             nodes.push(node(
-                "power:confirm".into(),
-                AccessRole::Button,
-                action.confirm_label(),
-                "confirmation required",
-                &detail,
-                true,
-                true,
-            ));
-            nodes.push(node(
                 "power:cancel".into(),
                 AccessRole::Button,
                 "Cancel",
                 "",
                 "",
+                true,
+                true,
+            ));
+            nodes.push(node(
+                "power:confirm".into(),
+                AccessRole::Button,
+                action.confirm_label(),
+                "confirmation required",
+                &detail,
                 true,
                 true,
             ));
@@ -628,6 +684,26 @@ pub fn accessibility_tree(
                 true,
                 false,
             ));
+            nodes.push(node(
+                "power:ok".into(),
+                AccessRole::Button,
+                "OK",
+                "",
+                "Dismiss the planned-power dialog",
+                true,
+                true,
+            ));
+        }
+        PowerPhase::Idle if signed_in => {
+            nodes.push(node(
+                "signout".into(),
+                AccessRole::Button,
+                "Back to greeter",
+                "",
+                "Preview only: does not log you in",
+                true,
+                true,
+            ));
         }
         PowerPhase::Idle => {
             for (id, label) in [
@@ -641,8 +717,8 @@ pub fn accessibility_tree(
                     label,
                     "opens confirmation",
                     "",
-                    true,
-                    true,
+                    bg,
+                    bg,
                 ));
             }
         }
@@ -671,6 +747,17 @@ pub fn initial_focus(nodes: &[AccessNode]) -> Option<String> {
             }
             _ => None,
         };
+    }
+    // A planned-power / signed-in modal marker means the
+    // background is not a valid initial target either.
+    for wanted in ["power:ok", "signout"] {
+        if let Some(first) = nodes.iter().find(|n| n.id == wanted) {
+            return if first.focusable && first.enabled && first.role == AccessRole::Button {
+                Some(wanted.to_string())
+            } else {
+                None
+            };
+        }
     }
     for wanted in ["power:cancel", "credential"] {
         // Bind to first occurrence, expected role and
@@ -720,12 +807,24 @@ pub fn next_focus(nodes: &[AccessNode], current: Option<&str>, forward: bool) ->
         return None;
     }
     let pos = current.and_then(|id| focusable.iter().position(|n| n.id == id));
+    // Stepping from nowhere must never land on power:confirm
+    // (Enter = shutdown): prefer the modal's safe button.
+    let safe_start = ["power:cancel", "power:ok", "signout"]
+        .iter()
+        .find_map(|wanted| focusable.iter().position(|n| n.id == *wanted))
+        .or_else(|| focusable.iter().position(|n| n.id != "power:confirm"));
     let idx = match (pos, forward) {
         (Some(i), true) => (i + 1) % focusable.len(),
         (Some(0), false) => focusable.len() - 1,
         (Some(i), false) => i - 1,
-        (None, true) => 0,
-        (None, false) => focusable.len() - 1,
+        (None, true) => safe_start.unwrap_or(0),
+        (None, false) => {
+            if focusable.iter().any(|n| n.id == "power:confirm") {
+                safe_start.unwrap_or(focusable.len() - 1)
+            } else {
+                focusable.len() - 1
+            }
+        }
     };
     Some(focusable[idx].id.clone())
 }
@@ -1016,6 +1115,22 @@ pub fn diagnose(
             format!("Selected user has {failures} consecutive failed attempt(s)"),
         )),
         EntryFeedback::Ready => {}
+    }
+    // A credential sitting in the field behind a modal
+    // dialog (or after demo sign-in) is residue the binary
+    // wipes on those transitions; flag a state that has it.
+    if controller.entry_present()
+        && (controller.phase == GreeterPhase::SignedInDemo
+            || matches!(
+                power.phase,
+                PowerPhase::Confirming(_) | PowerPhase::PlannedNotExecuted(_)
+            ))
+    {
+        out.push(diag(
+            DiagnosticSeverity::Warning,
+            "entry-present-while-modal",
+            "A credential entry is present behind a modal dialog".into(),
+        ));
     }
     if power.confirmation_pending(now_unix) {
         out.push(diag(
@@ -1857,6 +1972,160 @@ mod login7_tests {
         let d = diagnose(&c, &LocalePicker::default(), &PowerMenu::default(), 100);
         assert!(
             !d.iter().any(|x| x.code == "selected-target-blocked"),
+            "{d:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod login8_tests {
+    use super::*;
+    use crate::model::{sample_sessions, sample_users, PowerAction};
+
+    fn controller() -> GreeterController {
+        GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into())
+    }
+    fn tree(c: &GreeterController, power: &PowerMenu) -> Vec<AccessNode> {
+        accessibility_tree(
+            c,
+            &LocalePicker::default(),
+            &AccessibilitySettings::default(),
+            power,
+            1_000,
+        )
+    }
+
+    #[test]
+    fn login8_sanitiser_caps_and_spoof_kit() {
+        assert_eq!(sanitize_display_text("abc", 0), "");
+        assert_eq!(sanitize_display_text("\u{E000}\u{F8FF}ab", 80), "ab");
+        assert!(!is_clean_label("\u{E000}ab", 80));
+        // Leading combining mark has no base; stacked marks cap at two.
+        assert_eq!(sanitize_display_text("\u{0301}ab", 80), "ab");
+        assert_eq!(
+            sanitize_display_text("a\u{0301}\u{0302}\u{0303}\u{0304}b", 80),
+            "a\u{0301}\u{0302}b"
+        );
+        // Line separator separates, never glues.
+        assert_eq!(sanitize_display_text("a\u{2028}b", 80), "a b");
+    }
+
+    #[test]
+    fn login8_announcement_empty_parts() {
+        let n = AccessNode {
+            id: "x".into(),
+            role: AccessRole::Button,
+            label: String::new(),
+            value: String::new(),
+            detail: String::new(),
+            enabled: true,
+            focusable: true,
+        };
+        assert_eq!(n.announcement(), "Unlabelled, button");
+    }
+
+    #[test]
+    fn login8_planned_and_signed_in_are_modal_in_tree() {
+        let c = controller();
+        let mut power = PowerMenu::default();
+        power.request_at(PowerAction::ShutDown, 1_000);
+        assert!(power.confirm_at(1_000).is_some());
+        let nodes = tree(&c, &power);
+        assert!(nodes.iter().any(|n| n.id == "power:ok" && n.focusable));
+        assert!(nodes
+            .iter()
+            .filter(|n| n.id.starts_with("user:"))
+            .all(|n| !n.enabled && !n.focusable));
+        assert_eq!(initial_focus(&nodes).as_deref(), Some("power:ok"));
+
+        let mut c = controller();
+        c.phase = GreeterPhase::SignedInDemo;
+        let nodes = tree(&c, &PowerMenu::default());
+        assert!(nodes.iter().any(|n| n.id == "signout" && n.focusable));
+        assert!(!nodes.iter().any(|n| n.id == "power:sleep"));
+        assert!(nodes
+            .iter()
+            .filter(|n| n.id.starts_with("session:"))
+            .all(|n| !n.enabled && !n.focusable));
+        assert_eq!(initial_focus(&nodes).as_deref(), Some("signout"));
+    }
+
+    #[test]
+    fn login8_focus_from_nowhere_never_confirms_power() {
+        let c = controller();
+        let mut power = PowerMenu::default();
+        power.request_at(PowerAction::ShutDown, 1_000);
+        let nodes = tree(&c, &power);
+        let cancel = nodes.iter().position(|n| n.id == "power:cancel").unwrap();
+        let confirm = nodes.iter().position(|n| n.id == "power:confirm").unwrap();
+        assert!(cancel < confirm, "cancel must precede confirm");
+        assert_eq!(
+            next_focus(&nodes, None, true).as_deref(),
+            Some("power:cancel")
+        );
+        assert_eq!(
+            next_focus(&nodes, None, false).as_deref(),
+            Some("power:cancel")
+        );
+        // Even a forged confirm-first list starts safe.
+        let mk = |id: &str| AccessNode {
+            id: id.into(),
+            role: AccessRole::Button,
+            label: id.into(),
+            value: String::new(),
+            detail: String::new(),
+            enabled: true,
+            focusable: true,
+        };
+        let forged = [mk("power:confirm"), mk("power:cancel")];
+        assert_eq!(
+            next_focus(&forged, None, true).as_deref(),
+            Some("power:cancel")
+        );
+        assert_eq!(
+            next_focus(&forged, None, false).as_deref(),
+            Some("power:cancel")
+        );
+    }
+
+    #[test]
+    fn login8_greetd_sign_in_ready_with_empty_entry() {
+        // Real (non-sample) readout: Sign in with an empty
+        // entry requests the PAM prompt, so the node is
+        // ready/enabled, not "enter a credential first".
+        let users = vec![crate::model::LoginUser::new(
+            "alice",
+            "Alice",
+            1000,
+            "/bin/bash",
+            "",
+            false,
+        )];
+        let sessions = vec![crate::model::DesktopSession {
+            id: "gnome".into(),
+            name: "GNOME".into(),
+            kind: crate::model::SessionKind::Wayland,
+            exec: "gnome-session".into(),
+            source: "/usr/share/wayland-sessions/gnome.desktop".into(),
+        }];
+        let mut c = GreeterController::new(users, sessions, "s".into(), "s".into());
+        c.enable_secure_entry();
+        let nodes = tree(&c, &PowerMenu::default());
+        let sign_in = nodes.iter().find(|n| n.id == "sign-in").unwrap();
+        assert_eq!(sign_in.value, "ready");
+        assert!(sign_in.enabled);
+    }
+
+    #[test]
+    fn login8_diagnose_entry_behind_modal() {
+        let mut c = controller();
+        for ch in "secret".chars() {
+            c.entry.push(ch);
+        }
+        c.phase = GreeterPhase::SignedInDemo;
+        let d = diagnose(&c, &LocalePicker::default(), &PowerMenu::default(), 1_000);
+        assert!(
+            d.iter().any(|x| x.code == "entry-present-while-modal"),
             "{d:?}"
         );
     }

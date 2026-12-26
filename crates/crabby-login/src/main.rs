@@ -89,7 +89,7 @@ fn family_gate_from_path(
                  failing closed",
                 clean(&e.to_string(), 160)
             );
-            (None, Some(e.to_string()))
+            (None, Some(clean(&e.to_string(), 160)))
         }
     }
 }
@@ -188,9 +188,10 @@ fn env_accent(raw: Option<std::ffi::OsString>) -> Result<Option<AccentChoice>, S
             let v = v
                 .into_string()
                 .map_err(|_| "CRABBY_LOGIN_ACCENT is not valid UTF-8".to_string())?;
-            AccentChoice::from_name(&v)
-                .map(Some)
-                .ok_or_else(|| format!("unknown CRABBY_LOGIN_ACCENT {v:?} (coral|teal|navy)"))
+            AccentChoice::from_name(&v).map(Some).ok_or_else(|| {
+                // Never echo the env value: it can carry anything.
+                "unknown CRABBY_LOGIN_ACCENT (coral|teal|navy)".to_string()
+            })
         }
     }
 }
@@ -206,9 +207,7 @@ fn env_ui_state(raw: Option<std::ffi::OsString>) -> Result<Option<UiState>, Stri
                 "error" => Ok(Some(UiState::Error)),
                 "loading" => Ok(Some(UiState::Loading)),
                 "dialog" => Ok(Some(UiState::Dialog)),
-                _ => Err(format!(
-                    "unknown CRABBY_LOGIN_STATE {v:?} (empty|error|loading|dialog)"
-                )),
+                _ => Err("unknown CRABBY_LOGIN_STATE (empty|error|loading|dialog)".to_string()),
             }
         }
     }
@@ -512,7 +511,9 @@ impl App {
         let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
             .iter()
             .filter_map(|k| std::env::var(k).ok())
-            .find(|v| !v.trim().is_empty())
+            // A locale tag is short; a megabyte env value is
+            // not scanned or stored as one.
+            .find(|v| !v.trim().is_empty() && v.len() <= 64)
             .map(|l| LocalePicker::from_lang(&l))
             .unwrap_or_default();
         let mut app = Self {
@@ -606,7 +607,12 @@ impl App {
                 };
             }
         }
-        app.seed(seed, now);
+        // Seed states are demo/render QA only: a seeded
+        // entry/phase must never desync the secure buffer
+        // or fake a sign-in in the real greeter.
+        if !app.greetd {
+            app.seed(seed, now);
+        }
         app
     }
 
@@ -679,7 +685,7 @@ impl App {
         if !self.demo {
             if prefs.keyboard_code.is_some() {
                 match apply_keyboard(self.locale.keyboard().code) {
-                    Ok(msg) => notes.push(msg),
+                    Ok(msg) => notes.push(clean(&msg, 200)),
                     Err(e) => {
                         if e.starts_with("APPLIED_UNVERIFIED:") {
                             notes.push(format!("remembered keyboard applied but unverified: {e}"));
@@ -705,7 +711,7 @@ impl App {
             ] {
                 if on {
                     match self.a11y_launcher.set(tool, true) {
-                        Ok(msg) => notes.push(msg),
+                        Ok(msg) => notes.push(clean(&msg, 200)),
                         Err(e) => {
                             match tool {
                                 A11yTool::ScreenReader => self.a11y.screen_reader = false,
@@ -842,6 +848,13 @@ impl App {
         }
     }
 
+    /// Wipe the entry and forget when it was typed, so no
+    /// idle-clock residue survives a submit/cancel/switch.
+    fn clear_entry_state(&mut self) {
+        self.controller.entry_clear();
+        self.last_entry_input = None;
+    }
+
     fn click(&mut self, pt: Point) {
         if let Some(id) = self.hits.hit(pt).map(str::to_string) {
             self.activate(&id);
@@ -861,6 +874,9 @@ impl App {
             return;
         }
         self.last_submit = Some(now_i);
+        // The entry is consumed by this submit (or wiped by
+        // the greetd path); its idle clock must not survive.
+        self.last_entry_input = None;
         if self.greetd {
             self.greetd_submit();
             return;
@@ -937,7 +953,7 @@ impl App {
     /// error) means the stream state is unknown, so it is
     /// dropped and the next attempt reconnects.
     fn cancel_greetd(&mut self, reason: &str) {
-        self.controller.entry_clear();
+        self.clear_entry_state();
         self.prompt = None;
         self.prompt_deadline = None;
         self.pending_auth = None;
@@ -972,7 +988,7 @@ impl App {
     /// answer/start errors so greetd is not left holding an
     /// authenticated-but-abandoned conversation (login3).
     fn drop_greetd_with_cancel(&mut self) {
-        self.controller.entry_clear();
+        self.clear_entry_state();
         self.prompt = None;
         self.prompt_deadline = None;
         self.pending_auth = None;
@@ -1022,6 +1038,11 @@ impl App {
             .strip_suffix("\r\n")
             .or_else(|| text.strip_suffix('\n'))
             .unwrap_or(text);
+        if body.is_empty() {
+            self.status = "Nothing pasted: the text was empty.".into();
+            self.controller.announcement = self.status.clone();
+            return;
+        }
         if body.chars().count() > 256
             || body
                 .chars()
@@ -1037,12 +1058,20 @@ impl App {
             let len_before = self.controller.entry.len();
             self.push_entry(c);
             if self.controller.entry.len() != len_before + 1 {
+                // A blocked target wipes the pre-existing
+                // entry too; say so instead of claiming the
+                // field is untouched.
+                let wiped_existing = self.controller.entry.len() < before;
                 while self.controller.entry.len() > before {
                     self.controller.entry_backspace();
                 }
-                self.status =
+                self.status = if wiped_existing {
+                    "Pasted text refused and the existing entry was wiped: sign-in is currently blocked."
+                        .into()
+                } else {
                     "Pasted text refused whole: a character was not accepted; nothing entered."
-                        .into();
+                        .into()
+                };
                 self.controller.announcement = self.status.clone();
                 return;
             }
@@ -1119,12 +1148,15 @@ impl App {
         self.controller.users_source = users_source;
         self.controller.sessions_source = sessions_source;
         let mut changed = false;
-        if let Some((name, uid, _)) = &prev_user {
+        // Identity includes the sample flag: a real user
+        // replaced by a sample namesake (or vice versa) is a
+        // different sign-in target, not a preserved selection.
+        if let Some((name, uid, sample)) = &prev_user {
             match self
                 .controller
                 .users
                 .iter()
-                .position(|u| &u.username == name && u.uid == *uid)
+                .position(|u| &u.username == name && u.uid == *uid && u.sample == *sample)
             {
                 Some(i) => self.controller.selected_user = i,
                 None => {
@@ -1133,12 +1165,12 @@ impl App {
                 }
             }
         }
-        if let Some((id, exec, _)) = &prev_session {
+        if let Some((id, exec, sample)) = &prev_session {
             match self
                 .controller
                 .sessions
                 .iter()
-                .position(|x| &x.id == id && &x.exec == exec)
+                .position(|x| &x.id == id && &x.exec == exec && x.is_sample() == *sample)
             {
                 Some(i) => self.controller.selected_session = i,
                 None => {
@@ -1147,8 +1179,23 @@ impl App {
                 }
             }
         }
+        // A selection left out of range by an earlier empty
+        // readout recovers to the first entry instead of
+        // sticking at "no user selected" forever.
+        if self.controller.selected_user >= self.controller.users.len()
+            && !self.controller.users.is_empty()
+        {
+            self.controller.selected_user = 0;
+            changed = true;
+        }
+        if self.controller.selected_session >= self.controller.sessions.len()
+            && !self.controller.sessions.is_empty()
+        {
+            self.controller.selected_session = 0;
+            changed = true;
+        }
         if changed {
-            self.controller.entry_clear();
+            self.clear_entry_state();
             self.status =
                 "Selected user/session changed on disk; selection reset, entry wiped.".into();
         }
@@ -1161,16 +1208,28 @@ impl App {
             self.cancel_greetd("prompt idle timeout");
             self.status = "PAM prompt timed out; conversation cancelled and entry wiped.".into();
             self.controller.announcement = "Prompt timed out. Press Sign in to retry.".into();
-        } else if self.greetd
-            && self.prompt.is_none()
+        } else if self.greetd && self.prompt.is_some() {
+            // The target became blocked mid-prompt (family
+            // limits boundary, readout/sample change): cancel
+            // now rather than letting the user type a secret
+            // into a conversation that can only be refused.
+            if let Some(reason) = self.controller.greetd_blocked_reason(self.time.now_unix()) {
+                self.cancel_greetd("sign-in blocked during PAM prompt");
+                self.status = format!("Sign-in blocked: {reason}. Entry wiped.");
+                self.controller.announcement = self.status.clone();
+            }
+        } else if self.prompt.is_none()
             && self.controller.entry.len() > 0
             && self
                 .last_entry_input
                 .is_some_and(|t| now.duration_since(t) >= PROMPT_IDLE_TIMEOUT)
         {
-            self.controller.entry_clear();
-            self.last_entry_input = None;
+            // Every mode, not just greetd: a typed entry
+            // (even a length-only preview one, and a PIN)
+            // must not sit in the field indefinitely.
+            self.clear_entry_state();
             self.status = "Typed entry wiped after idle timeout.".into();
+            self.controller.announcement = self.status.clone();
         }
         // Power dialog auto-expires in the loop, not only on a
         // confirm click minutes later.
@@ -1211,7 +1270,7 @@ impl App {
                 self.prompt = None;
                 self.prompt_deadline = None;
                 self.pending_auth = None;
-                self.controller.entry_clear();
+                self.clear_entry_state();
                 self.status = "greetd connection lost; press Sign in to retry.".into();
                 return;
             };
@@ -1228,7 +1287,7 @@ impl App {
                 AuthMessageKind::Info | AuthMessageKind::Error => session.answer_none(),
             };
             entry.clear();
-            self.controller.entry_clear();
+            self.clear_entry_state();
             self.prompt = None;
             self.prompt_deadline = None;
             match result {
@@ -1248,24 +1307,24 @@ impl App {
         // Starting a new conversation: validate everything that
         // can fail before the user types a password.
         let Some(user) = self.controller.current_user().cloned() else {
-            self.controller.entry_clear();
+            self.clear_entry_state();
             self.status = "No user selected.".into();
             return;
         };
         if user.sample {
-            self.controller.entry_clear();
+            self.clear_entry_state();
             self.status =
                 "Refused: sample users cannot log in via greetd. Real /etc/passwd users are required."
                     .into();
             return;
         }
         let Some(session_info) = self.controller.current_session().cloned() else {
-            self.controller.entry_clear();
+            self.clear_entry_state();
             self.status = "No desktop session selected.".into();
             return;
         };
         if session_info.is_sample() {
-            self.controller.entry_clear();
+            self.clear_entry_state();
             self.status =
                 "Refused: sample sessions cannot be started. A real session .desktop file is required."
                     .into();
@@ -1274,7 +1333,7 @@ impl App {
         if let Err(e) = parse_exec_argv(&session_info.exec)
             .and_then(|argv| resolve_program_for_user(&argv, Some(user.uid)))
         {
-            self.controller.entry_clear();
+            self.clear_entry_state();
             self.status = format!(
                 "Refused: selected session cannot be started: {}",
                 clean(&e, 200)
@@ -1282,14 +1341,14 @@ impl App {
             return;
         }
         if let Some(reason) = self.controller.greetd_blocked_reason(now) {
-            self.controller.entry_clear();
+            self.clear_entry_state();
             self.status = format!("Family limits: {reason}");
             self.controller.announcement = reason.into();
             return;
         }
         let remaining = self.controller.current_lockout().remaining_secs(now);
         if remaining > 0 {
-            self.controller.entry_clear();
+            self.clear_entry_state();
             self.status = format!(
                 "Too many attempts. Try again in {}.",
                 format_countdown(remaining)
@@ -1300,7 +1359,7 @@ impl App {
             match GreetdSession::connect_env() {
                 Ok(session) => self.greetd_session = Some(session),
                 Err(e) => {
-                    self.controller.entry_clear();
+                    self.clear_entry_state();
                     self.status = format!("greetd unavailable: {}", clean(&e, 200));
                     return;
                 }
@@ -1308,7 +1367,7 @@ impl App {
         }
         // Anything typed before the first prompt is not an answer
         // to anything; wipe it rather than sending it as one.
-        self.controller.entry_clear();
+        self.clear_entry_state();
         self.pending_auth = Some(PendingAuth {
             username: user.username.clone(),
             uid: user.uid,
@@ -1378,7 +1437,7 @@ impl App {
                                     .checked_add(PROMPT_IDLE_TIMEOUT)
                                     .unwrap_or_else(Instant::now),
                             );
-                            self.controller.entry_clear();
+                            self.clear_entry_state();
                             if !notices.is_empty() {
                                 self.controller.announcement =
                                     format!("{} {message}", notices.join(" "));
@@ -1410,7 +1469,7 @@ impl App {
                         self.controller.greetd_blocked_reason(self.time.now_unix())
                     {
                         self.cancel_greetd("family limits at session start");
-                        self.controller.entry_clear();
+                        self.clear_entry_state();
                         self.prompt = None;
                         self.status = with_notices(&notices, format!("Family limits: {reason}"));
                         self.controller.announcement = reason.into();
@@ -1487,7 +1546,7 @@ impl App {
                     }
                     self.prompt = None;
                     self.prompt_deadline = None;
-                    self.controller.entry_clear();
+                    self.clear_entry_state();
                     self.status = "Session started by greetd. Exiting the greeter.".into();
                     self.controller.announcement = "Session started.".into();
                     self.should_exit = true;
@@ -1508,7 +1567,7 @@ impl App {
                     self.shake_started = Some(Instant::now());
                     self.prompt = None;
                     self.prompt_deadline = None;
-                    self.controller.entry_clear();
+                    self.clear_entry_state();
                     self.status = with_notices(
                         &notices,
                         if lockout_secs > 0 {
@@ -1532,7 +1591,7 @@ impl App {
                     self.prompt = None;
                     self.prompt_deadline = None;
                     self.pending_auth = None;
-                    self.controller.entry_clear();
+                    self.clear_entry_state();
                     // Stream may be desynced; reconnect on retry.
                     self.greetd_session = None;
                     self.status = format!(
@@ -1545,7 +1604,7 @@ impl App {
                     self.prompt = None;
                     self.prompt_deadline = None;
                     self.pending_auth = None;
-                    self.controller.entry_clear();
+                    self.clear_entry_state();
                     self.status = "greetd conversation cancelled.".into();
                     return;
                 }
@@ -1618,9 +1677,12 @@ impl App {
             return;
         }
         if let Some(name) = id.strip_prefix("theme:") {
-            if let Some(k) = chrome::theme_from_str(name) {
-                self.kind = k;
-                self.status = format!("{} theme", chrome::theme_name(k));
+            match chrome::theme_from_str(name) {
+                Some(k) => {
+                    self.kind = k;
+                    self.status = format!("{} theme", chrome::theme_name(k));
+                }
+                None => self.status = "Unknown theme; nothing changed.".into(),
             }
             return;
         }
@@ -1632,23 +1694,36 @@ impl App {
             {
                 return;
             }
+            // The pad exists only in PIN kind, and only
+            // single ASCII digits enter: a stale/forged
+            // `pin:x` / `pin:12` hit must not type into a
+            // password field or smuggle a multi-char entry.
+            if self.controller.entry.kind() != CredentialKind::Pin {
+                return;
+            }
             match d {
                 "back" => {
                     if self.controller.entry_backspace() {
                         self.note_entry_input();
                     }
                 }
-                "clear" => self.controller.entry_clear(),
+                "clear" => {
+                    self.clear_entry_state();
+                    self.status = "Entry cleared.".into();
+                }
                 _ => {
-                    if let Some(c) = d.chars().next() {
-                        self.push_entry(c);
+                    let mut chars = d.chars();
+                    if let (Some(c), None) = (chars.next(), chars.next()) {
+                        if c.is_ascii_digit() {
+                            self.push_entry(c);
+                        }
                     }
                 }
             }
             return;
         }
         if let Some(n) = id.strip_prefix("user:") {
-            if let Ok(i) = n.parse::<usize>() {
+            if let Some(i) = canonical_index(n) {
                 if i >= self.controller.users.len() {
                     return;
                 }
@@ -1657,8 +1732,9 @@ impl App {
                 }
                 let same = i == self.controller.selected_user;
                 if self.controller.select_user(i) || same {
+                    self.last_entry_input = None;
                     if same {
-                        self.controller.entry_clear();
+                        self.clear_entry_state();
                     }
                     self.status = format!(
                         "Selected {}. Entry cleared; lockout counters are per user.",
@@ -1675,7 +1751,7 @@ impl App {
             return;
         }
         if let Some(n) = id.strip_prefix("session:") {
-            if let Ok(i) = n.parse::<usize>() {
+            if let Some(i) = canonical_index(n) {
                 if i >= self.controller.sessions.len() {
                     return;
                 }
@@ -1684,8 +1760,9 @@ impl App {
                 }
                 let same = i == self.controller.selected_session;
                 if self.controller.select_session(i) || same {
+                    self.last_entry_input = None;
                     if same {
-                        self.controller.entry_clear();
+                        self.clear_entry_state();
                     }
                     let s = self.controller.current_session();
                     self.status = format!(
@@ -1709,6 +1786,9 @@ impl App {
                 "shutdown" => Some(PowerAction::ShutDown),
                 _ => None,
             };
+            if action.is_none() {
+                self.status = "Unknown power action; nothing planned.".into();
+            }
             if let Some(action) = action {
                 // Opening power cancels any PAM conversation
                 // and wipes the entry first: a secret must not
@@ -1722,7 +1802,7 @@ impl App {
                 if self.greetd && had_prompt {
                     self.cancel_greetd("power action requested");
                 } else {
-                    self.controller.entry_clear();
+                    self.clear_entry_state();
                 }
                 self.power_planned_deadline = None;
                 // Deadline-bound confirmation: a stale dialog
@@ -1756,6 +1836,7 @@ impl App {
                     return;
                 }
                 self.controller.sign_out_demo();
+                self.last_entry_input = None;
                 self.status = "Back at the greeter preview. No session was started.".into();
             }
             "kind-set:password" | "kind-set:pin" => {
@@ -1772,6 +1853,7 @@ impl App {
                 };
                 if next != self.controller.entry.kind() {
                     self.controller.entry_set_kind(next);
+                    self.last_entry_input = None;
                     self.controller.announcement =
                         format!("{} entry. Type to enter.", next.label());
                 }
@@ -1785,6 +1867,7 @@ impl App {
                 }
                 let next = self.controller.entry.kind().other();
                 self.controller.entry_set_kind(next);
+                self.last_entry_input = None;
                 self.controller.announcement = format!("{} entry. Type to enter.", next.label());
             }
             "hour12" => self.hour12 = !self.hour12,
@@ -1873,7 +1956,7 @@ impl App {
                     )
                 } else {
                     match apply_keyboard(self.locale.keyboard().code) {
-                        Ok(msg) => msg,
+                        Ok(msg) => clean(&msg, 240),
                         Err(e) => {
                             let failed = self.locale.keyboard();
                             if let Some(rest) = e.strip_prefix("APPLIED_UNVERIFIED: ") {
@@ -1907,7 +1990,7 @@ impl App {
                     )
                 } else {
                     match apply_keyboard(self.locale.keyboard().code) {
-                        Ok(msg) => msg,
+                        Ok(msg) => clean(&msg, 240),
                         Err(e) => {
                             let failed = self.locale.keyboard();
                             if let Some(rest) = e.strip_prefix("APPLIED_UNVERIFIED: ") {
@@ -1946,7 +2029,7 @@ impl App {
                         .a11y_launcher
                         .set(A11yTool::ScreenReader, self.a11y.screen_reader)
                     {
-                        Ok(msg) => self.status = msg,
+                        Ok(msg) => self.status = clean(&msg, 240),
                         Err(e) => {
                             // Roll back to the previous flag: a
                             // failed stop means it is still on.
@@ -1966,7 +2049,7 @@ impl App {
                         .a11y_launcher
                         .set(A11yTool::OnScreenKeyboard, self.a11y.on_screen_keyboard)
                     {
-                        Ok(msg) => self.status = msg,
+                        Ok(msg) => self.status = clean(&msg, 240),
                         Err(e) => {
                             self.a11y.on_screen_keyboard = prev;
                             self.status = clean(&e, 240);
@@ -1984,7 +2067,7 @@ impl App {
                         .a11y_launcher
                         .set(A11yTool::Magnifier, self.a11y.magnifier)
                     {
-                        Ok(msg) => self.status = msg,
+                        Ok(msg) => self.status = clean(&msg, 240),
                         Err(e) => {
                             if !e.starts_with("APPLIED_UNVERIFIED:") {
                                 self.a11y.magnifier = prev;
@@ -1995,11 +2078,20 @@ impl App {
                 }
             }
             "power-cancel" => {
+                // A stale hit after expiry must not rewrite
+                // status (or anything) for a dialog that is
+                // no longer up.
+                if self.power.phase == PowerPhase::Idle {
+                    return;
+                }
                 self.power.cancel();
                 self.power_planned_deadline = None;
                 self.status = "Power action cancelled. Nothing was executed.".into();
             }
             "power-confirm" => {
+                if !matches!(self.power.phase, PowerPhase::Confirming(_)) {
+                    return;
+                }
                 // Defence in depth: confirming power also
                 // cancels/wipes any conversation that somehow
                 // started behind the dialog.
@@ -2012,7 +2104,7 @@ impl App {
                 {
                     self.cancel_greetd("power action confirmed");
                 } else {
-                    self.controller.entry_clear();
+                    self.clear_entry_state();
                 }
                 let action = match self.power.phase {
                     PowerPhase::Confirming(a) => Some(a),
@@ -2040,6 +2132,9 @@ impl App {
                 }
             }
             "power-ok" => {
+                if !matches!(self.power.phase, PowerPhase::PlannedNotExecuted(_)) {
+                    return;
+                }
                 self.power.cancel();
                 self.power_planned_deadline = None;
                 self.status = "Preview only: no power action was executed.".into();
@@ -2060,6 +2155,68 @@ fn window_start(len: usize, selected: usize, visible: usize) -> usize {
     }
     let selected = selected.min(len - 1);
     selected.saturating_sub(visible / 2).min(len - visible)
+}
+
+/// Canonical hit-id index: one spelling per target, so
+/// `user:+1` / `user:01` cannot alias a visible row through
+/// a stale or forged hit id.
+fn canonical_index(text: &str) -> Option<usize> {
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// Hover damage must cover the whole row/button the pointer
+/// left or entered, however wide: a fixed box around the
+/// pointer leaves stale hover fill at the edges of wide
+/// user/session rows. Full-width strips at the old/new y.
+fn hover_damage_rects(width: u32, points: [Point; 2]) -> Vec<DamageRect> {
+    points
+        .iter()
+        .map(|pt| {
+            DamageRect::new(
+                0,
+                (pt.y - 48.0) as i32,
+                width.min(i32::MAX as u32) as i32,
+                96,
+            )
+        })
+        .collect()
+}
+
+/// PIN-pad button height that fits `available` px for four
+/// rows (40px at full size, compressed rather than letting
+/// the pad slide under the sign-in options row, whose hits
+/// would steal the last pad row). `None` when even a
+/// compressed pad cannot fit: keyboard entry still works.
+fn pin_pad_button_h(available: f32) -> Option<f32> {
+    let bh = ((available - 21.0) / 4.0).min(40.0);
+    (bh >= 24.0).then_some(bh)
+}
+
+/// Sign-in options widths shrunk proportionally to fit the
+/// panel, so no option button (or its hit) spills outside
+/// the card under the side cards.
+fn options_widths(panel_w: f32) -> [f32; 3] {
+    let base = [104.0f32, 72.0, 196.0];
+    let avail = (panel_w - 32.0).max(120.0);
+    let total: f32 = base.iter().sum::<f32>() + 16.0;
+    if total <= avail {
+        return base;
+    }
+    let scale = (avail - 16.0) / base.iter().sum::<f32>();
+    [base[0] * scale, base[1] * scale, base[2] * scale]
+}
+
+/// Dots shown for an entry and whether it overflows them.
+/// Overflow is a bare `+`, never the exact remaining count:
+/// the field must not disclose the exact entry length.
+fn entry_dots(len: usize) -> (usize, bool) {
+    (len.min(16), len > 16)
 }
 
 /// Rich OS-style hero backdrop inside the main panel: a soft
@@ -2211,6 +2368,16 @@ fn draw_clipped(
     }
     let glass = app.kind == ThemeKind::Glass;
     app.hits.clear();
+    // A modal dialog (or render-QA overlay) suppresses
+    // hover on everything behind it: a hovered-looking
+    // button under a scrim is a wrong-target invitation.
+    let modal = app.power.phase != PowerPhase::Idle
+        || app.controller.phase == GreeterPhase::SignedInDemo
+        || (app.ui_state != UiState::Normal && app.ui_state != UiState::Dialog);
+    let saved_hover = app.hover;
+    if modal {
+        app.hover = Point::new(-10.0, -10.0);
+    }
     let mut p = Painter::new(fb);
     p.set_scale(if scale.is_finite() && scale > 0.0 {
         scale
@@ -2221,6 +2388,25 @@ fn draw_clipped(
         p.push_clip(c);
     }
     chrome::draw_background(&mut p, w, h, app.kind, &pal);
+    if !w.is_finite() || !h.is_finite() || w < 640.0 || h < 480.0 {
+        // Too small for the greeter layout: say so instead
+        // of painting overlapping controls whose hits spill
+        // outside their cards. No hits are registered.
+        text.draw_center(
+            &mut p,
+            "Window too small for the greeter.",
+            (w.max(0.0)) / 2.0,
+            (h.max(0.0)) / 2.0,
+            type_token(14.0),
+            pal.ink,
+            true,
+        );
+        if clip.is_some() {
+            p.pop_clip();
+        }
+        app.hover = saved_hover;
+        return;
+    }
     // Deep navy sidebar (shared sidebar token, every theme):
     // small 18px crab mark, no tile, mode + honest source.
     let sidebar_w = if w >= breakpoint::SIDEBAR_W {
@@ -2280,16 +2466,10 @@ fn draw_clipped(
                 sidebar_w - space_token(28.0),
                 control_token(36.0),
             );
-            // No instant hover fill existed here; fade in the
-            // same white wash the active row uses (without its
-            // accent bar), gated like MouseMove damage.
-            let fade = app.hover_fades.fade(
-                (0, i),
-                i != 0
-                    && row.contains(app.hover)
-                    && app.power.phase == PowerPhase::Idle
-                    && app.controller.phase != GreeterPhase::SignedInDemo,
-            );
+            // Section rows are labels for the side cards,
+            // not buttons: no hover fill implying a click
+            // target that does nothing.
+            let fade = app.hover_fades.fade((0, i), false);
             if i == 0 {
                 p.rounded_rect(
                     row,
@@ -2390,12 +2570,17 @@ fn draw_clipped(
     let rw = (x0 + cw - space_token(16.0) - rx).max(120.0);
     draw_side_cards(app, text, &mut p, rx, cy, rw, ch, &pal, glass);
     if app.ui_state != UiState::Normal && app.ui_state != UiState::Dialog {
+        // The overlay covers the whole window: underlying
+        // hits must not stay clickable through it.
+        app.hits.clear();
         draw_state_overlay(app, text, &mut p, w, h, &pal);
     }
     if app.controller.phase == GreeterPhase::SignedInDemo {
+        app.hits.clear();
         draw_signed_in_dialog(app, text, &mut p, w, h, &pal);
     }
     if app.power.phase != PowerPhase::Idle {
+        app.hits.clear();
         draw_power_dialog(app, text, &mut p, w, h, &pal);
     }
     // Footer status pill.
@@ -2439,6 +2624,7 @@ fn draw_clipped(
     if clip.is_some() {
         p.pop_clip();
     }
+    app.hover = saved_hover;
 }
 
 /// Command pill: accent dot (cycles coral/teal/navy) |
@@ -2760,7 +2946,7 @@ fn draw_greeter_panel(
         // Visible PAM prompt: the answer is shown, by
         // definition. The fitted copy is wiped after drawing
         // instead of being dropped with the answer in it.
-        let mut fitted = text.fit(visible, type_token(16.0), 280.0);
+        let mut fitted = text.fit(visible, type_token(16.0), (field_w - 110.0).max(40.0));
         text.draw_center(
             p,
             &fitted,
@@ -2789,7 +2975,7 @@ fn draw_greeter_panel(
             false,
         );
     } else {
-        let dots = entry.len().min(16);
+        let (dots, overflow) = entry_dots(entry.len());
         let spacing = if dots > 1 {
             18.0f32.min((field_w - 110.0).max(40.0) / (dots as f32 - 1.0))
         } else {
@@ -2803,10 +2989,10 @@ fn draw_greeter_panel(
                 pal.ink,
             );
         }
-        if entry.len() > dots {
+        if overflow {
             text.draw(
                 p,
-                &format!("+{}", entry.len() - dots),
+                "+",
                 start + dots as f32 * spacing,
                 field.y() + 29.0,
                 type_token(12.0),
@@ -2841,7 +3027,12 @@ fn draw_greeter_panel(
     );
     app.hits.push(kind_btn, "kind-toggle");
     if app.demo {
-        let r = Rect::new(cx, y + 314.0, 180.0, control_token(32.0));
+        let r = Rect::new(
+            cx + 10.0,
+            y + 314.0,
+            (field_w / 2.0 - 10.0).max(90.0),
+            control_token(32.0),
+        );
         chrome::button(
             text,
             p,
@@ -2911,11 +3102,30 @@ fn draw_greeter_panel(
     }
 
     let pad_y = y + 378.0;
-    if entry.kind() == CredentialKind::Pin {
+    // The pad must end above the sign-in options row
+    // (y + h - 146): compress it, or omit it when the
+    // panel is too short, rather than letting the options
+    // hits steal its last row.
+    let pin_bh = pin_pad_button_h((y + h - 146.0 - 8.0) - pad_y);
+    if entry.kind() == CredentialKind::Pin && pin_bh.is_none() {
+        text.draw_center(
+            p,
+            "Type your PIN on the keyboard.",
+            cx,
+            pad_y + 32.0,
+            type_token(13.5),
+            pal.muted,
+            false,
+        );
+    } else if entry.kind() == CredentialKind::Pin {
         let labels = [
             "1", "2", "3", "4", "5", "6", "7", "8", "9", "Clear", "0", "Back",
         ];
-        let (bw, bh, gap) = (104.0, 40.0, 7.0);
+        let (bw, bh, gap) = (
+            104.0f32.min((w - 46.0).max(180.0) / 3.0),
+            pin_bh.unwrap_or(40.0),
+            7.0,
+        );
         let start_x = cx - (bw * 3.0 + gap * 2.0) / 2.0;
         for (i, label) in labels.iter().enumerate() {
             let r = Rect::new(
@@ -3019,7 +3229,7 @@ fn draw_greeter_panel(
             ),
             ("Face / fingerprint: not wired", None, false),
         ];
-        let widths = [104.0f32, 72.0, 196.0];
+        let widths = options_widths(w);
         let total: f32 = widths.iter().sum::<f32>() + space_token(16.0);
         let mut ox = cx - total / 2.0;
         for (i, (label, id, selected)) in options.iter().enumerate() {
@@ -3350,7 +3560,7 @@ fn draw_side_cards(
         );
         text.draw_right(
             p,
-            &right,
+            &text.fit(&right, type_token(12.0), (w - space_token(260.0)).max(0.0)),
             row.x() + row.width() - space_token(14.0),
             ry + 23.0,
             type_token(12.0),
@@ -3612,13 +3822,17 @@ fn draw_side_cards(
         type_token(11.5),
         pal.faint,
     );
-    let mut bx = x + w - space_token(16.0) - 118.0 * 3.0 - space_token(16.0);
+    // Buttons shrink to the card instead of spilling left
+    // over the Power label / outside the card at narrow
+    // widths (their hits would follow them out).
+    let power_bw = 118.0f32.min(((w - space_token(32.0)) / 3.0 - space_token(8.0)).max(40.0));
+    let mut bx = x + w - space_token(16.0) - power_bw * 3.0 - space_token(16.0);
     for (label, id) in [
         ("Sleep", "power:sleep"),
         ("Restart", "power:restart"),
         ("Shut down", "power:shutdown"),
     ] {
-        let r = Rect::new(bx, py, 118.0, control_token(42.0));
+        let r = Rect::new(bx, py, power_bw, control_token(42.0));
         chrome::button(
             text,
             p,
@@ -3630,7 +3844,7 @@ fn draw_side_cards(
             type_token(13.5),
         );
         app.hits.push(r, id);
-        bx += 118.0 + space_token(8.0);
+        bx += power_bw + space_token(8.0);
     }
 }
 
@@ -3950,6 +4164,15 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     }
     while let Some(arg) = it.next() {
         count += 1;
+        // Bounded argv: the documented flags need at most a
+        // dozen tokens, and no value (path included) exceeds
+        // the path cap. Refuse hostile bulk by name.
+        if count > 32 {
+            return Err("too many arguments (try --help)".into());
+        }
+        if arg.len() > 4096 {
+            return Err("argument is oversize (try --help)".into());
+        }
         let (key, inline) = match arg.split_once('=') {
             Some((k, v)) => (k.to_string(), Some(v.to_string())),
             None => (arg.clone(), None),
@@ -4188,6 +4411,9 @@ fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err("refusing symlinked/non-regular render destination".into());
         }
+        // Documented never-clobber, refused here by name
+        // rather than as a generic open failure later.
+        return Err("refusing existing render destination (never clobbers)".into());
     }
     let mut cur = path.parent();
     let mut missing = 0usize;
@@ -4581,6 +4807,11 @@ fn main() {
     let mut last_clock_sec = app.time.now_unix();
     let mut hover_last_tick = Instant::now();
     let mut hover_prev = app.hover;
+    // Press/release target: activation happens on release
+    // over the same hit, so pressing a button (above all
+    // power-confirm) and dragging off it cancels instead
+    // of firing on mouse-down.
+    let mut pressed: Option<String> = None;
     loop {
         app.tick();
         // Advance hover fades; while animating damage the
@@ -4595,13 +4826,8 @@ fn main() {
             && app.power.phase == PowerPhase::Idle
             && app.controller.phase != GreeterPhase::SignedInDemo
         {
-            for pt in [hover_prev, app.hover] {
-                damage.add_rect(DamageRect::new(
-                    (pt.x - 280.0) as i32,
-                    (pt.y - 48.0) as i32,
-                    560,
-                    96,
-                ));
+            for rect in hover_damage_rects(w, [hover_prev, app.hover]) {
+                damage.add_rect(rect);
             }
             pending.invalidate_region();
         }
@@ -4630,6 +4856,24 @@ fn main() {
                 w = width;
                 h = height;
                 fb = None;
+                // Hits describe the old geometry until the
+                // next draw; a click landing before it must
+                // not hit a target that has moved.
+                app.hits.clear();
+                pressed = None;
+                pending.request_full();
+            }
+            Some(Event::Focus(false)) => {
+                // A release missed while unfocused must not
+                // leave Enter (or a press) stuck down, and
+                // hover must not paint a target the pointer
+                // has left. The entry itself is kept: an
+                // on-screen keyboard / reader taking focus
+                // mid-entry is legitimate, and the idle
+                // wipe still bounds it.
+                app.enter_down = false;
+                app.hover = Point::new(-10.0, -10.0);
+                pressed = None;
                 pending.request_full();
             }
             Some(Event::MouseMove { x, y, .. }) => {
@@ -4639,13 +4883,8 @@ fn main() {
                 if app.power.phase == PowerPhase::Idle
                     && app.controller.phase != GreeterPhase::SignedInDemo
                 {
-                    for pt in [old, app.hover] {
-                        damage.add_rect(DamageRect::new(
-                            (pt.x - 280.0) as i32,
-                            (pt.y - 48.0) as i32,
-                            560,
-                            96,
-                        ));
+                    for rect in hover_damage_rects(w, [old, app.hover]) {
+                        damage.add_rect(rect);
                     }
                     pending.invalidate_region();
                 }
@@ -4656,7 +4895,25 @@ fn main() {
                 button: MouseButton::Left,
                 ..
             }) => {
-                app.click(Point::new(x as f32, y as f32));
+                pressed = app
+                    .hits
+                    .hit(Point::new(x as f32, y as f32))
+                    .map(str::to_string);
+            }
+            Some(Event::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                ..
+            }) => {
+                let released = app
+                    .hits
+                    .hit(Point::new(x as f32, y as f32))
+                    .map(str::to_string);
+                if released.is_some() && released == pressed {
+                    app.click(Point::new(x as f32, y as f32));
+                }
+                pressed = None;
                 pending.request_full();
             }
             Some(Event::Text(s)) => {
@@ -4695,17 +4952,18 @@ fn main() {
                     PKey::Enter => {
                         if !app.enter_down {
                             app.enter_down = true;
-                            if app.power.phase != PowerPhase::Idle {
+                            if matches!(app.power.phase, PowerPhase::PlannedNotExecuted(_)) {
                                 // Planned dialog: Enter is OK, not a
                                 // false expiry (login6).
-                                app.activate(
-                                    if matches!(app.power.phase, PowerPhase::PlannedNotExecuted(_))
-                                    {
-                                        "power-ok"
-                                    } else {
-                                        "power-confirm"
-                                    },
-                                );
+                                app.activate("power-ok");
+                            } else if app.power.phase != PowerPhase::Idle {
+                                // Enter must never confirm a power
+                                // action: it is the sign-in key, and
+                                // a stray/repeated Enter behind the
+                                // dialog would shut the machine down.
+                                app.status =
+                                    "Use the confirm button to proceed, or Escape to cancel."
+                                        .into();
                             } else if app.controller.phase == GreeterPhase::Greeter {
                                 app.submit();
                             }
@@ -4719,7 +4977,8 @@ fn main() {
                         } else if app.controller.phase == GreeterPhase::SignedInDemo {
                             app.activate("signout");
                         } else {
-                            app.controller.entry_clear();
+                            app.clear_entry_state();
+                            app.status = "Entry cleared.".into();
                         }
                     }
                     PKey::Tab => {
@@ -6028,5 +6287,153 @@ mod control_token_tests {
                 nominal * 2.0
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod login8_tests {
+    use super::*;
+    fn demo_app() -> App {
+        App::new(
+            ThemeKind::Light,
+            true,
+            false,
+            false,
+            -300,
+            crabby_login::time::OffsetSource::Explicit,
+            None,
+            SeedState::Greeter,
+            None,
+        )
+    }
+
+    #[test]
+    fn login8_env_errors_never_echo_values() {
+        let err = env_accent(Some("secret-accent".into())).unwrap_err();
+        assert!(!err.contains("secret"), "{err}");
+        let err = env_ui_state(Some("secret-state".into())).unwrap_err();
+        assert!(!err.contains("secret"), "{err}");
+    }
+
+    #[test]
+    fn login8_canonical_ids_and_pin_gate() {
+        assert_eq!(canonical_index("0"), Some(0));
+        assert_eq!(canonical_index("12"), Some(12));
+        for bad in ["", "+1", "01", " 1", "1 ", "-1", "99999999999999999999"] {
+            assert_eq!(canonical_index(bad), None, "{bad:?}");
+        }
+        let mut app = demo_app();
+        app.push_text("secret1");
+        // Aliased user id must not reselect (and wipe) the row.
+        app.activate("user:00");
+        assert_eq!(app.controller.entry.len(), 7);
+        app.activate("user:+0");
+        assert_eq!(app.controller.entry.len(), 7);
+        // PIN pad ids do not type into a password field.
+        app.activate("pin:1");
+        assert_eq!(app.controller.entry.len(), 7);
+        app.controller.entry_set_kind(CredentialKind::Pin);
+        for bad in ["pin:12", "pin:x", "pin:", "pin:-"] {
+            app.activate(bad);
+            assert_eq!(app.controller.entry.len(), 0, "{bad} entered");
+        }
+        app.activate("pin:1");
+        assert_eq!(app.controller.entry.len(), 1);
+        app.activate("pin:clear");
+        assert_eq!(app.controller.entry.len(), 0);
+        assert!(app.last_entry_input.is_none());
+    }
+
+    #[test]
+    fn login8_preview_entry_idle_wipes_and_empty_paste_is_honest() {
+        let mut app = demo_app();
+        app.push_text("");
+        assert!(app.status.contains("Nothing pasted"), "{}", app.status);
+        app.push_text("secret1");
+        app.last_entry_input = Some(Instant::now() - PROMPT_IDLE_TIMEOUT);
+        app.tick();
+        assert_eq!(app.controller.entry.len(), 0, "preview entry sat forever");
+        assert!(app.status.contains("idle timeout"), "{}", app.status);
+        assert!(app.last_entry_input.is_none());
+    }
+
+    #[test]
+    fn login8_stale_power_hits_do_nothing() {
+        let mut app = demo_app();
+        app.push_text("secret1");
+        let status = app.status.clone();
+        for id in ["power-confirm", "power-ok", "power-cancel"] {
+            app.activate(id);
+            assert_eq!(app.controller.entry.len(), 7, "{id} wiped entry");
+            assert_eq!(app.status, status, "{id} rewrote status");
+            assert_eq!(app.power.phase, PowerPhase::Idle);
+        }
+    }
+
+    #[test]
+    fn login8_blocked_prompt_cancels_in_tick() {
+        let mut app = demo_app();
+        app.greetd = true;
+        app.controller.enable_secure_entry();
+        app.prompt = Some(AuthMessageKind::Secret);
+        app.prompt_deadline = Some(Instant::now() + Duration::from_secs(60));
+        // Sample users cannot sign in via greetd: the prompt
+        // is cancelled now, not after a secret is typed.
+        app.tick();
+        assert!(app.prompt.is_none());
+        assert!(app.status.contains("blocked"), "{}", app.status);
+    }
+
+    #[test]
+    fn login8_geometry_helpers() {
+        // Hover damage spans the full row width.
+        let rects = hover_damage_rects(1280, [Point::new(10.0, 100.0), Point::new(1200.0, 300.0)]);
+        assert!(rects.iter().all(|r| r.x == 0 && r.w == 1280));
+        // PIN pad compresses to fit above the options row and
+        // is omitted when it cannot.
+        assert_eq!(pin_pad_button_h(188.0), Some(40.0));
+        let bh = pin_pad_button_h(148.0).unwrap();
+        assert!(bh * 4.0 + 21.0 <= 148.0);
+        assert_eq!(pin_pad_button_h(100.0), None);
+        // Options fit the panel at narrow widths.
+        for w in [240.0f32, 309.0, 420.0, 800.0] {
+            let widths = options_widths(w);
+            assert!(widths.iter().sum::<f32>() + 16.0 <= (w - 32.0).max(120.0) + 0.01);
+        }
+        assert_eq!(entry_dots(3), (3, false));
+        assert_eq!(entry_dots(16), (16, false));
+        assert_eq!(entry_dots(40), (16, true));
+    }
+
+    #[test]
+    fn login8_args_bounded_and_render_never_clobbers() {
+        let many: Vec<String> = (0..33).map(|_| "--demo".to_string()).collect();
+        assert!(parse_args(many).is_err());
+        assert!(parse_args(vec!["x".repeat(4097)]).is_err());
+        let dir = std::env::temp_dir().join(format!("crabby-login-login8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("out.png");
+        std::fs::write(&existing, b"keep").unwrap();
+        assert!(check_render_destination(&existing).is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn login8_greetd_never_seeded() {
+        let app = App::new(
+            ThemeKind::Light,
+            false,
+            true,
+            false,
+            0,
+            crabby_login::time::OffsetSource::Explicit,
+            None,
+            SeedState::SignedIn,
+            None,
+        );
+        assert_eq!(app.controller.phase, GreeterPhase::Greeter);
+        assert_eq!(app.controller.entry.len(), 0);
     }
 }
