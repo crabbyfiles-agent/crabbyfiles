@@ -206,7 +206,7 @@ pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 pub fn is_leap_year(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    foundation::time::is_leap_year(year)
 }
 
 pub fn days_in_month(year: i64, month: u32) -> u32 {
