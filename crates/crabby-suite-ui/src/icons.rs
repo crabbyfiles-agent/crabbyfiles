@@ -430,7 +430,7 @@ pub fn draw_glyph(p: &mut Painter, glyph: IconGlyph, c: Point, s: f32, color: Co
                 s * 0.2,
                 color,
             );
-            let ink = crate::chrome::hex(0x10243e);
+            let ink = crate::chrome::NAVY;
             p.line(
                 Point::new(x - s * 0.6, y - s * 0.35),
                 Point::new(x - s * 0.15, y),

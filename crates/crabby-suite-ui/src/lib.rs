@@ -3,8 +3,9 @@
 //! Clipboard and Paint carried byte-identically (plus the PNG-only
 //! copies in Notes, Calendar and Browser).
 //!
-//! * [`chrome`] — glyph-cached text, the navy / crab-orange / paper
-//!   palette in Light, Dark and Glass, drawn crab mark, title bar
+//! * [`chrome`] — glyph-cached text, the neutral OS palette
+//!   (`Pal`, crab-orange accent) in Light, Dark and Glass, drawn
+//!   crab mark, title bar
 //!   with theme switcher, status bar, buttons, tabs, chips/status
 //!   pills, search bar, modal dialog panel and the click-hit
 //!   registry.
@@ -167,13 +168,14 @@ mod token_tests {
         assert_eq!(os::RADIUS_MD, radius::CONTROL);
         assert_eq!(os::RADIUS_LG, radius::CARD);
         assert_eq!(os::RADIUS_XL, radius::DIALOG);
-        // The documented traps stay traps, pinned so nobody
-        // "fixes" them by accident: WINDOW_TITLE_H (44) is not
-        // the drawn title height (48), and nominal PILL (11)
-        // is not the real pill radius (chip_h/2 = 13 default).
+        // WINDOW_TITLE_H (44) is the documented trap: not the
+        // drawn title height (48), pinned so nobody "fixes" it
+        // by accident. Nominal PILL is the correct 100% value
+        // (chip_h/2 = 13 default), deprecated only because it
+        // does not follow the density sliders.
         assert_ne!(os::WINDOW_TITLE_H, TITLE_H);
         assert_eq!(m.title_h, TITLE_H);
-        assert_ne!(radius::PILL, m.pill_radius());
+        assert_eq!(radius::PILL, m.pill_radius());
         assert_eq!(m.pill_radius(), 13.0);
     }
 
@@ -201,6 +203,31 @@ mod token_tests {
         assert_eq!(title_h(), m.title_h);
         assert_eq!(status_h(), m.status_h);
         set_density(UiDensity::default());
+    }
+
+    #[test]
+    fn single_navy_owner_pinned() {
+        // chrome::NAVY / crate-root NAVY alias the palette
+        // anchor the AppPalette Light surfaces derive from;
+        // the old dead 0x10243e copy is gone for good.
+        assert_eq!(NAVY, crate::palette::NAVY);
+        assert_eq!(chrome::NAVY, crate::palette::NAVY);
+        assert_eq!((NAVY.r, NAVY.g, NAVY.b), (0x12, 0x2a, 0x45));
+    }
+
+    #[test]
+    fn os_danger_divergence_pinned() {
+        // Same token name (color.semantic.danger), deliberately
+        // surface-specific values: OS-chrome reds on OsTokens,
+        // suite-content reds on Pal. Pinned so a future
+        // unification is a conscious visual change, not drift.
+        for kind in KINDS {
+            assert_ne!(
+                default_tokens(kind).danger,
+                palette(kind).danger,
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]
