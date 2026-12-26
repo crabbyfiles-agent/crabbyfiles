@@ -29,7 +29,7 @@ use crabby_suite_ui::{
     app_palette, app_palette_with_accent, load_shared_accent, scrim_alpha, shadow_alpha,
     wash_alpha, AccentChoice,
 };
-use crabby_suite_ui::{elevation, hover_fill, icon_token, radius_token, HoverFades};
+use crabby_suite_ui::{elevation, hover_fill, icon_token, radius_token, stroke, HoverFades};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -1180,7 +1180,7 @@ fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
         );
     }
     p.rounded_rect(r, radius, pal.card);
-    p.border(r, radius, 1.0, pal.line);
+    p.border(r, radius, stroke::HAIRLINE, pal.line);
 }
 
 fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, danger: bool) {
@@ -1207,7 +1207,7 @@ fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, danger:
     p.border(
         r,
         radius_token(10.0),
-        1.0,
+        stroke::HAIRLINE,
         if danger {
             suite::palette(app.theme.kind).danger.with_alpha(160)
         } else {
@@ -1222,7 +1222,7 @@ fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, danger:
 fn level_icon(text: &Text, p: &mut Painter, c: Point, level: Level, color: Color) {
     match level {
         Level::Debug => {
-            p.circle_border(c, 8.0, 1.8, color);
+            p.circle_border(c, 8.0, stroke::EMPHASIS, color);
             p.circle(c, 2.4, color);
         }
         Level::Info => {
@@ -1253,13 +1253,13 @@ fn level_icon(text: &Text, p: &mut Painter, c: Point, level: Level, color: Color
                 p.line(
                     Point::new(c.x - 3.5, c.y - 3.5),
                     Point::new(c.x + 3.5, c.y + 3.5),
-                    2.0,
+                    stroke::FOCUS,
                     Color::WHITE,
                 );
                 p.line(
                     Point::new(c.x + 3.5, c.y - 3.5),
                     Point::new(c.x - 3.5, c.y + 3.5),
-                    2.0,
+                    stroke::FOCUS,
                     Color::WHITE,
                 );
             } else {
@@ -1276,11 +1276,11 @@ fn source_icon(p: &mut Painter, tile: Rect, kind: SourceKind, fg: Color) {
         SourceKind::Journal => {
             // Book: cover + spine + lines.
             let r = Rect::new(c.x - 8.0, c.y - 10.0, 16.0, 20.0);
-            p.border(r, 3.0, 1.8, fg);
+            p.border(r, 3.0, stroke::EMPHASIS, fg);
             p.line(
                 Point::new(r.x() + 4.0, r.y() + 2.0),
                 Point::new(r.x() + 4.0, r.bottom() - 2.0),
-                1.6,
+                stroke::GLYPH,
                 fg,
             );
             for i in 0..3 {
@@ -1288,20 +1288,20 @@ fn source_icon(p: &mut Painter, tile: Rect, kind: SourceKind, fg: Color) {
                 p.line(
                     Point::new(r.x() + 7.0, y),
                     Point::new(r.right() - 3.0, y),
-                    1.6,
+                    stroke::GLYPH,
                     fg,
                 );
             }
         }
         SourceKind::LogFile => {
             let r = Rect::new(c.x - 7.0, c.y - 10.0, 14.0, 20.0);
-            p.border(r, 2.0, 1.8, fg);
+            p.border(r, 2.0, stroke::EMPHASIS, fg);
             for i in 0..3 {
                 let y = r.y() + 6.0 + i as f32 * 4.5;
                 p.line(
                     Point::new(r.x() + 3.0, y),
                     Point::new(r.right() - 3.0, y),
-                    1.6,
+                    stroke::GLYPH,
                     fg,
                 );
             }
@@ -1309,32 +1309,32 @@ fn source_icon(p: &mut Painter, tile: Rect, kind: SourceKind, fg: Color) {
         SourceKind::Dmesg => {
             // Chip with pins.
             let r = Rect::new(c.x - 7.0, c.y - 7.0, 14.0, 14.0);
-            p.border(r, 2.0, 1.8, fg);
+            p.border(r, 2.0, stroke::EMPHASIS, fg);
             p.circle(c, 2.6, fg);
             for i in -1..=1 {
                 let o = i as f32 * 5.0;
                 p.line(
                     Point::new(c.x + o, r.y()),
                     Point::new(c.x + o, r.y() - 4.0),
-                    1.6,
+                    stroke::GLYPH,
                     fg,
                 );
                 p.line(
                     Point::new(c.x + o, r.bottom()),
                     Point::new(c.x + o, r.bottom() + 4.0),
-                    1.6,
+                    stroke::GLYPH,
                     fg,
                 );
                 p.line(
                     Point::new(r.x(), c.y + o),
                     Point::new(r.x() - 4.0, c.y + o),
-                    1.6,
+                    stroke::GLYPH,
                     fg,
                 );
                 p.line(
                     Point::new(r.right(), c.y + o),
                     Point::new(r.right() + 4.0, c.y + o),
-                    1.6,
+                    stroke::GLYPH,
                     fg,
                 );
             }
@@ -1349,12 +1349,17 @@ fn source_icon(p: &mut Painter, tile: Rect, kind: SourceKind, fg: Color) {
             }
         }
         SourceKind::MacUnifiedLog => {
-            p.circle_border(c, 9.0, 1.8, fg);
-            p.line(Point::new(c.x, c.y), Point::new(c.x, c.y - 6.0), 1.8, fg);
+            p.circle_border(c, 9.0, stroke::EMPHASIS, fg);
+            p.line(
+                Point::new(c.x, c.y),
+                Point::new(c.x, c.y - 6.0),
+                stroke::EMPHASIS,
+                fg,
+            );
             p.line(
                 Point::new(c.x, c.y),
                 Point::new(c.x + 4.5, c.y + 2.0),
-                1.8,
+                stroke::EMPHASIS,
                 fg,
             );
         }
@@ -1471,7 +1476,7 @@ fn draw_clipped(
     // Footer status pill + hints.
     let fr = l.status_bar;
     p.rounded_rect(fr, radius_token(16.0), pal.card);
-    p.border(fr, radius_token(16.0), 1.0, pal.line);
+    p.border(fr, radius_token(16.0), stroke::HAIRLINE, pal.line);
     p.circle(Point::new(fr.x() + 18.0, fr.center().y), 4.0, accent_fill);
     let hints =
         "Type to search · Ctrl+S view · F6 views · Ctrl+F follow · Ctrl+E export · F5 refresh";
@@ -1508,9 +1513,9 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         44.0,
     );
     p.rounded_rect(pill_r, radius_token(22.0), pal.card);
-    p.border(pill_r, radius_token(22.0), 1.0, pal.line);
+    p.border(pill_r, radius_token(22.0), stroke::HAIRLINE, pal.line);
     p.circle(l.accent_btn.center(), 10.0, accent_fill);
-    p.circle_border(l.accent_btn.center(), 10.0, 1.5, pal.line);
+    p.circle_border(l.accent_btn.center(), 10.0, stroke::RING, pal.line);
     for (i, name) in ["Light", "Dark", "Glass"].into_iter().enumerate() {
         let r = l.theme_btns[i];
         let active = app.theme.kind == [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i];
@@ -1722,17 +1727,17 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p.line(
                 Point::new(box_r.x() + 4.0, box_r.center().y),
                 Point::new(box_r.center().x - 1.0, box_r.bottom() - 5.0),
-                2.0,
+                stroke::FOCUS,
                 pal.on_accent,
             );
             p.line(
                 Point::new(box_r.center().x - 1.0, box_r.bottom() - 5.0),
                 Point::new(box_r.right() - 4.0, box_r.y() + 5.0),
-                2.0,
+                stroke::FOCUS,
                 pal.on_accent,
             );
         } else {
-            p.border(box_r, radius_token(5.0), 1.0, white_a);
+            p.border(box_r, radius_token(5.0), stroke::HAIRLINE, white_a);
         }
         level_icon(
             text,
@@ -1791,17 +1796,17 @@ fn draw_main(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEve
     let pal = app_palette_with_accent(t.kind, app.accent);
     let accent_fill = pal.accent;
     p.rounded_rect(s, radius_token(19.0), pal.card);
-    p.border(s, radius_token(19.0), 1.0, pal.line);
+    p.border(s, radius_token(19.0), stroke::HAIRLINE, pal.line);
     p.circle_border(
         Point::new(s.x() + 20.0, s.center().y - 2.0),
         6.0,
-        1.8,
+        stroke::EMPHASIS,
         t.text_faint,
     );
     p.line(
         Point::new(s.x() + 24.5, s.center().y + 2.5),
         Point::new(s.x() + 29.0, s.center().y + 7.0),
-        1.8,
+        stroke::EMPHASIS,
         t.text_faint,
     );
     if app.filter.query.is_empty() {
@@ -1827,7 +1832,7 @@ fn draw_main(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEve
     // Export format segmented control + Export + Clear view.
     let seg = Rect::new(l.format_btns[0].x(), l.format_btns[0].y(), 56.0 * 3.0, 38.0);
     p.rounded_rect(seg, radius_token(19.0), pal.card);
-    p.border(seg, radius_token(19.0), 1.0, pal.line);
+    p.border(seg, radius_token(19.0), stroke::HAIRLINE, pal.line);
     for (i, fmt) in [ExportFormat::Text, ExportFormat::Csv, ExportFormat::Json]
         .iter()
         .enumerate()
@@ -1942,7 +1947,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEv
     p.line(
         Point::new(l.table.x() + 12.0, l.header.bottom()),
         Point::new(l.table.right() - 12.0, l.header.bottom()),
-        1.0,
+        stroke::HAIRLINE,
         t.border,
     );
 
@@ -2108,7 +2113,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     p.border(
         pill,
         radius_token(13.0),
-        1.0,
+        stroke::HAIRLINE,
         level_color(e.level, t).with_alpha(140),
     );
     level_icon(
@@ -2206,7 +2211,7 @@ fn draw_confirm_dialog(app: &App, text: &Text, p: &mut Painter, l: &Layout, w: f
         Color::BLACK.with_alpha(shadow_alpha::DIALOG),
     );
     p.rounded_rect(d, radius_token(16.0), t.dialog_surface());
-    p.border(d, radius_token(16.0), 1.0, t.border);
+    p.border(d, radius_token(16.0), stroke::HAIRLINE, t.border);
 
     level_icon(
         text,
@@ -2257,7 +2262,12 @@ fn draw_confirm_dialog(app: &App, text: &Text, p: &mut Painter, l: &Layout, w: f
         radius_token(10.0),
         danger.with_alpha(wash_alpha::HOVER_STRONG),
     );
-    p.border(r, radius_token(10.0), 1.0, danger.with_alpha(180));
+    p.border(
+        r,
+        radius_token(10.0),
+        stroke::HAIRLINE,
+        danger.with_alpha(180),
+    );
     text.draw_center(
         p,
         "Clear view",
@@ -3557,5 +3567,22 @@ mod icon_token_tests {
             );
         }
         assert_eq!(crabby_suite_ui::icon_token_with(at(100), f32::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod stroke_token_tests {
+    use super::stroke;
+
+    #[test]
+    fn stroke_width_levels_pinned() {
+        // Shared stroke.width.* levels pin the exact nominal
+        // widths this app drew before adoption; the painter
+        // applies UI scale downstream.
+        assert_eq!(stroke::HAIRLINE, 1.0);
+        assert_eq!(stroke::RING, 1.5);
+        assert_eq!(stroke::GLYPH, 1.6);
+        assert_eq!(stroke::EMPHASIS, 1.8);
+        assert_eq!(stroke::FOCUS, 2.0);
     }
 }
