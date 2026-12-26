@@ -1062,64 +1062,13 @@ pub fn state_path(home: &Path) -> PathBuf {
 /// A present-but-malformed file is an error, never a reset.
 pub fn load_state(home: &Path) -> Result<Option<StoreState>, String> {
     let path = state_path(home);
-    // Only absence is Ok(None). A symlink, directory, FIFO or
-    // other non-file is present-but-malformed: treating it as
-    // absent would silently reset installed/history and the
-    // anti-rollback clock, and following a symlink would read
-    // state from wherever it points. Single open with
-    // O_NOFOLLOW|O_NONBLOCK on Unix (no stat-then-open race, a
-    // swapped-in FIFO cannot hang the open), regular-file
-    // check by fstat on the opened handle, bounded read.
-    // Windows has no O_NOFOLLOW in std: keep the metadata
-    // pre-check there (narrows, not eliminates, the race).
-    #[cfg(not(unix))]
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-            return Err(format!(
-                "store state {} is not a regular non-symlink file; refusing",
-                path.display()
-            ))
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-    }
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        ))]
-        options.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK (BSD)
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        )))]
-        options.custom_flags(0o400_000 | 0o4_000); // O_NOFOLLOW | O_NONBLOCK (Linux)
-    }
-    let file = match options.open(&path) {
+    // Only absence is Ok(None); single foundation open refuses
+    // symlink/FIFO/non-regular (see open_regular_nofollow).
+    let file = match crate::open_regular_nofollow(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    match file.metadata() {
-        Ok(meta) if meta.is_file() => {}
-        _ => {
-            return Err(format!(
-                "store state {} is not a regular non-symlink file; refusing",
-                path.display()
-            ))
-        }
-    }
     // Bounded read: a state file is small; never slurp an
     // unbounded file a tamperer planted in the store home.
     let text = {
