@@ -130,7 +130,7 @@ pub use palette::{
     accent_from_config, accent_from_config_str, app_pal, app_pal_with_accent, app_palette,
     app_palette_with_accent, load_shared_accent, AccentChoice, AppPalette,
 };
-pub use png::{encode_png_argb, encode_png_rgba};
+pub use png::{adler32, crc32, encode_png_argb, encode_png_rgba, png_chunk};
 pub use tokens::{
     breakpoint, breakpoint_token, content, content_token, dialog, dialog_token, elevation,
     elevation_token, icon_token, icon_token_with, panel_size, panel_token, row_pitch,
