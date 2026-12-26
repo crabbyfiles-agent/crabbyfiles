@@ -27,6 +27,34 @@ version (currently 0.2.0, pre-release).
   formulas return #VALUE! instead of attempting huge
   allocations.
 
+### Browser: layout APIs, retained Boa runtime, CSP follow-ups 2026-12-26
+
+- Layout APIs return real geometry: the engine records
+  border-box rects (client/scroll sizes included) per DOM
+  path; Boa `getBoundingClientRect`/`getClientRects`/
+  `offset*`/`client*`/`scroll*` read them (relayout after
+  DOM mutation), and the own-JS engine reads the same
+  rects shell-synced after layout. Inline elements share
+  the nearest recorded ancestor box (labeled limit).
+- Retained Boa runtime: the page realm stays alive after
+  load; shell input dispatch and timer pumps reach page
+  listeners/globals (`boa_retained_dispatch`/`_pump`/
+  `_eval`), with DOM mutations synced back. Alerts and
+  navigation from Boa handlers are not yet surfaced.
+- Remy #1458 review fixes: 'unsafe-eval' enforced in Boa
+  via HostEnsureCanCompileStrings (eval, Function, and
+  async/generator constructor bypasses all blocked); host
+  natives captured inside the prelude IIFE (bare `__H`
+  unreachable) and driver functions moved under a random
+  per-page token; dynamic scripts carry structured
+  src/nonce/integrity/type (no delimiter framing) and face
+  the identical static gate (CSP, nosniff, COEP/CORP, SRI,
+  truncation); CSP re-checked on redirect final URLs for
+  scripts and connect-src; dead CORS-free `__cb_fetch`
+  removed; CORS preflight for non-simple cross-origin
+  requests before sending, credentials mode honored
+  (`*` never authorizes credentialed reads).
+
 ### Browser: Boa hardening + :defined/styles 2026-12-26
 
 - Security: Boa contexts use IdleModuleLoader (default
@@ -41,6 +69,7 @@ version (currently 0.2.0, pre-release).
   JS-inserted/mutated styles refresh into the cascade
   (template/noscript styles no longer leak), and
   style.setProperty/camelCase serialize to the style attr.
+
 ### Chief residuals 2026-12-26: Store detail containment, Quick Settings tall cards
 
 - Store: detail button rows no longer overflow the header

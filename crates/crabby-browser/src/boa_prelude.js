@@ -1,9 +1,11 @@
-const __H={append:globalThis.__cb_append,assigned_nodes:globalThis.__cb_assigned_nodes,attach_shadow:globalThis.__cb_attach_shadow,attr:globalThis.__cb_attr,attrs:globalThis.__cb_attrs,body:globalThis.__cb_body,by_class:globalThis.__cb_by_class,by_id:globalThis.__cb_by_id,by_tag:globalThis.__cb_by_tag,child_nodes:globalThis.__cb_child_nodes,children:globalThis.__cb_children,clone:globalThis.__cb_clone,cookie_get:globalThis.__cb_cookie_get,cookie_set:globalThis.__cb_cookie_set,create:globalThis.__cb_create,create_comment:globalThis.__cb_create_comment,create_fragment:globalThis.__cb_create_fragment,create_text:globalThis.__cb_create_text,define_custom:globalThis.__cb_define_custom,docel:globalThis.__cb_docel,fetch:globalThis.__cb_fetch,fetch2:globalThis.__cb_fetch2,has_attr:globalThis.__cb_has_attr,head:globalThis.__cb_head,inner_html:globalThis.__cb_inner_html,insert_before:globalThis.__cb_insert_before,is_connected:globalThis.__cb_is_connected,kind:globalThis.__cb_kind,log:globalThis.__cb_log,matches:globalThis.__cb_matches,navigate:globalThis.__cb_navigate,outer_html:globalThis.__cb_outer_html,parent:globalThis.__cb_parent,query:globalThis.__cb_query,remove:globalThis.__cb_remove,remove_attr:globalThis.__cb_remove_attr,root:globalThis.__cb_root,set_attr:globalThis.__cb_set_attr,set_inner_html:globalThis.__cb_set_inner_html,set_text:globalThis.__cb_set_text,set_title:globalThis.__cb_set_title,shadow_host:globalThis.__cb_shadow_host,shadow_mode:globalThis.__cb_shadow_mode,shadow_root:globalThis.__cb_shadow_root,storage_clear:globalThis.__cb_storage_clear,storage_get:globalThis.__cb_storage_get,storage_remove:globalThis.__cb_storage_remove,storage_set:globalThis.__cb_storage_set,tag:globalThis.__cb_tag,template_content:globalThis.__cb_template_content,text:globalThis.__cb_text,title:globalThis.__cb_title};
+(function () {
+const __H={append:globalThis.__cb_append,assigned_nodes:globalThis.__cb_assigned_nodes,attach_shadow:globalThis.__cb_attach_shadow,attr:globalThis.__cb_attr,attrs:globalThis.__cb_attrs,body:globalThis.__cb_body,by_class:globalThis.__cb_by_class,by_id:globalThis.__cb_by_id,by_tag:globalThis.__cb_by_tag,child_nodes:globalThis.__cb_child_nodes,children:globalThis.__cb_children,clone:globalThis.__cb_clone,cookie_get:globalThis.__cb_cookie_get,cookie_set:globalThis.__cb_cookie_set,create:globalThis.__cb_create,create_comment:globalThis.__cb_create_comment,create_fragment:globalThis.__cb_create_fragment,create_text:globalThis.__cb_create_text,define_custom:globalThis.__cb_define_custom,docel:globalThis.__cb_docel,fetch2:globalThis.__cb_fetch2,has_attr:globalThis.__cb_has_attr,head:globalThis.__cb_head,inner_html:globalThis.__cb_inner_html,insert_before:globalThis.__cb_insert_before,is_connected:globalThis.__cb_is_connected,kind:globalThis.__cb_kind,log:globalThis.__cb_log,matches:globalThis.__cb_matches,navigate:globalThis.__cb_navigate,outer_html:globalThis.__cb_outer_html,parent:globalThis.__cb_parent,query:globalThis.__cb_query,rect:globalThis.__cb_rect,remove:globalThis.__cb_remove,remove_attr:globalThis.__cb_remove_attr,root:globalThis.__cb_root,set_attr:globalThis.__cb_set_attr,set_inner_html:globalThis.__cb_set_inner_html,set_text:globalThis.__cb_set_text,set_title:globalThis.__cb_set_title,shadow_host:globalThis.__cb_shadow_host,shadow_mode:globalThis.__cb_shadow_mode,shadow_root:globalThis.__cb_shadow_root,storage_clear:globalThis.__cb_storage_clear,storage_get:globalThis.__cb_storage_get,storage_remove:globalThis.__cb_storage_remove,storage_set:globalThis.__cb_storage_set,tag:globalThis.__cb_tag,template_content:globalThis.__cb_template_content,text:globalThis.__cb_text,title:globalThis.__cb_title};
 for(const k of Object.keys(__H))delete globalThis['__cb_'+k];
 if(!__CB_ALLOWS_EVAL__){const blocked=()=>{throw new EvalError("Content Security Policy blocked eval")};globalThis.eval=blocked;globalThis.Function=function(){throw new EvalError("Content Security Policy blocked Function")};}
 // Crabby Browser Web API prelude for Boa (ours, 2026-12-26).
 // Element wrappers hold only numeric arena ids (__id).
-(function () {
+  const __driver = {};
+  globalThis["__cb___CB_TOKEN__"] = __driver;
   const wrapCache = new Map();
   function ids(csv) { return csv === "" ? [] : csv.split(",").map(Number); }
   class Event {
@@ -140,7 +142,12 @@ if(!__CB_ALLOWS_EVAL__){const blocked=()=>{throw new EvalError("Content Security
     }
     return documentObj;
   }
-  globalThis.__cb_listener_count = function () { let n = 0; for (const l of listeners.values()) n += l.length; return n; };
+  __driver.listener_count = function () { let n = 0; for (const l of listeners.values()) n += l.length; return n; };
+  __driver.dispatch_by_id = function (id, type) {
+    const el = wrap(id);
+    if (!el) return false;
+    return dispatchPath(el, new Event(String(type), { bubbles: true, cancelable: true }));
+  };
 
   let pendingElementId = null;
   const customRegistry = new Map();
@@ -152,12 +159,16 @@ if(!__CB_ALLOWS_EVAL__){const blocked=()=>{throw new EvalError("Content Security
     if (!el.isConnected) return;
     queuedScriptIds.add(el.__id);
     const src = el.getAttribute("src");
-    if (src) dynamicScripts.push("src\u0001" + src);
-    else if (el.textContent.trim()) dynamicScripts.push("inline\u0001" + el.textContent);
+    dynamicScripts.push({
+      src: src || "",
+      inline: src ? "" : el.textContent,
+      nonce: el.getAttribute("nonce") || "",
+      integrity: el.getAttribute("integrity") || "",
+      type: (el.getAttribute("type") || "").trim().toLowerCase(),
+    });
   }
-  globalThis.__cb_take_dynamic_scripts = function () {
-    const out = dynamicScripts.splice(0).join("\u0002");
-    return out;
+  __driver.take_dynamic_scripts = function () {
+    return JSON.stringify(dynamicScripts.splice(0));
   };
   function subtreeElements(root) {
     const out = [];
@@ -408,10 +419,31 @@ if(!__CB_ALLOWS_EVAL__){const blocked=()=>{throw new EvalError("Content Security
     dispatchEvent(ev) { return dispatchPath(this, ev); }
     click() { this.dispatchEvent(new Event("click", { bubbles: true })); }
     focus() {} blur() {}
-    getBoundingClientRect() { return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
-    get offsetWidth() { return 0; } get offsetHeight() { return 0; }
-    get clientWidth() { return 0; } get clientHeight() { return 0; }
-    get scrollWidth() { return 0; } get scrollHeight() { return 0; }
+    __rect() {
+      const raw = __H.rect(this.__id);
+      if (!raw) return null;
+      const v = raw.split(",").map(Number);
+      return { x: v[0], y: v[1], w: v[2], h: v[3], cw: v[4], ch: v[5], sw: v[6], sh: v[7] };
+    }
+    getBoundingClientRect() {
+      const r = this.__rect();
+      if (!r) return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON() { return this; } };
+      const sx = globalThis.scrollX || 0, sy = globalThis.scrollY || 0;
+      const left = r.x - sx, top = r.y - sy;
+      return { x: left, y: top, top, left, right: left + r.w, bottom: top + r.h, width: r.w, height: r.h, toJSON() { return this; } };
+    }
+    getClientRects() { const r = this.getBoundingClientRect(); return r.width || r.height ? [r] : []; }
+    get offsetWidth() { const r = this.__rect(); return r ? Math.round(r.w) : 0; }
+    get offsetHeight() { const r = this.__rect(); return r ? Math.round(r.h) : 0; }
+    get offsetLeft() { const r = this.__rect(); return r ? Math.round(r.x) : 0; }
+    get offsetTop() { const r = this.__rect(); return r ? Math.round(r.y) : 0; }
+    get offsetParent() { return this.parentElement && this.localName !== "body" ? this.parentElement : null; }
+    get clientWidth() { const r = this.__rect(); return r ? Math.round(r.cw) : 0; }
+    get clientHeight() { const r = this.__rect(); return r ? Math.round(r.ch) : 0; }
+    get clientLeft() { const r = this.__rect(); return r ? Math.round((r.w - r.cw) / 2) : 0; }
+    get clientTop() { const r = this.__rect(); return r ? Math.round((r.h - r.ch) / 2) : 0; }
+    get scrollWidth() { const r = this.__rect(); return r ? Math.round(r.sw) : 0; }
+    get scrollHeight() { const r = this.__rect(); return r ? Math.round(r.sh) : 0; }
     scrollIntoView() {}
     cloneNode(deep) { return wrap(__H.clone(this.__id, deep ? 1 : 0)); }
     normalize() {}
@@ -659,7 +691,7 @@ if(!__CB_ALLOWS_EVAL__){const blocked=()=>{throw new EvalError("Content Security
   function setTimeout(fn, ms, ...args) { const id = timerSeq++; timers.push({ id, fn, ms: ms || 0, args, repeat: false }); return id; }
   function setInterval(fn, ms, ...args) { const id = timerSeq++; timers.push({ id, fn, ms: ms || 0, args, repeat: true }); return id; }
   function clearTimer(id) { const i = timers.findIndex(t => t.id === id); if (i >= 0) timers.splice(i, 1); }
-  globalThis.__cb_drain_timers = function () {
+  __driver.drain_timers = function () {
     let rounds = 0;
     while (timers.length && rounds < 300) {
       rounds++;
@@ -1407,7 +1439,7 @@ if(!__CB_ALLOWS_EVAL__){const blocked=()=>{throw new EvalError("Content Security
     if (req.signal && req.signal.aborted) return Promise.reject(req.signal.reason || new Error("AbortError"));
     return Promise.resolve().then(() => {
       const { text, type } = bodyToString(req._body);
-      const raw = __H.fetch2(req.method, req.url, text, headersToRaw(req.headers), type);
+      const raw = __H.fetch2(req.method, req.url, text, headersToRaw(req.headers), type, req.credentials || "same-origin");
       const parts = raw.split("\u0003");
       const status = parseInt(parts[0], 10) || 0;
       if (status === 0) throw new TypeError("fetch failed: " + (parts[4] || "network error"));
@@ -1458,7 +1490,7 @@ if(!__CB_ALLOWS_EVAL__){const blocked=()=>{throw new EvalError("Content Security
     }
     send(body) {
       const { text, type } = bodyToString(body);
-      const raw = __H.fetch2(this.method || "GET", this.url, text, headersToRaw(this._headers), type);
+      const raw = __H.fetch2(this.method || "GET", this.url, text, headersToRaw(this._headers), type, this.withCredentials ? "include" : "same-origin");
       const parts = raw.split("\u0003");
       this.status = parseInt(parts[0], 10) || 0;
       this.responseURL = parts[2] || this.url;
@@ -1485,7 +1517,7 @@ if(!__CB_ALLOWS_EVAL__){const blocked=()=>{throw new EvalError("Content Security
     }
     abort() { this.readyState = 0; this._fire("abort"); }
   };
-  globalThis.__cb_fire_load = function () {
+  __driver.fire_load = function () {
     fire("document", new Event("DOMContentLoaded"), documentObj);
     fire("window", new Event("DOMContentLoaded"), globalThis);
     fire("window", new Event("load"), globalThis);

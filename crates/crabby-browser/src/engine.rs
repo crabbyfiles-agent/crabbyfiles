@@ -2667,9 +2667,7 @@ impl SimpleSelector {
             // Built-ins are defined; custom elements are
             // defined once the Boa registry defines them
             // (annotated data-cb-defined on write-back).
-            PseudoClass::Defined => {
-                !el.tag.contains('-') || el.attr("data-cb-defined").is_some()
-            }
+            PseudoClass::Defined => !el.tag.contains('-') || el.attr("data-cb-defined").is_some(),
             PseudoClass::Open => {
                 matches!(el.tag.as_str(), "details" | "dialog") && el.attr("open").is_some()
             }
@@ -11256,6 +11254,24 @@ impl LinkHit {
     }
 }
 
+/// Border-box geometry of one laid-out element, in zoomed
+/// document px (CSS px at zoom 1). `client_*` is the padding
+/// box (border box minus borders); `scroll_*` is the
+/// scrollable content extent (at least the client size).
+/// Drives JS `getBoundingClientRect`/`offset*`/`client*`/
+/// `scroll*` on both JS engines.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ElementRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub client_w: f32,
+    pub client_h: f32,
+    pub scroll_w: f32,
+    pub scroll_h: f32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Layout {
     pub items: Vec<Paint>,
@@ -11303,6 +11319,13 @@ pub struct Layout {
     /// Block boxes and inline-flow elements are recorded;
     /// first layout of a path wins.
     pub element_offsets: Vec<(Vec<usize>, f32)>,
+    /// Border-box rect by child-index DOM path for every
+    /// block box laid out (first layout of a path wins, as
+    /// with `element_offsets`). Inline elements have no
+    /// entry yet -- JS layout reads for them fall back to
+    /// the nearest recorded ancestor where the caller can,
+    /// else zeros (labeled limit).
+    pub element_rects: Vec<(Vec<usize>, ElementRect)>,
 }
 
 impl Layout {
@@ -11370,6 +11393,14 @@ impl Layout {
     /// may be percent-encoded), if the page has that anchor.
     /// Zoomed y offset of the element at a child-index DOM
     /// path (`scrollIntoView` target), if it was laid out.
+    /// Border-box rect of the element at a child-index DOM
+    /// path, if it was laid out as a block box.
+    pub fn element_rect(&self, path: &[usize]) -> Option<ElementRect> {
+        self.element_rects
+            .iter()
+            .find(|(p, _)| p.as_slice() == path)
+            .map(|(_, r)| *r)
+    }
     pub fn element_y(&self, path: &[usize]) -> Option<f32> {
         self.element_offsets
             .iter()
@@ -11459,8 +11490,8 @@ struct InlineBlockBox {
     /// Margin-box size in unzoomed px.
     w: f32,
     h: f32,
-    marks: (usize, usize, usize, usize),
-    end: (usize, usize, usize, usize),
+    marks: (usize, usize, usize, usize, usize),
+    end: (usize, usize, usize, usize, usize),
     anchors: (usize, usize),
 }
 
@@ -11550,6 +11581,9 @@ struct Ctx<'a> {
     /// Element border-box tops by DOM path (unzoomed y).
     element_offsets: Vec<(Vec<usize>, f32)>,
     element_offsets_seen: std::collections::HashSet<Vec<usize>>,
+    /// Element border-box rects by DOM path (unzoomed).
+    element_rects: Vec<(Vec<usize>, ElementRect)>,
+    element_rects_seen: std::collections::HashSet<Vec<usize>>,
     /// Used-overflow overrides by element pointer: the
     /// element whose overflow propagated to the viewport
     /// computes to `visible` itself, whatever the cascade
@@ -11940,6 +11974,8 @@ fn layout_document_inner(
         anchors: Vec::new(),
         element_offsets: Vec::new(),
         element_offsets_seen: std::collections::HashSet::new(),
+        element_rects: Vec::new(),
+        element_rects_seen: std::collections::HashSet::new(),
         overflow_override: HashMap::new(),
         anim,
         last_block_box: (0.0, 0.0),
@@ -12182,6 +12218,25 @@ fn layout_document_inner(
             .element_offsets
             .into_iter()
             .map(|(path, y)| (path, y * zoom))
+            .collect(),
+        element_rects: ctx
+            .element_rects
+            .into_iter()
+            .map(|(path, r)| {
+                (
+                    path,
+                    ElementRect {
+                        x: r.x * zoom,
+                        y: r.y * zoom,
+                        w: r.w * zoom,
+                        h: r.h * zoom,
+                        client_w: r.client_w * zoom,
+                        client_h: r.client_h * zoom,
+                        scroll_w: r.scroll_w * zoom,
+                        scroll_h: r.scroll_h * zoom,
+                    },
+                )
+            })
             .collect(),
     }
 }
@@ -12530,7 +12585,7 @@ impl Ctx<'_> {
     /// since marks (flex/grid items, floats).
     fn shift_relative(
         &mut self,
-        marks: (usize, usize, usize, usize),
+        marks: (usize, usize, usize, usize, usize),
         style: &ComputedStyle,
         container_w: f32,
     ) {
@@ -12688,6 +12743,7 @@ impl Ctx<'_> {
         let clip_start = self.marks();
         let anchors_start = self.anchors.len();
         let offsets_start = self.element_offsets.len();
+        let rects_start = self.element_rects.len();
         // Positioned boxes are containing blocks for abspos
         // descendants (padding box); layout/paint containment
         // boxes are containing blocks for abspos *and* fixed
@@ -12887,6 +12943,10 @@ impl Ctx<'_> {
                 for (_, offset_y) in &mut self.element_offsets[offsets_start..] {
                     *offset_y = (*offset_y - scroll_y / self.zoom).max(0.0);
                 }
+                for (_, r) in &mut self.element_rects[rects_start..] {
+                    r.x -= scroll_x / self.zoom;
+                    r.y -= scroll_y / self.zoom;
+                }
             }
             pending_scroll_box = Some(ScrollBox {
                 key,
@@ -12914,6 +12974,9 @@ impl Ctx<'_> {
                     .scaled(self.zoom),
             });
         }
+        let pending_scroll_extent = pending_scroll_box
+            .as_ref()
+            .map(|b| (b.content_w / self.zoom, b.content_h / self.zoom));
         self.apply_overflow_clip(clip_start, &style, box_x, box_y, box_w, box_h);
         if let Some(scroll_box) = pending_scroll_box {
             // Pushed after this box's own clip so the bar itself
@@ -12978,6 +13041,41 @@ impl Ctx<'_> {
             }
         }
         self.last_block_box = (box_w, box_h);
+        // Record border-box geometry for JS layout APIs.
+        // First layout of a path wins (inline-block pre-layout
+        // at the origin is shifted into place by shift_slices,
+        // which moves rects with the paint slice).
+        if let Some(path) = self
+            .element_paths
+            .get(&(el as *const Element as usize))
+            .cloned()
+        {
+            if self.element_rects_seen.insert(path.clone()) {
+                let bw = style.border_width;
+                let client_w = (box_w - bw * 2.0).max(0.0);
+                let client_h = (box_h - bw * 2.0).max(0.0);
+                let (scroll_w, scroll_h) = match pending_scroll_extent {
+                    Some((cw, ch)) => (cw.max(client_w), ch.max(client_h)),
+                    None => (
+                        client_w.max(content_w + style.padding[1] + style.padding[3]),
+                        client_h.max(natural_content_h + style.padding[0] + style.padding[2]),
+                    ),
+                };
+                self.element_rects.push((
+                    path,
+                    ElementRect {
+                        x: box_x,
+                        y: box_y,
+                        w: box_w,
+                        h: box_h,
+                        client_w,
+                        client_h,
+                        scroll_w,
+                        scroll_h,
+                    },
+                ));
+            }
+        }
         if el.tag == "blockquote" {
             self.fill(
                 box_x - 12.0,
@@ -13019,8 +13117,8 @@ impl Ctx<'_> {
         let mut list_index = 0usize;
         // (slice start, slice end, desired dy, natural y, height)
         let mut sticky: Vec<(
-            (usize, usize, usize, usize),
-            (usize, usize, usize, usize),
+            (usize, usize, usize, usize, usize),
+            (usize, usize, usize, usize, usize),
             f32,
             f32,
             f32,
@@ -13234,13 +13332,17 @@ impl Ctx<'_> {
     /// marks by (dx, dy) in unzoomed coordinates.
     fn shift_slices(
         &mut self,
-        start: (usize, usize, usize, usize),
-        end: (usize, usize, usize, usize),
+        start: (usize, usize, usize, usize, usize),
+        end: (usize, usize, usize, usize, usize),
         dx: f32,
         dy: f32,
     ) {
         if dx == 0.0 && dy == 0.0 {
             return;
+        }
+        for (_, r) in &mut self.element_rects[start.4..end.4] {
+            r.x += dx;
+            r.y += dy;
         }
         let (dx, dy) = (dx * self.zoom, dy * self.zoom);
         for item in &mut self.items[start.0..end.0] {
@@ -13281,8 +13383,8 @@ impl Ctx<'_> {
     /// span the full height grow; bottom-edge fills move down.
     fn stretch_slice(
         &mut self,
-        start: (usize, usize, usize, usize),
-        end: (usize, usize, usize, usize),
+        start: (usize, usize, usize, usize, usize),
+        end: (usize, usize, usize, usize, usize),
         ih: f32,
         target: f32,
     ) {
@@ -13341,12 +13443,13 @@ impl Ctx<'_> {
         }
     }
 
-    fn marks(&self) -> (usize, usize, usize, usize) {
+    fn marks(&self) -> (usize, usize, usize, usize, usize) {
         (
             self.items.len(),
             self.links.len(),
             self.controls.len(),
             self.scroll_boxes.len(),
+            self.element_rects.len(),
         )
     }
 
@@ -13361,7 +13464,7 @@ impl Ctx<'_> {
     /// usual extent) are exact.
     fn scrollable_extent(
         &self,
-        start: (usize, usize, usize, usize),
+        start: (usize, usize, usize, usize, usize),
         pad: ClipRect,
         natural_h: f32,
     ) -> (f32, f32) {
@@ -13409,7 +13512,7 @@ impl Ctx<'_> {
     #[allow(clippy::too_many_arguments)]
     fn apply_overflow_clip(
         &mut self,
-        start: (usize, usize, usize, usize),
+        start: (usize, usize, usize, usize, usize),
         style: &ComputedStyle,
         box_x: f32,
         box_y: f32,
@@ -13716,7 +13819,7 @@ impl Ctx<'_> {
             // heights are whatever content needs).
             let total_gap = style.gap_row * (items.len().saturating_sub(1)) as f32;
             let mut cursor = y;
-            let mut placed: Vec<(usize, usize, usize, usize, f32, f32)> = Vec::new();
+            let mut placed: Vec<(usize, usize, usize, usize, usize, f32, f32)> = Vec::new();
             for (i, item) in items.iter().enumerate() {
                 let align = item.style.align_self.unwrap_or(style.align_items);
                 let iw = widths[i].min(w);
@@ -13738,7 +13841,7 @@ impl Ctx<'_> {
                     _ => 0.0,
                 };
                 self.shift_relative(marks, &item.style, w);
-                placed.push((marks.0, marks.1, marks.2, marks.3, cursor, h));
+                placed.push((marks.0, marks.1, marks.2, marks.3, marks.4, cursor, h));
                 cursor += h + style.gap_row;
             }
             let natural = (cursor - style.gap_row - y).max(0.0);
@@ -13753,13 +13856,13 @@ impl Ctx<'_> {
                 if free > 0.0 && total_grow > 0.0 {
                     let mut shift = 0.0f32;
                     for (i, item) in items.iter().enumerate() {
-                        let (ia, la, ca, sa, _iy, _ih) = placed[i];
+                        let (ia, la, ca, sa, ra, _iy, _ih) = placed[i];
                         if shift != 0.0 {
                             let end = placed
                                 .get(i + 1)
-                                .map(|p| (p.0, p.1, p.2, p.3))
+                                .map(|p| (p.0, p.1, p.2, p.3, p.4))
                                 .unwrap_or_else(|| self.marks());
-                            self.shift_slices((ia, la, ca, sa), end, 0.0, shift);
+                            self.shift_slices((ia, la, ca, sa, ra), end, 0.0, shift);
                         }
                         if item.style.flex_grow > 0.0 {
                             let extra = free * item.style.flex_grow / total_grow;
@@ -13791,14 +13894,14 @@ impl Ctx<'_> {
                         _ => (0.0, 0.0),
                     };
                     if start_off != 0.0 || extra != 0.0 {
-                        for (i, &(ia, la, ca, sa, _iy, _ih)) in placed.iter().enumerate() {
+                        for (i, &(ia, la, ca, sa, ra, _iy, _ih)) in placed.iter().enumerate() {
                             let dy = start_off + extra * i as f32;
                             if dy != 0.0 {
                                 let end = placed
                                     .get(i + 1)
-                                    .map(|p| (p.0, p.1, p.2, p.3))
+                                    .map(|p| (p.0, p.1, p.2, p.3, p.4))
                                     .unwrap_or_else(|| self.marks());
-                                self.shift_slices((ia, la, ca, sa), end, 0.0, dy);
+                                self.shift_slices((ia, la, ca, sa, ra), end, 0.0, dy);
                             }
                         }
                     }
@@ -13861,14 +13964,14 @@ impl Ctx<'_> {
         // (line start marks, line end marks, line height) and
         // per-item slices, for the align-content post-pass.
         let mut line_ranges: Vec<(
-            (usize, usize, usize, usize),
-            (usize, usize, usize, usize),
+            (usize, usize, usize, usize, usize),
+            (usize, usize, usize, usize, usize),
             f32,
         )> = Vec::new();
         let mut flex_items: Vec<(
             usize,
-            (usize, usize, usize, usize),
-            (usize, usize, usize, usize),
+            (usize, usize, usize, usize, usize),
+            (usize, usize, usize, usize, usize),
             f32,
             AlignItems,
             bool,
@@ -13962,7 +14065,8 @@ impl Ctx<'_> {
                 }
             };
             // Layout items, then align on the cross axis.
-            let mut placed: Vec<(usize, (usize, usize, usize, usize), f32, f32, f32)> = Vec::new();
+            let mut placed: Vec<(usize, (usize, usize, usize, usize, usize), f32, f32, f32)> =
+                Vec::new();
             let mut line_h = 0.0f32;
             for (k, &i) in line.iter().enumerate() {
                 let item = &items[i];
@@ -14466,7 +14570,7 @@ impl Ctx<'_> {
         }
         struct Placed {
             idx: usize,
-            marks: (usize, usize, usize, usize),
+            marks: (usize, usize, usize, usize, usize),
             h: f32,
         }
         let mut placed: Vec<Placed> = Vec::new();

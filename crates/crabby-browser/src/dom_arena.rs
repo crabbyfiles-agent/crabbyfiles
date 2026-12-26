@@ -177,6 +177,36 @@ impl ArenaDom {
             .collect()
     }
 
+    /// Child-index path from the root (indices count all
+    /// child nodes, matching engine layout addressing), or
+    /// None for detached/shadow nodes not under the root.
+    pub fn path_of(&self, id: NodeId) -> Option<Vec<usize>> {
+        let mut path = Vec::new();
+        let mut cur = id;
+        loop {
+            if cur == self.root {
+                path.reverse();
+                return Some(path);
+            }
+            let parent = self.parent(cur)?;
+            let idx = self.children(parent).iter().position(|c| *c == cur)?;
+            path.push(idx);
+            cur = parent;
+            if path.len() > 4096 {
+                return None;
+            }
+        }
+    }
+
+    /// Node at a child-index path from the root, if any.
+    pub fn id_at_path(&self, path: &[usize]) -> Option<NodeId> {
+        let mut cur = self.root;
+        for idx in path {
+            cur = *self.children(cur).get(*idx)?;
+        }
+        Some(cur)
+    }
+
     pub fn create_element(&mut self, tag: &str) -> Option<NodeId> {
         if self.nodes.len() >= MAX_NODES {
             return None;
