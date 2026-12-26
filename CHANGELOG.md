@@ -6,6 +6,43 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1611 cycle 2026-12-26: streaming TAR.GZ + store install, cache/crash bounds
+
+- TAR.GZ compression streams end to end: new core
+  `TarStreamWriter` (file readers copied in chunks, a file
+  that shrinks mid-read is an honest per-file error) over
+  a new `GzipWriter` that emits each 1 MiB buffer as one
+  gzip member (spec-valid multi-member output, own reader
+  already loops members), so neither the tar, the gzip,
+  nor any source file is held whole and deflate's table
+  is bounded per member. `write_tar_file` /
+  `write_tar_gz_file` keep their signatures over the
+  streaming path; ZIP/7Z compression is unchanged.
+  Cancel/error still leaves no destination and no
+  partial temp.
+- Store `install_staged` stream-copies the staged
+  artifact (64 KiB chunks, incremental SHA-256, exact
+  signed-size sentinel) from a single no-follow open
+  into a same-directory temp, renaming only on exact
+  size+hash match: peak residency drops from the whole
+  512 MiB artifact to one chunk, prior destination and
+  error vocabulary (`HashMismatch` size/hash forms)
+  preserved, temp cleaned on every refusal.
+- Browser HTTP cache gains an 8,192-entry count cap
+  beside the 64 MiB byte cap (same LRU eviction, also
+  run after revalidation/HEAD header merges), and
+  cache open/clear sweep own-namespace orphans:
+  undecodable/hash-mismatched/oversized `.entry` files,
+  `.entry` symlink links (never targets), and stale
+  `.entry.tmp<pid>` leftovers older than a day; foreign
+  files are untouched, so clear-data no longer leaves
+  orphan residue.
+- Explorer crash logs are pruned at startup: newest 20
+  kept, logs older than 30 days removed, the single
+  newest always kept, foreign/symlink names untouched
+  (same strict name validation as the latest-log
+  lookup).
+
 ### Chief 1541 cycle 2026-12-26: network body caps + streaming FTP upload
 
 - HTTP response bodies are now capped while reading
