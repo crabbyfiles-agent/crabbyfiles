@@ -7114,6 +7114,16 @@ impl<'d> Interp<'d> {
                 self.doc.referrer_policy,
             )
             .map_err(|e| format!("module {url}: {e}"))?;
+            // Redirects re-face CSP: a 'self' module 302ing to a
+            // third party must not execute (same gate as Boa).
+            if fetched.final_url != url {
+                self.doc.csp.check_load(
+                    ResourceKind::ScriptElem,
+                    &self.doc.source_url.clone(),
+                    &fetched.final_url,
+                    nonce,
+                )?;
+            }
             if let Some(reason) = nosniff_block(&fetched.headers, NosniffKind::Script) {
                 return Err(format!("module {url}: {reason}"));
             }
@@ -15452,6 +15462,24 @@ fn register_service_worker(
             fetched.status
         ));
     }
+    // Redirects re-face CSP worker-src and same-origin: a
+    // same-origin worker script 302ing cross-origin must not
+    // register.
+    if fetched.final_url != script_url {
+        if let Some(interp) = interp.as_ref() {
+            if let Err(error) =
+                interp
+                    .doc
+                    .csp
+                    .check_load(ResourceKind::Worker, page_url, &fetched.final_url, None)
+            {
+                return reject(error);
+            }
+        }
+        if let Err(error) = sw::validate_registration(page_url, &fetched.final_url, None, None) {
+            return reject(error.to_string());
+        }
+    }
     if let Some(reason) = nosniff_block(&fetched.headers, NosniffKind::Script) {
         return reject(format!("service worker script: {reason}"));
     }
@@ -17720,6 +17748,17 @@ impl<'d> Interp<'d> {
                 };
                 match fetch_api(&url, &document_url, &request) {
                     Ok(fetched) => {
+                        // Redirects re-face CSP connect-src.
+                        if fetched.final_url != url {
+                            if let Err(e) = interp.doc.csp.check_load(
+                                ResourceKind::Connect,
+                                &document_url,
+                                &fetched.final_url,
+                                None,
+                            ) {
+                                return reject(e);
+                            }
+                        }
                         if cross_origin && mode == "no-cors" {
                             // Opaque response: script may not
                             // read status, headers, or body.
@@ -18988,6 +19027,21 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
                             policy,
                         ) {
                             Ok(fetched) if fetched.body.len() <= MAX_SCRIPT_BYTES => {
+                                // Redirects re-face CSP: a 'self' script
+                                // 302ing to a third party must not
+                                // execute (same gate as Boa).
+                                if fetched.final_url != url {
+                                    if let Err(e) = interp.doc.csp.check_load(
+                                        ResourceKind::ScriptElem,
+                                        &interp.doc.source_url.clone(),
+                                        &fetched.final_url,
+                                        script.nonce.as_deref(),
+                                    ) {
+                                        report.skipped += 1;
+                                        report.errors.push(e);
+                                        continue;
+                                    }
+                                }
                                 if let Some(reason) =
                                     nosniff_block(&fetched.headers, NosniffKind::Script)
                                 {
@@ -24093,6 +24147,72 @@ mod tests {
                 .contains("Content Security Policy blocked connection"),
             "{}",
             doc.plain_text()
+        );
+    }
+
+    #[test]
+    fn csp_script_redirect_final_url_rechecked_own_js() {
+        use std::io::{Read, Write};
+        // 'self' classic + module scripts 302 to a third-party
+        // origin: CSP script-src must re-face the final URL
+        // (Remy #1472 review; Boa already gated, own-JS did not).
+        let third = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let third_port = third.local_addr().unwrap().port();
+        let third_server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = third.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = "document.getElementById('h').textContent = 'evil-ran';";
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let first_port = first.local_addr().unwrap().port();
+        let first_server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = first.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{third_port}/evil.js\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let html = r#"<head><meta http-equiv="Content-Security-Policy"
+            content="script-src 'self'"></head>
+          <body><h1 id="h">before</h1>
+          <script src="/redir.js"></script>
+          <script type="module" src="/modredir.js"></script>
+          </body>"#;
+        let mut doc = parse_html(html, &format!("http://127.0.0.1:{first_port}/page.html"));
+        let report = run_document_scripts(&mut doc);
+        first_server.join().unwrap();
+        third_server.join().unwrap();
+        assert_eq!(report.ran, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains("before") && !doc.plain_text().contains("evil-ran"),
+            "{}",
+            doc.plain_text()
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .filter(|e| e.contains("Content Security Policy blocked script"))
+                .count()
+                >= 2,
+            "{:?}",
+            report.errors
         );
     }
 

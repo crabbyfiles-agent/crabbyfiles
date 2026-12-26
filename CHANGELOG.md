@@ -54,6 +54,11 @@ version (currently 0.2.0, pre-release).
   removed; CORS preflight for non-simple cross-origin
   requests before sending, credentials mode honored
   (`*` never authorizes credentialed reads).
+- Remy #1472 review fix: the own-JS engine now re-checks
+  CSP on redirect final URLs too (classic + module
+  script-src, service-worker worker-src/same-origin, fetch
+  connect-src), matching the Boa gate; a 'self' script
+  302ing to a third party no longer executes.
 
 ### Browser: Boa hardening + :defined/styles 2026-12-26
 
