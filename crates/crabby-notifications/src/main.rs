@@ -23,7 +23,9 @@
 //! conversion. Banners are drawn by this window.
 
 use crabby_suite_ui::chrome;
-use crabby_suite_ui::{hover_fill, radius_token, shadow_alpha, HoverFades};
+use crabby_suite_ui::{
+    hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+};
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -2151,7 +2153,7 @@ fn draw_notification_card(
     p.rounded_rect(
         chip_r,
         radius_token(10.0),
-        urgency_color(n.urgency, pal).with_alpha(30),
+        urgency_color(n.urgency, pal).with_alpha(wash_alpha::STATUS),
     );
     text.draw_center(
         p,
@@ -2526,7 +2528,11 @@ fn draw_platform(
         let label = bridge.status.label();
         let cw = text.width(label, 11.0) + 20.0;
         let chip = Rect::new(x + w - 16.0 - cw, cy + 14.0, cw, 24.0);
-        p.rounded_rect(chip, radius_token(12.0), pal.warn.with_alpha(32));
+        p.rounded_rect(
+            chip,
+            radius_token(12.0),
+            pal.warn.with_alpha(wash_alpha::WARN_CHIP),
+        );
         p.border(chip, radius_token(12.0), 1.0, pal.warn.with_alpha(150));
         text.draw_center(
             p,
@@ -2702,7 +2708,10 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
     if app.dialog == Dialog::None {
         return;
     }
-    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(96));
+    p.fill_rect(
+        Rect::new(0.0, 0.0, w, h),
+        Color::BLACK.with_alpha(scrim_alpha::LIGHT_STRONG),
+    );
     // Only dialog controls are clickable: drop earlier hits.
     app.hits.clear();
     let now = app.now();
@@ -5692,6 +5701,13 @@ mod notifications_ui_tests {
     fn shadow_alpha_levels_pinned() {
         assert_eq!(shadow_alpha::TOAST, 70);
         assert_eq!(shadow_alpha::CARD, 80);
+    }
+
+    #[test]
+    fn scrim_wash_alpha_levels_pinned() {
+        assert_eq!(wash_alpha::STATUS, 30);
+        assert_eq!(wash_alpha::WARN_CHIP, 32);
+        assert_eq!(scrim_alpha::LIGHT_STRONG, 96);
     }
 
     #[test]
