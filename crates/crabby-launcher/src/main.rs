@@ -24,7 +24,7 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+    elevation, hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
 };
 
 use std::path::PathBuf;
@@ -809,8 +809,8 @@ fn draw_pin_button(
         p.shadow(
             r,
             radius_token(11.5),
-            Point::new(0.0, 1.5),
-            4.0,
+            elevation::GLOW.offset(),
+            elevation::GLOW.blur,
             pal.accent.with_alpha(shadow_alpha::GLOW),
         );
         p.rounded_rect(r, radius_token(11.5), pal.accent);
@@ -830,8 +830,8 @@ fn draw_pin_button(
         p.shadow(
             r,
             radius_token(13.5),
-            Point::new(0.0, 1.5),
-            4.0,
+            elevation::GLOW.offset(),
+            elevation::GLOW.blur,
             pal.accent.with_alpha(shadow_alpha::GLOW),
         );
         p.circle(c, 13.5, pal.accent);
@@ -1298,8 +1298,8 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout, cy: f32) {
     p.shadow(
         card,
         radius_token(18.0),
-        Point::new(0.0, 6.0),
-        18.0,
+        elevation::CARD.offset(),
+        elevation::CARD.blur,
         app_pal.shadow,
     );
     p.rounded_rect(card, radius_token(18.0), app_pal.content.with_alpha(255));
@@ -1373,8 +1373,8 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
     p.shadow(
         card,
         radius_token(18.0),
-        Point::new(0.0, 8.0),
-        22.0,
+        elevation::FLOATING.offset(),
+        elevation::FLOATING.blur,
         app_pal.shadow,
     );
     p.rounded_rect(card, radius_token(18.0), app_pal.sidebar.with_alpha(255));
@@ -1638,8 +1638,8 @@ fn draw_section_nav(
             p.shadow(
                 r,
                 radius_token(17.0),
-                Point::new(0.0, 2.0),
-                5.0,
+                elevation::ACCENT.offset(),
+                elevation::ACCENT.blur,
                 pal.accent.with_alpha(shadow_alpha::GLOW_SOFT),
             );
             p.rounded_rect(r, radius_token(17.0), pal.accent);
@@ -3450,5 +3450,27 @@ mod args_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod elevation_token_tests {
+    use super::elevation;
+
+    #[test]
+    fn elevation_levels_preserve_shadow_pairs() {
+        // Shared elevation.* levels pin the exact nominal
+        // (offset, blur) pairs this app drew before adoption;
+        // the painter applies UI scale downstream.
+        for (level, offset_y, blur) in [
+            (elevation::GLOW, 1.5, 4.0),
+            (elevation::ACCENT, 2.0, 5.0),
+            (elevation::CARD, 6.0, 18.0),
+            (elevation::FLOATING, 8.0, 22.0),
+        ] {
+            assert_eq!(level.offset_y, offset_y);
+            assert_eq!(level.blur, blur);
+            assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
+        }
     }
 }
