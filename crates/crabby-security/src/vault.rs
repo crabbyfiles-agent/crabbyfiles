@@ -1777,16 +1777,42 @@ impl UnlockedVault {
         Ok(out)
     }
 
+    /// Verify `password` against the current key in constant
+    /// time. Empty/oversized candidates are refused without
+    /// deriving, matching unlock's bounds.
+    fn verify_current_password(&self, password: &[u8]) -> VaultResult<()> {
+        if password.is_empty() || password.len() > MAX_MASTER_PASSWORD_LEN {
+            return Err(VaultError::WrongPasswordOrCorrupt);
+        }
+        let mut candidate = derive_key(password, &self.salt, self.kdf)?;
+        let matches = ct_eq(&candidate, &self.key);
+        wipe(&mut candidate);
+        if matches {
+            Ok(())
+        } else {
+            Err(VaultError::WrongPasswordOrCorrupt)
+        }
+    }
+
     /// Change the master password: new salt, re-derived key, and
     /// the KDF becomes Argon2id at (at least) today's defaults —
     /// a legacy PBKDF2 vault migrates here too. Entries are
     /// untouched; the caller must re-seal and persist.
+    ///
+    /// The old password is verified against the current key in
+    /// constant time first: holding an unlocked vault (or a
+    /// stolen session) is not enough to re-seal it under a
+    /// password only the attacker knows. A wrong old password
+    /// changes nothing — key, salt, KDF, and nonce history all
+    /// stay exactly as they were.
     pub fn change_password(
         &mut self,
+        old_password: &[u8],
         new_password: &[u8],
         rng: &mut dyn RandomSource,
         now_unix: u64,
     ) -> VaultResult<()> {
+        self.verify_current_password(old_password)?;
         validate_new_master_password(new_password)?;
         let params = match self.kdf {
             KdfParams::Argon2id(p) => p.raised_to_default(),
@@ -1812,15 +1838,7 @@ impl UnlockedVault {
         // Verify first, even when already current: returning
         // Ok(false) for a wrong password would let a caller
         // believe the password was checked when it was not.
-        if password.is_empty() || password.len() > MAX_MASTER_PASSWORD_LEN {
-            return Err(VaultError::WrongPasswordOrCorrupt);
-        }
-        let mut candidate = derive_key(password, &self.salt, self.kdf)?;
-        let matches = ct_eq(&candidate, &self.key);
-        wipe(&mut candidate);
-        if !matches {
-            return Err(VaultError::WrongPasswordOrCorrupt);
-        }
+        self.verify_current_password(password)?;
         if !self.needs_rehash() {
             return Ok(false);
         }
@@ -4130,7 +4148,9 @@ mod tests {
         // Change to a weak password is refused the same way,
         // and the vault keeps its old key.
         let mut vault = UnlockedVault::create(b"master passphrase", &mut rng, 0).unwrap();
-        assert!(vault.change_password(b"password", &mut rng, 0).is_err());
+        assert!(vault
+            .change_password(b"master passphrase", b"password", &mut rng, 0)
+            .is_err());
         // A legacy vault already sealed under a weak password
         // still unlocks: strength gates new passwords only.
         let mut legacy = UnlockedVault::create_with_kdf(
@@ -4393,7 +4413,12 @@ mod tests {
         assert!(vault.needs_rehash());
         let mut rng = SeqRandom(42);
         vault
-            .change_password(b"new master passphrase", &mut rng, 300)
+            .change_password(
+                b"correct horse battery",
+                b"new master passphrase",
+                &mut rng,
+                300,
+            )
             .unwrap();
         assert_eq!(vault.kdf(), KdfParams::Argon2id(Argon2Params::DEFAULT));
         assert!(!vault.needs_rehash());
@@ -4411,6 +4436,51 @@ mod tests {
         let unlocked = UnlockedVault::unlock(&sealed, b"new master passphrase", 0).unwrap();
         assert_eq!(unlocked.entries().len(), 2);
         assert_eq!(unlocked.entries()[0].secret, "s3cret!bank");
+        // The old password no longer opens the re-sealed vault.
+        assert!(matches!(
+            UnlockedVault::unlock(&sealed, b"correct horse battery", 0),
+            Err(VaultError::WrongPasswordOrCorrupt)
+        ));
+    }
+
+    #[test]
+    fn change_password_refuses_wrong_old_password_unchanged() {
+        let mut vault = sample_vault(); // legacy PBKDF2, 1k iterations
+        let mut rng = SeqRandom(43);
+        // Seal once so nonce history is non-empty: a refused
+        // change must not clear it (nonce reuse under the same
+        // key would be catastrophic for the AEAD).
+        let _ = vault.seal(&mut rng).unwrap();
+        let key_before = vault.key;
+        let salt_before = vault.salt;
+        let kdf_before = vault.kdf;
+        let nonces_before = vault.used_nonces.clone();
+        let activity_before = vault.last_activity_unix;
+        assert!(!nonces_before.is_empty());
+        for wrong_old in [&b"wrong horse battery"[..], b"", b"correct horse batter"] {
+            assert!(matches!(
+                vault.change_password(wrong_old, b"new master passphrase", &mut rng, 999),
+                Err(VaultError::WrongPasswordOrCorrupt)
+            ));
+            assert_eq!(vault.key, key_before);
+            assert_eq!(vault.salt, salt_before);
+            assert_eq!(vault.kdf, kdf_before);
+            assert_eq!(vault.used_nonces, nonces_before);
+            assert_eq!(vault.last_activity_unix, activity_before);
+        }
+        // Verification runs before new-password strength checks:
+        // a wrong old password is reported as such even when the
+        // new password would also be refused.
+        assert!(matches!(
+            vault.change_password(b"wrong horse battery", b"password", &mut rng, 999),
+            Err(VaultError::WrongPasswordOrCorrupt)
+        ));
+        assert_eq!(vault.key, key_before);
+        // The vault still seals and unlocks under the old
+        // password after every refusal.
+        let sealed = vault.seal(&mut rng).unwrap();
+        let unlocked = unlock_fixture(&sealed, b"correct horse battery", 0).unwrap();
+        assert_eq!(unlocked.entries().len(), 2);
     }
 
     #[test]
