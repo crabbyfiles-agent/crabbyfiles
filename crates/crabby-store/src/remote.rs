@@ -900,10 +900,27 @@ fn verify_file(path: &Path, sha256_hex: &str, size: u64) -> Result<()> {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    write_atomic_with(path, |file| {
+        file.write_all(bytes)?;
+        Ok(bytes.starts_with(b"\x7fELF") || bytes.starts_with(b"MZ"))
+    })
+}
+
+/// Atomic write for content produced incrementally (e.g. a
+/// streamed artifact copy that must never be loaded whole):
+/// `write` fills a same-directory unique temp file and reports
+/// whether the bytes look like an executable image (ELF/MZ
+/// prefix) for the Unix mode below. Any error from `write`
+/// removes the temp and leaves `path` untouched — the rename
+/// happens only after `write` succeeds and the temp is synced.
+fn write_atomic_with<F>(path: &Path, write: F) -> Result<()>
+where
+    F: FnOnce(&mut fs::File) -> Result<bool>,
+{
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
     let tmp = path.with_extension(format!(
@@ -911,33 +928,37 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         std::process::id(),
         WRITE_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    {
+    let executable = {
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         // If create_new fails the temp is not ours (e.g. it
         // already exists); never delete another writer's file.
         let mut file = options.open(&tmp)?;
-        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        let written = write(&mut file).and_then(|executable| {
+            file.sync_all()?;
+            Ok(executable)
+        });
         // Close before cleanup so removal also works where an
         // open handle blocks it.
         drop(file);
-        if let Err(e) = written {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
+        match written {
+            Ok(executable) => executable,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
         }
-    }
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         // Executable images get +x; archives/installers stay 0644.
         // Nothing here executes the artifact either way.
-        let mode = if bytes.starts_with(b"\x7fELF") || bytes.starts_with(b"MZ") {
-            0o755
-        } else {
-            0o644
-        };
+        let mode = if executable { 0o755 } else { 0o644 };
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
     }
+    #[cfg(not(unix))]
+    let _ = executable;
     if let Err(e) = fs::rename(&tmp, path) {
         // No orphaned temp on the error path: a failed install
         // must not leave a full artifact copy behind under a
@@ -1171,19 +1192,69 @@ pub fn discard_staged(stage_root: &Path, app_id: &str, version: &Version) -> Res
     }
 }
 
-/// Read at most `max_len + 1` bytes, so an oversized file is
-/// detected by the caller's length check without ever being
-/// slurped whole.
-fn read_file_bounded(path: &Path, max_len: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    // No-follow/nonblocking single open: the staged file was
-    // verified a moment ago, but a FIFO/symlink swapped in
-    // since must refuse promptly instead of hanging install
-    // or reading outside the stage root.
-    crate::open_regular_nofollow(path)?
-        .take(max_len.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    Ok(bytes)
+/// Stream-copy the staged artifact to `dest`, hashing the
+/// exact bytes copied: a 512 MiB artifact must not be loaded
+/// whole just to move it (peak here is one 64 KiB chunk). The
+/// source is opened once, no-follow/nonblocking — the staged
+/// file was verified a moment ago, but a FIFO/symlink swapped
+/// in since must refuse promptly instead of hanging install
+/// or reading outside the stage root, and a swap mid-copy
+/// cannot change which inode the hash covers. At most
+/// `size + 1` bytes are read, so a grown replacement is
+/// caught by the count check without being copied unbounded.
+/// The copy lands in [`write_atomic_with`]'s same-directory
+/// temp and is renamed over `dest` only on an exact size +
+/// SHA-256 match; on any mismatch or I/O error the temp is
+/// removed and a prior `dest` stays intact.
+fn stream_copy_verified(
+    staged_path: &Path,
+    dest: &Path,
+    sha256_hex: &str,
+    size: u64,
+) -> Result<()> {
+    use std::io::Write as _;
+    // Open before touching the install tree: a refused source
+    // creates neither the destination directory nor a temp.
+    let mut source = crate::open_regular_nofollow(staged_path)?;
+    write_atomic_with(dest, |file| {
+        let mut hasher = foundation::crypto::Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut prefix = [0u8; 4];
+        let mut prefix_len = 0usize;
+        let mut total = 0u64;
+        let limit = size.saturating_add(1);
+        while total < limit {
+            let want = ((limit - total).min(buf.len() as u64)) as usize;
+            let n = source.read(&mut buf[..want])?;
+            if n == 0 {
+                break;
+            }
+            let chunk = &buf[..n];
+            hasher.update(chunk);
+            if prefix_len < prefix.len() {
+                let take = (prefix.len() - prefix_len).min(n);
+                prefix[prefix_len..prefix_len + take].copy_from_slice(&chunk[..take]);
+                prefix_len += take;
+            }
+            file.write_all(chunk)?;
+            total += n as u64;
+        }
+        // Verify the exact bytes copied from the single open
+        // above, not the path again: a swap between copy and
+        // path-verify must not clobber the destination with
+        // unverified bytes.
+        let actual = hex_encode(&hasher.finalize());
+        if total != size || actual != sha256_hex {
+            return Err(RemoteError::HashMismatch {
+                expected: sha256_hex.to_string(),
+                actual,
+            });
+        }
+        Ok(
+            (prefix_len == 4 && &prefix == b"\x7fELF")
+                || (prefix_len >= 2 && &prefix[..2] == b"MZ"),
+        )
+    })
 }
 
 /// Move a verified staged artifact into the install root,
@@ -1229,23 +1300,17 @@ pub fn install_staged(
             .single_copy_bytes()
             .saturating_add(existing_len(&dest)),
     )?;
-    // Bounded read: pending_staged verified the size a moment
-    // ago, but a swap since then must not make install slurp
-    // an unbounded file. size+1 lets the length check below
-    // catch an oversized replacement.
-    let bytes = read_file_bounded(&staged.staged_path, staged.size_bytes)?;
-    // Verify the exact in-memory bytes being installed, not
-    // the path again: a swap between read and path-verify
-    // must not clobber the destination with unverified bytes.
-    if bytes.len() as u64 != staged.size_bytes
-        || hex_encode(&foundation::crypto::sha256(&bytes)) != staged.sha256_hex
-    {
-        return Err(RemoteError::HashMismatch {
-            expected: staged.sha256_hex.clone(),
-            actual: hex_encode(&foundation::crypto::sha256(&bytes)),
-        });
-    }
-    write_atomic(&dest, &bytes)?;
+    // Stream the copy (64 KiB chunks, incremental hash) rather
+    // than loading the whole artifact: pending_staged verified
+    // it a moment ago, but the copy re-verifies the exact bytes
+    // it moves, so a swap since then cannot clobber the
+    // destination with unverified bytes.
+    stream_copy_verified(
+        &staged.staged_path,
+        &dest,
+        &staged.sha256_hex,
+        staged.size_bytes,
+    )?;
     verify_file(&dest, &staged.sha256_hex, staged.size_bytes)?;
     write_atomic(
         &dest_dir.join("installed.txt"),
@@ -2805,12 +2870,6 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["dest".to_string()], "temp cleaned up");
 
-        // Bounded read returns at most limit+1 bytes.
-        let file = dir.join("file.bin");
-        fs::write(&file, b"0123456789").unwrap();
-        assert_eq!(read_file_bounded(&file, 4).unwrap().len(), 5);
-        assert_eq!(read_file_bounded(&file, 10).unwrap().len(), 10);
-
         // Discard: a removal failure propagates (artifact.bin
         // replaced by a directory), the other file is still
         // attempted, and already-gone is success.
@@ -2826,6 +2885,171 @@ mod tests {
         );
         fs::remove_dir_all(&staged.staged_path).unwrap();
         discard_staged(&stage, &entry.app_id, &entry.version).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1611_install_staged_multichunk_artifact_installs() {
+        // 200 KiB spans several 64 KiB stream-copy chunks; the
+        // installed bytes must be exact, with no temp leftovers.
+        let dir = temp_dir("chief1611-multichunk");
+        let mut artifact: Vec<u8> = (0..200 * 1024).map(|i| (i % 251) as u8).collect();
+        artifact[..4].copy_from_slice(b"\x7fELF");
+        let entry = entry_for("artifacts/a.bin".into(), &artifact);
+        let stage = dir.join("stage");
+        let install = dir.join("install");
+        stage_artifact_bytes(&entry, &artifact, &stage, "test").unwrap();
+        let installed = install_staged(&stage, &install, &entry).unwrap();
+        assert_eq!(installed.size_bytes, artifact.len() as u64);
+        assert_eq!(installed.sha256_hex, entry.sha256_hex);
+        assert_eq!(fs::read(&installed.installed_path).unwrap(), artifact);
+        assert!(pending_staged(&stage, &entry.app_id, &entry.version)
+            .unwrap()
+            .is_none());
+        let dest_dir = installed.installed_path.parent().unwrap();
+        let mut names: Vec<String> = fs::read_dir(dest_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["artifact.bin", "installed.txt"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // ELF prefix sniffed from the streamed first bytes.
+            let mode = fs::metadata(&installed.installed_path)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1611_install_staged_tampered_or_grown_staged_refused() {
+        let dir = temp_dir("chief1611-tampered-grown");
+        let artifact: Vec<u8> = (0..150 * 1024).map(|i| (i % 241) as u8).collect();
+        let entry = entry_for("artifacts/a.bin".into(), &artifact);
+        let stage = dir.join("stage");
+        let install = dir.join("install");
+        let dest = install
+            .join(&entry.app_id)
+            .join(&entry.version.raw)
+            .join("artifact.bin");
+        let dest_names = |dest: &Path| -> Vec<String> {
+            let mut names: Vec<String> = match fs::read_dir(dest.parent().unwrap()) {
+                Ok(entries) => entries
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+            names.sort();
+            names
+        };
+
+        // Tampered after staging (past the first chunk): refused
+        // with HashMismatch, no destination, no temp leftovers.
+        let staged = stage_artifact_bytes(&entry, &artifact, &stage, "test").unwrap();
+        let mut tampered = artifact.clone();
+        tampered[100_000] ^= 0xff;
+        fs::write(&staged.staged_path, &tampered).unwrap();
+        let err = install_staged(&stage, &install, &entry).unwrap_err();
+        assert!(
+            matches!(&err, RemoteError::HashMismatch { expected, .. }
+                if *expected == entry.sha256_hex),
+            "{err}"
+        );
+        assert!(!dest.exists(), "tampered stage must not create dest");
+        assert!(dest_names(&dest).is_empty(), "no temp leftovers");
+
+        // Restore and install for real, then grow the re-staged
+        // copy by one byte: refused, prior dest intact.
+        fs::write(&staged.staged_path, &artifact).unwrap();
+        let installed = install_staged(&stage, &install, &entry).unwrap();
+        assert_eq!(installed.installed_path, dest);
+        let staged = stage_artifact_bytes(&entry, &artifact, &stage, "test").unwrap();
+        let mut grown = artifact.clone();
+        grown.push(0xaa);
+        fs::write(&staged.staged_path, &grown).unwrap();
+        let err = install_staged(&stage, &install, &entry).unwrap_err();
+        assert_eq!(
+            err,
+            RemoteError::HashMismatch {
+                expected: format!("{} bytes", artifact.len()),
+                actual: format!("{} bytes", grown.len()),
+            }
+        );
+        assert_eq!(fs::read(&dest).unwrap(), artifact, "prior dest intact");
+        assert_eq!(dest_names(&dest), vec!["artifact.bin", "installed.txt"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1611_stream_copy_mismatch_cleans_temp_and_keeps_prior_dest() {
+        // The copy itself (the swap-between-verify-and-copy race
+        // pending_staged cannot catch): mismatch must remove the
+        // same-directory temp and never rename over a prior dest.
+        let dir = temp_dir("chief1611-stream-copy");
+        let good: Vec<u8> = (0..200 * 1024).map(|i| (i % 239) as u8).collect();
+        let sha = hex_encode(&foundation::crypto::sha256(&good));
+        let src = dir.join("staged.bin");
+        let dest_dir = dir.join("install");
+        fs::create_dir_all(&dest_dir).unwrap();
+        let dest = dest_dir.join("artifact.bin");
+        fs::write(&dest, b"prior-installed").unwrap();
+        let dest_names = || -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(&dest_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        // Tampered, same size.
+        let mut tampered = good.clone();
+        tampered[150_000] ^= 0xff;
+        fs::write(&src, &tampered).unwrap();
+        let err = stream_copy_verified(&src, &dest, &sha, good.len() as u64).unwrap_err();
+        assert_eq!(
+            err,
+            RemoteError::HashMismatch {
+                expected: sha.clone(),
+                actual: hex_encode(&foundation::crypto::sha256(&tampered)),
+            }
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"prior-installed");
+        assert_eq!(dest_names(), vec!["artifact.bin"], "temp cleaned up");
+
+        // Grown by one byte: the size+1 sentinel catches it.
+        let mut grown = good.clone();
+        grown.push(0xbb);
+        fs::write(&src, &grown).unwrap();
+        let err = stream_copy_verified(&src, &dest, &sha, good.len() as u64).unwrap_err();
+        assert_eq!(
+            err,
+            RemoteError::HashMismatch {
+                expected: sha.clone(),
+                actual: hex_encode(&foundation::crypto::sha256(&grown)),
+            }
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"prior-installed");
+        assert_eq!(dest_names(), vec!["artifact.bin"], "temp cleaned up");
+
+        // Shrunk: exact-size check catches the short copy.
+        let shrunk = &good[..good.len() / 2];
+        fs::write(&src, shrunk).unwrap();
+        let err = stream_copy_verified(&src, &dest, &sha, good.len() as u64).unwrap_err();
+        assert_eq!(
+            err,
+            RemoteError::HashMismatch {
+                expected: sha,
+                actual: hex_encode(&foundation::crypto::sha256(shrunk)),
+            }
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"prior-installed");
+        assert_eq!(dest_names(), vec!["artifact.bin"], "temp cleaned up");
         let _ = fs::remove_dir_all(&dir);
     }
 
