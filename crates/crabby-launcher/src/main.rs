@@ -23,7 +23,7 @@
 //! launches are dry runs and say so.
 
 use crabby_suite_ui::chrome;
-use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
+use crabby_suite_ui::{hover_fill, radius_token, shadow_alpha, HoverFades};
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -809,7 +809,7 @@ fn draw_pin_button(
             radius_token(11.5),
             Point::new(0.0, 1.5),
             4.0,
-            pal.accent.with_alpha(70),
+            pal.accent.with_alpha(shadow_alpha::GLOW),
         );
         p.rounded_rect(r, radius_token(11.5), pal.accent);
         p.border(r, radius_token(11.5), 1.0, Color::WHITE.with_alpha(90));
@@ -830,7 +830,7 @@ fn draw_pin_button(
             radius_token(13.5),
             Point::new(0.0, 1.5),
             4.0,
-            pal.accent.with_alpha(70),
+            pal.accent.with_alpha(shadow_alpha::GLOW),
         );
         p.circle(c, 13.5, pal.accent);
         p.circle_border(c, 13.5, 1.0, Color::WHITE.with_alpha(90));
@@ -1623,7 +1623,7 @@ fn draw_section_nav(
                 radius_token(17.0),
                 Point::new(0.0, 2.0),
                 5.0,
-                pal.accent.with_alpha(64),
+                pal.accent.with_alpha(shadow_alpha::GLOW_SOFT),
             );
             p.rounded_rect(r, radius_token(17.0), pal.accent);
         } else {
@@ -3388,6 +3388,12 @@ mod args_tests {
         assert_eq!(reduced.fade((1, 16), true), 1.0);
         assert!(!reduced.animating());
     }
+    #[test]
+    fn shadow_alpha_levels_pinned() {
+        assert_eq!(shadow_alpha::GLOW_SOFT, 64);
+        assert_eq!(shadow_alpha::GLOW, 70);
+    }
+
     #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         let at = |radius_pct: u16| {
