@@ -61,6 +61,98 @@ pub mod shadow_alpha {
     pub const DIALOG_STRONG: u8 = 160;
 }
 
+/// `overlay.scrim.alpha.*` scale: the exact full-window dim
+/// opacities the system apps already drew behind modal
+/// dialogs and state overlays, named by strength so a
+/// future reconciliation has one place to land. Colour
+/// stays at call sites (fixed black today); only the alpha
+/// is tokenised here. Values are nominal 0..=255 alphas —
+/// scrims do not scale by density, so neither does this
+/// scale. Near-duplicate levels are preserved exactly
+/// rather than reconciled.
+pub mod scrim_alpha {
+    /// Soft state-overlay dim (login render-QA overlay).
+    pub const SOFT: u8 = 70;
+    /// Light dialog dim (lock/login/search).
+    pub const LIGHT: u8 = 90;
+    /// Light dialog dim, a step stronger (notifications).
+    pub const LIGHT_STRONG: u8 = 96;
+    /// Medium-soft dialog dim (event viewer).
+    pub const MEDIUM_SOFT: u8 = 110;
+    /// Standard dialog dim (most system apps).
+    pub const MEDIUM: u8 = 120;
+    /// Medium-strong dialog dim (recovery).
+    pub const MEDIUM_STRONG: u8 = 130;
+    /// Strongest dialog dim (disk/services).
+    pub const STRONG: u8 = 150;
+}
+
+/// `overlay.wash.alpha.*` scale: the exact translucent
+/// tint-fill opacities the system apps already drew for
+/// chips, badges, banners, hover/active rows and resting
+/// panels, named by surface role. Colour stays at call
+/// sites (accent, danger, warn, panel and white washes are
+/// per-surface choices); only the alpha is tokenised here.
+/// Border strokes, text ink, opaque (255) fills and
+/// icon/data-viz detail alphas are deliberately not on
+/// this scale. Values are nominal 0..=255 alphas and do
+/// not scale by density. Near-duplicate levels (and
+/// same-value roles such as [`TRACK`] / [`DISABLED`]) are
+/// preserved exactly rather than reconciled.
+pub mod wash_alpha {
+    /// Faint glass-card wash (firewall).
+    pub const FAINT: u8 = 14;
+    /// Disabled fill on glass (services).
+    pub const GLASS: u8 = 16;
+    /// Faint hover wash (firewall theme segments).
+    pub const HOVER_FAINT: u8 = 18;
+    /// Resting start-button wash (launcher).
+    pub const RESTING: u8 = 20;
+    /// Tinted card / resting button wash.
+    pub const CARD: u8 = 22;
+    /// Hover row / command wash (launcher).
+    pub const HOVER: u8 = 24;
+    /// Sidebar active/hover wash (login).
+    pub const SIDEBAR: u8 = 26;
+    /// Quiet chip fill (danger/warn/info tones).
+    pub const CHIP: u8 = 28;
+    /// Status pill / icon-disc wash.
+    pub const STATUS: u8 = 30;
+    /// Danger hover wash (disk/launcher).
+    pub const HOVER_TINT: u8 = 30;
+    /// Warn chip fill (notifications).
+    pub const WARN_CHIP: u8 = 32;
+    /// Status pill fill (security).
+    pub const PILL: u8 = 34;
+    /// Standard tint fill (chip/accent/status/button).
+    pub const TINT: u8 = 36;
+    /// Stronger tint fill (zebra row, light danger,
+    /// gradient surface stop).
+    pub const TINT_STRONG: u8 = 40;
+    /// Warn chip fill (caps-lock).
+    pub const WARN: u8 = 46;
+    /// Icon wash fill (recovery section/step icons).
+    pub const ICON: u8 = 48;
+    /// Strong hover / dark status tint fill.
+    pub const HOVER_STRONG: u8 = 52;
+    /// Badge / glass chip / dark danger fill.
+    pub const BADGE: u8 = 64;
+    /// Progress-track fill.
+    pub const TRACK: u8 = 90;
+    /// Resting row panel wash (disk partitions).
+    pub const PANEL_RESTING: u8 = 90;
+    /// Disabled fill wash.
+    pub const DISABLED: u8 = 90;
+    /// Disabled control fill (services).
+    pub const CONTROL: u8 = 110;
+    /// Resting/disabled panel surface wash.
+    pub const SURFACE: u8 = 120;
+    /// Locked toggle-track wash (security).
+    pub const LOCKED: u8 = 140;
+    /// Hover row panel wash (firewall).
+    pub const PANEL_HOVER: u8 = 160;
+}
+
 /// `space.*` token-plus-offset helper: resolve a nominal
 /// spacing length to a density-scaled token, preserving its
 /// offset from the band base. App spacing sits between and
@@ -213,6 +305,42 @@ mod tests {
         assert_eq!(shadow_alpha::CARD_STRONG, 90);
         assert_eq!(shadow_alpha::DIALOG, 140);
         assert_eq!(shadow_alpha::DIALOG_STRONG, 160);
+    }
+
+    #[test]
+    fn scrim_wash_alpha_scales_pinned() {
+        assert_eq!(scrim_alpha::SOFT, 70);
+        assert_eq!(scrim_alpha::LIGHT, 90);
+        assert_eq!(scrim_alpha::LIGHT_STRONG, 96);
+        assert_eq!(scrim_alpha::MEDIUM_SOFT, 110);
+        assert_eq!(scrim_alpha::MEDIUM, 120);
+        assert_eq!(scrim_alpha::MEDIUM_STRONG, 130);
+        assert_eq!(scrim_alpha::STRONG, 150);
+        assert_eq!(wash_alpha::FAINT, 14);
+        assert_eq!(wash_alpha::GLASS, 16);
+        assert_eq!(wash_alpha::HOVER_FAINT, 18);
+        assert_eq!(wash_alpha::RESTING, 20);
+        assert_eq!(wash_alpha::CARD, 22);
+        assert_eq!(wash_alpha::HOVER, 24);
+        assert_eq!(wash_alpha::SIDEBAR, 26);
+        assert_eq!(wash_alpha::CHIP, 28);
+        assert_eq!(wash_alpha::STATUS, 30);
+        assert_eq!(wash_alpha::HOVER_TINT, 30);
+        assert_eq!(wash_alpha::WARN_CHIP, 32);
+        assert_eq!(wash_alpha::PILL, 34);
+        assert_eq!(wash_alpha::TINT, 36);
+        assert_eq!(wash_alpha::TINT_STRONG, 40);
+        assert_eq!(wash_alpha::WARN, 46);
+        assert_eq!(wash_alpha::ICON, 48);
+        assert_eq!(wash_alpha::HOVER_STRONG, 52);
+        assert_eq!(wash_alpha::BADGE, 64);
+        assert_eq!(wash_alpha::TRACK, 90);
+        assert_eq!(wash_alpha::PANEL_RESTING, 90);
+        assert_eq!(wash_alpha::DISABLED, 90);
+        assert_eq!(wash_alpha::CONTROL, 110);
+        assert_eq!(wash_alpha::SURFACE, 120);
+        assert_eq!(wash_alpha::LOCKED, 140);
+        assert_eq!(wash_alpha::PANEL_HOVER, 160);
     }
 
     #[test]

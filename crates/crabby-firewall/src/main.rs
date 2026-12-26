@@ -20,7 +20,9 @@ use std::time::{Duration, Instant};
 
 use crabby_firewall::*;
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{hover_fill, radius_token, shadow_alpha, HoverFades};
+use crabby_suite_ui::{
+    hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -1348,7 +1350,7 @@ fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, kind: u
     let (fill, ink) = match kind {
         // Pale warn fill when Amber needs black ink.
         1 => (tk.accent, tk.on_accent),
-        2 => (tk.danger.with_alpha(28), tk.danger),
+        2 => (tk.danger.with_alpha(wash_alpha::CHIP), tk.danger),
         3 => (tk.track, tk.faint),
         _ => (tk.panel2, tk.ink),
     };
@@ -1405,7 +1407,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p.rounded_rect(
                 b,
                 radius_token(12.0),
-                hover_fill(Color::WHITE.with_alpha(18), fade),
+                hover_fill(Color::WHITE.with_alpha(wash_alpha::HOVER_FAINT), fade),
             );
         }
         shield(
@@ -1440,7 +1442,11 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         l.sidebar.width() - 32.0,
         112.0,
     );
-    p.rounded_rect(card, radius_token(14.0), Color::WHITE.with_alpha(14));
+    p.rounded_rect(
+        card,
+        radius_token(14.0),
+        Color::WHITE.with_alpha(wash_alpha::FAINT),
+    );
     p.border(card, radius_token(14.0), 1.0, Color::WHITE.with_alpha(36));
     text.draw(
         p,
@@ -1980,7 +1986,11 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
                 tk.accent,
             );
         } else if row.contains(app.hover) && app.dialog.is_none() {
-            p.rounded_rect(row, radius_token(14.0), tk.panel2.with_alpha(160));
+            p.rounded_rect(
+                row,
+                radius_token(14.0),
+                tk.panel2.with_alpha(wash_alpha::PANEL_HOVER),
+            );
         }
         p.border(
             row,
@@ -1993,7 +2003,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
         p.rounded_rect(
             pill,
             radius_token(11.0),
-            action_color(app, rule.action).with_alpha(36),
+            action_color(app, rule.action).with_alpha(wash_alpha::TINT),
         );
         p.circle(
             Point::new(pill.x() + 13.0, pill.center().y),
@@ -2385,7 +2395,10 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
     let tk = app.tk();
     // Dim backdrop, then a fully opaque card: table text must never
     // bleed through a confirmation that changes the firewall.
-    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
+    p.fill_rect(
+        Rect::new(0.0, 0.0, w, h),
+        Color::BLACK.with_alpha(scrim_alpha::MEDIUM),
+    );
     let tall = matches!(dialog, Dialog::NewRule(_));
     let d = dialog_rect(w, h, tall);
     p.shadow(
@@ -3839,6 +3852,16 @@ mod firewall_ui_tests {
     fn shadow_alpha_levels_pinned() {
         assert_eq!(shadow_alpha::CARD_STRONG, 90);
         assert_eq!(shadow_alpha::DIALOG, 140);
+    }
+
+    #[test]
+    fn scrim_wash_alpha_levels_pinned() {
+        assert_eq!(wash_alpha::CHIP, 28);
+        assert_eq!(wash_alpha::HOVER_FAINT, 18);
+        assert_eq!(wash_alpha::FAINT, 14);
+        assert_eq!(wash_alpha::PANEL_HOVER, 160);
+        assert_eq!(wash_alpha::TINT, 36);
+        assert_eq!(scrim_alpha::MEDIUM, 120);
     }
 
     #[test]

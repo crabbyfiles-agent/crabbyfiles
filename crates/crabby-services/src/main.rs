@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 use crabby_services::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    app_palette, app_palette_with_accent, load_shared_accent, shadow_alpha, AccentChoice,
+    app_palette, app_palette_with_accent, load_shared_accent, scrim_alpha, shadow_alpha,
+    wash_alpha, AccentChoice,
 };
 use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
 use crabby_text::{AlphaBitmap, Font};
@@ -1362,7 +1363,11 @@ fn draw_clipped(
             22.0,
         );
         if badge.right() < l.accent_btn.x() - 8.0 {
-            p.rounded_rect(badge, radius_token(11.0), warn(app).with_alpha(64));
+            p.rounded_rect(
+                badge,
+                radius_token(11.0),
+                warn(app).with_alpha(wash_alpha::BADGE),
+            );
             p.border(badge, radius_token(11.0), 1.0, warn(app).with_alpha(180));
             text.draw_center(
                 &mut p,
@@ -1815,7 +1820,9 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
             p.rounded_rect(
                 r,
                 radius_token(8.0),
-                app_palette(t.kind).teal_soft.with_alpha(120),
+                app_palette(t.kind)
+                    .teal_soft
+                    .with_alpha(wash_alpha::SURFACE),
             );
         }
 
@@ -1845,7 +1852,11 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
         p.rounded_rect(
             pill,
             radius_token(12.0),
-            color.with_alpha(if t.is_dark() { 52 } else { 36 }),
+            color.with_alpha(if t.is_dark() {
+                wash_alpha::HOVER_STRONG
+            } else {
+                wash_alpha::TINT
+            }),
         );
         p.circle(Point::new(pill.x() + 14.0, pill.center().y), 3.5, color);
         text.draw(
@@ -1879,7 +1890,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
             4.0,
             l.table.height() - header_h() - 12.0,
         );
-        p.rounded_rect(track, 2.0, t.border.with_alpha(90));
+        p.rounded_rect(track, 2.0, t.border.with_alpha(wash_alpha::TRACK));
         let thumb_h = (track.height() * page as f32 / vis.len() as f32).max(28.0);
         let max_scroll = vis.len() - page;
         let frac = app.scroll.min(max_scroll) as f32 / max_scroll as f32;
@@ -2094,14 +2105,18 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let destructive = matches!(action, Action::Stop | Action::Disable);
         let fill = if !available {
             if t.is_glass() {
-                Color::WHITE.with_alpha(16)
+                Color::WHITE.with_alpha(wash_alpha::GLASS)
             } else {
-                t.control.with_alpha(110)
+                t.control.with_alpha(wash_alpha::CONTROL)
             }
         } else if destructive {
             // Tinted fill + danger ink: suite danger is a pale
             // ink token in Dark/Glass, white-on-pink otherwise.
-            t.danger.with_alpha(if t.is_dark() { 64 } else { 40 })
+            t.danger.with_alpha(if t.is_dark() {
+                wash_alpha::BADGE
+            } else {
+                wash_alpha::TINT_STRONG
+            })
         } else if r.contains(app.hover) {
             t.control_hover
         } else {
@@ -2151,7 +2166,10 @@ fn draw_confirm_dialog(
     pending: &PendingAction,
 ) {
     let t = &app.theme;
-    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(150));
+    p.fill_rect(
+        Rect::new(0.0, 0.0, w, h),
+        Color::BLACK.with_alpha(scrim_alpha::STRONG),
+    );
     let (panel_r, cancel, confirm) = dialog_layout(w, h);
     p.shadow(
         panel_r,
@@ -2288,7 +2306,11 @@ fn draw_confirm_dialog(
         if !fits {
             t.text_faint
         } else if destructive {
-            t.danger.with_alpha(if t.is_dark() { 64 } else { 40 })
+            t.danger.with_alpha(if t.is_dark() {
+                wash_alpha::BADGE
+            } else {
+                wash_alpha::TINT_STRONG
+            })
         } else {
             accent_fill(app)
         },
@@ -3440,6 +3462,19 @@ mod services_ui_tests {
     fn shadow_alpha_levels_pinned() {
         assert_eq!(shadow_alpha::CARD_STRONG, 90);
         assert_eq!(shadow_alpha::DIALOG, 140);
+    }
+
+    #[test]
+    fn scrim_wash_alpha_levels_pinned() {
+        assert_eq!(wash_alpha::BADGE, 64);
+        assert_eq!(wash_alpha::SURFACE, 120);
+        assert_eq!(wash_alpha::HOVER_STRONG, 52);
+        assert_eq!(wash_alpha::TINT, 36);
+        assert_eq!(wash_alpha::TRACK, 90);
+        assert_eq!(wash_alpha::GLASS, 16);
+        assert_eq!(wash_alpha::CONTROL, 110);
+        assert_eq!(wash_alpha::TINT_STRONG, 40);
+        assert_eq!(scrim_alpha::STRONG, 150);
     }
 
     #[test]
