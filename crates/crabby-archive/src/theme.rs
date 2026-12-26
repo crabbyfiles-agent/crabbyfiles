@@ -49,17 +49,17 @@ use ui::ThemeKind;
 /// Terminal.
 pub(crate) const LOGO_PX: f32 = 18.0;
 
-/// The user's accent family: `CRABBY_CLIPBOARD_ACCENT` QA
+/// The user's accent family: `CRABBY_ARCHIVE_ACCENT` QA
 /// override (family name `coral|teal|navy` or a canonical
 /// `#rrggbb`, classified by hue — the shared
 /// [`AccentChoice::from_setting`] grammar), else the shared
 /// loader (`CRABBY_ACCENT`, then `appearance.accent` in the
 /// shared Crabby settings file), else crab coral. Like
-/// Terminal/Clock/Archive, Archive adopts the shared family loader
+/// Terminal/Clock/Clipboard, Archive adopts the shared family loader
 /// directly (Paint/Text Editor still carry local exact-hex
 /// loaders — flagged inconsistency for the chief).
 pub(crate) fn load_accent() -> AccentChoice {
-    if let Ok(v) = std::env::var("CRABBY_CLIPBOARD_ACCENT") {
+    if let Ok(v) = std::env::var("CRABBY_ARCHIVE_ACCENT") {
         if let Some(choice) = AccentChoice::from_setting(v.trim()) {
             return choice;
         }
