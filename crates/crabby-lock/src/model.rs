@@ -620,6 +620,17 @@ fn fold_for_sensitivity(text: &str) -> String {
                     | '\u{fe20}'..='\u{fe2f}'
                     | '\u{180e}' | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
                     | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e00ff}'
+                    // Rest of the display sanitiser's strip
+                    // set (lock8): musical combining marks,
+                    // the Egyptian format joiner and
+                    // private-use planes render blank/tofu
+                    // and are stripped for display, so they
+                    // must not split a keyword here either
+                    // ("s<PUA>e<PUA>c<PUA>ret" displays as
+                    // the plain secret).
+                    | '\u{13440}' | '\u{1d17b}'..='\u{1d182}'
+                    | '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}'
+                    | '\u{100000}'..='\u{10fffd}'
             )
         {
             continue;
@@ -793,17 +804,24 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
     // deleting one char from a doubled run yields the term.
     if words.iter().any(|w| {
         let chars: Vec<char> = w.chars().collect();
-        (1..chars.len()).any(|i| {
-            chars[i] == chars[i - 1] && {
-                let variant: String = chars
-                    .iter()
-                    .enumerate()
-                    .filter(|(j, _)| *j != i)
-                    .map(|(_, c)| *c)
-                    .collect();
-                WORD_TERMS.contains(&variant.as_str())
-            }
-        })
+        // Bounded (lock8): deleting one char can only
+        // yield a term when the word is one char longer
+        // than a term (3..=14 chars). Without this, a
+        // 4096-char doubled-letter word built a fresh
+        // variant string per position — quadratic
+        // allocation on every preview of a hostile title.
+        (4..=15).contains(&chars.len())
+            && (1..chars.len()).any(|i| {
+                chars[i] == chars[i - 1] && {
+                    let variant: String = chars
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, _)| *j != i)
+                        .map(|(_, c)| *c)
+                        .collect();
+                    WORD_TERMS.contains(&variant.as_str())
+                }
+            })
     }) {
         return true;
     }
@@ -1035,14 +1053,15 @@ pub fn preview_notification(
     // rendered as well as the raw ones: two-sided padding
     // can push a code out of the raw fold window while
     // sanitising collapses the padding and reveals it.
+    // Sanitise once (lock8): the exact strings classified
+    // are the exact strings rendered, and a hostile field
+    // is not re-scanned for every privacy branch.
+    let clean_app = clean(&n.app, 64);
+    let clean_title = clean(&n.title, 120);
+    let clean_body = clean(&n.body, 240);
     let sensitive = n.sensitive
         || notification_is_sensitive(&n.app, &n.title, &n.body, "")
-        || notification_is_sensitive(
-            &clean(&n.app, 64),
-            &clean(&n.title, 120),
-            &clean(&n.body, 240),
-            "",
-        );
+        || notification_is_sensitive(&clean_app, &clean_title, &clean_body, "");
     match privacy {
         NotificationPrivacy::HideAll => NotificationPreview {
             id: n.id,
@@ -1056,31 +1075,19 @@ pub fn preview_notification(
             // The app field is attacker-chosen too: a spoofed
             // app name can itself carry the secret, so it is
             // hidden for sensitive notifications.
-            app: if sensitive {
-                None
-            } else {
-                Some(clean(&n.app, 64))
-            },
+            app: if sensitive { None } else { Some(clean_app) },
             // A sensitive title can itself carry the secret
             // ("Your code is 123456"), so it is hidden too
             // unless the user opted into ShowAll.
-            title: if sensitive {
-                None
-            } else {
-                Some(clean(&n.title, 120))
-            },
+            title: if sensitive { None } else { Some(clean_title) },
             body: None,
             at_unix: n.at_unix,
         },
         NotificationPrivacy::ShowAll => NotificationPreview {
             id: n.id,
-            app: Some(clean(&n.app, 64)),
-            title: Some(clean(&n.title, 120)),
-            body: if sensitive {
-                None
-            } else {
-                Some(clean(&n.body, 240))
-            },
+            app: Some(clean_app),
+            title: Some(clean_title),
+            body: if sensitive { None } else { Some(clean_body) },
             at_unix: n.at_unix,
         },
     }
@@ -1648,10 +1655,16 @@ impl ConfiguredMethods {
         // a real method past the cap.
         let mut budget = 64 * 1024usize;
         for token in tokens {
-            budget = budget.saturating_sub(token.len().saturating_add(1));
-            if budget == 0 {
+            // A token that exactly fills the budget is
+            // still consumed (lock8): subtracting first
+            // and breaking on zero dropped a configured
+            // method whose padded token landed exactly on
+            // the cap. Only a token past the budget, or
+            // any token once it is spent, stops the scan.
+            if budget == 0 || token.len() > budget {
                 break;
             }
+            budget = budget.saturating_sub(token.len().saturating_add(1));
             let token = token.trim();
             if token.is_empty() {
                 continue;
@@ -1939,6 +1952,18 @@ impl LockController {
         if matches!(self.configured_methods, Some(m) if !m.any_collectable()) {
             return self.locked_announcement();
         }
+        // Over-cap list (lock8, see identity_within_caps):
+        // the disambiguation scan is linear in the list
+        // and each label, so announce no identity at all
+        // rather than scanning hostile rows.
+        if self.users.len() > 512
+            || self
+                .users
+                .iter()
+                .any(|u| u.display_name.chars().take(513).count() > 512)
+        {
+            return "Locked.".into();
+        }
         match self.current_user() {
             Some(_) => format!(
                 "Locked. Signing in as {}.",
@@ -1957,7 +1982,6 @@ impl LockController {
     /// into real-auth mode also relocks: a demo (or earlier
     /// verified) unlock must not stand under the new mode.
     pub fn enable_secure_entry(&mut self) {
-        let was_unlocked = self.phase != LockPhase::Locked;
         self.entry_clear();
         self.phase = LockPhase::Locked;
         self.secure_entry = Some(SecureEntry::new());
@@ -1970,12 +1994,27 @@ impl LockController {
         {
             self.entry.set_kind(CredentialKind::Password);
         }
-        if was_unlocked || self.entry.kind() == CredentialKind::Pin {
-            self.announcement = self.locked_announcement();
-        }
+        // Mode change always resets the announcement
+        // (lock8, parity with the policy/gate setters): a
+        // stale wrong-attempt line must not stand under
+        // the real backend.
+        self.announcement = self.locked_announcement();
     }
     pub fn secure_entry_enabled(&self) -> bool {
         self.secure_entry.is_some()
+    }
+
+    /// The `cap_users` bounds, re-checked at use sites
+    /// (lock8): `users` is a public field, so a caller can
+    /// push rows or inflate the selected row past the caps
+    /// after construction, making every keystroke/submit
+    /// duplicate scan and binding clone linear in hostile
+    /// input. Over-cap identity collects and submits
+    /// nothing, exactly as a duplicate id does.
+    fn identity_within_caps(users_len: usize, user: &UserAccount) -> bool {
+        users_len <= 512
+            && user.id.chars().take(257).count() <= 256
+            && user.display_name.chars().take(513).count() <= 512
     }
     /// Route one typed character. Without secure mode it is
     /// counted and discarded; with it, it enters the secure
@@ -2030,6 +2069,10 @@ impl LockController {
             return false;
         };
         if self.phase != LockPhase::Locked {
+            self.entry_clear();
+            return false;
+        }
+        if !Self::identity_within_caps(self.users.len(), user) {
             self.entry_clear();
             return false;
         }
@@ -2113,6 +2156,21 @@ impl LockController {
         }
     }
     pub fn entry_backspace(&mut self) -> bool {
+        // Fail closed on desync/drift (lock8), as push and
+        // submit do: editing a secret whose mirror was
+        // cleared directly left the residue unbound, and
+        // editing after a direct selection swap mutated a
+        // secret typed for another identity. Wipe both.
+        if let Some(secure) = &self.secure_entry {
+            if secure.char_len() != self.entry.len() {
+                self.entry_clear();
+                return false;
+            }
+        }
+        if self.entry_binding.is_some() && !self.entry_binding_matches() {
+            self.entry_clear();
+            return false;
+        }
         if let Some(secure) = &mut self.secure_entry {
             secure.backspace();
         }
@@ -2157,6 +2215,10 @@ impl LockController {
             return;
         }
         self.entry.set_kind(kind);
+        // A successful switch clears any stale refusal
+        // announcement (lock8): "PIN entry is not
+        // available" must not stand over a password field.
+        self.announcement = self.locked_announcement();
     }
 
     /// Install (or clear) the family-limits gate. `offset_min`
@@ -2304,10 +2366,22 @@ impl LockController {
     /// selected identity changed.
     pub fn reconcile_users(&mut self, users: Vec<UserAccount>) -> bool {
         let users = cap_users(users);
-        let selected_id = self.current_user().map(|u| u.id.clone());
-        let selected_flags = self
+        // Bounded clones (lock8): the outgoing row may
+        // have been inflated past the caps through the
+        // public field; an over-cap id/label can never
+        // match a capped refreshed row, so it is an
+        // identity change without cloning it whole.
+        let selected_id = self
             .current_user()
-            .map(|u| (u.sample, u.signed_in, u.display_name.clone()));
+            .filter(|u| u.id.chars().take(257).count() <= 256)
+            .map(|u| u.id.clone());
+        let selected_flags = self.current_user().map(|u| {
+            (
+                u.sample,
+                u.signed_in,
+                (u.display_name.chars().take(513).count() <= 512).then(|| u.display_name.clone()),
+            )
+        });
         let selected_index = self.selected;
         // Duplicate ids make every row's identity ambiguous:
         // a first-match lookup could silently bind the
@@ -2335,7 +2409,9 @@ impl LockController {
                     && selected_flags.as_ref().map(|f| f.1) == Some(u.signed_in)
                     // Rename-only refresh is an identity
                     // change (lock7, see entry binding).
-                    && selected_flags.as_ref().map(|f| f.2.as_str())
+                    && selected_flags
+                        .as_ref()
+                        .and_then(|f| f.2.as_deref())
                         == Some(u.display_name.as_str())
             }
             _ => false,
@@ -2520,6 +2596,14 @@ impl LockController {
             };
             return SubmitResult::BackendUnavailable;
         }
+        if self
+            .current_user()
+            .is_some_and(|u| !Self::identity_within_caps(self.users.len(), u))
+        {
+            self.entry_clear();
+            self.announcement = "Unlock unavailable: the account list is inconsistent.".into();
+            return SubmitResult::BackendUnavailable;
+        }
         // Duplicate/empty ids (lock4): construction never
         // reconciled the initial list, so ambiguity must
         // refuse here rather than key backend/gate/lockout
@@ -2560,6 +2644,16 @@ impl LockController {
                 remaining_secs: remaining,
             };
         }
+        // Trackable parity with submit_with (lock8): an
+        // identity the lockout cap cannot track can never
+        // submit, so its short entry is wiped here rather
+        // than retained as "keep typing" past the
+        // too-short check below.
+        if !self.lockout_trackable(&user_id) {
+            self.entry_clear();
+            self.announcement = "Unlock unavailable: too many tracked lockout identities.".into();
+            return SubmitResult::BackendUnavailable;
+        }
         // Mirror/secure desync must fail closed: never hand the
         // backend a secret whose length disagrees with the
         // submittable entry the context claims.
@@ -2593,11 +2687,19 @@ impl LockController {
         real_backend: bool,
         verify: F,
     ) -> SubmitResult {
-        let Some(user_id) = self.current_user().map(|u| u.id.clone()) else {
+        let Some(user) = self.current_user() else {
             // Nothing may stay entered with nobody to submit to.
             self.entry_clear();
             return SubmitResult::NoUserSelected;
         };
+        // Over-cap identity (lock8) refuses before the id
+        // is cloned or the duplicate scan runs.
+        if !Self::identity_within_caps(self.users.len(), user) {
+            self.entry_clear();
+            self.announcement = "Unlock unavailable: the account list is inconsistent.".into();
+            return SubmitResult::BackendUnavailable;
+        }
+        let user_id = user.id.clone();
         if self.phase != LockPhase::Locked {
             self.entry_clear();
             return SubmitResult::AlreadyUnlockedDemo;
@@ -5559,5 +5661,215 @@ mod lock6_tests {
         let m = ConfiguredMethods::from_tokens(junk.iter().map(String::as_str).chain(["password"]));
         assert!(m.password, "junk padding cannot hide password");
         assert!(!ConfiguredMethods::from_tokens([""]).other);
+    }
+}
+
+#[cfg(test)]
+mod lock8_tests {
+    use super::*;
+
+    struct NeverSecure;
+    impl SecureAuthenticator for NeverSecure {
+        fn verify_secure(&mut self, _ctx: &AuthContext<'_>, _s: &[u8]) -> AuthOutcome {
+            panic!("refused submit must not reach backend")
+        }
+        fn backend_label(&self) -> &'static str {
+            "never"
+        }
+    }
+    struct RejectAuth;
+    impl Authenticator for RejectAuth {
+        fn verify(&mut self, _ctx: &AuthContext<'_>) -> AuthOutcome {
+            AuthOutcome::Rejected
+        }
+        fn backend_label(&self) -> &'static str {
+            "test reject"
+        }
+    }
+    fn real(id: &str, name: &str) -> UserAccount {
+        UserAccount::new(id, name, "Signed in", true)
+    }
+    fn secure_len(c: &LockController) -> usize {
+        c.secure_entry.as_ref().map(|e| e.char_len()).unwrap_or(0)
+    }
+
+    #[test]
+    fn lock8_display_stripped_marks_do_not_split_secret() {
+        // Marks the display sanitiser strips must not
+        // split a keyword past the raw classifier either:
+        // each title renders as the plain secret/token.
+        for title in [
+            "s\u{1d17b}e\u{1d17b}c\u{1d17b}ret: 4829",
+            "s\u{e000}e\u{e000}c\u{e000}ret: 4829",
+            "s\u{13440}e\u{13440}c\u{13440}ret: 4829",
+            "t\u{f0000}o\u{f0000}k\u{f0000}en: 4829",
+        ] {
+            assert!(
+                notification_is_sensitive("Mail", title, "", ""),
+                "{title:?} must be sensitive"
+            );
+        }
+        // Elongated check stays correct inside its bound
+        // and a long doubled-letter word stays clean.
+        assert!(notification_is_sensitive("Mail", "passsword: 4829", "", ""));
+        assert!(!notification_is_sensitive(
+            "Mail",
+            "aaaaaaaaaaaaaaaaaaaaaaaa",
+            "hello",
+            ""
+        ));
+    }
+
+    #[test]
+    fn lock8_configured_methods_exact_budget_token() {
+        // A padded token landing exactly on the byte
+        // budget is still the configured method.
+        let padded = format!("{}password", " ".repeat(64 * 1024 - 8));
+        let m = ConfiguredMethods::from_tokens([padded.as_str()]);
+        assert!(m.password && !m.other, "{m:?}");
+        // Past the budget still fails closed.
+        let over = format!("{}password", " ".repeat(64 * 1024));
+        let m = ConfiguredMethods::from_tokens([over.as_str()]);
+        assert!(!m.password && !m.other, "{m:?}");
+    }
+
+    #[test]
+    fn lock8_backspace_desync_or_drift_wipes() {
+        let mut c = LockController::new(
+            vec![real("alice", "Alice"), real("bob", "Bob")],
+            CredentialKind::Password,
+        );
+        c.enable_secure_entry();
+        for ch in "hunter2".chars() {
+            assert!(c.entry_push_at(ch, 0));
+        }
+        // Mirror cleared directly: backspace must wipe
+        // the residue, not edit it into an unbound secret.
+        c.entry.clear();
+        assert!(!c.entry_backspace());
+        assert_eq!(secure_len(&c), 0);
+        // Selection swapped directly: backspace must not
+        // mutate a secret typed for another identity.
+        for ch in "hunter2".chars() {
+            assert!(c.entry_push_at(ch, 0));
+        }
+        c.selected = 1;
+        assert!(!c.entry_backspace());
+        assert_eq!(c.entry.len(), 0);
+        assert_eq!(secure_len(&c), 0);
+        // Ordinary backspace still edits.
+        c.selected = 0;
+        for ch in "hunter2".chars() {
+            assert!(c.entry_push_at(ch, 0));
+        }
+        assert!(c.entry_backspace());
+        assert_eq!(c.entry.len(), 6);
+        assert_eq!(secure_len(&c), 6);
+    }
+
+    #[test]
+    fn lock8_submit_secure_trackable_before_too_short() {
+        // Fill the lockout cap with failure-bearing
+        // identities, then a newcomer's secure submit is
+        // the trackable refusal, not a retained too-short.
+        let users: Vec<UserAccount> = (0..129)
+            .map(|i| real(&format!("user{i}"), "User"))
+            .collect();
+        let mut c = LockController::new(users, CredentialKind::Pin);
+        for i in 0..128 {
+            if i > 0 {
+                assert!(c.select_user(i));
+            }
+            for ch in "1234".chars() {
+                assert!(c.entry_push(ch));
+            }
+            assert!(matches!(
+                c.submit(&mut RejectAuth, 0),
+                SubmitResult::Rejected { .. }
+            ));
+        }
+        assert!(c.select_user(128));
+        c.enable_secure_entry();
+        assert!(!c.entry_push_at('x', 0), "untrackable collects nothing");
+        assert_eq!(
+            c.submit_secure(&mut NeverSecure, 0),
+            SubmitResult::BackendUnavailable
+        );
+        assert!(
+            c.announcement.contains("too many tracked"),
+            "{}",
+            c.announcement
+        );
+    }
+
+    #[test]
+    fn lock8_over_cap_user_list_refuses_collection_and_submit() {
+        // Rows pushed past the cap through the public
+        // field: collection refuses and wipes.
+        let mut c = LockController::new(
+            vec![real("alice", "Alice"), real("bob", "Bob")],
+            CredentialKind::Password,
+        );
+        c.enable_secure_entry();
+        for ch in "hunter2".chars() {
+            assert!(c.entry_push_at(ch, 0));
+        }
+        while c.users.len() <= 512 {
+            c.users.push(real("bob", "Bob"));
+        }
+        assert!(!c.entry_push_at('x', 0));
+        assert_eq!(c.entry.len(), 0);
+        assert_eq!(secure_len(&c), 0);
+        // Submit refuses before the backend, too.
+        let mut c = LockController::new(
+            vec![real("alice", "Alice"), real("bob", "Bob")],
+            CredentialKind::Password,
+        );
+        c.enable_secure_entry();
+        for ch in "hunter2".chars() {
+            assert!(c.entry_push_at(ch, 0));
+        }
+        while c.users.len() <= 512 {
+            c.users.push(real("bob", "Bob"));
+        }
+        assert_eq!(
+            c.submit_secure(&mut NeverSecure, 0),
+            SubmitResult::BackendUnavailable
+        );
+        assert_eq!(secure_len(&c), 0);
+        // Selection over an over-cap list announces no
+        // identity instead of scanning hostile rows.
+        assert!(c.select_user(1));
+        assert_eq!(c.announcement, "Locked.");
+        // An inflated selected row collects nothing.
+        let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
+        c.users[0].id = "a".repeat(10_000);
+        c.enable_secure_entry();
+        assert!(!c.entry_push_at('x', 0));
+        let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
+        c.users[0].display_name = "A".repeat(10_000);
+        c.enable_secure_entry();
+        assert!(!c.entry_push_at('x', 0));
+    }
+
+    #[test]
+    fn lock8_mode_and_kind_switch_reset_announcement() {
+        let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
+        c.announcement = "Incorrect password. Try again.".into();
+        c.enable_secure_entry();
+        assert!(c.announcement.starts_with("Locked."), "{}", c.announcement);
+        c.entry_set_kind(CredentialKind::Pin);
+        assert!(
+            c.announcement.contains("not available"),
+            "{}",
+            c.announcement
+        );
+        c.entry_set_kind(CredentialKind::Password);
+        assert!(
+            !c.announcement.contains("not available"),
+            "{}",
+            c.announcement
+        );
+        assert!(c.announcement.starts_with("Locked."), "{}", c.announcement);
     }
 }
