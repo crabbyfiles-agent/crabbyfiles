@@ -1035,11 +1035,14 @@ impl Ac {
         }
     }
     /// Longest suffix of the scanned text that is a proper prefix
-    /// of some pattern (>=4), via the final state's fail chain.
+    /// of some pattern (>=3), via the final state's fail chain.
+    /// Three chars is the floor: a 1-2 char boundary fragment is
+    /// indistinguishable from ordinary text, while a >=3 char
+    /// fragment of a serial left by truncation still leaks.
     fn boundary_partial(&self, mut node: usize) -> usize {
         loop {
             let n = &self.nodes[node];
-            if n.depth >= 4 && !n.next.is_empty() {
+            if n.depth >= 3 && !n.next.is_empty() {
                 return n.depth;
             }
             if node == 0 {
@@ -1050,9 +1053,188 @@ impl Ac {
     }
 }
 
+/// Value ranges of `password=...` / `token: ...` / `secret = ...`
+/// style assignments (also quoted JSON keys/values, `api_key`,
+/// `access_token`, `pin`/`psk`/`otp`, and `Authorization: Bearer
+/// ...` / bare `Bearer ...`). The key stays visible; only the
+/// assigned value is masked, whatever its shape or length -- a
+/// short password is still a password.
+fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
+    const KEYS: &[&str] = &[
+        "authorization",
+        "client_secret",
+        "access_token",
+        "auth_token",
+        "api_key",
+        "apikey",
+        "passphrase",
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "bearer",
+        "psk",
+        "pin",
+        "otp",
+    ];
+    let bytes = field.as_bytes();
+    let mut ranges = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !field.is_char_boundary(i) || (i > 0 && bytes[i - 1].is_ascii_alphanumeric()) {
+            i += 1;
+            continue;
+        }
+        let mut matched = false;
+        for key in KEYS {
+            let Some(head) = field[i..].get(..key.len()) else {
+                continue;
+            };
+            if !head.eq_ignore_ascii_case(key) {
+                continue;
+            }
+            let mut j = i + key.len();
+            // Key suffixes: `token_value`, `secret-key`,
+            // `passwordHash`. A lowercase/digit continuation is a
+            // different word (`tokens`, `secretary`), not a key.
+            match bytes.get(j) {
+                Some(b'_' | b'-') | Some(b'A'..=b'Z') => {
+                    while j < bytes.len()
+                        && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-'))
+                    {
+                        j += 1;
+                    }
+                }
+                Some(b) if b.is_ascii_alphanumeric() => continue,
+                _ => {}
+            }
+            let after_key = j;
+            while matches!(bytes.get(j), Some(b' ' | b'\t')) {
+                j += 1;
+            }
+            // Closing quote of a JSON key: `"password": ...`.
+            if matches!(bytes.get(j), Some(b'"' | b'\'')) {
+                j += 1;
+                while matches!(bytes.get(j), Some(b' ' | b'\t')) {
+                    j += 1;
+                }
+            }
+            if *key == "bearer" {
+                // Bare `Bearer <token>`: whitespace is the separator.
+                if j == after_key {
+                    continue;
+                }
+            } else {
+                if !matches!(bytes.get(j), Some(b'=' | b':')) {
+                    continue;
+                }
+                j += 1;
+                if bytes.get(j) == Some(&b'=') {
+                    j += 1;
+                }
+            }
+            while matches!(bytes.get(j), Some(b' ' | b'\t')) {
+                j += 1;
+            }
+            // `Authorization: Bearer <token>`: mask the token, not
+            // the scheme word.
+            if field[j..]
+                .get(..6)
+                .is_some_and(|h| h.eq_ignore_ascii_case("bearer"))
+                && matches!(bytes.get(j + 6), Some(b' ' | b'\t'))
+            {
+                j += 6;
+                while matches!(bytes.get(j), Some(b' ' | b'\t')) {
+                    j += 1;
+                }
+            }
+            let (start, end) = if matches!(bytes.get(j), Some(b'"' | b'\'')) {
+                let quote = bytes[j];
+                let start = j + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != quote {
+                    end += 1;
+                }
+                (start, end)
+            } else {
+                let start = j;
+                let mut end = start;
+                while end < bytes.len()
+                    && !bytes[end].is_ascii_whitespace()
+                    && !matches!(
+                        bytes[end],
+                        b',' | b';' | b')' | b']' | b'}' | b'<' | b'>' | b'"' | b'\'' | b'`'
+                    )
+                {
+                    end += 1;
+                }
+                // A sentence-final period is not part of the value.
+                if end > start && bytes[end - 1] == b'.' {
+                    end -= 1;
+                }
+                (start, end)
+            };
+            if end > start && &field[start..end] != "[redacted]" {
+                ranges.push((start, end));
+            }
+            matched = true;
+            break;
+        }
+        let _ = matched;
+        i += 1;
+    }
+    ranges
+}
+
+/// JWT ranges: three base64url segments, header starting `eyJ`
+/// (base64 of `{"`). Masked whole, signature included.
+fn jwt_ranges(field: &str) -> Vec<(usize, usize)> {
+    let bytes = field.as_bytes();
+    let mut ranges = Vec::new();
+    let mut i = 0usize;
+    while i + 3 <= bytes.len() {
+        let boundary = field.is_char_boundary(i)
+            && (i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[i - 1], b'_' | b'-' | b'.')));
+        if boundary && &field[i..i + 3] == "eyJ" {
+            let mut pos = i;
+            let mut ok = true;
+            for seg in 0..3 {
+                let start = pos;
+                while pos < bytes.len()
+                    && (bytes[pos].is_ascii_alphanumeric() || matches!(bytes[pos], b'_' | b'-'))
+                {
+                    pos += 1;
+                }
+                if pos - start < 4 {
+                    ok = false;
+                    break;
+                }
+                if seg < 2 {
+                    if bytes.get(pos) == Some(&b'.') {
+                        pos += 1;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                ranges.push((i, pos));
+                i = pos;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    ranges
+}
+
 /// Mask secret-shaped tokens (MAC/UUID/long-hex/known token
-/// prefixes/long mixed tokens) wherever they appear, even under
-/// a benign property key or in a peer device's name.
+/// prefixes/long mixed tokens/JWTs/secret assignments) wherever
+/// they appear, even under a benign property key or in a peer
+/// device's name.
 pub(crate) fn redact_secret_shapes(field: &str) -> String {
     // Fail closed past the scan bound instead of allocating a
     // range per token in an unbounded field; every caller caps
@@ -1061,7 +1243,8 @@ pub(crate) fn redact_secret_shapes(field: &str) -> String {
         return "[redacted]".into();
     }
     let bytes = field.as_bytes();
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut ranges: Vec<(usize, usize)> = secret_assignment_ranges(field);
+    ranges.extend(jwt_ranges(field));
     let is_hex = |b: u8| b.is_ascii_hexdigit();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -1130,7 +1313,7 @@ pub(crate) fn redact_secret_shapes(field: &str) -> String {
                 && tok.bytes().all(|b| b.is_ascii_hexdigit())
                 && tok.bytes().any(|b| b.is_ascii_digit())
                 && tok.bytes().any(|b| b.is_ascii_alphabetic());
-            let long_mixed = tok.len() >= 40
+            let long_mixed = tok.len() >= 24
                 && tok.bytes().any(|b| b.is_ascii_digit())
                 && tok.bytes().any(|b| b.is_ascii_uppercase())
                 && tok.bytes().any(|b| b.is_ascii_lowercase());
@@ -1144,9 +1327,17 @@ pub(crate) fn redact_secret_shapes(field: &str) -> String {
     if ranges.is_empty() {
         return field.to_string();
     }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for r in ranges {
+        match merged.last_mut() {
+            Some(last) if r.0 <= last.1 => last.1 = last.1.max(r.1),
+            _ => merged.push(r),
+        }
+    }
     let mut out = String::with_capacity(field.len());
     let mut cursor = 0usize;
-    for (s, e) in ranges {
+    for (s, e) in merged {
         if s > cursor {
             out.push_str(&field[cursor..s]);
         }
@@ -1281,37 +1472,41 @@ impl FieldRedactor {
         let mut state = 0usize;
         for (pos, &c) in norm.iter().enumerate() {
             state = self.ac.step(state, c);
-            let len = self.ac.nodes[state].out_len;
+            // A full needle redacts wherever it appears, even a
+            // short (<4 char) one embedded in a longer token
+            // (`XA1Y` quoting serial `A1`): standalone-only
+            // matching left exactly that leak. A >=8 char prefix
+            // fragment of a longer needle (state depth) redacts
+            // too, wherever it appears.
+            let depth = self.ac.nodes[state].depth;
+            let len = self.ac.nodes[state]
+                .out_len
+                .max(if depth >= 8 { depth } else { 0 });
             if len > 0 && len <= pos + 1 {
-                let start = pos + 1 - len;
-                let standalone = len >= 4 || {
-                    let (s, e) = (spans[start].0, spans[pos].1);
-                    let before_ok = out[..s]
-                        .chars()
-                        .next_back()
-                        .is_none_or(|ch| fold_alnum(ch).is_none());
-                    let after_ok = out[e..]
-                        .chars()
-                        .next()
-                        .is_none_or(|ch| fold_alnum(ch).is_none());
-                    before_ok && after_ok
-                };
-                if standalone {
-                    ranges.push((start, pos + 1));
-                }
+                ranges.push((pos + 1 - len, pos + 1));
             }
         }
-        // Truncation partials at either boundary (>=4 chars).
+        // Truncation partials at either boundary (>=3 chars).
         let suffix_partial = self.ac.boundary_partial(state);
-        if suffix_partial >= 4 && suffix_partial <= norm.len() {
+        if suffix_partial >= 3 && suffix_partial <= norm.len() {
             ranges.push((norm.len() - suffix_partial, norm.len()));
         }
+        // Reverse scan: a >=8 char suffix fragment of a needle,
+        // wherever it appears, plus the start-boundary partial.
         let mut rstate = 0usize;
-        for &c in norm.iter().rev() {
+        for (rev_pos, &c) in norm.iter().rev().enumerate() {
             rstate = self.rev_ac.step(rstate, c);
+            let depth = self.rev_ac.nodes[rstate].depth;
+            let len = self.rev_ac.nodes[rstate]
+                .out_len
+                .max(if depth >= 8 { depth } else { 0 });
+            let start = norm.len() - 1 - rev_pos;
+            if len > 0 && start + len <= norm.len() {
+                ranges.push((start, start + len));
+            }
         }
         let prefix_partial = self.rev_ac.boundary_partial(rstate);
-        if prefix_partial >= 4 && prefix_partial <= norm.len() {
+        if prefix_partial >= 3 && prefix_partial <= norm.len() {
             ranges.push((0, prefix_partial));
         }
         if !ranges.is_empty() {
@@ -1345,9 +1540,9 @@ impl FieldRedactor {
             return "[redacted]".into();
         }
         if win_serial_segment(id).is_some() {
-            let trimmed = id.trim_end_matches('\\');
-            let masked = match trimmed.rfind('\\') {
-                Some(idx) => format!("{}\\[redacted]", &trimmed[..idx]),
+            let trimmed = id.trim_end_matches(['\\', '/']);
+            let masked = match trimmed.rfind(['\\', '/']) {
+                Some(idx) => format!("{}{}[redacted]", &trimmed[..idx], &trimmed[idx..idx + 1]),
                 None => "win:[redacted]".into(),
             };
             return self.redact(&masked);
@@ -1367,7 +1562,7 @@ fn redact_exact_value(seg: &str, field: &str) -> String {
     let max_k = seg_chars
         .saturating_sub(1)
         .min(out.chars().take(seg_chars).count());
-    if seg_chars >= 4 && max_k >= 4 {
+    if seg_chars >= 4 && max_k >= 3 {
         // Only the boundary windows a partial can occupy:
         // prefix bounds for k <= max_k, suffix starts likewise.
         let prefix_bounds: Vec<usize> =
@@ -1377,7 +1572,7 @@ fn redact_exact_value(seg: &str, field: &str) -> String {
             .map(|(i, _)| i)
             .skip(seg_chars - max_k)
             .collect();
-        for k in (4..=max_k).rev() {
+        for k in (3..=max_k).rev() {
             if let Some(head) = out.strip_suffix(&seg[..prefix_bounds[k]]) {
                 out = format!("{head}[redacted]");
                 break;
@@ -1399,9 +1594,11 @@ pub(crate) fn win_serial_segment(id: &str) -> Option<&str> {
     } else {
         return None;
     };
-    // Last non-empty segment: a trailing backslash must not make
-    // the serial invisible to redaction.
-    rest.rsplit('\\').find(|seg| !seg.is_empty())
+    // Last non-empty segment: a trailing separator must not make
+    // the serial invisible to redaction. Both `\\` and `/` split:
+    // an id respelled with forward slashes (`win:USB/VID/SERIAL`)
+    // carries the same serial in its last segment.
+    rest.rsplit(['\\', '/']).find(|seg| !seg.is_empty())
 }
 
 /// Redact the win: instance serial from an exported id/name/field:
@@ -1420,9 +1617,9 @@ pub(crate) fn redact_win_field(device_id: &str, field: &str) -> String {
         return field.to_string();
     };
     if field == device_id {
-        let trimmed = field.trim_end_matches('\\');
-        let masked = match trimmed.rfind('\\') {
-            Some(i) => format!("{}\\[redacted]", &trimmed[..i]),
+        let trimmed = field.trim_end_matches(['\\', '/']);
+        let masked = match trimmed.rfind(['\\', '/']) {
+            Some(i) => format!("{}{}[redacted]", &trimmed[..i], &trimmed[i..i + 1]),
             None => "win:[redacted]".into(),
         };
         // The serial may also appear in an earlier segment
@@ -1433,7 +1630,7 @@ pub(crate) fn redact_win_field(device_id: &str, field: &str) -> String {
 }
 
 /// Redact every occurrence of one sensitive value from a field,
-/// alphanumeric-normalized, including a >=4-char partial left at
+/// alphanumeric-normalized, including a >=3-char partial left at
 /// either boundary by truncation. Non-ASCII values (no ASCII
 /// alphanumeric needle) are matched as exact text, plus a
 /// boundary partial, instead of passing through unchanged.
@@ -2243,5 +2440,81 @@ mod depth_audit_tests {
         assert_eq!(diff.changed.len(), 1, "{diff:?}");
         assert!(diff.changed[0].id.chars().count() <= 256);
         assert_eq!(diff_inventories(&before, &before).unchanged, 1);
+    }
+}
+
+#[cfg(test)]
+mod reapply_tests {
+    use super::*;
+
+    #[test]
+    fn secret_shapes_jwt_assignments_and_long_mixed_24() {
+        // JWT masked whole.
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123";
+        let out = redact_secret_shapes(&format!("auth {jwt} end"));
+        assert!(!out.contains("eyJ"), "{out}");
+        assert!(!out.contains("signaturepart"), "{out}");
+        // Assignments mask the value whatever its shape/length.
+        for (input, leaked) in [
+            ("password=hunter2", "hunter2"),
+            ("password: hunter2", "hunter2"),
+            ("\"password\": \"hunter2\"", "hunter2"),
+            ("token = abc123", "abc123"),
+            ("secret: xyz-789", "xyz-789"),
+            ("api_key=keyvalue1", "keyvalue1"),
+            ("access_token=tokvalue1", "tokvalue1"),
+            ("pin=1234", "1234"),
+            ("Authorization: Bearer bearervalue1", "bearervalue1"),
+            ("Bearer bearervalue2", "bearervalue2"),
+        ] {
+            let out = redact_secret_shapes(input);
+            assert!(!out.contains(leaked), "{input} -> {out}");
+            assert!(out.contains("[redacted]"), "{input} -> {out}");
+        }
+        // Ordinary prose mentioning the words is not an assignment.
+        assert_eq!(
+            redact_secret_shapes("token count is secret"),
+            "token count is secret"
+        );
+        // Long mixed token at 24 chars (was 40).
+        let tok = "AbC123dEf456GhI789jKl012";
+        assert_eq!(tok.len(), 24);
+        let out = redact_secret_shapes(&format!("note {tok} end"));
+        assert!(!out.contains(tok), "{out}");
+    }
+
+    #[test]
+    fn short_needle_redacts_embedded_anywhere() {
+        for needle in ["A1", "X9Z", "7"] {
+            let r = FieldRedactor::from_values(std::iter::once(needle));
+            let field = format!("pre{needle}post");
+            let out = r.redact(&field);
+            assert!(!out.contains(needle), "{needle} in {field} -> {out}");
+        }
+        // Respelled short serial embedded too.
+        let r = FieldRedactor::from_values(std::iter::once("A-1"));
+        assert!(!r.redact("XA1Y").contains("A1"));
+    }
+
+    #[test]
+    fn win_id_forward_slash_split_and_fragments() {
+        // Forward-slash respelling: serial is the last segment.
+        assert_eq!(
+            win_serial_segment("win:USB/VID_1/SECRET123"),
+            Some("SECRET123")
+        );
+        let out = redact_win_field("win:USB/VID_1/SECRET123", "win:USB/VID_1/SECRET123");
+        assert_eq!(out, "win:USB/VID_1/[redacted]");
+        let out = redact_win_field("win:USB/VID_1/SECRET123", "hub SECRET123 here");
+        assert!(!out.contains("SECRET123"), "{out}");
+        // >=8-char prefix/suffix fragments in the middle redact.
+        let r = FieldRedactor::from_values(std::iter::once("SECRET123456"));
+        assert!(!r.redact("hub SECRET12 here").contains("SECRET12"));
+        assert!(!r.redact("hub ET123456 here").contains("ET123456"));
+        // 3-char truncation fragments at either boundary redact.
+        assert!(!r.redact("hub SEC").contains("SEC"));
+        assert!(!r.redact("456 hub").contains("456"));
+        // Split respelling still folds.
+        assert!(!r.redact("hub SEC RET-123 456 here").contains("RET"));
     }
 }
