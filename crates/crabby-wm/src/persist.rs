@@ -1444,6 +1444,12 @@ pub fn load_wm(path: &Path) -> (Wm, RestoreReport) {
                 if md.mode() & 0o022 != 0 {
                     return corrupt();
                 }
+                // Hardlinked, like the save/render destination
+                // refusal: another name for this inode means
+                // someone else is steering the session path.
+                if md.nlink() != 1 {
+                    return corrupt();
+                }
                 // Owner check where the effective uid is
                 // readable without libc (/proc on Linux);
                 // elsewhere the mode check still applies.
@@ -1507,8 +1513,10 @@ pub fn workspace_overview(wm: &Wm) -> Vec<WorkspaceCard> {
     let focused = wm
         .focused
         .and_then(|id| windows.iter().find(|w| w.id == id));
+    let mut seen_ws: std::collections::HashSet<u64> = std::collections::HashSet::new();
     wm.workspaces
         .iter()
+        .filter(|ws| seen_ws.insert(ws.id))
         .take(MAX_WORKSPACES)
         .map(|ws| {
             let (window_count, urgent_count) = counts.get(&ws.id).copied().unwrap_or_default();
@@ -1543,8 +1551,13 @@ pub fn alt_tab_filter(wm: &Wm, query: &str) -> Vec<u64> {
     // label the user actually sees. Inputs are capped
     // before the walk and lookups go through an index.
     let windows = &wm.windows[..wm.windows.len().min(8192)];
-    let win_by_id: std::collections::HashMap<u64, &Window> =
-        windows.iter().map(|w| (w.id, w)).collect();
+    // First record wins for a duplicated id, as everywhere
+    // else in the model; `collect` let the last twin's
+    // title/app decide the match for the shared id.
+    let mut win_by_id: std::collections::HashMap<u64, &Window> = std::collections::HashMap::new();
+    for w in windows {
+        win_by_id.entry(w.id).or_insert(w);
+    }
     let mut seen = std::collections::HashSet::new();
     wm.mru
         .iter()
@@ -1557,7 +1570,7 @@ pub fn alt_tab_filter(wm: &Wm, query: &str) -> Vec<u64> {
                     || sanitize_display_text(&w.title, MAX_TITLE_CHARS)
                         .to_lowercase()
                         .contains(&q)
-                    || sanitize_display_text(&w.app, MAX_TITLE_CHARS)
+                    || sanitize_display_text(&w.app, MAX_APP_CHARS)
                         .to_lowercase()
                         .contains(&q)
             }
@@ -2440,5 +2453,66 @@ mod wm5_tests {
         let m = &back.monitors[0];
         assert_eq!(m.work_area.clamped_inside(m.rect), m.work_area);
         assert!(report.clamped_values > 0);
+    }
+}
+
+#[cfg(test)]
+mod wm_depth_d_tests {
+    use super::*;
+    use crate::model::demo_wm;
+
+    #[test]
+    fn wm_depth_d_alt_tab_first_twin_and_app_cap_overview_dedupe() {
+        let mut wm = demo_wm();
+        let first = wm.mru[0];
+        // A duplicated record (same id) with a unique title
+        // must not make the shared id match that title.
+        let mut twin = wm.window(first).unwrap().clone();
+        twin.title = "Zebraunique".into();
+        wm.windows.push(twin);
+        assert!(!alt_tab_filter(&wm, "zebraunique").contains(&first));
+        // App matching is capped at the app label cap, not
+        // the title cap: text past it is not visible.
+        let mut wm = demo_wm();
+        let id = wm.mru[0];
+        for w in &mut wm.windows {
+            w.title = String::new();
+            w.app = format!("{}needle", "a".repeat(MAX_APP_CHARS));
+        }
+        assert!(!alt_tab_filter(&wm, "needle").contains(&id));
+        // Duplicate workspace records yield one card, first wins.
+        let mut wm = demo_wm();
+        let cards = workspace_overview(&wm).len();
+        let mut dup = wm.workspaces[0].clone();
+        dup.name = "Twinname".into();
+        wm.workspaces.push(dup);
+        let overview = workspace_overview(&wm);
+        assert_eq!(overview.len(), cards);
+        assert!(!overview.iter().any(|c| c.name == "Twinname"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wm_depth_d_load_refuses_hardlinked_session() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-wm-depth-d-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("session.txt");
+        std::fs::write(&path, serialize_wm(&Wm::new())).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (_wm, report) = load_wm(&path);
+        assert!(report.is_clean(), "{report:?}");
+        std::fs::hard_link(&path, dir.join("other.txt")).unwrap();
+        let (_wm, report) = load_wm(&path);
+        assert!(!report.is_clean(), "hardlinked session loaded clean");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
