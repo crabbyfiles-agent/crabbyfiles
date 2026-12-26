@@ -313,13 +313,7 @@ pub fn unix_from_civil(year: i64, month: u32, day: u32, secs: i64) -> Option<i64
 }
 
 pub fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
-        2 => 28,
-        _ => 0,
-    }
+    foundation::time::days_in_month(year, month)
 }
 
 /// Where a note's reminder stands relative to `now`.
