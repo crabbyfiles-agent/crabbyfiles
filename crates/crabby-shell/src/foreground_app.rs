@@ -808,7 +808,10 @@ fn read_alias_lock_raw(path: &Path) -> Option<String> {
         return None;
     }
     let mut buf = Vec::new();
-    std::fs::File::open(path)
+    // No-follow/non-blocking single open: a lock swapped for
+    // a symlink or FIFO after the metadata check above must
+    // refuse promptly, never redirect or hang the drop path.
+    crate::core::open_regular_nonblocking(path, false)
         .ok()?
         .take(4096)
         .read_to_end(&mut buf)
@@ -1378,6 +1381,30 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    #[test]
+    fn alias_lock_raw_refuses_non_regular_and_symlink() {
+        let temp = TempDir::new("lock-raw");
+        let lock = temp.base.join("lock");
+        std::fs::write(&lock, "owner record\n").unwrap();
+        assert_eq!(read_alias_lock_raw(&lock).as_deref(), Some("owner record\n"));
+        assert!(read_alias_lock_raw(&temp.base).is_none());
+        #[cfg(unix)]
+        {
+            let link = temp.base.join("lock-link");
+            std::os::unix::fs::symlink(&lock, &link).unwrap();
+            assert!(read_alias_lock_raw(&link).is_none());
+            let fifo = temp.base.join("lock-fifo");
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if made {
+                assert!(read_alias_lock_raw(&fifo).is_none());
+            }
         }
     }
 

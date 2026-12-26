@@ -182,7 +182,10 @@ fn read_journal(path: &Path) -> Option<String> {
         return None;
     }
     let mut buf = Vec::new();
-    std::fs::File::open(path)
+    // No-follow/non-blocking single open: a journal swapped
+    // for a symlink or FIFO after the metadata check above
+    // must refuse promptly, never redirect or hang the read.
+    crate::core::open_regular_nonblocking(path, false)
         .ok()?
         .take(MAX_STATE_BYTES + 1)
         .read_to_end(&mut buf)
@@ -254,9 +257,30 @@ fn read_scoped_file(path: &Path) -> Result<Option<String>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("stat failed: {e}")),
     }
-    std::fs::read_to_string(path)
+    // The metadata check above classifies the common cases;
+    // this no-follow/non-blocking bounded read is the
+    // enforcement, so a file swapped for a symlink, FIFO or
+    // oversized blob between check and read still refuses
+    // with the same vocabulary instead of redirecting,
+    // hanging or being slurped whole.
+    use std::io::Read;
+    let file = crate::core::open_regular_nonblocking(path, false).map_err(|e| {
+        match std::fs::symlink_metadata(path) {
+            Ok(md) if md.file_type().is_symlink() => "symlink-refused".to_string(),
+            Ok(md) if !md.is_file() => "not-a-regular-file".to_string(),
+            _ => format!("read failed: {e}"),
+        }
+    })?;
+    let mut buf = Vec::new();
+    file.take(MAX_STATE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read failed: {e}"))?;
+    if buf.len() as u64 > MAX_STATE_BYTES {
+        return Err("oversize".into());
+    }
+    String::from_utf8(buf)
         .map(Some)
-        .map_err(|e| format!("read failed: {e}"))
+        .map_err(|_| "read failed: stream did not contain valid UTF-8".to_string())
 }
 
 fn backup_copy(dir: &Path, backup_name: &str, file_name: &str, text: &str) -> Result<(), String> {
@@ -3140,6 +3164,49 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn scoped_and_journal_reads_refuse_planted_files() {
+        let dir = temp_dir("planted-reads");
+        let ok = dir.join("ok.txt");
+        std::fs::write(&ok, "state\n").unwrap();
+        assert_eq!(read_scoped_file(&ok).unwrap().as_deref(), Some("state\n"));
+        assert_eq!(read_scoped_file(&dir.join("missing.txt")).unwrap(), None);
+        // Oversize, directory and non-UTF8 keep their refusal
+        // vocabulary under the bounded single-open read.
+        let big = dir.join("big.txt");
+        std::fs::write(&big, "x".repeat(MAX_STATE_BYTES as usize + 1)).unwrap();
+        assert_eq!(read_scoped_file(&big).unwrap_err(), "oversize");
+        assert_eq!(read_scoped_file(&dir).unwrap_err(), "not-a-regular-file");
+        let bad = dir.join("bad.txt");
+        std::fs::write(&bad, [0xff, 0xfe]).unwrap();
+        assert!(read_scoped_file(&bad)
+            .unwrap_err()
+            .contains("valid UTF-8"));
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&ok, &link).unwrap();
+            assert_eq!(read_scoped_file(&link).unwrap_err(), "symlink-refused");
+            assert!(read_journal(&link).is_none());
+            // A FIFO journal/scoped file refuses promptly
+            // instead of hanging the read on open.
+            let fifo = dir.join("fifo");
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if made {
+                assert_eq!(
+                    read_scoped_file(&fifo).unwrap_err(),
+                    "not-a-regular-file"
+                );
+                assert!(read_journal(&fifo).is_none());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -904,6 +904,15 @@ pub const MAX_CLIPBOARD_HISTORY_BYTES: u64 = 16 * 1024 * 1024;
 /// field caps (body 1000 chars, title 200, ...) fit well
 /// inside 4 MiB even fully escaped.
 pub const MAX_NOTIFICATIONS_BYTES: u64 = 4 * 1024 * 1024;
+/// Largest `.desktop` launcher the shell will read to open or
+/// pin: the same 256 KiB cap app discovery applies, so a
+/// launcher too large to discover is also too large to launch
+/// from the desktop surface.
+pub const MAX_DESKTOP_LAUNCHER_BYTES: u64 = 256 * 1024;
+/// Largest layout bundle read back for diff/apply: five
+/// surfaces whose state files are each capped at 1 MiB, plus
+/// bundle headers, fits well inside 8 MiB.
+pub const MAX_LAYOUT_BUNDLE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Single-open bounded text read for shell state files: the
 /// `take(cap + 1)` is the enforcement (a metadata-then-read
@@ -915,23 +924,9 @@ pub const MAX_NOTIFICATIONS_BYTES: u64 = 4 * 1024 * 1024;
 /// is a legitimate user setup). Strict UTF-8, matching the
 /// `read_to_string` this replaces. `None` on any failure:
 /// callers fall back to defaults, as before.
-fn read_text_capped(path: &Path, cap: u64) -> Option<String> {
+pub fn read_text_capped(path: &Path, cap: u64) -> Option<String> {
     use std::io::Read;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let flags = 0o4000; // O_NONBLOCK
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let flags = 0x0004; // O_NONBLOCK (macOS/BSD)
-        options.custom_flags(flags);
-    }
-    let file = options.open(path).ok()?;
-    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
-        return None;
-    }
+    let file = crate::core::open_regular_nonblocking(path, true).ok()?;
     let mut bytes = Vec::new();
     file.take(cap.saturating_add(1))
         .read_to_end(&mut bytes)

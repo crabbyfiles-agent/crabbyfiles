@@ -570,13 +570,63 @@ fn approval_field_ok(s: &str) -> bool {
         && s.chars().all(|c| !c.is_control() && !spoof_char(c))
 }
 
+/// Single-open regular-file handle for state/text reads: the
+/// Unix open is non-blocking, so a FIFO planted at the path
+/// refuses promptly instead of hanging the shell on open, and
+/// the opened handle itself is checked regular (a
+/// metadata-then-open pair lets a swapped special file slip
+/// through). With `follow_symlinks` false the open also
+/// refuses a final-component symlink atomically
+/// (`O_NOFOLLOW`), for state files whose writers never create
+/// links; with it true a symlink to a regular file still
+/// loads (dotfile-style setups), while a symlink to a FIFO or
+/// device is refused by the regular check.
+pub fn open_regular_nonblocking(
+    path: &Path,
+    follow_symlinks: bool,
+) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let mut flags = 0o4000; // O_NONBLOCK
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let mut flags = 0x0004; // O_NONBLOCK (macOS/BSD)
+        if !follow_symlinks {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                flags |= 0o400000; // O_NOFOLLOW
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                flags |= 0x0100; // O_NOFOLLOW (macOS/BSD)
+            }
+        }
+        options.custom_flags(flags);
+    }
+    #[cfg(not(unix))]
+    let _ = follow_symlinks;
+    let file = options.open(path)?;
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Bounded read: oversized/non-UTF8/missing all read as empty
 /// (callers fall back to defaults; never a startup failure).
 /// The cap is enforced while reading, so a hostile huge file
-/// (or /dev/zero symlink) is never slurped whole first.
+/// (or /dev/zero symlink) is never slurped whole first, and
+/// the non-blocking regular-only open means a FIFO at the
+/// path cannot hang startup either.
 pub(crate) fn read_text_bounded(path: &Path, max_bytes: u64) -> String {
     use std::io::Read;
-    let Ok(mut f) = std::fs::File::open(path) else {
+    let Ok(mut f) = open_regular_nonblocking(path, true) else {
         return String::new();
     };
     let mut buf = Vec::new();
@@ -3853,6 +3903,47 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("Approbations")));
         assert!(lines.iter().any(|l| l.contains("Espace de travail 2 / 4")));
         assert!(lines.iter().any(|l| l.starts_with("  dialog:")));
+    }
+
+    #[test]
+    fn bounded_read_refuses_non_regular_and_oversize() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-core-bounded-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("state.txt");
+        std::fs::write(&file, "hello").unwrap();
+        assert_eq!(read_text_bounded(&file, 16), "hello");
+        // Oversize and directory read as empty (default fallback).
+        assert_eq!(read_text_bounded(&file, 4), "");
+        assert_eq!(read_text_bounded(&dir, 16), "");
+        assert!(open_regular_nonblocking(&dir, true).is_err());
+        #[cfg(unix)]
+        {
+            // Symlink to a regular file still loads when
+            // following; the no-follow open refuses it, and a
+            // FIFO refuses promptly instead of hanging.
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert_eq!(read_text_bounded(&link, 16), "hello");
+            assert!(open_regular_nonblocking(&link, false).is_err());
+            let fifo = dir.join("fifo");
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if made {
+                assert_eq!(read_text_bounded(&fifo, 16), "");
+                assert!(open_regular_nonblocking(&fifo, false).is_err());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

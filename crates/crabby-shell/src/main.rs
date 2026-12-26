@@ -2251,7 +2251,10 @@ impl Shell {
         self.desktop_selected = Some(DesktopSel::File(i));
         if entry.kind == EntryKind::App {
             // .desktop launcher: parse and launch its Exec.
-            if let Ok(text) = std::fs::read_to_string(&entry.path) {
+            // Bounded non-blocking read: a planted huge file
+            // or FIFO named like a launcher must not hang or
+            // OOM the shell on click.
+            if let Some(text) = read_text_capped(&entry.path, MAX_DESKTOP_LAUNCHER_BYTES) {
                 if let Some(app) = parse_desktop(&text) {
                     let (name, exec) = (app.name.clone(), app.exec.clone());
                     self.launch(&name, &exec);
@@ -13155,8 +13158,7 @@ fn hostexec_card_rows(leg: &str) -> Vec<String> {
                 rows
             })
         }
-        "layout" => std::fs::read_to_string(dir.join("layout_export.txt"))
-            .ok()
+        "layout" => read_text_capped(&dir.join("layout_export.txt"), MAX_LAYOUT_BUNDLE_BYTES)
             .filter(|b| !b.trim().is_empty())
             .map(Ok)
             .unwrap_or_else(|| host_exec::export_layout(&dir))
@@ -15991,8 +15993,7 @@ fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
             }
             CtxTarget::File(i) => {
                 if let Some(entry) = shell.desktop_entries.get(i).cloned() {
-                    let parsed = std::fs::read_to_string(&entry.path)
-                        .ok()
+                    let parsed = read_text_capped(&entry.path, MAX_DESKTOP_LAUNCHER_BYTES)
                         .and_then(|t| parse_desktop(&t));
                     match parsed {
                         Some(app) => shell.pin_app(&app.name.clone(), &app.exec.clone()),
@@ -20291,7 +20292,10 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
 fn read_bounded_text(path: &str, max: usize) -> std::io::Result<String> {
     use std::io::Read;
     let mut buf = Vec::new();
-    std::fs::File::open(path)?
+    // Non-blocking regular-only open: an import path that
+    // is a FIFO or device must refuse promptly, not hang
+    // the CLI waiting for a writer.
+    crabby_shell::core::open_regular_nonblocking(std::path::Path::new(path), true)?
         .take(max as u64 + 1)
         .read_to_end(&mut buf)?;
     String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
@@ -26449,7 +26453,8 @@ fn hostexec_cli(args: &[&str], now: i64) -> i32 {
             Err(e) => fail(e),
         },
         ["layout", "diff"] => {
-            let bundle = std::fs::read_to_string(dir.join("layout_export.txt")).unwrap_or_default();
+            let bundle = read_text_capped(&dir.join("layout_export.txt"), MAX_LAYOUT_BUNDLE_BYTES)
+                .unwrap_or_default();
             if bundle.is_empty() {
                 return fail("layout diff refused: no layout_export.txt in the scoped state dir; run hostexec layout export first".into());
             }
@@ -26462,7 +26467,8 @@ fn hostexec_cli(args: &[&str], now: i64) -> i32 {
             }
         }
         ["layout", "apply", token] => {
-            let bundle = std::fs::read_to_string(dir.join("layout_export.txt")).unwrap_or_default();
+            let bundle = read_text_capped(&dir.join("layout_export.txt"), MAX_LAYOUT_BUNDLE_BYTES)
+                .unwrap_or_default();
             if bundle.is_empty() {
                 return fail("layout apply refused: no layout_export.txt in the scoped state dir".into());
             }
@@ -29787,6 +29793,33 @@ mod session_services_cli_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn read_bounded_text_refuses_non_regular() {
+        let dir = seam_dir("bounded-text");
+        // Directory import path errors promptly (a FIFO or
+        // device takes the same non-regular refusal).
+        assert!(read_bounded_text(&dir.to_string_lossy(), 16).is_err());
+        let file = dir.join("import.txt");
+        std::fs::write(&file, "x".repeat(64)).unwrap();
+        // Over-cap reads back max+1 bytes so the caller's
+        // validator reports the size, never the whole file.
+        let text = read_bounded_text(&file.to_string_lossy(), 16).unwrap();
+        assert_eq!(text.len(), 17);
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("fifo");
+            let made = Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if made {
+                assert!(read_bounded_text(&fifo.to_string_lossy(), 16).is_err());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
