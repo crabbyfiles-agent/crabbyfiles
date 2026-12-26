@@ -24,9 +24,9 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    breakpoint, content, control_token, dialog, elevation, hover_fill, icon_token, panel_size,
-    radius_token, row_pitch, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha,
-    HoverFades,
+    border_alpha, breakpoint, content, control_token, dialog, elevation, hover_fill, icon_token,
+    ink_alpha, panel_size, radius_token, row_pitch, scrim_alpha, shadow_alpha, sidebar_token,
+    stroke, wash_alpha, HoverFades,
 };
 
 use std::path::PathBuf;
@@ -1359,9 +1359,9 @@ fn draw_sidebar(
         28.0,
         72.0,
         12.5,
-        Color::WHITE.with_alpha(200),
+        Color::WHITE.with_alpha(ink_alpha::STRONG),
     );
-    let white_a = Color::WHITE.with_alpha(200);
+    let white_a = Color::WHITE.with_alpha(ink_alpha::STRONG);
     text.draw(p, "SECTIONS", 28.0, 112.0, 12.0, white_a);
     let focus_label = match app.center.effective_focus() {
         FocusMode::Off => "banners on",
@@ -2563,7 +2563,7 @@ fn draw_platform(
             chip,
             radius_token(12.0),
             stroke::HAIRLINE,
-            pal.warn.with_alpha(150),
+            pal.warn.with_alpha(border_alpha::CHIP),
         );
         text.draw_center(
             p,
@@ -2652,7 +2652,7 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
         x + tw - 42.0,
         y + 24.0,
         11.0,
-        Color::WHITE.with_alpha(160),
+        Color::WHITE.with_alpha(ink_alpha::FAINT),
         false,
     );
     // Close X (drawn lines, no emoji/glyph font reliance).
@@ -2662,13 +2662,13 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
         Point::new(cx - 5.0, cy - 5.0),
         Point::new(cx + 5.0, cy + 5.0),
         stroke::FOCUS,
-        Color::WHITE.with_alpha(200),
+        Color::WHITE.with_alpha(ink_alpha::STRONG),
     );
     p.line(
         Point::new(cx + 5.0, cy - 5.0),
         Point::new(cx - 5.0, cy + 5.0),
         stroke::FOCUS,
-        Color::WHITE.with_alpha(200),
+        Color::WHITE.with_alpha(ink_alpha::STRONG),
     );
     app.hits
         .push(Rect::new(cx - 12.0, cy - 12.0, 24.0, 24.0), "toast-close");
@@ -2681,7 +2681,7 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
         x + 56.0,
         y + 66.0,
         12.5,
-        Color::WHITE.with_alpha(205),
+        Color::WHITE.with_alpha(ink_alpha::BODY),
     );
     // Footer actions.
     let fy = y + th - 42.0;
@@ -5761,6 +5761,14 @@ mod notifications_ui_tests {
         assert_eq!(wash_alpha::STATUS, 30);
         assert_eq!(wash_alpha::WARN_CHIP, 32);
         assert_eq!(scrim_alpha::LIGHT_STRONG, 96);
+    }
+
+    #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(ink_alpha::STRONG, 200);
+        assert_eq!(border_alpha::CHIP, 150);
+        assert_eq!(ink_alpha::FAINT, 160);
+        assert_eq!(ink_alpha::BODY, 205);
     }
 
     #[test]
