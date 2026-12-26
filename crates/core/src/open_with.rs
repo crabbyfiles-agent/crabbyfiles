@@ -1633,7 +1633,12 @@ pub fn identify_path(path: &Path) -> FileIdentification {
 
 /// Read at most `cap` bytes from the head of a file.
 pub fn read_head(path: &Path, cap: usize) -> io::Result<Vec<u8>> {
-    let mut file = fs::File::open(path)?;
+    // Non-blocking regular-only open: the head read was
+    // already capped, but a FIFO/device at the path would
+    // hang the blocking open before the cap applied; it now
+    // refuses promptly (callers fall back to name-only), and
+    // a symlink to a regular file still sniffs.
+    let mut file = foundation::fs::open_regular_nonblocking(path, true)?;
     let mut buf = vec![0u8; cap];
     let mut filled = 0;
     while filled < cap {
@@ -2021,7 +2026,17 @@ pub fn scan_desktop_handlers(dirs: &[PathBuf]) -> Vec<HandlerApp> {
             if stem.is_empty() || !seen.insert(normalize_handler_id(&stem)) {
                 continue;
             }
-            if let Ok(text) = fs::read_to_string(&path) {
+            // Bounded single-open read (1 MiB; a .desktop file
+            // with every locale is tens of kilobytes): a
+            // FIFO/device in an applications dir refuses
+            // promptly instead of hanging discovery, over-cap
+            // skips the handler like unreadable, and a
+            // symlinked .desktop file still loads.
+            let text = foundation::fs::read_bytes_bounded(&path, 1024 * 1024, true)
+                .ok()
+                .flatten()
+                .and_then(|bytes| String::from_utf8(bytes).ok());
+            if let Some(text) = text {
                 if let Some(mut handler) = parse_desktop_handler(&text, &stem) {
                     handler.desktop_path = Some(path);
                     out.push(handler);
@@ -2181,7 +2196,16 @@ fn mimeapps_dirs_with(
 pub fn load_mimeapps(dirs: &[PathBuf]) -> MimeApps {
     let mut merged = MimeApps::default();
     for dir in dirs {
-        if let Ok(text) = fs::read_to_string(dir.join("mimeapps.list")) {
+        // Bounded single-open read (1 MiB; mimeapps.list is a
+        // short association list): a FIFO/device at the path
+        // refuses promptly instead of hanging, over-cap is
+        // the same absent file, and a symlinked list loads.
+        let text =
+            foundation::fs::read_bytes_bounded(&dir.join("mimeapps.list"), 1024 * 1024, true)
+                .ok()
+                .flatten()
+                .and_then(|bytes| String::from_utf8(bytes).ok());
+        if let Some(text) = text {
             merged.merge_under(parse_mimeapps(&text));
         }
     }
@@ -2470,9 +2494,17 @@ impl AssociationStore {
 
     /// Load from `path` (missing/unreadable = empty store).
     pub fn load_from(path: &Path) -> AssociationStore {
-        match fs::read_to_string(path) {
-            Ok(text) => AssociationStore::parse(&text),
-            Err(_) => AssociationStore::new(),
+        // Bounded single-open read (4 MiB; at most
+        // MAX_ASSOCIATIONS overrides are kept): a FIFO/device
+        // at the store path refuses promptly instead of
+        // hanging, over-cap is the same empty store as
+        // unreadable, and a symlinked store still loads.
+        match foundation::fs::read_bytes_bounded(path, 4 * 1024 * 1024, true) {
+            Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                Ok(text) => AssociationStore::parse(&text),
+                Err(_) => AssociationStore::new(),
+            },
+            Ok(None) | Err(_) => AssociationStore::new(),
         }
     }
 
@@ -3096,6 +3128,34 @@ mod tests {
             source: HandlerSource::DesktopFile,
             desktop_path: None,
         }
+    }
+
+    #[test]
+    fn chief1341_config_loads_bounded() {
+        let dir = std::env::temp_dir().join(format!("crabby-openwith-big-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let oversize = |path: &Path, cap: u64| {
+            let file = fs::File::create(path).unwrap();
+            file.set_len(cap + 1).unwrap();
+        };
+        oversize(&dir.join("mimeapps.list"), 1024 * 1024);
+        assert_eq!(load_mimeapps(&[dir.clone()]), MimeApps::default());
+        oversize(&dir.join("associations"), 4 * 1024 * 1024);
+        assert!(AssociationStore::load_from(&dir.join("associations"))
+            .overrides
+            .is_empty());
+        oversize(&dir.join("big.desktop"), 1024 * 1024);
+        assert!(scan_desktop_handlers(&[dir.clone()]).is_empty());
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("fifo");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            if matches!(made, Ok(status) if status.success()) {
+                assert!(read_head(&fifo, MAX_SNIFF_BYTES).is_err());
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

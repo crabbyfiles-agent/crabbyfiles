@@ -1029,7 +1029,16 @@ pub(crate) fn parse_saved(text: &str) -> Vec<SavedConnection> {
 }
 
 fn load_saved() -> Vec<SavedConnection> {
-    std::fs::read_to_string(network_path())
+    // Bounded single-open read (4 MiB, the settings-profiles
+    // cap; at most 256 connections are parsed): a FIFO/device
+    // or grown file at the config path refuses promptly
+    // instead of hanging/slurping, over-cap is the same empty
+    // list as unreadable, and a symlink to a regular file
+    // still loads.
+    foundation::fs::read_bytes_bounded(&network_path(), 4 * 1024 * 1024, true)
+        .ok()
+        .flatten()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
         .map(|t| parse_saved(&t))
         .unwrap_or_default()
 }
@@ -1667,7 +1676,16 @@ fn known_hosts_path() -> PathBuf {
 }
 
 fn load_known_hosts_file(path: &std::path::Path) -> Vec<KnownHost> {
-    std::fs::read_to_string(path)
+    // Bounded single-open read (16 MiB, the core sidecar cap;
+    // a known_hosts line is a few hundred bytes): a
+    // FIFO/device at either store path refuses promptly
+    // instead of hanging connect, over-cap mints no trust
+    // (same empty list as unreadable), and a symlinked
+    // ~/.ssh/known_hosts still loads.
+    foundation::fs::read_bytes_bounded(path, 16 * 1024 * 1024, true)
+        .ok()
+        .flatten()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
         .map(|t| parse_known_hosts(&t))
         .unwrap_or_default()
 }
@@ -1695,7 +1713,25 @@ fn store_host_key(host: &str, port: u16, info: &HostKeyInfo, replace: bool) -> s
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    // Bounded read at the load cap. Over-cap (or invalid
+    // UTF-8) must refuse the rewrite, never fall back to an
+    // empty existing store that the write below would then
+    // substitute for every pinned host; a genuinely missing
+    // store keeps the old empty fallback, and any other read
+    // failure (FIFO/device included) propagates instead of
+    // reaching the write below, which would hang on a FIFO.
+    let existing = match foundation::fs::read_bytes_bounded(&path, 16 * 1024 * 1024, true) {
+        Ok(Some(bytes)) => String::from_utf8(bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+        Ok(None) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "known_hosts exceeds 16777216 bytes; refusing to rewrite it",
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
     let mut lines: Vec<String> = Vec::new();
     for line in existing.lines() {
         if replace {
@@ -1729,8 +1765,17 @@ fn load_ed25519_auth() -> Result<SftpAuth, ConnectError> {
         return Err(i18n::t("net.enter_password_no_home").into());
     };
     let path = home.join(".ssh/id_ed25519");
-    let text = std::fs::read_to_string(&path)
-        .map_err(|_| ConnectError::from(i18n::t("net.enter_password_or_key")))?;
+    // Bounded single-open read (64 KiB; an unencrypted
+    // Ed25519 key file is a few hundred bytes): a
+    // FIFO/device at the key path refuses promptly instead
+    // of hanging connect, over-cap takes the same
+    // enter-password-or-key error as unreadable, and a
+    // symlinked key file still loads.
+    let text = foundation::fs::read_bytes_bounded(&path, 64 * 1024, true)
+        .ok()
+        .flatten()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or_else(|| ConnectError::from(i18n::t("net.enter_password_or_key")))?;
     let seed = parse_ed25519_private_key(&text)
         .map_err(|e| ConnectError::Message(format!("~/.ssh/id_ed25519: {e}")))?;
     Ok(SftpAuth::PublicKeyEd25519(seed))
@@ -4424,6 +4469,30 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1341_known_hosts_bounded_load() {
+        let dir = std::env::temp_dir().join(format!("crabby-known-hosts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("known_hosts");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(16 * 1024 * 1024 + 1).unwrap();
+        drop(file);
+        assert!(
+            load_known_hosts_file(&big).is_empty(),
+            "over-cap known_hosts mints no trust"
+        );
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("fifo");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            if matches!(made, Ok(status) if status.success()) {
+                assert!(load_known_hosts_file(&fifo).is_empty());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn unique_download_path_never_overwrites() {

@@ -1836,13 +1836,18 @@ impl JournalStore {
     /// Load with recovery semantics. A missing file is an empty
     /// journal, not an error. Returns `(journal, dropped_lines)`.
     pub fn load(&self) -> Result<(Journal, usize), JournalError> {
-        match std::fs::read(&self.path) {
-            Ok(bytes) => {
-                if bytes.len() > MAX_JOURNAL_BYTES {
-                    return Err(JournalError::Corrupt(format!(
-                        "journal file exceeds {MAX_JOURNAL_BYTES} bytes"
-                    )));
-                }
+        // Bounded single-open read at the existing journal
+        // cap: the bound is enforced from bytes actually
+        // read through a non-blocking regular-only open, so
+        // a journal swapped for a FIFO/device or grown past
+        // the cap can neither hang recovery nor be slurped
+        // whole before the size check; over-cap keeps the
+        // same Corrupt error, and a symlinked journal loads.
+        match foundation::fs::read_bytes_bounded(&self.path, MAX_JOURNAL_BYTES as u64, true) {
+            Ok(None) => Err(JournalError::Corrupt(format!(
+                "journal file exceeds {MAX_JOURNAL_BYTES} bytes"
+            ))),
+            Ok(Some(bytes)) => {
                 let text = String::from_utf8(bytes)
                     .map_err(|_| JournalError::Corrupt("journal is not UTF-8".into()))?;
                 decode_journal_recover(&text)
@@ -3020,6 +3025,32 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn chief1341_oversized_journal_is_corrupt_not_slurped() {
+        let dir = TempDir::new("journal-bounded");
+        let path = dir.path().join("journal");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_JOURNAL_BYTES as u64 + 1).unwrap();
+        drop(file);
+        assert_eq!(
+            JournalStore::new(&path).load(),
+            Err(JournalError::Corrupt(format!(
+                "journal file exceeds {MAX_JOURNAL_BYTES} bytes"
+            )))
+        );
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("fifo");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            if matches!(made, Ok(status) if status.success()) {
+                assert!(matches!(
+                    JournalStore::new(&fifo).load(),
+                    Err(JournalError::Io(_))
+                ));
+            }
+        }
     }
 
     // --- planner: ordering, chains, cycles ---------------------------

@@ -286,8 +286,25 @@ impl LocalIdentity {
     /// storing a new one (owner-only permissions on Unix) if absent, so
     /// the device fingerprint is stable across restarts.
     pub fn load_or_create(name: &str, path: &Path) -> Result<Self> {
-        match fs::read_to_string(path) {
-            Ok(text) => {
+        // Bounded single-open read (4 KiB; the store is 64 hex
+        // chars + newline): a FIFO/device at the identity path
+        // refuses promptly instead of hanging, over-cap is
+        // the same corrupt-store error as bad contents (never
+        // a silent rotation), invalid UTF-8 keeps the Io
+        // error path, and a symlink to a regular store still
+        // loads.
+        let read =
+            foundation::fs::read_bytes_bounded(path, 4096, true).and_then(|bytes| match bytes {
+                Some(bytes) => String::from_utf8(bytes)
+                    .map(Some)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+                None => Ok(None),
+            });
+        match read {
+            Ok(None) => {
+                return Err(NearbyError::Invalid("stored nearby identity is corrupt"));
+            }
+            Ok(Some(text)) => {
                 // Exactly as written: 64 lowercase hex + newline. A
                 // corrupt store is an error, never a silent rotation
                 // to a new identity (which would break every pin).
@@ -464,12 +481,15 @@ impl TrustStore {
             path: Some(path.to_path_buf()),
             devices: Vec::new(),
         };
-        // Bounded read: an oversized/foreign file mints no trust.
-        match fs::metadata(path) {
-            Ok(meta) if meta.len() > 1_048_576 => return Ok(store),
-            _ => {}
-        }
-        let Ok(text) = fs::read_to_string(path) else {
+        // Bounded single-open read (1 MiB, as before): an
+        // oversized/foreign file mints no trust, a
+        // FIFO/device swapped in after any check refuses
+        // promptly instead of hanging, and a symlink to a
+        // regular store still loads.
+        let Ok(Some(bytes)) = foundation::fs::read_bytes_bounded(path, 1_048_576, true) else {
+            return Ok(store);
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
             return Ok(store);
         };
         let mut lines = text.lines();
@@ -3180,6 +3200,29 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn chief1341_oversized_identity_and_trust_store_refused() {
+        let dir = tempdir("bounded");
+        let identity_path = dir.join("identity");
+        let file = fs::File::create(&identity_path).unwrap();
+        file.set_len(4097).unwrap();
+        drop(file);
+        assert!(
+            matches!(
+                LocalIdentity::load_or_create("PC", &identity_path),
+                Err(NearbyError::Invalid("stored nearby identity is corrupt"))
+            ),
+            "over-cap identity is corrupt, never a silent rotation"
+        );
+        let trust_path = dir.join("trusted");
+        let file = fs::File::create(&trust_path).unwrap();
+        file.set_len(1_048_577).unwrap();
+        drop(file);
+        let store = TrustStore::load(&trust_path).unwrap();
+        assert!(store.devices.is_empty(), "over-cap store mints no trust");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

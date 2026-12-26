@@ -406,7 +406,16 @@ impl App {
                 ));
             }
             if crate::views::is_image_ext(&entry.extension) && entry.size <= 64 * 1024 * 1024 {
-                if let Ok(bytes) = std::fs::read(&entry.path) {
+                // Bounded single-open read at the same 64 MiB
+                // the size check above uses: a file swapped
+                // for a FIFO/device or grown past the cap
+                // after listing refuses promptly instead of
+                // hanging/slurping the preview worker;
+                // over-cap skips the image like unreadable,
+                // and a symlink to a regular image still loads.
+                if let Ok(Some(bytes)) =
+                    foundation::fs::read_bytes_bounded(&entry.path, 64 * 1024 * 1024, true)
+                {
                     if let Ok(img) = decode_image(&bytes) {
                         fields.push((
                             i18n::t("preview.dimensions"),
@@ -2758,11 +2767,18 @@ impl App {
             self.tab().status = i18n::t("checksum.none");
             return;
         };
-        // Bound the read: a manifest is a text index, not a blob.
-        let text = std::fs::metadata(&manifest_path)
+        // Bounded single-open read: a manifest is a text
+        // index, not a blob (16 MiB, as before). The cap is
+        // enforced from bytes actually read through a
+        // non-blocking regular-only open, so a manifest
+        // swapped for a FIFO/device or grown past its stat
+        // size can neither hang nor slip past the bound;
+        // over-cap is the same unreadable status, and a
+        // symlink to a regular manifest still loads.
+        let text = foundation::fs::read_bytes_bounded(&manifest_path, 16 * 1024 * 1024, true)
             .ok()
-            .filter(|m| m.len() <= 16 * 1024 * 1024)
-            .and_then(|_| std::fs::read_to_string(&manifest_path).ok());
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok());
         let Some(text) = text else {
             let detail = manifest_path.display().to_string();
             self.tab().status = i18n::tf("checksum.unreadable", &[("detail", &detail)]);

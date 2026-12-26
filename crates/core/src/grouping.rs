@@ -1163,8 +1163,21 @@ pub fn local_utc_offset_minutes(unix: i64) -> i32 {
 #[cfg(not(windows))]
 fn localtime_bytes() -> Option<&'static [u8]> {
     static CACHE: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    // Bounded single-open read (1 MiB; a TZif file is a few
+    // kilobytes): a FIFO/device at the path refuses promptly
+    // instead of hanging grouping, over-cap falls back like
+    // unreadable, and the usual /etc/localtime symlink to a
+    // zone file still loads.
     CACHE
-        .get_or_init(|| std::fs::read("/etc/localtime").ok())
+        .get_or_init(|| {
+            foundation::fs::read_bytes_bounded(
+                std::path::Path::new("/etc/localtime"),
+                1024 * 1024,
+                true,
+            )
+            .ok()
+            .flatten()
+        })
         .as_deref()
 }
 
@@ -1179,7 +1192,15 @@ fn zoneinfo_bytes(name: &str) -> Option<Vec<u8>> {
         }
     }
     for base in ["/usr/share/zoneinfo", "/usr/share/lib/zoneinfo"] {
-        if let Ok(bytes) = std::fs::read(format!("{base}/{name}")) {
+        // Bounded single-open read at the same 1 MiB TZif
+        // cap; over-cap/unreadable tries the next base, as
+        // before, and symlinked zone files still load.
+        let read = foundation::fs::read_bytes_bounded(
+            &std::path::PathBuf::from(format!("{base}/{name}")),
+            1024 * 1024,
+            true,
+        );
+        if let Ok(Some(bytes)) = read {
             if let Ok(mut cache) = CACHE.lock() {
                 *cache = Some((name.to_string(), bytes.clone()));
             }

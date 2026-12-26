@@ -6,6 +6,33 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1341 cycle 2026-12-26: bounded-read sweep leg 2
+
+- Remaining app/core state/config loads adopt
+  `foundation::fs::read_bytes_bounded` (single non-blocking
+  regular-only open, cap enforced from bytes actually read),
+  so a FIFO/device swapped in after a metadata check can no
+  longer hang a loader and a grown file is never slurped
+  whole before its size check: settings.toml (existing
+  16 MiB sidecar cap), settings-depth sysfs/proc/os-release
+  reads (16 MiB), saved network connections (4 MiB),
+  known_hosts load and rewrite (16 MiB; an over-cap store
+  now refuses the rewrite instead of being replaced),
+  SFTP Ed25519 key (64 KiB), GTK/Dolphin bookmarks
+  (16 MiB), the migration wizard's .reg import (64 MiB),
+  preview image read (existing 64 MiB size gate) and
+  checksum-manifest verify (16 MiB), desktop.ini/.directory
+  read and rewrite (existing 256 KiB cap, still no-follow),
+  nearby identity (4 KiB; over-cap is the corrupt-store
+  error, never a silent rotation) and trust store (existing
+  1 MiB), open-with .desktop scan and mimeapps.list
+  (1 MiB), association store (4 MiB), op journal (existing
+  16 MiB cap), and TZif zone files (1 MiB). The capped
+  open-with head sniff also moves to the non-blocking open.
+  Fallbacks and error vocabulary are preserved: over-cap
+  takes each loader's existing unreadable/corrupt path, and
+  symlinks to regular files still load everywhere they did.
+
 ### Chief 1241 cycle 2026-12-26: shared bounded-read helper adopted
 
 - `foundation::fs` gains the follow-symlinks twin of its
