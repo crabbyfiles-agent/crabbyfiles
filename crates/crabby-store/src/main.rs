@@ -34,7 +34,6 @@
 //! per-item outcomes; no invented progress). Not yet verified
 //! with a real screen reader.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,8 +42,7 @@ use std::time::{Duration, Instant};
 
 use crabby_store::*;
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
-use crabby_text::{AlphaBitmap, Font};
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y, Text};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -60,98 +58,8 @@ const PAPER: Color = Color::rgb(0xf7, 0xf3, 0xec);
 const DEMO_TOTAL: u64 = 4_200_000;
 const DEMO_RATE: f64 = 1_600_000.0; // bytes/sec, simulated
 
-// ---------- text (same glyph-cache approach as the explorer/shell) ----------
-struct Text {
-    font: Option<Font>,
-    cache: RefCell<HashMap<(char, u32), (AlphaBitmap, f32)>>,
-}
-impl Text {
-    fn load() -> Self {
-        // Shared density/scale/text settings (Shell/Explorer
-        // Settings) drive this app's text, buttons and rows.
-        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
-        DENSITY_ONCE.call_once(|| {
-            crabby_suite_ui::load_and_publish_density();
-        });
-        Self {
-            font: crabby_text::load_ui_font(),
-            cache: RefCell::new(HashMap::new()),
-        }
-    }
-    fn width(&self, s: &str, size: f32) -> f32 {
-        let size = size * crabby_suite_ui::current_density().text();
-        self.font
-            .as_ref()
-            .map(|f| f.measure(s, size))
-            .unwrap_or(s.len() as f32 * size * 0.55)
-    }
-    fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
-        let size = size * crabby_suite_ui::current_density().text();
-        let Some(font) = &self.font else { return };
-        let k = p.scale();
-        let ds = size * k;
-        let mut pen = x;
-        for ch in s.chars() {
-            let key = (ch, (ds * 16.0).round() as u32);
-            let mut cache = self.cache.borrow_mut();
-            if !cache.contains_key(&key) {
-                let gid = font.glyph_id(ch);
-                let adv = font.advance(gid) * size / font.units_per_em() as f32;
-                cache.insert(key, (font.rasterize(gid, ds), adv));
-            }
-            let (bmp, adv) = &cache[&key];
-            let adv = *adv;
-            p.glyph_at(
-                bmp,
-                pen + bmp.left as f32 / k,
-                baseline - bmp.top as f32 / k,
-                color,
-            );
-            drop(cache);
-            pen += adv;
-        }
-    }
-    fn draw_right(&self, p: &mut Painter, s: &str, right: f32, baseline: f32, size: f32, c: Color) {
-        self.draw(p, s, right - self.width(s, size), baseline, size, c);
-    }
-    fn draw_center(&self, p: &mut Painter, s: &str, cx: f32, baseline: f32, size: f32, c: Color) {
-        self.draw(p, s, cx - self.width(s, size) / 2.0, baseline, size, c);
-    }
-    /// Greedy word wrap to `max_w`; returns at most `max_lines` lines,
-    /// ellipsizing the last one if text remains.
-    fn wrap(&self, s: &str, size: f32, max_w: f32, max_lines: usize) -> Vec<String> {
-        let mut lines: Vec<String> = Vec::new();
-        let mut cur = String::new();
-        for word in s.split_whitespace() {
-            let trial = if cur.is_empty() {
-                word.to_string()
-            } else {
-                format!("{cur} {word}")
-            };
-            if self.width(&trial, size) <= max_w || cur.is_empty() {
-                cur = trial;
-            } else {
-                lines.push(std::mem::take(&mut cur));
-                cur = word.to_string();
-                if lines.len() == max_lines {
-                    break;
-                }
-            }
-        }
-        if lines.len() < max_lines && !cur.is_empty() {
-            lines.push(cur);
-        }
-        if lines.len() == max_lines {
-            let joined: usize = lines.iter().map(|l| l.len() + 1).sum();
-            if joined < s.len() {
-                let last = lines.last_mut().unwrap();
-                while self.width(&format!("{last}…"), size) > max_w && last.pop().is_some() {}
-                last.push('…');
-            }
-        }
-        lines
-    }
-}
+// Text rendering uses the shared `crabby_suite_ui::Text`
+// (single glyph-cache owner; no local copy).
 
 // ------------------------------------------------------------------- app
 
@@ -8559,7 +8467,8 @@ impl App {
         }
         self.import_armed = false;
         let path = self.bundle_path();
-        let result = read_bundle_text(&path).and_then(|text| parse_bundle(&text))
+        let result = read_bundle_text(&path)
+            .and_then(|text| parse_bundle(&text))
             .and_then(|bundle| {
                 let merged = apply_import(&self.state, &bundle, ImportPolicy::MergeNewer);
                 save_state(&self.home, &merged).map(|_| merged)
@@ -9767,6 +9676,7 @@ fn draw_button(p: &mut Painter, text: &Text, app: &App, rect: Rect, label: &str,
         rect.origin.y + rect.size.height / 2.0 + 5.0,
         13.5,
         fg,
+        false,
     );
 }
 
@@ -9798,6 +9708,7 @@ fn draw_chip(
         } else {
             theme.text_muted
         },
+        false,
     );
     w
 }
@@ -9939,7 +9850,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             let n = app.store.updates_pending().to_string();
             let bx = rect.origin.x + rect.size.width - 30.0;
             p.circle(Point::new(bx, rect.origin.y + 18.0), 10.0, d.teal);
-            text.draw_center(&mut p, &n, bx, rect.origin.y + 22.5, 11.5, Color::WHITE);
+            text.draw_center(
+                &mut p,
+                &n,
+                bx,
+                rect.origin.y + 22.5,
+                11.5,
+                Color::WHITE,
+                false,
+            );
         }
     }
     // category filter
@@ -10009,6 +9928,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             (up.bottom() + down.origin.y) / 2.0,
             11.0,
             theme.text_muted,
+            false,
         );
     }
     // --- status pill
@@ -10023,6 +9943,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         h - 10.0,
         12.0,
         theme.text_faint,
+        false,
     );
     if app.channel_dialog {
         draw_channel_dialog(app, text, &mut p, w, h);
@@ -10193,6 +10114,7 @@ fn draw_artifact_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
         d.y() + 42.0,
         12.0,
         theme.text_muted,
+        false,
     );
     let mut ly = d.y() + 74.0;
     for line in text.wrap(&app.artifact_manifest_line(), 13.0, d.width() - 48.0, 2) {
@@ -10338,6 +10260,7 @@ fn draw_updates_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         d.y() + 42.0,
         12.0,
         theme.text_muted,
+        false,
     );
     let mut ly = d.y() + 78.0;
     for line in app.updates_lines().iter().take(14) {
@@ -10410,6 +10333,7 @@ fn draw_library_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         d.y() + 42.0,
         12.0,
         theme.text_muted,
+        false,
     );
     let mut ly = d.y() + 78.0;
     for line in app.library_lines().iter().take(16) {
@@ -10516,6 +10440,7 @@ fn draw_lines_dialog(
         d.y() + 42.0,
         12.0,
         theme.text_muted,
+        false,
     );
     let mut ly = d.y() + 72.0;
     for wrapped in text.wrap(app.t(note_key), 12.5, d.width() - 48.0, 3) {
@@ -11023,6 +10948,7 @@ fn draw_wishlist_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
         d.y() + 42.0,
         12.0,
         theme.text_muted,
+        false,
     );
     let mut ly = d.y() + 72.0;
     for wrapped in text.wrap(app.t("wishlist_note"), 12.5, d.width() - 48.0, 3) {
@@ -11129,6 +11055,7 @@ fn draw_host_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         d.y() + 42.0,
         12.0,
         theme.text_muted,
+        false,
     );
     let mut ly = d.y() + 78.0;
     for line in app.host_lines().iter().take(14) {
@@ -11320,6 +11247,7 @@ fn draw_channel_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         d.y() + 42.0,
         12.0,
         theme.text_muted,
+        false,
     );
     let controls = rollback_controls(app, w, h);
     let lines_bottom = if controls.is_some() {
@@ -11499,6 +11427,7 @@ fn draw_batch_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         d.y() + 42.0,
         12.0,
         theme.text_muted,
+        false,
     );
     for (mode, _, key, r) in batch_mode_buttons(app, w, h) {
         draw_button(p, text, app, r, app.t(key), app.batch_mode == mode);
@@ -11636,6 +11565,7 @@ fn draw_home(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
             tile.origin.y + 31.0,
             17.0,
             Color::WHITE,
+            false,
         );
         let tx = card.origin.x + 76.0;
         text.draw(p, &entry.name, tx, card.origin.y + 34.0, 15.5, theme.text);
@@ -11924,6 +11854,7 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
             tile.origin.y + 28.0,
             15.0,
             Color::WHITE,
+            false,
         );
         text.draw(
             p,
@@ -12085,6 +12016,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
         tile.origin.y + 51.0,
         28.0,
         Color::WHITE,
+        false,
     );
     let tx = cx + 128.0;
     text.draw(p, &entry.name, tx, header.origin.y + 42.0, 24.0, theme.text);
@@ -12326,7 +12258,15 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
             };
             p.rounded_rect(Rect::new(cx + 16.0, py - 9.0, 9.0, 9.0), 4.5, dot);
             text.draw(p, &st.title, cx + 34.0, py, 13.0, theme.text);
-            text.draw_right(p, st.status.label(), cx + plan_w - 16.0, py, 11.5, dot);
+            text.draw_right(
+                p,
+                st.status.label(),
+                cx + plan_w - 16.0,
+                py,
+                11.5,
+                dot,
+                false,
+            );
             for line in lines {
                 py += 14.0;
                 text.draw(p, line, cx + 34.0, py, 12.0, theme.text_muted);
@@ -13372,8 +13312,8 @@ fn read_bounded(path: &str, max: u64, what: &str) -> Result<Vec<u8>, String> {
 fn read_bounded_path(path: &std::path::Path, max: u64, what: &str) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
     let shown = path.display();
-    let file = open_regular_nofollow(path)
-        .map_err(|e| format!("cannot read {what} {shown}: {e}"))?;
+    let file =
+        open_regular_nofollow(path).map_err(|e| format!("cannot read {what} {shown}: {e}"))?;
     let mut buf = Vec::new();
     file.take(max + 1)
         .read_to_end(&mut buf)
@@ -13390,8 +13330,7 @@ fn read_bounded_path(path: &std::path::Path, max: u64, what: &str) -> Result<Vec
 /// is materialised whole.
 fn read_bundle_text(path: &std::path::Path) -> Result<String, String> {
     let bytes = read_bounded_path(path, MAX_BUNDLE_BYTES as u64, "bundle")?;
-    String::from_utf8(bytes)
-        .map_err(|_| format!("reading {}: bundle is not UTF-8", path.display()))
+    String::from_utf8(bytes).map_err(|_| format!("reading {}: bundle is not UTF-8", path.display()))
 }
 
 fn same_path(a: &str, b: &str) -> bool {
@@ -19521,10 +19460,8 @@ mod gui_wiring_tests {
         // nofollow helper; oversize, symlink and FIFO targets
         // refuse by name / promptly instead of materialising
         // whole, following, or hanging.
-        let dir = std::env::temp_dir().join(format!(
-            "crabby-store-read-bounded-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("crabby-store-read-bounded-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let big = dir.join("big.bin");
