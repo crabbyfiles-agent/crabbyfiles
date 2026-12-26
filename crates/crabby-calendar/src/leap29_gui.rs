@@ -49,16 +49,7 @@ impl App {
             .map(|c| c.id.clone())
             .unwrap_or_else(|| "personal".into());
         let result = (|| -> Result<Vec<Event>, String> {
-            let size = std::fs::metadata(&path)
-                .map_err(|e| format!("cannot read {path}: {e}"))?
-                .len();
-            if size > crabby_calendar::ics::MAX_ICS_BYTES as u64 {
-                return Err(format!(
-                    "{path}: ICS file is {size} bytes, over the import limit"
-                ));
-            }
-            let text =
-                std::fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
+            let text = read_import_text_capped(&path, crabby_calendar::ics::MAX_ICS_BYTES, "ICS")?;
             let parsed = crabby_calendar::ics::parse_ics(&text, &target, "Imported", "#2563EB")
                 .map_err(|e| format!("{path}: {e}"))?;
             Ok(parsed.events)

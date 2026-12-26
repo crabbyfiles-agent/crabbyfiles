@@ -64,6 +64,38 @@ use leap32_gui::*;
 use leap33_gui::*;
 use leap34_gui::*;
 
+/// Single-open bounded text read for user-named import
+/// files: the cap is enforced while reading
+/// (`take(cap + 1)`), so an oversize, growing, or
+/// non-regular (FIFO/device) file is refused by name
+/// instead of passing a metadata size check and then
+/// being materialised whole by `read_to_string` (the
+/// check-then-read gap also let a file grow past the
+/// cap between the two calls). Strict UTF-8, matching
+/// `read_to_string` semantics. Symlinks are followed:
+/// the path is the user's own choice at these sites.
+pub(crate) fn read_import_text_capped(
+    path: &str,
+    cap: usize,
+    label: &str,
+) -> Result<String, String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err(format!("{path} is not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(cap as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read {path}: {e}"))?;
+    if bytes.len() > cap {
+        return Err(format!(
+            "{path}: {label} file is over the {cap}-byte import limit"
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{path} is not UTF-8 text"))
+}
+
 /// Resolved unified surfaces for one frame: shared
 /// `app_palette` unless accessibility resolved a different
 /// palette (high contrast / reduced transparency wins verbatim).
@@ -11390,18 +11422,9 @@ fn build_app(args: &Args) -> Result<App, String> {
     };
 
     if let Some(path) = &args.ics {
-        // Bounded import read: refuse an oversized file before
-        // reading it into memory (parse_ics enforces the same cap).
-        let size = std::fs::metadata(path)
-            .map_err(|e| format!("cannot read {path}: {e}"))?
-            .len();
-        if size > crabby_calendar::ics::MAX_ICS_BYTES as u64 {
-            return Err(format!(
-                "{path}: ICS file is {size} bytes, over the {}-byte import limit",
-                crabby_calendar::ics::MAX_ICS_BYTES
-            ));
-        }
-        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        // Bounded import read: single-open, cap enforced
+        // while reading (parse_ics enforces the same cap).
+        let text = read_import_text_capped(path, crabby_calendar::ics::MAX_ICS_BYTES, "ICS")?;
         // Leap-15: scheduling messages (METHOD:...) go through
         // the iTIP inbox — SEQUENCE ordering, organizer checks,
         // RSVP recording — instead of plain import.
@@ -11529,15 +11552,7 @@ fn build_app(args: &Args) -> Result<App, String> {
         // Leap-22 JSCalendar (RFC 8984) import surface:
         // bounded read, dedupe by event id, conversion
         // losses reported instead of silently dropped.
-        let size = std::fs::metadata(path)
-            .map_err(|e| format!("cannot read {path}: {e}"))?
-            .len();
-        if size > MAX_JSCAL_BYTES as u64 {
-            return Err(format!(
-                "{path}: JSCalendar file is {size} bytes, over the {MAX_JSCAL_BYTES}-byte import limit"
-            ));
-        }
-        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        let text = read_import_text_capped(path, MAX_JSCAL_BYTES, "JSCalendar")?;
         if store.calendar("imported").is_none() {
             store.add_calendar(Calendar::new("imported", "Imported", "#2563EB"));
         }
@@ -12886,6 +12901,36 @@ fn main() {
 #[cfg(test)]
 mod repeat_form_tests {
     use super::*;
+
+    #[test]
+    fn read_import_text_capped_refuses_oversize_non_utf8_and_missing() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-calendar-capped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("small.ics");
+        std::fs::write(&small, "BEGIN:VCALENDAR").unwrap();
+        let small = small.to_string_lossy().into_owned();
+        assert_eq!(
+            read_import_text_capped(&small, 15, "ICS").unwrap(),
+            "BEGIN:VCALENDAR"
+        );
+        let err = read_import_text_capped(&small, 14, "ICS").unwrap_err();
+        assert!(
+            err.contains("ICS file is over the 14-byte import limit"),
+            "{err}"
+        );
+        let binary = dir.join("binary.ics");
+        std::fs::write(&binary, [0xff, 0xfe]).unwrap();
+        let err = read_import_text_capped(&binary.to_string_lossy(), 100, "ICS").unwrap_err();
+        assert!(err.contains("not UTF-8"), "{err}");
+        let missing = dir.join("missing.ics").to_string_lossy().into_owned();
+        let err = read_import_text_capped(&missing, 100, "ICS").unwrap_err();
+        assert!(err.contains("cannot read"), "{err}");
+        let err = read_import_text_capped(&dir.to_string_lossy(), 100, "ICS").unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn blank_count_is_single_reminder_and_clears_schedule() {

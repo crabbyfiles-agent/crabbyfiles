@@ -73,6 +73,23 @@ fn read_file_capped(path: &std::path::Path, cap: usize) -> Result<Vec<u8>, Strin
     Ok(bytes)
 }
 
+/// Text form of [`read_file_capped`]: same single-open
+/// bound and non-regular refusal, plus the strict UTF-8
+/// check `std::fs::read_to_string` applied, so callers
+/// keep their existing missing/unreadable/oversize
+/// fallback semantics without an unbounded read first.
+pub(crate) fn read_text_capped(path: &std::path::Path, cap: usize) -> Result<String, String> {
+    let bytes = read_file_capped(path, cap)?;
+    String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8 text", path.display()))
+}
+
+/// Whole-keyring read cap: generous, since the file holds
+/// every key (the 1 MiB `MAX_KEY_FETCH_BYTES` bounds one
+/// fetched/imported key, not the ring), but still bounded
+/// so a corrupt or hostile sidecar cannot force an
+/// unbounded allocation at startup or in the PGP CLI.
+const MAX_KEYRING_BYTES: usize = 16 * 1024 * 1024;
+
 const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23);
 const NAVY: Color = Color::rgb(0x12, 0x22, 0x38);
 const NAVY_DEEP: Color = Color::rgb(0x0d, 0x1a, 0x2c);
@@ -99,18 +116,18 @@ fn row_h() -> f32 {
 /// state, and server+username. The password is never written.
 fn load_carddav_sidecars(book: &mut AddressBook, state: &mut CardDavState, gui: &mut CardDavGui) {
     let dir = app_data_dir();
-    if let Ok(text) = std::fs::read_to_string(dir.join("carddav-addressbook.vcf")) {
+    if let Ok(text) = read_text_capped(&dir.join("carddav-addressbook.vcf"), MAX_CARDDAV_BYTES) {
         let (contacts, _report) = parse_vcards(&text);
         for contact in contacts {
             let _ = book.add(contact, now_unix());
         }
     }
-    if let Ok(text) = std::fs::read_to_string(dir.join("carddav-state.txt")) {
+    if let Ok(text) = read_text_capped(&dir.join("carddav-state.txt"), 1024 * 1024) {
         if let Ok(parsed) = CardDavState::parse(&text) {
             *state = parsed;
         }
     }
-    if let Ok(text) = std::fs::read_to_string(dir.join("carddav-server.txt")) {
+    if let Ok(text) = read_text_capped(&dir.join("carddav-server.txt"), 64 * 1024) {
         let mut lines = text.lines();
         if let Some(server) = lines.next() {
             if gui.server.is_empty() {
@@ -211,7 +228,7 @@ fn run_carddav_round(
 fn load_keyring() -> Keyring {
     let path = app_data_dir().join("pgp-keyring.txt");
     let mut ring = Keyring::new();
-    if let Ok(text) = std::fs::read_to_string(&path) {
+    if let Ok(text) = read_text_capped(&path, MAX_KEYRING_BYTES) {
         let _ = ring.import_keyring(&text);
     }
     // Opt-in unlock for signing/decryption in the window: the
@@ -255,7 +272,9 @@ fn save_keyring(ring: &Keyring) -> Result<std::path::PathBuf, String> {
 /// Autocrypt peer state (Leap-16) next to the keyring.
 fn load_autocrypt_peers() -> AutocryptPeers {
     let path = app_data_dir().join("autocrypt-peers.txt");
-    std::fs::read_to_string(&path)
+    // 8 MiB covers MAX_AUTOCRYPT_PEERS (4096) serialized
+    // peers with wide margin; oversize falls back to empty.
+    read_text_capped(&path, 8 * 1024 * 1024)
         .map(|t| AutocryptPeers::deserialize(&t))
         .unwrap_or_default()
 }
@@ -264,7 +283,7 @@ fn load_autocrypt_peers() -> AutocryptPeers {
 /// the peer state. Default off (nopref).
 fn load_autocrypt_preference() -> AutocryptPreference {
     let path = app_data_dir().join("autocrypt-preference.txt");
-    std::fs::read_to_string(&path)
+    read_text_capped(&path, 64 * 1024)
         .map(|t| AutocryptPreference::deserialize(&t))
         .unwrap_or_default()
 }
@@ -283,7 +302,9 @@ fn save_autocrypt_preference(pref: AutocryptPreference) {
 /// headers are skipped on later receipt sweeps.
 fn load_harvest_watermark() -> HarvestWatermark {
     let path = app_data_dir().join("autocrypt-harvest-watermark.txt");
-    std::fs::read_to_string(&path)
+    // 4 MiB covers MAX_HARVEST_WATERMARK (8192) entries
+    // with wide margin; oversize falls back to empty.
+    read_text_capped(&path, 4 * 1024 * 1024)
         .map(|t| HarvestWatermark::deserialize(&t))
         .unwrap_or_default()
 }
@@ -300,9 +321,14 @@ fn save_harvest_watermark(watermark: &HarvestWatermark) {
 
 /// Leap-18 verification provenance next to the keyring.
 fn load_trust_records() -> TrustRecords {
-    std::fs::read_to_string(app_data_dir().join("pgp-trust-records.txt"))
-        .map(|text| TrustRecords::deserialize(&text))
-        .unwrap_or_default()
+    // 8 MiB is generous against the 64 KiB per-record cap
+    // (MAX_TRUST_RECORD_BYTES); oversize falls back to empty.
+    read_text_capped(
+        &app_data_dir().join("pgp-trust-records.txt"),
+        8 * 1024 * 1024,
+    )
+    .map(|text| TrustRecords::deserialize(&text))
+    .unwrap_or_default()
 }
 
 fn save_trust_records(records: &TrustRecords) -> Result<(), String> {
@@ -426,11 +452,23 @@ fn pgp_cli(args: &[String]) -> Option<i32> {
     let now = now_unix().max(0) as u32;
     let mut ring = Keyring::new();
     let path = app_data_dir().join("pgp-keyring.txt");
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        if let Err(e) = ring.import_keyring(&text) {
+    // A missing keyring is an empty ring; a present but
+    // oversize, non-regular, non-UTF-8, or otherwise
+    // unreadable one is refused by name (exit 2) rather
+    // than silently treated as empty, which a later
+    // generate/import could then overwrite.
+    match read_text_capped(&path, MAX_KEYRING_BYTES) {
+        Ok(text) => {
+            if let Err(e) = ring.import_keyring(&text) {
+                eprintln!("crabby-mail: existing keyring unreadable: {e}");
+                return Some(2);
+            }
+        }
+        Err(e) if path.exists() => {
             eprintln!("crabby-mail: existing keyring unreadable: {e}");
             return Some(2);
         }
+        Err(_) => {}
     }
     let passphrase = std::env::var("CRABBY_PGP_PASSPHRASE").unwrap_or_default();
     let result: Result<String, String> = (|| {
@@ -4248,7 +4286,7 @@ impl App {
                 .collect();
             paths.sort();
             for path in paths.into_iter().take(MAX_HANDOFF_INBOX) {
-                if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(text) = read_text_capped(&path, MAX_ITIP_HANDOFF_BYTES) {
                     let name = path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -4258,7 +4296,7 @@ impl App {
             }
         }
         let legacy = itip_handoff_path();
-        if let Ok(text) = std::fs::read_to_string(&legacy) {
+        if let Ok(text) = read_text_capped(&legacy, MAX_ITIP_HANDOFF_BYTES) {
             files.push(("itip-reply.handoff".into(), text));
         }
         let queued_ids: Vec<String> = self
@@ -9863,9 +9901,17 @@ impl App {
             }
             return;
         }
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) if text.len() <= 32 * 1024 * 1024 => text,
-            Ok(_) => {
+        // Bound the read itself at the contacts import cap
+        // (32 MiB; the interop MAX_IMPORT_BYTES in scope is
+        // the 256 MiB mailbox cap, a different limit), so an
+        // oversize or non-regular file is refused while
+        // reading instead of materialised whole first.
+        let text = match read_text_capped(
+            std::path::Path::new(&path),
+            crabby_mail::contacts::MAX_IMPORT_BYTES,
+        ) {
+            Ok(text) => text,
+            Err(e) if e.contains("over the") => {
                 if let Some(state) = &mut self.contacts {
                     state.notice = "Import file exceeds the 32 MiB cap.".into();
                 }
@@ -9873,7 +9919,9 @@ impl App {
             }
             Err(e) => {
                 if let Some(state) = &mut self.contacts {
-                    state.notice = format!("Cannot read {path}: {e}");
+                    // Helper error already names the path
+                    // ("cannot read {path}: ...").
+                    state.notice = e;
                 }
                 return;
             }
@@ -15499,6 +15547,28 @@ mod tests {
         let err = super::read_file_capped(&small, 4).unwrap_err();
         assert!(err.contains("over the 4-byte limit"), "{err}");
         let err = super::read_file_capped(&dir, 100).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_text_capped_refuses_oversize_non_utf8_and_missing() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-mail-text-capped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("small.txt");
+        std::fs::write(&small, "hello").unwrap();
+        assert_eq!(super::read_text_capped(&small, 5).unwrap(), "hello");
+        let err = super::read_text_capped(&small, 4).unwrap_err();
+        assert!(err.contains("over the 4-byte limit"), "{err}");
+        let binary = dir.join("binary.txt");
+        std::fs::write(&binary, [0xff, 0xfe]).unwrap();
+        let err = super::read_text_capped(&binary, 100).unwrap_err();
+        assert!(err.contains("not UTF-8"), "{err}");
+        let err = super::read_text_capped(&dir.join("missing.txt"), 100).unwrap_err();
+        assert!(err.contains("cannot read"), "{err}");
+        let err = super::read_text_capped(&dir, 100).unwrap_err();
         assert!(err.contains("not a regular file"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }

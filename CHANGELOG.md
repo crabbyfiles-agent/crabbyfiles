@@ -6,6 +6,32 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0741 cycle 2026-12-26: Mail/Calendar bounded reads
+
+- Mail: the remaining unbounded app-data reads are now
+  single-open bounded reads (`read_text_capped`, strict
+  UTF-8, non-regular refused) with the existing
+  missing/unreadable/oversize fallback to empty/default
+  preserved: CardDAV sidecars (32 MiB address book,
+  1 MiB state, 64 KiB server), PGP keyring (16 MiB for
+  the whole ring), Autocrypt peers (8 MiB), preference
+  (64 KiB) and harvest watermark (4 MiB), trust records
+  (8 MiB), and iTIP handoff inbox/legacy files
+  (512 KiB each). The PGP CLI distinguishes a missing
+  keyring (empty ring) from a present but oversize or
+  unreadable one, which is refused by name with exit 2
+  instead of silently treated as empty. Contacts import
+  bounds the read itself at the 32 MiB contacts cap, and
+  the Leap-33 mailbox import dry-run/apply reads bound
+  at the 256 MiB interop cap the planner enforces.
+- Calendar: ICS and JSCalendar CLI import and the
+  Leap-29 import preview replace the metadata size
+  check plus unbounded `read_to_string` with a
+  single-open bounded read (32 MiB ICS, 4 MiB
+  JSCalendar), closing the check-then-read growth and
+  FIFO gap; refusal wording is preserved as closely as
+  a bounded read allows.
+
 ### Shared UI: crab mark + Pal key_op/chrome_track split 2026-12-26
 
 - `draw_crab_mark` (the 18px accent mark) extracted to

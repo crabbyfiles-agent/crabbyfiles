@@ -986,9 +986,13 @@ fn smartedit_action(app: &mut App, i: usize) {
             app.leap33_notice(notice);
         }
         1 => {
-            // Dry-run import from the chosen path.
+            // Dry-run import from the chosen path. Bounded
+            // single-open read at the cap plan_mailbox_import
+            // enforces (interop MAX_IMPORT_BYTES, 256 MiB;
+            // the contacts cap of the same name is 32 MiB
+            // and does not apply here).
             let path = App::expand_home(&import_path);
-            let notice = match std::fs::read_to_string(&path) {
+            let notice = match read_text_capped(std::path::Path::new(&path), MAX_IMPORT_BYTES) {
                 Ok(text) => match plan_mailbox_import(&app.store, &app.account_id, &text) {
                     Ok(plan) => {
                         let binding = bind_import_dry_run(&path, &text, &plan);
@@ -1014,7 +1018,7 @@ fn smartedit_action(app: &mut App, i: usize) {
                     }
                     Err(e) => e,
                 },
-                Err(e) => format!("Cannot read {path}: {e}. Check the import path."),
+                Err(e) => format!("{e}. Check the import path."),
             };
             app.leap33_notice(notice);
         }
@@ -1036,7 +1040,7 @@ fn smartedit_action(app: &mut App, i: usize) {
                 return;
             }
             let path = App::expand_home(&import_path);
-            let notice = match std::fs::read_to_string(&path) {
+            let notice = match read_text_capped(std::path::Path::new(&path), MAX_IMPORT_BYTES) {
                 Ok(text) => match verify_import_binding(&binding, &text) {
                     Ok(()) => match apply_mailbox_import(
                         &mut app.store,
@@ -1055,7 +1059,7 @@ fn smartedit_action(app: &mut App, i: usize) {
                     },
                     Err(e) => e,
                 },
-                Err(e) => format!("Cannot re-read {path}: {e}"),
+                Err(e) => format!("Cannot re-read: {e}"),
             };
             if let Some(Leap33Dialog::SmartEdit(state)) = &mut app.leap33 {
                 state.confirm = false;
