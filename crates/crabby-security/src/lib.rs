@@ -104,19 +104,28 @@ pub(crate) fn is_format_char(c: char) -> bool {
 
 pub fn sanitize_display(text: &str, max_chars: usize) -> String {
     // Total output (including the truncation ellipsis) never
-    // exceeds `max_chars`.
-    let truncated = text
-        .chars()
-        .filter(|c| !c.is_control() && !is_invisible_format_char(*c))
-        .take(max_chars.saturating_add(1))
-        .count()
-        > max_chars;
+    // exceeds `max_chars`. The scan itself is bounded too: a
+    // hostile string of millions of format characters before
+    // any printable text must not make a 64-char display cap
+    // do unbounded work. Past the scan bound the result is
+    // honestly marked truncated rather than repaired.
+    let scan_limit = max_chars.saturating_mul(8).saturating_add(1024);
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(scan_limit).collect();
+    let has_more = chars.next().is_some();
+    let truncated = has_more
+        || prefix
+            .chars()
+            .filter(|c| !c.is_control() && !is_invisible_format_char(*c))
+            .take(max_chars.saturating_add(1))
+            .count()
+            > max_chars;
     let keep = if truncated {
         max_chars.saturating_sub(1)
     } else {
         max_chars
     };
-    let mut out: String = text
+    let mut out: String = prefix
         .chars()
         .filter(|c| !c.is_control() && !is_invisible_format_char(*c))
         .take(keep)
@@ -125,6 +134,19 @@ pub fn sanitize_display(text: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
+}
+
+/// Display-clean one field at construction: control/format
+/// characters are removed (a format-split keyword must
+/// rejoin so redaction sees it), controls become spaces.
+fn clean_check_field(text: &str, max_chars: usize) -> String {
+    let mapped: String = text
+        .chars()
+        .take(max_chars.saturating_mul(8).saturating_add(1024))
+        .filter(|c| !is_invisible_format_char(*c))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    sanitize_display(mapped.trim(), max_chars)
 }
 
 /// Bounded read of a small system config/probe file. `None` on
@@ -207,6 +229,13 @@ pub(crate) fn open_regular_nonblock(path: &Path, nofollow: bool) -> std::io::Res
 
 /// Evidence strings are displayed/logged: single-line, no
 /// bidi/format spoofing, never empty.
+/// Path text for errors/evidence: single-line, format-safe,
+/// capped. A hostile file name must not forge log lines or
+/// reorder an error message.
+pub(crate) fn display_path(path: &Path) -> String {
+    sanitize_display(&path.to_string_lossy(), 256)
+}
+
 pub(crate) fn sanitize_evidence(evidence: &str) -> String {
     let clean = sanitize_display(evidence, 256);
     if clean.is_empty() {
@@ -238,7 +267,7 @@ pub(crate) fn run_bounded(
     }
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("could not run {}: {e}", prog.display()))?;
+        .map_err(|e| format!("could not run {}: {e}", display_path(&prog)))?;
     // Drain BOTH pipes on threads, retaining a cap but discarding
     // past it: a tool spewing stderr (or >1MiB stdout) must never
     // block on a full pipe and false-timeout.
@@ -287,12 +316,12 @@ pub(crate) fn run_bounded(
                     // Detached threads retain only capped bytes.
                     return Err(format!(
                         "{} timed out after {timeout_secs}s",
-                        prog.display()
+                        display_path(&prog)
                     ));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            Err(e) => return Err(format!("could not wait for {}: {e}", prog.display())),
+            Err(e) => return Err(format!("could not wait for {}: {e}", display_path(&prog))),
         }
     };
     // Pipe EOF gets a short grace past child exit; a grandchild
@@ -302,14 +331,14 @@ pub(crate) fn run_bounded(
     let (stdout, truncated) = reader.recv_timeout(grace).map_err(|_| {
         format!(
             "{} left its output pipe open after exiting; output not trusted",
-            prog.display()
+            display_path(&prog)
         )
     })?;
     let _ = err_reader.recv_timeout(grace);
     if truncated {
         return Err(format!(
             "{} produced more than the bounded output cap; truncated output is not parsed as complete",
-            prog.display()
+            display_path(&prog)
         ));
     }
     Ok((String::from_utf8_lossy(&stdout).into_owned(), status.code()))
@@ -380,18 +409,18 @@ fn is_exempt_system_link(dir: &Path) -> bool {
 /// tolerated (common private-home umasks; files are `0600`).
 fn check_dir_component(dir: &Path) -> Result<(), String> {
     let md = std::fs::symlink_metadata(dir)
-        .map_err(|e| format!("cannot stat {}: {e}", dir.display()))?;
+        .map_err(|e| format!("cannot stat {}: {e}", display_path(&dir)))?;
     if md.file_type().is_symlink() {
         if is_exempt_system_link(dir) {
             return Ok(());
         }
         return Err(format!(
             "{} is a symlink; refusing to use it as a private-state directory component",
-            dir.display()
+            display_path(&dir)
         ));
     }
     if !md.is_dir() {
-        return Err(format!("{} is not a directory", dir.display()));
+        return Err(format!("{} is not a directory", display_path(&dir)));
     }
     #[cfg(unix)]
     {
@@ -400,7 +429,7 @@ fn check_dir_component(dir: &Path) -> Result<(), String> {
         if mode & 0o002 != 0 && mode & 0o1000 == 0 {
             return Err(format!(
                 "{} is other-writable; refusing to store private state under it",
-                dir.display()
+                display_path(&dir)
             ));
         }
     }
@@ -443,11 +472,11 @@ pub(crate) fn ensure_parent_dir(path: &Path) -> Result<PathBuf, String> {
                         check_dir_component(&prefix)?
                     }
                     Err(e) => {
-                        return Err(format!("cannot create {}: {e}", prefix.display()));
+                        return Err(format!("cannot create {}: {e}", display_path(&prefix)));
                     }
                 }
             }
-            Err(e) => return Err(format!("cannot stat {}: {e}", prefix.display())),
+            Err(e) => return Err(format!("cannot stat {}: {e}", display_path(&prefix))),
         }
     }
     Ok(parent)
@@ -475,7 +504,7 @@ pub(crate) fn stage_private_temp(path: &Path, bytes: &[u8]) -> Result<PathBuf, S
                 let result = file
                     .write_all(bytes)
                     .and_then(|()| file.sync_all())
-                    .map_err(|e| format!("cannot write {}: {e}", tmp.display()));
+                    .map_err(|e| format!("cannot write {}: {e}", display_path(&tmp)));
                 drop(file);
                 match result {
                     Ok(()) => return Ok(tmp),
@@ -490,13 +519,13 @@ pub(crate) fn stage_private_temp(path: &Path, bytes: &[u8]) -> Result<PathBuf, S
                 continue;
             }
             Err(e) => {
-                return Err(format!("cannot create {}: {e}", tmp.display()));
+                return Err(format!("cannot create {}: {e}", display_path(&tmp)));
             }
         }
     }
     Err(format!(
         "cannot create a unique temp file beside {}: {}",
-        path.display(),
+        display_path(&path),
         last_err.map(|e| e.to_string()).unwrap_or_default()
     ))
 }
@@ -512,9 +541,9 @@ pub(crate) fn sync_parent_dir(path: &Path) -> Result<(), String> {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
         let dir = std::fs::File::open(&parent)
-            .map_err(|e| format!("cannot open {} for sync: {e}", parent.display()))?;
+            .map_err(|e| format!("cannot open {} for sync: {e}", display_path(&parent)))?;
         dir.sync_all()
-            .map_err(|e| format!("cannot sync {}: {e}", parent.display()))?;
+            .map_err(|e| format!("cannot sync {}: {e}", display_path(&parent)))?;
     }
     Ok(())
 }
@@ -527,7 +556,8 @@ pub(crate) fn commit_staged(tmp: &Path, path: &Path) -> Result<(), String> {
     // temp's directory entry is durable before it becomes the
     // live name; a failure here means nothing was committed.
     sync_parent_dir(path)?;
-    std::fs::rename(tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+    std::fs::rename(tmp, path)
+        .map_err(|e| format!("cannot replace {}: {e}", display_path(&path)))?;
     // Past the rename the new content IS committed. A sync
     // failure now is reported distinctly — still an error (the
     // rename may not survive a crash), but callers must not
@@ -536,7 +566,7 @@ pub(crate) fn commit_staged(tmp: &Path, path: &Path) -> Result<(), String> {
     sync_parent_dir(path).map_err(|e| {
         format!(
             "committed {} but the parent directory sync failed ({e}); the new content is in place but may not survive a crash",
-            path.display()
+            display_path(&path)
         )
     })
 }
@@ -565,18 +595,18 @@ pub(crate) fn read_bounded(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, Str
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot stat {}: {e}", path.display())),
+        Err(e) => return Err(format!("cannot stat {}: {e}", display_path(&path))),
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(format!(
             "{} is not a regular file; refusing to read it as security state",
-            path.display()
+            display_path(&path)
         ));
     }
     if meta.len() > cap {
         return Err(format!(
             "{} is {} bytes, over the {cap}-byte limit; refusing to load or overwrite it",
-            path.display(),
+            display_path(&path),
             meta.len()
         ));
     }
@@ -596,18 +626,18 @@ pub(crate) fn read_bounded(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, Str
     }
     let file = opts
         .open(path)
-        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        .map_err(|e| format!("cannot open {}: {e}", display_path(&path)))?;
     // fstat the opened handle, not the path: every trust check
     // below judges the inode whose bytes will actually be read,
     // so a stat-to-open swap cannot substitute a different file
     // that merely shares the name.
     let opened = file
         .metadata()
-        .map_err(|e| format!("cannot inspect opened {}: {e}", path.display()))?;
+        .map_err(|e| format!("cannot inspect opened {}: {e}", display_path(&path)))?;
     if !opened.is_file() {
         return Err(format!(
             "{} is not a regular file; refusing to read it as security state",
-            path.display()
+            display_path(&path)
         ));
     }
     #[cfg(unix)]
@@ -621,21 +651,21 @@ pub(crate) fn read_bounded(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, Str
         if opened.uid() != effective_uid() {
             return Err(format!(
                 "{} is owned by uid {}, not the effective user; refusing to trust it as security state",
-                path.display(),
+                display_path(&path),
                 opened.uid()
             ));
         }
         if opened.mode() & 0o077 != 0 {
             return Err(format!(
                 "{} is group/other-accessible (mode {:o}); refusing to trust it as security state",
-                path.display(),
+                display_path(&path),
                 opened.mode() & 0o777
             ));
         }
         if opened.nlink() != 1 {
             return Err(format!(
                 "{} has {} hard links; refusing to read it as security state",
-                path.display(),
+                display_path(&path),
                 opened.nlink()
             ));
         }
@@ -643,7 +673,7 @@ pub(crate) fn read_bounded(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, Str
     if opened.len() > cap {
         return Err(format!(
             "{} is {} bytes, over the {cap}-byte limit; refusing to load or overwrite it",
-            path.display(),
+            display_path(&path),
             opened.len()
         ));
     }
@@ -652,11 +682,11 @@ pub(crate) fn read_bounded(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, Str
     // between the fstat above and the read.
     file.take(cap.saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        .map_err(|e| format!("cannot read {}: {e}", display_path(&path)))?;
     if buf.len() as u64 > cap {
         return Err(format!(
             "{} grew past the {cap}-byte limit while reading; refusing it",
-            path.display()
+            display_path(&path)
         ));
     }
     Ok(Some(buf))
@@ -777,7 +807,7 @@ impl Category {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Check {
     pub id: &'static str,
     pub category: Category,
@@ -802,15 +832,52 @@ impl Check {
         evidence: impl Into<String>,
         recommendation: Option<String>,
     ) -> Self {
+        // Fields are display/log/API text, often carrying
+        // peer/system-supplied names: cap and clean them at
+        // construction so no probe (or publicly constructed
+        // engine/report) can mint an unbounded or
+        // format-spoofed check. Empty fields get honest
+        // placeholders instead of blank claims.
+        let title = clean_check_field(&title.into(), 128);
+        let detail = clean_check_field(&detail.into(), 2048);
         Self {
             id,
             category,
-            title: title.into(),
+            title: if title.is_empty() {
+                "Untitled check".into()
+            } else {
+                title
+            },
             status,
-            detail: detail.into(),
-            evidence: evidence.into(),
-            recommendation,
+            detail: if detail.is_empty() {
+                "No detail recorded.".into()
+            } else {
+                detail
+            },
+            evidence: sanitize_evidence(&evidence.into()),
+            recommendation: recommendation
+                .map(|r| clean_check_field(&r, 512))
+                .filter(|r| !r.is_empty()),
         }
+    }
+}
+
+impl std::fmt::Debug for Check {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Detail/evidence can carry paths and command lines:
+        // Debug output is a log surface, so redact and cap.
+        f.debug_struct("Check")
+            .field("id", &self.id)
+            .field("category", &self.category)
+            .field("title", &cap_redacted(&self.title, 128))
+            .field("status", &self.status)
+            .field("detail", &cap_redacted(&self.detail, 256))
+            .field("evidence", &cap_redacted(&self.evidence, 128))
+            .field(
+                "recommendation",
+                &self.recommendation.as_deref().map(|r| cap_redacted(r, 256)),
+            )
+            .finish()
     }
 }
 
@@ -836,8 +903,22 @@ pub struct Score {
 }
 
 impl Score {
+    /// Public fields can be hand-assembled into counts no real
+    /// check set produces; such a score must not mint a grade,
+    /// a healthy verdict, or a confident summary.
+    fn coherent(&self) -> bool {
+        self.value <= 100
+            && self.missing_categories <= Category::ALL.len()
+            && self
+                .protected
+                .checked_add(self.attention)
+                .and_then(|n| n.checked_add(self.at_risk))
+                .and_then(|n| n.checked_add(self.unverified))
+                == Some(self.total)
+    }
     pub fn grade(&self) -> &'static str {
-        if self.total == 0
+        if !self.coherent()
+            || self.total == 0
             || self.unverified > self.total / 2
             || self.missing_categories > Category::ALL.len() / 2
         {
@@ -867,7 +948,8 @@ impl Score {
     /// Healthy only when the picture is complete (every expected
     /// category present) and every check verified Protected.
     pub fn healthy(&self) -> bool {
-        self.total > 0
+        self.coherent()
+            && self.total > 0
             && self.missing_categories == 0
             && self.attention == 0
             && self.at_risk == 0
@@ -875,6 +957,9 @@ impl Score {
             && self.protected == self.total
     }
     pub fn summary(&self) -> String {
+        if !self.coherent() {
+            return "score counts are inconsistent; no summary is claimed".into();
+        }
         let base = format!(
             "{} of {} checks verified protected, {} need attention, {} at risk, {} not verified",
             self.protected, self.total, self.attention, self.at_risk, self.unverified
@@ -966,7 +1051,7 @@ pub fn score_checks(checks: &[Check]) -> Score {
     s
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Recommendation {
     pub priority: u8, // 0 = do first
     pub category: Category,
@@ -974,32 +1059,61 @@ pub struct Recommendation {
     pub action: String,
 }
 
+impl std::fmt::Debug for Recommendation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Recommendation")
+            .field("priority", &self.priority)
+            .field("category", &self.category)
+            .field("title", &cap_redacted(&self.title, 128))
+            .field("action", &cap_redacted(&self.action, 256))
+            .finish()
+    }
+}
+
 /// Recommendations are derived only from checks that carry one,
 /// worst-first, deduplicated by action text.
 pub fn recommendations(checks: &[Check]) -> Vec<Recommendation> {
+    recommendations_limited(checks, usize::MAX).0
+}
+
+/// As [`recommendations`], materializing at most `limit`
+/// entries while still counting every distinct action, so an
+/// API payload cap does not require cloning a hostile
+/// report's every recommendation first. Dedupe borrows the
+/// action text instead of cloning it into the seen set.
+fn recommendations_limited(checks: &[Check], limit: usize) -> (Vec<Recommendation>, usize) {
     let mut out: Vec<Recommendation> = Vec::new();
+    let mut total = 0usize;
     let mut sorted: Vec<&Check> = checks
         .iter()
-        .filter(|c| c.recommendation.is_some() && c.status != Status::Protected)
+        .filter(|c| {
+            c.recommendation
+                .as_deref()
+                .is_some_and(|r| !r.trim().is_empty())
+                && c.status != Status::Protected
+        })
         .collect();
     sorted.sort_by_key(|c| (c.status.severity(), c.category));
     let mut seen = std::collections::HashSet::new();
     for c in sorted {
-        let action = c.recommendation.clone().unwrap();
-        if !seen.insert(action.clone()) {
+        let action = c.recommendation.as_deref().unwrap_or_default();
+        if !seen.insert(action) {
             continue;
         }
-        out.push(Recommendation {
-            priority: c.status.severity(),
-            category: c.category,
-            title: c.title.clone(),
-            action,
-        });
+        total += 1;
+        if out.len() < limit {
+            out.push(Recommendation {
+                priority: c.status.severity(),
+                category: c.category,
+                title: clean_check_field(&c.title, 128),
+                action: clean_check_field(action, 512),
+            });
+        }
     }
-    out
+    (out, total)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ProtectionReport {
     pub checks: Vec<Check>,
     pub score: Score,
@@ -1008,7 +1122,28 @@ pub struct ProtectionReport {
     pub hostname: String,
 }
 
+impl std::fmt::Debug for ProtectionReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Counts and the recomputed score only: the full check
+        // list (paths, evidence) and hostname do not belong in
+        // a Debug log line.
+        f.debug_struct("ProtectionReport")
+            .field("checks", &self.checks.len())
+            .field("score", &score_checks(&self.checks))
+            .field("generated_unix", &self.generated_unix)
+            .field("os", &cap_redacted(&self.os, 64))
+            .finish_non_exhaustive()
+    }
+}
+
 impl ProtectionReport {
+    /// Score recomputed from the checks as they stand now:
+    /// the public `score` field can go stale (or be forged)
+    /// when the public `checks` vec is mutated after
+    /// construction.
+    pub fn verified_score(&self) -> Score {
+        score_checks(&self.checks)
+    }
     pub fn from_checks(checks: Vec<Check>) -> Self {
         let score = score_checks(&checks);
         Self {
@@ -1196,6 +1331,12 @@ fn file_age_days(path: &str) -> Option<u64> {
 
 /// Parse `KEY=value` config text (ufw.conf, os-release, ...).
 pub fn parse_kv(text: &str, key: &str) -> Option<String> {
+    if text.len() > 4 * 1024 * 1024 {
+        // Oversized config is unverified, not absent: return a
+        // poisoned value no exact comparison accepts, while a
+        // non-empty check (autologin user) still fires.
+        return Some("\u{fffd}oversized-config".into());
+    }
     // Last assignment wins (shell/config semantics): returning
     // the first would let an early ENABLED=yes mask a later no.
     let mut found = None;
@@ -1459,7 +1600,7 @@ fn probe_updates() -> Check {
 pub fn crypt_volumes(sys_block: &Path) -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(entries) = std::fs::read_dir(sys_block) {
-        for e in entries.flatten().take(4096) {
+        for e in entries.take(4096).flatten() {
             let uuid = e.path().join("dm/uuid");
             if let Some(u) = read_probe_text(&uuid) {
                 if u.trim_start().starts_with("CRYPT-") {
@@ -1527,6 +1668,9 @@ fn probe_disk_encryption() -> Check {
 
 /// Map a uid to a username via /etc/passwd text. Pure, tested.
 pub fn user_for_uid(passwd: &str, uid: u32) -> Option<String> {
+    if passwd.len() > 4 * 1024 * 1024 {
+        return None;
+    }
     // Strict passwd shape: exactly 7 fields, canonical uid, and
     // a name without control/format spoofing. A duplicate uid
     // with a different name is ambiguous identity, not
@@ -1892,7 +2036,7 @@ fn probe_malware_scan(engine: &ScanEngine) -> Check {
             format!(
                 "ClamAV is installed ({version}). Crabby can run it on files you choose, but no scheduled or real-time scanning is verified, and signatures may be stale."
             ),
-            format!("{} --version", path.display()),
+            format!("{} --version", display_path(&path)),
             Some("Keep ClamAV signatures updated (freshclam) and scan downloads before opening them.".into()),
         ),
         ScanEngine::Unavailable => Check::new(
@@ -1974,7 +2118,16 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
     let mut seen_retention = false;
     let mut cur_has_destination = false;
     let mut cur_has_source = false;
-    if text.len() > 4 * 1024 * 1024 || text.chars().any(is_format_char) {
+    if text.len() > 4 * 1024 * 1024 {
+        // Do not parse an oversized file at all: the bounded
+        // verdict is the same Attention the malformed path
+        // gives, without unbounded line work.
+        return Check::new("backup", Category::Backup, "Backup", Status::Attention,
+            "The Crabby Backup jobs file exceeds the bounded parse limit, so no backup schedule is verified from it.",
+            sanitize_evidence(evidence),
+            Some("Open Crabby Backup and fix the jobs file, then re-check.".into()));
+    }
+    if text.chars().any(is_format_char) {
         invalid = true;
     }
     for (line_no, line) in text.lines().enumerate() {
@@ -2189,7 +2342,7 @@ fn probe_backup() -> Check {
             // not be misreported as "no jobs file found".
             use std::io::Read;
             const MAX_JOBS_BYTES: u64 = 4 * 1024 * 1024;
-            let evidence = path.display().to_string();
+            let evidence = display_path(&path).to_string();
             let unreadable = |why: &str| {
                 Check::new(
                     "backup",
@@ -2455,7 +2608,7 @@ fn probe_clamav_freshness(engine: &ScanEngine) -> Check {
                     "ClamAV signature freshness",
                     Status::Unknown,
                     "The newest ClamAV signature database is dated in the future, so signature freshness is not verified.",
-                    path.display().to_string(),
+                    display_path(&path).to_string(),
                     Some("Check the system clock, then run freshclam.".into()),
                 );
             }
@@ -2474,11 +2627,11 @@ fn probe_clamav_freshness(engine: &ScanEngine) -> Check {
                     "ClamAV signature freshness",
                     Status::Attention,
                     "Only a home-directory ClamAV database looks fresh; whether the engine loads it is not verified, so signature freshness is not claimed.",
-                    path.display().to_string(),
+                    display_path(&path).to_string(),
                     Some("Run freshclam so the system signature database is current.".into()),
                 );
             }
-            clamav_freshness_check(Some(age), &path.display().to_string())
+            clamav_freshness_check(Some(age), &display_path(&path).to_string())
         }
         None => clamav_freshness_check(
             None,
@@ -2515,7 +2668,7 @@ pub fn kernel_hardening_check(read: &dyn Fn(&str) -> Option<String>) -> Check {
     let mut weak: Vec<String> = Vec::new();
     let mut aslr_off = false;
     for (path, label, strong) in int_checks {
-        if let Some(raw) = read(path) {
+        if let Some(raw) = read(path).filter(|raw| raw.len() <= 8192) {
             let trimmed = raw.trim();
             // /proc/sys emits canonical decimals; "+2"/"02" is
             // not kernel output and must not verify as strong.
@@ -2524,7 +2677,10 @@ pub fn kernel_hardening_check(read: &dyn Fn(&str) -> Option<String>) -> Check {
                 && (trimmed.len() == 1 || !trimmed.starts_with('0'));
             if let Ok(v) = trimmed.parse::<i64>() {
                 if !canonical {
-                    weak.push(format!("{label} has non-canonical value {trimmed}"));
+                    weak.push(format!(
+                        "{label} has non-canonical value {}",
+                        sanitize_display(trimmed, 32)
+                    ));
                     continue;
                 }
                 if !(0..=3).contains(&v) {
@@ -2543,7 +2699,7 @@ pub fn kernel_hardening_check(read: &dyn Fn(&str) -> Option<String>) -> Check {
         }
     }
     // Kernel lockdown mode: "none [integrity] confidentiality".
-    if let Some(raw) = read("sys/kernel/security/lockdown") {
+    if let Some(raw) = read("sys/kernel/security/lockdown").filter(|raw| raw.len() <= 8192) {
         let modes: Vec<&str> = raw
             .split_whitespace()
             .filter_map(|w| w.strip_prefix('[').and_then(|w| w.strip_suffix(']')))
@@ -2561,7 +2717,7 @@ pub fn kernel_hardening_check(read: &dyn Fn(&str) -> Option<String>) -> Check {
         }
     }
     // Active LSMs, e.g. "lockdown,capability,landlock,yama,apparmor".
-    if let Some(raw) = read("sys/kernel/security/lsm") {
+    if let Some(raw) = read("sys/kernel/security/lsm").filter(|raw| raw.len() <= 8192) {
         let lsms: Vec<&str> = raw
             .trim()
             .split(',')
@@ -2729,11 +2885,21 @@ pub fn probe_all(policy: &AgentPolicy, engine: &ScanEngine) -> ProtectionReport 
 
 // ------------------------------------------------------------------ hashing & scanning
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct FileHash {
     pub path: PathBuf,
     pub size: u64,
     pub sha256: String,
+}
+
+impl std::fmt::Debug for FileHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileHash")
+            .field("path", &cap_redacted(&self.path.to_string_lossy(), 128))
+            .field("size", &self.size)
+            .field("sha256", &short_hash(&self.sha256))
+            .finish()
+    }
 }
 
 /// Largest file `hash_file` (and therefore scan/quarantine
@@ -2760,15 +2926,16 @@ pub fn hash_file(path: &Path) -> Result<FileHash, String> {
     let oversize = |size: u64| {
         format!(
             "{} is {size} bytes, larger than the {} MiB hash limit; refusing to hash it",
-            path.display(),
+            display_path(&path),
             MAX_HASH_FILE_BYTES / (1024 * 1024)
         )
     };
-    let md = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let md =
+        std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", display_path(&path)))?;
     if md.file_type().is_symlink() || !md.is_file() {
         return Err(format!(
             "{} is not a regular file (symlinks are not hashed; hash the target directly)",
-            path.display()
+            display_path(&path)
         ));
     }
     if md.len() > MAX_HASH_FILE_BYTES {
@@ -2790,14 +2957,14 @@ pub fn hash_file(path: &Path) -> Result<FileHash, String> {
     }
     let mut f = opts
         .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(|e| format!("{}: {e}", display_path(&path)))?;
     // fstat the opened handle, not the path: this is the file
     // whose bytes will actually be hashed.
     let opened = f
         .metadata()
-        .map_err(|e| format!("{}: cannot inspect opened file: {e}", path.display()))?;
+        .map_err(|e| format!("{}: cannot inspect opened file: {e}", display_path(&path)))?;
     if !opened.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
+        return Err(format!("{} is not a regular file", display_path(&path)));
     }
     if opened.len() > MAX_HASH_FILE_BYTES {
         return Err(oversize(opened.len()));
@@ -2841,16 +3008,33 @@ pub fn human_bytes(n: u64) -> String {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum ScanEngine {
     ClamAv { path: PathBuf, version: String },
     Unavailable,
 }
 
+impl std::fmt::Debug for ScanEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ScanEngine::ClamAv { path, version } => f
+                .debug_struct("ClamAv")
+                .field("path", &cap_redacted(&path.to_string_lossy(), 128))
+                .field("version", &cap_redacted(version, 80))
+                .finish(),
+            ScanEngine::Unavailable => f.write_str("Unavailable"),
+        }
+    }
+}
+
 impl ScanEngine {
     pub fn label(&self) -> String {
         match self {
-            ScanEngine::ClamAv { version, .. } => format!("ClamAV ({version})"),
+            // The variant is publicly constructible, so the
+            // version string is untrusted display text.
+            ScanEngine::ClamAv { version, .. } => {
+                format!("ClamAV ({})", cap_redacted(version, 80))
+            }
             ScanEngine::Unavailable => "No scan engine installed".into(),
         }
     }
@@ -2884,7 +3068,7 @@ pub fn detect_scan_engine() -> ScanEngine {
     ScanEngine::Unavailable
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum ScanVerdict {
     /// A real engine scanned it and found nothing. Wording stays
     /// engine-scoped: "no detection", never "safe".
@@ -2905,17 +3089,50 @@ pub enum ScanVerdict {
     },
 }
 
+impl std::fmt::Debug for ScanVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Variant fields are publicly constructible display
+        // text: cap and redact before they reach a log.
+        match self {
+            ScanVerdict::NoDetection { engine } => f
+                .debug_struct("NoDetection")
+                .field("engine", &cap_redacted(engine, 80))
+                .finish(),
+            ScanVerdict::Detected { engine, signature } => f
+                .debug_struct("Detected")
+                .field("engine", &cap_redacted(engine, 80))
+                .field("signature", &cap_redacted(signature, 128))
+                .finish(),
+            ScanVerdict::NotScanned { reason } => f
+                .debug_struct("NotScanned")
+                .field("reason", &cap_redacted(reason, 256))
+                .finish(),
+            ScanVerdict::Error { message } => f
+                .debug_struct("Error")
+                .field("message", &cap_redacted(message, 256))
+                .finish(),
+        }
+    }
+}
+
 impl ScanVerdict {
     pub fn label(&self) -> String {
         match self {
-            ScanVerdict::NoDetection { engine } => {
-                format!("No detection by {engine} (not a guarantee of safety)")
+            ScanVerdict::NoDetection { engine } => format!(
+                "No detection by {} (not a guarantee of safety)",
+                cap_redacted(engine, 80)
+            ),
+            ScanVerdict::Detected { engine, signature } => format!(
+                "Detected by {}: {}",
+                cap_redacted(engine, 80),
+                cap_redacted(signature, 128)
+            ),
+            ScanVerdict::NotScanned { reason } => {
+                format!("Not scanned — {}", cap_redacted(reason, 256))
             }
-            ScanVerdict::Detected { engine, signature } => {
-                format!("Detected by {engine}: {signature}")
+            ScanVerdict::Error { message } => {
+                format!("Scan error — {}", cap_redacted(message, 256))
             }
-            ScanVerdict::NotScanned { reason } => format!("Not scanned — {reason}"),
-            ScanVerdict::Error { message } => format!("Scan error — {message}"),
         }
     }
 }
@@ -3053,7 +3270,7 @@ fn make_scan_snapshot(
     // FIFO/device swapped in since must neither hang the open
     // nor be scanned in place of the hashed regular file.
     let mut source = open_regular_nonblock(path, true)
-        .map_err(|e| format!("cannot open {} for scan snapshot: {e}", path.display()))?;
+        .map_err(|e| format!("cannot open {} for scan snapshot: {e}", display_path(&path)))?;
     let snap_dir = validate_snapshot_dir(&std::env::temp_dir())?;
     let mut snapshot: Option<(PathBuf, std::fs::File)> = None;
     for _ in 0..16 {
@@ -3094,7 +3311,7 @@ fn make_scan_snapshot(
         loop {
             let n = source
                 .read(&mut buf)
-                .map_err(|e| format!("read {}: {e}", path.display()))?;
+                .map_err(|e| format!("read {}: {e}", display_path(&path)))?;
             if n == 0 {
                 break;
             }
@@ -3159,7 +3376,7 @@ pub fn scan_file(path: &Path, engine: &ScanEngine) -> Result<ScanResult, String>
         ScanEngine::Unavailable => ScanVerdict::NotScanned {
             reason: "no scan engine installed (ClamAV not found); hash recorded only".into(),
         },
-        ScanEngine::ClamAv { path: exe, .. } => {
+        ScanEngine::ClamAv { path: exe, version } => {
             // A publicly constructed engine gets the same
             // ancestor trust find_in_path requires: an euid
             // script under a writable/swappable directory is
@@ -3169,9 +3386,38 @@ pub fn scan_file(path: &Path, engine: &ScanEngine) -> Result<ScanResult, String>
                 && std::fs::canonicalize(exe).is_ok_and(|c| trusted_ancestor_chain(&c));
             #[cfg(not(unix))]
             let engine_trusted = true;
-            if !exe.is_absolute() || !is_executable(exe) || !engine_trusted {
+            // The variant is publicly constructible: a trusted
+            // executable that is not ClamAV (e.g. /bin/true
+            // labelled with a fake version) must not mint an
+            // engine verdict. Require the canonical binary
+            // name and a live --version banner matching the
+            // recorded version, exactly as detection does.
+            let canonical_name = exe.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                matches!(
+                    n.to_ascii_lowercase().as_str(),
+                    "clamscan" | "clamdscan" | "clamscan.exe" | "clamdscan.exe"
+                )
+            });
+            let banner_ok = canonical_name
+                && exe.is_absolute()
+                && is_executable(exe)
+                && engine_trusted
+                && run_bounded(exe, &["--version"], None, 10)
+                    .ok()
+                    .filter(|(_, code)| *code == Some(0))
+                    .and_then(|(stdout, _)| {
+                        stdout
+                            .lines()
+                            .next()
+                            .map(|first| sanitize_display(first.trim(), 80))
+                    })
+                    .is_some_and(|banner| {
+                        banner.starts_with("ClamAV ")
+                            && banner == sanitize_display(version.trim(), 80)
+                    });
+            if !banner_ok {
                 ScanVerdict::Error {
-                    message: "scan engine path is not an absolute, non-writable executable".into(),
+                    message: "scan engine path is not a verified ClamAV executable (canonical name, trusted location, and matching --version banner required)".into(),
                 }
             } else {
                 // Scan a private snapshot, not the live path:
@@ -3226,7 +3472,7 @@ impl QuarantineState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct QuarantineEntry {
     pub id: u64,
     pub original_path: PathBuf,
@@ -3237,6 +3483,30 @@ pub struct QuarantineEntry {
     pub reason: String,
     pub quarantined_unix: u64,
     pub state: QuarantineState,
+}
+
+impl std::fmt::Debug for QuarantineEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuarantineEntry")
+            .field("id", &self.id)
+            .field(
+                "original_path",
+                &cap_redacted(&self.original_path.to_string_lossy(), 128),
+            )
+            .field(
+                "stored_path",
+                &self
+                    .stored_path
+                    .as_ref()
+                    .map(|p| cap_redacted(&p.to_string_lossy(), 128)),
+            )
+            .field("sha256", &short_hash(&self.sha256))
+            .field("size", &self.size)
+            .field("reason", &cap_redacted(&self.reason, 128))
+            .field("quarantined_unix", &self.quarantined_unix)
+            .field("state", &self.state)
+            .finish()
+    }
 }
 
 /// System roots we refuse to quarantine from (or restore into):
@@ -3406,7 +3676,7 @@ pub fn quarantine_guard(path: &Path) -> Result<(), String> {
     if candidates.iter().any(|c| is_system_path(c)) {
         return Err(format!(
             "refusing to quarantine a system path ({}); use your package manager / system antivirus",
-            path.display()
+            display_path(&path)
         ));
     }
     if let Ok(md) = std::fs::symlink_metadata(path) {
@@ -3448,7 +3718,7 @@ impl QuarantineVerifyReport {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct QuarantineStore {
     pub entries: Vec<QuarantineEntry>,
     /// Directory held bytes must live in, when known (set by
@@ -3459,6 +3729,23 @@ pub struct QuarantineStore {
     /// derived from the state directory.
     pub quarantine_dir: Option<PathBuf>,
     next_id: u64,
+}
+
+impl std::fmt::Debug for QuarantineStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuarantineStore")
+            .field("entries", &self.entries.len())
+            .field(
+                "held",
+                &self
+                    .entries
+                    .iter()
+                    .filter(|e| e.state == QuarantineState::Held)
+                    .count(),
+            )
+            .field("quarantine_dir_set", &self.quarantine_dir.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Canonical recorded hash: exactly 64 lowercase hex digits.
@@ -3486,10 +3773,20 @@ fn stored_name_ok(sha256: &str, stored: &Path) -> bool {
     let Some(stem) = name.strip_suffix(".quarantined") else {
         return false;
     };
+    // Current suffix is exactly -<pid>-<counter>, both
+    // canonical decimals: `<hash>-anything` is a planted name
+    // shape this store never creates.
+    let canonical_suffix = stem.strip_prefix(sha256).is_some_and(|rest| {
+        let mut parts = rest.split('-');
+        matches!(
+            (parts.next(), parts.next(), parts.next(), parts.next()),
+            (Some(""), Some(pid), Some(n), None)
+                if parse_u64_canonical(pid).is_some_and(|v| v > 0)
+                    && parse_u64_canonical(n).is_some()
+        )
+    });
     stem == sha256
-        || stem
-            .strip_prefix(sha256)
-            .is_some_and(|rest| rest.starts_with('-') && rest.len() > 1)
+        || canonical_suffix
         || stem == format!("{}-{}", &sha256[..12], &sha256[sha256.len() - 8..])
 }
 
@@ -3550,13 +3847,13 @@ fn validate_quarantine_dir(dir: &Path) -> Result<PathBuf, String> {
                     }
                     return Err(format!(
                         "quarantine directory ancestor {} is a symlink; refusing to store held files through it",
-                        prefix.display()
+                        display_path(&prefix)
                     ));
                 }
                 if !md.is_dir() {
                     return Err(format!(
                         "quarantine directory component {} is not a directory",
-                        prefix.display()
+                        display_path(&prefix)
                     ));
                 }
             }
@@ -3570,19 +3867,20 @@ fn validate_quarantine_dir(dir: &Path) -> Result<PathBuf, String> {
                 match builder.create(&prefix) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        let md = std::fs::symlink_metadata(&prefix)
-                            .map_err(|e| format!("quarantine dir {}: {e}", prefix.display()))?;
+                        let md = std::fs::symlink_metadata(&prefix).map_err(|e| {
+                            format!("quarantine dir {}: {e}", display_path(&prefix))
+                        })?;
                         if md.file_type().is_symlink() || !md.is_dir() {
                             return Err(format!(
                                 "quarantine directory component {} is not a real directory",
-                                prefix.display()
+                                display_path(&prefix)
                             ));
                         }
                     }
                     Err(e) => {
                         return Err(format!(
                             "cannot create quarantine directory {}: {e}",
-                            prefix.display()
+                            display_path(&prefix)
                         ));
                     }
                 }
@@ -3590,17 +3888,17 @@ fn validate_quarantine_dir(dir: &Path) -> Result<PathBuf, String> {
             Err(e) => {
                 return Err(format!(
                     "cannot stat quarantine directory {}: {e}",
-                    prefix.display()
+                    display_path(&prefix)
                 ));
             }
         }
     }
     let md = std::fs::symlink_metadata(&normalized)
-        .map_err(|e| format!("quarantine dir {}: {e}", normalized.display()))?;
+        .map_err(|e| format!("quarantine dir {}: {e}", display_path(&normalized)))?;
     if md.file_type().is_symlink() || !md.is_dir() {
         return Err(format!(
             "quarantine directory {} is not a real directory; refusing to store held files through it",
-            normalized.display()
+            display_path(&normalized)
         ));
     }
     #[cfg(unix)]
@@ -3609,7 +3907,7 @@ fn validate_quarantine_dir(dir: &Path) -> Result<PathBuf, String> {
         if md.uid() != effective_uid() {
             return Err(format!(
                 "quarantine directory {} is owned by uid {}, not the effective user; refusing to store held files there",
-                normalized.display(),
+                display_path(&normalized),
                 md.uid()
             ));
         }
@@ -3621,14 +3919,14 @@ fn validate_quarantine_dir(dir: &Path) -> Result<PathBuf, String> {
             if dir_existed && !designated {
                 return Err(format!(
                     "quarantine directory {} is group/other-writable; refusing to store held files there (and refusing to chmod a directory that is not a designated quarantine)",
-                    normalized.display()
+                    display_path(&normalized)
                 ));
             }
             std::fs::set_permissions(&normalized, std::fs::Permissions::from_mode(0o700)).map_err(
                 |e| {
                     format!(
                         "cannot make quarantine directory {} private: {e}",
-                        normalized.display()
+                        display_path(&normalized)
                     )
                 },
             )?;
@@ -3638,7 +3936,7 @@ fn validate_quarantine_dir(dir: &Path) -> Result<PathBuf, String> {
             if mode & 0o022 != 0 {
                 return Err(format!(
                     "quarantine directory {} is still group/other-writable (mode {mode:o}) after tightening; refusing to store held files there",
-                    normalized.display()
+                    display_path(&normalized)
                 ));
             }
         }
@@ -3680,6 +3978,9 @@ impl QuarantineStore {
     /// duplicate ids, or non-UTF-8 paths a lossy serialization
     /// would silently rename into a different file.
     pub(crate) fn validate_serializable(&self) -> Result<(), String> {
+        if self.entries.len() > 100_000 {
+            return Err("quarantine registry exceeds the entry cap".into());
+        }
         let mut seen = std::collections::HashSet::new();
         for e in &self.entries {
             if !seen.insert(e.id) {
@@ -3690,6 +3991,26 @@ impl QuarantineStore {
             {
                 return Err(format!(
                     "quarantine entry {} has a non-UTF-8 path the registry cannot record exactly",
+                    e.id
+                ));
+            }
+            // Field caps and writer-canonical reason, checked
+            // before serialize() builds the string: a publicly
+            // mutated entry must not mint an oversized registry
+            // or persist a secret-shaped reason the writer
+            // would have redacted.
+            let path_len = e.original_path.as_os_str().len()
+                + e.stored_path
+                    .as_ref()
+                    .map(|p| p.as_os_str().len())
+                    .unwrap_or(0);
+            if path_len > 16 * 1024
+                || e.sha256.len() > 64
+                || e.reason != sanitize_display(&e.reason, 512)
+                || e.reason != redact_secrets(&e.reason)
+            {
+                return Err(format!(
+                    "quarantine entry {} has an oversized or non-writer-canonical field",
                     e.id
                 ));
             }
@@ -3717,7 +4038,7 @@ impl QuarantineStore {
             stored_path,
             sha256: hash.sha256.clone(),
             size: hash.size,
-            reason: redact_secrets(&sanitize_display(&reason.into(), 512)),
+            reason: sanitize_display(&redact_secrets(&sanitize_display(&reason.into(), 512)), 512),
             quarantined_unix: now_unix(),
             state: QuarantineState::Held,
         });
@@ -3807,7 +4128,7 @@ impl QuarantineStore {
             return Err(format!(
                 "quarantine entry {} has an untrusted stored path ({}); refusing to touch it",
                 e.id,
-                stored.display()
+                display_path(&stored)
             ));
         }
         // Without a known quarantine directory there is no basis
@@ -3836,7 +4157,7 @@ impl QuarantineStore {
                 if !dir_ok {
                     return Err(format!(
                         "quarantine directory {} is not a real owned private directory; refusing to touch entry {}",
-                        dir.display(),
+                        display_path(&dir),
                         e.id
                     ));
                 }
@@ -3851,8 +4172,8 @@ impl QuarantineStore {
                 return Err(format!(
                     "quarantine entry {} stored path {} is outside the quarantine directory {}; refusing to touch it",
                     e.id,
-                    stored.display(),
-                    dir.display()
+                    display_path(&stored),
+                    display_path(&dir)
                 ));
             }
         }
@@ -3900,17 +4221,17 @@ impl QuarantineStore {
             return Err("quarantine registry is full; refusing to move the file".into());
         }
         let md = std::fs::symlink_metadata(path)
-            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+            .map_err(|e| format!("cannot stat {}: {e}", display_path(&path)))?;
         if md.file_type().is_symlink() {
             return Err(format!(
                 "refusing to quarantine a symlink ({}); quarantine the target file directly if that is what you mean",
-                path.display()
+                display_path(&path)
             ));
         }
         if !md.is_file() {
             return Err(format!(
                 "refusing to quarantine {}: not a regular file",
-                path.display()
+                display_path(&path)
             ));
         }
         #[cfg(unix)]
@@ -3919,7 +4240,7 @@ impl QuarantineStore {
             if md.nlink() != 1 {
                 return Err(format!(
                     "refusing to quarantine {}: it has {} hard links, so moving one name would leave the same bytes reachable under the others",
-                    path.display(),
+                    display_path(&path),
                     md.nlink()
                 ));
             }
@@ -3928,12 +4249,12 @@ impl QuarantineStore {
         // relative path would restore into whatever cwd a later
         // process happens to have.
         let canonical_path = std::fs::canonicalize(path)
-            .map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
+            .map_err(|e| format!("cannot resolve {}: {e}", display_path(&path)))?;
         let path = canonical_path.as_path();
         if md.len() > MAX_HASH_FILE_BYTES {
             return Err(format!(
                 "{} is {} bytes, larger than the {} MiB quarantine limit; refusing to move a file that could never be verified or restored",
-                path.display(),
+                display_path(&path),
                 md.len(),
                 MAX_HASH_FILE_BYTES / (1024 * 1024)
             ));
@@ -3957,16 +4278,16 @@ impl QuarantineStore {
         }
         let mut source = opts
             .open(path)
-            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+            .map_err(|e| format!("cannot open {}: {e}", display_path(&path)))?;
         // fstat the opened handle: this inode is what will be
         // hashed, copied, and identity-checked after the move.
         let opened = source
             .metadata()
-            .map_err(|e| format!("cannot inspect opened {}: {e}", path.display()))?;
+            .map_err(|e| format!("cannot inspect opened {}: {e}", display_path(&path)))?;
         if !opened.is_file() {
             return Err(format!(
                 "refusing to quarantine {}: not a regular file",
-                path.display()
+                display_path(&path)
             ));
         }
         #[cfg(unix)]
@@ -3975,7 +4296,7 @@ impl QuarantineStore {
             if opened.nlink() != 1 {
                 return Err(format!(
                     "refusing to quarantine {}: the opened file has {} hard links, so moving one name would leave the same bytes reachable under the others",
-                    path.display(),
+                    display_path(&path),
                     opened.nlink()
                 ));
             }
@@ -3983,7 +4304,7 @@ impl QuarantineStore {
         if opened.len() > MAX_HASH_FILE_BYTES {
             return Err(format!(
                 "{} grew past the {} MiB quarantine limit; refusing to move it",
-                path.display(),
+                display_path(&path),
                 MAX_HASH_FILE_BYTES / (1024 * 1024)
             ));
         }
@@ -3998,7 +4319,7 @@ impl QuarantineStore {
         loop {
             let n = source
                 .read(&mut buf)
-                .map_err(|e| format!("read {}: {e}", path.display()))?;
+                .map_err(|e| format!("read {}: {e}", display_path(&path)))?;
             if n == 0 {
                 break;
             }
@@ -4006,7 +4327,7 @@ impl QuarantineStore {
             if size > MAX_HASH_FILE_BYTES {
                 return Err(format!(
                     "{} grew past the {} MiB quarantine limit while hashing; nothing moved",
-                    path.display(),
+                    display_path(&path),
                     MAX_HASH_FILE_BYTES / (1024 * 1024)
                 ));
             }
@@ -4079,7 +4400,7 @@ impl QuarantineStore {
             let _ = std::fs::remove_file(&stored);
             return Err(format!(
                 "{} changed during quarantine; nothing moved",
-                path.display()
+                display_path(&path)
             ));
         }
         // Same-device: rename over our own reserved placeholder.
@@ -4090,13 +4411,13 @@ impl QuarantineStore {
             let copy_result = (|| -> Result<(), String> {
                 source
                     .seek(SeekFrom::Start(0))
-                    .map_err(|e| format!("rewind {}: {e}", path.display()))?;
+                    .map_err(|e| format!("rewind {}: {e}", display_path(&path)))?;
                 let mut copy_hasher = foundation::crypto::Sha256::new();
                 let mut copied = 0u64;
                 loop {
                     let n = source
                         .read(&mut buf)
-                        .map_err(|e| format!("read {}: {e}", path.display()))?;
+                        .map_err(|e| format!("read {}: {e}", display_path(&path)))?;
                     if n == 0 {
                         break;
                     }
@@ -4133,7 +4454,7 @@ impl QuarantineStore {
                 let _ = std::fs::remove_file(&stored);
                 return Err(format!(
                     "{} changed during quarantine copy; original kept",
-                    path.display()
+                    display_path(&path)
                 ));
             }
             drop(source);
@@ -4145,7 +4466,7 @@ impl QuarantineStore {
                 let id = self.push_entry(&hash, Some(stored), reason);
                 return Err(format!(
                     "quarantined as entry {id} but could not remove the original {}: {e}",
-                    path.display()
+                    display_path(&path)
                 ));
             }
         } else {
@@ -4171,13 +4492,13 @@ impl QuarantineStore {
                     return Err(if rollback {
                         format!(
                             "{} changed during quarantine; the moved file was rolled back and nothing is held",
-                            path.display()
+                            display_path(&path)
                         )
                     } else {
                         format!(
                             "{} changed during quarantine and rollback was not possible; a different file is held at {} and no entry was recorded — investigate before deleting anything",
-                            path.display(),
-                            stored.display()
+                            display_path(&path),
+                            display_path(&stored)
                         )
                     });
                 }
@@ -4237,12 +4558,12 @@ impl QuarantineStore {
                 return Err(if rollback {
                     format!(
                         "{e}; the file was rolled back to {} and nothing is held",
-                        path.display()
+                        display_path(&path)
                     )
                 } else {
                     format!(
                         "{e}; rollback was not possible and the file is held at {} with no entry recorded — investigate before deleting anything",
-                        stored.display()
+                        display_path(&stored)
                     )
                 });
             }
@@ -4283,14 +4604,14 @@ impl QuarantineStore {
                 Ok(md) if md.file_type().is_symlink() || !md.is_file() => {
                     return Err(format!(
                         "quarantined file {} is not a regular file; refusing to restore",
-                        stored.display()
+                        display_path(&stored)
                     ));
                 }
                 Ok(_) => {}
                 Err(err) => {
                     return Err(format!(
                         "quarantined file {} is missing ({err}); entry stays held",
-                        stored.display()
+                        display_path(&stored)
                     ));
                 }
             }
@@ -4298,7 +4619,7 @@ impl QuarantineStore {
             if check.sha256 != self.entries[idx].sha256 || check.size != self.entries[idx].size {
                 return Err(format!(
                     "quarantined file {} no longer matches its recorded hash (recorded {}, now {}); refusing to restore, entry stays held",
-                    stored.display(),
+                    display_path(&stored),
                     short_hash(&self.entries[idx].sha256),
                     short_hash(&check.sha256)
                 ));
@@ -4318,7 +4639,7 @@ impl QuarantineStore {
             if std::fs::symlink_metadata(&original).is_ok() {
                 return Err(format!(
                     "{} already exists; not overwriting it",
-                    original.display()
+                    display_path(&original)
                 ));
             }
             // Parent chain: refuse any existing symlink
@@ -4338,13 +4659,13 @@ impl QuarantineStore {
                                     }
                                     return Err(format!(
                                         "restore destination parent {} is a symlink; refusing to restore through it",
-                                        prefix.display()
+                                        display_path(&prefix)
                                     ));
                                 }
                                 if !md.is_dir() {
                                     return Err(format!(
                                         "restore destination parent {} is not a directory",
-                                        prefix.display()
+                                        display_path(&prefix)
                                     ));
                                 }
                                 // A group/other-writable non-sticky
@@ -4360,7 +4681,7 @@ impl QuarantineStore {
                                     {
                                         return Err(format!(
                                             "restore destination parent {} is writable or owned by another user without sticky protection; refusing to restore into it",
-                                            prefix.display()
+                                            display_path(&prefix)
                                         ));
                                     }
                                 }
@@ -4377,25 +4698,28 @@ impl QuarantineStore {
                                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                                         let md =
                                             std::fs::symlink_metadata(&prefix).map_err(|e| {
-                                                format!("cannot stat {}: {e}", prefix.display())
+                                                format!(
+                                                    "cannot stat {}: {e}",
+                                                    display_path(&prefix)
+                                                )
                                             })?;
                                         if md.file_type().is_symlink() || !md.is_dir() {
                                             return Err(format!(
                                                 "restore destination parent {} is not a real directory",
-                                                prefix.display()
+                                                display_path(&prefix)
                                             ));
                                         }
                                     }
                                     Err(e) => {
                                         return Err(format!(
                                             "cannot create {}: {e}",
-                                            prefix.display()
+                                            display_path(&prefix)
                                         ));
                                     }
                                 }
                             }
                             Err(e) => {
-                                return Err(format!("cannot stat {}: {e}", prefix.display()));
+                                return Err(format!("cannot stat {}: {e}", display_path(&prefix)));
                             }
                         }
                     }
@@ -4416,7 +4740,7 @@ impl QuarantineStore {
                 if std::fs::symlink_metadata(&original).is_ok() {
                     return Err(format!(
                         "{} already exists; not overwriting it",
-                        original.display()
+                        display_path(&original)
                     ));
                 }
                 let mut src_opts = std::fs::OpenOptions::new();
@@ -4444,7 +4768,7 @@ impl QuarantineStore {
                     if src.metadata().map(|m| m.nlink()).unwrap_or(0) != 1 {
                         return Err(format!(
                             "quarantined file {} is hard-linked; refusing to restore",
-                            stored.display()
+                            display_path(&stored)
                         ));
                     }
                 }
@@ -4453,7 +4777,7 @@ impl QuarantineStore {
                     Ok(m) if m.is_file() => {
                         return Err(format!(
                             "quarantined file {} is {} bytes, not the recorded {}; refusing to restore",
-                            stored.display(),
+                            display_path(&stored),
                             m.len(),
                             self.entries[idx].size
                         ));
@@ -4461,7 +4785,7 @@ impl QuarantineStore {
                     _ => {
                         return Err(format!(
                             "quarantined file {} is not a regular file; refusing to restore",
-                            stored.display()
+                            display_path(&stored)
                         ));
                     }
                 }
@@ -4538,8 +4862,8 @@ impl QuarantineStore {
                     if !still_ours {
                         return Err(format!(
                             "restored verified bytes to {}, but {} changed during restore; not deleting it, entry stays held",
-                            original.display(),
-                            stored.display()
+                            display_path(&original),
+                            display_path(&stored)
                         ));
                     }
                 }
@@ -4551,8 +4875,14 @@ impl QuarantineStore {
                     format!("restored verified bytes but could not sync destination directory: {e}; entry stays held")
                 })?;
                 std::fs::remove_file(&stored).map_err(|err| format!("restore cleanup: {err}"))?;
+                // Past this point the restore has physically
+                // happened: record it in memory even if the
+                // directory sync fails, so the entry does not
+                // stay Held pointing at removed bytes.
+                self.entries[idx].stored_path = None;
+                self.entries[idx].state = QuarantineState::Restored;
                 sync_parent_dir(&stored).map_err(|e| {
-                    format!("restored verified bytes but could not sync quarantine directory: {e}")
+                    format!("restored verified bytes and marked the entry Restored, but could not sync quarantine directory: {e}; save state so the registry matches")
                 })?;
             }
         } else {
@@ -4601,18 +4931,23 @@ impl QuarantineStore {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     return Err(format!(
                         "quarantined file {} is missing; entry stays held for investigation",
-                        stored.display()
+                        display_path(&stored)
                     ));
                 }
-                Err(e) => return Err(format!("delete: cannot open {}: {e}", stored.display())),
+                Err(e) => {
+                    return Err(format!(
+                        "delete: cannot open {}: {e}",
+                        display_path(&stored)
+                    ))
+                }
             };
             let opened = file
                 .metadata()
-                .map_err(|e| format!("delete: cannot inspect {}: {e}", stored.display()))?;
+                .map_err(|e| format!("delete: cannot inspect {}: {e}", display_path(&stored)))?;
             if !opened.is_file() {
                 return Err(format!(
                     "quarantined file {} is not a regular file; refusing to delete through it",
-                    stored.display()
+                    display_path(&stored)
                 ));
             }
             #[cfg(unix)]
@@ -4621,7 +4956,7 @@ impl QuarantineStore {
                 if opened.nlink() != 1 {
                     return Err(format!(
                         "quarantined file {} is hard-linked; refusing to delete one name of shared bytes",
-                        stored.display()
+                        display_path(&stored)
                     ));
                 }
             }
@@ -4633,7 +4968,7 @@ impl QuarantineStore {
             if opened.len() != self.entries[idx].size || opened.len() > MAX_HASH_FILE_BYTES {
                 return Err(format!(
                     "quarantined file {} no longer matches its recorded size; refusing to delete, entry stays held",
-                    stored.display()
+                    display_path(&stored)
                 ));
             }
             let mut hasher = foundation::crypto::Sha256::new();
@@ -4642,7 +4977,7 @@ impl QuarantineStore {
             loop {
                 let n = file
                     .read(&mut buf)
-                    .map_err(|e| format!("delete: read {}: {e}", stored.display()))?;
+                    .map_err(|e| format!("delete: read {}: {e}", display_path(&stored)))?;
                 if n == 0 {
                     break;
                 }
@@ -4650,7 +4985,7 @@ impl QuarantineStore {
                 if seen > self.entries[idx].size {
                     return Err(format!(
                         "quarantined file {} grew past its recorded size; refusing to delete, entry stays held",
-                        stored.display()
+                        display_path(&stored)
                     ));
                 }
                 hasher.update(&buf[..n]);
@@ -4659,7 +4994,7 @@ impl QuarantineStore {
             {
                 return Err(format!(
                     "quarantined file {} no longer matches its recorded hash; refusing to delete, entry stays held for investigation",
-                    stored.display()
+                    display_path(&stored)
                 ));
             }
             drop(file);
@@ -4673,13 +5008,15 @@ impl QuarantineStore {
                 if !still {
                     return Err(format!(
                         "quarantined file {} changed during delete verification; not deleting it, entry stays held",
-                        stored.display()
+                        display_path(&stored)
                     ));
                 }
             }
             std::fs::remove_file(&stored).map_err(|err| format!("delete: {err}"))?;
+            self.entries[idx].stored_path = None;
+            self.entries[idx].state = QuarantineState::Deleted;
             sync_parent_dir(&stored).map_err(|e| {
-                format!("deleted held bytes but could not sync quarantine directory: {e}")
+                format!("deleted held bytes and marked the entry Deleted, but could not sync quarantine directory: {e}; save state so the registry matches")
             })?;
         } else {
             return Err(format!(
@@ -4776,6 +5113,10 @@ impl QuarantineStore {
                 Err(_) => report.unverifiable.push(e.id),
             }
         }
+        // One id, one count: duplicate-id and non-held-stored
+        // findings can name the same entry twice.
+        let mut seen = std::collections::HashSet::new();
+        report.tampered.retain(|id| seen.insert(*id));
         report
     }
 
@@ -4803,7 +5144,7 @@ impl QuarantineStore {
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default()),
-                esc(&redact_secrets(&e.reason)),
+                esc(&redact_secrets(&sanitize_display(&e.reason, 512))),
             ));
         }
         out
@@ -4811,6 +5152,9 @@ impl QuarantineStore {
     pub fn parse(text: &str) -> Result<Self, String> {
         if text.len() > 4 * 1024 * 1024 {
             return Err("quarantine registry is oversized".into());
+        }
+        if !text.ends_with('\n') || text.contains('\r') {
+            return Err("quarantine registry is not exact writer grammar (LF endings)".into());
         }
         // Hostile-registry bounds, independent of the caller's
         // file-size cap: entry count and per-field length.
@@ -4922,7 +5266,8 @@ impl QuarantineStore {
                     // would rewrite the recorded reason.
                     let reason =
                         unesc(f[7]).ok_or_else(|| format!("line {}: bad reason escape", i + 1))?;
-                    if reason != sanitize_display(&reason, 512) {
+                    if reason != sanitize_display(&reason, 512) || reason != redact_secrets(&reason)
+                    {
                         return Err(format!("line {}: reason is not writer-canonical", i + 1));
                     }
                     reason
@@ -5118,6 +5463,12 @@ impl PrivacySettings {
     /// exact writer grammar before this is called, so a reset
     /// here means in-memory misuse, not a load path.)
     pub fn apply_serialized(&mut self, text: &str) {
+        if text.len() > 64 * 1024 {
+            // Oversized input fails closed to defaults, like
+            // every other malformed privacy text.
+            *self = Self::new();
+            return;
+        }
         let defaults = Self::new();
         let mut parsed: Vec<(&str, bool)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -5533,6 +5884,10 @@ pub struct Confirmation {
     target: String,
     scope: AgentScope,
     expires_at_unix: i64,
+    /// Monotonic mint time: a wall-clock rollback must not
+    /// stretch the TTL, so consume also enforces elapsed
+    /// real time.
+    minted: std::time::Instant,
     nonce: u64,
     consumed: bool,
 }
@@ -5573,7 +5928,7 @@ impl Confirmation {
     /// or hostile presentation must not burn the legitimate
     /// confirmation); a match consumes it even if the caller
     /// then fails, so it can never be replayed.
-    pub fn consume(
+    pub(crate) fn consume(
         &mut self,
         actor: &str,
         action: &str,
@@ -5583,7 +5938,9 @@ impl Confirmation {
         if self.consumed {
             return Err("confirmation already used".into());
         }
-        if now_unix >= self.expires_at_unix {
+        if now_unix >= self.expires_at_unix
+            || self.minted.elapsed() > std::time::Duration::from_secs(CONFIRMATION_TTL_SECS as u64)
+        {
             self.consumed = true;
             return Err("confirmation expired; ask the user again".into());
         }
@@ -5617,7 +5974,7 @@ impl AgentPolicy {
         target: &str,
         audit: &mut AuditLog,
     ) -> Decision {
-        if audit.entries().len() >= MAX_AUDIT_ENTRIES {
+        if !audit.can_append() {
             // No audit capacity = no authorization. An unaudited
             // allow would break the core promise of this API.
             return Decision::Deny(
@@ -5652,7 +6009,7 @@ impl AgentPolicy {
         target: &str,
         audit: &mut AuditLog,
     ) -> (Decision, Option<Confirmation>) {
-        if audit.entries().len() >= MAX_AUDIT_ENTRIES {
+        if !audit.can_append() {
             return (
                 Decision::Deny("audit log is full; refusing to authorize unaudited actions".into()),
                 None,
@@ -5675,6 +6032,10 @@ impl AgentPolicy {
         // loosely.
         let triple_ok = sanitize_actor(actor) == actor
             && actor != "unknown-actor"
+            // A secret-shaped target would be retained raw in
+            // the token (and shown in the prompt) even though
+            // the audit chain redacts it: refuse to mint.
+            && redact_secrets(target) == target
             && !target.is_empty()
             && target.trim() == target
             && [actor, action_id, target].iter().all(|v| {
@@ -5703,6 +6064,7 @@ impl AgentPolicy {
                 target: target.to_string(),
                 scope: action.scope,
                 expires_at_unix: (now_unix() as i64).saturating_add(CONFIRMATION_TTL_SECS),
+                minted: std::time::Instant::now(),
                 nonce: CONFIRMATION_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 consumed: false,
             }),
@@ -5726,7 +6088,7 @@ impl AgentPolicy {
         target: &str,
         audit: &mut AuditLog,
     ) -> Decision {
-        if audit.entries().len() >= MAX_AUDIT_ENTRIES {
+        if !audit.can_append() {
             return Decision::Deny(
                 "audit log is full; refusing to authorize unaudited actions".into(),
             );
@@ -5769,11 +6131,27 @@ impl AgentPolicy {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Decision {
     Allow,
     NeedsConfirmation(String),
     Deny(String),
+}
+
+impl std::fmt::Debug for Decision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Decision::Allow => f.write_str("Allow"),
+            Decision::NeedsConfirmation(reason) => f
+                .debug_tuple("NeedsConfirmation")
+                .field(&cap_redacted(reason, 256))
+                .finish(),
+            Decision::Deny(reason) => f
+                .debug_tuple("Deny")
+                .field(&cap_redacted(reason, 256))
+                .finish(),
+        }
+    }
 }
 
 impl Decision {
@@ -5829,7 +6207,7 @@ pub const AGENT_ACTIONS: &[AgentAction] = &[
 
 // ------------------------------------------------------------------ audit log
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AuditEntry {
     pub seq: u64,
     pub unix: u64,
@@ -5840,6 +6218,21 @@ pub struct AuditEntry {
     pub detail: String,
     pub prev_hash: String,
     pub hash: String,
+}
+
+impl std::fmt::Debug for AuditEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("seq", &self.seq)
+            .field("unix", &self.unix)
+            .field("actor", &cap_redacted(&self.actor, 64))
+            .field("action", &cap_redacted(&self.action, 128))
+            .field("target", &cap_redacted(&self.target, 128))
+            .field("decision", &cap_redacted(&self.decision, 16))
+            .field("detail", &cap_redacted(&self.detail, 256))
+            .field("hash", &short_hash(&self.hash))
+            .finish_non_exhaustive()
+    }
 }
 
 fn audit_hash(
@@ -5871,11 +6264,44 @@ fn audit_hash(
 /// Append-only, hash-chained audit log: editing or deleting an old
 /// entry breaks every later hash, which [`AuditLog::verify`] catches.
 pub const MAX_AUDIT_ENTRIES: usize = 100_000;
+/// Serialized-size cap, matching the persisted load cap: a
+/// log that can no longer be saved must stop authorizing
+/// long before the entry-count cap, or every later save
+/// fails and decisions ride on an unpersistable chain.
+pub const MAX_AUDIT_SERIALIZED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_AUDIT_FIELD: usize = 1024;
+const AUDIT_HEADER: &str = "# crabby-security audit v2\n";
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone)]
 pub struct AuditLog {
     entries: Vec<AuditEntry>,
+    /// Exact `serialize().len()` for the entries as they
+    /// stand, maintained on append/parse so capacity checks
+    /// are O(1) instead of re-serializing the chain.
+    serialized_bytes: usize,
+}
+
+impl Default for AuditLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for AuditLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditLog")
+            .field("entries", &self.entries.len())
+            .field("serialized_bytes", &self.serialized_bytes)
+            .field(
+                "head",
+                &self
+                    .entries
+                    .last()
+                    .map(|e| short_hash(&e.hash))
+                    .unwrap_or_else(|| "genesis".into()),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 /// Redact secret-shaped substrings from audit text before it
@@ -5954,6 +6380,28 @@ fn redact_secrets(text: &str) -> String {
         "apikey=",
         "api-key=",
         "access_token=",
+        "client_secret=",
+        "client_secret:",
+        "client_secret\":",
+        "auth_token=",
+        "auth_token:",
+        "refresh_token=",
+        "refresh_token:",
+        "id_token=",
+        "session_id=",
+        "session=",
+        "cookie:",
+        "set-cookie:",
+        "x-api-key:",
+        "x-api-key=",
+        "private_key=",
+        "private_key:",
+        "private-key=",
+        "pwd=",
+        "password\":",
+        "token\":",
+        "secret\":",
+        "api_key\":",
     ];
     while i < text.len() {
         // URL userinfo `scheme://user:pass@host`: redact the
@@ -6161,22 +6609,49 @@ fn sanitize_actor(actor: &str) -> String {
     }
 }
 
+/// Exact serialized line length for one entry (tabs, escapes
+/// and the trailing LF included).
+fn audit_line_len(e: &AuditEntry) -> usize {
+    e.seq.to_string().len()
+        + e.unix.to_string().len()
+        + esc(&e.actor).len()
+        + esc(&e.action).len()
+        + esc(&e.target).len()
+        + e.decision.len()
+        + esc(&e.detail).len()
+        + e.prev_hash.len()
+        + e.hash.len()
+        + 9 // 8 tabs + LF
+}
+
 impl AuditLog {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
+            serialized_bytes: AUDIT_HEADER.len(),
         }
+    }
+    /// Exact serialized size of the log as it stands.
+    pub fn serialized_len(&self) -> usize {
+        self.serialized_bytes
+    }
+    /// Room for one more worst-case entry under both the
+    /// entry-count and serialized-size caps. Authorization
+    /// paths check this first: no audit capacity, no action.
+    pub fn can_append(&self) -> bool {
+        self.entries.len() < MAX_AUDIT_ENTRIES
+            && self.serialized_bytes.saturating_add(8192) <= MAX_AUDIT_SERIALIZED_BYTES
     }
     pub fn entries(&self) -> &[AuditEntry] {
         &self.entries
     }
-    /// Append one entry. At [`MAX_AUDIT_ENTRIES`] the log is
-    /// full: the entry is NOT appended (the log must never
-    /// grow past what `parse` accepts, or the next load would
-    /// refuse the whole chain) and the current head entry is
+    /// Append one entry. At [`MAX_AUDIT_ENTRIES`] or
+    /// [`MAX_AUDIT_SERIALIZED_BYTES`] the log is full: the
+    /// entry is NOT appended (the log must never grow past
+    /// what `parse` accepts, or the next load would refuse
+    /// the whole chain) and the current head entry is
     /// returned. Callers that must not act unaudited check
-    /// `entries().len() >= MAX_AUDIT_ENTRIES` first, as
-    /// `authorize` does. There is deliberately no rotation or
+    /// [`AuditLog::can_append`] first, as `authorize` does. There is deliberately no rotation or
     /// truncation here: silently dropping old entries would
     /// break the chain the log exists to provide; a full log
     /// is an operator-visible state, not a silent reset.
@@ -6188,7 +6663,9 @@ impl AuditLog {
         decision: &Decision,
         detail: impl Into<String>,
     ) -> &AuditEntry {
-        if self.entries.len() >= MAX_AUDIT_ENTRIES {
+        if self.entries.len() >= MAX_AUDIT_ENTRIES
+            || self.serialized_bytes >= MAX_AUDIT_SERIALIZED_BYTES
+        {
             return self.entries.last().expect("cap is nonzero");
         }
         let seq = self.entries.len() as u64 + 1;
@@ -6211,11 +6688,24 @@ impl AuditLog {
             }
             v[..end].to_string()
         }
+        // Clean control/format chars to spaces BEFORE
+        // redaction, or a format-split keyword evades the
+        // redactor and sanitize joins it into a live secret
+        // in the persisted chain.
+        fn clean(v: String) -> String {
+            // Invisible format chars are removed, not spaced:
+            // spacing would leave "pass word=" unredacted.
+            pre_cap(v)
+                .chars()
+                .filter(|c| !is_invisible_format_char(*c))
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect()
+        }
         let (actor, action, target, detail) = (
             sanitize_actor(&pre_cap(actor.into())),
-            sanitize_display(&redact_secrets(&pre_cap(action.into())), 128),
-            sanitize_display(&redact_secrets(&pre_cap(target.into())), 512),
-            sanitize_display(&redact_secrets(&pre_cap(detail.into())), MAX_AUDIT_FIELD),
+            sanitize_display(&redact_secrets(&clean(action.into())), 128),
+            sanitize_display(&redact_secrets(&clean(target.into())), 512),
+            sanitize_display(&redact_secrets(&clean(detail.into())), MAX_AUDIT_FIELD),
         );
         // An action that sanitizes to empty would mint an entry
         // parse() rejects as non-writer-canonical.
@@ -6233,7 +6723,7 @@ impl AuditLog {
         let hash = audit_hash(
             seq, unix, &actor, &action, &target, &decision, &detail, &prev_hash,
         );
-        self.entries.push(AuditEntry {
+        let entry = AuditEntry {
             seq,
             unix,
             actor,
@@ -6243,13 +6733,26 @@ impl AuditLog {
             detail,
             prev_hash,
             hash,
-        });
+        };
+        let line_len = audit_line_len(&entry);
+        if self.serialized_bytes.saturating_add(line_len) > MAX_AUDIT_SERIALIZED_BYTES {
+            // Full by bytes: do not append a chain the next
+            // load would refuse as oversized.
+            return self.entries.last().expect("header fits the cap");
+        }
+        self.serialized_bytes += line_len;
+        self.entries.push(entry);
         self.entries.last().unwrap()
     }
     /// Record a local (human, in-app) action; still chained.
     /// Subject to the same full-log behavior as [`AuditLog::append`].
-    pub fn append_local(&mut self, action: &str, target: &str, detail: &str) {
+    /// Returns whether the entry was recorded. `false` means
+    /// the log is full (count or bytes) and the action is
+    /// unaudited: callers must not proceed as if it were.
+    pub fn append_local(&mut self, action: &str, target: &str, detail: &str) -> bool {
+        let before = self.entries.len();
         self.append("user", action, target, &Decision::Allow, detail);
+        self.entries.len() > before
     }
     pub fn verify(&self) -> Result<(), String> {
         let mut prev = "genesis".to_string();
@@ -6285,7 +6788,7 @@ impl AuditLog {
         &self.entries[start..]
     }
     pub fn serialize(&self) -> String {
-        let mut out = String::from("# crabby-security audit v2\n");
+        let mut out = String::from(AUDIT_HEADER);
         for e in &self.entries {
             out.push_str(&format!(
                 "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -6303,8 +6806,11 @@ impl AuditLog {
         out
     }
     pub fn parse(text: &str) -> Result<Self, String> {
-        if text.len() > 16 * 1024 * 1024 {
+        if text.len() > MAX_AUDIT_SERIALIZED_BYTES {
             return Err("audit log is oversized".into());
+        }
+        if !text.ends_with('\n') || text.contains('\r') {
+            return Err("audit log is not exact writer grammar (LF endings)".into());
         }
         let mut log = Self::new();
         // Writer header required: an empty/headerless file is a
@@ -6400,6 +6906,8 @@ impl AuditLog {
             });
         }
         log.verify()?;
+        log.serialized_bytes =
+            AUDIT_HEADER.len() + log.entries.iter().map(audit_line_len).sum::<usize>();
         Ok(log)
     }
 }
@@ -6470,7 +6978,18 @@ fn cap_field(s: &str, max_chars: usize) -> String {
 /// lines, and a secret must not ride the API payload just
 /// because it was not an audit field.
 fn cap_redacted(s: &str, max_chars: usize) -> String {
-    cap_field(&redact_secrets(s), max_chars)
+    // Bound the work before redaction (redact_secrets copies
+    // proportional to input), and clean control/format
+    // characters to spaces first: otherwise a format-split
+    // keyword (`pass<ZWSP>word=…`) evades the redactor and a
+    // later sanitize joins it back into a live secret.
+    let bounded: String = s
+        .chars()
+        .take(8192)
+        .filter(|c| !is_invisible_format_char(*c))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cap_field(&redact_secrets(&bounded), max_chars)
 }
 
 /// `security.status` payload.
@@ -6499,7 +7018,7 @@ pub fn api_status(report: &ProtectionReport, policy: &AgentPolicy, engine: &Scan
         js(score.grade()),
         js(&score.summary()),
         cats,
-        js(&engine.label()),
+        js(&cap_redacted(&engine.label(), 128)),
         policy.granted_count(),
     )
 }
@@ -6566,10 +7085,9 @@ pub fn api_health(report: &ProtectionReport) -> String {
 /// Count- and field-capped like `api_list_checks`.
 pub fn api_recommendations(report: &ProtectionReport) -> String {
     const MAX_RECOMMENDATIONS: usize = 128;
-    let recs = report.recommendations();
+    let (recs, total) = recommendations_limited(&report.checks, MAX_RECOMMENDATIONS);
     let items: Vec<String> = recs
         .iter()
-        .take(MAX_RECOMMENDATIONS)
         .map(|r| {
             format!(
                 "{{\"priority\":{},\"category\":{},\"title\":{},\"action\":{}}}",
@@ -6583,8 +7101,8 @@ pub fn api_recommendations(report: &ProtectionReport) -> String {
     format!(
         "{{\"recommendations\":[{}],\"total\":{},\"truncated\":{}}}",
         items.join(","),
-        recs.len(),
-        recs.len() > MAX_RECOMMENDATIONS
+        total,
+        total > MAX_RECOMMENDATIONS
     )
 }
 
@@ -6601,7 +7119,7 @@ pub fn api_list_actions(policy: &AgentPolicy, agent_api_enabled: bool) -> String
                 a.scope.is_write(),
                 a.scope.requires_confirmation(),
                 js(d.label()),
-                js(d.reason()),
+                js(&cap_redacted(d.reason(), 256)),
                 js(a.description),
             )
         })
@@ -6622,8 +7140,10 @@ pub fn api_audit_tail(log: &AuditLog, n: usize) -> String {
         .map(|e| {
             format!(
                 "{{\"seq\":{},\"unix\":{},\"actor\":{},\"action\":{},\"target\":{},\"decision\":{},\"detail\":{},\"hash\":{}}}",
-                e.seq, e.unix, js(&e.actor), js(&e.action), js(&e.target),
-                js(&e.decision), js(&e.detail), js(&short_hash(&e.hash)),
+                e.seq, e.unix, js(&cap_redacted(&e.actor, 64)),
+                js(&cap_redacted(&e.action, 128)), js(&cap_redacted(&e.target, 512)),
+                js(&cap_redacted(&e.decision, 16)), js(&cap_redacted(&e.detail, 512)),
+                js(&short_hash(&e.hash)),
             )
         })
         .collect();
@@ -6668,11 +7188,23 @@ pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
 /// Collect argv as UTF-8 strings. `std::env::args()` panics on a
 /// non-UTF8 argument; a usage error is the honest refusal.
 pub fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
-    args.map(|a| {
-        a.into_string()
-            .map_err(|_| "argument is not valid UTF-8".to_string())
-    })
-    .collect()
+    // Bounded count and per-argument size, matching parse_args:
+    // an unbounded iterator must not balloon memory before the
+    // parser ever sees a flag.
+    let mut out = Vec::new();
+    for a in args {
+        if out.len() >= 1024 {
+            return Err("too many arguments".into());
+        }
+        let a = a
+            .into_string()
+            .map_err(|_| "argument is not valid UTF-8".to_string())?;
+        if a.len() > 8192 {
+            return Err("argument is oversized".into());
+        }
+        out.push(a);
+    }
+    Ok(out)
 }
 
 /// Refuse a render destination written through a symlink or
@@ -6688,7 +7220,7 @@ pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(format!(
                 "refusing symlinked/non-regular render destination {}",
-                path.display()
+                display_path(&path)
             ));
         }
         #[cfg(unix)]
@@ -6697,7 +7229,7 @@ pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
             if meta.nlink() > 1 {
                 return Err(format!(
                     "refusing hardlinked render destination {} ({} links); writing it would alias another name",
-                    path.display(),
+                    display_path(&path),
                     meta.nlink()
                 ));
             }
@@ -6714,13 +7246,13 @@ pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
                         }
                         return Err(format!(
                             "refusing symlinked render parent {}",
-                            prefix.display()
+                            display_path(&prefix)
                         ));
                     }
                     if !meta.is_dir() {
                         return Err(format!(
                             "render parent is not a directory: {}",
-                            prefix.display()
+                            display_path(&prefix)
                         ));
                     }
                 }
@@ -6756,13 +7288,13 @@ pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
                             Err(e) => {
                                 return Err(format!(
                                     "create render parent {}: {e}",
-                                    prefix.display()
+                                    display_path(&prefix)
                                 ));
                             }
                         }
                     }
                     Err(e) => {
-                        return Err(format!("stat render parent {}: {e}", prefix.display()));
+                        return Err(format!("stat render parent {}: {e}", display_path(&prefix)));
                     }
                 }
             }
@@ -6824,14 +7356,14 @@ pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
         if mode & 0o077 != 0 {
             return Err(format!(
                 "render destination {} landed with mode {mode:o}, not owner-only",
-                dest.display()
+                display_path(&dest)
             ));
         }
     }
     sync_parent_dir(dest).map_err(|e| {
         format!(
             "committed render {} but parent directory sync failed: {e}",
-            dest.display()
+            display_path(&dest)
         )
     })
 }
@@ -7176,7 +7708,7 @@ mod chunk3_args_tests {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Args {
     pub theme: Option<ThemeChoice>,
     pub render: Option<String>,
@@ -7193,6 +7725,27 @@ pub struct Args {
     /// entry (master password, then code, on stdin).
     pub totp_verify: Option<u64>,
     pub help: bool,
+}
+
+impl std::fmt::Debug for Args {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Path-valued fields can carry secret-shaped file
+        // names; Debug shows presence and a redacted cap only.
+        let path = |v: &Option<String>| v.as_deref().map(|s| cap_redacted(s, 64));
+        f.debug_struct("Args")
+            .field("theme", &self.theme)
+            .field("render", &path(&self.render))
+            .field("page", &path(&self.page))
+            .field("once", &self.once)
+            .field("json", &self.json)
+            .field("hash", &path(&self.hash))
+            .field("locale", &path(&self.locale))
+            .field("scan", &path(&self.scan))
+            .field("totp_enroll", &self.totp_enroll.is_some())
+            .field("totp_verify", &self.totp_verify.is_some())
+            .field("help", &self.help)
+            .finish()
+    }
 }
 
 pub const HELP: &str = "\
@@ -8238,7 +8791,7 @@ mod tests {
         assert!(status.contains("\"grade\":\"Incomplete\""));
         let checks = api_list_checks(&report);
         assert!(checks.contains("\\\"x\\\""));
-        assert!(checks.contains("line\\nbreak"));
+        assert!(checks.contains("line break"));
         let actions = api_list_actions(&policy, false);
         assert!(actions.contains("\"agent_api_enabled\":false"));
         assert!(actions.contains("\"decision\":\"deny\""));
@@ -9722,7 +10275,7 @@ mod security3_tests {
         // Stored file present but over the hash cap: unverifiable,
         // not missing.
         let hash = "cd".repeat(32);
-        let stored = qdir.join(format!("{hash}-1.quarantined"));
+        let stored = qdir.join(format!("{hash}-1-1.quarantined"));
         let file = std::fs::File::create(&stored).unwrap();
         file.set_len(MAX_HASH_FILE_BYTES + 1).unwrap();
         drop(file);
@@ -10129,5 +10682,169 @@ mod security7_tests {
             assert!(validate_snapshot_dir(&dir).is_ok());
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+}
+
+#[cfg(test)]
+mod security_depth_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn format_split_secret_never_reaches_audit_or_api() {
+        let mut log = AuditLog::new();
+        log.append(
+            "agent-1",
+            "act",
+            "tgt",
+            &Decision::Allow,
+            "pass\u{200b}word=hunter2 and client_secret=hunter3 Cookie: session=hunter4",
+        );
+        let e = &log.entries()[0];
+        for secret in ["hunter2", "hunter3", "hunter4"] {
+            assert!(!e.detail.contains(secret), "{}", e.detail);
+        }
+        assert!(AuditLog::parse(&log.serialize()).is_ok());
+        let report = ProtectionReport::from_checks(vec![Check::new(
+            "x",
+            Category::Account,
+            "t",
+            Status::Attention,
+            "pass\u{200b}word=hunter2",
+            "evidence",
+            None,
+        )]);
+        assert!(!api_list_checks(&report).contains("hunter2"));
+        assert!(!format!("{:?}", report.checks[0]).contains("hunter2"));
+        assert!(!format!("{report:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn check_fields_capped_and_score_coherence_enforced() {
+        let check = Check::new(
+            "x",
+            Category::Account,
+            "t".repeat(5000),
+            Status::Attention,
+            format!("detail\u{202e}{}", "d".repeat(5000)),
+            "e".repeat(5000),
+            Some("   ".into()),
+        );
+        assert!(check.title.chars().count() <= 128);
+        assert!(check.detail.chars().count() <= 2048);
+        assert!(!check.detail.contains('\u{202e}'));
+        assert!(check.evidence.chars().count() <= 256);
+        assert!(check.recommendation.is_none());
+        let forged = Score {
+            value: 100,
+            protected: 9,
+            attention: 0,
+            at_risk: 0,
+            unverified: 0,
+            total: 9,
+            missing_categories: 0,
+        };
+        // Coherent counts can still grade; incoherent cannot.
+        assert_eq!(forged.grade(), "Strong");
+        let incoherent = Score { total: 1, ..forged };
+        assert_eq!(incoherent.grade(), "Incomplete");
+        assert!(!incoherent.healthy());
+        assert!(incoherent.summary().contains("inconsistent"));
+    }
+
+    #[test]
+    fn confirmation_refuses_secret_target_and_debug_redacts() {
+        let mut policy = AgentPolicy::new();
+        policy.set_granted(AgentScope::RunScan, true).unwrap();
+        let mut audit = AuditLog::new();
+        let (decision, token) = policy.request_confirmation(
+            "security.scan.file",
+            true,
+            "agent-1",
+            "/tmp/x?token=hunter2",
+            &mut audit,
+        );
+        assert!(matches!(decision, Decision::Deny(_)));
+        assert!(token.is_none());
+        assert!(!audit.entries()[0].target.contains("hunter2"));
+        let args = Args {
+            scan: Some("/tmp/password=hunter2".into()),
+            ..Args::default()
+        };
+        assert!(!format!("{args:?}").contains("hunter2"));
+        let entry = AuditEntry {
+            seq: 1,
+            unix: 1,
+            actor: "user".into(),
+            action: "act".into(),
+            target: "password=hunter2".into(),
+            decision: "allow".into(),
+            detail: "token=hunter2".into(),
+            prev_hash: "genesis".into(),
+            hash: "a".repeat(64),
+        };
+        assert!(!format!("{entry:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn audit_serialized_len_exact_and_append_local_reports_full() {
+        let mut log = AuditLog::new();
+        assert!(log.append_local("act", "tgt", "detail with \\ backslash"));
+        assert_eq!(log.serialized_len(), log.serialize().len());
+        assert!(log.can_append());
+        let parsed = AuditLog::parse(&log.serialize()).unwrap();
+        assert_eq!(parsed.serialized_len(), log.serialized_len());
+        // Missing final LF / CRLF is not writer grammar.
+        assert!(AuditLog::parse(log.serialize().trim_end()).is_err());
+        assert!(AuditLog::parse(&log.serialize().replace('\n', "\r\n")).is_err());
+    }
+
+    #[test]
+    fn fake_scan_engine_and_oversized_inputs_refused() {
+        // /bin/true labelled as ClamAV must not mint a verdict.
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "crabby-security-fake-engine-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("sample.bin");
+            std::fs::write(&file, b"payload").unwrap();
+            let engine = ScanEngine::ClamAv {
+                path: PathBuf::from("/bin/true"),
+                version: "ClamAV 1.0".into(),
+            };
+            let result = scan_file(&file, &engine).unwrap();
+            assert!(matches!(result.verdict, ScanVerdict::Error { .. }));
+            assert!(!format!("{engine:?}").contains("hunter2"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(utf8_args((0..2000).map(|_| std::ffi::OsString::from("--once"))).is_err());
+        let mut privacy = PrivacySettings::new();
+        privacy.set("agent-api", true).unwrap();
+        privacy.apply_serialized(&"x".repeat(64 * 1024 + 1));
+        assert!(!privacy.get("agent-api").unwrap().enabled);
+        // Bounded sanitize: format-char flood stays capped.
+        let flooded = format!("{}hello", "\u{200b}".repeat(100_000));
+        assert!(sanitize_display(&flooded, 64).chars().count() <= 64);
+    }
+
+    #[test]
+    fn quarantine_reason_and_stored_name_canonical() {
+        let hash = "a".repeat(64);
+        assert!(stored_name_ok(
+            &hash,
+            Path::new(&format!("/q/{hash}-123-4.quarantined"))
+        ));
+        assert!(!stored_name_ok(
+            &hash,
+            Path::new(&format!("/q/{hash}-anything.quarantined"))
+        ));
+        let text = format!(
+            "# crabby-security quarantine v1\n1\tHeld\t100\t3\t{hash}\t/tmp/a\t/tmp/q/{hash}.quarantined\tpassword=hunter2\n"
+        );
+        assert!(QuarantineStore::parse(&text).is_err());
+        assert!(QuarantineStore::parse(text.trim_end()).is_err());
     }
 }

@@ -229,14 +229,21 @@ impl Text {
         if self.width(s, size) <= max {
             return s.into();
         }
+        // Incremental widths (Font::measure is additive per
+        // char, no kerning) and a hard scan cap: the old
+        // clone-and-remeasure loop was quadratic in hostile
+        // text length and copied secrets once per character.
+        let ellipsis = self.width("…", size);
         let mut out = String::new();
-        for ch in s.chars() {
-            let mut trial = out.clone();
-            trial.push(ch);
-            if self.width(&trial, size) + self.width("…", size) > max {
+        let mut acc = 0.0f32;
+        let mut buf = [0u8; 4];
+        for ch in s.chars().take(8192) {
+            let w = self.width(ch.encode_utf8(&mut buf), size);
+            if acc + w + ellipsis > max {
                 break;
             }
-            out = trial;
+            acc += w;
+            out.push(ch);
         }
         out.push('…');
         out
@@ -245,7 +252,26 @@ impl Text {
     fn wrap(&self, s: &str, size: f32, max_w: f32, max_lines: usize) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
         let mut cur = String::new();
+        // Bound total work per draw: hostile error/evidence
+        // text must not make wrap scan megabytes per frame.
+        // Overflow is marked with the truncation ellipsis.
+        let mut budget = 8192usize;
+        let mut input_truncated = false;
         for word in s.split_whitespace() {
+            if budget == 0 {
+                input_truncated = true;
+                break;
+            }
+            let capped: String;
+            let word = if word.len() > budget {
+                capped = word.chars().take(budget).collect();
+                input_truncated = true;
+                budget = 0;
+                &capped
+            } else {
+                budget -= word.len();
+                word
+            };
             let trial = if cur.is_empty() {
                 word.to_string()
             } else {
@@ -263,7 +289,7 @@ impl Text {
                 }
             }
         }
-        let mut truncated = false;
+        let mut truncated = input_truncated;
         if lines.len() < max_lines && !cur.is_empty() {
             lines.push(cur);
         } else if !cur.is_empty() {
@@ -569,6 +595,10 @@ impl App {
     /// behind/above the dialog.
     fn open_dialog(&mut self, dialog: Dialog) {
         self.clear_generated_password();
+        // A modal obscures the quarantine arm warning in the
+        // status line; the arm must not survive behind it and
+        // become a one-click surprise after it closes.
+        self.quarantine_arm = None;
         self.dialog = Some(dialog);
     }
     /// Switch pages: leaving the vault page wipes the generated
@@ -702,6 +732,9 @@ impl App {
         }
     }
     fn refresh(&mut self) {
+        // Refresh replaces the status line; a generated
+        // password must not linger on screen past it.
+        self.clear_generated_password();
         // Refresh always disarms quarantine: the armed
         // path/hash warning in the status line is about to be
         // overwritten, and a live arm without its warning is a
@@ -1296,12 +1329,38 @@ impl App {
         self.dialog = None;
         self.vault_header = read_vault_header(self.state_dir.as_deref());
     }
+    /// Expire a stale grant confirmation or quarantine arm
+    /// even if the window sits untouched, so neither warning
+    /// outlives its 120-second window. Returns whether
+    /// anything changed; the event loop swallows the event
+    /// that arrived on the expiry wake so it cannot land on
+    /// the page behind a just-closed dialog.
+    fn stale_confirm_tick_at(&mut self, now: u64) -> bool {
+        if let Some(Dialog::ConfirmGrant(scope, expires_at, issued_at)) = &self.dialog {
+            if grant_confirmation_expired(*issued_at, *expires_at, now) {
+                let scope = *scope;
+                self.dialog = None;
+                self.status = format!(
+                    "Grant confirmation for {} expired after 120 seconds; nothing was granted. Click the scope again to retry.",
+                    scope.id()
+                );
+                return true;
+            }
+        }
+        if let Some((_, _, _, expiry, _)) = &self.quarantine_arm {
+            if now >= *expiry {
+                self.quarantine_arm = None;
+                self.status =
+                    "Quarantine confirmation expired after 120 seconds; nothing was moved. Check the file again to retry."
+                        .into();
+                return true;
+            }
+        }
+        false
+    }
     fn confirm_dialog(&mut self) {
-        if let Some(Dialog::ConfirmGrant(scope, expires_at, issued_at)) = self.dialog.take() {
-            // Future issued stamp = clock rolled back after the
-            // dialog was presented; the 120s window must not
-            // stretch by the rollback amount.
-            if now_unix() < issued_at || now_unix() >= expires_at {
+        if let Some((scope, expires_at, issued_at)) = take_grant_confirmation(&mut self.dialog) {
+            if grant_confirmation_expired(issued_at, expires_at, now_unix()) {
                 self.status = format!(
                     "Grant confirmation for {} expired after 120 seconds; nothing was granted. Click the scope again to retry.",
                     scope.id()
@@ -1328,10 +1387,52 @@ impl App {
                 }
                 Err(e) => self.status = e,
             }
-        } else {
-            self.dialog = None;
         }
     }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // Closing the window must not leave the generated
+        // password (or a status line naming a quarantine
+        // target) in freed heap memory.
+        self.clear_generated_password();
+        wipe_string(&mut self.status);
+        wipe_string(&mut self.last_announced);
+    }
+}
+
+/// A grant confirmation is live only inside
+/// `[issued_at, expires_at)`: a future issued stamp means
+/// the clock rolled back after presentation, and the window
+/// must not stretch by the rollback amount.
+fn grant_confirmation_expired(issued_at: u64, expires_at: u64, now: u64) -> bool {
+    now < issued_at || now >= expires_at
+}
+
+/// Take a pending grant confirmation out of the dialog slot.
+/// An Info dialog is dismissed (its "Got it" button); a
+/// TOTP/vault form is put back untouched — confirming must
+/// never silently drop a form (closing an unlocked vault
+/// without its audited lock, or wiping typed secrets).
+fn take_grant_confirmation(dialog: &mut Option<Dialog>) -> Option<(AgentScope, u64, u64)> {
+    match dialog.take() {
+        Some(Dialog::ConfirmGrant(scope, expires_at, issued_at)) => {
+            Some((scope, expires_at, issued_at))
+        }
+        Some(Dialog::Info { .. }) => None,
+        other => {
+            *dialog = other;
+            None
+        }
+    }
+}
+
+/// Only a grant confirmation has a Cancel button; an Info
+/// dialog draws just "Got it", so its cancel slot must not
+/// be a live (invisible) hit target.
+fn dialog_has_cancel(dialog: &Option<Dialog>) -> bool {
+    matches!(dialog, Some(Dialog::ConfirmGrant(_, _, _)))
 }
 
 /// Display text for a TOTP form outcome. Detail text stays
@@ -1914,40 +2015,57 @@ fn register_a11y(app: &mut App, w: f32, h: f32) {
                 let selected = form.selected_id();
                 let (reveal, edit, delete) = vault_action_rects(d);
                 let revealed = selected.is_some_and(|id| form.is_revealed(id, now));
+                // Labels name the target entry id (never its
+                // title/secret) so an assistive activation
+                // cannot be a wrong-target confirm.
+                let target = selected
+                    .map(|id| format!(" entry {id}"))
+                    .unwrap_or_default();
                 app.hits.push_semantic(
                     reveal,
                     "vault:reveal",
-                    HitMeta::button(tr(
-                        app.locale,
-                        if revealed {
-                            "vault.hide"
-                        } else {
-                            "vault.reveal"
-                        },
+                    HitMeta::button(format!(
+                        "{}{target}",
+                        tr(
+                            app.locale,
+                            if revealed {
+                                "vault.hide"
+                            } else {
+                                "vault.reveal"
+                            },
+                        )
                     ))
                     .disabled(selected.is_none()),
                 );
                 app.hits.push_semantic(
                     edit,
                     "vault:edit",
-                    HitMeta::button(tr(app.locale, "vault.edit")).disabled(selected.is_none()),
+                    HitMeta::button(format!("{}{target}", tr(app.locale, "vault.edit")))
+                        .disabled(selected.is_none()),
                 );
                 app.hits.push_semantic(
                     delete,
                     "vault:delete",
-                    HitMeta::button(tr(app.locale, "vault.delete")).disabled(selected.is_none()),
+                    HitMeta::button(format!("{}{target}", tr(app.locale, "vault.delete")))
+                        .disabled(selected.is_none()),
                 );
-                if form.pending_delete_id().is_some() {
+                if let Some(id) = form.pending_delete_id() {
                     let (keep, confirm_delete) = vault_delete_confirm_rects(d);
                     app.hits.push_semantic(
                         keep,
                         "vault:delete-keep",
-                        HitMeta::button(tr(app.locale, "vault.keep_entry")),
+                        HitMeta::button(format!(
+                            "{} entry {id}",
+                            tr(app.locale, "vault.keep_entry")
+                        )),
                     );
                     app.hits.push_semantic(
                         confirm_delete,
                         "vault:delete-confirm",
-                        HitMeta::button(tr(app.locale, "vault.delete_entry")),
+                        HitMeta::button(format!(
+                            "{} entry {id}",
+                            tr(app.locale, "vault.delete_entry")
+                        )),
                     );
                 }
                 app.hits.push_semantic(
@@ -1994,10 +2112,26 @@ fn register_a11y(app: &mut App, w: f32, h: f32) {
             return;
         }
         let (cancel, confirm) = dialog_buttons(w, h);
-        app.hits
-            .push_semantic(cancel, "dialog:cancel", HitMeta::button("Cancel"));
-        app.hits
-            .push_semantic(confirm, "dialog:confirm", HitMeta::button("Confirm"));
+        match &app.dialog {
+            Some(Dialog::ConfirmGrant(scope, _, _)) => {
+                app.hits.push_semantic(
+                    cancel,
+                    "dialog:cancel",
+                    HitMeta::button(format!("Cancel grant of {}", scope.label())),
+                );
+                app.hits.push_semantic(
+                    confirm,
+                    "dialog:confirm",
+                    HitMeta::button(format!("Grant {}", scope.label())),
+                );
+            }
+            // Info draws only "Got it": registering a Cancel
+            // hit would create an invisible control.
+            _ => {
+                app.hits
+                    .push_semantic(confirm, "dialog:confirm", HitMeta::button("Got it"));
+            }
+        }
         app.a11y.sync_hits(&app.hits);
         return;
     }
@@ -2280,7 +2414,11 @@ fn draw_clipped(
     p.rounded_rect(foot, radius_token(12.0), pal.teal_soft);
     text.draw(
         &mut p,
-        &text.fit(&app.report.hostname, type_token(12.5), 188.0),
+        &text.fit(
+            &sanitize_display(&app.report.hostname, 256),
+            type_token(12.5),
+            188.0,
+        ),
         28.0,
         foot.y() + 20.0,
         type_token(12.5),
@@ -2289,7 +2427,11 @@ fn draw_clipped(
     text.draw(
         &mut p,
         &text.fit(
-            &format!("{} · {}", app.report.os, tr(app.locale, "read_only_probes")),
+            &format!(
+                "{} · {}",
+                sanitize_display(&app.report.os, 128),
+                tr(app.locale, "read_only_probes")
+            ),
             type_token(11.5),
             188.0,
         ),
@@ -2636,7 +2778,7 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 &format!(
                     "{}: {}",
                     category_label(app.locale, rec.category),
-                    rec.action
+                    sanitize_display(&rec.action, 512)
                 ),
                 type_token(12.5),
                 268.0,
@@ -2693,15 +2835,17 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         } else {
             (type_token(15.0), type_token(12.5), -6.0, 14.0)
         };
+        let detail_w = list.width() - 76.0 - 190.0;
         text.draw(
             p,
-            &sanitize_display(&check.title, 256),
+            // Fitted as well as sanitized: an overlong title
+            // must not paint over the status pill.
+            &text.fit(&sanitize_display(&check.title, 256), title_size, detail_w),
             tx,
             cy + title_dy,
             title_size,
             t.text,
         );
-        let detail_w = list.width() - 76.0 - 190.0;
         text.draw(
             p,
             &text.fit(
@@ -2777,7 +2921,13 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     text.draw(
         p,
-        &app.engine.label(),
+        // Version text comes from the engine binary's own
+        // output: sanitize and fit like other probe text.
+        &text.fit(
+            &sanitize_display(&app.engine.label(), 256),
+            type_token(19.0),
+            engine_card.width() - 120.0,
+        ),
         engine_card.x() + 84.0,
         engine_card.y() + 44.0,
         type_token(19.0),
@@ -3650,7 +3800,12 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         }
     };
     for (i, line) in text
-        .wrap(&body, type_token(13.0), card.width() - 96.0, 3)
+        .wrap(
+            &sanitize_display(&body, 2048),
+            type_token(13.0),
+            card.width() - 96.0,
+            3,
+        )
         .iter()
         .enumerate()
     {
@@ -3891,18 +4046,23 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     p.border(field, radius_token(10.0), stroke::HAIRLINE, t.border);
     match &app.generated_password {
         Some(password) => {
+            // The fitted copy is wiped after drawing so a
+            // second plaintext copy does not linger in freed
+            // heap memory every frame.
+            let mut shown = text.fit(
+                password,
+                type_token(19.0),
+                field.width() - space_token(32.0),
+            );
             text.draw(
                 p,
-                &text.fit(
-                    password,
-                    type_token(19.0),
-                    field.width() - space_token(32.0),
-                ),
+                &shown,
                 field.x() + space_token(16.0),
                 field.center().y + 7.0,
                 type_token(19.0),
                 t.text,
             );
+            wipe_string(&mut shown);
         }
         None => {
             text.draw(
@@ -4059,7 +4219,11 @@ fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         };
         text.draw(
             p,
-            &text.fit(&shown, type_token(15.0), rect.width() - space_token(32.0)),
+            &text.fit(
+                &sanitize_display(&shown, 256),
+                type_token(15.0),
+                rect.width() - space_token(32.0),
+            ),
             rect.x() + space_token(16.0),
             rect.center().y + 5.5,
             type_token(15.0),
@@ -4230,14 +4394,14 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     format!(
                         "#{} \u{b7} {} \u{b7} {}",
                         entry.id,
-                        entry.kind,
+                        sanitize_display(&entry.kind, 64),
                         sanitize_display(&entry.title, 256)
                     )
                 } else {
                     format!(
                         "#{} \u{b7} {} \u{b7} {} \u{b7} {}",
                         entry.id,
-                        entry.kind,
+                        sanitize_display(&entry.kind, 64),
                         sanitize_display(&entry.title, 256),
                         sanitize_display(&entry.username, 256)
                     )
@@ -4254,14 +4418,19 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 // drawn only inside its 15-second window and
                 // fitted to the row (a longer secret is
                 // ellipsized here, never exported to read it).
-                let (secret_shown, secret_color) = match form
+                let (mut secret_shown, secret_color) = match form
                     .revealed_secret(now)
                     .filter(|_| form.is_revealed(entry.id, now))
                 {
-                    Some(secret) => (
-                        text.fit(&sanitize_display(secret, 256), type_token(13.0), 170.0),
-                        t.text,
-                    ),
+                    Some(secret) => {
+                        // Both plaintext copies (sanitized and
+                        // fitted) are wiped, not left in freed
+                        // heap memory after the frame.
+                        let mut clean = sanitize_display(secret, 256);
+                        let shown = text.fit(&clean, type_token(13.0), 170.0);
+                        wipe_string(&mut clean);
+                        (shown, t.text)
+                    }
                     None => ("********".to_string(), t.text_faint),
                 };
                 text.draw(
@@ -4272,6 +4441,7 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     type_token(13.0),
                     secret_color,
                 );
+                wipe_string(&mut secret_shown);
             }
         }
         let hint = if let Some(id) = form.editing_id() {
@@ -4380,7 +4550,11 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         };
         text.draw(
             p,
-            &text.fit(&shown, type_token(15.0), rect.width() - space_token(32.0)),
+            &text.fit(
+                &sanitize_display(&shown, 256),
+                type_token(15.0),
+                rect.width() - space_token(32.0),
+            ),
             rect.x() + space_token(16.0),
             rect.center().y + 5.5,
             type_token(15.0),
@@ -4555,14 +4729,23 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
     text.draw(
         p,
-        &text.fit(&title, type_token(19.0), d.width() - 110.0),
+        &text.fit(
+            &sanitize_display(&title, 256),
+            type_token(19.0),
+            d.width() - 110.0,
+        ),
         d.x() + 76.0,
         d.y() + 51.0,
         type_token(19.0),
         t.text,
     );
     for (i, line) in text
-        .wrap(&body, type_token(14.0), d.width() - space_token(56.0), 7)
+        .wrap(
+            &sanitize_display(&body, 2048),
+            type_token(14.0),
+            d.width() - space_token(56.0),
+            7,
+        )
         .iter()
         .enumerate()
     {
@@ -4690,7 +4873,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         let (cancel, confirm) = dialog_buttons(w, h);
         if confirm.contains(pt) {
             app.confirm_dialog();
-        } else if cancel.contains(pt) || !dialog_rect(w, h).contains(pt) {
+        } else if (dialog_has_cancel(&app.dialog) && cancel.contains(pt))
+            || !dialog_rect(w, h).contains(pt)
+        {
             app.dialog = None;
         }
         return;
@@ -4944,7 +5129,15 @@ fn print_json() -> i32 {
 }
 
 fn parse_render_size(v: &str) -> Option<(u32, u32)> {
+    // Strict WxH digits only (no sign, spaces, or padding
+    // tricks), length-capped before parsing.
+    if v.len() > 32 || !v.bytes().all(|b| b.is_ascii_digit() || b == b'x') {
+        return None;
+    }
     let (a, b) = v.split_once('x')?;
+    if a.is_empty() || b.is_empty() || b.contains('x') {
+        return None;
+    }
     let w: u32 = a.parse().ok()?;
     let h: u32 = b.parse().ok()?;
     if (1000..=3840).contains(&w) && (720..=2160).contains(&h) {
@@ -4954,19 +5147,39 @@ fn parse_render_size(v: &str) -> Option<(u32, u32)> {
     }
 }
 
-fn render_png(app: &mut App, text: &Text, path: &str) {
+/// Parse an optional env choice strictly: unset is `None`,
+/// set-but-invalid (including empty and non-UTF-8) is an
+/// error the caller turns into a usage exit *before* the app
+/// is constructed, so a bad value cannot first persist a
+/// session-open audit entry.
+fn parse_env_choice<T>(
+    value: Option<std::ffi::OsString>,
+    parse: impl Fn(&str) -> Option<T>,
+) -> Result<Option<T>, ()> {
+    match value {
+        None => Ok(None),
+        Some(v) => v.to_str().and_then(parse).map(Some).ok_or(()),
+    }
+}
+
+/// Collect argv with a count cap: `parse_args` caps each
+/// argument, but an unbounded argument count must not be
+/// collected (and UTF-8 converted) first.
+fn collect_args_limited<I: Iterator<Item = std::ffi::OsString>>(
+    args: I,
+) -> Result<Vec<String>, String> {
+    let collected = utf8_args(args.take(65))?;
+    if collected.len() > 64 {
+        return Err("too many arguments".into());
+    }
+    Ok(collected)
+}
+
+fn render_png(app: &mut App, text: &Text, path: &str, size: (u32, u32)) {
     // Render never scans, hashes, audits, or persists: it
     // draws the probe state App::new_inner(render) collected.
-    let (w, h) = match std::env::var_os("CRABBY_SEC_RENDER_SIZE") {
-        None => (1180u32, 800u32),
-        Some(v) => match v.to_str().and_then(parse_render_size) {
-            Some(sz) => sz,
-            None => {
-                eprintln!("crabby-security: CRABBY_SEC_RENDER_SIZE must be WxH within 1000x720..3840x2160");
-                std::process::exit(2);
-            }
-        },
-    };
+    // The size was validated in main before construction.
+    let (w, h) = size;
     let mut fb = Framebuffer::new(w, h);
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
@@ -5253,7 +5466,7 @@ impl PendingRedraw {
 }
 
 fn main() {
-    let argv = match utf8_args(std::env::args_os().skip(1)) {
+    let argv = match collect_args_limited(std::env::args_os().skip(1)) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("crabby-security: {}", term(&e.to_string()));
@@ -5358,6 +5571,11 @@ fn main() {
                     eprintln!("crabby-security: CRABBY_SEC_RENDER is set but whitespace-padded");
                     std::process::exit(2);
                 }
+                // Same per-argument cap argv render paths get.
+                Some(v) if v.len() > 8192 => {
+                    eprintln!("crabby-security: CRABBY_SEC_RENDER is oversized");
+                    std::process::exit(2);
+                }
                 Some(v) => Some(v.to_string()),
                 // Non-UTF-8 render request must not silently
                 // launch the GUI (which persists audit state).
@@ -5368,6 +5586,54 @@ fn main() {
             },
         }
     });
+    // Validate every remaining env knob BEFORE constructing
+    // the app: construction persists a session-open audit
+    // entry, and a usage error must not leave that side
+    // effect behind.
+    let render_size = if render_path.is_some() {
+        match parse_env_choice(
+            std::env::var_os("CRABBY_SEC_RENDER_SIZE"),
+            parse_render_size,
+        ) {
+            Ok(sz) => sz.unwrap_or((1180, 800)),
+            Err(()) => {
+                eprintln!("crabby-security: CRABBY_SEC_RENDER_SIZE must be WxH within 1000x720..3840x2160");
+                std::process::exit(2);
+            }
+        }
+    } else {
+        (1180, 800)
+    };
+    let accent_env = match parse_env_choice(
+        std::env::var_os("CRABBY_SEC_ACCENT"),
+        AccentChoice::from_name,
+    ) {
+        Ok(a) => a,
+        Err(()) => {
+            eprintln!("crabby-security: CRABBY_SEC_ACCENT must be coral|teal|navy");
+            std::process::exit(2);
+        }
+    };
+    let ui_state_env =
+        match parse_env_choice(std::env::var_os("CRABBY_SEC_STATE"), UiState::from_name) {
+            Ok(st) => st,
+            Err(()) => {
+                eprintln!("crabby-security: CRABBY_SEC_STATE must be empty|error|loading");
+                std::process::exit(2);
+            }
+        };
+    if ui_state_env.is_some() && render_path.is_none() {
+        eprintln!("crabby-security: CRABBY_SEC_STATE is render/demo only");
+        std::process::exit(2);
+    }
+    let dialog_env = match std::env::var_os("CRABBY_SEC_DIALOG") {
+        None => false,
+        Some(v) if render_path.is_some() && v.to_str() == Some("info") => true,
+        Some(_) => {
+            eprintln!("crabby-security: CRABBY_SEC_DIALOG=info is render-only");
+            std::process::exit(2);
+        }
+    };
     let mut app = App::new_inner(theme_from(choice), render_path.is_some());
     if let Some(locale) = &args.locale {
         app.locale = Locale::from_tag(locale);
@@ -5378,36 +5644,14 @@ fn main() {
     // Shared appearance.accent seeds; per-app env wins below.
     app.accent = load_shared_accent();
     app.theme = security_theme(app.theme.kind, app.accent);
-    if let Some(v) = std::env::var_os("CRABBY_SEC_ACCENT") {
-        match v.to_str().and_then(AccentChoice::from_name) {
-            Some(a) => {
-                app.accent = a;
-                app.theme = security_theme(app.theme.kind, a);
-            }
-            None => {
-                eprintln!("crabby-security: CRABBY_SEC_ACCENT must be coral|teal|navy");
-                std::process::exit(2);
-            }
-        }
+    if let Some(a) = accent_env {
+        app.accent = a;
+        app.theme = security_theme(app.theme.kind, a);
     }
-    if let Some(v) = std::env::var_os("CRABBY_SEC_STATE") {
-        if render_path.is_none() {
-            eprintln!("crabby-security: CRABBY_SEC_STATE is render/demo only");
-            std::process::exit(2);
-        }
-        match v.to_str().and_then(UiState::from_name) {
-            Some(st) => app.ui_state = st,
-            None => {
-                eprintln!("crabby-security: CRABBY_SEC_STATE must be empty|error|loading");
-                std::process::exit(2);
-            }
-        }
+    if let Some(st) = ui_state_env {
+        app.ui_state = st;
     }
-    if let Some(v) = std::env::var_os("CRABBY_SEC_DIALOG") {
-        if render_path.is_none() || v.to_str() != Some("info") {
-            eprintln!("crabby-security: CRABBY_SEC_DIALOG=info is render-only");
-            std::process::exit(2);
-        }
+    if dialog_env {
         app.open_dialog(Dialog::Info {
             title: "What this tool does".into(),
             body: "Crabby Security Center reports protection status from read-only probes and labels anything it cannot verify instead of guessing. It is not an antivirus.".into(),
@@ -5416,7 +5660,7 @@ fn main() {
     let text = Text::load();
 
     if let Some(path) = render_path {
-        render_png(&mut app, &text, &path);
+        render_png(&mut app, &text, &path, render_size);
         return;
     }
 
@@ -5476,7 +5720,8 @@ fn main() {
         // password field, Enter submitting an empty unlock).
         let vault_ticked = app.vault_tick();
         let password_ticked = app.password_tick();
-        if vault_ticked || password_ticked {
+        let stale_ticked = app.stale_confirm_tick_at(now_unix());
+        if vault_ticked || password_ticked || stale_ticked {
             dirty = true;
             full = true;
         }
@@ -5485,9 +5730,9 @@ fn main() {
             full = true;
         }
         match event {
-            Some(Event::Key { pressed: true, .. }) if vault_ticked => {}
-            Some(Event::MouseDown { .. }) if vault_ticked => {}
-            Some(Event::DropFiles { .. }) if vault_ticked => {}
+            Some(Event::Key { pressed: true, .. }) if vault_ticked || stale_ticked => {}
+            Some(Event::MouseDown { .. }) if vault_ticked || stale_ticked => {}
+            Some(Event::DropFiles { .. }) if vault_ticked || stale_ticked => {}
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
                 w = width;
@@ -5498,7 +5743,7 @@ fn main() {
                 let old = app.hover;
                 hover_prev = old;
                 app.hover = Point::new(x as f32, y as f32);
-                if app.dialog.is_none() && !vault_ticked && !password_ticked {
+                if app.dialog.is_none() && !vault_ticked && !password_ticked && !stale_ticked {
                     // Hover-only clipped damage. Never downgrade
                     // a same-iteration auto-lock/password tick:
                     // the locked form must present full-frame,
@@ -5712,8 +5957,36 @@ fn main() {
                     // Escape cancels, Enter confirms.
                     match key {
                         Key::Escape => app.dialog = None,
-                        Key::Enter if !modifiers.ctrl && !modifiers.alt && !modifiers.meta => {
-                            app.confirm_dialog()
+                        // Tab/arrows move focus between Cancel
+                        // and Confirm; Enter/Space then activate
+                        // the focused button, so a keyboard user
+                        // who focused Cancel is never confirmed
+                        // anyway. With no dialog button focused,
+                        // Enter keeps its confirm default.
+                        Key::Tab => {
+                            let _ = app.a11y.handle_key(if modifiers.shift {
+                                A11yKey::ShiftTab
+                            } else {
+                                A11yKey::Tab
+                            });
+                        }
+                        Key::Left => {
+                            let _ = app.a11y.handle_key(A11yKey::Left);
+                        }
+                        Key::Right => {
+                            let _ = app.a11y.handle_key(A11yKey::Right);
+                        }
+                        Key::Enter | Key::Space
+                            if !modifiers.ctrl && !modifiers.alt && !modifiers.meta =>
+                        {
+                            match app.a11y.focused_id() {
+                                Some(id @ ("dialog:cancel" | "dialog:confirm")) => {
+                                    let id = id.to_string();
+                                    activate_a11y(&mut app, &id, w as f32, h as f32);
+                                }
+                                _ if key == Key::Enter => app.confirm_dialog(),
+                                _ => dirty = false,
+                            }
                         }
                         _ => dirty = false,
                     }
@@ -6037,6 +6310,125 @@ mod security7_tests {
     fn stdout_broken_pipe_tolerated() {
         stdout_write(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)));
         stdout_write(Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod security8_tests {
+    use super::*;
+
+    #[test]
+    fn grant_confirmation_window_is_half_open_and_rollback_safe() {
+        assert!(!grant_confirmation_expired(100, 220, 100));
+        assert!(!grant_confirmation_expired(100, 220, 219));
+        assert!(grant_confirmation_expired(100, 220, 220));
+        // Clock rolled back before the dialog was issued.
+        assert!(grant_confirmation_expired(100, 220, 99));
+    }
+
+    #[test]
+    fn confirm_never_drops_totp_or_vault_forms() {
+        let mut dialog = Some(Dialog::Info {
+            title: "t".into(),
+            body: "b".into(),
+        });
+        assert!(!dialog_has_cancel(&dialog));
+        assert!(take_grant_confirmation(&mut dialog).is_none());
+        assert!(dialog.is_none(), "Info is dismissed by Got it");
+
+        let mut dialog = Some(Dialog::Totp(totp_gui::TotpEntryForm::new(
+            totp_gui::TotpFormMode::Verify,
+        )));
+        assert!(take_grant_confirmation(&mut dialog).is_none());
+        assert!(
+            matches!(dialog, Some(Dialog::Totp(_))),
+            "form is restored untouched"
+        );
+
+        let mut dialog = Some(Dialog::ConfirmGrant(AgentScope::RunScan, 220, 100));
+        assert!(dialog_has_cancel(&dialog));
+        assert_eq!(
+            take_grant_confirmation(&mut dialog),
+            Some((AgentScope::RunScan, 220, 100))
+        );
+        assert!(dialog.is_none());
+        assert!(!dialog_has_cancel(&None));
+    }
+
+    #[test]
+    fn render_size_is_strict_digits_only() {
+        assert_eq!(parse_render_size("1180x800"), Some((1180, 800)));
+        for bad in [
+            "+1180x800",
+            "1180x+800",
+            " 1180x800",
+            "1180x800 ",
+            "1180X800",
+            "1180xx800",
+            "1180x",
+            "x800",
+            "999x800",
+            "1180x2161",
+            "1180x800\n",
+        ] {
+            assert_eq!(parse_render_size(bad), None, "{bad:?}");
+        }
+        assert_eq!(parse_render_size(&"1".repeat(100)), None);
+    }
+
+    #[test]
+    fn env_choice_unset_vs_set_invalid() {
+        let parse = |v: &str| match v {
+            "coral" => Some(1),
+            _ => None,
+        };
+        assert_eq!(parse_env_choice(None, parse), Ok(None));
+        assert_eq!(
+            parse_env_choice(Some(std::ffi::OsString::from("coral")), parse),
+            Ok(Some(1))
+        );
+        // Set-but-empty/invalid is an error, never a default.
+        assert_eq!(
+            parse_env_choice(Some(std::ffi::OsString::from("")), parse),
+            Err(())
+        );
+        assert_eq!(
+            parse_env_choice(Some(std::ffi::OsString::from(" coral")), parse),
+            Err(())
+        );
+    }
+
+    #[test]
+    fn argv_count_is_capped_before_parse() {
+        let few = (0..64).map(|i| std::ffi::OsString::from(format!("--x{i}")));
+        assert_eq!(collect_args_limited(few).map(|v| v.len()), Ok(64));
+        let many = (0..500).map(|i| std::ffi::OsString::from(format!("--x{i}")));
+        assert!(collect_args_limited(many).is_err());
+    }
+
+    #[test]
+    fn fit_and_wrap_bound_hostile_text_work() {
+        let text = Text::load();
+        let fitted = text.fit(&"x".repeat(100_000), type_token(13.0), 100.0);
+        assert!(text.width(&fitted, type_token(13.0)) <= 100.0, "{fitted:?}");
+        assert!(fitted.ends_with('\u{2026}'));
+        assert!(fitted.chars().count() < 100);
+        // One huge word and a flood of tiny words both wrap
+        // to the line cap with a truncation mark.
+        for hostile in ["x".repeat(100_000), "a ".repeat(50_000)] {
+            let lines = text.wrap(&hostile, type_token(13.0), 100.0, 2);
+            assert!(lines.len() <= 2, "{lines:?}");
+            assert!(
+                lines
+                    .iter()
+                    .all(|l| text.width(l, type_token(13.0)) <= 100.0),
+                "{lines:?}"
+            );
+            assert!(
+                lines.last().is_some_and(|l| l.ends_with('\u{2026}')),
+                "{lines:?}"
+            );
+        }
     }
 }
 
