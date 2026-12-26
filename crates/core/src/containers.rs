@@ -626,13 +626,7 @@ pub fn is_iso(data: &[u8]) -> bool {
 /// Days since 1970-01-01 for a civil date (Howard Hinnant's
 /// algorithm), for ISO recording dates.
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    foundation::time::days_from_civil(y, m as u32, d as u32)
 }
 
 fn iso_date(bytes: &[u8]) -> Option<i64> {
