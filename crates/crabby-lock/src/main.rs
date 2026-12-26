@@ -28,7 +28,9 @@
 //! owns the real lock surface. See docs/LOCK_SCREEN.md.
 
 use crabby_suite_ui::chrome;
-use crabby_suite_ui::{hover_fill, radius_token, shadow_alpha, HoverFades};
+use crabby_suite_ui::{
+    hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+};
 
 use std::time::{Duration, Instant};
 
@@ -1622,8 +1624,8 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
         p.rounded_rect_gradient(
             inset,
             radius_token(14.0),
-            pal.surface2.with_alpha(120),
-            pal.surface0.with_alpha(40),
+            pal.surface2.with_alpha(wash_alpha::SURFACE),
+            pal.surface0.with_alpha(wash_alpha::TINT_STRONG),
         );
     }
     let (x, y, w, h) = (card.x(), card.y(), card.width(), card.height());
@@ -1676,7 +1678,11 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
 fn draw_caps_chip(text: &Text, p: &mut Painter, field: Rect, caps_on: bool, pal: &Pal) -> Rect {
     let chip = Rect::new(field.right() - 68.0, field.y() + 11.0, 56.0, 26.0);
     if caps_on {
-        p.rounded_rect(chip, radius_token(8.0), pal.warn.with_alpha(46));
+        p.rounded_rect(
+            chip,
+            radius_token(8.0),
+            pal.warn.with_alpha(wash_alpha::WARN),
+        );
         p.border(chip, radius_token(8.0), 1.4, pal.warn);
         text.draw_center(
             p,
@@ -2117,7 +2123,11 @@ fn draw_lock_panel(
     };
     let cw = text.width(chip_label, 11.5) + 24.0;
     let chip = Rect::new(x + 18.0, yy(14.0), cw, 24.0);
-    p.rounded_rect(chip, radius_token(11.0), pal.accent.with_alpha(36));
+    p.rounded_rect(
+        chip,
+        radius_token(11.0),
+        pal.accent.with_alpha(wash_alpha::TINT),
+    );
     p.border(chip, radius_token(11.0), 1.0, pal.accent.with_alpha(150));
     text.draw_center(
         p,
@@ -2177,7 +2187,7 @@ fn draw_lock_panel(
     let user = app.controller.current_user().cloned();
     if let Some(user) = &user {
         let center = Point::new(cx, yy(172.0));
-        p.circle(center, 42.0 * sc, pal.accent.with_alpha(36));
+        p.circle(center, 42.0 * sc, pal.accent.with_alpha(wash_alpha::TINT));
         p.circle(center, 36.0 * sc, pal.accent);
         p.circle_border(center, 36.0 * sc, 2.0, Color::WHITE.with_alpha(200));
         p.circle_border(center, 42.0 * sc, 1.2, pal.accent.with_alpha(120));
@@ -3193,7 +3203,10 @@ fn triangle(p: &mut Painter, cx: f32, cy: f32, half: f32, left: bool, color: Col
 
 /// Opaque dialog (suite rule: dialogs never use glass).
 fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
-    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(90));
+    p.fill_rect(
+        Rect::new(0.0, 0.0, w, h),
+        Color::BLACK.with_alpha(scrim_alpha::LIGHT),
+    );
     let dw = 520.0f32.min(w - 48.0);
     let dh = 248.0;
     let r = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
@@ -4782,6 +4795,15 @@ mod lock6_tests {
     fn shadow_alpha_levels_pinned() {
         assert_eq!(super::shadow_alpha::FLOATING, 36);
         assert_eq!(super::shadow_alpha::CARD, 80);
+    }
+
+    #[test]
+    fn scrim_wash_alpha_levels_pinned() {
+        assert_eq!(super::wash_alpha::SURFACE, 120);
+        assert_eq!(super::wash_alpha::TINT_STRONG, 40);
+        assert_eq!(super::wash_alpha::WARN, 46);
+        assert_eq!(super::wash_alpha::TINT, 36);
+        assert_eq!(super::scrim_alpha::LIGHT, 90);
     }
 
     #[test]
