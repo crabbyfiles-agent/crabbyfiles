@@ -6,6 +6,23 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0811 cycle 2026-12-26: Mail store / Office package / Notes lock bounded reads
+
+- Mail: `MailStore::load_from_path` replaces the metadata
+  size check plus unbounded `read_to_string` with a
+  single-open bounded read enforcing the existing 512 MiB
+  load cap during the read (non-regular refused, strict
+  UTF-8), closing the check-then-read growth and FIFO gap;
+  the over-cap refusal wording is preserved.
+- Office: `import_path` no longer slurps the package file
+  unbounded before the package caps apply; the read is
+  single-open and capped at the 256 MiB total-uncompressed
+  cap plus 16 MiB container overhead, non-regular refused.
+- Notes: reminder-daemon lock holder reads (acquire and
+  drop) are single-open and capped at 4 KiB; oversized or
+  non-regular lock content reads as no holder instead of
+  an unbounded slurp.
+
 ### Chief 0741 cycle 2026-12-26: Mail/Calendar bounded reads
 
 - Mail: the remaining unbounded app-data reads are now

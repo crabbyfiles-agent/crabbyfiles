@@ -10456,18 +10456,50 @@ impl MailStore {
     }
 
     pub fn load_from_path(path: &Path) -> Result<MailStore, String> {
-        let meta = std::fs::metadata(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        if meta.len() > 512 * 1024 * 1024 {
-            return Err(format!(
-                "mailbox file {} is {} bytes, over the 512 MiB load cap",
-                path.display(),
-                meta.len()
-            ));
-        }
-        let text =
-            std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let text = read_mailbox_text_capped(path, MAX_MAILBOX_STORE_BYTES)?;
         MailStore::deserialize(&text)
     }
+}
+
+/// Mailbox store load cap (512 MiB), enforced during the read.
+const MAX_MAILBOX_STORE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Single-open bounded mailbox read: the `take` cap is the
+/// enforcement (a metadata-then-read pair lets a swapped or
+/// growing file, or a special file whose metadata length is
+/// 0, be read without bound); the handle length check only
+/// fails fast with the exact size. Non-regular files are
+/// refused and the text must be strict UTF-8.
+fn read_mailbox_text_capped(path: &Path, cap: u64) -> Result<String, String> {
+    use std::io::Read;
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("read {}: not a regular file", path.display()));
+    }
+    if meta.len() > cap {
+        return Err(format!(
+            "mailbox file {} is {} bytes, over the 512 MiB load cap",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if bytes.len() as u64 > cap {
+        return Err(format!(
+            "mailbox file {} is {} bytes, over the 512 MiB load cap",
+            path.display(),
+            bytes.len()
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| format!("read {}: mailbox is not UTF-8 text", path.display()))
 }
 
 /// Startup load that can never destroy an existing mailbox:
@@ -11693,6 +11725,32 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "mailbox is owner-only");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mailbox_read_is_capped_during_read() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("crabby-mail-cap-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mailbox.json");
+        std::fs::write(&path, b"123456789").unwrap();
+        assert_eq!(read_mailbox_text_capped(&path, 9).unwrap(), "123456789");
+        let err = read_mailbox_text_capped(&path, 8).unwrap_err();
+        assert!(err.contains("over the 512 MiB load cap"), "{err}");
+        // Non-UTF-8 is a named error, never a lossy decode.
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        assert!(read_mailbox_text_capped(&path, 16)
+            .unwrap_err()
+            .contains("not UTF-8"));
+        // A directory at the mailbox path is refused, not read.
+        assert!(read_mailbox_text_capped(&dir, 16)
+            .unwrap_err()
+            .contains("not a regular file"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

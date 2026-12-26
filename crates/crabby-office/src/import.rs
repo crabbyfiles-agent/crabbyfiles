@@ -52,6 +52,11 @@ use crate::writer::{
 const MAX_ENTRIES: usize = 8_192;
 const MAX_PART_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+/// On-disk package file cap for `import_path`: the total
+/// uncompressed cap plus container overhead, enforced during
+/// the read so a hostile file is never slurped unbounded
+/// before the package caps get a chance to refuse it.
+const MAX_PACKAGE_BYTES: u64 = MAX_TOTAL_BYTES + 16 * 1024 * 1024;
 const MAX_XML_DEPTH: usize = 256;
 const MAX_XML_NODES: usize = 1_000_000;
 const MAX_BLOCKS: usize = 200_000;
@@ -1759,11 +1764,47 @@ pub fn import_office(bytes: &[u8]) -> Result<ImportedOffice> {
     import_from_package(&pkg, kind, w)
 }
 
+/// Single-open bounded package read: the `take` cap is the
+/// enforcement (a metadata-then-read pair lets a swapped or
+/// growing file, or a special file whose metadata length is
+/// 0, be read without bound); the handle length check only
+/// fails fast. Non-regular files are refused.
+fn read_package_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)
+        .map_err(|e| ImportError::Io(format!("{}: {e}", path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ImportError::Io(format!("{}: {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(ImportError::Io(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > cap {
+        return Err(ImportError::Io(format!(
+            "{} exceeds the {cap}-byte package cap",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| ImportError::Io(format!("{}: {e}", path.display())))?;
+    if bytes.len() as u64 > cap {
+        return Err(ImportError::Io(format!(
+            "{} exceeds the {cap}-byte package cap",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
 /// Read and import a file from disk. The title falls back to
 /// the file name stem when the package carries none.
 pub fn import_path(path: &Path) -> Result<ImportedOffice> {
-    let bytes =
-        std::fs::read(path).map_err(|e| ImportError::Io(format!("{}: {e}", path.display())))?;
+    let bytes = read_package_capped(path, MAX_PACKAGE_BYTES)?;
     let mut imported = import_office(&bytes)?;
     let stem = path
         .file_stem()
@@ -9100,6 +9141,28 @@ mod tests {
             }
             other => panic!("expected writer import, got {:?}", other.kind()),
         }
+    }
+
+    #[test]
+    fn package_read_is_capped_during_read() {
+        let path = std::env::temp_dir().join(format!(
+            "crabby-office-cap-test-{}.docx",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"123456789").unwrap();
+        assert_eq!(read_package_capped(&path, 9).unwrap(), b"123456789");
+        let err = read_package_capped(&path, 8).unwrap_err();
+        assert!(
+            matches!(&err, ImportError::Io(m) if m.contains("package cap")),
+            "{err:?}"
+        );
+        let _ = std::fs::remove_file(&path);
+        // A directory at the package path is refused, not read.
+        let err = read_package_capped(&std::env::temp_dir(), 16).unwrap_err();
+        assert!(
+            matches!(&err, ImportError::Io(m) if m.contains("not a regular file")),
+            "{err:?}"
+        );
     }
 
     #[test]
