@@ -32,9 +32,18 @@
 //! Gzip uses the DEFLATE codec from [`crate::archive`]; multi-member
 //! streams are concatenated and each member's CRC-32/ISIZE trailer is
 //! verified.
+//!
+//! Writing comes in two forms: [`TarWriter`] collects entries in
+//! memory and finishes to a `Vec<u8>` (handy for `.deb` payloads and
+//! fixtures), while [`TarStreamWriter`] streams each entry from a
+//! reader straight to any [`Write`] sink. [`GzipWriter`] is the
+//! matching streaming gzip sink: it buffers at most 1 MiB and emits
+//! each full buffer as one gzip member, so
+//! `TarStreamWriter<GzipWriter<BufWriter<File>>>` writes a `.tar.gz`
+//! of any size in bounded memory.
 
 use std::fs;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::archive::{
@@ -807,6 +816,142 @@ impl TarWriter {
     }
 }
 
+/// Streaming tar writer: each entry is written to the inner sink as
+/// it is added, so file contents are copied from a reader in bounded
+/// chunks instead of being collected in memory (contrast
+/// [`TarWriter`], which stays for in-memory payloads such as `.deb`
+/// members and test fixtures).
+///
+/// Headers are byte-identical to [`TarWriter`]'s (same ustar/pax
+/// rules via `write_header`); [`TarStreamWriter::finish`] appends
+/// the two zero end blocks and pads to the traditional 10240-byte
+/// record size, exactly like [`TarWriter::finish`].
+///
+/// After any error the stream is poisoned — a partial entry may
+/// already be on the sink — so callers should discard the output
+/// (the app compresses to a temp file and renames only on success).
+pub struct TarStreamWriter<W: Write> {
+    inner: W,
+    /// Bytes handed to `inner` so far; drives the record padding in
+    /// `finish`. Only counted after a successful write.
+    written: u64,
+}
+
+impl<W: Write> TarStreamWriter<W> {
+    pub fn new(inner: W) -> Self {
+        Self { inner, written: 0 }
+    }
+
+    pub fn get_ref(&self) -> &W {
+        &self.inner
+    }
+
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.inner
+    }
+
+    /// The inner writer, without writing the end blocks or record
+    /// padding (the result is a truncated archive; `finish` is the
+    /// normal way out).
+    pub fn into_inner(self) -> W {
+        self.inner
+    }
+
+    fn write_counted(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.inner.write_all(bytes)?;
+        self.written += bytes.len() as u64;
+        Ok(())
+    }
+
+    fn write_entry_header(
+        &mut self,
+        name: &str,
+        size: u64,
+        typeflag: u8,
+        mode: u32,
+        mtime: i64,
+        link: &str,
+    ) -> std::io::Result<()> {
+        // Bounded: one ustar block plus at most a small pax header.
+        let mut header = Vec::new();
+        write_header(&mut header, name, size, typeflag, mode, mtime, link);
+        self.write_counted(&header)
+    }
+
+    /// Stream one regular file: header for `size` bytes, then exactly
+    /// `size` bytes copied from `reader`, then 512-byte padding.
+    /// Returns the number of content bytes copied (always `size` on
+    /// success). A reader that ends early — the file shrank between
+    /// sizing and reading — is an [`std::io::ErrorKind::InvalidData`]
+    /// error rather than a silently short entry; bytes beyond
+    /// `size` are left unread (the file grew; the header already
+    /// promised `size`).
+    pub fn add_file_reader(
+        &mut self,
+        name: &str,
+        size: u64,
+        reader: &mut dyn Read,
+        mode: u32,
+        mtime: i64,
+    ) -> std::io::Result<u64> {
+        self.write_entry_header(name, size, b'0', mode, mtime, "")?;
+        let copied = std::io::copy(&mut reader.take(size), &mut self.inner)?;
+        self.written += copied;
+        if copied != size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "tar entry {name:?} shrank while reading: header promised {size} bytes, reader gave {copied}"
+                ),
+            ));
+        }
+        let pad = (BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64;
+        if pad > 0 {
+            self.write_counted(&[0u8; BLOCK][..pad as usize])?;
+        }
+        Ok(copied)
+    }
+
+    /// [`TarStreamWriter::add_file_reader`] for an in-memory slice.
+    pub fn add_file(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        mode: u32,
+        mtime: i64,
+    ) -> std::io::Result<()> {
+        let mut slice = data;
+        self.add_file_reader(name, data.len() as u64, &mut slice, mode, mtime)?;
+        Ok(())
+    }
+
+    pub fn add_dir(&mut self, name: &str, mode: u32, mtime: i64) -> std::io::Result<()> {
+        let mut n = name.to_string();
+        if !n.ends_with('/') {
+            n.push('/');
+        }
+        self.write_entry_header(&n, 0, b'5', mode, mtime, "")
+    }
+
+    pub fn add_symlink(&mut self, name: &str, target: &str, mtime: i64) -> std::io::Result<()> {
+        self.write_entry_header(name, 0, b'2', 0o777, mtime, target)
+    }
+
+    /// Write the two zero end blocks, pad to a 10240-byte record,
+    /// flush, and return the inner writer (so a wrapping
+    /// [`GzipWriter`] can then be finished in turn).
+    pub fn finish(mut self) -> std::io::Result<W> {
+        self.write_counted(&[0u8; 2 * BLOCK])?;
+        let rem = self.written % 10240;
+        if rem != 0 {
+            let pad = (10240 - rem) as usize;
+            self.write_counted(&vec![0u8; pad])?;
+        }
+        self.inner.flush()?;
+        Ok(self.inner)
+    }
+}
+
 fn write_octal(field: &mut [u8], value: u64) {
     let s = format!("{:0width$o}", value, width = field.len() - 1);
     field[..s.len()].copy_from_slice(s.as_bytes());
@@ -935,12 +1080,17 @@ fn write_ustar_header(
     out.extend_from_slice(&h);
 }
 
+/// Write `files` as a plain tar at `path` (mode `0o644`, mtime 0),
+/// streaming through [`TarStreamWriter`] so the archive itself is
+/// never materialized in memory.
 pub fn write_tar_file(path: &Path, files: &[(&str, &[u8])]) -> Result<()> {
-    let mut writer = TarWriter::new();
+    let file = fs::File::create(path)?;
+    let mut writer = TarStreamWriter::new(std::io::BufWriter::new(file));
     for (name, data) in files {
-        writer.add_file(name, data, 0o644, 0);
+        writer.add_file(name, data, 0o644, 0)?;
     }
-    fs::write(path, writer.finish())?;
+    let mut sink = writer.finish()?;
+    sink.flush()?;
     Ok(())
 }
 
@@ -1117,6 +1267,111 @@ pub fn gzip_level(data: &[u8], mtime: u32, filename: Option<&str>, level: u8) ->
     out
 }
 
+/// Uncompressed bytes buffered per gzip member by [`GzipWriter`].
+/// Each member is compressed with [`gzip_level`], whose DEFLATE
+/// tables scale with the input, so this cap is what bounds the
+/// streaming writer's memory (plus one compressed member).
+const GZIP_MEMBER_BYTES: usize = 1 << 20;
+
+/// Streaming gzip writer: buffers up to 1 MiB of input, then emits
+/// it as one complete gzip member (via [`gzip_level`]) to the inner
+/// sink. Multi-member output is standard gzip — [`gunzip`] and
+/// external tools concatenate members transparently — and the
+/// filename, when given, is stored in the first member only, as
+/// with a single-member stream.
+///
+/// Nothing is written for empty input until
+/// [`GzipWriter::finish`], which emits exactly one empty member;
+/// a stream whose input ends exactly on a member boundary gets no
+/// trailing empty member. [`Write::flush`] only flushes the inner
+/// sink — it never cuts a member short — so member boundaries stay
+/// at 1 MiB regardless of how the caller chunks or flushes.
+pub struct GzipWriter<W: Write> {
+    inner: W,
+    buf: Vec<u8>,
+    mtime: u32,
+    filename: Option<String>,
+    level: u8,
+    wrote_member: bool,
+}
+
+impl<W: Write> GzipWriter<W> {
+    /// Level 6 (the [`gzip`] default).
+    pub fn new(inner: W, mtime: u32, filename: Option<&str>) -> Self {
+        Self::with_level(inner, mtime, filename, 6)
+    }
+
+    pub fn with_level(inner: W, mtime: u32, filename: Option<&str>, level: u8) -> Self {
+        Self {
+            inner,
+            buf: Vec::with_capacity(GZIP_MEMBER_BYTES),
+            mtime,
+            filename: filename.map(str::to_string),
+            level,
+            wrote_member: false,
+        }
+    }
+
+    pub fn get_ref(&self) -> &W {
+        &self.inner
+    }
+
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.inner
+    }
+
+    /// Compress the buffered bytes as one member. Caller guarantees
+    /// the buffer is full, or that this is the final (possibly
+    /// empty, possibly only) member.
+    fn emit_member(&mut self) -> std::io::Result<()> {
+        let filename = if self.wrote_member {
+            None
+        } else {
+            self.filename.as_deref()
+        };
+        let member = gzip_level(&self.buf, self.mtime, filename, self.level);
+        self.inner.write_all(&member)?;
+        self.buf.clear();
+        self.wrote_member = true;
+        Ok(())
+    }
+
+    /// Emit the buffered remainder as the final member (one empty
+    /// member when nothing was ever written), flush, and return the
+    /// inner writer.
+    pub fn finish(mut self) -> std::io::Result<W> {
+        if !self.buf.is_empty() || !self.wrote_member {
+            self.emit_member()?;
+        }
+        self.inner.flush()?;
+        Ok(self.inner)
+    }
+}
+
+impl<W: Write> Write for GzipWriter<W> {
+    fn write(&mut self, mut data: &[u8]) -> std::io::Result<usize> {
+        let total = data.len();
+        // Slice large writes through the fixed buffer so a single
+        // huge `write` never grows it past one member.
+        while !data.is_empty() {
+            let room = GZIP_MEMBER_BYTES - self.buf.len();
+            let take = room.min(data.len());
+            self.buf.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.buf.len() == GZIP_MEMBER_BYTES {
+                self.emit_member()?;
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        // Deliberately does not emit a partial member (see the
+        // type docs); only the inner sink is flushed.
+        self.inner.flush()
+    }
+}
+
 pub fn list_tar_gz(data: &[u8]) -> Result<Vec<TarEntry>> {
     list_tar(&gunzip(data)?)
 }
@@ -1144,12 +1399,19 @@ pub fn extract_tar_gz_progress_with_report(
     extract_tar_progress_with_report(&gunzip(data)?, dest, progress)
 }
 
+/// Write `files` as a `.tar.gz` at `path` (mode `0o644`, mtime 0),
+/// streaming tar bytes through [`GzipWriter`] into the file so
+/// neither the tar nor the gzip output is materialized in memory.
 pub fn write_tar_gz_file(path: &Path, files: &[(&str, &[u8])]) -> Result<()> {
-    let mut writer = TarWriter::new();
+    let file = fs::File::create(path)?;
+    let gzip = GzipWriter::new(std::io::BufWriter::new(file), 0, None);
+    let mut writer = TarStreamWriter::new(gzip);
     for (name, data) in files {
-        writer.add_file(name, data, 0o644, 0);
+        writer.add_file(name, data, 0o644, 0)?;
     }
-    fs::write(path, gzip(&writer.finish(), 0, None))?;
+    let gzip = writer.finish()?;
+    let mut sink = gzip.finish()?;
+    sink.flush()?;
     Ok(())
 }
 
@@ -1338,6 +1600,226 @@ mod tests {
         // tar.gz roundtrip through the same writer.
         let packed = gzip(&tar, 0, None);
         assert_eq!(list_tar_gz(&packed).unwrap().len(), 6);
+    }
+
+    /// Walk a gzip stream member by member: `(filename, uncompressed
+    /// length)` per member, verifying each trailer via the same
+    /// inflate the reader uses.
+    fn gzip_members(data: &[u8]) -> Vec<(Option<String>, usize)> {
+        let mut members = Vec::new();
+        let mut pos = 0;
+        while pos < data.len() {
+            let header = parse_gzip_header(&data[pos..]).unwrap();
+            let body = pos + header.header_len;
+            let (chunk, consumed) = inflate_consumed_capped(&data[body..], u64::MAX).unwrap();
+            members.push((header.filename, chunk.len()));
+            pos = body + consumed + 8; // CRC-32 + ISIZE trailer
+        }
+        members
+    }
+
+    /// Deterministic, compressible payload: a 4 KiB xorshift block
+    /// repeated, so multi-megabyte fixtures deflate quickly.
+    fn chief1611_payload(len: usize) -> Vec<u8> {
+        let mut block = Vec::with_capacity(4096);
+        let mut state: u32 = 0x2545_F491;
+        for _ in 0..4096 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            block.push((state >> 24) as u8);
+        }
+        block.repeat(len.div_ceil(4096))[..len].to_vec()
+    }
+
+    #[test]
+    fn chief1611_tar_stream_roundtrip_matches_tar_writer() {
+        let long = format!("{}/{}/deep.txt", "x".repeat(80), "y".repeat(80));
+        let mut streamed = TarStreamWriter::new(Vec::new());
+        streamed.add_dir("docs", 0o755, 1_700_000_000).unwrap();
+        let readme = b"hello tar ".repeat(30);
+        let mut readme_reader: &[u8] = &readme;
+        assert_eq!(
+            streamed
+                .add_file_reader(
+                    "docs/readme.txt",
+                    readme.len() as u64,
+                    &mut readme_reader,
+                    0o644,
+                    1_700_000_000,
+                )
+                .unwrap(),
+            readme.len() as u64
+        );
+        streamed.add_file(&long, b"long", 0o600, -100).unwrap();
+        streamed.add_file("empty", b"", 0o644, 0).unwrap();
+        streamed.add_symlink("link", "docs/readme.txt", 0).unwrap();
+        let tar = streamed.finish().unwrap();
+        assert_eq!(tar.len() % 10240, 0);
+
+        // Byte-identical to the collecting writer for the same items.
+        let mut collected = TarWriter::new();
+        collected.add_dir("docs", 0o755, 1_700_000_000);
+        collected.add_file("docs/readme.txt", &readme, 0o644, 1_700_000_000);
+        collected.add_file(&long, b"long", 0o600, -100);
+        collected.add_file("empty", b"", 0o644, 0);
+        collected.add_symlink("link", "docs/readme.txt", 0);
+        assert_eq!(tar, collected.finish());
+
+        let entries = list_tar(&tar).unwrap();
+        assert_eq!(entries.len(), 5);
+        let by_name = |n: &str| entries.iter().find(|e| e.name == n).unwrap();
+        assert!(by_name("docs/").is_dir());
+        assert_eq!(
+            read_tar_entry(&tar, by_name("docs/readme.txt")).unwrap(),
+            readme
+        );
+        assert_eq!(by_name("empty").size, 0);
+        assert!(read_tar_entry(&tar, by_name("empty")).unwrap().is_empty());
+        assert_eq!(by_name("link").kind, TarKind::Symlink);
+        assert_eq!(
+            by_name("link").link_name.as_deref(),
+            Some("docs/readme.txt")
+        );
+    }
+
+    #[test]
+    fn chief1611_tar_stream_shrink_mid_read_errors() {
+        // Reader shorter than the declared size: hard error, not a
+        // silently short entry.
+        let mut w = TarStreamWriter::new(Vec::new());
+        let mut short: &[u8] = b"0123456789";
+        let err = w
+            .add_file_reader("shrunk.bin", 100, &mut short, 0o644, 0)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("shrunk"), "{err}");
+
+        // Reader longer than declared: exactly `size` bytes are
+        // taken and the next entry stays intact.
+        let mut w = TarStreamWriter::new(Vec::new());
+        let mut long: &[u8] = b"abcdef";
+        assert_eq!(
+            w.add_file_reader("grew.bin", 3, &mut long, 0o644, 0)
+                .unwrap(),
+            3
+        );
+        w.add_file("next.txt", b"next", 0o644, 0).unwrap();
+        let tar = w.finish().unwrap();
+        let entries = list_tar(&tar).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(read_tar_entry(&tar, &entries[0]).unwrap(), b"abc");
+        assert_eq!(read_tar_entry(&tar, &entries[1]).unwrap(), b"next");
+    }
+
+    #[test]
+    fn chief1611_gzip_writer_empty_large_and_filename() {
+        // Empty input: exactly one empty member.
+        let packed = GzipWriter::new(Vec::new(), 0, Some("empty.tar"))
+            .finish()
+            .unwrap();
+        assert_eq!(gzip_members(&packed), [(Some("empty.tar".to_string()), 0)]);
+        assert!(gunzip(&packed).unwrap().is_empty());
+
+        // One write larger than a member: sliced through the buffer,
+        // filename in the first member only, exact roundtrip.
+        let data = chief1611_payload(GZIP_MEMBER_BYTES + GZIP_MEMBER_BYTES / 2);
+        let mut w = GzipWriter::new(Vec::new(), 1_700_000_000, Some("big.tar"));
+        w.write_all(&data).unwrap();
+        // flush must not cut a member short.
+        w.flush().unwrap();
+        let packed = w.finish().unwrap();
+        assert_eq!(
+            gzip_members(&packed),
+            [
+                (Some("big.tar".to_string()), GZIP_MEMBER_BYTES),
+                (None, GZIP_MEMBER_BYTES / 2),
+            ]
+        );
+        assert_eq!(gunzip(&packed).unwrap(), data);
+        assert_eq!(gzip_filename(&packed).as_deref(), Some("big.tar"));
+
+        // Input ending exactly on a member boundary: no trailing
+        // empty member.
+        let exact = chief1611_payload(GZIP_MEMBER_BYTES);
+        let mut w = GzipWriter::new(Vec::new(), 0, None);
+        w.write_all(&exact).unwrap();
+        let packed = w.finish().unwrap();
+        assert_eq!(gzip_members(&packed), [(None, GZIP_MEMBER_BYTES)]);
+        assert_eq!(gunzip(&packed).unwrap(), exact);
+    }
+
+    #[test]
+    fn chief1611_tar_gz_streaming_multi_member_roundtrip() {
+        // >1 MiB file (plus an empty one) streamed reader -> tar ->
+        // gzip members -> sink, never materializing the archive.
+        let big = chief1611_payload(2 * GZIP_MEMBER_BYTES + 12345);
+        let mut tar = TarStreamWriter::new(GzipWriter::new(Vec::new(), 0, None));
+        tar.add_dir("bundle", 0o755, 1_700_000_000).unwrap();
+        let mut big_reader: &[u8] = &big;
+        assert_eq!(
+            tar.add_file_reader(
+                "bundle/big.bin",
+                big.len() as u64,
+                &mut big_reader,
+                0o640,
+                1_700_000_001,
+            )
+            .unwrap(),
+            big.len() as u64
+        );
+        tar.add_file("bundle/empty", b"", 0o644, 0).unwrap();
+        let packed = tar.finish().unwrap().finish().unwrap();
+
+        // Multi-member, every member but the last exactly 1 MiB of
+        // tar bytes, concatenating to the collecting writer's tar.
+        let mut collected = TarWriter::new();
+        collected.add_dir("bundle", 0o755, 1_700_000_000);
+        collected.add_file("bundle/big.bin", &big, 0o640, 1_700_000_001);
+        collected.add_file("bundle/empty", b"", 0o644, 0);
+        let expected_tar = collected.finish();
+        let members = gzip_members(&packed);
+        assert!(members.len() >= 3, "{members:?}");
+        assert!(members[..members.len() - 1]
+            .iter()
+            .all(|(_, len)| *len == GZIP_MEMBER_BYTES));
+        assert_eq!(
+            members.iter().map(|(_, len)| len).sum::<usize>(),
+            expected_tar.len()
+        );
+        assert_eq!(gunzip(&packed).unwrap(), expected_tar);
+
+        let entries = list_tar_gz(&packed).unwrap();
+        assert_eq!(entries.len(), 3);
+        let dir = tempdir("chief1611-stream");
+        let written = extract_tar_gz(&packed, &dir).unwrap();
+        assert_eq!(written.len(), 2);
+        assert_eq!(fs::read(dir.join("bundle/big.bin")).unwrap(), big);
+        assert!(fs::read(dir.join("bundle/empty")).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1611_write_tar_files_streaming_roundtrip() {
+        let dir = tempdir("chief1611-write-files");
+        let big = chief1611_payload(GZIP_MEMBER_BYTES + 777);
+        let files: [(&str, &[u8]); 3] = [("a.txt", b"alpha"), ("big.bin", &big), ("empty", b"")];
+
+        let tar_path = dir.join("out.tar");
+        write_tar_file(&tar_path, &files).unwrap();
+        let tar = fs::read(&tar_path).unwrap();
+        assert_eq!(tar.len() % 10240, 0);
+        let entries = list_tar(&tar).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(read_tar_entry(&tar, &entries[1]).unwrap(), big);
+
+        let tgz_path = dir.join("out.tar.gz");
+        write_tar_gz_file(&tgz_path, &files).unwrap();
+        let packed = fs::read(&tgz_path).unwrap();
+        assert!(gzip_members(&packed).len() >= 2);
+        assert_eq!(gunzip(&packed).unwrap(), tar);
+        assert_eq!(list_tar_gz(&packed).unwrap().len(), 3);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

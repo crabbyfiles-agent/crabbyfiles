@@ -10,7 +10,9 @@
 //! progress dialog (shared `JobWorker` machinery with File
 //! Tools): bytes/percent/elapsed/ETA, Esc/Cancel stops between
 //! entries, a cancelled compress writes no archive (temp file +
-//! rename on success only), and a cancelled extract leaves the
+//! rename on success only; TAR.GZ compress streams each file
+//! through 1 MiB gzip members, so its memory stays bounded
+//! however large the sources), and a cancelled extract leaves the
 //! files already written in place and says how many. Encrypted
 //! extraction still prompts first-class: the job reports
 //! password-required/wrong-password as typed outcomes and the
@@ -77,7 +79,7 @@ use crabby_core::password_prompt::{
     password_required, scrub_password, wrong_password, PasswordPrompt,
 };
 use crabby_core::sevenzip::{SevenZipCoder, SevenZipWriter};
-use crabby_core::tar::{gzip, TarWriter};
+use crabby_core::tar::{GzipWriter, TarStreamWriter};
 use std::sync::Arc;
 
 /// Largest archive we will load into memory for browsing.
@@ -352,7 +354,11 @@ fn collect_for_compress(paths: &[PathBuf]) -> Result<Vec<(String, PathBuf, bool)
 /// Source modification time as Unix seconds, keeping pre-1970
 /// times negative; `None` when the metadata cannot be read.
 fn mtime_of(path: &Path) -> Option<i64> {
-    let t = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    mtime_of_meta(&std::fs::metadata(path).ok()?)
+}
+
+fn mtime_of_meta(meta: &std::fs::Metadata) -> Option<i64> {
+    let t = meta.modified().ok()?;
     match t.duration_since(std::time::UNIX_EPOCH) {
         Ok(d) => i64::try_from(d.as_secs()).ok(),
         Err(e) => i64::try_from(e.duration().as_secs()).ok().map(|secs| -secs),
@@ -386,16 +392,23 @@ fn compress_total(items: &[(String, PathBuf, bool)]) -> u64 {
         .sum()
 }
 
+/// Temp sibling a compress job writes before renaming onto
+/// `dest`: same directory (rename stays on one filesystem),
+/// hidden, and pid-scoped so concurrent jobs do not collide.
+fn partial_temp_path(dest: &Path) -> PathBuf {
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    dest.with_file_name(format!(".{name}.crabby-partial-{}", std::process::id()))
+}
+
 /// Write finished archive bytes via a temp sibling + rename, so
 /// a cancelled/failed compress never leaves a partial archive
 /// at `dest` and never overwrites a file that appeared there
 /// while the job ran.
 fn write_archive_atomically(dest: &Path, bytes: &[u8]) -> Result<(), String> {
-    let name = dest
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let temp = dest.with_file_name(format!(".{name}.crabby-partial-{}", std::process::id()));
+    let temp = partial_temp_path(dest);
     let result = (|| {
         std::fs::write(&temp, bytes).map_err(|e| format!("{}: {e}", temp.display()))?;
         if dest.exists() {
@@ -487,36 +500,98 @@ pub(crate) fn compress_tar_gz(paths: &[PathBuf], dest: &Path) -> Result<usize, S
 }
 
 /// [`compress_tar_gz`] with progress and cancellation.
+///
+/// Unlike ZIP/7Z (whole-archive via [`compress_progress`]), this
+/// streams end to end: each source file is copied from disk
+/// through the tar writer into 1 MiB gzip members written to the
+/// temp sibling as they fill, so memory stays bounded however
+/// large the sources or the archive. The user-visible contract
+/// is the same as the shared driver: progress ticks before each
+/// file (cancellation there, at the indeterminate finalize, or
+/// just before the rename discards everything), a destination
+/// that appeared meanwhile is never overwritten, and cancel or
+/// failure leaves neither `dest` nor the temp file behind.
 pub(crate) fn compress_tar_gz_progress(
     paths: &[PathBuf],
     dest: &Path,
     progress: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<usize, CompressError> {
-    compress_progress(
-        paths,
-        dest,
-        progress,
-        TarWriter::new(),
-        |writer, arc, src, is_dir| {
-            if is_dir {
-                writer.add_dir(arc, 0o755, mtime_of(src).unwrap_or(0));
-            } else {
-                let bytes = std::fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
-                #[cfg(unix)]
-                let mode = {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::metadata(src)
-                        .map(|m| m.permissions().mode() & 0o777)
-                        .unwrap_or(0o644)
-                };
-                #[cfg(not(unix))]
-                let mode = 0o644;
-                writer.add_file(arc, &bytes, mode, mtime_of(src).unwrap_or(0));
+    use std::io::Write as _;
+
+    let items = collect_for_compress(paths).map_err(CompressError::Failed)?;
+    let total = compress_total(&items);
+    let temp = partial_temp_path(dest);
+    let mut done: u64 = 0;
+    let result = (|| -> Result<usize, CompressError> {
+        let failed = |path: &Path, e: std::io::Error| {
+            CompressError::Failed(format!("{}: {e}", path.display()))
+        };
+        let file = std::fs::File::create(&temp).map_err(|e| failed(&temp, e))?;
+        // Tar bytes go into the gzip writer, gzip members into the
+        // buffered temp file.
+        let mut writer =
+            TarStreamWriter::new(GzipWriter::new(std::io::BufWriter::new(file), 0, None));
+        for (arc, src, is_dir) in &items {
+            if *is_dir {
+                writer
+                    .add_dir(arc, 0o755, mtime_of(src).unwrap_or(0))
+                    .map_err(|e| failed(src, e))?;
+                continue;
             }
-            Ok(())
-        },
-        |writer| gzip(&writer.finish(), 0, None),
-    )
+            if !progress(done, total) {
+                return Err(CompressError::Cancelled);
+            }
+            // Size/mode/mtime from one metadata read, contents
+            // streamed from the open file: a file that shrinks
+            // between the two is a named error from the tar
+            // writer, never a silently short entry.
+            let meta = std::fs::metadata(src).map_err(|e| failed(src, e))?;
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode() & 0o777
+            };
+            #[cfg(not(unix))]
+            let mode = 0o644;
+            let mut source = std::fs::File::open(src).map_err(|e| failed(src, e))?;
+            writer
+                .add_file_reader(
+                    arc,
+                    meta.len(),
+                    &mut source,
+                    mode,
+                    mtime_of_meta(&meta).unwrap_or(0),
+                )
+                .map_err(|e| failed(src, e))?;
+            done += meta.len();
+        }
+        // Finalize: flush the last gzip member, indeterminate
+        // until it lands; a cancel here still discards everything.
+        if !progress(done, 0) {
+            return Err(CompressError::Cancelled);
+        }
+        let gzip = writer.finish().map_err(|e| failed(dest, e))?;
+        let mut sink = gzip.finish().map_err(|e| failed(dest, e))?;
+        sink.flush().map_err(|e| failed(dest, e))?;
+        drop(sink); // close the temp file before renaming it
+        if !progress(done, total) {
+            return Err(CompressError::Cancelled);
+        }
+        if dest.exists() {
+            return Err(CompressError::Failed(format!(
+                "{} already exists",
+                dest.display()
+            )));
+        }
+        std::fs::rename(&temp, dest).map_err(|e| failed(dest, e))?;
+        Ok(items.len())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    } else {
+        let _ = progress(total, total);
+    }
+    result
 }
 
 /// Compress `paths` into a new 7Z at `dest` (one solid folder,
@@ -3534,6 +3609,61 @@ mod tests {
         let result = compress_zip_progress(&[src.clone()], &dest, &mut |_, total| total != 0);
         assert!(matches!(result, Err(CompressError::Cancelled)));
         assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1611_tar_gz_streaming_large_cancel_and_existing_dest() {
+        let dir = tempdir("chief1611-tar-gz-stream");
+        // >1 MiB source: the archive spans multiple gzip members
+        // and must roundtrip byte-exact through the normal
+        // listing/extract path.
+        let block: Vec<u8> = (0..4096u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let payload = block.repeat(400); // 1_638_400 bytes
+        let src = dir.join("big.bin");
+        std::fs::write(&src, &payload).unwrap();
+        let empty = dir.join("empty.txt");
+        std::fs::write(&empty, b"").unwrap();
+
+        let dest = dir.join("out.tar.gz");
+        let count = compress_tar_gz(&[src.clone(), empty.clone()], &dest).unwrap();
+        assert_eq!(count, 2);
+        let data = std::fs::read(&dest).unwrap();
+        let entries = list_archive_with_password(&data, None).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["big.bin", "empty.txt"]);
+        let out = dir.join("extracted");
+        let written = extract_all(&data, &entries, &out, None, None).unwrap();
+        assert_eq!(written.written.len(), 2);
+        assert_eq!(std::fs::read(out.join("big.bin")).unwrap(), payload);
+        assert!(std::fs::read(out.join("empty.txt")).unwrap().is_empty());
+
+        // Cancel at the indeterminate finalize (after streaming):
+        // no dest, no partial temp left behind.
+        let cancelled = dir.join("cancelled.tar.gz");
+        let result =
+            compress_tar_gz_progress(&[src.clone()], &cancelled, &mut |_, total| total != 0);
+        assert!(matches!(result, Err(CompressError::Cancelled)));
+        assert!(!cancelled.exists());
+
+        // A destination that already exists is refused at rename
+        // time and left byte-identical.
+        let existing = dir.join("existing.tar.gz");
+        std::fs::write(&existing, b"keep me").unwrap();
+        let err = compress_tar_gz(&[src], &existing).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep me");
+
+        // No partial temp files from any of the three runs.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("crabby-partial"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
