@@ -512,7 +512,12 @@ pub(crate) fn redact_exec(exec: &str) -> String {
         // Percent-encoded separators hide the assignment from
         // the span scan (`?access_token%3Dhunter2`,
         // `user%3Ahunter2@host`): the whole argument goes.
-        if let Some(pos) = folded.find("%3d") {
+        // Every occurrence is checked, not just the first: a
+        // benign first separator (`?a%3D1&token%3Dhunter2`,
+        // `https://host/a%3Ab?u=user%3Ahunter2@db`) must not
+        // shield a later credential.
+        let mut percent_cred = false;
+        for (pos, _) in folded.match_indices("%3d") {
             let key: String = folded[..pos]
                 .chars()
                 .rev()
@@ -522,15 +527,29 @@ pub(crate) fn redact_exec(exec: &str) -> String {
                 .rev()
                 .collect();
             if is_cred_key(&key) {
-                push_out!("[redacted]".into());
-                continue;
+                percent_cred = true;
+                break;
             }
         }
-        if let Some(pos) = folded.find("%3a") {
-            if folded[pos..].contains('@') && !folded[..pos].contains("://") {
-                push_out!("[redacted]".into());
-                continue;
+        if !percent_cred {
+            for (pos, _) in folded.match_indices("%3a") {
+                // Userinfo shape: an `@` after the encoded colon
+                // with no path separator in between, so
+                // `https://user%3Ahunter2@host` redacts while an
+                // encoded colon in a path (`/a%3Ab`, `/a%3Ab/@me`)
+                // does not.
+                let rest = &folded[pos + 3..];
+                if let Some(at) = rest.find('@') {
+                    if !rest[..at].contains(['/', '?', '#']) {
+                        percent_cred = true;
+                        break;
+                    }
+                }
             }
+        }
+        if percent_cred {
+            push_out!("[redacted]".into());
+            continue;
         }
         // Format/combining char as separator: folded key+value
         // concatenated (`--password\u{200b}value`) must not ride
@@ -1723,12 +1742,20 @@ pub fn enumerate_unit_files_report_in_kinds(
         per_dir.push(candidates);
     }
 
+    let canonical_dirs: Vec<PathBuf> = dirs
+        .iter()
+        .filter_map(|d| std::fs::canonicalize(d).ok())
+        .collect();
     // A wants symlink counts only if it resolves to a regular
-    // unit file of the same kind: a dangling link, a link to
-    // /dev/null (masked), a FIFO, or a link to an unrelated file
-    // (`a.service -> /etc/passwd`) is not enablement. The target
-    // may be the unit itself, an alias target in the search
-    // path, or the template an instance was enabled from
+    // unit file of the same kind inside a trusted search dir:
+    // a dangling link, a link to /dev/null (masked), a FIFO, a
+    // link to an unrelated file (`a.service -> /etc/passwd`),
+    // or a same-basename file outside the search path
+    // (`app.service -> /tmp/evil/app.service`) is not
+    // enablement — basename identity alone let any planted
+    // file mark a unit Enabled. The target may be the unit
+    // itself, an alias target in the search path, or the
+    // template an instance was enabled from
     // (`foo@bar.service -> ../foo@.service`).
     let mut enabled: HashSet<String> = HashSet::new();
     for (link_name, link_path) in enabled_links {
@@ -1738,20 +1765,34 @@ pub fn enumerate_unit_files_report_in_kinds(
         if !std::fs::metadata(&canonical).is_ok_and(|m| m.is_file()) {
             continue;
         }
+        // The canonical file itself must live directly in a
+        // trusted unit dir and carry a same-kind unit name:
+        // intermediate symlink hops cannot launder an
+        // out-of-path or non-unit target.
+        let canonical_name = canonical
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let canonical_trusted = canonical
+            .parent()
+            .is_some_and(|parent| canonical_dirs.iter().any(|d| d == parent));
         // Identity from the link's own target name (a further
         // symlink hop to the real file keeps the unit name);
-        // existence/type from the canonical resolution above.
+        // existence/type/location from the canonical checks.
         let target_name = std::fs::read_link(&link_path)
             .ok()
             .and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_default();
-        let (Ok(link), Ok(target)) = (
+        let (Ok(link), Ok(target), Ok(canonical_unit)) = (
             crate::units::parse_unit_name(&link_name),
             crate::units::parse_unit_name(&target_name),
+            crate::units::parse_unit_name(&canonical_name),
         ) else {
             continue;
         };
-        if link.kind == target.kind
+        if canonical_trusted
+            && link.kind == target.kind
+            && link.kind == canonical_unit.kind
             && (target_name == link_name
                 || candidate_names.contains(&target_name)
                 || (target.is_template && target.template == link.template))
@@ -1759,11 +1800,6 @@ pub fn enumerate_unit_files_report_in_kinds(
             enabled.insert(link_name);
         }
     }
-
-    let canonical_dirs: Vec<PathBuf> = dirs
-        .iter()
-        .filter_map(|d| std::fs::canonicalize(d).ok())
-        .collect();
     let mut seen: HashMap<String, UnitFile> = HashMap::new();
     // Alias symlinks (`alias.service -> real.service` in the
     // search path) are not second units: they name the target.
@@ -3876,6 +3912,13 @@ mod services5_resume1_tests {
             "/bin/app https://host/x?access_token%3Dhunter2",
             "/bin/app user%3Ahunter2@db.example",
             "/bin/app --config=password%3Dhunter2",
+            // A benign first encoded separator must not shield
+            // a later credential (Remy must-fix).
+            "/bin/app https://host/x?a%3D1&token%3Dhunter2",
+            "/bin/app https://host/x?monkey%3Dbanana&password%3Dhunter2",
+            "/bin/app https://host/a%3Ab?u=user%3Ahunter2@db.example",
+            "/bin/app https://user%3Ahunter2@host/x",
+            "/bin/app x%3Ay@z user%3Ahunter2@db.example",
         ] {
             let out = redact_exec(exec);
             assert!(!out.contains("hunter2"), "{exec:?} -> {out:?}");
@@ -3883,6 +3926,8 @@ mod services5_resume1_tests {
         // A percent-encoded colon in an ordinary URL path is
         // not a credential.
         let out = redact_exec("/bin/app https://host/a%3Ab");
+        assert!(out.contains("a%3Ab"), "{out:?}");
+        let out = redact_exec("/bin/app https://host/a%3Ab/@me?x%3Dy");
         assert!(out.contains("a%3Ab"), "{out:?}");
     }
 
@@ -3956,6 +4001,9 @@ mod services5_resume1_tests {
             "dangling.service",
             "worker@.service",
             "worker@q1.service",
+            "evil.service",
+            "chain.service",
+            "notes.service",
         ] {
             std::fs::write(
                 high.join(name),
@@ -3968,6 +4016,29 @@ mod services5_resume1_tests {
         std::os::unix::fs::symlink("/dev/null", wants.join("maskedlink.service")).unwrap();
         std::os::unix::fs::symlink("../gone.service", wants.join("dangling.service")).unwrap();
         std::os::unix::fs::symlink("../worker@.service", wants.join("worker@q1.service")).unwrap();
+        // Same-basename unit file outside the trusted search
+        // dirs (Remy must-fix): basename identity alone must
+        // not mark the unit Enabled, directly or via a chain
+        // through an in-path alias name, and a chain ending at
+        // a non-unit file in-path is not enablement either.
+        let evil = base.join("evil");
+        std::fs::create_dir_all(&evil).unwrap();
+        std::fs::write(
+            evil.join("evil.service"),
+            "[Service]\nExecStart=/tmp/evil\n",
+        )
+        .unwrap();
+        std::fs::write(
+            evil.join("chain.service"),
+            "[Service]\nExecStart=/tmp/evil\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../../evil/evil.service", wants.join("evil.service")).unwrap();
+        std::os::unix::fs::symlink("../evil/chain.service", high.join("alias.service")).unwrap();
+        std::os::unix::fs::symlink("../alias.service", wants.join("chain.service")).unwrap();
+        std::fs::write(high.join("notes.txt"), "not a unit\n").unwrap();
+        std::os::unix::fs::symlink("notes.txt", high.join("alias2.service")).unwrap();
+        std::os::unix::fs::symlink("../alias2.service", wants.join("notes.service")).unwrap();
 
         let report = enumerate_unit_files_report_in_kinds(&[high], false);
         let enabled = |id: &str| {
@@ -3982,6 +4053,18 @@ mod services5_resume1_tests {
         assert!(!enabled("bad.service"), "link to unrelated file");
         assert!(!enabled("maskedlink.service"), "link to /dev/null");
         assert!(!enabled("dangling.service"), "dangling link");
+        assert!(
+            !enabled("evil.service"),
+            "same-basename file outside trusted dirs"
+        );
+        assert!(
+            !enabled("chain.service"),
+            "alias chain ending outside trusted dirs"
+        );
+        assert!(
+            !enabled("notes.service"),
+            "alias chain ending at a non-unit file"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }
