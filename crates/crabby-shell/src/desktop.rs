@@ -640,21 +640,13 @@ pub const MONTH_NAMES: [&str; 12] = [
 pub const WEEKDAY_SHORT: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
 
 pub fn is_leap(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    foundation::time::days_in_month(year, 2) == 29
 }
 
 pub fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 30,
+    match foundation::time::days_in_month(year, month) {
+        0 => 30,
+        n => n,
     }
 }
 

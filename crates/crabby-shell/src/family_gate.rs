@@ -135,7 +135,7 @@ fn validate_category(category: Option<&str>) -> Result<(), String> {
 }
 
 fn is_leap_year(year: i64) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    foundation::time::days_in_month(year, 2) == 29
 }
 
 /// Strict `YYYY-MM-DD` real calendar date (leap years
