@@ -50,12 +50,12 @@ use std::time::Duration;
 use crabby_backup::i18n::{locale_from_env, parse_locale_tag, tr, tr_count, BackupLocale};
 use crabby_backup::*;
 use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::chrome::{parse_render_size, DamagePresenter, PresentDecision};
 use crabby_suite_ui::{
     app_pal, app_palette, A11yKey, A11yKeyOutcome, AppPalette, HitMeta, SuiteA11y, Text, CRAB,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
-use render::framebuffer::{partial_present_region, DamageSet};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
@@ -173,25 +173,6 @@ fn palette_from_app(ap: AppPalette, suite_pal: suite::Pal, kind: ThemeKind) -> P
         bg_bottom: ap.bg_bottom,
         suite: suite_pal,
     }
-}
-
-/// Strict `CRABBY_BACKUP_RENDER_SIZE` parse: exactly
-/// `<digits>x<digits>`, no spaces/signs/leading zeros,
-/// within sane window bounds. Anything else is refused,
-/// never guessed (mirrors Clipboard/Image/Archive).
-fn parse_render_size(v: &str) -> Option<(u32, u32)> {
-    let (w, h) = v.split_once('x')?;
-    let parse = |t: &str| -> Option<u32> {
-        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        if t.len() > 1 && t.starts_with('0') {
-            return None;
-        }
-        t.parse().ok()
-    };
-    let (w, h) = (parse(w)?, parse(h)?);
-    ((640..=5120).contains(&w) && (480..=2880).contains(&h)).then_some((w, h))
 }
 
 // ---------- app state ----------
@@ -10984,12 +10965,6 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Damage-present decision: `None` = full present,
-/// `Some(region)` = present only that region.
-fn present_region_for(damage: &DamageSet, pw: u32, ph: u32) -> Option<(u32, u32, u32, u32)> {
-    partial_present_region(damage, pw, ph)
-}
-
 fn main() {
     // args_os: non-UTF-8 argv must refuse cleanly, not panic
     // inside env::args().
@@ -13771,9 +13746,9 @@ fn main() {
         None
     };
     app.async_backup = true;
-    // Reused frame buffers (previously allocated per frame).
-    let mut fb = Framebuffer::new(w.max(1), h.max(1));
-    let mut presented = Framebuffer::new(w.max(1), h.max(1));
+    // Shared damage presenter: reused buffers hoisted above
+    // the loop, identical frames skip present.
+    let mut presenter = DamagePresenter::new(w, h);
     loop {
         let mut dirty = true;
         if app.poll_backup_task() {
@@ -13834,21 +13809,22 @@ fn main() {
         if dirty {
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            if fb.width() != pw.max(1) || fb.height() != ph.max(1) {
-                fb.resize(pw.max(1), ph.max(1));
-            }
-            if presented.width() != pw.max(1) || presented.height() != ph.max(1) {
-                presented.resize(pw.max(1), ph.max(1));
-            }
-            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
-            let damage = fb.compute_damage(&presented);
-            if !damage.is_empty() {
-                match present_region_for(&damage, pw, ph) {
-                    Some(region) => window.present_region(fb.pixels(), pw, ph, region),
-                    None => window.present(fb.pixels(), pw, ph),
+            draw(
+                &mut app,
+                &text,
+                presenter.frame(pw, ph),
+                w as f32,
+                h as f32,
+                scale,
+            );
+            let (decision, pixels) = presenter.finish(pw, ph);
+            match decision {
+                PresentDecision::Skip => {}
+                PresentDecision::Region(x, y, rw, rh) => {
+                    window.present_region(pixels, pw, ph, (x, y, rw, rh))
                 }
+                PresentDecision::Full => window.present(pixels, pw, ph),
             }
-            std::mem::swap(&mut fb, &mut presented);
         }
     }
 }
@@ -13856,20 +13832,6 @@ fn main() {
 #[cfg(test)]
 mod gui_wiring_tests {
     use super::*;
-
-    #[test]
-    fn damage_present_region_decision() {
-        let a = Framebuffer::new(64, 48);
-        let b = Framebuffer::new(64, 48);
-        assert!(a.compute_damage(&b).is_empty());
-        let mut c = Framebuffer::new(64, 48);
-        c.set_pixel(10, 12, Color::WHITE);
-        let region = present_region_for(&c.compute_damage(&b), 64, 48).expect("small");
-        assert!(region.2 < 64 && region.3 < 48, "{region:?}");
-        let mut d = Framebuffer::new(64, 48);
-        d.fill(Color::WHITE);
-        assert!(present_region_for(&d.compute_damage(&b), 64, 48).is_none());
-    }
 
     #[test]
     fn health_lines_are_honest_without_snapshots_or_real_with_them() {
