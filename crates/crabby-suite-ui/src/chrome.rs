@@ -2579,6 +2579,81 @@ pub fn draw_dialog(
     d
 }
 
+/// Coral active-pill fill deepened until white text meets
+/// AA, for any accent the shared palette hands us.
+/// (Previously byte-identical copies in calendar, notes,
+/// quicksettings, store and task-manager design modules.)
+pub fn active_pill(accent: Color) -> Color {
+    let mut c = Color::rgb(accent.r, accent.g, accent.b);
+    for _ in 0..40 {
+        if Color::WHITE.contrast_ratio(c) >= 4.5 {
+            break;
+        }
+        c = c.lerp(Color::BLACK, 0.08);
+    }
+    c
+}
+
+/// Symlink-safe headless-render destination checks + write:
+/// refuses symlinked/non-regular destinations and symlinked
+/// parents (macOS /tmp|/var|/etc -> /private exempt).
+/// (Previously byte-identical copies in installer,
+/// quicksettings and widgets.)
+pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "refusing symlinked/non-regular render destination {}",
+                path.display()
+            ));
+        }
+    }
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let canonical = std::fs::canonicalize(dir).unwrap_or_default();
+                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
+                        && canonical
+                            .to_str()
+                            .map(|c| c.starts_with("/private/"))
+                            .unwrap_or(false);
+                    if !exempt {
+                        return Err(format!(
+                            "refusing symlinked render parent {}",
+                            dir.display()
+                        ));
+                    }
+                } else if !meta.is_dir() {
+                    return Err(format!(
+                        "render parent is not a directory: {}",
+                        dir.display()
+                    ));
+                }
+            }
+            Err(_) => break,
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
+pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    let dest = std::path::Path::new(path);
+    check_render_destination(dest)?;
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
+            check_render_destination(dest)?;
+        }
+    }
+    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+}
+
 /// Light/Dark/Glass segmented geometry: flush segments in
 /// one pill track at the header's right edge. Pure in `w`
 /// so tests exercise the real rects; segment width shrinks
@@ -2694,6 +2769,37 @@ impl DamagePresenter {
 mod tests {
     use super::*;
     use render::Framebuffer;
+
+    #[test]
+    fn active_pill_aa_any_accent() {
+        for a in [
+            Color::rgb(255, 255, 0),
+            Color::WHITE,
+            Color::rgb(240, 100, 35),
+            Color::rgb(0, 200, 255),
+        ] {
+            assert!(Color::WHITE.contrast_ratio(active_pill(a)) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn render_destination_refuses_symlink_and_writes_regular() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-render-dest-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.png");
+        write_render_png(target.to_str().unwrap(), b"png").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"png");
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.png");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(write_render_png(link.to_str().unwrap(), b"x").is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), b"png");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn theme_segment_rects_pin_installer_widgets_geometry() {
