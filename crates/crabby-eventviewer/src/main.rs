@@ -29,7 +29,9 @@ use crabby_suite_ui::{
     app_palette, app_palette_with_accent, load_shared_accent, scrim_alpha, shadow_alpha,
     wash_alpha, AccentChoice,
 };
-use crabby_suite_ui::{elevation, hover_fill, icon_token, radius_token, stroke, HoverFades};
+use crabby_suite_ui::{
+    content, elevation, hover_fill, icon_token, radius_token, stroke, HoverFades,
+};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -1087,7 +1089,7 @@ fn layout_content(w: f32, h: f32, source_count: usize) -> Layout {
     });
 
     let avail = (w - 264.0 - 48.0).max(320.0);
-    let cw = avail.min(1720.0);
+    let cw = avail.min(content::STANDARD);
     let cx = 264.0 + 24.0 + (avail - cw) / 2.0;
     let content = Rect::new(cx, 0.0, cw, h);
     let refresh_btn = Rect::new(content.right() - 92.0, 20.0, 92.0, 36.0);
@@ -3584,5 +3586,18 @@ mod stroke_token_tests {
         assert_eq!(stroke::GLYPH, 1.6);
         assert_eq!(stroke::EMPHASIS, 1.8);
         assert_eq!(stroke::FOCUS, 2.0);
+    }
+}
+
+#[cfg(test)]
+mod content_token_tests {
+    use super::content;
+
+    #[test]
+    fn content_max_width_level_pinned() {
+        // Shared layout.content.max-width.* level pins the
+        // exact nominal cap this app used before adoption;
+        // density does not scale a readability measure.
+        assert_eq!(content::STANDARD, 1720.0);
     }
 }
