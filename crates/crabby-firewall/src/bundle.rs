@@ -2301,6 +2301,23 @@ pub fn analyze(snap: &Snapshot) -> Vec<String> {
             out.push("firewall is OFF while rules exist; rules are not being enforced".into());
         }
     }
+    // Fail-open default: with a default-allow inbound policy,
+    // every packet no Block rule matches is accepted, however
+    // careful the rule list looks. This was previously
+    // invisible to analysis (only the OFF state was flagged).
+    // An unknown default (None) is not flagged here: several
+    // backends do not report one, and unknown enabled state is
+    // already reported above.
+    if snap.status.available
+        && snap.status.enabled != Some(false)
+        && snap.status.default_inbound == Some(crate::Action::Allow)
+    {
+        out.push(
+            "default inbound policy is Allow: inbound traffic that no Block rule \
+             matches is accepted (fail-open); consider a default Block policy"
+                .into(),
+        );
+    }
     if !snap.status.available {
         out.push(format!(
             "backend unavailable: {}",
@@ -3276,5 +3293,40 @@ mod firewall7_bundle_tests {
         }
         let out = analyze(&snap);
         assert!(!out.iter().any(|l| l.contains("opens SSH")), "{out:?}");
+    }
+}
+
+#[cfg(test)]
+mod firewall_depth_tests {
+    use super::*;
+
+    #[test]
+    fn analyze_flags_fail_open_default_inbound() {
+        let mut snap = crate::demo_snapshot();
+        snap.status.available = true;
+        snap.status.enabled = Some(true);
+        snap.status.default_inbound = Some(crate::Action::Allow);
+        let out = analyze(&snap);
+        assert!(
+            out.iter()
+                .any(|l| l.contains("default inbound policy is Allow")),
+            "{out:?}"
+        );
+        // Default Block and unknown defaults are not flagged.
+        snap.status.default_inbound = Some(crate::Action::Block);
+        assert!(!analyze(&snap)
+            .iter()
+            .any(|l| l.contains("default inbound policy is Allow")));
+        snap.status.default_inbound = None;
+        assert!(!analyze(&snap)
+            .iter()
+            .any(|l| l.contains("default inbound policy is Allow")));
+        // When the firewall is OFF that finding already says
+        // rules are not enforced; no duplicate fail-open line.
+        snap.status.default_inbound = Some(crate::Action::Allow);
+        snap.status.enabled = Some(false);
+        assert!(!analyze(&snap)
+            .iter()
+            .any(|l| l.contains("default inbound policy is Allow")));
     }
 }
