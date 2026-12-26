@@ -891,8 +891,59 @@ pub fn config_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".config"));
     base.join("crabby-shell/config")
 }
+/// Largest shell config [`load_config`] will load. The config
+/// carries a dozen short keys (pinned list capped at 10), so
+/// 64 KiB is generous; a hostile or runaway file at the config
+/// path is refused by size instead of read into memory whole.
+pub const MAX_SHELL_CONFIG_BYTES: u64 = 64 * 1024;
+/// Largest persisted clipboard history loaded: at most 200
+/// entries (config clamp) of at most 64 KiB each, plus escape
+/// expansion, fits well inside 16 MiB.
+pub const MAX_CLIPBOARD_HISTORY_BYTES: u64 = 16 * 1024 * 1024;
+/// Largest persisted notification store loaded: 50 items with
+/// field caps (body 1000 chars, title 200, ...) fit well
+/// inside 4 MiB even fully escaped.
+pub const MAX_NOTIFICATIONS_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Single-open bounded text read for shell state files: the
+/// `take(cap + 1)` is the enforcement (a metadata-then-read
+/// pair lets a swapped or growing file, or a special file
+/// whose metadata length is 0, be read without bound).
+/// Non-regular files are refused; the Unix open is
+/// non-blocking so a FIFO at the path cannot hang the shell.
+/// Symlinks to regular files still load (a symlinked config
+/// is a legitimate user setup). Strict UTF-8, matching the
+/// `read_to_string` this replaces. `None` on any failure:
+/// callers fall back to defaults, as before.
+fn read_text_capped(path: &Path, cap: u64) -> Option<String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o4000; // O_NONBLOCK
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0004; // O_NONBLOCK (macOS/BSD)
+        options.custom_flags(flags);
+    }
+    let file = options.open(path).ok()?;
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > cap {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 pub fn load_config() -> ShellConfig {
-    std::fs::read_to_string(config_path())
+    read_text_capped(&config_path(), MAX_SHELL_CONFIG_BYTES)
         .map(|t| ShellConfig::parse(&t))
         .unwrap_or_default()
 }
@@ -1922,8 +1973,7 @@ impl ClipboardHistory {
         Ok(withheld)
     }
     pub fn load_from(path: &Path, max: usize) -> ClipboardHistory {
-        std::fs::read_to_string(path)
-            .ok()
+        read_text_capped(path, MAX_CLIPBOARD_HISTORY_BYTES)
             .and_then(|t| ClipboardHistory::deserialize(&t, max))
             .unwrap_or_else(|| ClipboardHistory::new(max))
     }
@@ -2013,8 +2063,7 @@ impl NotificationCenter {
         atomic_write_private(path, self.serialize().as_bytes())
     }
     pub fn load_from(path: &Path, max: usize) -> NotificationCenter {
-        std::fs::read_to_string(path)
-            .ok()
+        read_text_capped(path, MAX_NOTIFICATIONS_BYTES)
             .and_then(|t| NotificationCenter::deserialize(&t, max))
             .unwrap_or_else(|| NotificationCenter {
                 max: max.max(1),
@@ -2138,6 +2187,53 @@ mod persistence_tests {
         assert_eq!(back.items()[0].id, 7);
         assert_eq!(back.items()[0].actions.len(), 2);
         assert!(back.next_id() > 7);
+    }
+    #[test]
+    fn capped_state_loads_refuse_oversize_and_non_regular() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-shell-capped-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Config cap: exactly at cap loads, one byte over refuses.
+        let cfg = dir.join("config");
+        std::fs::write(&cfg, "x".repeat(MAX_SHELL_CONFIG_BYTES as usize)).unwrap();
+        assert!(read_text_capped(&cfg, MAX_SHELL_CONFIG_BYTES).is_some());
+        std::fs::write(&cfg, "x".repeat(MAX_SHELL_CONFIG_BYTES as usize + 1)).unwrap();
+        assert!(read_text_capped(&cfg, MAX_SHELL_CONFIG_BYTES).is_none());
+        // A directory (non-regular) is refused, not read.
+        assert!(read_text_capped(&dir, MAX_SHELL_CONFIG_BYTES).is_none());
+        // Oversize clipboard / notification stores fall back to
+        // empty instead of being read whole; a valid small store
+        // still loads through the same path.
+        let clip = dir.join("clipboard");
+        std::fs::write(
+            &clip,
+            format!(
+                "crabby-shell-clipboard 1\n{}",
+                "y".repeat(MAX_CLIPBOARD_HISTORY_BYTES as usize)
+            ),
+        )
+        .unwrap();
+        assert!(ClipboardHistory::load_from(&clip, 10).entries().is_empty());
+        std::fs::write(&clip, "crabby-shell-clipboard 1\nhello\n").unwrap();
+        assert_eq!(ClipboardHistory::load_from(&clip, 10).entries(), ["hello"]);
+        let notes = dir.join("notifications");
+        std::fs::write(
+            &notes,
+            format!(
+                "crabby-shell-notifications 1\n{}",
+                "z".repeat(MAX_NOTIFICATIONS_BYTES as usize)
+            ),
+        )
+        .unwrap();
+        assert!(NotificationCenter::load_from(&notes, 50).items().is_empty());
+        assert!(NotificationCenter::load_from(&dir, 50).items().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn upsert_replaces_and_expire_due() {

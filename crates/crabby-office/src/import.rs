@@ -1770,8 +1770,43 @@ pub fn import_office(bytes: &[u8]) -> Result<ImportedOffice> {
 /// 0, be read without bound); the handle length check only
 /// fails fast. Non-regular files are refused.
 fn read_package_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
+    read_capped(path, cap, "package")
+}
+
+/// Bounded text-document read for the own-format / plain-text
+/// open path (`.crabdoc`, `.md`, `.txt`, `.csv`, ...), which
+/// previously used an unbounded `read_to_string` on a
+/// user-chosen path. Same single-open enforcement as the
+/// package read; strict UTF-8, matching `read_to_string`.
+/// The cap is the import total cap, so no document the
+/// package importer would accept is refused here for size.
+pub(crate) fn read_text_document(path: &Path) -> Result<String> {
+    read_text_document_capped(path, MAX_TOTAL_BYTES)
+}
+
+fn read_text_document_capped(path: &Path, cap: u64) -> Result<String> {
+    let bytes = read_capped(path, cap, "document")?;
+    String::from_utf8(bytes)
+        .map_err(|_| ImportError::Io(format!("{} is not valid UTF-8", path.display())))
+}
+
+fn read_capped(path: &Path, cap: u64, kind: &str) -> Result<Vec<u8>> {
     use std::io::Read;
-    let file = std::fs::File::open(path)
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Non-blocking Unix open so a FIFO at the path cannot
+    // hang the open before the regular-file check below.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o4000; // O_NONBLOCK
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0004; // O_NONBLOCK (macOS/BSD)
+        options.custom_flags(flags);
+    }
+    let file = options
+        .open(path)
         .map_err(|e| ImportError::Io(format!("{}: {e}", path.display())))?;
     let meta = file
         .metadata()
@@ -1784,7 +1819,7 @@ fn read_package_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
     }
     if meta.len() > cap {
         return Err(ImportError::Io(format!(
-            "{} exceeds the {cap}-byte package cap",
+            "{} exceeds the {cap}-byte {kind} cap",
             path.display()
         )));
     }
@@ -1794,7 +1829,7 @@ fn read_package_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
         .map_err(|e| ImportError::Io(format!("{}: {e}", path.display())))?;
     if bytes.len() as u64 > cap {
         return Err(ImportError::Io(format!(
-            "{} exceeds the {cap}-byte package cap",
+            "{} exceeds the {cap}-byte {kind} cap",
             path.display()
         )));
     }
@@ -9159,6 +9194,34 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         // A directory at the package path is refused, not read.
         let err = read_package_capped(&std::env::temp_dir(), 16).unwrap_err();
+        assert!(
+            matches!(&err, ImportError::Io(m) if m.contains("not a regular file")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn text_document_read_is_capped_and_utf8_strict() {
+        let path = std::env::temp_dir().join(format!(
+            "crabby-office-text-cap-test-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, "hello").unwrap();
+        assert_eq!(read_text_document_capped(&path, 5).unwrap(), "hello");
+        let err = read_text_document_capped(&path, 4).unwrap_err();
+        assert!(
+            matches!(&err, ImportError::Io(m) if m.contains("document cap")),
+            "{err:?}"
+        );
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        let err = read_text_document_capped(&path, 16).unwrap_err();
+        assert!(
+            matches!(&err, ImportError::Io(m) if m.contains("not valid UTF-8")),
+            "{err:?}"
+        );
+        let _ = std::fs::remove_file(&path);
+        // A directory at the document path is refused, not read.
+        let err = read_text_document_capped(&std::env::temp_dir(), 16).unwrap_err();
         assert!(
             matches!(&err, ImportError::Io(m) if m.contains("not a regular file")),
             "{err:?}"

@@ -1312,11 +1312,50 @@ impl EnvelopeLock {
     }
 }
 
+/// Largest lock-file content [`read_lock_token`] will load.
+/// Our token line is under 100 bytes; 4 KiB is generous. An
+/// oversize or non-regular file at the lock path reads as
+/// "not our lock" instead of being read whole (or, for a
+/// FIFO, blocking the drop).
+const MAX_LOCK_TOKEN_BYTES: u64 = 4 * 1024;
+
+/// Single-open bounded lock-token read: `take(cap + 1)` is
+/// the enforcement, non-regular files are refused, and the
+/// Unix open is non-blocking so a swapped-in FIFO cannot
+/// hang credential mutation cleanup. Strict UTF-8, matching
+/// the `read_to_string` this replaces.
+fn read_lock_token(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o4000; // O_NONBLOCK
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0004; // O_NONBLOCK (macOS/BSD)
+        options.custom_flags(flags);
+    }
+    let file = options.open(path).ok()?;
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_LOCK_TOKEN_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_LOCK_TOKEN_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 impl Drop for EnvelopeLock {
     fn drop(&mut self) {
         // Remove only our own lock: if it was deleted and
         // recreated by someone else, theirs stays.
-        if fs::read_to_string(&self.path).ok().as_deref() == Some(self.token.as_str()) {
+        if read_lock_token(&self.path).as_deref() == Some(self.token.as_str()) {
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -2386,6 +2425,35 @@ mod tests {
         let out = d.join("a.out");
         open_envelope_file(&sealed, &out, Credential::Password("a fresher password")).unwrap();
         assert_eq!(fs::read(&out).unwrap(), b"locked envelope");
+        fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn lock_drop_read_is_capped_and_refuses_non_regular() {
+        let d = dir("lockcap");
+        // Oversize content at the lock path is not read whole
+        // and never counts as our lock, so drop leaves it.
+        let lock_path = d.join("big.crabby-lock");
+        fs::write(&lock_path, "x".repeat(MAX_LOCK_TOKEN_BYTES as usize + 1)).unwrap();
+        assert!(read_lock_token(&lock_path).is_none());
+        drop(EnvelopeLock {
+            path: lock_path.clone(),
+            token: "x".repeat(MAX_LOCK_TOKEN_BYTES as usize + 1),
+        });
+        assert!(lock_path.exists(), "oversize lock content must stay");
+        // A directory (non-regular) is refused, not read.
+        assert!(read_lock_token(&d).is_none());
+        // Our own small token still reads back and drop removes it.
+        fs::write(&lock_path, "pid 1 unix 1 token abc\n").unwrap();
+        assert_eq!(
+            read_lock_token(&lock_path).as_deref(),
+            Some("pid 1 unix 1 token abc\n")
+        );
+        drop(EnvelopeLock {
+            path: lock_path.clone(),
+            token: "pid 1 unix 1 token abc\n".to_string(),
+        });
+        assert!(!lock_path.exists(), "own lock removed on drop");
         fs::remove_dir_all(&d).ok();
     }
 

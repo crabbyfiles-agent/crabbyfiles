@@ -1637,7 +1637,25 @@ crates/crabby-office/GAPS.md.
 /// allocation in a headless check.
 fn read_lint_text(path: &str, max: u64) -> Result<String, String> {
     use std::io::Read as _;
-    let file = std::fs::File::open(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    // Single non-blocking (Unix) open + regular-file check:
+    // a FIFO at the path must refuse, not hang the check.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o4000; // O_NONBLOCK
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0004; // O_NONBLOCK (macOS/BSD)
+        options.custom_flags(flags);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("cannot read {path}: {e}"))?;
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err(format!("cannot read {path}: not a regular file"));
+    }
     let mut buf = Vec::new();
     file.take(max + 1)
         .read_to_end(&mut buf)
@@ -4473,6 +4491,20 @@ mod tests {
         let a = parse_argv(argv(&["one.odt", "two.docx"])).unwrap();
         assert_eq!(a.open.as_deref(), Some("one.odt"));
         assert_eq!(a.extra_files, ["two.docx"]);
+    }
+
+    #[test]
+    fn lint_text_read_refuses_non_regular_and_oversize() {
+        // A directory is refused by name, not read or hung on.
+        let dir = std::env::temp_dir();
+        let err = read_lint_text(dir.to_str().unwrap(), 16).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        let path = dir.join(format!("crabby-office-lint-cap-{}.txt", std::process::id()));
+        std::fs::write(&path, "hello").unwrap();
+        assert_eq!(read_lint_text(path.to_str().unwrap(), 5).unwrap(), "hello");
+        let err = read_lint_text(path.to_str().unwrap(), 4).unwrap_err();
+        assert!(err.contains("exceeds 4 byte cap"), "{err}");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

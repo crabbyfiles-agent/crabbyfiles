@@ -29,7 +29,7 @@ use crate::figures_index::FiguresIndex;
 use crate::footnote_manager::FootnoteManagerBook;
 use crate::handouts::HandoutsBook;
 use crate::i18n::Locale;
-use crate::import::{import_path, ImportedOffice};
+use crate::import::{import_path, read_text_document, ImportedOffice};
 use crate::inspector::{DocumentInspector, InspectorCategory};
 use crate::lint::{lint_deck, lint_sheets, lint_writer, LintPolicy, LintReport, LintSeverity};
 use crate::mail_merge::{plan_merge, preview_record, FieldMapping, MailMergePlan, MergeSource};
@@ -657,7 +657,11 @@ impl OfficeApp {
             app.open_error = Some(format!("{name}: {e}"));
             false
         };
-        let text = match std::fs::read_to_string(path) {
+        // Bounded single-open read (256 MiB import total cap,
+        // non-regular refused, strict UTF-8): a hostile or
+        // runaway text file is refused by name instead of
+        // being read into memory whole.
+        let text = match read_text_document(path) {
             Ok(t) => t,
             Err(e) => return fail(self, e.to_string()),
         };
