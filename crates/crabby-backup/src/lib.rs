@@ -2142,9 +2142,11 @@ pub(crate) fn is_invisible_format_char(c: char) -> bool {
 /// (a hard link passes every symlink check). Paths that
 /// stage a temp and rename over the name, or create_new,
 /// replace/unlink only the name and need no such guard.
-/// Non-Unix std exposes no link count here, so the check is
-/// Unix-only, like the scrub paths: on Windows a hardlinked
-/// in-place target remains a documented residual.
+/// Metadata alone carries the count only on Unix; on Windows
+/// use [`file_is_single_link`] on the opened handle (std
+/// metadata does not expose it there). This pre-check stays
+/// as the early refusal where it can see the count; the
+/// handle check before writing is the authoritative one.
 pub(crate) fn is_single_link(md: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
@@ -2155,6 +2157,71 @@ pub(crate) fn is_single_link(md: &fs::Metadata) -> bool {
     {
         let _ = md;
         true
+    }
+}
+
+/// Handle form of [`is_single_link`]: Unix reads `nlink` from
+/// the handle metadata, Windows asks the handle
+/// (`GetFileInformationByHandle`). Fail-closed: a
+/// metadata/handle error counts as multi-link, so a caller
+/// refusing hardlink escapes refuses rather than guessing.
+/// The inode checked is the inode about to be written, so a
+/// path swap cannot race the check.
+pub(crate) fn file_is_single_link(file: &fs::File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        file.metadata().map(|m| m.nlink() <= 1).unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle as _;
+        #[repr(C)]
+        #[derive(Default)]
+        struct ByHandleFileInformation {
+            file_attributes: u32,
+            creation_time: [u32; 2],
+            last_access_time: [u32; 2],
+            last_write_time: [u32; 2],
+            volume_serial_number: u32,
+            file_size_high: u32,
+            file_size_low: u32,
+            number_of_links: u32,
+            file_index_high: u32,
+            file_index_low: u32,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFileInformationByHandle(
+                file: *mut c_void,
+                information: *mut ByHandleFileInformation,
+            ) -> i32;
+        }
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: `file` is a live opened handle for the whole
+        // call and `info` is a valid writable out-pointer of
+        // the exact repr(C) layout the API fills.
+        let ok =
+            unsafe { GetFileInformationByHandle(file.as_raw_handle() as *mut c_void, &mut info) };
+        ok != 0 && info.number_of_links <= 1
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        true
+    }
+}
+
+/// Path form for sites that stamp metadata by name and hold
+/// no handle: open no-follow and check that handle.
+/// Fail-closed (unopenable counts as multi-link); callers
+/// either refuse or skip an optional in-place touch, never
+/// write through on a guess.
+pub(crate) fn path_is_single_link(path: &Path) -> bool {
+    match open_regular_no_follow(path) {
+        Ok(file) => file_is_single_link(&file),
+        Err(_) => false,
     }
 }
 
@@ -3153,7 +3220,7 @@ pub fn append_history(job_dir: &Path, entry: &HistoryEntry) -> Result<()> {
     // writing: a hard link swapped in after the check above
     // must not be appended through.
     let opened = f.metadata()?;
-    if !opened.is_file() || !is_single_link(&opened) {
+    if !opened.is_file() || !file_is_single_link(&f) {
         return invalid(format!(
             "refusing to append history: {} is not a regular single-link file",
             path.display()
@@ -6692,8 +6759,7 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                     // the in-place mode/mtime stamp would rewrite
                     // the victim's metadata, so refuse instead.
                     HardlinkLanding::Unavailable => {
-                        let md = fs::symlink_metadata(&a.destination)?;
-                        if !is_single_link(&md) {
+                        if !path_is_single_link(&a.destination) {
                             return invalid(format!(
                                 "restore refused: {} is hardlinked to another file; refusing to stamp metadata through it; re-plan",
                                 a.destination.display()
@@ -6764,11 +6830,19 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                     }
                     #[cfg(windows)]
                     {
-                        if let Ok(md) = fs::metadata(&a.destination) {
-                            let mut perms = md.permissions();
-                            if perms.readonly() {
-                                perms.set_readonly(false);
-                                fs::set_permissions(&a.destination, perms)?;
+                        // Same single-link rule as Unix above:
+                        // clearing read-only on a hardlinked
+                        // target would widen the victim's mode;
+                        // the rename landing needs no writable
+                        // file, so leave a multi-link target as
+                        // found and replace it by name.
+                        if path_is_single_link(&a.destination) {
+                            if let Ok(md) = fs::metadata(&a.destination) {
+                                let mut perms = md.permissions();
+                                if perms.readonly() {
+                                    perms.set_readonly(false);
+                                    fs::set_permissions(&a.destination, perms)?;
+                                }
                             }
                         }
                     }
@@ -13193,7 +13267,7 @@ mod hardlink_tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn hardlinked_history_log_append_refused_victim_untouched() {
         let tmp = TempDir::new("history-hardlink");
