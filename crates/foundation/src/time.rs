@@ -20,12 +20,18 @@ pub fn now_unix_u64() -> u64 {
         .unwrap_or(0)
 }
 
+/// Gregorian leap year: divisible by 4, except centuries
+/// not divisible by 400.
+pub fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
 /// Days in a Gregorian month; 0 for an invalid month.
 pub fn days_in_month(year: i64, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 if is_leap_year(year) => 29,
         2 => 28,
         _ => 0,
     }
@@ -61,7 +67,9 @@ pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{civil_from_days, days_from_civil, days_in_month, now_unix, now_unix_u64};
+    use super::{
+        civil_from_days, days_from_civil, days_in_month, is_leap_year, now_unix, now_unix_u64,
+    };
 
     #[test]
     fn now_unix_is_plausible_and_monotonic_enough() {
@@ -74,6 +82,13 @@ mod tests {
 
     #[test]
     fn days_in_month_leap_and_invalid() {
+        assert!(is_leap_year(2024));
+        assert!(!is_leap_year(1900));
+        assert!(is_leap_year(2000));
+        assert!(!is_leap_year(2026));
+        assert!(is_leap_year(0));
+        assert!(is_leap_year(-400));
+        assert!(!is_leap_year(-100));
         assert_eq!(days_in_month(2024, 2), 29);
         assert_eq!(days_in_month(1900, 2), 28);
         assert_eq!(days_in_month(2000, 2), 29);
