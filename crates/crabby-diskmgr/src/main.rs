@@ -23,7 +23,9 @@ use std::time::{Duration, Instant};
 
 use crabby_diskmgr::*;
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{hover_fill, radius_token, shadow_alpha, HoverFades};
+use crabby_suite_ui::{
+    hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -1479,7 +1481,7 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             if selected {
                 tk.panel2
             } else {
-                tk.panel2.with_alpha(120)
+                tk.panel2.with_alpha(wash_alpha::SURFACE)
             },
         );
         if !selected && fade > 0.001 {
@@ -2002,7 +2004,7 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
             } else if r.contains(app.hover) {
                 tk.panel2
             } else {
-                tk.panel2.with_alpha(90)
+                tk.panel2.with_alpha(wash_alpha::PANEL_RESTING)
             },
         );
         if selected {
@@ -2388,7 +2390,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             btn,
             radius_token(10.0),
             if btn.contains(app.hover) {
-                tk.danger.with_alpha(30)
+                tk.danger.with_alpha(wash_alpha::HOVER_TINT)
             } else {
                 tk.panel2
             },
@@ -2416,7 +2418,11 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let tk = app.tk();
     let Some(d) = &app.dialog else { return };
-    p.rounded_rect(Rect::new(0.0, 0.0, w, h), 0.0, Color::BLACK.with_alpha(150));
+    p.rounded_rect(
+        Rect::new(0.0, 0.0, w, h),
+        0.0,
+        Color::BLACK.with_alpha(scrim_alpha::STRONG),
+    );
     let r = dialog_rect(w, h);
     let destructive = d.kind.is_destructive();
     // Opaque content surface from the shared palette.
@@ -2604,11 +2610,12 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
     let ready = app.dialog_ready();
     let confirm_bg = if destructive {
-        tk.danger.with_alpha(if ready { 255 } else { 90 })
+        tk.danger
+            .with_alpha(if ready { 255 } else { wash_alpha::DISABLED })
     } else if ready {
         app.tk().accent
     } else {
-        app.tk().accent.with_alpha(90)
+        app.tk().accent.with_alpha(wash_alpha::DISABLED)
     };
     p.rounded_rect(confirm, radius_token(10.0), confirm_bg);
     let confirm_label = if destructive {
@@ -3515,6 +3522,15 @@ mod audit_disk3_gui_tests {
         assert_eq!(shadow_alpha::FLOATING, 36);
         assert_eq!(shadow_alpha::CARD, 80);
         assert_eq!(shadow_alpha::DIALOG_STRONG, 160);
+    }
+
+    #[test]
+    fn scrim_wash_alpha_levels_pinned() {
+        assert_eq!(wash_alpha::SURFACE, 120);
+        assert_eq!(wash_alpha::PANEL_RESTING, 90);
+        assert_eq!(wash_alpha::HOVER_TINT, 30);
+        assert_eq!(scrim_alpha::STRONG, 150);
+        assert_eq!(wash_alpha::DISABLED, 90);
     }
 
     #[test]

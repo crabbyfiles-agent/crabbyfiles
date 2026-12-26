@@ -23,7 +23,9 @@
 //! launches are dry runs and say so.
 
 use crabby_suite_ui::chrome;
-use crabby_suite_ui::{hover_fill, radius_token, shadow_alpha, HoverFades};
+use crabby_suite_ui::{
+    hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+};
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -1363,7 +1365,10 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout, cy: f32) {
 /// card over a dimmed frame, exact argv shown.
 fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
     let app_pal = app_palette(app.kind);
-    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
+    p.fill_rect(
+        Rect::new(0.0, 0.0, w, h),
+        Color::BLACK.with_alpha(scrim_alpha::MEDIUM),
+    );
     let card = Rect::new(w / 2.0 - 280.0, h / 2.0 - 130.0, 560.0, 260.0);
     p.shadow(
         card,
@@ -1421,7 +1426,11 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
     }
     if !cmd.is_empty() {
         let cmd_r = Rect::new(card.x() + 32.0, card.y() + 152.0, card.width() - 64.0, 36.0);
-        p.rounded_rect(cmd_r, radius_token(10.0), Color::WHITE.with_alpha(24));
+        p.rounded_rect(
+            cmd_r,
+            radius_token(10.0),
+            Color::WHITE.with_alpha(wash_alpha::HOVER),
+        );
         text.draw(
             p,
             &text.fit(&cmd, 12.5, cmd_r.width() - 24.0),
@@ -1433,7 +1442,11 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
     }
     let cancel = Rect::new(card.right() - 252.0, card.bottom() - 58.0, 104.0, 38.0);
     let confirm = Rect::new(card.right() - 136.0, card.bottom() - 58.0, 104.0, 38.0);
-    p.rounded_rect(cancel, radius_token(19.0), Color::WHITE.with_alpha(28));
+    p.rounded_rect(
+        cancel,
+        radius_token(19.0),
+        Color::WHITE.with_alpha(wash_alpha::CHIP),
+    );
     text.draw_center(
         p,
         "Cancel",
@@ -1543,7 +1556,11 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
         let label = "DEMO DATA";
         let cw = text.width(label, 11.0) + 18.0;
         let r = Rect::new(after_field, y + 8.0, cw, 24.0);
-        p.rounded_rect(r, radius_token(12.0), pal.accent.with_alpha(36));
+        p.rounded_rect(
+            r,
+            radius_token(12.0),
+            pal.accent.with_alpha(wash_alpha::TINT),
+        );
         p.border(r, radius_token(12.0), 1.0, pal.accent.with_alpha(140));
         text.draw_center(
             p,
@@ -2137,7 +2154,11 @@ fn draw_linux_sidebar(
         if active {
             p.rounded_rect(r, radius_token(9.0), pal.accent);
         } else if r.contains(app.hover) {
-            p.rounded_rect(r, radius_token(9.0), Color::WHITE.with_alpha(24));
+            p.rounded_rect(
+                r,
+                radius_token(9.0),
+                Color::WHITE.with_alpha(wash_alpha::HOVER),
+            );
         }
         text.draw_bold(
             p,
@@ -2563,9 +2584,9 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
         if app.menu_open {
             pal.accent
         } else if start.contains(app.hover) {
-            Color::WHITE.with_alpha(36)
+            Color::WHITE.with_alpha(wash_alpha::TINT)
         } else {
-            Color::WHITE.with_alpha(20)
+            Color::WHITE.with_alpha(wash_alpha::RESTING)
         },
     );
     draw_start_glyph(
@@ -2601,7 +2622,11 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
         }
         let r = Rect::new(cx, y + 8.0, 38.0, TASKBAR_H - 16.0);
         if r.contains(app.hover) {
-            p.rounded_rect(r, radius_token(8.0), Color::WHITE.with_alpha(30));
+            p.rounded_rect(
+                r,
+                radius_token(8.0),
+                Color::WHITE.with_alpha(wash_alpha::HOVER_TINT),
+            );
         }
         draw_app_icon(
             text,
@@ -3392,6 +3417,16 @@ mod args_tests {
     fn shadow_alpha_levels_pinned() {
         assert_eq!(shadow_alpha::GLOW_SOFT, 64);
         assert_eq!(shadow_alpha::GLOW, 70);
+    }
+
+    #[test]
+    fn scrim_wash_alpha_levels_pinned() {
+        assert_eq!(scrim_alpha::MEDIUM, 120);
+        assert_eq!(wash_alpha::HOVER, 24);
+        assert_eq!(wash_alpha::CHIP, 28);
+        assert_eq!(wash_alpha::TINT, 36);
+        assert_eq!(wash_alpha::RESTING, 20);
+        assert_eq!(wash_alpha::HOVER_TINT, 30);
     }
 
     #[test]

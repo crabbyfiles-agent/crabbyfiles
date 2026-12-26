@@ -30,8 +30,8 @@ use crabby_security::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::chrome::Hits;
 use crabby_suite_ui::{
-    app_palette, app_palette_with_accent, load_shared_accent, shadow_alpha, A11yKey,
-    A11yKeyOutcome, AccentChoice, HitMeta, SuiteA11y,
+    app_palette, app_palette_with_accent, load_shared_accent, scrim_alpha, shadow_alpha,
+    wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, SuiteA11y,
 };
 use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
 use crabby_text::{AlphaBitmap, Font};
@@ -1714,7 +1714,7 @@ fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
 fn pill(text: &Text, p: &mut Painter, label: &str, right: f32, cy: f32, color: Color) -> Rect {
     let w = text.width(label, 12.0) + 38.0;
     let r = Rect::new(right - w, cy - 13.0, w, 26.0);
-    p.rounded_rect(r, radius_token(13.0), color.with_alpha(34));
+    p.rounded_rect(r, radius_token(13.0), color.with_alpha(wash_alpha::PILL));
     p.border(r, radius_token(13.0), 1.0, color.with_alpha(160));
     p.circle(Point::new(r.x() + 13.0, cy), 4.0, color);
     text.draw(p, label, r.x() + 22.0, cy + 4.5, 12.0, color);
@@ -1767,7 +1767,7 @@ fn toggle_switch(
     p.rounded_rect(
         r,
         radius_token(15.0),
-        track.with_alpha(if locked { 140 } else { 255 }),
+        track.with_alpha(if locked { wash_alpha::LOCKED } else { 255 }),
     );
     let knob_x = if on { r.right() - 15.0 } else { r.x() + 15.0 };
     p.circle(Point::new(knob_x, cy), 11.0, Color::WHITE);
@@ -2589,7 +2589,7 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p.circle(
             Point::new(list.x() + 40.0, cy),
             if compact { 15.0 } else { 21.0 },
-            status_color(t.kind, check.status).with_alpha(30),
+            status_color(t.kind, check.status).with_alpha(wash_alpha::STATUS),
         );
         icon_category(
             p,
@@ -3708,7 +3708,10 @@ fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     } else {
         t.accent
     };
-    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
+    p.fill_rect(
+        Rect::new(0.0, 0.0, w, h),
+        Color::BLACK.with_alpha(scrim_alpha::MEDIUM),
+    );
     let d = totp_dialog_rect(form.mode(), w, h);
     p.shadow(
         d,
@@ -3844,7 +3847,10 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     } else {
         t.accent
     };
-    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
+    p.fill_rect(
+        Rect::new(0.0, 0.0, w, h),
+        Color::BLACK.with_alpha(scrim_alpha::MEDIUM),
+    );
     let d = vault_dialog_rect(form, w, h);
     p.shadow(
         d,
@@ -4209,7 +4215,10 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let t = &app.theme;
     // Scrim + fully opaque dialog (never glass-translucent: text
     // over a busy page must stay readable).
-    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
+    p.fill_rect(
+        Rect::new(0.0, 0.0, w, h),
+        Color::BLACK.with_alpha(scrim_alpha::MEDIUM),
+    );
     let d = dialog_rect(w, h);
     p.shadow(
         d,
@@ -5822,6 +5831,14 @@ mod security_ui_tests {
     #[test]
     fn shadow_alpha_levels_pinned() {
         assert_eq!(shadow_alpha::DIALOG, 140);
+    }
+
+    #[test]
+    fn scrim_wash_alpha_levels_pinned() {
+        assert_eq!(wash_alpha::PILL, 34);
+        assert_eq!(wash_alpha::LOCKED, 140);
+        assert_eq!(wash_alpha::STATUS, 30);
+        assert_eq!(scrim_alpha::MEDIUM, 120);
     }
 
     #[test]

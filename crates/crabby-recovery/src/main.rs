@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 use crabby_recovery::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    app_palette, app_palette_with_accent, load_shared_accent, shadow_alpha, A11yKey,
-    A11yKeyOutcome, AccentChoice, HitMeta, Hits, SuiteA11y,
+    app_palette, app_palette_with_accent, load_shared_accent, scrim_alpha, shadow_alpha,
+    wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, Hits, SuiteA11y,
 };
 use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
 use crabby_text::{AlphaBitmap, Font};
@@ -786,7 +786,11 @@ fn chip(
     p.rounded_rect(
         r,
         radius_token(11.0),
-        color.with_alpha(if app.theme.is_glass() { 64 } else { 36 }),
+        color.with_alpha(if app.theme.is_glass() {
+            wash_alpha::BADGE
+        } else {
+            wash_alpha::TINT
+        }),
     );
     p.border(r, radius_token(11.0), 1.0, color.with_alpha(140));
     text.draw_center(p, label, r.center().x, cy + 4.0, 11.5, color);
@@ -804,9 +808,11 @@ fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, style: 
         ButtonStyle::Primary => (accent_fill(app), pal.on_accent),
         ButtonStyle::Normal => (if hovered { pal.teal_soft } else { pal.card }, pal.ink),
         ButtonStyle::DangerDisabled => (
-            app.theme
-                .danger
-                .with_alpha(if app.theme.is_glass() { 64 } else { 36 }),
+            app.theme.danger.with_alpha(if app.theme.is_glass() {
+                wash_alpha::BADGE
+            } else {
+                wash_alpha::TINT
+            }),
             app.theme.danger,
         ),
     };
@@ -875,7 +881,7 @@ fn draw_icon(p: &mut Painter, section: Section, cx: f32, cy: f32, color: Color) 
                     Point::new(cx - 8.0, cy + 2.0),
                     Point::new(cx - 8.0, cy - 6.0),
                 ],
-                color.with_alpha(48),
+                color.with_alpha(wash_alpha::ICON),
             );
             p.line(
                 Point::new(cx - 8.0, cy - 6.0),
@@ -944,7 +950,7 @@ fn draw_icon(p: &mut Painter, section: Section, cx: f32, cy: f32, color: Color) 
                     Point::new(cx + 10.0, cy + 8.0),
                     Point::new(cx - 10.0, cy + 8.0),
                 ],
-                color.with_alpha(48),
+                color.with_alpha(wash_alpha::ICON),
             );
             p.line(
                 Point::new(cx, cy - 10.0),
@@ -977,7 +983,7 @@ fn draw_icon(p: &mut Painter, section: Section, cx: f32, cy: f32, color: Color) 
             p.rounded_rect(
                 Rect::new(cx - 5.0, cy - 2.0, 10.0, 12.0),
                 2.0,
-                color.with_alpha(48),
+                color.with_alpha(wash_alpha::ICON),
             );
             p.border(Rect::new(cx - 5.0, cy - 2.0, 10.0, 12.0), 2.0, 2.0, color);
             p.border(Rect::new(cx - 4.0, cy - 10.0, 8.0, 8.0), 1.0, 2.0, color);
@@ -1091,7 +1097,11 @@ fn draw_clipped(
             22.0,
         );
         if badge.right() < l.accent_btn.x() - 8.0 {
-            p.rounded_rect(badge, radius_token(11.0), warn(app).with_alpha(64));
+            p.rounded_rect(
+                badge,
+                radius_token(11.0),
+                warn(app).with_alpha(wash_alpha::BADGE),
+            );
             p.border(badge, radius_token(11.0), 1.0, warn(app).with_alpha(180));
             text.draw_center(
                 &mut p,
@@ -1722,7 +1732,7 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 4.0,
                 table.height() - table_header_h() - 12.0,
             );
-            p.rounded_rect(track, 2.0, t.border.with_alpha(90));
+            p.rounded_rect(track, 2.0, t.border.with_alpha(wash_alpha::TRACK));
             let thumb_h = (track.height() * page as f32 / app.state.points.len() as f32).max(28.0);
             let max_scroll = app.state.points.len() - page;
             let frac = app.scroll.min(max_scroll) as f32 / max_scroll as f32;
@@ -2062,7 +2072,11 @@ fn draw_reset(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     p.rounded_rect(
         banner,
         t.radius_lg,
-        t.danger.with_alpha(if t.is_glass() { 52 } else { 28 }),
+        t.danger.with_alpha(if t.is_glass() {
+            wash_alpha::HOVER_STRONG
+        } else {
+            wash_alpha::CHIP
+        }),
     );
     p.border(banner, t.radius_lg, 1.0, t.danger.with_alpha(150));
     draw_icon(
@@ -2245,7 +2259,7 @@ fn draw_drive(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p.circle(
             Point::new(left.x() + 30.0, y - 4.0),
             10.0,
-            info(app).with_alpha(48),
+            info(app).with_alpha(wash_alpha::ICON),
         );
         text.draw_center(p, &(i + 1).to_string(), left.x() + 30.0, y, 12.0, info(app));
         text.draw_wrapped(
@@ -2549,7 +2563,10 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let t = &app.theme;
     let dl = dialog_layout(app, w, h);
     let r = dl.rect;
-    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(130));
+    p.fill_rect(
+        Rect::new(0.0, 0.0, w, h),
+        Color::BLACK.with_alpha(scrim_alpha::MEDIUM_STRONG),
+    );
     p.shadow(
         r,
         radius_token(16.0),
@@ -4677,6 +4694,17 @@ mod recovery_ui_tests {
     #[test]
     fn shadow_alpha_levels_pinned() {
         assert_eq!(shadow_alpha::DIALOG_STRONG, 160);
+    }
+
+    #[test]
+    fn scrim_wash_alpha_levels_pinned() {
+        assert_eq!(wash_alpha::BADGE, 64);
+        assert_eq!(wash_alpha::TINT, 36);
+        assert_eq!(wash_alpha::ICON, 48);
+        assert_eq!(wash_alpha::TRACK, 90);
+        assert_eq!(wash_alpha::HOVER_STRONG, 52);
+        assert_eq!(wash_alpha::CHIP, 28);
+        assert_eq!(scrim_alpha::MEDIUM_STRONG, 130);
     }
 
     #[test]

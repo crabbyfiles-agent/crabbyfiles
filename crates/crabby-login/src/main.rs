@@ -28,7 +28,9 @@
 //! See docs/LOGIN_SCREEN.md.
 
 use crabby_suite_ui::chrome;
-use crabby_suite_ui::{hover_fill, radius_token, shadow_alpha, HoverFades};
+use crabby_suite_ui::{
+    hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+};
 
 use std::time::{Duration, Instant};
 
@@ -2076,8 +2078,8 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
         p.rounded_rect_gradient(
             inset,
             radius_token(14.0),
-            pal.surface2.with_alpha(120),
-            pal.surface0.with_alpha(40),
+            pal.surface2.with_alpha(wash_alpha::SURFACE),
+            pal.surface0.with_alpha(wash_alpha::TINT_STRONG),
         );
     }
     let (x, y, w, h) = (card.x(), card.y(), card.width(), card.height());
@@ -2146,7 +2148,11 @@ fn draw_caps_chip_label(
 ) -> Rect {
     let chip = Rect::new(field.right() - 64.0, field.y() + 11.0, 52.0, 26.0);
     if caps_on {
-        p.rounded_rect(chip, radius_token(8.0), pal.warn.with_alpha(46));
+        p.rounded_rect(
+            chip,
+            radius_token(8.0),
+            pal.warn.with_alpha(wash_alpha::WARN),
+        );
         p.border(chip, radius_token(8.0), 1.4, pal.warn);
         text.draw_center(
             p,
@@ -2252,13 +2258,17 @@ fn draw_clipped(
                     && app.controller.phase != GreeterPhase::SignedInDemo,
             );
             if i == 0 {
-                p.rounded_rect(row, radius_token(10.0), Color::WHITE.with_alpha(26));
+                p.rounded_rect(
+                    row,
+                    radius_token(10.0),
+                    Color::WHITE.with_alpha(wash_alpha::SIDEBAR),
+                );
                 p.fill_rect(Rect::new(row.x(), row.y() + 8.0, 3.0, 20.0), pal.accent);
             } else if fade > 0.001 {
                 p.rounded_rect(
                     row,
                     radius_token(10.0),
-                    hover_fill(Color::WHITE.with_alpha(26), fade),
+                    hover_fill(Color::WHITE.with_alpha(wash_alpha::SIDEBAR), fade),
                 );
             }
             text.draw_bold(
@@ -2419,7 +2429,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, right: f32, pal
             p.rounded_rect(
                 r,
                 radius_token(14.0),
-                hover_fill(Color::WHITE.with_alpha(26), fade),
+                hover_fill(Color::WHITE.with_alpha(wash_alpha::SIDEBAR), fade),
             );
         }
         text.draw_center(
@@ -2451,7 +2461,10 @@ fn draw_state_overlay(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, p
         UiState::Loading => ("Loading greeter", "Reading users and sessions."),
         _ => return,
     };
-    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(70));
+    p.fill_rect(
+        Rect::new(0.0, 0.0, w, h),
+        Color::BLACK.with_alpha(scrim_alpha::SOFT),
+    );
     let card = Rect::new((w - 460.0) / 2.0, (h - 200.0) / 2.0, 460.0, 200.0);
     p.rounded_rect(card, radius_token(16.0), pal.paper);
     p.border(card, radius_token(16.0), 1.2, pal.border);
@@ -2499,7 +2512,11 @@ fn draw_greeter_panel(
     };
     let cw = text.width(chip_label, 11.0) + 18.0;
     let chip = Rect::new(x + 14.0, y + 12.0, cw, 22.0);
-    p.rounded_rect(chip, radius_token(11.0), pal.accent.with_alpha(36));
+    p.rounded_rect(
+        chip,
+        radius_token(11.0),
+        pal.accent.with_alpha(wash_alpha::TINT),
+    );
     p.border(
         chip,
         radius_token(11.0),
@@ -2561,7 +2578,7 @@ fn draw_greeter_panel(
     if let Some(user) = app.controller.current_user().cloned() {
         let center = Point::new(cx, y + 166.0);
         // Layered avatar: soft halo, accent disc, white ring.
-        p.circle(center, 40.0, pal.accent.with_alpha(36));
+        p.circle(center, 40.0, pal.accent.with_alpha(wash_alpha::TINT));
         p.circle(center, 34.0, pal.accent);
         p.circle_border(center, 34.0, 2.0, Color::WHITE.with_alpha(200));
         p.circle_border(center, 40.0, 1.2, pal.accent.with_alpha(120));
@@ -3395,7 +3412,10 @@ fn draw_side_cards(
 
 /// Opaque dialog (suite rule: dialogs never use glass).
 fn opaque_dialog(p: &mut Painter, w: f32, h: f32, dw: f32, dh: f32, pal: &Pal) -> Rect {
-    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(90));
+    p.fill_rect(
+        Rect::new(0.0, 0.0, w, h),
+        Color::BLACK.with_alpha(scrim_alpha::LIGHT),
+    );
     let r = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
     p.shadow(
         r,
@@ -3431,7 +3451,11 @@ fn dialog_button(
             true,
         );
     } else {
-        p.rounded_rect(r, radius_token(9.0), Color::WHITE.with_alpha(22));
+        p.rounded_rect(
+            r,
+            radius_token(9.0),
+            Color::WHITE.with_alpha(wash_alpha::CARD),
+        );
         p.border(r, radius_token(9.0), 1.0, Color::WHITE.with_alpha(60));
         text.draw_center(
             p,
@@ -5430,6 +5454,18 @@ mod ui_overhaul_tests {
     fn shadow_alpha_levels_pinned() {
         assert_eq!(shadow_alpha::FLOATING, 36);
         assert_eq!(shadow_alpha::CARD, 80);
+    }
+
+    #[test]
+    fn scrim_wash_alpha_levels_pinned() {
+        assert_eq!(wash_alpha::SURFACE, 120);
+        assert_eq!(wash_alpha::TINT_STRONG, 40);
+        assert_eq!(wash_alpha::WARN, 46);
+        assert_eq!(wash_alpha::SIDEBAR, 26);
+        assert_eq!(scrim_alpha::SOFT, 70);
+        assert_eq!(wash_alpha::TINT, 36);
+        assert_eq!(scrim_alpha::LIGHT, 90);
+        assert_eq!(wash_alpha::CARD, 22);
     }
 
     #[test]
