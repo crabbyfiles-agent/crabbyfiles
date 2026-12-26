@@ -24,7 +24,10 @@ Screenshot QA states render headlessly with
 demo data, real activation paths), including `alarm-new`,
 `focus-paused`, `24-hour`, `spanish`, `locale-fr`, `world-page2`,
 `timer-custom` and `clock-no-seconds`; unknown names leave the demo
-untouched.
+untouched. `CRABBY_CLOCK_RENDER_SIZE=WxH` (1000x720..3840x2160)
+sizes the render frame, and `CRABBY_CLOCK_ACCENT=coral|teal|navy`
+overrides the shared `appearance.accent` family. Overhaul
+screenshots live in `screenshots/` (`clock-<theme>-<size>-<state>.png`).
 
 Alarms, timers, focus, stopwatch, pins and preferences
 persist only with `--store PATH` (durable atomic
