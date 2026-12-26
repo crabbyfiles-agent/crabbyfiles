@@ -1010,6 +1010,10 @@ fn clean_manufacturer(d: &Device) -> bool {
             && v == d.manufacturer.as_deref().unwrap_or("")
             && !v.eq_ignore_ascii_case("unknown")
             && !v.eq_ignore_ascii_case("none")
+            && !v.eq_ignore_ascii_case("n/a")
+            && !v.eq_ignore_ascii_case("null")
+            && !v.eq_ignore_ascii_case("not installed")
+            && v != "-"
             && v.chars().count() <= 512
             && crate::sanitize_untrusted(v, 513) == v
     })
@@ -1164,6 +1168,95 @@ pub(crate) fn problem_evidence_ambiguous(d: &Device) -> bool {
     false
 }
 pub fn assess_device(d: &Device) -> ProblemAssessment {
+    let mut a = assess_primary(d);
+    compose_flags(d, &mut a);
+    a
+}
+
+/// Compose every material flag the primary verdict did not already
+/// represent. The primary selection is first-match (reported code,
+/// then status), so without this pass co-occurring flags mask each
+/// other: a reported code hid restart/unsigned, code 0 + restart
+/// hid unsigned/presence, missing-driver (Info) hid a presence
+/// conflict (Warning), and Disabled/NoDriver hid both. Severity is
+/// the max of the primary verdict and each composed flag; soft
+/// evidence gaps (uncertain/garbage/truncated/missing fields) only
+/// raise an otherwise-Ok verdict to Info and are disclosed in the
+/// explanation, never invented into a fault.
+fn compose_flags(d: &Device, a: &mut ProblemAssessment) {
+    let ev = evidence(d);
+    let text = format!("{} {}", a.headline, a.explanation).to_ascii_lowercase();
+    let add_step = |a: &mut ProblemAssessment, step: &str| {
+        a.remediation.retain(|s| s != "No action needed.");
+        if !a.remediation.iter().any(|s| s == step) {
+            a.remediation.push(step.into());
+        }
+    };
+    // Material flags: headline, explanation, remediation, Warning floor.
+    let material: [(bool, &str, &str, &str); 3] = [
+        (
+            ev.restart_required && a.code != Some(14) && !text.contains("restart"),
+            "restart required",
+            "Its properties also say a restart is required.",
+            "Restart the system to finish the pending change.",
+        ),
+        (
+            ev.unsigned && a.code != Some(52) && !text.contains("unsigned")
+                && !text.contains("signature"),
+            "driver unsigned",
+            "Its properties also say the driver is unsigned.",
+            "Install a signed driver from the manufacturer.",
+        ),
+        (
+            ev.negative_presence
+                && d.status == Status::Working
+                && !text.contains("presence")
+                && !text.contains("not present"),
+            "presence evidence conflicts",
+            "Its properties also say it is not present/connected/enabled; the contradiction is not resolved in the device's favour.",
+            "Refresh enumeration and check the OS device properties.",
+        ),
+    ];
+    for (applies, label, sentence, step) in material {
+        if applies {
+            a.severity = a.severity.max(Severity::Warning);
+            a.headline = format!("{}; {label}", a.headline);
+            a.explanation = format!("{} {sentence}", a.explanation);
+            add_step(a, step);
+            if label == "driver unsigned" {
+                add_step(a, "Do not disable signature enforcement permanently.");
+            }
+        }
+    }
+    // Soft gaps: disclose; Info floor only.
+    let soft: [(bool, &str); 2] = [
+        (
+            (ev.uncertain || ev.garbage_code || d.properties.len() > 8192)
+                && !text.contains("incomplete")
+                && !text.contains("conflicting or unrecognized")
+                && !text.contains("truncated")
+                && !text.contains("not examined"),
+            "Restart/signature/problem-code evidence is also conflicting, unrecognized, or past the 8192-row scan bound.",
+        ),
+        (
+            d.status == Status::Working
+                && !driver_not_applicable(d)
+                && (!clean_driver(d) || !clean_manufacturer(d))
+                && !text.contains("evidence is missing"),
+            "Driver/manufacturer evidence is also missing, so this is not an unqualified working verdict.",
+        ),
+    ];
+    for (applies, sentence) in soft {
+        if applies {
+            if a.severity == Severity::Ok {
+                a.severity = Severity::Info;
+            }
+            a.explanation = format!("{} {sentence}", a.explanation);
+        }
+    }
+}
+
+fn assess_primary(d: &Device) -> ProblemAssessment {
     if problem_evidence_ambiguous(d) {
         // Compose with status: a NoDriver device with conflicting
         // codes is still a Problem needing a driver, not a mere
@@ -2621,7 +2714,18 @@ pub fn remediation_plan(devices: &[Device]) -> RemediationPlan {
             d.id.clone()
         };
         let a = assess_device(d);
-        if let Some(kind) = kind_for_assessment(&a) {
+        // An unsigned driver is an install-a-signed-driver step,
+        // not a generic investigation. When it is the assessment's
+        // whole verdict the signed step below supersedes the
+        // generic step; alongside another verdict (disabled,
+        // ambiguous codes, ...) both steps survive, mirroring the
+        // restart-required step below.
+        let unsigned_step =
+            driver_unsigned(d) && kind_for_assessment(&a) != Some(RemediationKind::InstallDriver);
+        let superseded = unsigned_step
+            && kind_for_assessment(&a) == Some(RemediationKind::Investigate)
+            && a.headline.to_ascii_lowercase().contains("signature");
+        if let Some(kind) = kind_for_assessment(&a).filter(|_| !superseded) {
             steps.push((
                 PlanStep {
                     kind,
@@ -2646,6 +2750,18 @@ pub fn remediation_plan(devices: &[Device]) -> RemediationPlan {
         // A restart-required flag on an otherwise-handled device is
         // its own step (e.g. driver installed, reboot pending);
         // dedup below merges it when it is already the main step.
+        if unsigned_step {
+            steps.push((PlanStep {
+                kind: RemediationKind::InstallDriver,
+                device_id: Some(batch_id(d)),
+                device_name: Some(batch_name(d)),
+                severity: Severity::Warning,
+                title: format!("Install signed driver: {}", batch_name(d)),
+                detail: "Device properties say the bound driver is unsigned; install a signed driver from the manufacturer. Do not disable signature enforcement permanently.".into(),
+                code: None,
+                source: AssessmentSource::Inferred,
+            }, raw_id.clone(), vec![raw_id.clone()]));
+        }
         if restart_required(d) && kind_for_assessment(&a) != Some(RemediationKind::RestartRequired)
         {
             steps.push((PlanStep {
@@ -3712,5 +3828,111 @@ mod devmgr6_tests {
         let cur2 = DriverSnapshot::new(Some("1.0"), None, Some(true), None);
         let plan = plan_driver_change(&cur2, &cand, DriverChangeOptions::default());
         assert_eq!(plan.verdict, PlanVerdict::ProceedWithCaution, "{plan:?}");
+    }
+}
+
+#[cfg(test)]
+mod flag_composition_tests {
+    use super::*;
+    fn dev(status: Status, props: Vec<(&str, &str)>) -> Device {
+        Device {
+            id: "pci:1".into(),
+            name: "Dev".into(),
+            category: Category::Network,
+            status,
+            manufacturer: Some("Acme".into()),
+            driver: Some("drv".into()),
+            bus: "pci".into(),
+            location: "slot".into(),
+            sysfs_path: None,
+            properties: props
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn code_zero_composes_restart_unsigned_presence() {
+        let a = assess_device(&dev(
+            Status::Working,
+            vec![
+                ("Problem code", "0"),
+                ("Restart required", "yes"),
+                ("Driver signed", "no"),
+                ("Present", "no"),
+            ],
+        ));
+        assert_eq!(a.severity, Severity::Warning);
+        assert!(a.headline.contains("unsigned"), "{}", a.headline);
+        assert!(a.headline.contains("presence"), "{}", a.headline);
+        assert!(a.remediation.iter().any(|s| s.contains("signed driver")));
+        assert!(a.remediation.iter().any(|s| s.contains("Refresh")));
+    }
+
+    #[test]
+    fn missing_driver_does_not_mask_presence_conflict() {
+        let mut device = dev(Status::Working, vec![("Connected", "no")]);
+        device.driver = None;
+        let a = assess_device(&device);
+        // Presence conflict is Warning; missing-driver alone is Info.
+        assert_eq!(a.severity, Severity::Warning);
+        assert!(a.headline.contains("presence"), "{}", a.headline);
+        assert!(
+            a.headline.contains("evidence is missing"),
+            "{}",
+            a.explanation
+        );
+    }
+
+    #[test]
+    fn ambiguous_codes_compose_unsigned_and_restart() {
+        let a = assess_device(&dev(
+            Status::Working,
+            vec![
+                ("Problem code", "43"),
+                ("Error code", "10"),
+                ("Driver signed", "no"),
+                ("Restart required", "yes"),
+            ],
+        ));
+        assert_eq!(a.severity, Severity::Warning);
+        for needle in ["Conflicting", "unsigned", "restart required"] {
+            assert!(a.headline.contains(needle), "{needle}: {}", a.headline);
+        }
+    }
+
+    #[test]
+    fn reported_code_composes_unsigned() {
+        let a = assess_device(&dev(
+            Status::Unknown,
+            vec![("Problem code", "43"), ("Driver signed", "no")],
+        ));
+        assert!(a.headline.contains("unsigned"), "{}", a.headline);
+        assert!(a.remediation.iter().any(|s| s.contains("signed driver")));
+    }
+
+    #[test]
+    fn placeholder_manufacturer_is_missing_evidence() {
+        for mfr in ["n/a", "null", "-", "not installed"] {
+            let mut device = dev(Status::Working, vec![]);
+            device.manufacturer = Some(mfr.into());
+            let a = assess_device(&device);
+            assert_eq!(a.severity, Severity::Info, "{mfr}");
+            assert!(a.headline.contains("manufacturer"), "{mfr}: {}", a.headline);
+        }
+    }
+
+    #[test]
+    fn remediation_plan_unsigned_gets_signed_driver_step() {
+        // Sole verdict: install-signed supersedes generic investigate.
+        let plan = remediation_plan(&[dev(Status::Working, vec![("Driver signed", "no")])]);
+        assert_eq!(plan.counts.install_driver, 1, "{plan:?}");
+        assert_eq!(plan.counts.investigate, 0, "{plan:?}");
+        assert!(plan.steps[0].title.contains("Install signed driver"));
+        // Alongside a disabled verdict both steps survive.
+        let plan = remediation_plan(&[dev(Status::Disabled, vec![("Driver signed", "no")])]);
+        assert_eq!(plan.counts.enable, 1, "{plan:?}");
+        assert_eq!(plan.counts.install_driver, 1, "{plan:?}");
     }
 }

@@ -259,7 +259,7 @@ pub fn diagnose(d: &Device) -> Diagnosis {
         }
     }
     let mut next_steps = next_steps;
-    let (severity, headline, detail) = if ambiguous_code {
+    let (mut severity, mut headline, mut detail) = if ambiguous_code {
         // Preserve status remediation (install/enable) and append
         // conflict handling; replacing steps hid the real fault.
         if next_steps == ["No action needed."] {
@@ -358,6 +358,82 @@ pub fn diagnose(d: &Device) -> Diagnosis {
     } else {
         (severity, headline, detail)
     };
+    // Compose every material flag the branch above did not already
+    // represent. The branch chain is first-match, so without this
+    // pass co-occurring flags mask each other: a reported problem
+    // code hid restart/unsigned/presence, and restart/unsigned hid
+    // a presence conflict. Soft gaps (uncertain/garbage/truncated/
+    // missing fields) are disclosed in the detail and only raise
+    // an otherwise-Ok verdict to Info.
+    {
+        let text = format!("{headline} {detail}").to_ascii_lowercase();
+        let add_step = |steps: &mut Vec<String>, step: &str| {
+            steps.retain(|s| s != "No action needed.");
+            if !steps.iter().any(|s| s == step) {
+                steps.push(step.into());
+            }
+        };
+        let material: [(bool, &str, &str, &str); 3] = [
+            (
+                restart_required && !text.contains("restart"),
+                "restart required",
+                "Its properties also say a restart is required.",
+                "Restart the system to finish the pending change.",
+            ),
+            (
+                unsigned && !text.contains("unsigned") && !text.contains("signature"),
+                "driver unsigned",
+                "Its properties also say the driver is unsigned.",
+                "Install a signed driver from the manufacturer.",
+            ),
+            (
+                ev.negative_presence
+                    && d.status == Status::Working
+                    && !text.contains("presence")
+                    && !text.contains("not present"),
+                "presence evidence conflicts",
+                "Its properties also say it is not present/connected/enabled; the contradiction is not resolved in the device's favour.",
+                "Refresh enumeration and check the OS device properties.",
+            ),
+        ];
+        for (applies, label, sentence, step) in material {
+            if applies {
+                severity = severity.max(Severity::Warning);
+                headline = format!("{headline}; {label}");
+                detail = format!("{detail} {sentence}");
+                add_step(&mut next_steps, step);
+                if label == "driver unsigned" {
+                    add_step(
+                        &mut next_steps,
+                        "Do not disable signature enforcement permanently.",
+                    );
+                }
+            }
+        }
+        let soft: [(bool, &str); 2] = [
+            (
+                (ev.uncertain || ev.garbage_code || d.properties.len() > 8192)
+                    && !text.contains("incomplete")
+                    && !text.contains("past the 8192"),
+                "Restart/signature/problem-code evidence is also conflicting, unrecognized, or past the 8192-row scan bound.",
+            ),
+            (
+                d.status == Status::Working
+                    && !missing.is_empty()
+                    && !text.contains("evidence is missing")
+                    && !text.contains("missing evidence"),
+                "Driver/manufacturer evidence is also missing, so this is not an unqualified working verdict.",
+            ),
+        ];
+        for (applies, sentence) in soft {
+            if applies {
+                if severity == Severity::Ok {
+                    severity = Severity::Info;
+                }
+                detail = format!("{detail} {sentence}");
+            }
+        }
+    }
     Diagnosis {
         severity,
         headline,
@@ -789,5 +865,80 @@ mod devmgr6_tests {
         let mut w = dev(Status::Working, "pci", Vec::new());
         w.driver = Some("not installed".into());
         assert_eq!(diagnose(&w).severity, Severity::Info);
+    }
+}
+
+#[cfg(test)]
+mod flag_composition_tests {
+    use super::*;
+    fn dev(status: Status, props: Vec<(&str, &str)>) -> Device {
+        Device {
+            id: "pci:1".into(),
+            name: "Dev".into(),
+            category: Category::Network,
+            status,
+            manufacturer: Some("Acme".into()),
+            driver: Some("drv".into()),
+            bus: "pci".into(),
+            location: "slot".into(),
+            sysfs_path: None,
+            properties: props
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn problem_code_does_not_mask_restart_unsigned_presence() {
+        let d = diagnose(&dev(
+            Status::Working,
+            vec![
+                ("Problem code", "43"),
+                ("Restart required", "yes"),
+                ("Driver signed", "no"),
+                ("Present", "no"),
+            ],
+        ));
+        assert_eq!(d.severity, Severity::Warning);
+        for needle in ["43", "restart required", "unsigned", "presence"] {
+            assert!(d.headline.contains(needle), "{needle}: {}", d.headline);
+        }
+        assert!(d.next_steps.iter().any(|s| s.contains("Restart")));
+        assert!(d.next_steps.iter().any(|s| s.contains("signed driver")));
+        assert!(!d.next_steps.iter().any(|s| s == "No action needed."));
+    }
+
+    #[test]
+    fn restart_does_not_mask_presence_conflict() {
+        let d = diagnose(&dev(
+            Status::Working,
+            vec![("Restart required", "yes"), ("Connected", "no")],
+        ));
+        assert_eq!(d.severity, Severity::Warning);
+        assert!(d.headline.contains("Restart required"), "{}", d.headline);
+        assert!(d.headline.contains("presence"), "{}", d.headline);
+    }
+
+    #[test]
+    fn missing_evidence_disclosed_alongside_material_flag() {
+        let mut device = dev(Status::Working, vec![("Driver signed", "no")]);
+        device.manufacturer = None;
+        let d = diagnose(&device);
+        assert_eq!(d.severity, Severity::Warning);
+        assert!(
+            d.detail.contains("evidence is also missing"),
+            "{}",
+            d.detail
+        );
+    }
+
+    #[test]
+    fn single_flag_headlines_unchanged() {
+        let d = diagnose(&dev(Status::Working, vec![("Restart required", "yes")]));
+        assert_eq!(d.headline, "Restart required");
+        let d = diagnose(&dev(Status::Working, vec![]));
+        assert_eq!(d.headline, "Working properly");
+        assert_eq!(d.severity, Severity::Ok);
     }
 }
