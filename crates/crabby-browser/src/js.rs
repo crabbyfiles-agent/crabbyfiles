@@ -3591,6 +3591,13 @@ pub struct ElementScrollMetrics {
     pub client_height: f64,
     pub scroll_width: f64,
     pub scroll_height: f64,
+    /// Border-box rect in document CSS px (shell-synced from
+    /// layout `element_rects`); drives `offset*` and
+    /// `getBoundingClientRect`.
+    pub rect_x: f64,
+    pub rect_y: f64,
+    pub rect_w: f64,
+    pub rect_h: f64,
 }
 
 impl ElementScrollMetrics {
@@ -9593,6 +9600,77 @@ impl<'d> Interp<'d> {
                     })
                     .unwrap_or(0.0),
             ),
+            "offsetWidth" => Value::Num(
+                path.as_deref()
+                    .and_then(|p| {
+                        self.element_metrics
+                            .borrow()
+                            .get(p)
+                            .map(|m| m.rect_w.round())
+                    })
+                    .unwrap_or(0.0),
+            ),
+            "offsetHeight" => Value::Num(
+                path.as_deref()
+                    .and_then(|p| {
+                        self.element_metrics
+                            .borrow()
+                            .get(p)
+                            .map(|m| m.rect_h.round())
+                    })
+                    .unwrap_or(0.0),
+            ),
+            "offsetLeft" => Value::Num(
+                path.as_deref()
+                    .and_then(|p| {
+                        self.element_metrics
+                            .borrow()
+                            .get(p)
+                            .map(|m| m.rect_x.round())
+                    })
+                    .unwrap_or(0.0),
+            ),
+            "offsetTop" => Value::Num(
+                path.as_deref()
+                    .and_then(|p| {
+                        self.element_metrics
+                            .borrow()
+                            .get(p)
+                            .map(|m| m.rect_y.round())
+                    })
+                    .unwrap_or(0.0),
+            ),
+            "getBoundingClientRect" | "getClientRects" => {
+                let metrics = path
+                    .as_deref()
+                    .and_then(|p| self.element_metrics.borrow().get(p).copied());
+                let scroll = *self.scroll_pos.borrow();
+                let is_list = name == "getClientRects";
+                Value::native(name, move |_interp, _t, _args| {
+                    let m = metrics.unwrap_or_default();
+                    let left = m.rect_x - scroll.0;
+                    let top = m.rect_y - scroll.1;
+                    let rect = Value::obj(vec![
+                        ("x".into(), Value::Num(left)),
+                        ("y".into(), Value::Num(top)),
+                        ("left".into(), Value::Num(left)),
+                        ("top".into(), Value::Num(top)),
+                        ("right".into(), Value::Num(left + m.rect_w)),
+                        ("bottom".into(), Value::Num(top + m.rect_h)),
+                        ("width".into(), Value::Num(m.rect_w)),
+                        ("height".into(), Value::Num(m.rect_h)),
+                    ]);
+                    Ok(if is_list {
+                        if m.rect_w > 0.0 || m.rect_h > 0.0 {
+                            Value::arr(vec![rect])
+                        } else {
+                            Value::arr(vec![])
+                        }
+                    } else {
+                        rect
+                    })
+                })
+            }
             "scrollTo" | "scroll" | "scrollBy" => {
                 let relative = name == "scrollBy";
                 let target = path.clone();
@@ -18783,61 +18861,170 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
         return (report, Interp::new(doc).into_runtime());
     }
     {
-    let mut scripts = Vec::new();
-    collect_scripts(&doc.root.clone(), &mut scripts);
-    let mut report = ScriptReport::default();
-    let style_count_before = doc.root.count_tag("style");
-    let mut interp = Interp::new(doc);
-    // Classic scripts run in document order; module scripts are
-    // deferred until after them (matching browser semantics where
-    // modules execute after parsing, classics during it).
-    let mut module_index = 0usize;
-    for pass in 0..2 {
-        for script in &scripts {
-            let is_module = script.type_attr == "module";
-            if (pass == 0 && is_module) || (pass == 1 && !is_module) {
-                continue;
-            }
-            if report.ran + report.failed >= MAX_SCRIPTS {
-                report.skipped += 1;
-                continue;
-            }
-            match script.type_attr.as_str() {
-                ""
-                | "text/javascript"
-                | "application/javascript"
-                | "text/ecmascript"
-                | "application/ecmascript"
-                | "module" => {}
-                _ => {
+        let mut scripts = Vec::new();
+        collect_scripts(&doc.root.clone(), &mut scripts);
+        let mut report = ScriptReport::default();
+        let style_count_before = doc.root.count_tag("style");
+        let mut interp = Interp::new(doc);
+        // Classic scripts run in document order; module scripts are
+        // deferred until after them (matching browser semantics where
+        // modules execute after parsing, classics during it).
+        let mut module_index = 0usize;
+        for pass in 0..2 {
+            for script in &scripts {
+                let is_module = script.type_attr == "module";
+                if (pass == 0 && is_module) || (pass == 1 && !is_module) {
+                    continue;
+                }
+                if report.ran + report.failed >= MAX_SCRIPTS {
                     report.skipped += 1;
                     continue;
                 }
-            }
-            // CSP sandbox without allow-scripts: no script in
-            // the document runs at all.
-            if !interp.doc.csp.scripts_allowed() {
-                report.skipped += 1;
-                report.errors.push(
+                match script.type_attr.as_str() {
+                    ""
+                    | "text/javascript"
+                    | "application/javascript"
+                    | "text/ecmascript"
+                    | "application/ecmascript"
+                    | "module" => {}
+                    _ => {
+                        report.skipped += 1;
+                        continue;
+                    }
+                }
+                // CSP sandbox without allow-scripts: no script in
+                // the document runs at all.
+                if !interp.doc.csp.scripts_allowed() {
+                    report.skipped += 1;
+                    report.errors.push(
                     "Content Security Policy sandbox blocked script execution (no allow-scripts)"
                         .into(),
                 );
-                continue;
-            }
-            if is_module {
-                module_index += 1;
-                let result = match &script.src {
+                    continue;
+                }
+                if is_module {
+                    module_index += 1;
+                    let result = match &script.src {
+                        Some(src) => {
+                            // A script src resolves against the
+                            // document base like any subresource
+                            // (unlike import specifiers, which need
+                            // ./ or a URL).
+                            let base = interp.doc.base_url.clone();
+                            match resolve_url(&base, src) {
+                                Some(url) => interp
+                                    .load_module_with_nonce(&url, &base, script.nonce.as_deref())
+                                    .map(|_| ()),
+                                None => Err(format!("module src {src} is not a loadable URL")),
+                            }
+                        }
+                        None => {
+                            if !interp.doc.csp.allows_inline(
+                                ResourceKind::ScriptElem,
+                                script.nonce.as_deref(),
+                                &script.code,
+                            ) {
+                                report.skipped += 1;
+                                report.errors.push(
+                                    "Content Security Policy blocked inline module script".into(),
+                                );
+                                continue;
+                            }
+                            if script.code.len() > MAX_SCRIPT_BYTES {
+                                report.skipped += 1;
+                                continue;
+                            }
+                            if script.code.trim().is_empty() {
+                                continue;
+                            }
+                            let url =
+                                format!("{}#inline-module-{module_index}", interp.doc.base_url);
+                            let namespace = Value::obj(vec![(
+                                "__crabby_module".into(),
+                                Value::Str(url.clone()),
+                            )]);
+                            interp.modules.insert(url.clone(), namespace.clone());
+                            interp.run_module_source(&script.code, &url, &namespace)
+                        }
+                    };
+                    match result {
+                        Ok(()) => report.ran += 1,
+                        Err(error) => {
+                            report.failed += 1;
+                            report.errors.push(error);
+                        }
+                    }
+                    continue;
+                }
+                let code = match &script.src {
                     Some(src) => {
-                        // A script src resolves against the
-                        // document base like any subresource
-                        // (unlike import specifiers, which need
-                        // ./ or a URL).
-                        let base = interp.doc.base_url.clone();
-                        match resolve_url(&base, src) {
-                            Some(url) => interp
-                                .load_module_with_nonce(&url, &base, script.nonce.as_deref())
-                                .map(|_| ()),
-                            None => Err(format!("module src {src} is not a loadable URL")),
+                        let Some(url) = resolve_url(&interp.doc.base_url.clone(), src) else {
+                            report.failed += 1;
+                            report
+                                .errors
+                                .push(format!("script src {src} is not a loadable URL"));
+                            continue;
+                        };
+                        // CSP script-src + mixed content gate the
+                        // fetch itself; SRI gates execution.
+                        let url = hsts_upgraded_url(&url);
+                        let url = match interp.doc.csp.check_load(
+                            ResourceKind::ScriptElem,
+                            &interp.doc.source_url.clone(),
+                            &url,
+                            script.nonce.as_deref(),
+                        ) {
+                            Ok(url) => url,
+                            Err(e) => {
+                                report.skipped += 1;
+                                report.errors.push(e);
+                                continue;
+                            }
+                        };
+                        let policy = script.referrer_policy.unwrap_or(interp.doc.referrer_policy);
+                        match fetch_subresource_with_referrer(
+                            &url,
+                            &interp.doc.source_url.clone(),
+                            policy,
+                        ) {
+                            Ok(fetched) if fetched.body.len() <= MAX_SCRIPT_BYTES => {
+                                if let Some(reason) =
+                                    nosniff_block(&fetched.headers, NosniffKind::Script)
+                                {
+                                    report.skipped += 1;
+                                    report.errors.push(format!("script {url}: {reason}"));
+                                    continue;
+                                }
+                                if let Some(reason) = interp.doc.embedding_block_for(
+                                    &fetched.final_url,
+                                    &fetched.headers,
+                                    EmbedMode::NoCors,
+                                ) {
+                                    report.skipped += 1;
+                                    report.errors.push(format!("script {url}: {reason}"));
+                                    continue;
+                                }
+                                if let Some(integrity) = &script.integrity {
+                                    if let Err(e) = crate::web_security::verify_integrity(
+                                        integrity,
+                                        &fetched.bytes,
+                                    ) {
+                                        report.skipped += 1;
+                                        report.errors.push(format!("script {url}: {e}"));
+                                        continue;
+                                    }
+                                }
+                                fetched.body
+                            }
+                            Ok(_) => {
+                                report.skipped += 1;
+                                continue;
+                            }
+                            Err(e) => {
+                                report.failed += 1;
+                                report.errors.push(format!("script {url}: {e}"));
+                                continue;
+                            }
                         }
                     }
                     None => {
@@ -18847,168 +19034,63 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
                             &script.code,
                         ) {
                             report.skipped += 1;
-                            report.errors.push(
-                                "Content Security Policy blocked inline module script".into(),
-                            );
+                            report
+                                .errors
+                                .push("Content Security Policy blocked inline script".into());
                             continue;
                         }
-                        if script.code.len() > MAX_SCRIPT_BYTES {
-                            report.skipped += 1;
-                            continue;
-                        }
-                        if script.code.trim().is_empty() {
-                            continue;
-                        }
-                        let url = format!("{}#inline-module-{module_index}", interp.doc.base_url);
-                        let namespace =
-                            Value::obj(vec![("__crabby_module".into(), Value::Str(url.clone()))]);
-                        interp.modules.insert(url.clone(), namespace.clone());
-                        interp.run_module_source(&script.code, &url, &namespace)
+                        script.code.clone()
                     }
                 };
-                match result {
+                if code.len() > MAX_SCRIPT_BYTES {
+                    report.skipped += 1;
+                    continue;
+                }
+                if code.trim().is_empty() {
+                    continue;
+                }
+                match interp.run_source(&code) {
                     Ok(()) => report.ran += 1,
                     Err(error) => {
                         report.failed += 1;
                         report.errors.push(error);
                     }
                 }
-                continue;
-            }
-            let code = match &script.src {
-                Some(src) => {
-                    let Some(url) = resolve_url(&interp.doc.base_url.clone(), src) else {
-                        report.failed += 1;
-                        report
-                            .errors
-                            .push(format!("script src {src} is not a loadable URL"));
-                        continue;
-                    };
-                    // CSP script-src + mixed content gate the
-                    // fetch itself; SRI gates execution.
-                    let url = hsts_upgraded_url(&url);
-                    let url = match interp.doc.csp.check_load(
-                        ResourceKind::ScriptElem,
-                        &interp.doc.source_url.clone(),
-                        &url,
-                        script.nonce.as_deref(),
-                    ) {
-                        Ok(url) => url,
-                        Err(e) => {
-                            report.skipped += 1;
-                            report.errors.push(e);
-                            continue;
-                        }
-                    };
-                    let policy = script.referrer_policy.unwrap_or(interp.doc.referrer_policy);
-                    match fetch_subresource_with_referrer(
-                        &url,
-                        &interp.doc.source_url.clone(),
-                        policy,
-                    ) {
-                        Ok(fetched) if fetched.body.len() <= MAX_SCRIPT_BYTES => {
-                            if let Some(reason) =
-                                nosniff_block(&fetched.headers, NosniffKind::Script)
-                            {
-                                report.skipped += 1;
-                                report.errors.push(format!("script {url}: {reason}"));
-                                continue;
-                            }
-                            if let Some(reason) = interp.doc.embedding_block_for(
-                                &fetched.final_url,
-                                &fetched.headers,
-                                EmbedMode::NoCors,
-                            ) {
-                                report.skipped += 1;
-                                report.errors.push(format!("script {url}: {reason}"));
-                                continue;
-                            }
-                            if let Some(integrity) = &script.integrity {
-                                if let Err(e) =
-                                    crate::web_security::verify_integrity(integrity, &fetched.bytes)
-                                {
-                                    report.skipped += 1;
-                                    report.errors.push(format!("script {url}: {e}"));
-                                    continue;
-                                }
-                            }
-                            fetched.body
-                        }
-                        Ok(_) => {
-                            report.skipped += 1;
-                            continue;
-                        }
-                        Err(e) => {
-                            report.failed += 1;
-                            report.errors.push(format!("script {url}: {e}"));
-                            continue;
-                        }
-                    }
-                }
-                None => {
-                    if !interp.doc.csp.allows_inline(
-                        ResourceKind::ScriptElem,
-                        script.nonce.as_deref(),
-                        &script.code,
-                    ) {
-                        report.skipped += 1;
-                        report
-                            .errors
-                            .push("Content Security Policy blocked inline script".into());
-                        continue;
-                    }
-                    script.code.clone()
-                }
-            };
-            if code.len() > MAX_SCRIPT_BYTES {
-                report.skipped += 1;
-                continue;
-            }
-            if code.trim().is_empty() {
-                continue;
-            }
-            match interp.run_source(&code) {
-                Ok(()) => report.ran += 1,
-                Err(error) => {
-                    report.failed += 1;
-                    report.errors.push(error);
-                }
             }
         }
-    }
-    let load_errors = interp.finish_load();
-    report.errors.extend(load_errors);
-    report.console = interp.console.clone();
-    report.alerts = interp.alerts.len();
-    report.alert_messages = interp.alerts.clone();
-    report.listeners = interp.listener_count();
-    report.navigation = interp.navigation.clone();
-    report.scroll_requests = interp.scroll_requests.clone();
-    report.scroll_request = report.scroll_requests.last().cloned();
-    let runtime = interp.into_runtime();
+        let load_errors = interp.finish_load();
+        report.errors.extend(load_errors);
+        report.console = interp.console.clone();
+        report.alerts = interp.alerts.len();
+        report.alert_messages = interp.alerts.clone();
+        report.listeners = interp.listener_count();
+        report.navigation = interp.navigation.clone();
+        report.scroll_requests = interp.scroll_requests.clone();
+        report.scroll_request = report.scroll_requests.last().cloned();
+        let runtime = interp.into_runtime();
 
-    // Reflect script effects: title element, new <style> blocks,
-    // image count, and an honest banner note replacing the
-    // parse-time "scripts not run" note.
-    if let Some(title_el) = doc.root.find_first("title") {
-        let title = collapse_ws(&title_el.text_content());
-        if !title.is_empty() {
-            doc.title = title;
+        // Reflect script effects: title element, new <style> blocks,
+        // image count, and an honest banner note replacing the
+        // parse-time "scripts not run" note.
+        if let Some(title_el) = doc.root.find_first("title") {
+            let title = collapse_ws(&title_el.text_content());
+            if !title.is_empty() {
+                doc.title = title;
+            }
         }
-    }
-    let style_count_after = doc.root.count_tag("style");
-    if style_count_after > style_count_before {
-        let mut sheets = Vec::new();
-        crate::engine::collect_styles(&doc.root, &mut sheets);
-        doc.stylesheets
-            .extend(sheets.into_iter().skip(style_count_before));
-    }
-    doc.image_count = doc.root.count_tag("img");
-    doc.notes.retain(|note| !note.contains("script(s)"));
-    if let Some(note) = report.banner_note() {
-        doc.notes.insert(0, note);
-    }
-    (report, runtime)
+        let style_count_after = doc.root.count_tag("style");
+        if style_count_after > style_count_before {
+            let mut sheets = Vec::new();
+            crate::engine::collect_styles(&doc.root, &mut sheets);
+            doc.stylesheets
+                .extend(sheets.into_iter().skip(style_count_before));
+        }
+        doc.image_count = doc.root.count_tag("img");
+        doc.notes.retain(|note| !note.contains("script(s)"));
+        if let Some(note) = report.banner_note() {
+            doc.notes.insert(0, note);
+        }
+        (report, runtime)
     }
 }
 
@@ -24933,6 +25015,10 @@ mod tests {
                 client_height: 100.0,
                 scroll_width: 260.0,
                 scroll_height: 400.0,
+                rect_x: 20.0,
+                rect_y: 30.0,
+                rect_w: 210.0,
+                rect_h: 110.0,
             },
         );
         // Wheel/drag sync: position moves, event queued, not yet fired.

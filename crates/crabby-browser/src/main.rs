@@ -2271,6 +2271,17 @@ impl App {
         let Some(page) = self.page.as_mut() else {
             return DispatchOutcome::default();
         };
+        // Retained Boa realm (CRABBY_BROWSER_JS=boa): page
+        // listeners live there, not in the own-JS runtime.
+        // Alerts/navigation from Boa handlers are not yet
+        // surfaced through DispatchOutcome (labeled limit).
+        if crabby_browser::boa_bridge::boa_retained_alive() {
+            if let Some(path) = path {
+                crabby_browser::boa_bridge::boa_retained_dispatch(&mut page.doc, path, event);
+            }
+            crabby_browser::boa_bridge::boa_retained_pump(&mut page.doc);
+            return DispatchOutcome::default();
+        }
         let Some(runtime) = page.runtime.take() else {
             return DispatchOutcome::default();
         };
@@ -2323,6 +2334,11 @@ impl App {
         } else {
             vec![now_ms]
         };
+        if crabby_browser::boa_bridge::boa_retained_alive() {
+            if let Some(page) = self.page.as_mut() {
+                crabby_browser::boa_bridge::boa_retained_pump(&mut page.doc);
+            }
+        }
         for step_ms in steps {
             let events = {
                 let Some(page) = self.page.as_mut() else {
@@ -9171,19 +9187,30 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             // sizes) and the applied (clamped) position so
             // `el.scrollTop`/`scrollHeight` read layout truth
             // and wheel/drag scrolls queue their scroll events.
+            // Every laid-out block box syncs its rect +
+            // client/scroll sizes for JS layout APIs.
+            for (path, r) in &layout.element_rects {
+                if path.is_empty() {
+                    continue;
+                }
+                runtime.set_element_scroll_metrics(
+                    path,
+                    ElementScrollMetrics {
+                        client_width: (r.client_w / zoom) as f64,
+                        client_height: (r.client_h / zoom) as f64,
+                        scroll_width: (r.scroll_w / zoom) as f64,
+                        scroll_height: (r.scroll_h / zoom) as f64,
+                        rect_x: (r.x / zoom) as f64,
+                        rect_y: (r.y / zoom) as f64,
+                        rect_w: (r.w / zoom) as f64,
+                        rect_h: (r.h / zoom) as f64,
+                    },
+                );
+            }
             for b in &layout.scroll_boxes {
                 if b.path.is_empty() {
                     continue;
                 }
-                runtime.set_element_scroll_metrics(
-                    &b.path,
-                    ElementScrollMetrics {
-                        client_width: (b.w / zoom) as f64,
-                        client_height: (b.h / zoom) as f64,
-                        scroll_width: (b.content_w / zoom) as f64,
-                        scroll_height: (b.content_h / zoom) as f64,
-                    },
-                );
                 runtime.set_element_scroll(
                     &b.path,
                     (b.scroll_x / zoom) as f64,
