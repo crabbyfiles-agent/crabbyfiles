@@ -861,23 +861,78 @@ impl DiskSnapshot {
 // ---------- classification helpers ----------
 
 pub fn classify_disk(name: &str) -> DiskKind {
-    if name.starts_with("dm-") {
+    // Grammar, not prefix: "loopfoo"/"sd"/"nvme" (a controller,
+    // not a namespace) must not mint a kind — kind drives
+    // display rank and capacity accounting, so a spoofed prefix
+    // would present an unknown device as measured physical
+    // storage. Partition names classify by their disk family.
+    fn digits(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+    }
+    fn digit_family(name: &str, prefix: &str) -> bool {
+        // <prefix><digits> with an optional p<partition> tail.
+        let Some(rest) = name.strip_prefix(prefix) else {
+            return false;
+        };
+        match rest.split_once('p') {
+            Some((disk, part)) => digits(disk) && digits(part) && !part.starts_with('0'),
+            None => digits(rest),
+        }
+    }
+    fn letter_family(name: &str, prefix: &str) -> bool {
+        // <prefix><letters> with an optional partition number.
+        let Some(rest) = name.strip_prefix(prefix) else {
+            return false;
+        };
+        let letters = rest.trim_end_matches(|c: char| c.is_ascii_digit());
+        !letters.is_empty()
+            && letters.bytes().all(|b| b.is_ascii_lowercase())
+            && (letters.len() == rest.len() || !rest[letters.len()..].starts_with('0'))
+    }
+    if name.strip_prefix("dm-").is_some_and(|rest| digits(rest)) {
         DiskKind::DeviceMapper
-    } else if name.starts_with("loop") {
+    } else if digit_family(name, "loop") {
         DiskKind::Loop
-    } else if name.starts_with("pmem") {
+    } else if digit_family(name, "pmem") {
         DiskKind::PersistentMemory
-    } else if name.starts_with("vd") || name.starts_with("xvd") {
+    } else if letter_family(name, "vd") || letter_family(name, "xvd") {
         DiskKind::Virtual
-    } else if name.starts_with("sd")
-        || name.starts_with("hd")
-        || name.starts_with("nvme")
-        || name.starts_with("mmcblk")
-        || name.starts_with("sr")
+    } else if letter_family(name, "sd")
+        || letter_family(name, "hd")
+        || digit_family(name, "mmcblk")
+        || digit_family(name, "sr")
+        || digit_family(name, "fd")
+        || nvme_namespace_name(name)
     {
         DiskKind::Physical
     } else {
         DiskKind::Unknown
+    }
+}
+
+/// `nvme<ctl>n<ns>` or the multipath form `nvme<ctl>c<path>n<ns>`,
+/// each with an optional `p<partition>` tail. A bare controller
+/// (`nvme0`, `nvme0c0`) is not a namespace disk.
+pub(crate) fn nvme_namespace_name(name: &str) -> bool {
+    fn digits(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+    }
+    let Some(rest) = name.strip_prefix("nvme") else {
+        return false;
+    };
+    let Some((ctrl, ns)) = rest.split_once('n') else {
+        return false;
+    };
+    let ctrl_ok = match ctrl.split_once('c') {
+        Some((a, b)) => digits(a) && digits(b),
+        None => digits(ctrl),
+    };
+    if !ctrl_ok {
+        return false;
+    }
+    match ns.split_once('p') {
+        Some((ns, part)) => digits(ns) && digits(part) && !part.starts_with('0'),
+        None => digits(ns),
     }
 }
 
@@ -891,7 +946,7 @@ pub fn parent_disk_name(partition: &str) -> Option<String> {
     }
     // Whole-disk families whose names end in digits: sr0, md0,
     // zram0 are disks, not partitions of sr/md/zram.
-    for prefix in ["sr", "md", "zram"] {
+    for prefix in ["sr", "md", "zram", "fd"] {
         if let Some(rest) = partition.strip_prefix(prefix) {
             if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
@@ -909,14 +964,24 @@ pub fn parent_disk_name(partition: &str) -> Option<String> {
     // Names whose disk part ends in a digit use a `p` separator,
     // with a per-family disk grammar: nvme<ctl>n<ns>, the rest
     // <prefix><digits>. "nvmen1p1"/"mmcblk0n1p1" name no disk.
-    for prefix in ["nvme", "mmcblk", "pmem", "loop", "nbd", "ram"] {
+    for prefix in [
+        "nvme", "mmcblk", "pmem", "loop", "nbd", "ram", "md", "zram", "sr", "fd",
+    ] {
         if let Some(rest) = partition.strip_prefix(prefix) {
             if let Some(idx) = rest.rfind('p') {
                 let (disk_rest, num) = rest.split_at(idx);
                 let num = &num[1..];
                 let disk_ok = if prefix == "nvme" {
+                    // nvme<ctl>n<ns> and multipath
+                    // nvme<ctl>c<path>n<ns>.
                     match disk_rest.split_once('n') {
-                        Some((ctl, ns)) => digits(ctl) && digits(ns),
+                        Some((ctl, ns)) => {
+                            let ctl_ok = match ctl.split_once('c') {
+                                Some((a, b)) => digits(a) && digits(b),
+                                None => digits(ctl),
+                            };
+                            ctl_ok && digits(ns)
+                        }
                         None => false,
                     }
                 } else {
@@ -1135,6 +1200,10 @@ pub struct ProcPartition {
 /// Parse `/proc/partitions`. `#blocks` is in 1 KiB units.
 pub fn parse_proc_partitions(text: &str) -> Vec<ProcPartition> {
     let mut out: Vec<ProcPartition> = Vec::new();
+    // Hash dedupe: a linear scan per row is quadratic on a
+    // crafted 8192-row file.
+    let mut seen_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut seen_ids: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
     for line in text.split('\n').take(8192) {
         if line.len() > 4096 {
             continue;
@@ -1159,13 +1228,15 @@ pub fn parse_proc_partitions(text: &str) -> Vec<ProcPartition> {
         let Some(size_bytes) = blocks.checked_mul(1024) else {
             continue;
         };
-        if !clean_device_name(f[3])
-            || out
-                .iter()
-                .any(|p| p.name == f[3] || (p.major, p.minor) == (major, minor))
+        if (major, minor) == (0, 0)
+            || !clean_device_name(f[3])
+            || seen_names.contains(f[3])
+            || seen_ids.contains(&(major, minor))
         {
             continue;
         }
+        seen_names.insert(f[3]);
+        seen_ids.insert((major, minor));
         out.push(ProcPartition {
             major,
             minor,
@@ -1764,10 +1835,16 @@ fn sample_linux() -> DiskSnapshot {
 
 /// Group a flat /proc/partitions list into disks + partitions.
 pub fn devices_from_proc_partitions(parts: &[ProcPartition]) -> Vec<RawDevice> {
+    // Hand-built input is revalidated like parsed input: bounded
+    // count, first row wins per name (a duplicate whole-disk row
+    // must not mint a second disk or steal the partition index,
+    // and a duplicate partition row must not double-list).
+    let parts = &parts[..parts.len().min(8192)];
     let mut disks: Vec<RawDevice> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for p in parts {
-        if parent_disk_name(&p.name).is_none() {
+        if parent_disk_name(&p.name).is_none() && seen.insert(p.name.as_str()) {
             index.insert(p.name.clone(), disks.len());
             disks.push(RawDevice {
                 name: p.name.clone(),
@@ -1778,13 +1855,15 @@ pub fn devices_from_proc_partitions(parts: &[ProcPartition]) -> Vec<RawDevice> {
     }
     for p in parts {
         if let Some(parent) = parent_disk_name(&p.name) {
-            if let Some(&i) = index.get(&parent) {
-                disks[i].partitions.push(RawPartition {
-                    name: p.name.clone(),
-                    size_bytes: p.size_bytes,
-                    start_sector: None,
-                    read_only: false,
-                });
+            if seen.insert(p.name.as_str()) {
+                if let Some(&i) = index.get(&parent) {
+                    disks[i].partitions.push(RawPartition {
+                        name: p.name.clone(),
+                        size_bytes: p.size_bytes,
+                        start_sector: None,
+                        read_only: false,
+                    });
+                }
             }
         }
     }
@@ -5297,7 +5376,16 @@ fn crc32(data: &[u8]) -> u32 {
 }
 
 fn adler32(data: &[u8]) -> u32 {
-    foundation::checksum::adler32(data)
+    let (mut a, mut b) = (1u32, 0u32);
+    for chunk in data.chunks(5552) {
+        for &x in chunk {
+            a += x as u32;
+            b += a;
+        }
+        a %= 65_521;
+        b %= 65_521;
+    }
+    (b << 16) | a
 }
 
 fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -5627,6 +5715,53 @@ mod tests {
         assert_eq!(classify_disk("vdc"), DiskKind::Virtual);
         assert_eq!(classify_disk("dm-0"), DiskKind::DeviceMapper);
         assert_eq!(classify_disk("loop0"), DiskKind::Loop);
+    }
+
+    #[test]
+    fn device_name_grammar_not_prefix() {
+        // Multipath NVMe and digit-family partitions.
+        assert_eq!(
+            parent_disk_name("nvme0c0n1p2").as_deref(),
+            Some("nvme0c0n1")
+        );
+        assert_eq!(parent_disk_name("nvme0c0n1"), None);
+        assert_eq!(partition_number("nvme0c0n1p2"), Some(2));
+        assert_eq!(parent_disk_name("md127p1").as_deref(), Some("md127"));
+        assert_eq!(parent_disk_name("zram0p1").as_deref(), Some("zram0"));
+        assert_eq!(parent_disk_name("fd0p1").as_deref(), Some("fd0"));
+        // Prefix spoofs mint no kind.
+        for bad in [
+            "loopfoo",
+            "sd",
+            "nvme0",
+            "nvme0c0",
+            "dm-foo",
+            "pmemfoo",
+            "sda1x",
+            "mmcblk0boot0",
+        ] {
+            assert_eq!(classify_disk(bad), DiskKind::Unknown, "{bad}");
+        }
+        assert_eq!(classify_disk("nvme0c0n1"), DiskKind::Physical);
+        assert_eq!(classify_disk("mmcblk0p1"), DiskKind::Physical);
+        // Duplicate rows mint no second disk/partition.
+        let row = |name: &str, size: u64| ProcPartition {
+            major: 8,
+            minor: 0,
+            size_bytes: size,
+            name: name.into(),
+        };
+        let disks = devices_from_proc_partitions(&[
+            row("sda", 100),
+            row("sda", 999),
+            row("sda1", 50),
+            row("sda1", 60),
+        ]);
+        assert_eq!(disks.len(), 1);
+        assert_eq!(disks[0].size_bytes, 100);
+        assert_eq!(disks[0].partitions.len(), 1);
+        // 0:0 is not a device identity.
+        assert!(parse_proc_partitions(" 0 0 100 sda\n").is_empty());
     }
 
     #[test]

@@ -1521,15 +1521,33 @@ fn canonical_partition_type(p: &TablePartition) -> String {
             }
         }
     }
-    // Hand-built lowercase names still name the same type.
+    // Hand-built lowercase names still name the same type. The
+    // full known list matters: a lowercase "windows recovery" or
+    // "microsoft reserved" that failed to canonicalise would
+    // slip past the delete/resize system-partition guards, which
+    // match the canonical spelling. "Windows Basic Data" is the
+    // common alias of Microsoft Basic Data.
+    if p.type_name.eq_ignore_ascii_case("Windows Basic Data") {
+        return "Microsoft Basic Data".to_string();
+    }
     for known in [
         "EFI System",
         "BIOS Boot",
         "Microsoft Reserved",
+        "Microsoft Basic Data",
+        "Windows Recovery",
         "Linux filesystem",
         "Linux swap",
+        "Linux root (x86-64)",
+        "Linux home",
+        "Linux /var",
         "Linux LVM",
         "Linux RAID",
+        "NTFS/exFAT",
+        "FAT12",
+        "FAT16",
+        "FAT32",
+        "Linux",
         "Extended (logical container)",
     ] {
         if p.type_name.eq_ignore_ascii_case(known) {
@@ -1578,12 +1596,14 @@ fn attribute_issues(
             "Linux home",
             "Linux /var",
             "Windows Recovery",
+            "Microsoft Basic Data",
             "Windows Basic Data",
         ]
         .iter()
         .find(|k| p.type_name.eq_ignore_ascii_case(k));
         if let Some(named) = named {
-            if !canonical.eq_ignore_ascii_case(named) && canonical != "Unknown type" {
+            let alias_ok = canonical == "Microsoft Basic Data" && *named == "Windows Basic Data";
+            if !alias_ok && !canonical.eq_ignore_ascii_case(named) && canonical != "Unknown type" {
                 blockers.push(PlanIssue::new(
                     "type-identity-contradiction",
                     format!(
@@ -4734,5 +4754,36 @@ mod disk4_opplan_tests {
         let plan = plan_delete(&t, 100 * 1024 * 1024 + 1, 512, &DeleteRequest::new(1));
         assert!(!plan.feasible);
         assert!(plan.blockers.iter().any(|b| b.code == "invalid-geometry"));
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    fn part(type_name: &str) -> TablePartition {
+        TablePartition {
+            index: 1,
+            type_name: type_name.into(),
+            raw_type: String::new(),
+            attributes: 0,
+            first_lba: 2048,
+            last_lba: 43007,
+            name: String::new(),
+            unique_guid: None,
+            bootable: false,
+        }
+    }
+
+    #[test]
+    fn lowercase_system_types_canonicalise_for_guards() {
+        for (given, want) in [
+            ("windows recovery", "Windows Recovery"),
+            ("microsoft reserved", "Microsoft Reserved"),
+            ("efi system", "EFI System"),
+            ("Windows Basic Data", "Microsoft Basic Data"),
+        ] {
+            assert_eq!(canonical_partition_type(&part(given)), want, "{given}");
+        }
     }
 }

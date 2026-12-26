@@ -78,10 +78,17 @@ pub struct NvmeHealth {
     /// log. Bytes 216..232 are thermal-management transition
     /// counters/times, not reserved.
     pub reserved_nonzero: bool,
-    /// Thermal-management transition count/time (bytes 216..232):
-    /// nonzero means the controller throttled itself.
+    /// Thermal-management transitions (bytes 216..232): the log
+    /// carries two levels, each a transition count and a total
+    /// time in seconds (TMT1: 216/220, TMT2: 224/228). Nonzero
+    /// means the controller throttled itself. The aggregate
+    /// fields sum both levels (saturating).
     pub thermal_transition_count: u32,
     pub thermal_transition_seconds: u32,
+    pub thermal_temp1_transition_count: u32,
+    pub thermal_temp1_total_seconds: u32,
+    pub thermal_temp2_transition_count: u32,
+    pub thermal_temp2_total_seconds: u32,
     pub warning_temp_minutes: u32,
     pub critical_temp_minutes: u32,
     pub sensors_c: Vec<Option<i32>>,
@@ -128,8 +135,14 @@ pub fn parse_nvme_health_log(data: &[u8]) -> Result<NvmeHealth, String> {
         error_log_entries: u128_le(&d[176..192]),
         endurance_group_warning: d[6],
         reserved_nonzero: d[7..32].iter().chain(&d[232..512]).any(|b| *b != 0),
-        thermal_transition_count: u32le(216),
-        thermal_transition_seconds: u32le(224),
+        // 216/220 = TMT1 count/total-seconds, 224/228 = TMT2.
+        // (224 is the TMT2 *count*, not a duration.)
+        thermal_transition_count: u32le(216).saturating_add(u32le(224)),
+        thermal_transition_seconds: u32le(220).saturating_add(u32le(228)),
+        thermal_temp1_transition_count: u32le(216),
+        thermal_temp1_total_seconds: u32le(220),
+        thermal_temp2_transition_count: u32le(224),
+        thermal_temp2_total_seconds: u32le(228),
         warning_temp_minutes: u32le(192),
         critical_temp_minutes: u32le(196),
         sensors_c: (0..8).map(|i| kelvin_to_c(u16le(200 + i * 2))).collect(),
@@ -165,12 +178,24 @@ impl NvmeHealth {
                 "reserved NVMe health-log bytes are nonzero; log may be corrupt or from a newer spec".into(),
             ));
         }
-        if self.endurance_group_warning != 0 {
+        if self.endurance_group_warning & 0x3f != 0 {
             reasons.push((
                 HealthVerdict::Critical,
                 format!(
                     "endurance group critical warning summary {:#04x}",
                     self.endurance_group_warning
+                ),
+            ));
+        }
+        if self.endurance_group_warning & 0xc0 != 0 {
+            // Reserved bits alone are corrupt/newer-spec evidence,
+            // not a known critical condition (mirrors the
+            // critical-warning reserved-bit handling below).
+            reasons.push((
+                HealthVerdict::Warning,
+                format!(
+                    "reserved endurance-group warning bits set ({:#04x}); log may be corrupt or from a newer spec",
+                    self.endurance_group_warning & 0xc0
                 ),
             ));
         }
@@ -254,9 +279,40 @@ impl NvmeHealth {
             reasons.push((
                 HealthVerdict::Warning,
                 format!(
-                    "thermal management throttled the controller ({} transitions, {}s)",
+                    "thermal management throttled the controller ({} transitions, {}s total)",
                     self.thermal_transition_count, self.thermal_transition_seconds
                 ),
+            ));
+        }
+        // A throttling duration with no transition that could have
+        // started it, or durations exceeding powered time, are
+        // corrupt counters rather than a thermal history.
+        if (self.thermal_temp1_total_seconds > 0 && self.thermal_temp1_transition_count == 0)
+            || (self.thermal_temp2_total_seconds > 0 && self.thermal_temp2_transition_count == 0)
+        {
+            reasons.push((
+                HealthVerdict::Warning,
+                "thermal-management time recorded with no transition count; log may be corrupt"
+                    .into(),
+            ));
+        }
+        if (self.thermal_transition_seconds as u128) > self.power_on_hours.saturating_mul(3600)
+            || (self.warning_temp_minutes as u128) > self.power_on_hours.saturating_mul(60)
+            || (self.critical_temp_minutes as u128) > self.power_on_hours.saturating_mul(60)
+        {
+            reasons.push((
+                HealthVerdict::Warning,
+                "temperature-exposure time exceeds power-on time; log may be corrupt".into(),
+            ));
+        }
+        // Data transferred with no host command that could have
+        // moved it is likewise impossible evidence.
+        if (self.data_units_read > 0 && self.host_read_commands == 0)
+            || (self.data_units_written > 0 && self.host_write_commands == 0)
+        {
+            reasons.push((
+                HealthVerdict::Warning,
+                "data units transferred with no host commands recorded; log may be corrupt".into(),
             ));
         }
         // Cross-field plausibility: unsafe shutdowns cannot
@@ -1425,6 +1481,8 @@ mod tests {
         d[4] = 10;
         d[5] = 12;
         d[32..40].copy_from_slice(&1000u64.to_le_bytes());
+        d[64..72].copy_from_slice(&2000u64.to_le_bytes()); // host read commands
+        d[112..120].copy_from_slice(&10u64.to_le_bytes()); // power cycles
         d[128..136].copy_from_slice(&5000u64.to_le_bytes());
         d[200..202].copy_from_slice(&318u16.to_le_bytes());
         d
@@ -2294,6 +2352,67 @@ mod disk7_health_tests {
                 .assessment()
                 .verdict,
             HealthVerdict::Ok
+        );
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    fn clean() -> Vec<u8> {
+        let mut d = vec![0u8; 512];
+        d[1..3].copy_from_slice(&313u16.to_le_bytes());
+        d[3] = 100;
+        d[4] = 10;
+        d[112..120].copy_from_slice(&10u64.to_le_bytes());
+        d[128..136].copy_from_slice(&5000u64.to_le_bytes());
+        d
+    }
+
+    #[test]
+    fn nvme_thermal_levels_parse_counts_and_times() {
+        let mut d = clean();
+        d[216..220].copy_from_slice(&3u32.to_le_bytes()); // TMT1 count
+        d[220..224].copy_from_slice(&40u32.to_le_bytes()); // TMT1 seconds
+        d[224..228].copy_from_slice(&2u32.to_le_bytes()); // TMT2 count
+        d[228..232].copy_from_slice(&7u32.to_le_bytes()); // TMT2 seconds
+        let h = parse_nvme_health_log(&d).unwrap();
+        assert_eq!(h.thermal_temp1_transition_count, 3);
+        assert_eq!(h.thermal_temp1_total_seconds, 40);
+        assert_eq!(h.thermal_temp2_transition_count, 2);
+        assert_eq!(h.thermal_temp2_total_seconds, 7);
+        assert_eq!(h.thermal_transition_count, 5);
+        assert_eq!(h.thermal_transition_seconds, 47);
+        assert_eq!(h.assessment().verdict, HealthVerdict::Warning);
+    }
+
+    #[test]
+    fn nvme_implausible_cross_field_counters_warn() {
+        // Duration with no transition.
+        let mut d = clean();
+        d[220..224].copy_from_slice(&40u32.to_le_bytes());
+        let a = parse_nvme_health_log(&d).unwrap().assessment();
+        assert_eq!(a.verdict, HealthVerdict::Warning);
+        assert!(a.reasons.iter().any(|r| r.contains("no transition")));
+        // Data with no host commands.
+        let mut d = clean();
+        d[48..56].copy_from_slice(&10u64.to_le_bytes());
+        let a = parse_nvme_health_log(&d).unwrap().assessment();
+        assert!(a.reasons.iter().any(|r| r.contains("no host commands")));
+        // Reserved endurance bits alone: warning, not critical.
+        let mut d = clean();
+        d[6] = 0x80;
+        assert_eq!(
+            parse_nvme_health_log(&d).unwrap().assessment().verdict,
+            HealthVerdict::Warning
+        );
+        // Known endurance bit: critical.
+        let mut d = clean();
+        d[6] = 0x01;
+        assert_eq!(
+            parse_nvme_health_log(&d).unwrap().assessment().verdict,
+            HealthVerdict::Critical
         );
     }
 }
