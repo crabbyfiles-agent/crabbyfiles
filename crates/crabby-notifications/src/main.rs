@@ -24,7 +24,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    elevation, hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, wash_alpha,
+    HoverFades,
 };
 
 use std::path::PathBuf;
@@ -1344,7 +1345,7 @@ fn draw_sidebar(
     // Deep navy sidebar in every theme (shared chrome tokens):
     // small 18px crab mark, no tile, coral-active section.
     p.rounded_rect_gradient(sidebar, 0.0, app_pal.chrome, app_pal.chrome_bottom);
-    chrome::crab_mark(p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
+    chrome::crab_mark(p, Point::new(34.0, 36.0), icon_token(9.0), accent_fill(app));
     text.draw(p, "Notifications", 54.0, 42.0, 17.0, Color::WHITE);
     text.draw(
         p,
@@ -1553,7 +1554,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     chrome::crab_mark(
         p,
         Point::new(card.center().x, card.y() + 52.0),
-        13.0,
+        icon_token(13.0),
         accent_fill(app),
     );
     let (title, body) = match app.ui_state {
@@ -1944,7 +1945,7 @@ fn draw_inbox(
                 &group.app_name,
                 lx + 13.0,
                 cy + 15.0,
-                13.0,
+                icon_token(13.0),
                 pal,
             );
             let clear_w0 = btn_w(text, "Clear", 12.0);
@@ -2334,7 +2335,7 @@ fn draw_history(
                 &entry.app_name,
                 x + 34.0,
                 cy + row_h / 2.0,
-                15.0,
+                icon_token(15.0),
                 pal,
             );
             let reason = text.fit(&entry.reason.label(), 11.5, 200.0);
@@ -2438,7 +2439,7 @@ fn draw_apps(
                 &perm.app_name,
                 x + 34.0,
                 cy + row_h / 2.0,
-                16.0,
+                icon_token(16.0),
                 pal,
             );
             let name = text.fit(&perm.app_name, 14.5, cols_x - x - 76.0);
@@ -2610,7 +2611,7 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
         &n.app_name,
         x + 30.0,
         y + 32.0,
-        16.0,
+        icon_token(16.0),
         pal,
     );
     let app_label = text.fit(&n.app_name.to_ascii_uppercase(), 10.5, tw - 120.0);
@@ -2745,7 +2746,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                 &n.app_name,
                 x + 38.0,
                 y + 40.0,
-                19.0,
+                icon_token(19.0),
                 pal,
             );
             let title = text.fit(&n.title, 17.0, dw - 110.0);
@@ -2987,7 +2988,12 @@ fn confirm_dialog(
         app_palette(app.kind).content.with_alpha(255),
     );
     p.border(r, radius_token(16.0), 1.0, pal.border);
-    chrome::crab_mark(p, Point::new(x + 36.0, y + 40.0), 14.0, pal.accent);
+    chrome::crab_mark(
+        p,
+        Point::new(x + 36.0, y + 40.0),
+        icon_token(14.0),
+        pal.accent,
+    );
     text.draw_bold(p, title, x + 64.0, y + 46.0, 16.5, pal.ink);
     for (i, line) in text.wrap(body, 13.0, dw - 56.0, 3).iter().enumerate() {
         text.draw(
@@ -5749,5 +5755,30 @@ mod elevation_token_tests {
             assert_eq!(level.blur, blur);
             assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
         }
+    }
+}
+
+#[cfg(test)]
+mod icon_token_tests {
+    #[test]
+    fn icon_token_preserves_nominal_sizes_and_scales() {
+        // Shared icon.* tokens pin the exact nominal sizes
+        // this app drew before adoption; pixel-identical at
+        // default density, icon slider scales token+offset.
+        let at = |icon_scale_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                icon_scale_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [9.0, 13.0, 14.0, 15.0, 16.0, 19.0] {
+            assert_eq!(crabby_suite_ui::icon_token_with(at(100), nominal), nominal);
+            assert_eq!(
+                crabby_suite_ui::icon_token_with(at(200), nominal),
+                nominal * 2.0
+            );
+        }
+        assert_eq!(crabby_suite_ui::icon_token_with(at(100), f32::NAN), 0.0);
     }
 }
