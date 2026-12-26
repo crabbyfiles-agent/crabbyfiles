@@ -11,9 +11,9 @@
 //! _STORE. CRABBY_LAUNCHER_RENDER_SIZE=2560x1440 sizes the
 //! render frame; CRABBY_LAUNCHER_STATE=empty|error|loading|
 //! dialog forces that render-only UI state for screenshot QA
-//! (never live; dialog arms the launch confirmation and never
-//! launches); CRABBY_LAUNCHER_ACCENT=coral|teal|navy picks the
-//! accent token.
+//! (never live; dialog arms the launch confirmation for the
+//! exact selected app and blocks everything underneath it);
+//! CRABBY_LAUNCHER_ACCENT=coral|teal|navy picks the accent token.
 //!
 //! The Start style defaults to the host convention (Windows on
 //! Windows, Linux elsewhere); the Crabby crab style is an
@@ -134,47 +134,183 @@ impl PendingRedraw {
     }
 }
 
-fn env_accent(raw: Option<std::ffi::OsString>) -> Result<Option<AccentChoice>, String> {
+/// Hard caps for argv/env/text input: a launcher invocation
+/// is a handful of short selectors, never an allocation or
+/// log-flooding licence.
+const MAX_ARGS: usize = 64;
+const MAX_ARG_BYTES: usize = 4096;
+const MAX_QUERY_CHARS: usize = 256;
+const MAX_STATUS_CHARS: usize = 512;
+const MAX_VISIBLE: usize = 512;
+const MAX_RENDER_PNG_BYTES: usize = 64 * 1024 * 1024;
+
+/// Canonical invisible/format spoof set, parity with the
+/// library's `is_format_spoof` (proof94): the binary crate
+/// cannot reach that `pub(crate)` helper, so the list is
+/// duplicated here rather than narrowed — a narrower list in
+/// query/status/display sanitizers would split identity from
+/// what the user sees.
+fn is_format_spoof(c: char) -> bool {
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+}
+
+fn has_spoof(s: &str) -> bool {
+    s.chars().any(|c| c.is_control() || is_format_spoof(c))
+}
+
+/// Display sanitizer for text that reaches the frame
+/// (status, app name/description, command line, query):
+/// control/format-spoof characters are dropped and the
+/// result is capped, so a hostile discovered name or path
+/// cannot reorder the UI text or make per-frame fitting walk
+/// an unbounded string.
+fn display_text(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut kept = 0usize;
+    for c in s.chars() {
+        if kept >= max_chars {
+            out.push('\u{2026}');
+            break;
+        }
+        if !c.is_control() && !is_format_spoof(c) {
+            out.push(c);
+            kept += 1;
+        }
+    }
+    out
+}
+
+/// Bounded, sanitized echo of an untrusted selector value for
+/// error messages: never the raw unbounded value.
+fn shown_value(v: &str) -> String {
+    format!("{:?}", display_text(v, 64))
+}
+
+/// Strict env selector text: set-but-invalid (non-UTF-8,
+/// empty, over-long, control/format-spoof) is a hard error,
+/// never a silent fallback to a default or the real store —
+/// that fallback defeated exactly the isolation the variable
+/// was set for.
+fn env_text(name: &str, raw: Option<std::ffi::OsString>) -> Result<Option<String>, String> {
     match raw {
         None => Ok(None),
         Some(v) => {
+            if v.len() > MAX_ARG_BYTES {
+                return Err(format!("{name} is over {MAX_ARG_BYTES} bytes; refusing"));
+            }
             let v = v
                 .into_string()
-                .map_err(|_| "CRABBY_LAUNCHER_ACCENT is not valid UTF-8".to_string())?;
-            AccentChoice::from_name(&v)
-                .map(Some)
-                .ok_or_else(|| format!("unknown CRABBY_LAUNCHER_ACCENT {v:?} (coral|teal|navy)"))
+                .map_err(|_| format!("{name} is not valid UTF-8"))?;
+            if v.is_empty() || has_spoof(&v) {
+                return Err(format!(
+                    "{name} is empty or contains control/format characters; refusing"
+                ));
+            }
+            Ok(Some(v))
         }
+    }
+}
+
+fn env_theme(raw: Option<std::ffi::OsString>) -> Result<Option<ThemeKind>, String> {
+    match env_text("CRABBY_LAUNCHER_THEME", raw)? {
+        None => Ok(None),
+        Some(v) => chrome::theme_from_str(&v).map(Some).ok_or_else(|| {
+            format!(
+                "unknown CRABBY_LAUNCHER_THEME {} (light|dark|glass)",
+                shown_value(&v)
+            )
+        }),
+    }
+}
+
+fn env_style(raw: Option<std::ffi::OsString>) -> Result<Option<StartStyle>, String> {
+    match env_text("CRABBY_LAUNCHER_STYLE", raw)? {
+        None => Ok(None),
+        Some(v) => StartStyle::from_slug(&v).map(Some).ok_or_else(|| {
+            format!(
+                "unknown CRABBY_LAUNCHER_STYLE {} (windows|linux|crabby)",
+                shown_value(&v)
+            )
+        }),
+    }
+}
+
+/// Env path selector. The store must be absolute (a relative
+/// env store resolves against whatever cwd the launcher was
+/// started from, where a planted store could be read or
+/// overwritten); a render destination may be relative, as
+/// screenshot QA writes beside the checkout.
+fn env_path(
+    name: &str,
+    raw: Option<std::ffi::OsString>,
+    absolute_only: bool,
+) -> Result<Option<PathBuf>, String> {
+    match env_text(name, raw)? {
+        None => Ok(None),
+        Some(v) => {
+            let p = PathBuf::from(&v);
+            if p.file_name().is_none() || (absolute_only && !p.is_absolute()) {
+                return Err(format!(
+                    "{name} {} is not a usable {}path; refusing to fall back",
+                    shown_value(&v),
+                    if absolute_only { "absolute " } else { "" }
+                ));
+            }
+            Ok(Some(p))
+        }
+    }
+}
+
+fn env_accent(raw: Option<std::ffi::OsString>) -> Result<Option<AccentChoice>, String> {
+    match env_text("CRABBY_LAUNCHER_ACCENT", raw)? {
+        None => Ok(None),
+        Some(v) => AccentChoice::from_name(&v).map(Some).ok_or_else(|| {
+            format!(
+                "unknown CRABBY_LAUNCHER_ACCENT {} (coral|teal|navy)",
+                shown_value(&v)
+            )
+        }),
     }
 }
 
 fn env_ui_state(raw: Option<std::ffi::OsString>) -> Result<Option<UiState>, String> {
-    match raw {
+    match env_text("CRABBY_LAUNCHER_STATE", raw)? {
         None => Ok(None),
-        Some(v) => {
-            let v = v
-                .into_string()
-                .map_err(|_| "CRABBY_LAUNCHER_STATE is not valid UTF-8".to_string())?;
-            match v.as_str() {
-                "empty" => Ok(Some(UiState::Empty)),
-                "error" => Ok(Some(UiState::Error)),
-                "loading" => Ok(Some(UiState::Loading)),
-                "dialog" => Ok(Some(UiState::Dialog)),
-                _ => Err(format!(
-                    "unknown CRABBY_LAUNCHER_STATE {v:?} (empty|error|loading|dialog)"
-                )),
-            }
-        }
+        Some(v) => match v.as_str() {
+            "empty" => Ok(Some(UiState::Empty)),
+            "error" => Ok(Some(UiState::Error)),
+            "loading" => Ok(Some(UiState::Loading)),
+            "dialog" => Ok(Some(UiState::Dialog)),
+            _ => Err(format!(
+                "unknown CRABBY_LAUNCHER_STATE {} (empty|error|loading|dialog)",
+                shown_value(&v)
+            )),
+        },
     }
 }
 
 fn parse_render_size(s: &str) -> Option<(u32, u32)> {
+    // Canonical decimal only, bounded length: leading zeros
+    // are a second spelling, and an unbounded digit string is
+    // never parsed or echoed.
+    if s.len() > 9 {
+        return None;
+    }
     let (w, h) = s.split_once('x')?;
-    if w.is_empty()
-        || h.is_empty()
-        || !w.bytes().all(|b| b.is_ascii_digit())
-        || !h.bytes().all(|b| b.is_ascii_digit())
-    {
+    let canon = |v: &str| {
+        !v.is_empty()
+            && v.bytes().all(|b| b.is_ascii_digit())
+            && !(v.len() > 1 && v.starts_with('0'))
+    };
+    if !canon(w) || !canon(h) {
         return None;
     }
     let (w, h) = (w.parse().ok()?, h.parse().ok()?);
@@ -185,16 +321,14 @@ fn parse_render_size(s: &str) -> Option<(u32, u32)> {
 }
 
 fn env_render_size(raw: Option<std::ffi::OsString>) -> Result<Option<(u32, u32)>, String> {
-    match raw {
+    match env_text("CRABBY_LAUNCHER_RENDER_SIZE", raw)? {
         None => Ok(None),
-        Some(v) => {
-            let v = v
-                .into_string()
-                .map_err(|_| "CRABBY_LAUNCHER_RENDER_SIZE is not valid UTF-8".to_string())?;
-            parse_render_size(&v).map(Some).ok_or_else(|| {
-                format!("invalid CRABBY_LAUNCHER_RENDER_SIZE {v:?} (WxH, 1000x720..3840x2160)")
-            })
-        }
+        Some(v) => parse_render_size(&v).map(Some).ok_or_else(|| {
+            format!(
+                "invalid CRABBY_LAUNCHER_RENDER_SIZE {} (WxH, 1000x720..3840x2160)",
+                shown_value(&v)
+            )
+        }),
     }
 }
 
@@ -313,6 +447,10 @@ struct App {
     running: std::collections::HashSet<String>,
     accent: AccentChoice,
     ui_state: UiState,
+    /// Exact app id the launch-confirmation dialog was armed
+    /// for. Confirm acts on this id only, never on whatever
+    /// happens to be selected when it is pressed.
+    confirm_target: Option<String>,
     /// Bumped on every registry/query mutation; the derived
     /// cache (sorted/pinned/recent/frequent/suggested/
     /// discovered lists, category counts, filtered entries)
@@ -403,12 +541,14 @@ impl App {
             running,
             accent: AccentChoice::Coral,
             ui_state: UiState::Normal,
+            confirm_target: None,
             generation: 0,
             derived: None,
         };
         if demo {
-            app.status =
-                "Demo data: seeded usage and discovered fixtures. Launches are dry runs.".into();
+            app.set_status(
+                "Demo data: seeded usage and discovered fixtures. Launches are dry runs.".into(),
+            );
         } else if let Some(path) = &app.store_path.clone() {
             match load_prefs(path) {
                 Ok(prefs) => {
@@ -418,26 +558,74 @@ impl App {
                     // Groups only hold still-pinned apps.
                     let pinned = app.registry.pinned.clone();
                     app.layout.prune(&pinned);
-                    app.status = format!(
+                    let status = format!(
                         "Loaded pins, usage and Start style from {}. {}",
                         path.display(),
                         app.discovered_note
                     );
+                    app.set_status(status);
                 }
-                Err(_) => {
-                    app.status = format!(
-                        "Fresh profile. {} Pins and usage will be saved.",
-                        app.discovered_note
+                Err(e) => {
+                    // Only a genuinely missing store is a fresh
+                    // profile. Any other failure (foreign,
+                    // malformed, symlinked, other-accessible)
+                    // disables persistence for the session, so a
+                    // later pin/style/launch can never overwrite
+                    // a file we refused to trust.
+                    let missing = matches!(
+                        std::fs::symlink_metadata(path),
+                        Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
                     );
+                    if missing {
+                        let status = format!(
+                            "Fresh profile. {} Pins and usage will be saved.",
+                            app.discovered_note
+                        );
+                        app.set_status(status);
+                    } else {
+                        app.store_path = None;
+                        app.set_status(format!(
+                            "Could not load launcher prefs ({e}); pins and usage are session-only and the file will not be overwritten."
+                        ));
+                    }
                 }
             }
         } else {
-            app.status = format!(
+            let status = format!(
                 "{}. Pins and usage are session-only (no config directory found).",
                 app.discovered_note
             );
+            app.set_status(status);
         }
         app
+    }
+
+    /// Status text is sanitized and capped at assignment:
+    /// it interpolates app names, argv and paths, and is
+    /// fitted every frame.
+    fn set_status(&mut self, status: String) {
+        self.status = display_text(&status, MAX_STATUS_CHARS);
+    }
+
+    fn modal(&self) -> bool {
+        self.ui_state != UiState::Normal
+    }
+
+    /// Arm the launch-confirmation dialog for the exact
+    /// currently selected, registry-known app.
+    fn arm_dialog(&mut self) {
+        self.confirm_target = self
+            .selected
+            .clone()
+            .filter(|id| self.registry.get(id).is_some());
+        self.ui_state = UiState::Dialog;
+    }
+
+    fn dismiss_dialog(&mut self) {
+        self.confirm_target = None;
+        if self.ui_state == UiState::Dialog {
+            self.ui_state = UiState::Normal;
+        }
     }
 
     fn persist(&mut self) {
@@ -451,7 +639,7 @@ impl App {
                 self.layout.clone(),
             );
             if let Err(e) = save_prefs(&prefs, path) {
-                self.status = format!("Could not save launcher prefs: {e}");
+                self.set_status(format!("Could not save launcher prefs: {e}"));
             }
         }
     }
@@ -544,9 +732,13 @@ impl App {
     /// re-probe running processes. Demo data is frozen and
     /// says so instead of pretending to refresh.
     fn refresh(&mut self) {
+        if self.modal() {
+            return;
+        }
         if self.demo {
-            self.status =
-                "Demo data is frozen; Refresh re-discovers installed apps in live mode.".into();
+            self.set_status(
+                "Demo data is frozen; Refresh re-discovers installed apps in live mode.".into(),
+            );
             return;
         }
         let desktop = discover_desktop_apps();
@@ -557,12 +749,25 @@ impl App {
         let probed =
             running_ids_from_process_names(self.registry.apps.iter(), &live_process_names());
         self.running.extend(probed);
+        // Running ids are registry ids only; a refresh must
+        // not accumulate stale or forged entries.
+        let known: std::collections::HashSet<&str> =
+            self.registry.apps.iter().map(|a| a.id.as_str()).collect();
+        self.running.retain(|id| known.contains(id.as_str()));
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|id| self.registry.get(id).is_none())
+        {
+            self.selected = None;
+        }
         self.invalidate_derived();
-        self.status = format!(
+        let status = format!(
             "Refreshed: {} apps in the registry ({added} newly discovered). {}",
             self.registry.apps.len(),
             self.discovered_note
         );
+        self.set_status(status);
     }
 
     fn click(&mut self, pt: Point) {
@@ -572,149 +777,222 @@ impl App {
         self.activate(&id);
     }
 
-    fn activate(&mut self, id: &str) {
-        if id == "accent" {
-            self.accent = self.accent.next();
-            self.status = format!("{} accent", self.accent.name());
+    /// The selected app, only when it is registry-known and
+    /// still inside the active search results. Enter/detail
+    /// actions must never launch or pin an invisible app left
+    /// selected by an earlier query.
+    fn actionable_selected(&mut self) -> Option<String> {
+        let id = self.selected.clone()?;
+        if self.registry.get(&id).is_none() {
+            self.selected = None;
+            return None;
+        }
+        if !self.query.trim().is_empty() && !self.derived().filtered.iter().any(|e| e.id == id) {
+            return None;
+        }
+        Some(id)
+    }
+
+    fn toggle_pin_known(&mut self, app_id: &str) {
+        let Some(name) = self.registry.get(app_id).map(|a| a.name.clone()) else {
             return;
+        };
+        self.selected = Some(app_id.to_string());
+        let pinned = self.registry.toggle_pin(app_id);
+        // Keep pin groups in step: unpinning releases the app
+        // from its group instead of leaving a stale member a
+        // later save would resurrect.
+        if !pinned {
+            let pinned_ids = self.registry.pinned.clone();
+            self.layout.prune(&pinned_ids);
         }
-        if id == "refresh" {
-            self.refresh();
-            return;
-        }
-        if let Some(name) = id.strip_prefix("theme:") {
-            if let Some(k) = chrome::theme_from_str(name) {
-                self.kind = k;
-                self.status = format!("{} theme", chrome::theme_name(k));
-            }
-            return;
-        }
-        if let Some(slug) = id.strip_prefix("style:") {
-            if let Some(style) = StartStyle::from_slug(slug) {
-                self.style = style;
-                self.menu_open = true;
-                self.status = format!("{} Start style: {}", style.label(), style.description());
-                self.persist();
-            }
-            return;
-        }
-        if id == "start-toggle" {
-            self.menu_open = !self.menu_open;
-            self.status = if self.menu_open {
-                format!("{} Start menu open.", self.style.label())
-            } else {
-                "Start menu closed. Press the Start button to reopen.".into()
-            };
-            return;
-        }
-        if let Some(rest) = id.strip_prefix("section:") {
-            self.section = match rest {
-                "home" => Section::Home,
-                "pinned" => Section::Pinned,
-                "recent" => Section::Recent,
-                "frequent" => Section::Frequent,
-                other => match other.strip_prefix("cat:").and_then(Category::from_label) {
-                    Some(c) => Section::Cat(c),
-                    None => self.section,
-                },
-            };
-            self.menu_open = true;
-            return;
-        }
-        if let Some(app_id) = id.strip_prefix("pin:") {
-            self.selected = Some(app_id.to_string());
-            let pinned = self.registry.toggle_pin(app_id);
-            let name = self
-                .registry
-                .get(app_id)
-                .map(|a| a.name.clone())
-                .unwrap_or_default();
-            self.status = if pinned {
-                format!("Pinned {name} to Start.")
-            } else {
-                format!("Unpinned {name} from Start.")
-            };
-            self.persist();
-            self.invalidate_derived();
-            return;
-        }
-        if let Some(app_id) = id.strip_prefix("app:") {
-            self.selected = Some(app_id.to_string());
-            return;
-        }
-        match id {
-            "launch" => self.launch_selected(),
-            "pin-toggle" => {
-                if let Some(app_id) = self.selected.clone() {
-                    let pinned = self.registry.toggle_pin(&app_id);
-                    let name = self
-                        .registry
-                        .get(&app_id)
-                        .map(|a| a.name.clone())
-                        .unwrap_or_default();
-                    self.status = if pinned {
-                        format!("Pinned {name} to Start.")
-                    } else {
-                        format!("Unpinned {name} from Start.")
-                    };
-                    self.persist();
-                }
-            }
-            "clear-query" => {
-                self.query.clear();
-            }
-            _ => {}
-        }
+        self.set_status(if pinned {
+            format!("Pinned {name} to Start.")
+        } else {
+            format!("Unpinned {name} from Start.")
+        });
+        self.persist();
         self.invalidate_derived();
     }
 
+    /// Hit-id dispatch. Ids are untrusted input (a stale or
+    /// forged hit must be a no-op, never a state change):
+    /// every form is matched exactly, app/pin ids must resolve
+    /// in the registry, and while a modal state (dialog or
+    /// forced empty/error/loading overlay) is up, only the
+    /// dialog's own cancel/confirm — confirm bound to the
+    /// exact armed target — do anything. The `#<n>` suffix on
+    /// app/pin/section hits is the per-surface occurrence
+    /// nonce draw adds because the shared hit registry keeps
+    /// only the first registration of a duplicate id; the id
+    /// before it is still validated exactly.
+    fn activate(&mut self, id: &str) {
+        if self.ui_state == UiState::Dialog {
+            if id == "dialog-cancel" {
+                self.dismiss_dialog();
+                self.set_status("Launch cancelled.".into());
+            } else if let Some(target) = id.strip_prefix("dialog-confirm:") {
+                if self.confirm_target.as_deref() == Some(target)
+                    && self.registry.get(target).is_some()
+                {
+                    let target = target.to_string();
+                    self.dismiss_dialog();
+                    self.launch_app(&target);
+                }
+                // Wrong-target confirm: no-op, dialog stays up.
+            }
+            return;
+        }
+        if self.modal() {
+            return;
+        }
+        fn unnonce(rest: &str) -> &str {
+            match rest.rsplit_once('#') {
+                Some((head, tail))
+                    if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    head
+                }
+                _ => rest,
+            }
+        }
+        match id {
+            "accent" => {
+                self.accent = self.accent.next();
+                self.set_status(format!("{} accent", self.accent.name()));
+            }
+            "refresh" => self.refresh(),
+            "start-toggle" => {
+                self.menu_open = !self.menu_open;
+                self.set_status(if self.menu_open {
+                    format!("{} Start menu open.", self.style.label())
+                } else {
+                    "Start menu closed. Press the Start button to reopen.".into()
+                });
+            }
+            "launch" => self.launch_selected(),
+            "pin-toggle" => {
+                if let Some(app_id) = self.actionable_selected() {
+                    self.toggle_pin_known(&app_id);
+                }
+            }
+            "clear-query" => {
+                if !self.query.is_empty() {
+                    self.query.clear();
+                    self.invalidate_derived();
+                }
+            }
+            _ => {
+                if let Some(name) = id.strip_prefix("theme:") {
+                    // Exact hit spelling only; CLI/env theme
+                    // parsing keeps its own case rules.
+                    let kind = match name {
+                        "light" => Some(ThemeKind::Light),
+                        "dark" => Some(ThemeKind::Dark),
+                        "glass" => Some(ThemeKind::Glass),
+                        _ => None,
+                    };
+                    if let Some(k) = kind {
+                        self.kind = k;
+                        self.set_status(format!("{} theme", chrome::theme_name(k)));
+                    }
+                } else if let Some(slug) = id.strip_prefix("style:") {
+                    if let Some(style) = StartStyle::from_slug(slug) {
+                        self.style = style;
+                        self.menu_open = true;
+                        self.set_status(format!(
+                            "{} Start style: {}",
+                            style.label(),
+                            style.description()
+                        ));
+                        self.persist();
+                    }
+                } else if let Some(rest) = id.strip_prefix("section:") {
+                    let section = match unnonce(rest) {
+                        "home" => Some(Section::Home),
+                        "pinned" => Some(Section::Pinned),
+                        "recent" => Some(Section::Recent),
+                        "frequent" => Some(Section::Frequent),
+                        other => other
+                            .strip_prefix("cat:")
+                            .and_then(Category::from_label)
+                            .map(Section::Cat),
+                    };
+                    if let Some(section) = section {
+                        self.section = section;
+                        self.menu_open = true;
+                        self.invalidate_derived();
+                    }
+                } else if let Some(app_id) = id.strip_prefix("pin:") {
+                    let app_id = unnonce(app_id);
+                    if self.registry.get(app_id).is_some() {
+                        let app_id = app_id.to_string();
+                        self.toggle_pin_known(&app_id);
+                    }
+                } else if let Some(app_id) = id.strip_prefix("app:") {
+                    let app_id = unnonce(app_id);
+                    if self.registry.get(app_id).is_some() {
+                        self.selected = Some(app_id.to_string());
+                    }
+                }
+                // Anything else is a forged/stale hit: no-op.
+            }
+        }
+    }
+
     fn launch_selected(&mut self) {
-        let Some(app_id) = self.selected.clone() else {
-            self.status = "Select an app first.".into();
+        if self.modal() {
+            return;
+        }
+        let Some(app_id) = self.actionable_selected() else {
+            self.set_status("Select an app first.".into());
             return;
         };
-        let Some(app) = self.registry.get(&app_id).cloned() else {
-            self.status = "Selected app is no longer in the registry.".into();
+        self.launch_app(&app_id);
+    }
+
+    /// Launch one exact registry-known app id. The dialog
+    /// confirm path calls this with its armed target, so a
+    /// selection change can never redirect a confirmation.
+    fn launch_app(&mut self, app_id: &str) {
+        let Some(app) = self.registry.get(app_id).cloned() else {
+            self.set_status("Selected app is no longer in the registry.".into());
             return;
         };
         match plan_for(&app, &[]) {
             Ok(plan) => {
                 if self.demo {
-                    self.running.insert(app_id.clone());
-                    self.registry.record_launch(&app_id, self.now());
-                    self.status = format!(
+                    self.running.insert(app_id.to_string());
+                    self.registry.record_launch(app_id, self.now());
+                    self.set_status(format!(
                         "Demo dry run: would launch {} (argv, no shell).",
                         plan.display()
-                    );
+                    ));
                 } else {
                     match execute(&plan) {
                         Ok(outcome) => {
-                            self.running.insert(app_id.clone());
-                            self.registry.record_launch(&app_id, self.now());
-                            self.status = format!(
+                            self.running.insert(app_id.to_string());
+                            self.registry.record_launch(app_id, self.now());
+                            self.set_status(format!(
                                 "Launched {}: {} (pid {}).",
                                 app.name,
                                 outcome.how,
                                 outcome.pid.map(|p| p.to_string()).unwrap_or_default()
-                            );
+                            ));
                             self.persist();
                         }
-                        Err(e) => {
-                            self.status = e;
-                        }
+                        Err(e) => self.set_status(e),
                     }
                 }
             }
-            Err(e) => {
-                self.status = e;
-            }
+            Err(e) => self.set_status(e),
         }
         self.invalidate_derived();
     }
 
     fn move_selection(&mut self, delta: i32) {
         // (selection only; no derived invalidation)
-        if self.visible.is_empty() {
+        if self.modal() || self.visible.is_empty() {
             return;
         }
         let cur = self
@@ -722,8 +1000,45 @@ impl App {
             .as_ref()
             .and_then(|s| self.visible.iter().position(|v| v == s))
             .unwrap_or(0) as i32;
-        let next = (cur + delta).clamp(0, self.visible.len() as i32 - 1) as usize;
+        let next = cur
+            .saturating_add(delta)
+            .clamp(0, self.visible.len() as i32 - 1) as usize;
         self.selected = Some(self.visible[next].clone());
+    }
+
+    /// Typed/pasted search text: modal-blocked, control and
+    /// format-spoof characters dropped, capped in characters
+    /// (the same cap `--query` enforces), and the scan itself
+    /// bounded so a huge paste is not walked whole.
+    fn type_text(&mut self, s: &str) {
+        if self.modal() {
+            return;
+        }
+        let mut changed = false;
+        let mut len = self.query.chars().count();
+        for c in s.chars().take(MAX_QUERY_CHARS * 4) {
+            if len >= MAX_QUERY_CHARS {
+                break;
+            }
+            if !c.is_control() && !is_format_spoof(c) {
+                self.query.push(c);
+                len += 1;
+                changed = true;
+            }
+        }
+        if changed {
+            self.menu_open = true;
+            self.invalidate_derived();
+        }
+    }
+
+    /// Record an on-screen app for arrow-key navigation:
+    /// deduplicated (the same app appears in several bands)
+    /// and capped.
+    fn note_visible(&mut self, id: &str) {
+        if self.visible.len() < MAX_VISIBLE && !self.visible.iter().any(|v| v == id) {
+            self.visible.push(id.to_string());
+        }
     }
 }
 
@@ -873,7 +1188,10 @@ fn draw_pin_button(
         r
     };
     // Slightly generous hit target; still inside the tile/row.
-    app.hits.push(r.inflate(3.0), format!("pin:{}", entry.id));
+    app.hits.push(
+        r.inflate(3.0),
+        format!("pin:{}#{}", entry.id, app.hits.len()),
+    );
 }
 
 /// Running indicator: green dot with a paper ring so it reads
@@ -1082,8 +1400,15 @@ fn draw_clipped(
         &pal,
     );
     draw_status_bar(app, text, &mut p, &l, &pal);
-    if app.ui_state == UiState::Dialog {
-        draw_dialog(app, text, &mut p, w, h, &pal);
+    if app.modal() {
+        // Modal: nothing under the overlay is clickable or
+        // arrow-navigable. The dialog registers only its own
+        // cancel/confirm hits, bound to the armed target.
+        app.hits.clear();
+        app.visible.clear();
+        if app.ui_state == UiState::Dialog {
+            draw_dialog(app, text, &mut p, w, h, &pal);
+        }
     }
     if clip.is_some() {
         p.pop_clip();
@@ -1226,7 +1551,8 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal:
             if active { fg } else { white_a },
             false,
         );
-        app.hits.push(r, section.id());
+        app.hits
+            .push(r, format!("{}#{}", section.id(), app.hits.len()));
         cy += row_pitch::SECTION;
     }
     text.draw(
@@ -1345,7 +1671,11 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
     };
     text.draw(
         p,
-        &text.fit(&app.status, type_token(12.5), status_max.max(80.0)),
+        &text.fit(
+            &display_text(&app.status, MAX_STATUS_CHARS),
+            type_token(12.5),
+            status_max.max(80.0),
+        ),
         l.status_bar.x() + space_token(34.0),
         l.status_bar.center().y + 4.5,
         type_token(12.5),
@@ -1446,9 +1776,10 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout, cy: f32) {
 }
 
 /// Launch-confirmation dialog (render-only forced for
-/// screenshot QA; it never launches). Opaque navy-tokenized
-/// card over a dimmed frame, exact argv shown.
-fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
+/// screenshot QA). Opaque navy-tokenized card over a dimmed
+/// frame, exact argv shown; only its cancel/confirm hits are
+/// live, and confirm is bound to the armed target.
+fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
     let app_pal = app_palette(app.kind);
     p.fill_rect(
         Rect::new(0.0, 0.0, w, h),
@@ -1475,14 +1806,19 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
         icon_token(9.0),
         accent_fill(app),
     );
-    let entry = app.selected.as_ref().and_then(|id| app.registry.get(id));
+    // The dialog speaks for its armed target only, never for
+    // a selection changed after it was armed.
+    let entry = app
+        .confirm_target
+        .as_ref()
+        .and_then(|id| app.registry.get(id));
     let (name, cmd) = match entry {
         Some(e) => (
-            e.name.clone(),
+            display_text(&e.name, 128),
             if e.argv.is_empty() {
                 "no launch target".to_string()
             } else {
-                e.command_line()
+                display_text(&e.command_line(), 512)
             },
         ),
         None => ("the selected app".into(), String::new()),
@@ -1575,6 +1911,12 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
         app_pal.on_accent,
         true,
     );
+    app.hits.push(cancel, "dialog-cancel");
+    if let Some(target) = &app.confirm_target {
+        if app.registry.get(target).is_some() {
+            app.hits.push(confirm, format!("dialog-confirm:{target}"));
+        }
+    }
     let _ = pal;
 }
 
@@ -1602,7 +1944,7 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
         );
     } else {
         let shown = text.fit(
-            &app.query,
+            &display_text(&app.query, MAX_QUERY_CHARS),
             type_token(14.5),
             field.width() - space_token(92.0),
         );
@@ -1811,7 +2153,8 @@ fn draw_section_nav(
             if active { pal.on_accent } else { pal.ink },
             active,
         );
-        app.hits.push(r, section.id());
+        app.hits
+            .push(r, format!("{}#{}", section.id(), app.hits.len()));
         cx += bw + space_token(8.0);
     }
 }
@@ -1871,7 +2214,11 @@ fn draw_tile(
             icon_token(38.0)
         },
     );
-    let name = text.fit(&entry.name, type_token(12.5), r.width() - space_token(12.0));
+    let name = text.fit(
+        &display_text(&entry.name, 128),
+        type_token(12.5),
+        r.width() - space_token(12.0),
+    );
     let mut name_y = (icon_cy + 40.0).min(r.y() + r.height() - 12.0);
     if !entry.launchable {
         name_y = name_y.min(r.y() + r.height() - 24.0);
@@ -1899,8 +2246,9 @@ fn draw_tile(
             false,
         );
     }
-    app.hits.push(r, format!("app:{}", entry.id));
-    app.visible.push(entry.id.clone());
+    app.hits
+        .push(r, format!("app:{}#{}", entry.id, app.hits.len()));
+    app.note_visible(&entry.id);
     // Labelled pill only where the tile is big enough that it
     // cannot cover the icon; smaller tiles get the round badge.
     let labelled = r.width() >= 155.0 && r.height() >= 100.0;
@@ -1987,7 +2335,7 @@ fn draw_row(
     let text_w = (r.width() - space_token(48.0) - pin_reserve).max(40.0);
     text.draw_bold(
         p,
-        &text.fit(&entry.name, type_token(13.5), text_w),
+        &text.fit(&display_text(&entry.name, 128), type_token(13.5), text_w),
         r.x() + space_token(48.0),
         r.y()
             + if show_desc {
@@ -2001,7 +2349,11 @@ fn draw_row(
     if show_desc {
         text.draw(
             p,
-            &text.fit(&entry.description, type_token(11.5), text_w),
+            &text.fit(
+                &display_text(&entry.description, 256),
+                type_token(11.5),
+                text_w,
+            ),
             r.x() + space_token(48.0),
             r.y() + 38.0,
             type_token(11.5),
@@ -2015,8 +2367,9 @@ fn draw_row(
             pal,
         );
     }
-    app.hits.push(r, format!("app:{}", entry.id));
-    app.visible.push(entry.id.clone());
+    app.hits
+        .push(r, format!("app:{}#{}", entry.id, app.hits.len()));
+    app.note_visible(&entry.id);
     // Anchor so the pill/button sits vertically centred in the row.
     let anchor = Rect::new(
         r.x(),
@@ -2072,7 +2425,13 @@ fn draw_filtered(
     let entries = app.section_entries();
     // Keep the selection inside the filtered set so Enter and
     // the detail strip always act on a visible result.
-    if !entries.is_empty() && !entries.iter().any(|e| Some(&e.id) == app.selected.as_ref()) {
+    if entries.is_empty() {
+        // No visible result: Enter/detail must not act on an
+        // invisible app selected by an earlier query.
+        if !app.query.trim().is_empty() {
+            app.selected = None;
+        }
+    } else if !entries.iter().any(|e| Some(&e.id) == app.selected.as_ref()) {
         app.selected = Some(entries[0].id.clone());
     }
     let panel = Rect::new(gx, y, gw, h);
@@ -2080,7 +2439,11 @@ fn draw_filtered(
     let title = if app.query.trim().is_empty() {
         format!("{} ({})", app.section.label(), entries.len())
     } else {
-        format!("Results for \"{}\" ({})", app.query.trim(), entries.len())
+        format!(
+            "Results for \"{}\" ({})",
+            display_text(app.query.trim(), MAX_QUERY_CHARS),
+            entries.len()
+        )
     };
     chrome::heading(text, p, &title, gx + space_token(16.0), y + 26.0, pal);
     if entries.is_empty() {
@@ -2375,7 +2738,8 @@ fn draw_linux_sidebar(
             },
             false,
         );
-        app.hits.push(r, section.id());
+        app.hits
+            .push(r, format!("{}#{}", section.id(), app.hits.len()));
         cy += row_pitch::SECTION_COMPACT;
     }
 }
@@ -2677,19 +3041,22 @@ fn draw_detail(
         pin_w,
         control_token(40.0),
     );
-    let cmd = if entry.argv.is_empty() {
-        "no launch target".to_string()
-    } else if app.demo {
-        format!("{} \u{b7} dry run", entry.command_line())
-    } else {
-        entry.command_line()
-    };
+    let cmd = display_text(
+        &if entry.argv.is_empty() {
+            "no launch target".to_string()
+        } else if app.demo {
+            format!("{} \u{b7} dry run", entry.command_line())
+        } else {
+            entry.command_line()
+        },
+        512,
+    );
     let cmd_w = text.width(&cmd, type_token(12.0)).min(260.0);
     let tx = x + space_token(68.0);
     let text_w = (pin_r.x() - space_token(20.0) - cmd_w - space_token(20.0) - tx).max(120.0);
     let title = format!(
         "{}  ·  {}  ·  {}",
-        entry.name,
+        display_text(&entry.name, 128),
         entry.category.label(),
         entry.source.label()
     );
@@ -2701,15 +3068,18 @@ fn draw_detail(
         type_token(15.0),
         pal.ink,
     );
-    let detail = if entry.note.is_empty() {
-        entry.description.clone()
-    } else {
-        format!(
-            "{}. {}",
-            entry.description.trim_end_matches('.'),
-            entry.note
-        )
-    };
+    let detail = display_text(
+        &if entry.note.is_empty() {
+            entry.description.clone()
+        } else {
+            format!(
+                "{}. {}",
+                entry.description.trim_end_matches('.'),
+                entry.note
+            )
+        },
+        512,
+    );
     text.draw(
         p,
         &text.fit(&detail, type_token(12.5), text_w),
@@ -2868,7 +3238,8 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
             Point::new(cx + 19.0, y + TASKBAR_H / 2.0),
             icon_token(30.0),
         );
-        app.hits.push(r, format!("app:{}", entry.id));
+        app.hits
+            .push(r, format!("app:{}#{}", entry.id, app.hits.len()));
         cx += 44.0;
     }
     let right = if app.demo {
@@ -2902,6 +3273,15 @@ struct Args {
 }
 
 fn parse_args(args: Vec<String>) -> Result<Args, String> {
+    // Count and size caps first: a launcher invocation is a
+    // handful of short selectors, and no error path may echo
+    // an unbounded value back to the terminal.
+    if args.len() > MAX_ARGS {
+        return Err(format!("too many arguments (limit {MAX_ARGS})"));
+    }
+    if args.iter().any(|a| a.len() > MAX_ARG_BYTES) {
+        return Err(format!("argument over {MAX_ARG_BYTES} bytes; refusing"));
+    }
     let mut a = Args {
         theme: None,
         style: None,
@@ -2917,7 +3297,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     let mut it = args.into_iter().peekable();
     fn flag(inline: &Option<String>, name: &str) -> Result<(), String> {
         match inline {
-            Some(v) => Err(format!("{name} takes no value, got {v:?}")),
+            Some(v) => Err(format!("{name} takes no value, got {}", shown_value(v))),
             None => Ok(()),
         }
     }
@@ -2927,6 +3307,16 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         } else {
             Ok(())
         }
+    }
+    fn path_value(name: &str, v: String) -> Result<PathBuf, String> {
+        let p = PathBuf::from(&v);
+        if has_spoof(&v) || v.ends_with('/') || v.ends_with('\\') || p.file_name().is_none() {
+            return Err(format!(
+                "invalid {name} {} (control/format characters or no file name)",
+                shown_value(&v)
+            ));
+        }
+        Ok(p)
     }
     while let Some(arg) = it.next() {
         count += 1;
@@ -2968,49 +3358,36 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             "--theme" => {
                 dup(a.theme.is_some(), "--theme")?;
                 let v = value(&mut it, "--theme")?;
-                a.theme = Some(
-                    chrome::theme_from_str(&v)
-                        .ok_or_else(|| format!("unknown theme {v:?} (light|dark|glass)"))?,
-                );
+                a.theme = Some(chrome::theme_from_str(&v).ok_or_else(|| {
+                    format!("unknown theme {} (light|dark|glass)", shown_value(&v))
+                })?);
             }
             "--style" => {
                 dup(a.style.is_some(), "--style")?;
                 let v = value(&mut it, "--style")?;
-                a.style = Some(
-                    StartStyle::from_slug(&v)
-                        .ok_or_else(|| format!("unknown style {v:?} (windows|linux|crabby)"))?,
-                );
+                a.style = Some(StartStyle::from_slug(&v).ok_or_else(|| {
+                    format!("unknown style {} (windows|linux|crabby)", shown_value(&v))
+                })?);
             }
             "--render" => {
                 dup(a.render.is_some(), "--render")?;
                 let v = value(&mut it, "--render")?;
-                if v.chars().any(char::is_control) {
-                    return Err(format!("invalid --render {v:?} (control characters)"));
-                }
+                path_value("--render", v.clone())?;
                 a.render = Some(v);
             }
             "--store" => {
                 dup(a.store.is_some(), "--store")?;
                 let v = value(&mut it, "--store")?;
-                if v.chars().any(char::is_control) {
-                    return Err(format!("invalid --store {v:?} (control characters)"));
-                }
-                a.store = Some(PathBuf::from(v));
+                a.store = Some(path_value("--store", v)?);
             }
             "--query" => {
                 dup(a.query.is_some(), "--query")?;
                 let v = value(&mut it, "--query")?;
-                if v.chars().count() > 256
-                    || v.chars().any(|c| {
-                        c.is_control()
-                            || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}'
-                                | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                                | '\u{feff}')
-                    })
-                {
-                    return Err("--query must be at most 256 characters with no control or \
+                if v.chars().count() > MAX_QUERY_CHARS || has_spoof(&v) {
+                    return Err(format!(
+                        "--query must be at most {MAX_QUERY_CHARS} characters with no control or \
                          bidi/format-spoof characters"
-                        .into());
+                    ));
                 }
                 a.query = Some(v);
             }
@@ -3028,10 +3405,15 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                     "frequent" => Section::Frequent,
                     _ => Category::from_label(&v)
                         .map(Section::Cat)
-                        .ok_or_else(|| format!("unknown section {v:?}"))?,
+                        .ok_or_else(|| format!("unknown section {}", shown_value(&v)))?,
                 });
             }
-            other => return Err(format!("unknown argument {other:?} (try --help)")),
+            other => {
+                return Err(format!(
+                    "unknown argument {} (try --help)",
+                    shown_value(other)
+                ))
+            }
         }
     }
     if a.help && count > 1 {
@@ -3040,74 +3422,288 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     Ok(a)
 }
 
-fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        #[cfg(unix)]
-        let hardlinked = {
-            use std::os::unix::fs::MetadataExt;
-            meta.nlink() > 1
+/// Render destination guard, mirroring the persist store:
+/// trusted ancestors (no symlink, no other-writable except
+/// sticky), and an existing destination must be a plain
+/// single-link regular file, owner-only-accessible on Unix.
+/// Returns (parent identity, destination identity) for the
+/// pre-rename recheck; identity is dev/ino on Unix and a
+/// constant elsewhere (appearance still caught).
+fn check_render_destination(
+    path: &std::path::Path,
+    allow_missing_parent: bool,
+) -> Result<((u64, u64), Option<(u64, u64)>), String> {
+    if path.as_os_str().is_empty()
+        || path.as_os_str().len() > MAX_ARG_BYTES
+        || path.file_name().is_none()
+    {
+        return Err(format!(
+            "refusing render destination {} (empty, over-long, or no file name)",
+            path.display()
+        ));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    // Every ancestor, not just the parent: a symlinked or
+    // other-writable grandparent redirects the whole subtree.
+    let mut components: Vec<std::path::Component<'_>> = Vec::new();
+    if !parent.is_absolute() {
+        components.push(std::path::Component::CurDir);
+    }
+    components.extend(parent.components());
+    let mut cur = PathBuf::new();
+    let mut parent_id = (0u64, 0u64);
+    for (i, comp) in components.iter().enumerate() {
+        cur.push(comp.as_os_str());
+        let last = i + 1 == components.len();
+        let md = match std::fs::symlink_metadata(&cur) {
+            Ok(md) => md,
+            Err(e)
+                if allow_missing_parent
+                    && e.kind() == std::io::ErrorKind::NotFound
+                    && components[i..]
+                        .iter()
+                        .all(|c| matches!(c, std::path::Component::Normal(_))) =>
+            {
+                return Ok(((0, 0), None));
+            }
+            Err(e) => {
+                return Err(format!("refusing render parent {}: {e}", cur.display()));
+            }
         };
-        #[cfg(not(unix))]
-        let hardlinked = false;
-        if meta.file_type().is_symlink() || !meta.is_file() || hardlinked {
+        let md = if md.file_type().is_symlink() {
+            let canonical = std::fs::canonicalize(&cur).unwrap_or_default();
+            let exempt = matches!(cur.to_str(), Some("/tmp" | "/var" | "/etc"))
+                && canonical
+                    .to_str()
+                    .map(|c| c.starts_with("/private/"))
+                    .unwrap_or(false);
+            if !exempt {
+                return Err(format!(
+                    "refusing symlinked render parent {}",
+                    cur.display()
+                ));
+            }
+            std::fs::metadata(&cur)
+                .map_err(|e| format!("refusing render parent {}: {e}", cur.display()))?
+        } else {
+            md
+        };
+        if !md.is_dir() {
             return Err(format!(
-                "refusing symlinked/non-regular render destination {}",
-                path.display()
+                "render parent is not a directory: {}",
+                cur.display()
             ));
         }
-    }
-    let mut cur = path.parent();
-    while let Some(dir) = cur {
-        if dir.as_os_str().is_empty() {
-            break;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let mode = md.mode();
+            let sticky = mode & 0o1000 != 0;
+            if mode & 0o022 != 0 && !sticky {
+                return Err(format!(
+                    "render parent {} is group/world-writable; refusing",
+                    cur.display()
+                ));
+            }
+            if last && md.uid() != render_euid() && !sticky {
+                return Err(format!(
+                    "render parent {} is not owned by the current user; refusing",
+                    cur.display()
+                ));
+            }
+            if last {
+                parent_id = (md.dev(), md.ino());
+            }
         }
-        match std::fs::symlink_metadata(dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    let canonical = std::fs::canonicalize(dir).unwrap_or_default();
-                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
-                        && canonical
-                            .to_str()
-                            .map(|c| c.starts_with("/private/"))
-                            .unwrap_or(false);
-                    if !exempt {
-                        return Err(format!(
-                            "refusing symlinked render parent {}",
-                            dir.display()
-                        ));
-                    }
-                } else if !meta.is_dir() {
+        #[cfg(not(unix))]
+        let _ = last;
+    }
+    let dest_id = match std::fs::symlink_metadata(path) {
+        Ok(md) => {
+            if md.file_type().is_symlink() || !md.is_file() {
+                return Err(format!(
+                    "refusing symlinked/non-regular render destination {}",
+                    path.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if md.nlink() != 1 || md.uid() != render_euid() || md.mode() & 0o022 != 0 {
                     return Err(format!(
-                        "render parent is not a directory: {}",
-                        dir.display()
+                        "refusing hard-linked, foreign-owned or group/world-writable render destination {}",
+                        path.display()
                     ));
                 }
+                Some((md.dev(), md.ino()))
             }
-            Err(_) => break,
+            #[cfg(not(unix))]
+            {
+                Some((0, 0))
+            }
         }
-        cur = dir.parent();
-    }
-    Ok(())
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!(
+                "refusing render destination {}: {e}",
+                path.display()
+            ))
+        }
+    };
+    Ok((parent_id, dest_id))
 }
 
+#[cfg(unix)]
+fn render_euid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { geteuid() }
+}
+
+/// Atomic screenshot write: create-new 0600 temp beside the
+/// destination, fsync, identity recheck, rename, directory
+/// fsync. The old check-then-`fs::write` followed a symlink
+/// swapped in after the check and truncated its target.
 fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    if png.len() > MAX_RENDER_PNG_BYTES {
+        return Err(format!(
+            "rendered PNG over {MAX_RENDER_PNG_BYTES} byte cap; not writing"
+        ));
+    }
     let dest = std::path::Path::new(path);
-    check_render_destination(dest)?;
-    if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
-            check_render_destination(dest)?;
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    // Guard existing ancestors before creating anything, so
+    // a planted symlink component is refused rather than
+    // creating directories inside its target; then create
+    // missing parents owner-only and guard the whole chain.
+    check_render_destination(dest, true)?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
+        .create(parent)
+        .map_err(|e| format!("create render parent: {e}"))?;
+    let (parent_id, dest_id) = check_render_destination(dest, false)?;
+    let stem: String = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "render".into())
+        .chars()
+        .take(48)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut last_err = String::new();
+    for attempt in 0..64u32 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nonce = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+                .hash(&mut h);
+            std::process::id().hash(&mut h);
+            seq.hash(&mut h);
+            attempt.hash(&mut h);
+            h.finish()
+        };
+        let tmp = parent.join(format!(".{stem}.tmp-{nonce:016x}-{seq}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                let write = file
+                    .write_all(png)
+                    .and_then(|()| file.sync_all())
+                    .and_then(|()| file.metadata())
+                    .and_then(|md| {
+                        if md.is_file() && md.len() == png.len() as u64 {
+                            Ok(())
+                        } else {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "temp render size mismatch",
+                            ))
+                        }
+                    });
+                drop(file);
+                if let Err(e) = write {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!("write screenshot png: {e}"));
+                }
+                match check_render_destination(dest, false) {
+                    Ok((p, d)) if p == parent_id && d == dest_id => {}
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err("render destination changed during write; refusing".into());
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                }
+                std::fs::rename(&tmp, dest).map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp);
+                    format!("write screenshot png: {e}")
+                })?;
+                #[cfg(unix)]
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = e.to_string();
+                continue;
+            }
+            Err(e) => return Err(format!("write screenshot png: {e}")),
         }
     }
-    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+    Err(format!("could not create temp render file: {last_err}"))
 }
 
 fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
-    args.map(|a| {
-        a.into_string()
-            .map_err(|_| "argument is not valid UTF-8".to_string())
-    })
-    .collect()
+    let mut out = Vec::new();
+    for a in args {
+        if out.len() >= MAX_ARGS {
+            return Err(format!("too many arguments (limit {MAX_ARGS})"));
+        }
+        if a.len() > MAX_ARG_BYTES {
+            return Err(format!("argument over {MAX_ARG_BYTES} bytes; refusing"));
+        }
+        out.push(
+            a.into_string()
+                .map_err(|_| "argument is not valid UTF-8".to_string())?,
+        );
+    }
+    Ok(out)
 }
 
 const HELP: &str = "\
@@ -3154,6 +3750,17 @@ target, but only plain local programs launch from here (other
 targets show why not); URL shortcuts open through the OS handler.
 ";
 
+/// Cap window geometry from the platform: a bogus resize or
+/// scale factor must not size the framebuffer allocation.
+fn capped_window(w: u32, h: u32, scale: f32) -> (u32, u32, f32) {
+    let scale = if scale.is_finite() {
+        scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    (w.clamp(1, 7680), h.clamp(1, 4320), scale)
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let argv = match utf8_args(std::env::args_os().skip(1)) {
@@ -3175,60 +3782,52 @@ fn main() {
         return;
     }
     crabby_suite_ui::load_and_publish_density();
-    let env_accent = match env_accent(std::env::var_os("CRABBY_LAUNCHER_ACCENT")) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("crabby-launcher: {e}");
-            std::process::exit(2);
-        }
-    };
-    let env_state = match env_ui_state(std::env::var_os("CRABBY_LAUNCHER_STATE")) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("crabby-launcher: {e}");
-            std::process::exit(2);
-        }
-    };
-    let env_size = match env_render_size(std::env::var_os("CRABBY_LAUNCHER_RENDER_SIZE")) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("crabby-launcher: {e}");
-            std::process::exit(2);
-        }
-    };
-    let kind = args
-        .theme
-        .or_else(|| {
-            std::env::var("CRABBY_LAUNCHER_THEME")
-                .ok()
-                .and_then(|v| chrome::theme_from_str(&v))
-        })
-        .unwrap_or(ThemeKind::Light);
-    let style = args
-        .style
-        .or_else(|| {
-            std::env::var("CRABBY_LAUNCHER_STYLE")
-                .ok()
-                .and_then(|v| StartStyle::from_slug(&v))
-        })
-        .unwrap_or_else(StartStyle::host_default);
-    let render = args.render.clone().or_else(|| {
-        std::env::var("CRABBY_LAUNCHER_RENDER")
-            .ok()
-            .filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
-    });
+    // Every env selector is strict: set-but-invalid is a hard
+    // error, never a silent fallback to a default theme, the
+    // live window, or the real store.
+    macro_rules! env_or_exit {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("crabby-launcher: {e}");
+                    std::process::exit(2);
+                }
+            }
+        };
+    }
+    let env_accent = env_or_exit!(env_accent(std::env::var_os("CRABBY_LAUNCHER_ACCENT")));
+    let env_state = env_or_exit!(env_ui_state(std::env::var_os("CRABBY_LAUNCHER_STATE")));
+    let env_size = env_or_exit!(env_render_size(std::env::var_os(
+        "CRABBY_LAUNCHER_RENDER_SIZE"
+    )));
+    let env_theme = env_or_exit!(env_theme(std::env::var_os("CRABBY_LAUNCHER_THEME")));
+    let env_style = env_or_exit!(env_style(std::env::var_os("CRABBY_LAUNCHER_STYLE")));
+    let env_render = env_or_exit!(env_path(
+        "CRABBY_LAUNCHER_RENDER",
+        std::env::var_os("CRABBY_LAUNCHER_RENDER"),
+        false
+    ));
+    let env_store = env_or_exit!(env_path(
+        "CRABBY_LAUNCHER_STORE",
+        std::env::var_os("CRABBY_LAUNCHER_STORE"),
+        true
+    ));
+    let kind = args.theme.or(env_theme).unwrap_or(ThemeKind::Light);
+    // An explicit CLI/env style wins over the persisted one;
+    // App::new loads prefs (and their style) first, so the
+    // explicit choice is reapplied below.
+    let explicit_style = args.style.or(env_style);
+    let style = explicit_style.unwrap_or_else(StartStyle::host_default);
+    let render = args
+        .render
+        .clone()
+        .or_else(|| env_render.map(|p| p.to_string_lossy().into_owned()));
     let demo = args.demo || render.is_some();
     let store = if demo {
         None
     } else {
-        args.store
-            .clone()
-            .or_else(|| {
-                std::env::var_os("CRABBY_LAUNCHER_STORE")
-                    .map(PathBuf::from)
-                    .filter(|p| !p.as_os_str().is_empty())
-            })
-            .or_else(default_store_path)
+        args.store.clone().or(env_store).or_else(default_store_path)
     };
     if render.is_none() && (env_state.is_some() || env_size.is_some()) {
         eprintln!(
@@ -3238,11 +3837,14 @@ fn main() {
         std::process::exit(2);
     }
     let mut app = App::new(kind, style, demo, store);
+    if let Some(style) = explicit_style {
+        if app.style != style {
+            app.style = style;
+            app.persist();
+        }
+    }
     // Shared appearance.accent seeds; per-app env wins.
     app.accent = env_accent.unwrap_or_else(load_shared_accent);
-    if let Some(state) = env_state {
-        app.ui_state = state;
-    }
     if let Some(q) = &args.query {
         app.query = q.clone();
     }
@@ -3251,6 +3853,15 @@ fn main() {
     }
     if args.closed {
         app.menu_open = false;
+    }
+    if let Some(state) = env_state {
+        if state == UiState::Dialog {
+            // Arm confirm for the exact selected app; the
+            // dialog never launches from a changed selection.
+            app.arm_dialog();
+        } else {
+            app.ui_state = state;
+        }
     }
     let text = Text::load();
 
@@ -3319,15 +3930,14 @@ fn main() {
         match window.next_event(wait) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
-                w = width;
-                h = height;
+                (w, h, _) = capped_window(width, height, 1.0);
                 pending.request_full();
             }
             Some(Event::MouseMove { x, y, .. }) => {
                 let old = app.hover;
                 hover_prev = old;
                 app.hover = Point::new(x as f32, y as f32);
-                if app.ui_state != UiState::Dialog {
+                if !app.modal() {
                     for pt in [old, app.hover] {
                         damage.add_rect(DamageRect::new(
                             (pt.x - 280.0) as i32,
@@ -3349,19 +3959,25 @@ fn main() {
                 pending.request_full();
             }
             Some(Event::Text(s)) => {
-                for c in s.chars() {
-                    if !c.is_control() && app.query.len() < 64 {
-                        app.query.push(c);
-                        app.menu_open = true;
-                    }
-                }
-                app.invalidate_derived();
+                app.type_text(&s);
                 pending.request_full();
             }
             Some(Event::Key {
                 key, pressed: true, ..
             }) => {
                 match key {
+                    // Modal states block the keyboard too: only
+                    // dialog confirm (Enter, exact armed
+                    // target) and cancel (Escape) act.
+                    PKey::Enter if app.ui_state == UiState::Dialog => {
+                        if let Some(target) = app.confirm_target.clone() {
+                            app.activate(&format!("dialog-confirm:{target}"));
+                        }
+                    }
+                    PKey::Escape if app.ui_state == UiState::Dialog => {
+                        app.activate("dialog-cancel");
+                    }
+                    _ if app.modal() => {}
                     PKey::Backspace => {
                         app.query.pop();
                     }
@@ -3395,10 +4011,10 @@ fn main() {
             pacer.request_redraw();
         }
         if pacer.take_due(Instant::now()) && pending.dirty {
-            let scale = window.scale_factor();
+            let (w, h, scale) = capped_window(w, h, window.scale_factor());
             let (pw, ph) = (
-                ((w as f32 * scale) as u32).max(1),
-                ((h as f32 * scale) as u32).max(1),
+                ((w as f32 * scale) as u32).clamp(1, 7680),
+                ((h as f32 * scale) as u32).clamp(1, 4320),
             );
             if fb.width() != pw || fb.height() != ph {
                 fb.resize(pw, ph);
@@ -3438,7 +4054,6 @@ fn main() {
             pending.clear_after_present();
         }
     }
-    app.persist();
 }
 
 #[cfg(test)]
@@ -3948,5 +4563,232 @@ mod control_token_tests {
                 nominal * 2.0
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    fn demo_app() -> App {
+        App::new(ThemeKind::Light, StartStyle::Crabby, true, None)
+    }
+
+    #[test]
+    fn depth_forged_hit_ids_are_noops() {
+        let mut app = demo_app();
+        let selected = app.selected.clone();
+        let pinned = app.registry.pinned.clone();
+        let section = app.section;
+        let gen = app.generation;
+        for bad in [
+            "app:suite:nope",
+            "app:",
+            "app:suite:files:extra",
+            "pin:suite:nope",
+            "pin:",
+            "section:bogus",
+            "section:cat:bogus",
+            "section:HOME",
+            "theme:Light",
+            "theme:bogus",
+            "style:win",
+            "launch:suite:files",
+            "dialog-confirm:suite:files",
+            "dialog-cancel",
+            "",
+            "bogus",
+        ] {
+            app.activate(bad);
+            assert_eq!(app.selected, selected, "{bad}");
+            assert_eq!(app.registry.pinned, pinned, "{bad}");
+            assert!(app.section == section, "{bad}");
+            assert_eq!(app.generation, gen, "{bad}");
+            assert!(app.menu_open, "{bad}");
+        }
+        // Genuine forms, with and without the occurrence nonce.
+        app.activate("app:suite:clock#7");
+        assert_eq!(app.selected.as_deref(), Some("suite:clock"));
+        app.activate("section:pinned#3");
+        assert!(app.section == Section::Pinned);
+        app.activate("theme:dark");
+        assert_eq!(app.kind, ThemeKind::Dark);
+    }
+
+    #[test]
+    fn depth_modal_blocks_and_confirm_binds_exact_target() {
+        let mut app = demo_app();
+        app.selected = Some("suite:files".into());
+        app.arm_dialog();
+        assert_eq!(app.confirm_target.as_deref(), Some("suite:files"));
+        // Everything underneath is blocked.
+        app.activate("app:suite:clock");
+        app.activate("pin:suite:clock");
+        app.activate("style:linux");
+        app.activate("refresh");
+        app.type_text("clock");
+        app.move_selection(1);
+        app.launch_selected();
+        assert_eq!(app.selected.as_deref(), Some("suite:files"));
+        assert!(app.query.is_empty());
+        assert_eq!(app.style, StartStyle::Crabby);
+        // Wrong-target confirm: no launch, dialog stays up.
+        let before = app.registry.usage.get("suite:clock").map(|u| u.launches);
+        app.activate("dialog-confirm:suite:clock");
+        assert_eq!(app.ui_state, UiState::Dialog);
+        assert_eq!(
+            app.registry.usage.get("suite:clock").map(|u| u.launches),
+            before
+        );
+        // Even if selection somehow changed, confirm launches
+        // the armed target (demo dry run records it).
+        app.selected = Some("suite:clock".into());
+        let files_before = app.registry.usage["suite:files"].launches;
+        app.activate("dialog-confirm:suite:files");
+        assert_eq!(app.ui_state, UiState::Normal);
+        assert_eq!(app.confirm_target, None);
+        assert_eq!(app.registry.usage["suite:files"].launches, files_before + 1);
+        assert_eq!(
+            app.registry.usage.get("suite:clock").map(|u| u.launches),
+            before
+        );
+        // Cancel path and forced-overlay blocking.
+        app.selected = Some("suite:files".into());
+        app.arm_dialog();
+        app.activate("dialog-cancel");
+        assert_eq!(app.ui_state, UiState::Normal);
+        app.ui_state = UiState::Error;
+        app.activate("app:suite:clock");
+        app.type_text("x");
+        assert_eq!(app.selected.as_deref(), Some("suite:files"));
+        assert!(app.query.is_empty());
+    }
+
+    #[test]
+    fn depth_invisible_selection_cannot_launch_or_pin() {
+        let mut app = demo_app();
+        app.selected = Some("suite:files".into());
+        app.query = "clock".into();
+        app.invalidate_derived();
+        let files_before = app.registry.usage["suite:files"].launches;
+        app.launch_selected();
+        assert_eq!(app.registry.usage["suite:files"].launches, files_before);
+        let pinned_before = app.registry.is_pinned("suite:files");
+        app.activate("pin-toggle");
+        assert_eq!(app.registry.is_pinned("suite:files"), pinned_before);
+        // Visible selection still launches (demo dry run).
+        app.selected = Some("suite:clock".into());
+        let clock_before = app.registry.usage["suite:clock"].launches;
+        app.launch_selected();
+        assert_eq!(app.registry.usage["suite:clock"].launches, clock_before + 1);
+    }
+
+    #[test]
+    fn depth_argv_env_caps_and_strict_selectors() {
+        let p = |v: Vec<String>| parse_args(v);
+        assert!(p(vec!["--demo".into(); MAX_ARGS + 1]).is_err());
+        assert!(p(vec![format!("--query={}", "x".repeat(MAX_ARG_BYTES))]).is_err());
+        assert!(p(vec!["--query".into(), "a\u{200b}b".into()]).is_err());
+        assert!(p(vec!["--query".into(), "a\u{2060}b".into()]).is_err());
+        assert!(p(vec!["--store".into(), "a\u{202e}b".into()]).is_err());
+        assert!(p(vec!["--render".into(), "dir/".into()]).is_err());
+        assert!(p(vec!["--store".into(), "/".into()]).is_err());
+        // Error echoes are bounded and sanitized.
+        let err = match p(vec![format!("--bogus{}", "x".repeat(500))]) {
+            Ok(_) => panic!("bogus accepted"),
+            Err(e) => e,
+        };
+        assert!(err.len() < 160, "{err}");
+        let os = |v: &str| Some(std::ffi::OsString::from(v));
+        assert!(env_theme(os("bogus")).is_err());
+        assert!(env_theme(os("")).is_err());
+        assert_eq!(env_theme(os("dark")).unwrap(), Some(ThemeKind::Dark));
+        assert!(env_style(os("win")).is_err());
+        assert!(env_path("CRABBY_LAUNCHER_STORE", os("relative/store.txt"), true).is_err());
+        assert!(env_path("CRABBY_LAUNCHER_STORE", os(""), true).is_err());
+        assert!(
+            env_path("CRABBY_LAUNCHER_STORE", os("/tmp/store.txt"), true)
+                .unwrap()
+                .is_some()
+        );
+        assert!(env_path("CRABBY_LAUNCHER_RENDER", os("out.png"), false)
+            .unwrap()
+            .is_some());
+        assert!(env_render_size(os("01000x0720")).is_err());
+        assert!(env_render_size(os(&"9".repeat(100))).is_err());
+        assert!(utf8_args((0..MAX_ARGS + 1).map(|_| std::ffi::OsString::from("--demo"))).is_err());
+    }
+
+    #[test]
+    fn depth_sanitizers_and_window_caps() {
+        assert_eq!(display_text("a\u{202e}b\u{1b}[31mc", 64), "ab[31mc");
+        assert!(display_text(&"x".repeat(1000), 10).chars().count() <= 11);
+        let mut app = demo_app();
+        app.set_status(format!("evil\u{202e}{}", "x".repeat(5000)));
+        assert!(app.status.chars().count() <= MAX_STATUS_CHARS + 1);
+        assert!(!app.status.contains('\u{202e}'));
+        app.type_text(&format!("cl\u{200b}ock{}", "y".repeat(5000)));
+        assert_eq!(app.query.chars().count(), MAX_QUERY_CHARS);
+        assert!(!app.query.contains('\u{200b}'));
+        assert_eq!(capped_window(0, 99999, f32::NAN), (1, 4320, 1.0));
+        assert_eq!(capped_window(8000, 100, 99.0), (7680, 100, 4.0));
+        // Visible order dedupes and caps.
+        for _ in 0..3 {
+            app.note_visible("suite:files");
+        }
+        assert_eq!(app.visible, vec!["suite:files"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn depth_render_write_atomic_owner_only_and_guards() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "crabby-launcher-render-depth-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let set_mode = |p: &std::path::Path, mode: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // New nested parents owner-only, file 0600.
+        let out = base.join("new/out.png");
+        write_render_png(out.to_str().unwrap(), b"png1").unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"png1");
+        assert_eq!(
+            std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(base.join("new"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        // Overwriting our own regular file works and stays 0600.
+        write_render_png(out.to_str().unwrap(), b"png2").unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"png2");
+        // Group-writable existing destination refused, intact.
+        set_mode(&out, 0o664);
+        assert!(write_render_png(out.to_str().unwrap(), b"png3").is_err());
+        assert_eq!(std::fs::read(&out).unwrap(), b"png2");
+        set_mode(&out, 0o600);
+        // Group-writable parent refused.
+        let shared = base.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        set_mode(&shared, 0o775);
+        assert!(write_render_png(shared.join("x.png").to_str().unwrap(), b"x").is_err());
+        assert!(!shared.join("x.png").exists());
+        set_mode(&shared, 0o755);
+        // Oversize payload refused before touching the dest.
+        assert!(
+            write_render_png(out.to_str().unwrap(), &vec![0u8; MAX_RENDER_PNG_BYTES + 1]).is_err()
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), b"png2");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
