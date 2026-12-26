@@ -65,7 +65,7 @@ use crabby_notes::{
     View, WindowSize, MAX_ENEX_BYTES, WEEKDAY_HEADERS,
 };
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y, Text};
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y, Text, CRAB};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -73,7 +73,6 @@ use ui::{Theme, ThemeKind};
 
 mod design;
 
-const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
 /// Density-scaled (was const 52.0 at 100%).
 fn title_h() -> f32 {
     52.0 / 56.0 * crabby_suite_ui::density_metrics().title_h

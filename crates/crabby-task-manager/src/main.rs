@@ -89,7 +89,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y, Text};
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y, Text, CRAB as BRAND};
 use crabby_task_manager::*;
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
@@ -98,7 +98,6 @@ use ui::{Theme, ThemeKind};
 
 mod design;
 
-const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23);
 /// Density-scaled (was const 30.0 at 100%).
 fn row_h() -> f32 {
     30.0 / 40.0 * crabby_suite_ui::density_metrics().row_h

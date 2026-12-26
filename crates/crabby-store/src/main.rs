@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 
 use crabby_store::*;
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y, Text};
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y, Text, CRAB};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -50,7 +50,6 @@ use ui::{Theme, ThemeKind};
 
 mod design;
 
-const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
 const NAVY_DEEP: Color = Color::rgb(0x0b, 0x1c, 0x33);
 const PAPER: Color = Color::rgb(0xf7, 0xf3, 0xec);
 /// Simulated artifact size for preview downloads (real sizes come

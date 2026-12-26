@@ -44,7 +44,7 @@ use crabby_calendar::demo::{demo_store, DEMO_BADGE};
 use crabby_calendar::views::{agenda_view, day_view, month_view, week_view, year_view, DayColumn};
 use crabby_calendar::*;
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y, Text};
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y, Text, CRAB as BRAND};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event as WindowEvent, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -64,7 +64,6 @@ use leap32_gui::*;
 use leap33_gui::*;
 use leap34_gui::*;
 
-const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23); // crab orange
 /// Resolved unified surfaces for one frame: shared
 /// `app_palette` unless accessibility resolved a different
 /// palette (high contrast / reduced transparency wins verbatim).
