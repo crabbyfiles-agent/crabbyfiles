@@ -355,7 +355,7 @@ fn mtime_secs(meta: &fs::Metadata) -> Option<i64> {
 }
 
 fn hash_file_cancellable(path: &Path, cancel: &AtomicBool) -> io::Result<String> {
-    let mut file = fs::File::open(path)?;
+    let mut file = foundation::fs::open_regular_nonblocking(path, true)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {

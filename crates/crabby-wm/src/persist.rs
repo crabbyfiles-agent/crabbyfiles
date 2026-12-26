@@ -997,7 +997,16 @@ pub(crate) fn refuse_symlinked_ancestors(path: &Path) -> std::io::Result<()> {
 /// there and the mode checks still apply.
 #[cfg(unix)]
 fn effective_uid() -> Option<u32> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    // Bounded single-open read: /proc/self/status is a few
+    // KiB; never slurp a pathological host file whole, and
+    // refuse truncated content rather than guess the uid.
+    let bytes = foundation::fs::read_bytes_bounded(
+        std::path::Path::new("/proc/self/status"),
+        64 * 1024,
+        true,
+    )
+    .ok()??;
+    let status = String::from_utf8(bytes).ok()?;
     status.lines().find_map(|l| {
         l.strip_prefix("Uid:")
             .and_then(|rest| rest.split_whitespace().nth(1))

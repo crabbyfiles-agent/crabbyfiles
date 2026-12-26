@@ -1272,7 +1272,11 @@ fn load_profiles_bounded() -> Result<crabby_shell::settings_profiles::ProfileSto
     use std::io::Read;
     const MAX_PROFILES_BYTES: u64 = 2 * 1024 * 1024;
     let path = crabby_shell::settings_profiles::profiles_path(&crabby_shell::data_dir());
-    let mut f = match std::fs::File::open(&path) {
+    // Single non-blocking regular-only open: a FIFO/device
+    // planted at the profiles path refuses promptly instead
+    // of hanging the verb; a symlink to a regular file still
+    // loads (the shell's own loader posture).
+    let mut f = match foundation::fs::open_regular_nonblocking(&path, true) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(crabby_shell::settings_profiles::ProfileStore::new())

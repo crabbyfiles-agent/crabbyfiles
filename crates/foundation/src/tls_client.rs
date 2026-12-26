@@ -151,6 +151,10 @@ const SYSTEM_BUNDLE_PATHS: &[&str] = &[
 /// the skipped tally, never silently clamped into the store.
 const MAX_ROOT_DER_BYTES: usize = 64 * 1024;
 const MAX_SYSTEM_ROOTS: usize = 1024;
+/// PEM bundle read cap: system bundles run a few hundred KiB;
+/// 16 MiB is generous headroom while refusing a hostile or
+/// pathological file from being slurped whole.
+const MAX_PEM_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Where system trust roots may come from, in the order
 /// [`root_load_plan`] tries them.
@@ -283,7 +287,25 @@ impl RootStore {
                     // Explicit means authoritative: a bad path is
                     // an error, never a silent fall-through to a
                     // different trust set than the operator named.
-                    let pem = std::fs::read(path)?;
+                    // Bounded single-open read: a FIFO/device or
+                    // huge file named by the env var must refuse
+                    // promptly, not hang or slurp without limit
+                    // (a real bundle is a few hundred KiB; the cap
+                    // is generous headroom, and symlinks to a
+                    // regular bundle still load).
+                    let pem = crate::fs::read_bytes_bounded(
+                        std::path::Path::new(path),
+                        MAX_PEM_BUNDLE_BYTES,
+                        true,
+                    )?
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "CA bundle {path} exceeds {MAX_PEM_BUNDLE_BYTES} bytes; refusing"
+                            ),
+                        )
+                    })?;
                     let (store, _) = Self::from_pem_bundle(&pem);
                     if store.is_empty() {
                         return protocol(format!("no certificates parsed from {path}"));
@@ -296,7 +318,11 @@ impl RootStore {
                     Err(e) => failures.push(e.to_string()),
                 },
                 RootSource::UnixBundle(path) => {
-                    if let Ok(pem) = std::fs::read(path) {
+                    if let Ok(Some(pem)) = crate::fs::read_bytes_bounded(
+                        std::path::Path::new(path),
+                        MAX_PEM_BUNDLE_BYTES,
+                        true,
+                    ) {
                         let (store, _) = Self::from_pem_bundle(&pem);
                         if !store.is_empty() {
                             return Ok(store);

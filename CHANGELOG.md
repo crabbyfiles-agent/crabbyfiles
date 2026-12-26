@@ -6,6 +6,26 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1241 cycle 2026-12-26: shared bounded-read helper adopted
+
+- `foundation::fs` gains the follow-symlinks twin of its
+  no-follow open (`open_regular_nonblocking`) plus
+  `read_bytes_bounded`: one non-blocking open, the
+  regular-file check on the opened handle, and a
+  `take(cap + 1)` bound enforced from bytes actually read.
+  Adopted where a metadata-check-then-blocking-open pair (or
+  an unbounded `fs::read`) could hang on a FIFO/device
+  swapped in after the check or slurp a grown file whole:
+  TLS system PEM bundles (16 MiB cap, bundle symlinks still
+  load), core user-dirs, agent ReadText and checksum
+  manifest, split-join manifest, streaming hash/compare
+  opens (sha256, checksum, duplicates, folder compare),
+  crabby-agent token (now `O_NOFOLLOW | O_NONBLOCK`),
+  settings profiles, and undo snapshot, crabby-wm
+  `/proc/self/status`, and crabby-search sysfs battery
+  status. Caps, fallbacks, and error vocabulary preserved;
+  symlinks to regular files still load everywhere they did.
+
 ### Shared `ink_on` promoted to crabby-suite-ui 2026-12-26
 
 - `crabby_suite_ui::ink_on(accent, surface)` (in

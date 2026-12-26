@@ -2772,9 +2772,14 @@ fn on_battery() -> bool {
         return false;
     };
     entries.flatten().any(|entry| {
+        // Bounded single-open read: a sysfs status is one
+        // word; a pathological entry must not be slurped
+        // whole or block maintenance on a special file.
         entry.file_name().to_string_lossy().starts_with("BAT")
-            && std::fs::read_to_string(entry.path().join("status"))
-                .map(|s| s.trim() == "Discharging")
+            && foundation::fs::read_bytes_bounded(&entry.path().join("status"), 64, true)
+                .ok()
+                .flatten()
+                .map(|b| String::from_utf8_lossy(&b).trim() == "Discharging")
                 .unwrap_or(false)
     })
 }

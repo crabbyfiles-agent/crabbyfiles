@@ -450,7 +450,7 @@ fn hash_file_alg_capped(
         ChecksumAlg::Md5 => Hasher::Md5(crate::smb::Md5::new()),
         ChecksumAlg::Crc32 => Hasher::Crc32(0xFFFF_FFFF),
     };
-    let mut file = std::fs::File::open(path)?;
+    let mut file = foundation::fs::open_regular_nonblocking(path, true)?;
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
     loop {

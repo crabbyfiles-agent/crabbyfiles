@@ -1,9 +1,17 @@
 //! Shared filesystem open helpers.
 //!
-//! One owner for the regular-file/no-follow open posture every
-//! sidecar-book loader shares (Store, Office, and later
-//! consumers), so the symlink/FIFO refusal cannot drift between
-//! per-crate copies.
+//! One owner for the regular-file open posture every loader
+//! shares (Store, Office, core, agent, wm, search, TLS roots),
+//! so the symlink/FIFO refusal cannot drift between per-crate
+//! copies. The failure this closes: a loader stats a path,
+//! sees a small regular file, then opens it with a blocking
+//! `File::open` / `fs::read` — between check and open the path
+//! can be swapped for a FIFO (the open hangs waiting for a
+//! writer), a device, or a symlink to either. Checking
+//! metadata first does not help; the inode checked is not the
+//! inode read. These helpers make check and open one
+//! operation: `O_NONBLOCK` on Unix, the regular-file check on
+//! the opened handle, and optionally `O_NOFOLLOW`.
 
 /// Open an existing file without following a final symlink and
 /// without blocking on a FIFO/device swapped in after a loader's
@@ -65,9 +73,79 @@ pub fn open_regular_nofollow(path: &std::path::Path) -> std::io::Result<std::fs:
     }
 }
 
+/// Follow-symlinks twin of [`open_regular_nofollow`] for
+/// paths where a link to a regular file is legitimate
+/// (dotfile-style config, `/etc/ssl` bundle links, user-named
+/// files): a symlink to a regular file loads, while a FIFO,
+/// device, or symlink to either refuses promptly instead of
+/// hanging the open. `follow_symlinks: false` is exactly
+/// [`open_regular_nofollow`].
+pub fn open_regular_nonblocking(
+    path: &std::path::Path,
+    follow_symlinks: bool,
+) -> std::io::Result<std::fs::File> {
+    if !follow_symlinks {
+        return open_regular_nofollow(path);
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        options.custom_flags(0x0004); // O_NONBLOCK (BSD)
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )))]
+        options.custom_flags(0o4_000); // O_NONBLOCK (Linux)
+    }
+    let file = options.open(path)?;
+    match file.metadata() {
+        Ok(meta) if meta.is_file() => Ok(file),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file (FIFO/device/directory refused)",
+        )),
+    }
+}
+
+/// Read at most `cap` bytes of the regular file at `path`
+/// through [`open_regular_nonblocking`]. `Ok(None)` means the
+/// file held more than `cap` bytes, refused from bytes
+/// actually read (`take(cap + 1)`) so a file that grows past
+/// its stat size is still caught and never slurped whole;
+/// open/read failures propagate so callers keep their own
+/// error vocabulary and missing-file handling.
+pub fn read_bytes_bounded(
+    path: &std::path::Path,
+    cap: u64,
+    follow_symlinks: bool,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut file = open_regular_nonblocking(path, follow_symlinks)?;
+    let mut buf = Vec::new();
+    file.by_ref()
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > cap {
+        return Ok(None);
+    }
+    Ok(Some(buf))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::open_regular_nofollow;
+    use super::{open_regular_nofollow, open_regular_nonblocking, read_bytes_bounded};
     use std::io::Read;
 
     fn scratch(name: &str) -> std::path::PathBuf {
@@ -109,6 +187,51 @@ mod tests {
         let link = dir.join("link.bin");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(open_regular_nofollow(&link).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn bounded_read_caps_from_bytes_read() {
+        let dir = scratch("bounded");
+        let path = dir.join("state.bin");
+        std::fs::write(&path, vec![b'x'; 4096]).unwrap();
+        assert_eq!(
+            read_bytes_bounded(&path, 4096, true)
+                .unwrap()
+                .map(|b| b.len()),
+            Some(4096)
+        );
+        assert_eq!(read_bytes_bounded(&path, 4095, true).unwrap(), None);
+        assert!(read_bytes_bounded(&dir, 16, true).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follow_loads_regular_symlink_and_fifo_refuses_promptly() {
+        let dir = scratch("follow");
+        let target = dir.join("target.bin");
+        std::fs::write(&target, b"secret").unwrap();
+        let link = dir.join("link.bin");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(
+            read_bytes_bounded(&link, 16, true).unwrap(),
+            Some(b"secret".to_vec())
+        );
+        assert!(open_regular_nonblocking(&link, false).is_err());
+
+        let fifo = dir.join("fifo.bin");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if matches!(made, Ok(status) if status.success()) {
+            // Must refuse here, not hang waiting for a writer;
+            // a symlink to the FIFO is refused even when
+            // following links (the handle check judges the
+            // opened inode).
+            assert!(open_regular_nonblocking(&fifo, true).is_err());
+            assert!(read_bytes_bounded(&fifo, 16, true).is_err());
+            let fifo_link = dir.join("fifo-link.bin");
+            std::os::unix::fs::symlink(&fifo, &fifo_link).unwrap();
+            assert!(open_regular_nonblocking(&fifo_link, true).is_err());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -418,19 +418,18 @@ fn xdg_user_dir_with(
         .filter(|p| p.is_absolute())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| home.join(".config"));
-    // Bounded read: user-dirs.dirs is a few lines; a huge or
-    // special file there must not be loaded whole at startup.
+    // Bounded single-open read: user-dirs.dirs is a few
+    // lines; a huge or special file there must not be loaded
+    // whole (or block startup on a FIFO) — the non-blocking
+    // regular-only open refuses both promptly, and a symlink
+    // to a regular file still loads.
     let text = {
-        use std::io::Read;
-        let mut bytes = Vec::new();
-        fs::File::open(config.join("user-dirs.dirs"))
-            .ok()?
-            .take(64 * 1024 + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() > 64 * 1024 {
-            return None;
-        }
+        let bytes = foundation::fs::read_bytes_bounded(
+            &config.join("user-dirs.dirs"),
+            64 * 1024,
+            true,
+        )
+        .ok()??;
         String::from_utf8_lossy(&bytes).into_owned()
     };
     for line in text.lines() {

@@ -243,19 +243,13 @@ fn confine_parent(path: &Path, roots: &[PathBuf], what: &str) -> Result<PathBuf,
 /// then discarded by a length filter. `None` when the file
 /// is missing/unreadable or over the 4 MiB undo cap.
 fn snapshot_capped(path: &Path) -> Option<Vec<u8>> {
-    use std::io::Read;
-    // Regular files only: opening a FIFO/device would block
-    // forever waiting for a writer (cross-review #267).
-    if !std::fs::metadata(path).ok()?.is_file() {
-        return None;
-    }
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut bytes = Vec::new();
-    file.by_ref()
-        .take(4 * 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() <= 4 * 1024 * 1024).then_some(bytes)
+    // Regular files only, single non-blocking open: a
+    // FIFO/device swapped in after a metadata check would
+    // otherwise block forever waiting for a writer
+    // (cross-review #267); the handle check judges the
+    // opened inode, and a symlink to a regular file still
+    // snapshots.
+    foundation::fs::read_bytes_bounded(path, 4 * 1024 * 1024, true).ok()?
 }
 
 fn basename(program: &str) -> &str {

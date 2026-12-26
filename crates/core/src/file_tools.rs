@@ -733,26 +733,29 @@ pub fn plan_join(any_part: &Path, options: &JoinOptions) -> ToolResult<JoinPlan>
     };
     let manifest = match &manifest_path {
         Some(p) => {
-            // Bounded, regular-file-only read: a FIFO/device at
-            // the manifest path must not hang planning, and a
-            // huge file must not be slurped whole.
-            let meta = fs::metadata(p)?;
-            if !meta.is_file() {
-                return Err(ToolError::Refused(format!(
-                    "{} is not a regular file",
-                    p.display()
-                )));
-            }
-            if meta.len() > MAX_MANIFEST_BYTES as u64 {
-                return Err(ToolError::Refused(format!(
-                    "manifest is {} bytes (max {MAX_MANIFEST_BYTES})",
-                    meta.len()
-                )));
-            }
-            let mut text = String::new();
-            File::open(p)?
-                .take(MAX_MANIFEST_BYTES as u64 + 1)
-                .read_to_string(&mut text)?;
+            // Bounded, regular-file-only single-open read: a
+            // FIFO/device swapped in after a metadata check
+            // must not hang planning, and a huge or growing
+            // file must not be slurped whole; the cap is
+            // enforced from bytes actually read.
+            let bytes =
+                match foundation::fs::read_bytes_bounded(p, MAX_MANIFEST_BYTES as u64, true) {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => {
+                        return Err(ToolError::Refused(format!(
+                        "manifest exceeds {MAX_MANIFEST_BYTES} bytes (max {MAX_MANIFEST_BYTES})"
+                    )));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                        return Err(ToolError::Refused(format!(
+                            "{} is not a regular file",
+                            p.display()
+                        )));
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+            let text = String::from_utf8(bytes)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
             Some(parse_manifest(&text)?)
         }
         None => None,
