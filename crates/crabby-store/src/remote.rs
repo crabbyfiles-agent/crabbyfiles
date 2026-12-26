@@ -1520,39 +1520,6 @@ fn resolve_relative(base: &Path, rel: &str) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-fn read_file_with_progress(
-    path: &Path,
-    total: u64,
-    progress: &mut dyn FnMut(DownloadProgress) -> bool,
-) -> Result<Vec<u8>> {
-    // The canonical path can still name a FIFO/device inside
-    // the base (containment is not regularity): a plain open
-    // of a FIFO blocks forever. Single no-follow/nonblocking
-    // open + fstat refuses non-regular files promptly.
-    let mut file = crate::open_regular_nofollow(path)
-        .map_err(|e| RemoteError::Io(format!("{}: {e}", path.display())))?;
-    let mut out = Vec::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut prog = DownloadProgress::new(total);
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        out.extend_from_slice(&buf[..n]);
-        if out.len() as u64 > total.min(MAX_ARTIFACT_BYTES) {
-            // Stop at the signed size: a local file larger than
-            // the manifest entry can never verify.
-            return invalid("artifact exceeds signed size");
-        }
-        prog.advance_to(out.len() as u64);
-        if !progress(prog) {
-            return Err(RemoteError::Cancelled);
-        }
-    }
-    Ok(out)
-}
-
 // ------------------------------------------------- delta download plan
 
 /// Which bytes to fetch for an update. `Delta` is chosen only
@@ -1604,12 +1571,24 @@ pub fn plan_download(
 /// read+write so the verified reconstruction can be seeked
 /// back and staged from the same open file.
 fn create_delta_reconstruction_temp(stage_root: &Path) -> Result<(PathBuf, fs::File)> {
+    create_delta_temp(stage_root, "reconstruct")
+}
+
+/// Scratch file the downloaded delta streams into before it
+/// is verified and applied; same discipline as
+/// [`create_delta_reconstruction_temp`], distinct name so the
+/// two temps can coexist under `stage_root`.
+fn create_delta_download_temp(stage_root: &Path) -> Result<(PathBuf, fs::File)> {
+    create_delta_temp(stage_root, "download")
+}
+
+fn create_delta_temp(stage_root: &Path, kind: &str) -> Result<(PathBuf, fs::File)> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     fs::create_dir_all(stage_root)?;
     for _ in 0..128 {
         let tmp = stage_root.join(format!(
-            ".delta-reconstruct-{}-{}.tmp",
+            ".delta-{kind}-{}-{}.tmp",
             std::process::id(),
             TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
@@ -1632,33 +1611,129 @@ fn create_delta_reconstruction_temp(stage_root: &Path) -> Result<(PathBuf, fs::F
             Err(e) => return Err(e.into()),
         }
     }
-    invalid("could not create a unique delta reconstruction temp file")
+    invalid("could not create a unique delta temp file")
+}
+
+/// Stream-hash the installed base from its start (seeked to
+/// offset 0 regardless of incoming position), bounded by the
+/// artifact cap: a base longer than the cap can never be the
+/// signed base, so it is refused rather than hashed unbounded.
+fn stream_hash_base<B: Read + Seek>(base: &mut B) -> Result<String> {
+    base.seek(SeekFrom::Start(0))?;
+    let mut hasher = foundation::crypto::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut len = 0u64;
+    loop {
+        let n = base.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        len = len.saturating_add(n as u64);
+        if len > MAX_ARTIFACT_BYTES {
+            return invalid("base exceeds size cap");
+        }
+    }
+    Ok(hex_encode(&hasher.finalize()))
+}
+
+/// Stream a delta body into its temp file in 64 KiB chunks,
+/// hashing the exact bytes written and enforcing the signed
+/// descriptor before anything is applied: at most
+/// `size_bytes + 1` bytes are read, an overlong body is
+/// refused as soon as it exceeds the signed size, a short
+/// body or a SHA-256 mismatch is a [`RemoteError::HashMismatch`]
+/// in the same shape [`verify_bytes`] reports. When
+/// `report_progress` is set, `progress` is called per chunk
+/// (local files) and returning `false` cancels; network
+/// bodies report start/complete in the caller instead, as
+/// before. On any error the caller removes the temp and
+/// nothing is staged.
+fn stream_delta_into_temp(
+    reader: &mut dyn Read,
+    temp: &mut fs::File,
+    delta_entry: &DeltaEntry,
+    report_progress: bool,
+    progress: &mut dyn FnMut(DownloadProgress) -> bool,
+) -> Result<u64> {
+    use std::io::Write as _;
+    let mut hasher = foundation::crypto::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    let limit = delta_entry.size_bytes.saturating_add(1);
+    let mut prog = DownloadProgress::new(delta_entry.size_bytes);
+    while total < limit {
+        let want = ((limit - total).min(buf.len() as u64)) as usize;
+        let n = reader.read(&mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        if total + n as u64 > delta_entry.size_bytes {
+            // Stop at the signed size: a delta larger than the
+            // signed descriptor can never verify.
+            return invalid("artifact exceeds signed size");
+        }
+        hasher.update(&buf[..n]);
+        temp.write_all(&buf[..n])?;
+        total += n as u64;
+        if report_progress {
+            prog.advance_to(total);
+            if !progress(prog) {
+                return Err(RemoteError::Cancelled);
+            }
+        }
+    }
+    if total != delta_entry.size_bytes {
+        return Err(RemoteError::HashMismatch {
+            expected: format!("{} bytes", delta_entry.size_bytes),
+            actual: format!("{total} bytes"),
+        });
+    }
+    let actual = hex_encode(&hasher.finalize());
+    if actual != delta_entry.sha256_hex.to_ascii_lowercase() {
+        return Err(RemoteError::HashMismatch {
+            expected: delta_entry.sha256_hex.to_ascii_lowercase(),
+            actual,
+        });
+    }
+    Ok(total)
 }
 
 /// Download the signed delta for `entry`, apply it to the
-/// installed artifact bytes, and stage the reconstructed target.
-/// Every layer is verified: delta size+SHA-256 against the signed
-/// descriptor, base hash inside the delta header, the
-/// reconstructed target hash inside the delta, and the staged
-/// copy again against the signed entry (via
-/// [`stage_artifact_reader`]). On any failure nothing is staged
-/// and the caller falls back to [`download_and_stage`].
+/// installed artifact, and stage the reconstructed target.
+/// Every layer is verified: the base is stream-hashed and
+/// refused before any delta traffic when it is not the base
+/// this delta was signed for, the delta's exact size+SHA-256
+/// are verified against the signed descriptor while it
+/// streams into a temp file (before it is applied), the base
+/// hash inside the delta header, the reconstructed target
+/// hash inside the delta, and the staged copy again against
+/// the signed entry (via [`stage_artifact_reader`]). On any
+/// failure nothing is staged and the caller falls back to
+/// [`download_and_stage`].
 ///
-/// The reconstruction streams into a temp file under
-/// `stage_root` (removed on every path, success included), so
-/// the reconstructed target is never held whole in memory.
-/// Honest residual: `base_bytes` is still buffered by the
-/// caller and the delta body is still buffered by the HTTP
-/// client / local read; only the target stopped being a
-/// whole-artifact `Vec`. `progress` tracks the delta download,
-/// is checked once more for cancellation before the bounded
-/// local reconstruction, and then tracks the staging copy
-/// (over the artifact size) inside [`stage_artifact_reader`].
-pub fn download_delta_and_stage(
+/// Nothing artifact-sized is held whole in memory on the
+/// local path: `base` is any `Read + Seek` (e.g. the
+/// installed artifact file, seeked to offset 0 here; its
+/// final position is unspecified), a relative-path delta
+/// streams from its file, and both the delta and the
+/// reconstruction live in owner-only `create_new` temp files
+/// under `stage_root`, removed on every path, success
+/// included. Honest residual: a network delta body is still
+/// buffered whole by [`fetch_bytes`] — the HTTP client has
+/// no streaming response body yet — and only then streamed
+/// into the delta temp with the same incremental hash and
+/// exact-size enforcement. `progress` tracks the delta
+/// download (per chunk for local files, start/complete for
+/// network), is checked once more for cancellation before
+/// the bounded local reconstruction, and then tracks the
+/// staging copy (over the artifact size) inside
+/// [`stage_artifact_reader`].
+pub fn download_delta_and_stage_reader<B: Read + Seek>(
     client: &HttpClient,
     entry: &ManifestEntry,
     delta_entry: &DeltaEntry,
-    base_bytes: &[u8],
+    base: &mut B,
     stage_root: &Path,
     base_dir: Option<&Path>,
     progress: &mut dyn FnMut(DownloadProgress) -> bool,
@@ -1672,9 +1747,10 @@ pub fn download_delta_and_stage(
         delta_entry.size_bytes,
         &format!("delta for {}", entry.app_id),
     )?;
-    // Refuse before any network traffic when the installed bytes
-    // are not the base this delta was signed for.
-    let base_sha = hex_encode(&foundation::crypto::sha256(base_bytes));
+    // Refuse before any network traffic (or local delta read)
+    // when the installed bytes are not the base this delta
+    // was signed for.
+    let base_sha = stream_hash_base(base)?;
     if !base_sha.eq_ignore_ascii_case(&delta_entry.from_sha256_hex) {
         return Err(RemoteError::HashMismatch {
             expected: delta_entry.from_sha256_hex.to_ascii_lowercase(),
@@ -1685,81 +1761,125 @@ pub fn download_delta_and_stage(
         stage_root,
         SpaceRequirement::for_entry(entry, Some(delta_entry)).peak_bytes,
     )?;
-    let pseudo_entry = ManifestEntry {
-        app_id: entry.app_id.clone(),
-        version: entry.version.clone(),
-        size_bytes: delta_entry.size_bytes,
-        sha256_hex: delta_entry.sha256_hex.clone(),
-        url: delta_entry.url.clone(),
-        release_notes: String::new(),
-        deltas: Vec::new(),
-        security_floor: None,
-        revoked: Vec::new(),
-        depends_on: Vec::new(),
-        conflicts_with: Vec::new(),
-        range_relations: Vec::new(),
-    };
     let mut prog = DownloadProgress::new(delta_entry.size_bytes);
     if !progress(prog) {
         return Err(RemoteError::Cancelled);
     }
-    let delta_bytes = if delta_entry.url.contains("://") {
-        let body = fetch_bytes(client, &delta_entry.url, delta_entry.size_bytes)?;
-        prog.advance_to(body.len() as u64);
-        if !progress(prog) {
-            return Err(RemoteError::Cancelled);
-        }
-        body
+    // Resolve/open a relative-path delta before creating
+    // anything under the stage root, so a missing base
+    // directory or escaping path fails exactly as before.
+    // The single no-follow/nonblocking open refuses a
+    // FIFO/device planted inside the base promptly.
+    let mut local_delta = if delta_entry.url.contains("://") {
+        None
     } else {
-        let base = base_dir.ok_or_else(|| {
+        let base_dir = base_dir.ok_or_else(|| {
             RemoteError::Invalid(format!(
                 "delta for {} uses a relative path but no base directory was given",
                 entry.app_id
             ))
         })?;
-        let path = resolve_relative(base, &delta_entry.url)?;
-        read_file_with_progress(&path, delta_entry.size_bytes, progress)?
+        let path = resolve_relative(base_dir, &delta_entry.url)?;
+        Some(
+            crate::open_regular_nofollow(&path)
+                .map_err(|e| RemoteError::Io(format!("{}: {e}", path.display())))?,
+        )
     };
-    verify_bytes(&pseudo_entry, &delta_bytes)?;
-    // Cancellation check before the bounded local
-    // reconstruction (which itself reports no progress; the
-    // staging copy after it does).
-    prog.advance_to(delta_bytes.len() as u64);
-    if !progress(prog) {
-        return Err(RemoteError::Cancelled);
-    }
     // Same symlink discipline as staging before writing
     // anything under the root; checked again after creating
     // the root, so a root planted as a symlink in between is
-    // refused before the temp file is created in it.
+    // refused before a temp file is created in it.
     ensure_no_symlink_components(stage_root, &entry.app_id, &entry.version)?;
     fs::create_dir_all(stage_root)?;
     ensure_no_symlink_components(stage_root, &entry.app_id, &entry.version)?;
-    let (temp_path, mut temp_file) = create_delta_reconstruction_temp(stage_root)?;
+    let (delta_temp_path, mut delta_temp) = create_delta_download_temp(stage_root)?;
     let staged = (|| -> Result<StagedInstall> {
-        delta::apply_delta_streaming(
-            &mut io::Cursor::new(base_bytes),
-            &mut io::Cursor::new(delta_bytes.as_slice()),
-            &mut temp_file,
-        )
-        .map_err(|e| RemoteError::Invalid(e.to_string()))?;
-        temp_file.seek(SeekFrom::Start(0))?;
-        stage_artifact_reader(
-            entry,
-            &mut temp_file,
-            stage_root,
-            &delta_entry.url,
-            progress,
-        )
+        // Stream the delta into its temp, verifying exact
+        // size + SHA-256 against the signed descriptor
+        // before it is applied.
+        match &mut local_delta {
+            Some(file) => {
+                stream_delta_into_temp(file, &mut delta_temp, delta_entry, true, progress)?;
+            }
+            None => {
+                // Network bodies are still whole in memory:
+                // the HTTP client has no streaming response
+                // body yet (labeled residual above). The cap
+                // is the signed delta size, pushed into the
+                // client; the buffered body is then streamed
+                // into the temp with the same verification.
+                let body = fetch_bytes(client, &delta_entry.url, delta_entry.size_bytes)?;
+                prog.advance_to(body.len() as u64);
+                if !progress(prog) {
+                    return Err(RemoteError::Cancelled);
+                }
+                stream_delta_into_temp(
+                    &mut io::Cursor::new(body.as_slice()),
+                    &mut delta_temp,
+                    delta_entry,
+                    false,
+                    progress,
+                )?;
+            }
+        }
+        // Cancellation check before the bounded local
+        // reconstruction (which itself reports no progress;
+        // the staging copy after it does).
+        prog.advance_to(delta_entry.size_bytes);
+        if !progress(prog) {
+            return Err(RemoteError::Cancelled);
+        }
+        let (temp_path, mut temp_file) = create_delta_reconstruction_temp(stage_root)?;
+        let staged = (|| -> Result<StagedInstall> {
+            delta_temp.seek(SeekFrom::Start(0))?;
+            delta::apply_delta_streaming(base, &mut delta_temp, &mut temp_file)
+                .map_err(|e| RemoteError::Invalid(e.to_string()))?;
+            temp_file.seek(SeekFrom::Start(0))?;
+            stage_artifact_reader(
+                entry,
+                &mut temp_file,
+                stage_root,
+                &delta_entry.url,
+                progress,
+            )
+        })();
+        // The temp holds a full artifact copy: remove it on
+        // every path (close first, where an open handle
+        // blocks removal). Best-effort like
+        // write_atomic_with's temp cleanup — a removal
+        // failure must not turn a verified stage into a
+        // reported failure, nor mask the real error.
+        drop(temp_file);
+        let _ = fs::remove_file(&temp_path);
+        staged
     })();
-    // The temp holds a full artifact copy: remove it on every
-    // path (close first, where an open handle blocks removal).
-    // Best-effort like write_atomic_with's temp cleanup — a
-    // removal failure must not turn a verified stage into a
-    // reported failure, nor mask the real error.
-    drop(temp_file);
-    let _ = fs::remove_file(&temp_path);
+    // Same removal discipline for the delta temp.
+    drop(delta_temp);
+    let _ = fs::remove_file(&delta_temp_path);
     staged
+}
+
+/// [`download_delta_and_stage_reader`] for a caller that
+/// already holds the installed artifact bytes; the base is
+/// the only whole-artifact buffer, and it is the caller's.
+pub fn download_delta_and_stage(
+    client: &HttpClient,
+    entry: &ManifestEntry,
+    delta_entry: &DeltaEntry,
+    base_bytes: &[u8],
+    stage_root: &Path,
+    base_dir: Option<&Path>,
+    progress: &mut dyn FnMut(DownloadProgress) -> bool,
+) -> Result<StagedInstall> {
+    download_delta_and_stage_reader(
+        client,
+        entry,
+        delta_entry,
+        &mut io::Cursor::new(base_bytes),
+        stage_root,
+        base_dir,
+        progress,
+    )
 }
 
 // ------------------------------------------------------ manifest cache
@@ -3444,6 +3564,247 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "failed reconstruction must stage nothing"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Local-delta fixture for the reader-base tests: a base
+    /// and a mostly-different target, so the delta carries
+    /// enough literal bytes to span several 64 KiB chunks
+    /// (per-chunk progress / mid-download cancellation).
+    fn chief1811_delta_fixture(
+        name: &str,
+    ) -> (
+        PathBuf,
+        PathBuf,
+        ManifestEntry,
+        DeltaEntry,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+    ) {
+        let mut base = vec![0u8; 256 * 1024];
+        for (i, b) in base.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(31) >> 3) as u8;
+        }
+        let mut target = vec![0u8; 256 * 1024];
+        for (i, b) in target.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(17).wrapping_add(101) >> 2) as u8;
+        }
+        let delta_bytes = delta::create_delta(&base, &target);
+        assert!(
+            delta_bytes.len() > 64 * 1024,
+            "delta must span chunks: {}",
+            delta_bytes.len()
+        );
+        let dir = temp_dir(name);
+        let base_dir = dir.join("dist");
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::write(base_dir.join("update.crabdlt"), &delta_bytes).unwrap();
+        let mut entry = entry_for("full.bin".into(), &target);
+        entry.deltas.push(crate::DeltaEntry {
+            from_version: Version::parse("0.1.3").unwrap(),
+            from_sha256_hex: hex_encode(&foundation::crypto::sha256(&base)),
+            size_bytes: delta_bytes.len() as u64,
+            sha256_hex: hex_encode(&foundation::crypto::sha256(&delta_bytes)),
+            url: "update.crabdlt".into(),
+        });
+        let delta_entry = entry.deltas[0].clone();
+        (dir, base_dir, entry, delta_entry, base, target, delta_bytes)
+    }
+
+    fn chief1811_temp_leftovers(stage_root: &Path) -> Vec<String> {
+        match fs::read_dir(stage_root) {
+            Ok(entries) => entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".delta-"))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn chief1811_reader_base_local_delta_stages_target() {
+        let (dir, base_dir, entry, delta_entry, base, target, _delta) =
+            chief1811_delta_fixture("chief1811-reader-ok");
+        // Base as the installed artifact file, deliberately
+        // left seeked mid-file: the reader API seeks to 0.
+        let base_path = dir.join("installed.bin");
+        fs::write(&base_path, &base).unwrap();
+        let mut base_file = fs::File::open(&base_path).unwrap();
+        base_file.seek(SeekFrom::Start(12345)).unwrap();
+        let stage_root = dir.join("stage");
+        let mut progress_calls = 0usize;
+        let staged = download_delta_and_stage_reader(
+            &HttpClient::default(),
+            &entry,
+            &delta_entry,
+            &mut base_file,
+            &stage_root,
+            Some(&base_dir),
+            &mut |_| {
+                progress_calls += 1;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(&staged.staged_path).unwrap(), target);
+        assert!(progress_calls > 2, "local delta reports per-chunk progress");
+        assert!(
+            chief1811_temp_leftovers(&stage_root).is_empty(),
+            "delta/reconstruction temps left behind"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1811_reader_base_mismatch_refused_before_delta_read() {
+        let (dir, base_dir, entry, mut delta_entry, _base, _target, _delta) =
+            chief1811_delta_fixture("chief1811-reader-base-mismatch");
+        // The delta file does not exist: a base mismatch must
+        // be refused before the delta is even looked for.
+        delta_entry.url = "missing.crabdlt".into();
+        let stage_root = dir.join("stage");
+        let err = download_delta_and_stage_reader(
+            &HttpClient::default(),
+            &entry,
+            &delta_entry,
+            &mut io::Cursor::new(b"not the installed artifact".to_vec()),
+            &stage_root,
+            Some(&base_dir),
+            &mut |_| true,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, RemoteError::HashMismatch { expected, .. }
+                if *expected == delta_entry.from_sha256_hex),
+            "{err}"
+        );
+        assert!(
+            !stage_root.exists(),
+            "nothing may be created on base mismatch"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1811_delta_hash_and_size_mismatch_stage_nothing_no_temps() {
+        let (dir, base_dir, entry, delta_entry, base, _target, delta_bytes) =
+            chief1811_delta_fixture("chief1811-delta-mismatch");
+
+        // Same size, wrong bytes: SHA-256 mismatch.
+        let mut tampered = delta_bytes.clone();
+        tampered[100] ^= 0xff;
+        fs::write(base_dir.join("update.crabdlt"), &tampered).unwrap();
+        let stage_root = dir.join("stage-hash");
+        let err = download_delta_and_stage_reader(
+            &HttpClient::default(),
+            &entry,
+            &delta_entry,
+            &mut io::Cursor::new(base.clone()),
+            &stage_root,
+            Some(&base_dir),
+            &mut |_| true,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, RemoteError::HashMismatch { expected, .. }
+                if *expected == delta_entry.sha256_hex),
+            "{err}"
+        );
+        assert!(
+            pending_staged(&stage_root, &entry.app_id, &entry.version)
+                .unwrap()
+                .is_none(),
+            "hash mismatch must stage nothing"
+        );
+        assert!(chief1811_temp_leftovers(&stage_root).is_empty());
+
+        // Short body: exact-size mismatch.
+        fs::write(
+            base_dir.join("update.crabdlt"),
+            &delta_bytes[..delta_bytes.len() - 1],
+        )
+        .unwrap();
+        let stage_root = dir.join("stage-short");
+        let err = download_delta_and_stage_reader(
+            &HttpClient::default(),
+            &entry,
+            &delta_entry,
+            &mut io::Cursor::new(base.clone()),
+            &stage_root,
+            Some(&base_dir),
+            &mut |_| true,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, RemoteError::HashMismatch { expected, actual }
+                if *expected == format!("{} bytes", delta_entry.size_bytes)
+                    && *actual == format!("{} bytes", delta_entry.size_bytes - 1)),
+            "{err}"
+        );
+        assert!(
+            pending_staged(&stage_root, &entry.app_id, &entry.version)
+                .unwrap()
+                .is_none(),
+            "short delta must stage nothing"
+        );
+        assert!(chief1811_temp_leftovers(&stage_root).is_empty());
+
+        // Overlong body: refused at the signed size.
+        let mut overlong = delta_bytes.clone();
+        overlong.push(0);
+        fs::write(base_dir.join("update.crabdlt"), &overlong).unwrap();
+        let stage_root = dir.join("stage-overlong");
+        let err = download_delta_and_stage_reader(
+            &HttpClient::default(),
+            &entry,
+            &delta_entry,
+            &mut io::Cursor::new(base),
+            &stage_root,
+            Some(&base_dir),
+            &mut |_| true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RemoteError::Invalid(_)), "{err}");
+        assert!(
+            pending_staged(&stage_root, &entry.app_id, &entry.version)
+                .unwrap()
+                .is_none(),
+            "overlong delta must stage nothing"
+        );
+        assert!(chief1811_temp_leftovers(&stage_root).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1811_delta_download_cancellation_cleans_temp() {
+        let (dir, base_dir, entry, delta_entry, base, _target, _delta) =
+            chief1811_delta_fixture("chief1811-delta-cancel");
+        let stage_root = dir.join("stage");
+        // Allow the initial (0-byte) progress call, cancel as
+        // soon as delta bytes are streaming.
+        let err = download_delta_and_stage_reader(
+            &HttpClient::default(),
+            &entry,
+            &delta_entry,
+            &mut io::Cursor::new(base),
+            &stage_root,
+            Some(&base_dir),
+            &mut |prog| prog.downloaded == 0,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RemoteError::Cancelled), "{err}");
+        assert!(
+            pending_staged(&stage_root, &entry.app_id, &entry.version)
+                .unwrap()
+                .is_none(),
+            "cancellation must stage nothing"
+        );
+        assert!(
+            chief1811_temp_leftovers(&stage_root).is_empty(),
+            "cancelled download left a temp behind"
         );
         let _ = fs::remove_dir_all(&dir);
     }
