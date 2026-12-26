@@ -232,6 +232,60 @@ pub(crate) fn open_regular(path: &Path, follow: bool) -> std::io::Result<std::fs
     Ok(file)
 }
 
+/// True when the opened file has more than one hard link.
+/// Unix reads `nlink` from the handle metadata; Windows asks
+/// the handle (`GetFileInformationByHandle`), since std
+/// metadata does not expose the count there. Fail-closed:
+/// a metadata/handle error counts as multiple links, so a
+/// caller refusing hardlink escapes refuses rather than
+/// guessing. The inode checked is the inode read, so a
+/// path swap cannot race the check.
+pub(crate) fn has_multiple_links(file: &std::fs::File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        file.metadata().map(|m| m.nlink() > 1).unwrap_or(true)
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle as _;
+        #[repr(C)]
+        #[derive(Default)]
+        struct ByHandleFileInformation {
+            file_attributes: u32,
+            creation_time: [u32; 2],
+            last_access_time: [u32; 2],
+            last_write_time: [u32; 2],
+            volume_serial_number: u32,
+            file_size_high: u32,
+            file_size_low: u32,
+            number_of_links: u32,
+            file_index_high: u32,
+            file_index_low: u32,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFileInformationByHandle(
+                file: *mut c_void,
+                information: *mut ByHandleFileInformation,
+            ) -> i32;
+        }
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: `file` is a live opened handle for the whole
+        // call and `info` is a valid writable out-pointer of
+        // the exact repr(C) layout the API fills.
+        let ok =
+            unsafe { GetFileInformationByHandle(file.as_raw_handle() as *mut c_void, &mut info) };
+        ok == 0 || info.number_of_links > 1
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        false
+    }
+}
+
 /// Bounded read of a regular file: metadata size pre-check plus
 /// a `take(cap + 1)` read, so a growing/FIFO/device file cannot
 /// be materialised without bound. Symlinks are followed only
