@@ -30,8 +30,8 @@ use crabby_security::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::chrome::Hits;
 use crabby_suite_ui::{
-    app_palette, app_palette_with_accent, load_shared_accent, A11yKey, A11yKeyOutcome,
-    AccentChoice, HitMeta, SuiteA11y,
+    app_palette, app_palette_with_accent, load_shared_accent, shadow_alpha, A11yKey,
+    A11yKeyOutcome, AccentChoice, HitMeta, SuiteA11y,
 };
 use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
 use crabby_text::{AlphaBitmap, Font};
@@ -3715,7 +3715,7 @@ fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         radius_token(16.0),
         Point::new(0.0, 10.0),
         24.0,
-        Color::BLACK.with_alpha(140),
+        Color::BLACK.with_alpha(shadow_alpha::DIALOG),
     );
     p.rounded_rect(d, radius_token(16.0), t.dialog_surface());
     p.border(d, radius_token(16.0), 1.0, t.border);
@@ -3851,7 +3851,7 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         radius_token(16.0),
         Point::new(0.0, 10.0),
         24.0,
-        Color::BLACK.with_alpha(140),
+        Color::BLACK.with_alpha(shadow_alpha::DIALOG),
     );
     p.rounded_rect(d, radius_token(16.0), t.dialog_surface());
     p.border(d, radius_token(16.0), 1.0, t.border);
@@ -4216,7 +4216,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         radius_token(16.0),
         Point::new(0.0, 10.0),
         24.0,
-        Color::BLACK.with_alpha(140),
+        Color::BLACK.with_alpha(shadow_alpha::DIALOG),
     );
     p.rounded_rect(d, radius_token(16.0), t.dialog_surface());
     p.border(d, radius_token(16.0), 1.0, t.border);
@@ -5819,6 +5819,11 @@ mod security_ui_tests {
         assert_eq!(reduced.fade((1, 16), true), 1.0);
         assert!(!reduced.animating());
     }
+    #[test]
+    fn shadow_alpha_levels_pinned() {
+        assert_eq!(shadow_alpha::DIALOG, 140);
+    }
+
     #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         let at = |radius_pct: u16| {
