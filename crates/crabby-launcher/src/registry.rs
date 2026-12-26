@@ -130,6 +130,9 @@ impl Category {
             return Category::Other;
         };
         let tokens: Vec<&str> = body.split(';').collect();
+        if tokens.len() > 32 || tokens.iter().any(|t| t.chars().count() > 64) {
+            return Category::Other;
+        }
         if tokens
             .iter()
             .any(|t| t.is_empty() || t.chars().any(|c| c.is_whitespace() || c.is_control()))
@@ -154,7 +157,7 @@ impl Category {
 pub use crabby_suite_ui::icons::IconGlyph;
 
 /// One launchable (or honestly non-launchable) app entry.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AppEntry {
     /// Stable id: `suite:<slug>`, `desktop:<file-stem>`,
     /// `startmenu:<slug>` or `demo:<slug>`.
@@ -184,6 +187,31 @@ pub struct AppEntry {
     pub note: String,
 }
 
+impl std::fmt::Debug for AppEntry {
+    /// argv can carry credentials; Debug lands in logs, so the
+    /// command is shown redacted (see `launch::display_argv`).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppEntry")
+            .field("id", &self.id)
+            .field("name", &crate::launch::safe_label(&self.name))
+            .field("category", &self.category)
+            .field("command", &self.command_line())
+            .field("working_dir", &self.working_dir)
+            .field("source", &self.source)
+            .field("terminal", &self.terminal)
+            .field("launchable", &self.launchable)
+            .finish()
+    }
+}
+
+/// Caps for discovered entries: a hostile `.desktop`/shortcut
+/// corpus cannot grow the registry (or its search/display
+/// surfaces) without bound.
+pub const MAX_REGISTRY_APPS: usize = 8_192;
+pub const MAX_ENTRY_NAME_CHARS: usize = 256;
+pub const MAX_ENTRY_TEXT_CHARS: usize = 1_024;
+pub const MAX_ENTRY_ICON_CHARS: usize = 512;
+
 impl AppEntry {
     pub fn program(&self) -> Option<&str> {
         self.argv.first().map(String::as_str)
@@ -194,11 +222,7 @@ impl AppEntry {
     /// bidi-format characters are escaped, so the detail strip
     /// cannot be spoofed into showing a different command.
     pub fn command_line(&self) -> String {
-        self.argv
-            .iter()
-            .map(|a| crate::launch::quote(a))
-            .collect::<Vec<_>>()
-            .join(" ")
+        crate::launch::display_argv(&self.argv)
     }
 }
 
@@ -642,35 +666,77 @@ impl Registry {
                 .collect::<String>()
                 .to_lowercase()
         }
+        fn text_bad(s: &str, cap: usize) -> bool {
+            s.chars().count() > cap
+                || s.chars()
+                    .any(|c| c.is_control() || crate::is_format_spoof(c))
+        }
+        // Precomputed sets: duplicate/shadow checks stay linear
+        // in the corpus size instead of quadratic.
+        let mut ids: std::collections::HashSet<String> =
+            self.apps.iter().map(|a| a.id.clone()).collect();
+        let suite_keys: std::collections::HashSet<String> = self
+            .apps
+            .iter()
+            .filter(|a| a.source == AppSource::Suite)
+            .map(|a| shadow_key(&a.name))
+            .collect();
         let mut added = 0;
         for mut e in entries {
-            // A discovered entry may not claim suite provenance,
-            // carry an unusable id, or display an empty or
-            // control/format-spoofed name.
+            if self.apps.len() >= MAX_REGISTRY_APPS {
+                break;
+            }
+            // A discovered entry may not claim suite provenance
+            // or a suite id (wrong-target: pins/usage keyed by
+            // `suite:<slug>` must resolve to the suite app),
+            // carry an unusable id, or display an empty, padded,
+            // oversize or control/format-spoofed name. Text
+            // fields get the same spoof/cap treatment: they are
+            // rendered in search results and the detail pane.
             if e.source == AppSource::Suite
+                || e.id.to_ascii_lowercase().starts_with("suite:")
                 || crate::persist::clean_app_id(&e.id).is_none()
                 || e.name.trim().is_empty()
-                || e.name
-                    .chars()
-                    .any(|c| c.is_control() || crate::is_format_spoof(c))
+                || e.name.trim() != e.name
+                || text_bad(&e.name, MAX_ENTRY_NAME_CHARS)
+                || text_bad(&e.description, MAX_ENTRY_TEXT_CHARS)
+                || text_bad(&e.keywords, MAX_ENTRY_TEXT_CHARS)
+                || text_bad(&e.note, MAX_ENTRY_TEXT_CHARS)
+                || text_bad(&e.icon_name, MAX_ENTRY_ICON_CHARS)
+                || e.argv.len() > crate::launch::MAX_PLAN_ARGS + 1
+                || e.argv
+                    .iter()
+                    .any(|a| a.chars().count() > crate::launch::MAX_PLAN_ARG_CHARS)
             {
                 continue;
             }
-            if self.apps.iter().any(|a| a.id == e.id) {
+            if ids.contains(&e.id) || suite_keys.contains(&shadow_key(&e.name)) {
                 continue;
             }
-            let key = shadow_key(&e.name);
-            if self
-                .apps
-                .iter()
-                .any(|a| a.source == AppSource::Suite && shadow_key(&a.name) == key)
-            {
-                continue;
-            }
+            ids.insert(e.id.clone());
             if e.launchable && e.argv.is_empty() {
                 e.launchable = false;
                 if e.note.is_empty() {
                     e.note = "No program to launch.".into();
+                }
+            }
+            // Honest launchable flag: re-run the planner here so
+            // no caller can register a shell payload / handler
+            // target / bad working directory as ready to spawn.
+            // The entry stays listed, marked not launchable with
+            // the planner's reason appended.
+            if e.launchable {
+                if let Err(reason) = crate::launch::plan_for(&e, &[]) {
+                    e.launchable = false;
+                    let reason: String = reason.chars().take(256).collect();
+                    if e.note.is_empty() {
+                        e.note = reason;
+                    } else if !e.note.contains(&reason) {
+                        e.note = format!("{} ({reason})", e.note)
+                            .chars()
+                            .take(MAX_ENTRY_TEXT_CHARS)
+                            .collect();
+                    }
                 }
             }
             self.apps.push(e);
@@ -694,6 +760,10 @@ impl Registry {
             // leave the app pinned after an "unpin".
             self.pinned.retain(|p| p != id);
             false
+        } else if self.pinned.len() >= 512 {
+            // Pin list cap (matches the prefs store bound):
+            // refuse rather than grow state the store drops.
+            false
         } else {
             self.pinned.push(id.to_string());
             true
@@ -712,7 +782,9 @@ impl Registry {
 
     /// Record a launch for Recent/Frequent. Unknown ids ignored.
     pub fn record_launch(&mut self, id: &str, now_unix: i64) {
-        if self.get(id).is_none() {
+        // A non-positive clock must not mint a usage row that
+        // sorts/prunes as if it were real history.
+        if now_unix <= 0 || self.get(id).is_none() {
             return;
         }
         let u = self.usage.entry(id.to_string()).or_default();
@@ -784,9 +856,9 @@ impl Registry {
         let Some(pos) = self.pinned.iter().position(|p| p == id) else {
             return false;
         };
-        let target = (pos as i32)
-            .saturating_add(delta)
-            .clamp(0, self.pinned.len() as i32 - 1) as usize;
+        let target = (pos as i64)
+            .saturating_add(delta as i64)
+            .clamp(0, self.pinned.len() as i64 - 1) as usize;
         if target == pos {
             return false;
         }
@@ -802,10 +874,22 @@ impl Registry {
     pub fn prune_usage(&mut self, now_unix: i64, max_age_secs: i64) -> usize {
         let max_age_secs = max_age_secs.max(0);
         let before = self.usage.len();
-        let pinned = self.pinned.clone();
+        let pinned: std::collections::HashSet<&str> =
+            self.pinned.iter().map(String::as_str).collect();
+        let known: std::collections::HashSet<&str> =
+            self.apps.iter().map(|a| a.id.as_str()).collect();
         self.usage.retain(|id, u| {
-            pinned.iter().any(|p| p == id)
-                || (u.launches > 0 && now_unix.saturating_sub(u.last_launched_unix) <= max_age_secs)
+            // Zero-launch rows and rows for apps that no longer
+            // exist are residue, not history. A far-future
+            // timestamp (clock skew / crafted prefs) must not
+            // make a row immortal: beyond a day of skew it
+            // prunes like a stale row, pinned or not.
+            u.launches > 0
+                && u.last_launched_unix > 0
+                && u.last_launched_unix <= now_unix.saturating_add(86_400)
+                && (known.contains(id.as_str()) || pinned.contains(id.as_str()))
+                && (pinned.contains(id.as_str())
+                    || now_unix.saturating_sub(u.last_launched_unix) <= max_age_secs)
         });
         before - self.usage.len()
     }
@@ -869,12 +953,27 @@ impl Registry {
     ) -> Vec<&AppEntry> {
         // Duplicate tokens must not inflate scores; cap the
         // token count so a hostile query stays cheap.
+        // Bounded query: an overlong token can match nothing
+        // real, and AND semantics must not silently drop it
+        // (that would widen the result set). Refuse the query.
+        if query.chars().count() > 512 {
+            return Vec::new();
+        }
         let mut tokens: Vec<String> = Vec::new();
         for t in query.split_whitespace().take(32) {
+            if t.chars().count() > 64 {
+                return Vec::new();
+            }
             let t = t.to_lowercase();
             if !tokens.contains(&t) {
                 tokens.push(t);
             }
+        }
+        // Field text examined per app is capped, so an entry
+        // built directly with megabyte fields cannot make every
+        // keystroke search allocate/copy without bound.
+        fn lower_capped(s: &str, cap: usize) -> String {
+            s.chars().take(cap).collect::<String>().to_lowercase()
         }
         let mut scored: Vec<(i32, &AppEntry)> = Vec::new();
         for app in &self.apps {
@@ -887,11 +986,11 @@ impl Registry {
                 scored.push((0, app));
                 continue;
             }
-            let name = app.name.to_lowercase();
-            let desc = app.description.to_lowercase();
-            let keys = app.keywords.to_lowercase();
+            let name = lower_capped(&app.name, MAX_ENTRY_NAME_CHARS);
+            let desc = lower_capped(&app.description, MAX_ENTRY_TEXT_CHARS);
+            let keys = lower_capped(&app.keywords, MAX_ENTRY_TEXT_CHARS);
             let cat = app.category.label().to_lowercase();
-            let prog = app.program().unwrap_or("").to_lowercase();
+            let prog = lower_capped(app.program().unwrap_or(""), 512);
             let mut score = 0i32;
             let mut matched_all = true;
             for tok in &tokens {
@@ -908,7 +1007,15 @@ impl Registry {
                 if name.split_whitespace().any(|w| w.starts_with(tok.as_str())) {
                     s = s.max(60);
                 }
-                if acronym(&app.name).starts_with(tok.as_str()) && tok.chars().count() >= 2 {
+                if acronym(
+                    &app.name
+                        .chars()
+                        .take(MAX_ENTRY_NAME_CHARS)
+                        .collect::<String>(),
+                )
+                .starts_with(tok.as_str())
+                    && tok.chars().count() >= 2
+                {
                     s = s.max(55);
                 }
                 if name.contains(tok.as_str()) {
@@ -954,6 +1061,7 @@ impl Registry {
         scored.sort_by(|a, b| {
             b.0.cmp(&a.0)
                 .then(a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
+                .then(a.1.id.cmp(&b.1.id))
         });
         scored.into_iter().map(|(_, a)| a).collect()
     }
@@ -964,7 +1072,11 @@ impl Registry {
 pub fn slugify(name: &str) -> String {
     let mut out = String::new();
     let mut last_dash = true; // suppress leading dash
-    for c in name.chars() {
+                              // Bounded scan/output: ids are store fields, not essays.
+    for c in name.chars().take(512) {
+        if out.chars().count() >= 64 {
+            break;
+        }
         // Invisible fillers (Hangul/braille) are alphanumeric
         // by Unicode category; retaining them would mint an id
         // that displays as a different app.
@@ -1375,5 +1487,100 @@ mod proof170_tests {
             Category::from_desktop_categories("Network;WebBrowser;"),
             Category::Internet
         );
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    fn mk(id: &str, name: &str) -> AppEntry {
+        AppEntry {
+            id: id.into(),
+            name: name.into(),
+            description: String::new(),
+            category: Category::Other,
+            keywords: String::new(),
+            argv: vec!["tool".into()],
+            working_dir: None,
+            icon: IconGlyph::Generic,
+            icon_name: String::new(),
+            source: AppSource::DesktopFile,
+            terminal: false,
+            launchable: true,
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn depth_discovered_cannot_claim_suite_or_spoof() {
+        let mut reg = Registry::with_suite();
+        let mut oversize = mk("desktop:big", "Big");
+        oversize.description = "x".repeat(MAX_ENTRY_TEXT_CHARS + 1);
+        let added = reg.add_discovered(vec![
+            mk("suite:files", "Totally Files"),
+            mk("SUITE:evil", "Evil"),
+            mk("desktop:padded", " Padded"),
+            oversize,
+        ]);
+        assert_eq!(added, 0);
+        assert_eq!(reg.get("suite:files").unwrap().name, "CrabbyFiles");
+    }
+
+    #[test]
+    fn depth_discovered_launchable_flag_is_honest() {
+        let mut reg = Registry::with_suite();
+        let mut shell = mk("desktop:shell", "Shell Payload");
+        shell.argv = vec!["/bin/sh".into(), "-c".into(), "id".into()];
+        let mut handler = mk("desktop:bat", "Batch");
+        handler.argv = vec!["C:\\Apps\\run.bat".into()];
+        assert_eq!(reg.add_discovered(vec![shell, handler]), 2);
+        for id in ["desktop:shell", "desktop:bat"] {
+            let e = reg.get(id).unwrap();
+            assert!(!e.launchable, "{id}");
+            assert!(!e.note.is_empty(), "{id} says why");
+        }
+    }
+
+    #[test]
+    fn depth_command_line_and_debug_redact_secrets() {
+        let mut e = mk("desktop:x", "X");
+        e.argv = vec!["tool".into(), "--token".into(), "abc123".into()];
+        assert!(!e.command_line().contains("abc123"), "{}", e.command_line());
+        assert!(!format!("{e:?}").contains("abc123"));
+    }
+
+    #[test]
+    fn depth_search_and_usage_bounds() {
+        let mut reg = Registry::with_suite();
+        assert!(reg.search(&"x".repeat(65), None).is_empty());
+        assert!(reg.search(&"clock ".repeat(100), None).is_empty());
+        reg.record_launch("suite:clock", 0);
+        reg.record_launch("suite:clock", -5);
+        assert!(!reg.usage.contains_key("suite:clock"));
+        reg.usage.insert(
+            "suite:paint".into(),
+            Usage {
+                launches: 3,
+                last_launched_unix: 9_999_999_999,
+            },
+        );
+        reg.usage.insert(
+            "desktop:gone".into(),
+            Usage {
+                launches: 3,
+                last_launched_unix: 1_000,
+            },
+        );
+        reg.usage.insert(
+            "suite:notes".into(),
+            Usage {
+                launches: 0,
+                last_launched_unix: 1_000,
+            },
+        );
+        assert_eq!(reg.prune_usage(2_000, 86_400), 3);
+        assert!(reg.usage.is_empty());
+        assert!(slugify(&"word ".repeat(100)).chars().count() <= 64);
     }
 }
