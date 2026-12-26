@@ -93,7 +93,8 @@ mod theme;
 // Region modules reach these through `super::*`.
 #[allow(unused_imports)]
 use chrome::{draw_file, draw_folder, pill_button, status_pill_rect};
-use command_bar::{buttons, theme_seg_rect, theme_segments, Btn};
+#[allow(unused_imports)]
+use command_bar::{buttons, command_group_rects, theme_seg_rect, theme_segments, Btn};
 use content::{listing_controls, table_rect};
 use crabby_archive::analysis::preflight_create;
 use crabby_archive::password_prompt::{
@@ -3416,10 +3417,10 @@ mod gui_wiring_tests {
         use render::framebuffer::{partial_present_region, DamageRect, DamageSet};
         assert_eq!(partial_present_region(&DamageSet::new(), 100, 100), None);
         let mut dmg = DamageSet::new();
-        dmg.add(DamageRect::new(10, 10, 20, 20));
+        dmg.add_rect(DamageRect::new(10, 10, 20, 20));
         assert!(partial_present_region(&dmg, 1280, 800).is_some());
         let mut full = DamageSet::new();
-        full.add(DamageRect::new(0, 0, 1280, 800));
+        full.add_rect(DamageRect::new(0, 0, 1280, 800));
         // Full damage is never downgraded to a partial present.
         assert_eq!(partial_present_region(&full, 1280, 800), None);
         // Identical frames produce empty damage (skip present).

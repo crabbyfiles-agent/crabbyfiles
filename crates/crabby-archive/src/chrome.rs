@@ -236,7 +236,7 @@ pub(crate) fn draw_status_pill(app: &mut App, text: &Text, p: &mut Painter, ctx:
     p.circle(
         Point::new(pill.x() + 16.0, pill.center().y),
         3.5,
-        ctx.design.teal,
+        ctx.teal_mark(),
     );
     let keys = if scale_s() > 1.3 {
         "Tab \u{00b7} E extract \u{00b7} T test \u{00b7} I inspect \u{00b7} P preview \u{00b7} C convert \u{00b7} D edit"
