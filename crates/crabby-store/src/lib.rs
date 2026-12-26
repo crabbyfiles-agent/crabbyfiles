@@ -2775,60 +2775,12 @@ pub fn load_signed_manifest_file(
     path: &Path,
     public_key: &[u8; 32],
 ) -> Result<Manifest, ManifestError> {
-    // Single open, bounded read: O_NOFOLLOW|O_NONBLOCK on Unix
-    // so a symlink is not followed and a FIFO/device swapped
-    // in at the path cannot hang the open; regular-file check
-    // by fstat on the opened handle (the inode checked is the
-    // inode read); at most MAX_MANIFEST_BYTES + 1 bytes read.
-    // Windows has no O_NOFOLLOW in std, so it keeps a metadata
-    // pre-check there.
-    #[cfg(not(unix))]
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-            return Err(ManifestError::Io(format!(
-                "{}: not a regular non-symlink file; refusing",
-                path.display()
-            )))
-        }
-        Ok(_) => {}
-        Err(e) => return Err(ManifestError::Io(format!("{}: {e}", path.display()))),
-    }
+    // Single open via foundation, bounded read (see
+    // foundation::fs::open_regular_nofollow).
     let text = {
         use std::io::Read as _;
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            #[cfg(any(
-                target_os = "macos",
-                target_os = "freebsd",
-                target_os = "netbsd",
-                target_os = "openbsd",
-                target_os = "dragonfly"
-            ))]
-            options.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK (BSD)
-            #[cfg(not(any(
-                target_os = "macos",
-                target_os = "freebsd",
-                target_os = "netbsd",
-                target_os = "openbsd",
-                target_os = "dragonfly"
-            )))]
-            options.custom_flags(0o400_000 | 0o4_000); // O_NOFOLLOW | O_NONBLOCK (Linux)
-        }
-        let file = options
-            .open(path)
+        let file = open_regular_nofollow(path)
             .map_err(|e| ManifestError::Io(format!("{}: {e}", path.display())))?;
-        match file.metadata() {
-            Ok(meta) if meta.is_file() => {}
-            _ => {
-                return Err(ManifestError::Io(format!(
-                    "{}: not a regular file (FIFO/device/directory refused)",
-                    path.display()
-                )))
-            }
-        }
         let mut buf = Vec::new();
         file.take((MAX_MANIFEST_BYTES + 1) as u64)
             .read_to_end(&mut buf)
