@@ -19,7 +19,8 @@ use std::collections::HashMap;
 
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
-use render::Painter;
+use render::framebuffer::partial_present_region;
+use render::{Framebuffer, Painter};
 use ui::{ThemeKind, UiScaleSettings};
 
 use crate::palette::AppPalette;
@@ -2578,10 +2579,150 @@ pub fn draw_dialog(
     d
 }
 
+/// Strict `WxH` render-size parse shared by every app's
+/// headless screenshot harness: decimal digits only, no
+/// leading zeros, width 640..=5120, height 480..=2880.
+/// Anything else is `None` — callers exit with a usage
+/// error rather than clamping a typo into a screenshot.
+/// (Previously byte-identical copies in 32 app files.)
+pub fn parse_render_size(v: &str) -> Option<(u32, u32)> {
+    let (w, h) = v.split_once('x')?;
+    let parse = |t: &str| -> Option<u32> {
+        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if t.len() > 1 && t.starts_with('0') {
+            return None;
+        }
+        t.parse().ok()
+    };
+    let (w, h) = (parse(w)?, parse(h)?);
+    ((640..=5120).contains(&w) && (480..=2880).contains(&h)).then_some((w, h))
+}
+
+/// What the caller should do with a finished frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentDecision {
+    /// Frame is identical to the presented one: present
+    /// nothing.
+    Skip,
+    /// Present only this `(x, y, width, height)` region.
+    Region(u32, u32, u32, u32),
+    /// Present the whole frame.
+    Full,
+}
+
+/// Shared damage-present state for suite apps: the reused
+/// back buffer plus the previously presented frame, hoisted
+/// above the event loop exactly once here instead of a
+/// copy per app. Usage per dirty frame:
+///
+/// ```ignore
+/// let fb = presenter.frame(pw, ph);
+/// draw(..., fb, ...);
+/// let (decision, pixels) = presenter.finish(pw, ph);
+/// match decision {
+///     PresentDecision::Skip => {}
+///     PresentDecision::Region(r) => window.present_region(pixels, pw, ph, r),
+///     PresentDecision::Full => window.present(pixels, pw, ph),
+/// }
+/// ```
+pub struct DamagePresenter {
+    fb: Framebuffer,
+    presented: Framebuffer,
+}
+
+impl DamagePresenter {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            fb: Framebuffer::new(width.max(1), height.max(1)),
+            presented: Framebuffer::new(width.max(1), height.max(1)),
+        }
+    }
+
+    /// The back buffer to draw into, resized (with the
+    /// presented frame) when the physical size changed.
+    pub fn frame(&mut self, pw: u32, ph: u32) -> &mut Framebuffer {
+        let (pw, ph) = (pw.max(1), ph.max(1));
+        if self.fb.width() != pw || self.fb.height() != ph {
+            self.fb.resize(pw, ph);
+        }
+        if self.presented.width() != pw || self.presented.height() != ph {
+            self.presented.resize(pw, ph);
+        }
+        &mut self.fb
+    }
+
+    /// Compare the drawn frame with the presented one,
+    /// swap them, and return the decision plus the new
+    /// frame's pixels.
+    pub fn finish(&mut self, pw: u32, ph: u32) -> (PresentDecision, &[u32]) {
+        let damage = self.fb.compute_damage(&self.presented);
+        let decision = if damage.is_empty() {
+            PresentDecision::Skip
+        } else {
+            match partial_present_region(&damage, pw, ph) {
+                Some((x, y, w, h)) => PresentDecision::Region(x, y, w, h),
+                None => PresentDecision::Full,
+            }
+        };
+        std::mem::swap(&mut self.fb, &mut self.presented);
+        (decision, self.presented.pixels())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use render::Framebuffer;
+
+    #[test]
+    fn parse_render_size_strict_bounds() {
+        assert_eq!(parse_render_size("1280x800"), Some((1280, 800)));
+        assert_eq!(parse_render_size("640x480"), Some((640, 480)));
+        assert_eq!(parse_render_size("5120x2880"), Some((5120, 2880)));
+        for bad in [
+            "639x480",
+            "5121x480",
+            "640x479",
+            "640x2881",
+            "01280x800",
+            "1280x0800",
+            "1280",
+            "1280x",
+            "x800",
+            "1280X800",
+            "1280x800x1",
+            "-1280x800",
+            "1280 x800",
+            "",
+        ] {
+            assert_eq!(parse_render_size(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn damage_presenter_skip_region_full_and_resize() {
+        let mut presenter = DamagePresenter::new(64, 48);
+        // First frame vs blank presented: small change is a region.
+        presenter.frame(64, 48).set_pixel(10, 12, Color::WHITE);
+        let (decision, pixels) = presenter.finish(64, 48);
+        match decision {
+            PresentDecision::Region(_, _, w, h) => assert!(w < 64 && h < 48),
+            other => panic!("expected region, got {other:?}"),
+        }
+        assert_eq!(pixels.len(), 64 * 48);
+        // Identical redraw skips.
+        presenter.frame(64, 48).set_pixel(10, 12, Color::WHITE);
+        assert_eq!(presenter.finish(64, 48).0, PresentDecision::Skip);
+        // Full-frame change presents whole.
+        presenter.frame(64, 48).fill(Color::WHITE);
+        assert_eq!(presenter.finish(64, 48).0, PresentDecision::Full);
+        // Resize reallocates both buffers to the new size.
+        assert_eq!(presenter.frame(32, 24).width(), 32);
+        let (_, pixels) = presenter.finish(32, 24);
+        assert_eq!(pixels.len(), 32 * 24);
+    }
 
     #[test]
     fn theme_parse_and_name_roundtrip() {
