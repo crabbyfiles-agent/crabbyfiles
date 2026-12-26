@@ -2409,18 +2409,7 @@ fn read_base128(data: &[u8]) -> Res<(u64, usize)> {
     Err(err("der: base-128 too long"))
 }
 fn days_in_month(year: i32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
+    foundation::time::days_in_month(i64::from(year), month)
 }
 fn parse_der_time(s: &str, utc: bool) -> Res<(i32, u32, u32, u32, u32, u32)> {
     let b = s.as_bytes();
