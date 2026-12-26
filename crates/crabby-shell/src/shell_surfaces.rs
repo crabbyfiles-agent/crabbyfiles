@@ -2037,7 +2037,7 @@ impl DesktopSurface {
             show_icons: true,
             data_dir: Some(data_dir.to_path_buf()),
         };
-        if let Ok(text) = std::fs::read_to_string(desktop_prefs_path(data_dir)) {
+        if let Some(text) = crate::read_text_capped(&desktop_prefs_path(data_dir), 1024 * 1024) {
             // First row wins per key; show is exact 0/1
             // (proof24): garbage must not enable icons.
             let mut seen: Vec<&str> = Vec::new();
@@ -3607,29 +3607,36 @@ pub struct SessionSurface {
 impl SessionSurface {
     pub fn load(data_dir: &Path) -> SessionSurface {
         let mut load_error = None;
-        let snapshot = match std::fs::read_to_string(session_snapshot_path(data_dir)) {
-            Ok(text) => match SavedSession::from_text(&text) {
+        // The capped read collapses missing/unreadable/oversize
+        // to `None`; a present-but-unreadable snapshot keeps its
+        // load error, a missing one stays silent, as before.
+        let snapshot_path = session_snapshot_path(data_dir);
+        let snapshot = match crate::read_text_capped(
+            &snapshot_path,
+            crate::session_restore::MAX_SESSION_TEXT_BYTES as u64,
+        ) {
+            Some(text) => match SavedSession::from_text(&text) {
                 Ok(s) => Some(s),
                 Err(errs) => {
                     load_error = Some(errs.join("; "));
                     None
                 }
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                load_error = Some(format!("cannot read session snapshot: {e}"));
+            None if std::fs::symlink_metadata(&snapshot_path).is_err() => None,
+            None => {
+                load_error = Some("cannot read session snapshot".into());
                 None
             }
         };
-        let policy = match std::fs::read_to_string(session_policy_path(data_dir)) {
-            Ok(text) => match SessionRestorePolicy::from_text(&text) {
+        let policy = match crate::read_text_capped(&session_policy_path(data_dir), 1024 * 1024) {
+            Some(text) => match SessionRestorePolicy::from_text(&text) {
                 Ok(p) => p,
                 Err(errs) => {
                     load_error = Some(errs.join("; "));
                     SessionRestorePolicy::default()
                 }
             },
-            Err(_) => SessionRestorePolicy::default(),
+            None => SessionRestorePolicy::default(),
         };
         SessionSurface {
             snapshot,
@@ -5414,8 +5421,7 @@ impl SearchSurface {
         SearchSurface::with_path(crate::settings::Settings::file_path())
     }
     pub fn with_path(path: PathBuf) -> SearchSurface {
-        let cfg = std::fs::read_to_string(&path)
-            .ok()
+        let cfg = crate::read_text_capped(&path, crate::settings::MAX_SETTINGS_BYTES)
             .and_then(|t| foundation::Config::parse(&t).ok())
             .unwrap_or_default();
         SearchSurface {
@@ -5656,10 +5662,24 @@ impl SearchSurface {
                     &format!("ext.search.{native_key}"),
                     foundation::ConfigValue::String(value_text),
                 );
-                let mut disk = std::fs::read_to_string(path)
-                    .ok()
-                    .and_then(|t| foundation::Config::parse(&t).ok())
-                    .unwrap_or_default();
+                // A present-but-unreadable/oversize document must
+                // not fall back to empty and be overwritten by
+                // the merge-save (settings.rs checked-loader
+                // rule); only a missing file starts empty.
+                let Some(disk_text) =
+                    crate::read_text_capped(path, crate::settings::MAX_SETTINGS_BYTES)
+                        .or_else(|| {
+                            std::fs::symlink_metadata(path)
+                                .is_err()
+                                .then(String::new)
+                        })
+                else {
+                    return SurfaceOutcome::refused(
+                        "search write refused: settings document unreadable or oversize; \
+                         refusing to overwrite it",
+                    );
+                };
+                let mut disk = foundation::Config::parse(&disk_text).unwrap_or_default();
                 disk.merge(&owned);
                 match crate::settings::write_config_atomic(path, &disk) {
                     Ok(()) => {

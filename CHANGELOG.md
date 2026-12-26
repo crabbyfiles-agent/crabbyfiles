@@ -6,6 +6,31 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1011 cycle 2026-12-26: Shell bounded reads finished
+
+- Every remaining production `read_to_string`/`fs::read` in
+  crabby-shell (desktop, lib, main, session services, all
+  settings modules, shell surfaces, host_exec probes/ledger/
+  indexer) is now a single-open non-blocking regular-only
+  capped read, with caps sized per source (sysfs 4 KiB,
+  DRM modes 256 KiB, EDID 64 KiB, small /proc and /etc
+  64 KiB, passwd/group/cpuinfo/fib_trie/tcp tables 16 MiB,
+  mounts and net tables 4 MiB, autostart 256 KiB, state
+  and config 1 MiB, index 16 MiB) and the existing
+  missing/unreadable fallbacks preserved. A planted FIFO,
+  device, or oversize file at any of these paths now reads
+  as absent instead of hanging or being slurped whole.
+- Read-then-write-back paths refuse a present-but-unreadable
+  or oversize file instead of falling back to empty and
+  overwriting it: mimeapps.list defaults, the extension
+  grant ledger, the sandbox attempts log, IME/kiosk counter
+  state, and the search settings merge-save. Only a missing
+  file starts empty, as before.
+- Capture PNG header reads, search-history load, and the
+  session sysfs attribute reader drop their blocking-open /
+  metadata-then-open races for the same single-open helpers
+  (attribute reads keep refusing symlinks atomically).
+
 ### Chief 0811 cycle 2026-12-26: Mail store / Office package / Notes lock bounded reads
 
 - Mail: `MailStore::load_from_path` replaces the metadata

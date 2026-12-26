@@ -2201,8 +2201,7 @@ impl Shell {
     }
     fn refresh_sys(&mut self) {
         let info = sys_info();
-        let cpu_now = std::fs::read_to_string("/proc/stat")
-            .ok()
+        let cpu_now = read_text_capped(std::path::Path::new("/proc/stat"), 1024 * 1024)
             .and_then(|t| desktop::parse_proc_stat_cpu(&t));
         let cpu_pct = match (self.sys_prev_cpu, cpu_now) {
             (Some(prev), Some(cur)) => desktop::cpu_pct(prev, cur),
@@ -2232,8 +2231,7 @@ impl Shell {
             ),
             battery_pct: battery.as_ref().map(|(pct, _)| *pct),
             battery: battery.and_then(|(pct, st)| desktop::battery_label(Some(pct), &st)),
-            uptime: std::fs::read_to_string("/proc/uptime")
-                .ok()
+            uptime: read_text_capped(std::path::Path::new("/proc/uptime"), 64 * 1024)
                 .and_then(|t| desktop::parse_uptime_secs(&t))
                 .map(desktop::format_uptime)
                 .unwrap_or_default(),

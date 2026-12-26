@@ -550,7 +550,10 @@ fn portal_capture(
 pub fn png_dimensions(path: &Path) -> Option<(u32, u32)> {
     let mut buf = [0u8; 24];
     use std::io::Read;
-    std::fs::File::open(path).ok()?.read_exact(&mut buf).ok()?;
+    crate::core::open_regular_nonblocking(path, true)
+        .ok()?
+        .read_exact(&mut buf)
+        .ok()?;
     // IHDR chunk length is exactly 13 and dimensions are
     // non-zero (and within PNG's 2^31-1 bound); anything else
     // is not a PNG header, not a 0-sized screenshot.
@@ -1160,6 +1163,33 @@ mod proof9_tests {
         let p = dir.join("zero.png");
         std::fs::write(&p, &bytes).unwrap();
         assert_eq!(png_dimensions(&p), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn png_dimensions_refuses_fifo_and_directory_promptly() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-pngdim-fifo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(png_dimensions(&dir), None);
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("shot.png");
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .map(|st| st.success())
+                .unwrap_or(false);
+            if made {
+                // A blocking open would hang here forever.
+                assert_eq!(png_dimensions(&fifo), None);
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]

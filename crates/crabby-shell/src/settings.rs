@@ -1756,8 +1756,9 @@ pub fn thumbnail_cache_dir() -> PathBuf {
 }
 
 fn read_trim(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
+    // Callers read sysfs/proc single values (plus /etc/timezone
+    // and the governor list); 64 KiB is generous for all of them.
+    crate::read_text_capped(path, 64 * 1024)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
@@ -1838,8 +1839,7 @@ pub fn snapshot() -> Snapshot {
     if let Ok(rd) = std::fs::read_dir("/sys/class/backlight") {
         for e in rd.flatten() {
             let read = |f: &str| {
-                std::fs::read_to_string(e.path().join(f))
-                    .ok()
+                crate::read_text_capped(&e.path().join(f), 4 * 1024)
                     .and_then(|s| s.trim().parse::<u64>().ok())
             };
             if let (Some(cur), Some(max)) = (read("brightness"), read("max_brightness")) {
@@ -1899,7 +1899,7 @@ pub fn snapshot() -> Snapshot {
     for adapter in sorted_dir_names(Path::new("/var/lib/bluetooth")) {
         let base = Path::new("/var/lib/bluetooth").join(&adapter);
         for dev in sorted_dir_names(&base) {
-            if let Ok(info) = std::fs::read_to_string(base.join(&dev).join("info")) {
+            if let Some(info) = crate::read_text_capped(&base.join(&dev).join("info"), 64 * 1024) {
                 if let Some(n) = info.lines().find_map(|l| l.trim().strip_prefix("Name=")) {
                     paired_devices.push(n.trim().to_string());
                 }
@@ -1907,7 +1907,9 @@ pub fn snapshot() -> Snapshot {
         }
     }
     // Printers (CUPS).
-    let cups_conf = std::fs::read_to_string("/etc/cups/printers.conf").unwrap_or_default();
+    let cups_conf =
+        crate::read_text_capped(Path::new("/etc/cups/printers.conf"), 4 * 1024 * 1024)
+            .unwrap_or_default();
     let printers = parse_cups_printers(&cups_conf);
     let system_default_printer = [
         home.join(".cups/lpoptions"),
@@ -1915,8 +1917,7 @@ pub fn snapshot() -> Snapshot {
     ]
     .iter()
     .find_map(|p| {
-        std::fs::read_to_string(p)
-            .ok()
+        crate::read_text_capped(p, 1024 * 1024)
             .and_then(|t| parse_lpoptions_default(&t))
     });
     // Startup entries (user autostart; system count for context).
@@ -1925,7 +1926,7 @@ pub fn snapshot() -> Snapshot {
         if !file.ends_with(".desktop") {
             continue;
         }
-        if let Ok(text) = std::fs::read_to_string(autostart_dir().join(&file)) {
+        if let Some(text) = crate::read_text_capped(&autostart_dir().join(&file), 256 * 1024) {
             if let Some(entry) = parse_autostart(&text, &file) {
                 autostart.push(entry);
             }
@@ -1938,7 +1939,7 @@ pub fn snapshot() -> Snapshot {
         .count();
     // Default apps: current from mimeapps.list, candidates from
     // installed .desktop apps (MimeType / Categories).
-    let mime_defaults = std::fs::read_to_string(mimeapps_path())
+    let mime_defaults = crate::read_text_capped(&mimeapps_path(), 1024 * 1024)
         .map(|t| parse_mimeapps(&t))
         .unwrap_or_default();
     let apps = crate::discover_apps();
@@ -2021,8 +2022,7 @@ pub fn snapshot() -> Snapshot {
         .ok()
         .filter(|v| !v.trim().is_empty())
         .or_else(|| {
-            std::fs::read_to_string("/etc/locale.conf")
-                .ok()
+            crate::read_text_capped(Path::new("/etc/locale.conf"), 64 * 1024)
                 .and_then(|t| {
                     t.lines().find_map(|l| {
                         l.trim()
@@ -2031,8 +2031,7 @@ pub fn snapshot() -> Snapshot {
                     })
                 })
         });
-    let keymap = std::fs::read_to_string("/etc/vconsole.conf")
-        .ok()
+    let keymap = crate::read_text_capped(Path::new("/etc/vconsole.conf"), 64 * 1024)
         .and_then(|t| {
             t.lines().find_map(|l| {
                 l.trim()
@@ -2049,7 +2048,7 @@ pub fn snapshot() -> Snapshot {
         let uevent = Path::new("/sys/class/drm")
             .join(&name)
             .join("device/uevent");
-        if let Ok(text) = std::fs::read_to_string(&uevent) {
+        if let Some(text) = crate::read_text_capped(&uevent, 4 * 1024) {
             if let Some(driver) = text.lines().find_map(|l| l.strip_prefix("DRIVER=")) {
                 let vendor = read_trim(
                     &Path::new("/sys/class/drm")
@@ -2178,7 +2177,7 @@ pub fn snapshot() -> Snapshot {
         (audio, radio, display, battery, time_locale)
     };
     let info = crate::sys_info();
-    let accounts = std::fs::read_to_string("/etc/passwd")
+    let accounts = crate::read_text_capped(Path::new("/etc/passwd"), 16 * 1024 * 1024)
         .map(|t| parse_passwd(&t))
         .unwrap_or_default();
     // USER is unset in some sessions; fall back to matching $HOME.
@@ -2194,25 +2193,25 @@ pub fn snapshot() -> Snapshot {
         })
         .or_else(|| {
             // Last resort: real uid from /proc/self/status -> passwd.
-            let status = std::fs::read_to_string("/proc/self/status").ok()?;
+            let status = crate::read_text_capped(Path::new("/proc/self/status"), 64 * 1024)?;
             let uid: u32 = status
                 .lines()
                 .find_map(|l| l.strip_prefix("Uid:"))
                 .and_then(|v| v.split_whitespace().next())
                 .and_then(|v| v.parse().ok())?;
-            let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+            let passwd = crate::read_text_capped(Path::new("/etc/passwd"), 16 * 1024 * 1024)?;
             passwd.lines().find_map(|line| {
                 let f: Vec<&str> = line.split(':').collect();
                 (f.len() >= 3 && f[2].parse::<u32>().ok() == Some(uid)).then(|| f[0].to_string())
             })
         })
         .unwrap_or_else(|| "unknown".into());
-    let (mut groups, is_admin) = std::fs::read_to_string("/etc/group")
+    let (mut groups, is_admin) = crate::read_text_capped(Path::new("/etc/group"), 16 * 1024 * 1024)
         .map(|t| parse_groups(&t, &current_user))
         .unwrap_or_default();
     // Primary group from passwd gid.
     if let Some(me) = accounts.iter().find(|a| a.name == current_user) {
-        if let Ok(text) = std::fs::read_to_string("/etc/group") {
+        if let Some(text) = crate::read_text_capped(Path::new("/etc/group"), 16 * 1024 * 1024) {
             for line in text.lines() {
                 let f: Vec<&str> = line.split(':').collect();
                 if f.len() >= 3 && f[2].parse::<u32>().ok() == Some(me.gid) {
@@ -2226,25 +2225,23 @@ pub fn snapshot() -> Snapshot {
     }
     Snapshot {
         platform,
-        os_name: std::fs::read_to_string("/etc/os-release")
-            .ok()
+        os_name: crate::read_text_capped(Path::new("/etc/os-release"), 64 * 1024)
             .and_then(|t| parse_os_release(&t))
             .unwrap_or_else(|| platform.to_string()),
         kernel: read_trim(Path::new("/proc/sys/kernel/osrelease")).unwrap_or_default(),
-        uptime_secs: std::fs::read_to_string("/proc/uptime")
+        uptime_secs: crate::read_text_capped(Path::new("/proc/uptime"), 64 * 1024)
             .map(|t| parse_uptime(&t))
             .unwrap_or(0),
         displays,
         monitors,
         backlight,
-        audio_cards: std::fs::read_to_string("/proc/asound/cards")
+        audio_cards: crate::read_text_capped(Path::new("/proc/asound/cards"), 4 * 1024 * 1024)
             .map(|t| parse_asound_cards(&t))
             .unwrap_or_default(),
         interfaces: crate::net_interfaces(),
-        gateway: std::fs::read_to_string("/proc/net/route")
-            .ok()
+        gateway: crate::read_text_capped(Path::new("/proc/net/route"), 4 * 1024 * 1024)
             .and_then(|t| parse_default_gateway(&t)),
-        dns: std::fs::read_to_string("/etc/resolv.conf")
+        dns: crate::read_text_capped(Path::new("/etc/resolv.conf"), 64 * 1024)
             .map(|t| parse_resolv(&t))
             .unwrap_or_default(),
         hostname: crate::hostname(),
@@ -2280,7 +2277,7 @@ pub fn snapshot() -> Snapshot {
         locale,
         keymap,
         gpu,
-        controllers: std::fs::read_to_string("/proc/bus/input/devices")
+        controllers: crate::read_text_capped(Path::new("/proc/bus/input/devices"), 4 * 1024 * 1024)
             .map(|t| parse_controllers(&t))
             .unwrap_or_default(),
         reboot_required: Path::new("/var/run/reboot-required").exists(),
@@ -5218,7 +5215,19 @@ pub fn set_default_app_mimes(mimes: &[&str], desktop_id: &str) -> std::io::Resul
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    // Present-but-unreadable/oversize must not fall back to
+    // empty and be overwritten, wiping every other default;
+    // only a missing mimeapps.list starts empty.
+    let Some(mut text) = crate::read_text_capped(&path, 1024 * 1024).or_else(|| {
+        std::fs::symlink_metadata(&path)
+            .is_err()
+            .then(String::new)
+    }) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "mimeapps.list unreadable or oversize; refusing to overwrite it",
+        ));
+    };
     for mime in mimes {
         text = mimeapps_set(&text, mime, Some(desktop_id));
     }
@@ -5229,7 +5238,19 @@ pub fn set_default_app_mimes(mimes: &[&str], desktop_id: &str) -> std::io::Resul
 /// browser https/text/html, not just the primary http key).
 pub fn reset_default_apps() -> std::io::Result<()> {
     let path = mimeapps_path();
-    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    // Present-but-unreadable/oversize must not fall back to
+    // empty and be overwritten, wiping every other default;
+    // only a missing mimeapps.list starts empty.
+    let Some(mut text) = crate::read_text_capped(&path, 1024 * 1024).or_else(|| {
+        std::fs::symlink_metadata(&path)
+            .is_err()
+            .then(String::new)
+    }) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "mimeapps.list unreadable or oversize; refusing to overwrite it",
+        ));
+    };
     for role in ["browser", "mail", "files"] {
         for mime in default_app_mimes(role) {
             text = mimeapps_set(&text, mime, None);
@@ -5679,7 +5700,12 @@ pub fn set_startup_enabled(file_name: &str, enabled: bool) -> std::io::Result<()
         ));
     }
     let path = autostart_dir().join(file_name);
-    let text = std::fs::read_to_string(&path)?;
+    let text = crate::read_text_capped(&path, 256 * 1024).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "autostart file is unreadable, not valid UTF-8, or too large",
+        )
+    })?;
     // No single [Desktop Entry] group: nothing can flip, so
     // refuse instead of writing the unchanged text back as a
     // success (proof27).
