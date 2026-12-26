@@ -53,7 +53,7 @@ pub const TRASH_SIZE_MAX_ENTRIES: usize = 100_000;
 // ---------------------------------------------------------------- dates
 
 fn is_leap(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    foundation::time::is_leap_year(year)
 }
 
 fn days_in_month(year: i64, month: i64) -> i64 {
