@@ -220,6 +220,12 @@ impl OffsetSource {
 /// -12:00..=+14:00. Truncating 3599s to 59 minutes would
 /// silently invent an offset nobody configured.
 pub fn parse_env_offset_secs(v: &str) -> Option<i32> {
+    // The longest canonical value is "-43200"; refuse
+    // anything longer before scanning or parsing it, so a
+    // hostile megabyte env value costs O(1) here.
+    if v.len() > 6 {
+        return None;
+    }
     let mag = v.strip_prefix('-').unwrap_or(v);
     if mag.is_empty()
         || !mag.bytes().all(|b| b.is_ascii_digit())
@@ -255,7 +261,13 @@ fn system_date_offset_min() -> Option<i32> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?;
+    let Some(mut stdout) = child.stdout.take() else {
+        // Never leak the child (zombie / still running) on
+        // an early return.
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     // Builder, not spawn: thread exhaustion must degrade to
     // UTC fallback, not panic the lock path.
@@ -583,6 +595,28 @@ mod auth5_tests {
         assert_eq!(
             OffsetSource::InvalidEnv.label(),
             "UTC fallback (CRABBY_TZ_OFFSET_SECS invalid)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod auth_depth_tests {
+    use super::*;
+
+    #[test]
+    fn auth_depth_env_offset_length_capped() {
+        // Canonical extremes still parse; anything longer
+        // than "-43200" is refused before scanning, however
+        // digit-shaped.
+        assert_eq!(parse_env_offset_secs("-43200"), Some(-720));
+        assert_eq!(parse_env_offset_secs("50400"), Some(840));
+        assert_eq!(parse_env_offset_secs("0"), Some(0));
+        assert_eq!(parse_env_offset_secs("-43260"), None);
+        assert_eq!(parse_env_offset_secs("050400"), None);
+        assert_eq!(parse_env_offset_secs(&"9".repeat(1_000_000)), None);
+        assert_eq!(
+            parse_env_offset_secs(&format!("-{}", "0".repeat(1_000_000))),
+            None
         );
     }
 }
