@@ -80,7 +80,9 @@ use crabby_image_viewer::{
     parse_orientation, scan_gallery, scan_gallery_capped, synthetic_photo, tiff_info,
     tiff_page_info, Rotation, ViewTransform,
 };
-use crabby_suite_ui::chrome::{self as suite, parse_render_size, DamagePresenter, PresentDecision};
+use crabby_suite_ui::chrome::{
+    self as suite, parse_render_size, theme_from_str, DamagePresenter, PresentDecision,
+};
 use crabby_suite_ui::{
     A11yKey, A11yKeyOutcome, AccentChoice, AppPalette, HitMeta, Hits, HoverFades, SuiteA11y, Text,
 };
@@ -4128,11 +4130,10 @@ fn parse_args() -> Args {
         demo: std::env::var("CRABBY_IMAGE_DEMO").is_ok(),
         locale: None,
         theme_explicit: std::env::var("CRABBY_IMAGE_THEME").is_ok(),
-        theme: match std::env::var("CRABBY_IMAGE_THEME").as_deref() {
-            Ok("light") => ThemeKind::Light,
-            Ok("dark") => ThemeKind::Dark,
-            _ => ThemeKind::Glass,
-        },
+        theme: std::env::var("CRABBY_IMAGE_THEME")
+            .ok()
+            .and_then(|v| theme_from_str(&v))
+            .unwrap_or(ThemeKind::Glass),
         render: std::env::var("CRABBY_IMAGE_RENDER").ok().map(PathBuf::from),
         view: std::env::var("CRABBY_IMAGE_VIEW").unwrap_or_else(|_| "viewer".into()),
         size: match std::env::var("CRABBY_IMAGE_RENDER_SIZE") {
