@@ -192,13 +192,32 @@ impl CredentialKind {
 /// OS authentication stack over a zeroizing, locked-memory path
 /// that this preview does not implement; see
 /// `docs/LOCK_SCREEN.md`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Deliberately not `Clone`: a cloned entry would survive
+/// `clear()` on the original, leaving stale credential state
+/// (kind + exact length) alive past the point the field was
+/// wiped. `Debug` is manual and redacted for the same reason —
+/// the exact length is credential metadata and must not reach
+/// logs or panic messages.
+#[derive(PartialEq, Eq)]
 pub struct CredentialEntry {
     // Private: direct assignment would bypass set_kind's
     // clearing and reinterpret a PIN entry as a password (or
     // leave a 128-char password length in a PIN entry).
     kind: CredentialKind,
     len: usize,
+}
+
+impl std::fmt::Debug for CredentialEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Kind is not secret; length is. Never render `len`,
+        // not even bucketed — empty and full entries must be
+        // indistinguishable in debug output.
+        f.debug_struct("CredentialEntry")
+            .field("kind", &self.kind)
+            .field("len", &"[redacted]")
+            .finish()
+    }
 }
 
 impl CredentialEntry {
@@ -534,6 +553,39 @@ mod tests {
         }
         assert!(e.is_submittable());
         assert!(!e.push('\n'), "control chars rejected");
+    }
+
+    #[test]
+    fn credential_entry_debug_redacts_secret_and_length() {
+        // Regression: derived Debug printed the exact entry
+        // length (`len: 18`), leaking credential metadata to
+        // any log/panic that formatted the entry.
+        let secret = "correcthorsebatter";
+        assert_eq!(secret.chars().count(), 18);
+        let mut e = CredentialEntry::new(CredentialKind::Password);
+        for c in secret.chars() {
+            assert!(e.push(c));
+        }
+        let dbg = format!("{e:?}");
+        assert!(dbg.contains("[redacted]"), "{dbg}");
+        assert!(!dbg.contains(secret), "{dbg}");
+        assert!(!dbg.contains("18"), "exact length leaked: {dbg}");
+        // Empty and non-empty entries of a kind are
+        // indistinguishable in debug output.
+        let empty = CredentialEntry::new(CredentialKind::Password);
+        assert_eq!(dbg, format!("{empty:?}"));
+        // Same for PINs, where length is even more sensitive.
+        let mut pin = CredentialEntry::new(CredentialKind::Pin);
+        for c in "90210".chars() {
+            assert!(pin.push(c));
+        }
+        let pin_dbg = format!("{pin:?}");
+        assert!(!pin_dbg.contains("90210"), "{pin_dbg}");
+        assert!(!pin_dbg.contains('5'), "PIN length leaked: {pin_dbg}");
+        assert_eq!(
+            pin_dbg,
+            format!("{:?}", CredentialEntry::new(CredentialKind::Pin))
+        );
     }
 
     #[test]
