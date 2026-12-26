@@ -12,9 +12,15 @@
 //! Env equivalents: CRABBY_CLIPBOARD_THEME / _RENDER / _STORE.
 //! CRABBY_CLIPBOARD_RENDER_SIZE=<w>x<h> sizes the headless
 //! render (strict: 640-5120 x 480-2880, junk exits 2; default
-//! 1280x820). Surfaces use the shared teal-glass app palette
-//! (`crabby_suite_ui::app_palette`) with a command-pill header
-//! (Capture / Watch / Insights + Light/Dark/Glass segmented).
+//! 1280x820). Unified Crabby look: navy title/status bands,
+//! small shared crab mark (18px, no tile), floating command
+//! pill (Capture / Watch / Insights / search), navy filter
+//! sidebar, opaque clipped entry/detail cards in every
+//! theme (Glass translucency on chrome only), coral accent
+//! family from the shared appearance settings
+//! (`CRABBY_CLIPBOARD_ACCENT` QA override). Region modules:
+//! `theme` (tokens), `chrome`, `command_bar`, `sidebar`,
+//! `content`, `dialogs` (Insights).
 //!
 //! Capture is on-demand (t("capture_now")) or poll-while-open
 //! ("Watch"); there is no background watcher service, so
@@ -36,13 +42,22 @@
 //! actions. Sensitive entries are named by their masked
 //! preview only. Not yet verified with a real screen reader.
 
-use crabby_suite_ui::chrome;
-use crabby_suite_ui::{app_pal, app_palette, A11yKey, A11yKeyOutcome, AppPalette, HitMeta, SuiteA11y};
+use crabby_suite_ui::chrome::{self as suite, Hits, Pal, Text};
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, HoverFades, SuiteA11y};
+
+mod chrome;
+mod command_bar;
+mod content;
+mod dialogs;
+mod sidebar;
+mod theme;
+
+use chrome::header_h;
+use theme::ClipboardDesign;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use chrome::{Hits, Text, CRAB};
 use crabby_clipboard::agent::{inventory_census_history, InventoryKind};
 use crabby_clipboard::exchange::{export_history, import_into, ExportFormat, MAX_IMPORT_BYTES};
 use crabby_clipboard::i18n::{self, t, tf, Locale};
@@ -51,8 +66,7 @@ use crabby_clipboard::model::{
 };
 use crabby_clipboard::transform::{apply as apply_transform, Transform};
 use crabby_clipboard::{
-    encode_png_argb, load_history_for_session, masked_preview, relative_time, save_history,
-    SessionLoad,
+    load_history_for_session, masked_preview, relative_time, save_history, SessionLoad,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
@@ -61,126 +75,156 @@ use ui::ThemeKind;
 
 const DEMO_NOW_UNIX: i64 = 1_797_372_330;
 
-/// Clipboard surfaces use the shared app palette
-/// (`crabby_suite_ui::palette`, `color.*`) plus the extras
-/// below. `Deref` keeps every shared-token call site
-/// (`cp.ink`, `cp.teal`, ...) reading through `base`; no
-/// palette values are forked locally. Semantic colours
-/// (danger/good/warn/focus) come from the a11y palette
-/// (`SuiteA11y::palette`) so high contrast owns them too.
-///
-/// The shared `app_pal` bridge (suite-ui) supplies the
-/// `Pal` for shared helpers; this wrapper keeps only the
-/// clipboard-only extras on top of `AppPalette`.
-#[derive(Clone, Copy)]
-struct ClipPalette {
-    base: AppPalette,
-    /// Ink on the dark teal-navy chrome/sidebar (white in
-    /// every theme; the sidebar token is dark in all three).
-    chrome_ink: Color,
-    /// Muted ink on the dark chrome/sidebar.
-    chrome_muted: Color,
-    /// Faintest text ink on content (captions, placeholders).
-    faint: Color,
-    /// Text-field fill on content/panel surfaces.
-    field: Color,
-    /// Opaque card fill for surfaces stacked over other
-    /// content (translucent card would bleed in Dark/Glass).
-    card_solid: Color,
-    /// Semantic colours from the a11y palette (HC-aware).
-    danger: Color,
-    /// Danger ink readable on the dark sidebar/chrome.
-    on_dark_danger: Color,
+/// Per-frame draw context: design tokens + shared palette,
+/// resolved once per frame (Paint/Text Editor/Terminal/
+/// Calculator/Clock pattern). Region modules draw from
+/// this, never from hard-coded colours. Accessors return
+/// the AAA palette token in high contrast (never tinted
+/// over) and the design token otherwise.
+pub(crate) struct DrawCtx {
+    pub design: ClipboardDesign,
+    pub pal: Pal,
+    pub w: f32,
+    pub h: f32,
+    pub high_contrast: bool,
 }
 
-impl std::ops::Deref for ClipPalette {
-    type Target = AppPalette;
-    fn deref(&self) -> &AppPalette {
-        &self.base
-    }
-}
-
-/// Resolve the clipboard palette once per draw. High
-/// contrast: `app_palette` has no HC variant, so when an HC
-/// theme is active every token derives from the a11y
-/// palette (`SuiteA11y::palette`, the AAA token set)
-/// instead — HC is preserved, never tinted over. Reduced
-/// transparency opaque-ifies the Glass tokens over the
-/// background, matching `SuiteA11y::palette`.
-fn clip_palette(a11y: &SuiteA11y, kind: ThemeKind) -> ClipPalette {
-    let pal = a11y.palette(kind);
-    let settings = a11y.settings();
-    if matches!(settings.contrast, ui::ContrastMode::Theme(_)) {
-        return ClipPalette {
-            base: AppPalette {
-                bg_top: pal.bg_top,
-                bg_bottom: pal.bg_bottom,
-                chrome: pal.chrome,
-                chrome_bottom: pal.chrome_bottom,
-                sidebar: pal.sidebar,
-                content: pal.paper,
-                card: pal.card,
-                ink: pal.ink,
-                muted: pal.muted,
-                line: pal.border,
-                accent: pal.accent,
-                accent_ink: pal.accent_ink,
-                on_accent: pal.on_accent,
-                teal: pal.info,
-                teal_soft: pal.accent_soft,
-                shadow: pal.shadow,
-            },
-            chrome_ink: pal.on_chrome,
-            chrome_muted: pal.on_chrome_muted,
-            faint: pal.faint,
-            field: pal.field,
-            card_solid: pal.card,
-            danger: pal.danger,
-            on_dark_danger: pal.danger,
-        };
-    }
-    let mut base = app_palette(kind);
-    if kind == ThemeKind::Glass && matches!(settings.reduced_transparency, ui::Preference::On) {
-        let bg = base.bg_bottom;
-        for c in [
-            &mut base.chrome,
-            &mut base.chrome_bottom,
-            &mut base.sidebar,
-            &mut base.content,
-            &mut base.card,
-            &mut base.line,
-            &mut base.teal_soft,
-        ] {
-            *c = c.blend_over(bg);
+impl DrawCtx {
+    fn accent_mark(&self) -> Color {
+        if self.high_contrast {
+            self.pal.accent
+        } else {
+            self.design.accent_mark
         }
     }
-    let (faint, field, card_solid) = match kind {
-        ThemeKind::Light => (Color::rgb(0x66, 0x72, 0x7d), Color::WHITE, Color::WHITE),
-        ThemeKind::Dark => (
-            Color::rgb(0x8f, 0xa9, 0xb8),
-            Color::WHITE.with_alpha(16),
-            Color::rgb(0x11, 0x2a, 0x38),
-        ),
-        ThemeKind::Glass => (
-            Color::rgb(0x9d, 0xb8, 0xc2),
-            Color::WHITE.with_alpha(22),
-            Color::rgb(0x0c, 0x2c, 0x3a).with_alpha(238),
-        ),
-    };
-    ClipPalette {
-        base,
-        chrome_ink: Color::WHITE,
-        chrome_muted: Color::rgb(0xb9, 0xd2, 0xd8),
-        faint,
-        field,
-        card_solid,
-        danger: pal.danger,
-        on_dark_danger: Color::rgb(0xf5, 0xa4, 0x9a),
+    fn accent_ink(&self) -> Color {
+        if self.high_contrast {
+            self.pal.accent_ink
+        } else {
+            self.design.accent_ink
+        }
+    }
+    fn accent_fill(&self) -> Color {
+        if self.high_contrast {
+            self.pal.accent
+        } else {
+            self.design.accent_fill
+        }
+    }
+    fn on_accent(&self) -> Color {
+        if self.high_contrast {
+            self.pal.on_accent
+        } else {
+            self.design.on_accent
+        }
+    }
+    fn teal_mark(&self) -> Color {
+        if self.high_contrast {
+            self.pal.info
+        } else {
+            self.design.teal
+        }
+    }
+    fn teal_soft(&self) -> Color {
+        if self.high_contrast {
+            self.pal.accent_soft
+        } else {
+            self.design.teal_soft
+        }
+    }
+    fn ink(&self) -> Color {
+        if self.high_contrast {
+            self.pal.ink
+        } else {
+            self.design.ink
+        }
+    }
+    fn muted(&self) -> Color {
+        if self.high_contrast {
+            self.pal.muted
+        } else {
+            self.design.muted
+        }
+    }
+    fn faint(&self) -> Color {
+        if self.high_contrast {
+            self.pal.faint
+        } else {
+            self.design.faint
+        }
+    }
+    fn border(&self) -> Color {
+        if self.high_contrast {
+            self.pal.border
+        } else {
+            self.design.border
+        }
+    }
+    fn chrome_ink(&self) -> Color {
+        if self.high_contrast {
+            self.pal.on_chrome
+        } else {
+            self.design.chrome_ink
+        }
+    }
+    fn chrome_muted(&self) -> Color {
+        if self.high_contrast {
+            self.pal.on_chrome_muted
+        } else {
+            self.design.chrome_muted
+        }
+    }
+    fn surface_sidebar(&self) -> Color {
+        if self.high_contrast {
+            self.pal.sidebar
+        } else {
+            self.design.surface_sidebar
+        }
+    }
+    fn surface_dialog(&self) -> Color {
+        if self.high_contrast {
+            self.pal.paper
+        } else {
+            self.design.surface_dialog
+        }
+    }
+    fn surface_card_opaque(&self) -> Color {
+        if self.high_contrast {
+            self.pal.card
+        } else {
+            self.design.surface_card_opaque
+        }
+    }
+    fn surface_field(&self) -> Color {
+        if self.high_contrast {
+            self.pal.field
+        } else {
+            self.design.surface_field
+        }
+    }
+    fn danger(&self) -> Color {
+        if self.high_contrast {
+            self.pal.danger
+        } else {
+            self.design.danger
+        }
+    }
+    fn danger_on_dark(&self) -> Color {
+        if self.high_contrast {
+            self.pal.danger
+        } else {
+            self.design.danger_on_dark
+        }
+    }
+    fn shadow(&self) -> Color {
+        if self.high_contrast {
+            self.pal.shadow
+        } else {
+            self.design.shadow
+        }
     }
 }
 
-/// Display/UI scale (1.0 = 100%) from the shared density
-/// settings (`CRABBY_UI_SCALE` in screenshot QA).
 fn ui_scale() -> f32 {
     crabby_suite_ui::current_density().ui()
 }
@@ -191,12 +235,6 @@ fn ui_scale() -> f32 {
 /// truncate, but the full rate would crowd out content.
 fn grown(base: f32, scale: f32, rate: f32) -> f32 {
     base * (1.0 + (scale - 1.0).max(0.0) * rate)
-}
-
-/// Header band height: density title height, floored so the
-/// command pills + subtitle fit at 100%.
-fn header_h() -> f32 {
-    chrome::title_h().max(56.0)
 }
 
 /// Strict `CRABBY_CLIPBOARD_RENDER_SIZE` parse: exactly
@@ -216,128 +254,6 @@ fn parse_render_size(v: &str) -> Option<(u32, u32)> {
     };
     let (w, h) = (parse(w)?, parse(h)?);
     ((640..=5120).contains(&w) && (480..=2880).contains(&h)).then_some((w, h))
-}
-
-/// Pill button on content surfaces: coral primary, teal
-/// hover wash, card resting, danger tint. Label fitted,
-/// never spilled (mirrors Image/Archive `pill_button`).
-#[derive(Clone, Copy, PartialEq)]
-enum Pill {
-    Primary,
-    Normal,
-    Danger,
-    Ghost,
-    Disabled,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn pill_button(
-    text: &Text,
-    p: &mut Painter,
-    cp: &ClipPalette,
-    rect: Rect,
-    label: &str,
-    style: Pill,
-    hover: bool,
-    size: f32,
-) {
-    let rad = (rect.height() / 2.0).min(14.0);
-    let enabled = style != Pill::Disabled;
-    match style {
-        Pill::Primary => {
-            p.rounded_rect(rect, rad, cp.accent);
-        }
-        Pill::Danger => {
-            p.rounded_rect(rect, rad, cp.danger.with_alpha(26));
-            p.border(rect, rad, 1.0, cp.danger.with_alpha(140));
-        }
-        Pill::Ghost => {
-            if hover {
-                p.rounded_rect(rect, rad, cp.teal_soft);
-                p.border(rect, rad, 1.0, cp.teal.with_alpha(150));
-            }
-        }
-        Pill::Normal | Pill::Disabled => {
-            if hover && enabled {
-                p.rounded_rect(rect, rad, cp.teal_soft);
-                p.border(rect, rad, 1.0, cp.teal.with_alpha(150));
-            } else {
-                p.rounded_rect(rect, rad, cp.card);
-                p.border(rect, rad, 1.0, cp.line);
-            }
-        }
-    }
-    let ink = match style {
-        Pill::Primary => cp.on_accent,
-        Pill::Danger => cp.danger,
-        Pill::Disabled => cp.faint,
-        _ => cp.ink,
-    };
-    let label = text.fit(label, size, (rect.width() - 16.0).max(0.0));
-    text.draw_center(
-        p,
-        &label,
-        rect.center().x,
-        rect.center().y + text.scaled(size) * 0.36,
-        size,
-        ink,
-        style == Pill::Primary,
-    );
-}
-
-/// Command-pill button on the dark teal-navy header (all
-/// themes): ghost white-alpha resting, coral when active,
-/// teal wash on hover (mirrors Image `chrome_button`).
-#[allow(clippy::too_many_arguments)]
-fn chrome_pill(
-    text: &Text,
-    p: &mut Painter,
-    cp: &ClipPalette,
-    rect: Rect,
-    label: &str,
-    active: bool,
-    hover: bool,
-    size: f32,
-) {
-    let rad = rect.height() / 2.0;
-    if active {
-        p.rounded_rect(rect, rad, cp.accent);
-    } else if hover {
-        p.rounded_rect(rect, rad, Color::WHITE.with_alpha(38));
-    } else {
-        p.rounded_rect(rect, rad, Color::WHITE.with_alpha(14));
-    }
-    if !active {
-        p.border(rect, rad, 1.0, Color::WHITE.with_alpha(36));
-    }
-    let ink = if active { cp.on_accent } else { cp.chrome_ink };
-    let label = text.fit(label, size, (rect.width() - 14.0).max(0.0));
-    text.draw_center(
-        p,
-        &label,
-        rect.center().x,
-        rect.center().y + text.scaled(size) * 0.36,
-        size,
-        ink,
-        active,
-    );
-}
-
-/// Resting card surface: glass frost in Glass, flat card
-/// fill + hairline otherwise.
-fn card_surface(p: &mut Painter, cp: &ClipPalette, r: Rect, glass: bool) {
-    if glass {
-        p.glass_panel(r, 12.0, cp.card, 7.0);
-    } else {
-        p.rounded_rect(r, 12.0, cp.card);
-    }
-    p.border(r, 12.0, 1.0, cp.line);
-}
-
-/// Section heading with a small teal bar (detail/insights).
-fn section_heading(text: &Text, p: &mut Painter, cp: &ClipPalette, label: &str, x: f32, y: f32) {
-    p.rounded_rect(Rect::new(x, y - 11.0, 3.0, 14.0), 1.5, cp.teal);
-    text.draw_bold(p, label, x + 10.0, y, 13.5, cp.ink);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -493,7 +409,9 @@ fn load_drop_summary(
 
 struct App {
     kind: ThemeKind,
+    accent: AccentChoice,
     hover: Point,
+    hover_fades: HoverFades,
     hits: Hits,
     /// Keyboard focus / semantics / high-contrast wiring over
     /// the shared hit registry (see `crabby_suite_ui::a11y`).
@@ -533,7 +451,9 @@ impl App {
     fn new(kind: ThemeKind, demo: bool, store_path: Option<PathBuf>) -> Self {
         let mut app = Self {
             kind,
+            accent: theme::load_accent(),
             hover: Point::new(-10.0, -10.0),
+            hover_fades: HoverFades::new(SuiteA11y::load().reduced_motion()),
             hits: Hits::default(),
             a11y: SuiteA11y::load(),
             a11y_shared: ui::A11yShared::new(),
@@ -670,6 +590,20 @@ impl App {
 
     fn now(&self) -> i64 {
         self.frozen_now.unwrap_or_else(crabby_clipboard::now_unix)
+    }
+
+    fn design(&self) -> ClipboardDesign {
+        let settings = self.a11y.settings();
+        ClipboardDesign::derive(
+            self.kind,
+            self.accent,
+            settings.reduced_transparency == ui::Preference::On,
+            settings.reduced_motion == ui::Preference::On,
+        )
+    }
+
+    fn high_contrast(&self) -> bool {
+        matches!(self.a11y.settings().contrast, ui::ContrastMode::Theme(_))
     }
 
     fn visible_refs(&self) -> Vec<&Entry> {
@@ -1051,9 +985,9 @@ impl App {
 
     fn activate(&mut self, id: &str) {
         if let Some(name) = id.strip_prefix("theme:") {
-            if let Some(k) = chrome::theme_from_str(name) {
+            if let Some(k) = suite::theme_from_str(name) {
                 self.kind = k;
-                self.status = format!("{} theme", chrome::theme_name(k));
+                self.status = format!("{} theme", suite::theme_name(k));
             }
             return;
         }
@@ -1355,538 +1289,68 @@ impl App {
 
 // ---------- drawing ----------
 
-fn kind_icon(p: &mut Painter, kind: EntryKind, c: Point, color: Color) {
-    let (x, y) = (c.x, c.y);
-    match kind {
-        EntryKind::Url => {
-            p.circle_border(c, 8.0, 2.0, color);
-            p.line(Point::new(x - 8.0, y), Point::new(x + 8.0, y), 1.6, color);
-            p.line(Point::new(x, y - 8.0), Point::new(x, y + 8.0), 1.6, color);
-        }
-        EntryKind::Email => {
-            p.border(Rect::new(x - 9.0, y - 6.0, 18.0, 12.0), 2.0, 2.0, color);
-            p.line(
-                Point::new(x - 9.0, y - 6.0),
-                Point::new(x, y + 1.0),
-                2.0,
-                color,
-            );
-            p.line(
-                Point::new(x + 9.0, y - 6.0),
-                Point::new(x, y + 1.0),
-                2.0,
-                color,
-            );
-        }
-        EntryKind::Path => {
-            p.polygon(
-                &[
-                    Point::new(x - 9.0, y - 5.0),
-                    Point::new(x - 3.0, y - 5.0),
-                    Point::new(x - 1.0, y - 2.0),
-                    Point::new(x + 9.0, y - 2.0),
-                    Point::new(x + 9.0, y + 7.0),
-                    Point::new(x - 9.0, y + 7.0),
-                ],
-                color,
-            );
-        }
-        EntryKind::Color => {
-            p.circle_border(c, 7.0, 2.4, color);
-            p.circle(c, 3.0, color);
-        }
-        EntryKind::Number => {
-            p.line(
-                Point::new(x - 3.0, y - 8.0),
-                Point::new(x - 5.0, y + 8.0),
-                2.2,
-                color,
-            );
-            p.line(
-                Point::new(x + 5.0, y - 8.0),
-                Point::new(x + 3.0, y + 8.0),
-                2.2,
-                color,
-            );
-            p.line(
-                Point::new(x - 8.0, y - 3.0),
-                Point::new(x + 8.0, y - 3.0),
-                2.2,
-                color,
-            );
-            p.line(
-                Point::new(x - 8.0, y + 3.0),
-                Point::new(x + 8.0, y + 3.0),
-                2.2,
-                color,
-            );
-        }
-        EntryKind::Code => {
-            p.line(
-                Point::new(x - 3.0, y - 7.0),
-                Point::new(x - 9.0, y),
-                2.4,
-                color,
-            );
-            p.line(
-                Point::new(x - 9.0, y),
-                Point::new(x - 3.0, y + 7.0),
-                2.4,
-                color,
-            );
-            p.line(
-                Point::new(x + 3.0, y - 7.0),
-                Point::new(x + 9.0, y),
-                2.4,
-                color,
-            );
-            p.line(
-                Point::new(x + 9.0, y),
-                Point::new(x + 3.0, y + 7.0),
-                2.4,
-                color,
-            );
-        }
-        EntryKind::Text => {
-            for i in 0..3 {
-                let ly = y - 6.0 + i as f32 * 6.0;
-                p.line(
-                    Point::new(x - 8.0, ly),
-                    Point::new(x + if i == 2 { 2.0 } else { 8.0 }, ly),
-                    2.2,
-                    color,
-                );
-            }
-        }
-    }
-}
-
-fn pin_icon(p: &mut Painter, c: Point, color: Color, filled: bool) {
-    if filled {
-        p.circle(c, 5.0, color);
-        p.line(
-            Point::new(c.x, c.y + 4.0),
-            Point::new(c.x, c.y + 10.0),
-            2.4,
-            color,
-        );
-    } else {
-        p.circle_border(c, 5.0, 2.0, color);
-        p.line(
-            Point::new(c.x, c.y + 4.0),
-            Point::new(c.x, c.y + 10.0),
-            2.0,
-            color,
-        );
-    }
-}
-
-/// Command-pill header geometry: one source for draw, hits
-/// and tests. Groups: Capture · Watch/Insights ·
-/// Light/Dark/Glass segmented (flush segments, English
-/// labels per Media/PDF/Image precedent; a11y names stay
-/// the existing "Light theme" radio names, one Tab stop
-/// via the roving Theme group). Pure in (w, scale) so
-/// geometry tests exercise the real layout at any scale;
-/// widths grow sub-linearly and cap so the pill row fits
-/// 1280 at 100/125/150% beside the title.
-fn toolbar_geometry(w: f32, scale: f32) -> (Vec<(Rect, &'static str)>, Vec<Rect>) {
-    // (hit id, width at 100%, group index)
-    let defs: [(&'static str, f32, usize); 6] = [
-        ("capture", 116.0, 0),
-        ("watch", 172.0, 1),
-        ("insights", 88.0, 1),
-        ("theme:light", 56.0, 2),
-        ("theme:dark", 56.0, 2),
-        ("theme:glass", 56.0, 2),
-    ];
-    let f = grown(1.0, scale, 0.6).min(1.15);
-    let pad = 3.0 * f;
-    let gap = 4.0 * f;
-    let group_gap = 8.0 * f;
-    let gap_after = |i: usize| -> f32 {
-        if i + 1 >= defs.len() {
-            0.0
-        } else if defs[i].2 != defs[i + 1].2 {
-            pad + group_gap + pad
-        } else if defs[i].2 == 2 {
-            0.0 // segments sit flush inside their track
-        } else {
-            gap
-        }
-    };
-    let total: f32 = pad
-        + defs
-            .iter()
-            .enumerate()
-            .map(|(i, d)| d.1 * f + gap_after(i))
-            .sum::<f32>()
-        + pad;
-    let bh = 36.0 * f;
-    let by = (header_h() - bh) / 2.0;
-    let mut x = w - total - 14.0 + pad;
-    let mut buttons = Vec::with_capacity(defs.len());
-    let mut groups: Vec<Rect> = Vec::new();
-    for (i, (id, bw, group)) in defs.into_iter().enumerate() {
-        let r = Rect::new(x, by, bw * f, bh);
-        if groups.len() == group {
-            groups.push(Rect::new(
-                r.x() - pad,
-                by - pad,
-                r.width() + pad * 2.0,
-                bh + pad * 2.0,
-            ));
-        } else {
-            let g = &mut groups[group];
-            *g = Rect::new(g.x(), g.y(), r.right() + pad - g.x(), g.height());
-        }
-        x += bw * f + gap_after(i);
-        buttons.push((r, id));
-    }
-    (buttons, groups)
-}
-
-/// Dark teal-navy header in every theme: gradient + teal
-/// hairline, small crab mark, title/subtitle, command-pill
-/// groups (last track is the theme segmented control).
-/// Registers capture/watch/insights/theme hits in Tab
-/// order; ids, roles and names are the pre-overhaul ones.
-fn draw_header(app: &mut App, text: &Text, p: &mut Painter, w: f32, cp: &ClipPalette) {
-    let band = Rect::new(0.0, 0.0, w, header_h());
-    p.rounded_rect_gradient(band, 0.0, cp.chrome, cp.chrome_bottom);
-    p.fill_rect(Rect::new(0.0, 0.0, w, 1.0), Color::WHITE.with_alpha(36));
-    p.fill_rect(
-        Rect::new(0.0, header_h() - 1.0, w, 1.0),
-        cp.teal.with_alpha(90),
-    );
-    chrome::crab_mark(p, Point::new(26.0, header_h() / 2.0), 9.5, CRAB);
-    let (buttons, groups) = toolbar_geometry(w, ui_scale());
-    for group in &groups {
-        let rad = group.height() / 2.0;
-        p.rounded_rect(*group, rad, Color::WHITE.with_alpha(9));
-        p.border(*group, rad, 1.0, Color::WHITE.with_alpha(26));
-    }
-    // Title/subtitle fitted to the space left of the pills;
-    // subtitle drops before it would crowd them at scale.
-    let title_x = 46.0;
-    let title_max = (buttons.first().map(|b| b.0.x()).unwrap_or(w) - title_x - 18.0).max(0.0);
-    let title_size = 16.0 / grown(1.0, ui_scale(), 0.5);
-    let title = text.fit("Crabby Clipboard", title_size, title_max);
-    let subtitle = text.fit(t("subtitle"), 11.5, title_max);
-    if subtitle.is_empty() || ui_scale() >= 1.5 {
-        text.draw_bold(
-            p,
-            &title,
-            title_x,
-            header_h() / 2.0 + text.scaled(title_size) * 0.36,
-            title_size,
-            cp.chrome_ink,
-        );
-    } else {
-        text.draw_bold(
-            p,
-            &title,
-            title_x,
-            header_h() / 2.0 - 3.0,
-            title_size,
-            cp.chrome_ink,
-        );
-        text.draw(
-            p,
-            &subtitle,
-            title_x,
-            header_h() / 2.0 + 14.0,
-            11.5,
-            cp.chrome_muted,
-        );
-    }
-    // Labels shrink sub-linearly past the geometry cap so
-    // they keep fitting at 150% (density text grows full).
-    let label_size = 13.0 / grown(1.0, ui_scale(), 0.35);
-    let seg_size = 12.5 / grown(1.0, ui_scale(), 0.5);
-    for (r, id) in buttons {
-        let hover = r.contains(app.hover);
-        match id {
-            "capture" => {
-                chrome_pill(text, p, cp, r, t("capture_now"), true, hover, label_size);
-                app.hits.push_semantic(
-                    r,
-                    "capture",
-                    HitMeta::button(t("capture_now")).access_key('c'),
-                );
-            }
-            "watch" => {
-                // Toggle pill: label left, switch right.
-                let rad = r.height() / 2.0;
-                p.rounded_rect(
-                    r,
-                    rad,
-                    Color::WHITE.with_alpha(if app.watch { 34 } else { 14 }),
-                );
-                p.border(r, rad, 1.0, Color::WHITE.with_alpha(36));
-                let label = text.fit(
-                    t("watch_clipboard"),
-                    label_size,
-                    (r.width() - 58.0).max(0.0),
-                );
-                text.draw(
-                    p,
-                    &label,
-                    r.x() + 14.0,
-                    r.center().y + text.scaled(label_size) * 0.36,
-                    label_size,
-                    cp.chrome_ink,
-                );
-                let sw = Rect::new(r.right() - 48.0, r.center().y - 11.0, 36.0, 22.0);
-                p.rounded_rect(
-                    sw,
-                    11.0,
-                    if app.watch {
-                        cp.teal
-                    } else {
-                        Color::WHITE.with_alpha(40)
-                    },
-                );
-                p.circle(
-                    Point::new(
-                        if app.watch {
-                            sw.right() - 11.0
-                        } else {
-                            sw.x() + 11.0
-                        },
-                        sw.center().y,
-                    ),
-                    8.0,
-                    Color::WHITE,
-                );
-                app.hits.push_semantic(
-                    r,
-                    "watch",
-                    HitMeta::button(t("watch_clipboard"))
-                        .role(ui::Role::ToggleButton)
-                        .checked(app.watch)
-                        .access_key('w'),
-                );
-            }
-            "insights" => {
-                chrome_pill(
-                    text,
-                    p,
-                    cp,
-                    r,
-                    t("insights"),
-                    app.insights,
-                    hover,
-                    label_size,
-                );
-                app.hits.push_semantic(
-                    r,
-                    "insights",
-                    HitMeta::button(t("history_insights"))
-                        .role(ui::Role::ToggleButton)
-                        .checked(app.insights)
-                        .access_key('i'),
-                );
-            }
-            _ => {
-                let (label, kind) = match id {
-                    "theme:light" => ("Light", ThemeKind::Light),
-                    "theme:dark" => ("Dark", ThemeKind::Dark),
-                    _ => ("Glass", ThemeKind::Glass),
-                };
-                let active = app.kind == kind;
-                chrome_pill(text, p, cp, r, label, active, hover, seg_size);
-                app.hits.push_semantic(
-                    r,
-                    id,
-                    HitMeta::button(format!("{label} theme"))
-                        .role(ui::Role::RadioButton)
-                        .selected(active)
-                        .checked(active)
-                        .group("Theme"),
-                );
-            }
-        }
-    }
-}
-
-/// Floating status pill over the background at the bottom:
-/// teal dot + status, shortcut/watch hint right, both
-/// fitted inside the pill (never spilling at 1280).
-fn draw_status_pill(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, cp: &ClipPalette) {
-    let right = if app.watch {
-        t("watching_status")
-    } else {
-        t("shortcuts_hint")
-    };
-    let size = 12.0;
-    let right_w = text.width(right, size);
-    let status_w = text.width(&app.status, size);
-    let pill_w = (status_w + right_w + 84.0).min(w - 32.0).max(320.0);
-    let pill_h = 30.0;
-    let pill = Rect::new((w - pill_w) / 2.0, h - pill_h - 6.0, pill_w, pill_h);
-    p.shadow(pill, pill_h / 2.0, Point::new(0.0, 3.0), 10.0, cp.shadow);
-    p.rounded_rect(pill, pill_h / 2.0, cp.chrome);
-    p.border(pill, pill_h / 2.0, 1.0, cp.teal.with_alpha(80));
-    p.circle(Point::new(pill.x() + 18.0, pill.center().y), 3.5, cp.teal);
-    let baseline = pill.center().y + text.scaled(size) * 0.36;
-    let right_fit = text.fit(right, size, pill_w * 0.38);
-    let right_w = text.width(&right_fit, size);
-    let left_fit = text.fit(&app.status, size, (pill_w - right_w - 76.0).max(0.0));
-    text.draw(p, &left_fit, pill.x() + 30.0, baseline, size, cp.chrome_ink);
-    text.draw_right(
-        p,
-        &right_fit,
-        pill.right() - 18.0,
-        baseline,
-        size,
-        cp.chrome_muted,
-        false,
-    );
-}
+// ---------- drawing ----------
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
-    // Palette resolved once per draw (AppPalette surfaces +
-    // a11y semantics/HC); the suite Pal is still resolved
-    // for the shared focus-ring helper.
-    let cp = clip_palette(&app.a11y, app.kind);
-    let pal = app_pal(&app.a11y, app.kind);
-    let glass = app.kind == ThemeKind::Glass;
+    // Accessibility settings (high contrast, reduced
+    // transparency/motion) resolve through the shared
+    // surface; design tokens + shared palette derive once.
+    let design = app.design();
+    let high_contrast = app.high_contrast();
+    let pal = design.pal(&app.a11y, high_contrast);
+    let ctx = DrawCtx {
+        design,
+        pal,
+        w,
+        h,
+        high_contrast,
+    };
     app.hits.clear();
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    // Background: deep teal-navy gradient + teal/coral glow
-    // under translucent Glass surfaces; flat paper/teal-navy
-    // otherwise (opaque panes cover most of it).
-    if glass {
-        p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, cp.bg_top, cp.bg_bottom);
-        p.circle(
-            Point::new(w * 0.86, h * 0.12),
-            190.0,
-            cp.teal.with_alpha(38),
-        );
-        p.circle(Point::new(w * 0.08, h * 0.92), 140.0, CRAB.with_alpha(24));
-        p.circle(
-            Point::new(w * 0.55, h * 0.98),
-            170.0,
-            cp.teal.with_alpha(20),
-        );
-    } else {
-        p.fill_rect(Rect::new(0.0, 0.0, w, h), cp.bg_bottom);
-    }
-    draw_header(app, text, &mut p, w, &cp);
-    let cy = header_h() + 14.0;
-    let ch = h - chrome::status_h() - cy - 10.0;
+    chrome::draw_background(&mut p, &ctx);
+    chrome::draw_title_bar(app, text, &mut p, &ctx);
+    // Content group capped and centred on wide displays so
+    // the three panes keep clipboard proportions instead of
+    // stretching to desktop width (Clock/Calculator pattern).
+    let group_w = (w - 32.0).min(1880.0).max(0.0);
+    let group_x = (w - group_w) / 2.0;
+    let pill = Rect::new(group_x, header_h() + 10.0, group_w, command_bar::COMMAND_H);
+    command_bar::draw_command_bar(app, text, &mut p, &ctx, pill);
+    // Theme radios register after the command pill: Tab
+    // order is capture/watch/insights/search/theme, as
+    // before the overhaul.
+    chrome::draw_theme_switcher(app, text, &mut p, &ctx);
+    let cy = pill.bottom() + 12.0;
+    let ch = h - suite::status_h() - cy - 12.0;
     let sidebar_w = grown(236.0, ui_scale(), 0.5);
-    draw_sidebar(app, text, &mut p, 16.0, cy, sidebar_w, ch, &cp, glass);
-    let main_x = 16.0 + sidebar_w + 14.0;
-    let main_w = w - main_x - 16.0;
-    // Search field: pill surface, teal focus ring.
-    let search = Rect::new(main_x, cy, main_w, 42.0);
-    p.rounded_rect(search, 21.0, cp.field);
-    p.border(
-        search,
-        21.0,
-        if app.focus == Focus::Search { 1.8 } else { 1.0 },
-        if app.focus == Focus::Search {
-            cp.teal
-        } else {
-            cp.line
-        },
-    );
-    p.circle_border(Point::new(main_x + 23.0, cy + 20.0), 7.0, 2.0, cp.faint);
-    p.line(
-        Point::new(main_x + 28.0, cy + 25.0),
-        Point::new(main_x + 33.0, cy + 30.0),
-        2.2,
-        cp.faint,
-    );
-    let shown = if app.query.is_empty() {
-        t("search_placeholder").to_string()
-    } else {
-        app.query.clone()
-    };
-    text.draw(
-        &mut p,
-        &text.fit(&shown, 13.5, main_w - 190.0),
-        main_x + 46.0,
-        cy + 21.0 + text.scaled(13.5) * 0.36,
-        13.5,
-        if app.query.is_empty() {
-            cp.faint
-        } else {
-            cp.ink
-        },
-    );
-    // Typed text is echoed into the accessible name only
-    // when it does not itself look like a secret: a search
-    // probe or manual paste of a token must not reach the
-    // semantics tree verbatim.
-    let search_label = if app.query.is_empty() {
-        t("search_history").to_string()
-    } else if looks_sensitive(&app.query) {
-        t("search_sensitive").to_string()
-    } else {
-        tf("search_query", &[("query", &app.query)])
-    };
-    app.hits.push_semantic(
-        search,
-        "search-field",
-        HitMeta::button(search_label)
-            .role(ui::Role::TextField)
-            .access_key('f')
-            .shortcut("Ctrl+F"),
-    );
-    if app.demo {
-        let label = t("demo_data");
-        let cw = text.width(label, 11.0) + 34.0;
-        let pill = Rect::new(main_x + main_w - cw - 10.0, cy + 9.0, cw, 24.0);
-        p.rounded_rect(pill, 12.0, cp.accent.with_alpha(30));
-        p.border(pill, 12.0, 1.0, cp.accent.with_alpha(120));
-        p.circle(
-            Point::new(pill.x() + 13.0, pill.center().y),
-            3.0,
-            cp.accent_ink,
-        );
-        text.draw(
-            &mut p,
-            label,
-            pill.x() + 22.0,
-            pill.center().y + text.scaled(11.0) * 0.36,
-            11.0,
-            cp.accent_ink,
-        );
-    }
-
-    let list_y = cy + 56.0;
-    let list_h = ch - 56.0;
+    sidebar::draw_sidebar(app, text, &mut p, group_x, cy, sidebar_w, ch, &ctx);
+    let main_x = group_x + sidebar_w + 14.0;
+    let main_w = group_x + group_w - main_x;
     // List grows sub-linearly on wide windows so the detail
     // pane does not become a vast empty sheet at 2560.
     let list_w = (main_w * 0.52)
         .min(520.0 + (main_w - 998.0).max(0.0) * 0.25)
         .min(820.0);
-    draw_list(
-        app, text, &mut p, main_x, list_y, list_w, list_h, &cp, glass,
-    );
-    draw_detail(
+    content::draw_list(app, text, &mut p, main_x, cy, list_w, ch, &ctx);
+    content::draw_detail(
         app,
         text,
         &mut p,
         main_x + list_w + 14.0,
-        list_y,
+        cy,
         main_w - list_w - 14.0,
-        list_h,
-        &cp,
-        glass,
+        ch,
+        &ctx,
     );
     if app.insights {
-        draw_insights(app, text, &mut p, w, cy, ch, &cp, glass);
+        dialogs::draw_insights(app, text, &mut p, group_x, group_w, cy, ch, &ctx);
     }
-    draw_status_pill(app, text, &mut p, w, h, &cp);
+    chrome::draw_status_bar(app, text, &mut p, &ctx);
     // One registry for pointer, keyboard and AT: sync this
     // frame's controls, then paint the focus ring on top.
     app.a11y.sync_hits(&app.hits);
-    app.a11y.draw_focus_ring(&mut p, &pal);
+    app.a11y.draw_focus_ring(&mut p, &ctx.pal);
     // Publish the audited snapshot for the AT-SPI bridge
     // (issue #9). Audit issues are a test concern; publishing
     // never blocks drawing.
@@ -1897,1173 +1361,6 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app.a11y_shared.set(node);
     }
 }
-
-#[allow(clippy::too_many_arguments)]
-fn draw_sidebar(
-    app: &mut App,
-    text: &Text,
-    p: &mut Painter,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    cp: &ClipPalette,
-    glass: bool,
-) {
-    // Dark teal-navy sidebar in every theme (glass frost in
-    // Glass); ink is chrome_ink throughout.
-    let panel = Rect::new(x, y, w, h);
-    if glass {
-        p.glass_panel(panel, 14.0, cp.sidebar, 7.0);
-    } else {
-        p.rounded_rect(panel, 14.0, cp.sidebar);
-    }
-    p.border(panel, 14.0, 1.0, cp.line);
-    let ink = cp.chrome_ink;
-    let muted = cp.chrome_muted;
-    // Watch honesty caption (the toggle lives in the header
-    // command pill now): no background watcher exists.
-    p.circle(
-        Point::new(x + 20.0, y + 24.0),
-        3.5,
-        if app.watch { cp.teal } else { muted },
-    );
-    text.draw(
-        p,
-        &text.fit(t("watch_hint"), 11.5, w - 48.0),
-        x + 30.0,
-        y + 28.0,
-        11.5,
-        muted,
-    );
-
-    let mut cy = y + 58.0;
-    text.draw_bold(p, t("filter"), x + 16.0, cy, 13.0, muted);
-    cy += 16.0;
-    let filters: [(String, Filter, usize); 9] = [
-        (
-            t("filter_all").into(),
-            Filter::All,
-            app.history.entries.len(),
-        ),
-        (
-            t("filter_pinned").into(),
-            Filter::Pinned,
-            app.history.pinned_count(),
-        ),
-        (
-            t("kind_url").into(),
-            Filter::Kind(EntryKind::Url),
-            app.history.count_kind(EntryKind::Url),
-        ),
-        (
-            t("kind_email").into(),
-            Filter::Kind(EntryKind::Email),
-            app.history.count_kind(EntryKind::Email),
-        ),
-        (
-            t("kind_path").into(),
-            Filter::Kind(EntryKind::Path),
-            app.history.count_kind(EntryKind::Path),
-        ),
-        (
-            t("kind_colour").into(),
-            Filter::Kind(EntryKind::Color),
-            app.history.count_kind(EntryKind::Color),
-        ),
-        (
-            t("kind_number").into(),
-            Filter::Kind(EntryKind::Number),
-            app.history.count_kind(EntryKind::Number),
-        ),
-        (
-            t("kind_code").into(),
-            Filter::Kind(EntryKind::Code),
-            app.history.count_kind(EntryKind::Code),
-        ),
-        (
-            t("kind_text").into(),
-            Filter::Kind(EntryKind::Text),
-            app.history.count_kind(EntryKind::Text),
-        ),
-    ];
-    // Rows shrink to fit the panel at display scale so the
-    // manual block never overlaps the anchored stats/clear
-    // block (fixed chrome above/below the filter list).
-    let row_h = grown(34.0, ui_scale(), 0.4).min(((h - 372.0) / 9.0).max(24.0));
-    for (label, filter, count) in filters {
-        let r = Rect::new(x + 12.0, cy, w - 24.0, row_h - 3.0);
-        let active = app.filter == filter;
-        if active {
-            p.rounded_rect(r, 9.0, cp.accent);
-        } else if r.contains(app.hover) {
-            p.rounded_rect(r, 9.0, Color::WHITE.with_alpha(24));
-        }
-        let baseline = r.center().y + text.scaled(13.5) * 0.36;
-        text.draw(
-            p,
-            &text.fit(&label, 13.5, w - 84.0),
-            x + 26.0,
-            baseline,
-            13.5,
-            if active { cp.on_accent } else { ink },
-        );
-        text.draw_right(
-            p,
-            &count.to_string(),
-            x + w - 26.0,
-            baseline,
-            12.5,
-            if active {
-                Color::WHITE.with_alpha(220)
-            } else {
-                muted
-            },
-            false,
-        );
-        let id = match filter {
-            Filter::All => "filter:all".to_string(),
-            Filter::Pinned => "filter:pinned".to_string(),
-            Filter::Kind(k) => format!("filter:{}", k.label()),
-        };
-        app.hits.push_semantic(
-            r,
-            id,
-            HitMeta::button(tf(
-                "filter_a11y",
-                &[
-                    ("label", &label),
-                    ("count", &count.to_string()),
-                    (
-                        "entries",
-                        t(if count == 1 {
-                            "entry_one"
-                        } else {
-                            "entry_many"
-                        }),
-                    ),
-                ],
-            ))
-            .role(ui::Role::ListItem)
-            .selected(active)
-            .group(t("filter")),
-        );
-        cy += row_h;
-    }
-
-    cy += 14.0;
-    text.draw_bold(p, t("add_manually"), x + 16.0, cy, 13.0, muted);
-    cy += 16.0;
-    let field = Rect::new(x + 16.0, cy, w - 32.0, 38.0);
-    p.rounded_rect(field, 19.0, Color::WHITE.with_alpha(20));
-    p.border(
-        field,
-        19.0,
-        if app.focus == Focus::Manual { 1.8 } else { 1.0 },
-        if app.focus == Focus::Manual {
-            cp.teal
-        } else {
-            Color::WHITE.with_alpha(55)
-        },
-    );
-    let shown = if app.manual_text.is_empty() {
-        t("manual_placeholder").to_string()
-    } else {
-        app.manual_text.clone()
-    };
-    text.draw(
-        p,
-        &text.fit(&shown, 13.0, w - 60.0),
-        x + 30.0,
-        field.center().y + text.scaled(13.0) * 0.36,
-        13.0,
-        if app.manual_text.is_empty() {
-            muted
-        } else {
-            ink
-        },
-    );
-    let manual_label = if app.manual_text.is_empty() {
-        t("add_manually").to_string()
-    } else if looks_sensitive(&app.manual_text) {
-        t("manual_sensitive").to_string()
-    } else {
-        tf("manual_query", &[("text", &app.manual_text)])
-    };
-    app.hits.push_semantic(
-        field,
-        "manual-field",
-        HitMeta::button(manual_label).role(ui::Role::TextField),
-    );
-    cy += 48.0;
-    let add = Rect::new(x + 16.0, cy, w - 32.0, 36.0);
-    chrome_pill(
-        text,
-        p,
-        cp,
-        add,
-        t("add_to_history"),
-        false,
-        add.contains(app.hover),
-        13.5,
-    );
-    app.hits
-        .push_semantic(add, "manual-add", HitMeta::button(t("add_to_history")));
-
-    // History stats + sensitive panic button. The sensitive
-    // count re-detects (sensitive_count) rather than trusting
-    // stored flags (stats.sensitive), so the count and the
-    // Clear button agree with what clear_sensitive removes.
-    let stats = app.history.stats();
-    let sensitive = app.history.sensitive_count();
-    let stats_line = tf(
-        "stats_line",
-        &[
-            ("total", &stats.total.to_string()),
-            ("pinned", &stats.pinned.to_string()),
-            ("sensitive", &sensitive.to_string()),
-        ],
-    );
-    text.draw(
-        p,
-        &text.fit(&stats_line, 11.5, w - 32.0),
-        x + 16.0,
-        y + h - 164.0,
-        11.5,
-        muted,
-    );
-    let clear_sensitive = Rect::new(x + 16.0, y + h - 156.0, w - 32.0, 36.0);
-    sidebar_danger_pill(
-        text,
-        p,
-        cp,
-        clear_sensitive,
-        t("clear_sensitive"),
-        sensitive > 0,
-        clear_sensitive.contains(app.hover),
-    );
-    app.hits.push_semantic(
-        clear_sensitive,
-        "clear-sensitive",
-        HitMeta::button(tf(
-            "clear_sensitive_a11y",
-            &[("count", &sensitive.to_string())],
-        ))
-        .disabled(sensitive == 0),
-    );
-    let clear = Rect::new(x + 16.0, y + h - 112.0, w - 32.0, 36.0);
-    sidebar_danger_pill(
-        text,
-        p,
-        cp,
-        clear,
-        t("clear_unpinned"),
-        true,
-        clear.contains(app.hover),
-    );
-    app.hits.push_semantic(
-        clear,
-        "clear-unpinned",
-        HitMeta::button(t("clear_unpinned_a11y")),
-    );
-    let lines = text.wrap(t("sidebar_note"), 11.5, w - 32.0, 4);
-    for (i, line) in lines.iter().enumerate() {
-        text.draw(
-            p,
-            line,
-            x + 16.0,
-            y + h - 52.0 + i as f32 * 16.0,
-            11.5,
-            muted,
-        );
-    }
-}
-
-/// Danger pill on the dark sidebar: danger tint + ink that
-/// stays readable on navy (the content danger token is
-/// tuned for paper in Light).
-fn sidebar_danger_pill(
-    text: &Text,
-    p: &mut Painter,
-    cp: &ClipPalette,
-    rect: Rect,
-    label: &str,
-    enabled: bool,
-    hover: bool,
-) {
-    let rad = rect.height() / 2.0;
-    let tint = cp.on_dark_danger;
-    p.rounded_rect(
-        rect,
-        rad,
-        tint.with_alpha(if hover && enabled { 52 } else { 30 }),
-    );
-    p.border(
-        rect,
-        rad,
-        1.0,
-        tint.with_alpha(if enabled { 150 } else { 70 }),
-    );
-    let label = text.fit(label, 13.5, (rect.width() - 16.0).max(0.0));
-    text.draw_center(
-        p,
-        &label,
-        rect.center().x,
-        rect.center().y + text.scaled(13.5) * 0.36,
-        13.5,
-        if enabled { tint } else { tint.with_alpha(120) },
-        false,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_list(
-    app: &mut App,
-    text: &Text,
-    p: &mut Painter,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    cp: &ClipPalette,
-    glass: bool,
-) {
-    // Cloned: rows register hits on `app` while iterating.
-    let visible = app.visible();
-    if visible.is_empty() {
-        let panel = Rect::new(x, y, w, h);
-        card_surface(p, cp, panel, glass);
-        // An empty result from a search/filter is not an
-        // empty history; say which one it is.
-        let message = if !app.query.trim().is_empty() || app.filter != Filter::All {
-            t("no_matches")
-        } else {
-            t("empty_history")
-        };
-        let lines = text.wrap(message, 14.0, w - 40.0, 5);
-        for (i, line) in lines.iter().enumerate() {
-            text.draw(
-                p,
-                line,
-                x + 20.0,
-                y + 40.0 + i as f32 * 21.0,
-                14.0,
-                cp.muted,
-            );
-        }
-        return;
-    }
-    let row_h = grown(72.0, ui_scale(), 0.35);
-    let now = app.now();
-    let mut cy = y;
-    for entry in visible.iter().skip(app.list_scroll) {
-        if cy + row_h > y + h {
-            break;
-        }
-        let r = Rect::new(x, cy, w, row_h - 8.0);
-        card_surface(p, cp, r, glass);
-        let selected = app.selected == Some(entry.id);
-        if selected {
-            p.rounded_rect(r, 12.0, cp.teal_soft);
-            p.border(r, 12.0, 1.8, cp.teal);
-            p.rounded_rect(
-                Rect::new(r.x() + 5.0, r.y() + 10.0, 3.0, r.height() - 20.0),
-                1.5,
-                cp.teal,
-            );
-        } else if r.contains(app.hover) {
-            p.rounded_rect(r, 12.0, cp.teal_soft);
-        }
-        // Kind icon in a tinted disc; colour entries show swatch.
-        let disc_c = Point::new(x + 34.0, cy + 32.0);
-        if entry.kind == EntryKind::Color && !entry_is_sensitive(entry) {
-            let color = parse_color(&entry.text).unwrap_or(0xff88_8888);
-            p.circle(disc_c, 17.0, Color::from_argb_u32(color));
-            p.circle_border(disc_c, 17.0, 1.0, cp.line);
-        } else {
-            p.circle(disc_c, 17.0, cp.teal_soft);
-            kind_icon(
-                p,
-                entry.kind,
-                disc_c,
-                if entry_is_sensitive(entry) {
-                    cp.danger
-                } else {
-                    cp.teal
-                },
-            );
-        }
-        let preview = text.fit(&safe_preview(&entry), 14.5, w - 204.0);
-        text.draw_bold(p, &preview, x + 64.0, cy + 30.0, 14.5, cp.ink);
-        let meta = format!(
-            "{} · {} · {}{}",
-            kind_label(entry.kind),
-            relative_time(now, entry.created_unix),
-            source_label(entry.source),
-            if entry_is_sensitive(entry) {
-                t("sensitive_suffix")
-            } else {
-                ""
-            }
-        );
-        text.draw(
-            p,
-            &meta,
-            x + 64.0,
-            cy + 52.0,
-            12.0,
-            if entry_is_sensitive(&entry) {
-                cp.danger
-            } else {
-                cp.muted
-            },
-        );
-        // Pin + copy buttons.
-        let pin_r = Rect::new(x + w - 126.0, cy + 14.0, 38.0, 36.0);
-        if pin_r.contains(app.hover) {
-            p.rounded_rect(pin_r, 18.0, cp.teal_soft);
-        }
-        pin_icon(
-            p,
-            Point::new(pin_r.x() + 19.0, pin_r.y() + 14.0),
-            if entry.pinned { CRAB } else { cp.faint },
-            entry.pinned,
-        );
-        let copy_r = Rect::new(x + w - 82.0, cy + 14.0, 72.0, 36.0);
-        pill_button(
-            text,
-            p,
-            cp,
-            copy_r,
-            t("copy"),
-            Pill::Ghost,
-            copy_r.contains(app.hover),
-            11.5,
-        );
-        // Accessible name uses the (masked for sensitive
-        // entries) preview only: the secret itself never
-        // reaches the semantics tree.
-        let mut entry_label = format!(
-            "{}, {}, {}, {}",
-            safe_preview(&entry),
-            kind_label(entry.kind),
-            relative_time(now, entry.created_unix),
-            source_label(entry.source)
-        );
-        if entry.pinned {
-            entry_label.push_str(t("pinned_suffix"));
-        }
-        if entry_is_sensitive(&entry) {
-            entry_label.push_str(t("sensitive_masked_suffix"));
-        }
-        app.hits.push_semantic(
-            r,
-            format!("entry:{}", entry.id),
-            HitMeta::button(entry_label)
-                .role(ui::Role::ListItem)
-                .selected(selected)
-                .group(t("entries_group")),
-        );
-        app.hits.push_semantic(
-            pin_r,
-            format!("act-pin:{}", entry.id),
-            HitMeta::button(tf(
-                if entry.pinned {
-                    "unpin_entry"
-                } else {
-                    "pin_entry"
-                },
-                &[("preview", &safe_preview(&entry))],
-            ))
-            .role(ui::Role::ToggleButton)
-            .checked(entry.pinned)
-            .shortcut("Ctrl+P"),
-        );
-        app.hits.push_semantic(
-            copy_r,
-            format!("act-copy:{}", entry.id),
-            HitMeta::button(tf("copy_entry", &[("preview", &safe_preview(&entry))])),
-        );
-        cy += row_h;
-    }
-    if visible.len() > app.list_scroll + ((h / row_h) as usize) {
-        text.draw_center(
-            p,
-            t("scroll_more"),
-            x + w / 2.0,
-            y + h - 6.0,
-            11.5,
-            cp.faint,
-            false,
-        );
-    }
-}
-
-fn parse_color(text: &str) -> Option<u32> {
-    let hex = text.trim().strip_prefix('#')?;
-    match hex.len() {
-        6 => u32::from_str_radix(hex, 16).ok().map(|v| 0xff00_0000 | v),
-        3 => {
-            let v = u32::from_str_radix(hex, 16).ok()?;
-            let (r, g, b) = ((v >> 8) & 0xf, (v >> 4) & 0xf, v & 0xf);
-            Some(0xff00_0000 | (r * 17) << 16 | (g * 17) << 8 | (b * 17))
-        }
-        8 => u32::from_str_radix(hex, 16).ok(),
-        _ => None,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_detail(
-    app: &mut App,
-    text: &Text,
-    p: &mut Painter,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    cp: &ClipPalette,
-    glass: bool,
-) {
-    let panel = Rect::new(x, y, w, h);
-    // Detail content surface (near-opaque in Glass so entry
-    // text stays readable over the glow).
-    // Flat fill even in Glass: content is near-opaque
-    // (alpha 228), so a blur pass would cost a full-pane
-    // frost for no visible gain.
-    let _ = glass;
-    p.rounded_rect(panel, 14.0, cp.content);
-    p.border(panel, 14.0, 1.0, cp.line);
-    let Some(entry) = app.selected.and_then(|id| app.history.get(id).cloned()) else {
-        text.draw(p, t("select_entry"), x + 20.0, y + 40.0, 14.0, cp.muted);
-        return;
-    };
-    section_heading(text, p, cp, kind_label(entry.kind), x + 18.0, y + 32.0);
-    let mut chip_x = x + 18.0 + text.width(kind_label(entry.kind), 13.5) + 26.0;
-    if entry.pinned {
-        {
-            let label = t("pinned_chip");
-            let cw = text.width(label, 11.5) + 18.0;
-            let chip = Rect::new(chip_x, y + 16.0, cw, 22.0);
-            p.rounded_rect(chip, 11.0, cp.teal_soft);
-            p.border(chip, 11.0, 1.0, cp.teal.with_alpha(120));
-            text.draw(p, label, chip_x + 9.0, y + 31.5, 11.5, cp.teal);
-            chip_x += cw + 8.0;
-        }
-    }
-    if entry_is_sensitive(&entry) {
-        let label = t("sensitive_chip");
-        let cw = text.width(label, 11.5) + 18.0;
-        p.rounded_rect(
-            Rect::new(chip_x, y + 16.0, cw, 22.0),
-            11.0,
-            cp.danger.with_alpha(30),
-        );
-        text.draw(p, label, chip_x + 9.0, y + 31.5, 11.5, cp.danger);
-    }
-    // Body.
-    let sensitive = entry_is_sensitive(&entry);
-    let revealed = !sensitive || app.revealed == Some(entry.id);
-    let body = if revealed {
-        display_safe(&entry.text)
-    } else {
-        tf("masked_body", &[("preview", &masked_preview(&entry.text))])
-    };
-    // Preview card fills the pane above the facts card.
-    let facts_pre = safe_detail_facts(&entry);
-    let fact_h_pre = 54.0 + (facts_pre.len() + 3) as f32 * 24.0;
-    let preview_bottom = y + h - 196.0 - fact_h_pre - 32.0;
-    if preview_bottom > y + 110.0 {
-        let preview_card = Rect::new(x + 18.0, y + 52.0, w - 36.0, preview_bottom - (y + 52.0));
-        p.rounded_rect(preview_card, 10.0, cp.card_solid);
-        p.border(preview_card, 10.0, 1.0, cp.line);
-    }
-    let mut cy = y + 84.0;
-    for para in body.split('\n') {
-        if para.is_empty() {
-            cy += 12.0;
-            continue;
-        }
-        for line in text.wrap(para, 14.5, w - 76.0, 3) {
-            if cy > y + h - 236.0 {
-                break;
-            }
-            text.draw(p, &line, x + 34.0, cy, 14.5, cp.ink);
-            cy += 21.0;
-        }
-        if cy > y + h - 236.0 {
-            text.draw(p, "…", x + 34.0, cy, 14.5, cp.muted);
-            break;
-        }
-    }
-    // Kind-specific facts card: fills the detail pane with
-    // useful, honest metadata instead of empty paper.
-    let facts = safe_detail_facts(&entry);
-    let fact_h = 54.0 + (facts.len() + 3) as f32 * 24.0;
-    let fact_y = (y + h - 196.0 - fact_h - 18.0).max(cy + 14.0);
-    let fact_card = Rect::new(x + 18.0, fact_y, w - 36.0, fact_h);
-    p.rounded_rect(fact_card, 10.0, cp.card_solid);
-    p.border(fact_card, 10.0, 1.0, cp.line);
-    if entry.kind == EntryKind::Color && !sensitive {
-        if let Some(c) = parse_color(&entry.text) {
-            p.rounded_rect(
-                Rect::new(fact_card.x() + 14.0, fact_y + 10.0, 26.0, 26.0),
-                7.0,
-                Color::from_argb_u32(c),
-            );
-            p.border(
-                Rect::new(fact_card.x() + 14.0, fact_y + 10.0, 26.0, 26.0),
-                7.0,
-                1.0,
-                cp.line,
-            );
-        }
-    }
-    text.draw_bold(
-        p,
-        t("details"),
-        fact_card.x() + 52.0,
-        fact_y + 27.0,
-        12.5,
-        cp.ink,
-    );
-    for (i, (label, value)) in facts.iter().enumerate() {
-        let ry = fact_y + 52.0 + i as f32 * 24.0;
-        text.draw(p, label, fact_card.x() + 16.0, ry, 12.5, cp.faint);
-        let shown = text.fit(value, 12.5, fact_card.width() - 150.0);
-        text.draw_right(
-            p,
-            &shown,
-            fact_card.right() - 16.0,
-            ry,
-            12.5,
-            cp.muted,
-            false,
-        );
-    }
-    // Metadata, inside the same card (it used to spill below
-    // the card border and read as a layout bug).
-    let meta_y = fact_y + 52.0 + facts.len() as f32 * 24.0 + 12.0;
-    p.fill_rect(
-        Rect::new(
-            fact_card.x() + 14.0,
-            meta_y - 18.0,
-            fact_card.width() - 28.0,
-            1.0,
-        ),
-        cp.line,
-    );
-    let rows = [
-        (
-            t("captured"),
-            format!(
-                "{} ({})",
-                relative_time(app.now(), entry.created_unix),
-                source_label(entry.source)
-            ),
-        ),
-        (
-            t("size"),
-            tf(
-                "size_value",
-                &[
-                    ("chars", &entry.char_count().to_string()),
-                    ("lines", &entry.line_count().to_string()),
-                ],
-            ),
-        ),
-        (
-            t("copied_from_here"),
-            tf("times_value", &[("count", &entry.copy_count.to_string())]),
-        ),
-    ];
-    for (i, (label, value)) in rows.iter().enumerate() {
-        let ry = meta_y + i as f32 * 24.0;
-        text.draw(p, label, fact_card.x() + 16.0, ry, 12.5, cp.faint);
-        text.draw_right(
-            p,
-            value,
-            fact_card.right() - 16.0,
-            ry,
-            12.5,
-            cp.muted,
-            false,
-        );
-    }
-    // Transform preview: see the result (or the refusal)
-    // before applying; Apply still adds a new entry.
-    {
-        let strip = Rect::new(x + 18.0, y + h - 206.0, w - 36.0, 86.0);
-        p.rounded_rect(strip, 10.0, cp.card_solid);
-        p.border(strip, 10.0, 1.0, cp.line);
-        let tlabel = Transform::ALL[app.transform_index].label();
-        text.draw_bold(
-            p,
-            &tf("preview_transform", &[("label", tlabel)]),
-            strip.x() + 14.0,
-            strip.y() + 22.0,
-            12.0,
-            cp.muted,
-        );
-        let (body, color) = match app.transform_preview() {
-            Some(Ok(result)) if result == entry.text => {
-                (t("transform_no_change").to_string(), cp.muted)
-            }
-            Some(Ok(result)) => (display_safe(&result), cp.ink),
-            Some(Err(e)) => (tf("transform_refused", &[("error", &e)]), cp.danger),
-            None => (String::new(), cp.muted),
-        };
-        let mut ly = strip.y() + 44.0;
-        for para in body.split('\n').take(2) {
-            for line in text.wrap(para, 13.0, strip.width() - 28.0, 2) {
-                if ly > strip.bottom() - 8.0 {
-                    break;
-                }
-                text.draw(
-                    p,
-                    &text.fit(&line, 13.0, strip.width() - 28.0),
-                    strip.x() + 14.0,
-                    ly,
-                    13.0,
-                    color,
-                );
-                ly += 18.0;
-            }
-        }
-    }
-    // Transform row: cycle the engine transform, apply as a
-    // new entry (original kept; sensitive entries refused).
-    {
-        let ty = y + h - 112.0;
-        let row_h = crabby_suite_ui::density_metrics()
-            .control_h
-            .clamp(30.0, 36.0);
-        text.draw(
-            p,
-            t("transform"),
-            x + 20.0,
-            ty + row_h / 2.0 + 4.5,
-            12.5,
-            cp.muted,
-        );
-        let prev_r = Rect::new(x + 104.0, ty, 38.0, row_h);
-        let label_r = Rect::new(x + 148.0, ty, w - 148.0 - 196.0, row_h);
-        let next_r = Rect::new(label_r.right() + 6.0, ty, 38.0, row_h);
-        let apply_r = Rect::new(x + w - 142.0, ty, 122.0, row_h);
-        for (r, label, id, name) in [
-            (
-                prev_r,
-                "<",
-                "transform-prev",
-                t("prev_transform").to_string(),
-            ),
-            (
-                next_r,
-                ">",
-                "transform-next",
-                tf(
-                    "next_transform",
-                    &[("label", Transform::ALL[app.transform_index].label())],
-                ),
-            ),
-        ] {
-            p.rounded_rect(r, 9.0, cp.field);
-            p.border(r, 9.0, 1.0, cp.line);
-            text.draw_center(
-                p,
-                label,
-                r.center().x,
-                ty + row_h / 2.0 + 5.0,
-                15.0,
-                cp.ink,
-                true,
-            );
-            let mut meta = HitMeta::button(name);
-            if id == "transform-next" {
-                meta = meta.shortcut("Ctrl+T");
-            }
-            app.hits.push_semantic(r, id, meta);
-        }
-        p.rounded_rect(label_r, 9.0, cp.field);
-        p.border(label_r, 9.0, 1.0, cp.line);
-        let tlabel = Transform::ALL[app.transform_index].label();
-        app.hits.push_semantic(
-            label_r,
-            "transform-cycle",
-            HitMeta::button(tf("transform_cycle", &[("label", tlabel)])),
-        );
-        text.draw(
-            p,
-            &text.fit(tlabel, 13.0, label_r.width() - 20.0),
-            label_r.x() + 12.0,
-            ty + row_h / 2.0 + 4.5,
-            13.0,
-            cp.ink,
-        );
-        let can = !entry_is_sensitive(&entry);
-        pill_button(
-            text,
-            p,
-            cp,
-            apply_r,
-            if can {
-                t("apply_as_new")
-            } else {
-                t("sensitive_no")
-            },
-            if can { Pill::Primary } else { Pill::Disabled },
-            apply_r.contains(app.hover),
-            12.5,
-        );
-        app.hits.push_semantic(
-            apply_r,
-            "transform-apply",
-            HitMeta::button(tf(
-                "apply_a11y",
-                &[
-                    ("label", tlabel),
-                    (
-                        "suffix",
-                        if can {
-                            ""
-                        } else {
-                            t("apply_unavailable_suffix")
-                        },
-                    ),
-                ],
-            ))
-            .disabled(!can)
-            .shortcut("Ctrl+U"),
-        );
-    }
-    // Actions.
-    let by = y + h - 58.0;
-    let bw = (w - 40.0 - 24.0) / 4.0;
-    let actions: [(&str, String, Pill); 4] = [
-        (
-            t("copy"),
-            format!("act-copy-detail:{}", entry.id),
-            Pill::Primary,
-        ),
-        (
-            if entry.pinned { t("unpin") } else { t("pin") },
-            format!("act-pin-detail:{}", entry.id),
-            Pill::Normal,
-        ),
-        (
-            if entry_is_sensitive(&entry) {
-                if revealed {
-                    t("hide")
-                } else {
-                    t("reveal")
-                }
-            } else {
-                t("reveal")
-            },
-            format!("act-reveal-detail:{}", entry.id),
-            if entry_is_sensitive(&entry) {
-                Pill::Normal
-            } else {
-                Pill::Disabled
-            },
-        ),
-        (
-            t("delete"),
-            format!("act-delete-detail:{}", entry.id),
-            Pill::Danger,
-        ),
-    ];
-    for (i, (label, id, style)) in actions.iter().enumerate() {
-        let r = Rect::new(x + 20.0 + i as f32 * (bw + 8.0), by, bw, 40.0);
-        pill_button(text, p, cp, r, label, *style, r.contains(app.hover), 13.5);
-        // Distinct ids from the list-row pin/copy buttons so
-        // focus/AT lookup is unambiguous; disabled actions are
-        // registered (announced) but skipped by traversal.
-        let name = match i {
-            0 => tf("copy_selected", &[("preview", &safe_preview(&entry))]),
-            1 => tf(
-                if entry.pinned {
-                    "unpin_selected"
-                } else {
-                    "pin_selected"
-                },
-                &[("preview", &safe_preview(&entry))],
-            ),
-            2 if sensitive => t(if revealed {
-                "hide_sensitive"
-            } else {
-                "reveal_sensitive"
-            })
-            .to_string(),
-            2 => t("reveal_only").to_string(),
-            _ => tf("delete_selected", &[("preview", &safe_preview(&entry))]),
-        };
-        let mut meta = HitMeta::button(name).disabled(*style == Pill::Disabled);
-        if i == 1 {
-            meta = meta
-                .role(ui::Role::ToggleButton)
-                .checked(entry.pinned)
-                .shortcut("Ctrl+P");
-        }
-        if i == 2 && sensitive {
-            meta = meta.role(ui::Role::ToggleButton).checked(revealed);
-        }
-        app.hits.push_semantic(r, id.clone(), meta);
-    }
-}
-
-fn draw_insights(
-    app: &mut App,
-    text: &Text,
-    p: &mut Painter,
-    w: f32,
-    cy: f32,
-    ch: f32,
-    cp: &ClipPalette,
-    glass: bool,
-) {
-    // Opaque overlay over the list/detail right side.
-    let pw = 540.0f32.min(w - 300.0);
-    let r = Rect::new(w - 16.0 - pw, cy + 56.0, pw, ch - 56.0);
-    p.shadow(r, 14.0, Point::new(0.0, 5.0), 14.0, cp.shadow);
-    let _ = glass;
-    p.rounded_rect(r, 14.0, cp.content);
-    p.border(r, 14.0, 1.2, cp.line);
-    // Background hit first; overlay buttons pushed later win
-    // (Hits::hit is topmost-last), clicks never fall through.
-    app.hits.push_semantic(
-        r,
-        "insights-bg",
-        HitMeta::button(t("insights_panel"))
-            .role(ui::Role::Dialog)
-            .disabled(true),
-    );
-    text.draw_bold(
-        p,
-        t("history_insights"),
-        r.x() + 20.0,
-        r.y() + 32.0,
-        17.0,
-        cp.ink,
-    );
-    let close = Rect::new(r.right() - 92.0, r.y() + 14.0, 74.0, 32.0);
-    pill_button(
-        text,
-        p,
-        cp,
-        close,
-        t("close"),
-        Pill::Normal,
-        close.contains(app.hover),
-        12.5,
-    );
-    app.hits.push_semantic(
-        close,
-        "insights-close",
-        HitMeta::button(t("close_insights")),
-    );
-    let stats = app.history.stats();
-    let x = r.x() + 20.0;
-    let inner = pw - 40.0;
-    let mut y = r.y() + 58.0;
-    text.draw(
-        p,
-        &tf(
-            "insights_stats",
-            &[
-                ("total", &stats.total.to_string()),
-                ("pinned", &stats.pinned.to_string()),
-                ("sensitive", &app.history.sensitive_count().to_string()),
-                ("copies", &stats.total_copies.to_string()),
-            ],
-        ),
-        x,
-        y,
-        12.5,
-        cp.muted,
-    );
-    y += 22.0;
-    let storage = match &app.store_path {
-        Some(path) => tf(
-            "store_line",
-            &[
-                ("path", &path.display().to_string()),
-                ("used", &(stats.unpinned_bytes / 1024).to_string()),
-                ("budget", &(stats.byte_budget / 1024).to_string()),
-            ],
-        ),
-        None if app.demo => t("demo_nothing_stored").to_string(),
-        None => tf(
-            "memory_only",
-            &[
-                ("used", &(stats.unpinned_bytes / 1024).to_string()),
-                ("budget", &(stats.byte_budget / 1024).to_string()),
-            ],
-        ),
-    };
-    text.draw(p, &text.fit(&storage, 12.0, inner), x, y, 12.0, cp.muted);
-    y += 30.0;
-    section_heading(text, p, cp, t("by_kind"), x, y);
-    y += 14.0;
-    let max_kind = EntryKind::ALL
-        .iter()
-        .map(|k| app.history.count_kind(*k))
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    for kind in EntryKind::ALL {
-        let count = app.history.count_kind(kind);
-        if count == 0 {
-            continue;
-        }
-        text.draw(p, kind_label(kind), x, y + 15.0, 12.5, cp.muted);
-        let bar = Rect::new(x + 86.0, y + 4.0, inner - 130.0, 12.0);
-        p.rounded_rect(bar, 6.0, cp.teal_soft);
-        p.rounded_rect(
-            Rect::new(
-                bar.x(),
-                bar.y(),
-                (bar.width() * count as f32 / max_kind as f32).max(12.0),
-                12.0,
-            ),
-            6.0,
-            cp.teal,
-        );
-        text.draw_right(
-            p,
-            &count.to_string(),
-            x + inner,
-            y + 15.0,
-            12.5,
-            cp.ink,
-            true,
-        );
-        y += 24.0;
-    }
-    y += 10.0;
-    section_heading(text, p, cp, t("most_copied"), x, y);
-    y += 14.0;
-    let most: Vec<Entry> = app.history.most_copied(4).into_iter().cloned().collect();
-    if most.iter().all(|e| e.copy_count == 0) {
-        text.draw(p, t("nothing_copied"), x, y + 16.0, 12.5, cp.muted);
-        y += 30.0;
-    } else {
-        for entry in &most {
-            let row = Rect::new(x, y, inner, 46.0);
-            p.rounded_rect(
-                row,
-                9.0,
-                if row.contains(app.hover) {
-                    cp.teal_soft
-                } else {
-                    cp.card_solid
-                },
-            );
-            p.border(row, 9.0, 1.0, cp.line);
-            text.draw_bold(
-                p,
-                &text.fit(&safe_preview(&entry), 13.0, inner - 120.0),
-                x + 12.0,
-                y + 20.0,
-                13.0,
-                cp.ink,
-            );
-            text.draw(
-                p,
-                &format!(
-                    "{} · {}",
-                    kind_label(entry.kind),
-                    relative_time(app.now(), entry.created_unix)
-                ),
-                x + 12.0,
-                y + 38.0,
-                11.5,
-                cp.muted,
-            );
-            text.draw_right(
-                p,
-                &format!("{}x", entry.copy_count),
-                x + inner - 12.0,
-                y + 28.0,
-                14.0,
-                CRAB,
-                true,
-            );
-            app.hits.push_semantic(
-                row,
-                format!("insights-entry:{}", entry.id),
-                HitMeta::button(tf(
-                    "copied_a11y",
-                    &[
-                        ("preview", &safe_preview(&entry)),
-                        ("kind", kind_label(entry.kind)),
-                        ("count", &entry.copy_count.to_string()),
-                        (
-                            "times",
-                            t(if entry.copy_count == 1 {
-                                "time_one"
-                            } else {
-                                "time_many"
-                            }),
-                        ),
-                    ],
-                ))
-                .role(ui::Role::ListItem)
-                .selected(app.selected == Some(entry.id))
-                .group(t("most_copied")),
-            );
-            y += 50.0;
-        }
-    }
-    y += 8.0;
-    section_heading(text, p, cp, t("retention"), x, y);
-    y += 14.0;
-    for line in text.wrap(t("retention_text"), 12.5, inner, 3) {
-        text.draw(p, &line, x, y + 16.0, 12.5, cp.muted);
-        y += 18.0;
-    }
-    let btn_y = (y + 12.0).min(r.bottom() - 54.0);
-    let half = (inner - 10.0) / 2.0;
-    let prune = Rect::new(x, btn_y, half, 38.0);
-    pill_button(
-        text,
-        p,
-        cp,
-        prune,
-        t("prune_expired"),
-        Pill::Normal,
-        prune.contains(app.hover),
-        13.5,
-    );
-    app.hits
-        .push_semantic(prune, "prune-now", HitMeta::button(t("prune_a11y")));
-    let clear_all = Rect::new(x + half + 10.0, btn_y, half, 38.0);
-    pill_button(
-        text,
-        p,
-        cp,
-        clear_all,
-        if app.clear_all_armed {
-            t("confirm_clear_all")
-        } else {
-            t("clear_all_history")
-        },
-        Pill::Danger,
-        clear_all.contains(app.hover),
-        13.5,
-    );
-    app.hits.push_semantic(
-        clear_all,
-        "clear-all",
-        HitMeta::button(if app.clear_all_armed {
-            t("confirm_clear_a11y")
-        } else {
-            t("clear_all_a11y")
-        }),
-    );
-}
-
-// ---------- args + main ----------
 
 struct Args {
     theme: Option<ThemeKind>,
@@ -3110,7 +1407,7 @@ fn parse_args() -> Result<Args, String> {
             "--theme" => {
                 let v = value(&mut it, "--theme")?;
                 a.theme = Some(
-                    chrome::theme_from_str(&v)
+                    suite::theme_from_str(&v)
                         .ok_or_else(|| format!("unknown theme {v:?} (light|dark|glass)"))?,
                 );
             }
@@ -3514,7 +1811,7 @@ fn main() {
         .or_else(|| {
             std::env::var("CRABBY_CLIPBOARD_THEME")
                 .ok()
-                .and_then(|v| chrome::theme_from_str(&v))
+                .and_then(|v| suite::theme_from_str(&v))
         })
         .unwrap_or(ThemeKind::Light);
     let render = args
@@ -3573,7 +1870,7 @@ fn main() {
             }
         }
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
-        let png = encode_png_argb(fb.pixels(), w, h);
+        let png = crabby_suite_ui::encode_png_argb(fb.pixels(), w, h);
         if let Some(parent) = PathBuf::from(&path).parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(parent);
@@ -3861,81 +2158,73 @@ mod gui_wiring_tests {
     }
 
     #[test]
-    fn toolbar_geometry_fits_1280_at_scale() {
+    fn command_geometry_fits_1280_at_scale() {
         for scale in [1.0, 1.25, 1.5] {
-            let (buttons, groups) = toolbar_geometry(1280.0, scale);
-            assert_eq!(buttons.len(), 6);
-            assert_eq!(groups.len(), 3);
-            // Title zone stays clear; pill row ends inside.
+            let pill = Rect::new(16.0, header_h() + 10.0, 1248.0, command_bar::COMMAND_H);
+            let buttons = command_bar::command_geometry(pill, scale);
+            assert_eq!(buttons.len(), 3);
+            // Buttons inside the pill, search space remains.
+            assert!(buttons[0].0.x() >= pill.x());
             assert!(
-                buttons[0].0.x() > 380.0,
-                "scale {scale}: {:?}",
-                buttons[0].0
+                buttons[2].0.right() < pill.right() - 300.0,
+                "scale {scale}: search room {:?}",
+                buttons[2].0
             );
-            assert!(buttons[5].0.right() <= 1280.0 - 14.0);
-            // No overlaps, left-to-right order preserved.
             for pair in buttons.windows(2) {
                 assert!(pair[0].0.right() <= pair[1].0.x() + 0.01);
             }
-            // Segmented segments sit flush in one track.
-            assert!((buttons[3].0.right() - buttons[4].0.x()).abs() < 0.01);
-            assert!((buttons[4].0.right() - buttons[5].0.x()).abs() < 0.01);
             let ids: Vec<&str> = buttons.iter().map(|b| b.1).collect();
-            assert_eq!(
-                ids,
-                [
-                    "capture",
-                    "watch",
-                    "insights",
-                    "theme:light",
-                    "theme:dark",
-                    "theme:glass"
-                ]
-            );
+            assert_eq!(ids, ["capture", "watch", "insights"]);
         }
     }
 
     #[test]
     fn header_hits_registered_first_in_tab_order() {
+        // Tab order preserved from the pre-overhaul header:
+        // command pill (capture/watch/insights/search), then
+        // the theme radios on the title band.
         let app = drawn_app();
         let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
         assert_eq!(
-            &ids[..6],
+            &ids[..7],
             [
                 "capture",
                 "watch",
                 "insights",
+                "search-field",
                 "theme:light",
                 "theme:dark",
                 "theme:glass"
             ]
         );
-        for (rect, id, _meta) in app.hits.entries().take(6) {
+        for (rect, id, _meta) in app.hits.entries().skip(4).take(3) {
             assert!(rect.bottom() <= header_h(), "{id} below header: {rect:?}");
         }
     }
 
     #[test]
-    fn clip_palette_text_contrast() {
+    fn design_text_contrast() {
         fn ratio(a: Color, b: Color) -> f32 {
             let (la, lb) = (a.relative_luminance(), b.relative_luminance());
             let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
             (hi + 0.05) / (lo + 0.05)
         }
-        let a11y = SuiteA11y::load();
         for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
-            let cp = clip_palette(&a11y, kind);
-            let content = cp.content.blend_over(cp.bg_bottom);
-            let card = cp.card_solid.blend_over(content);
-            let chrome = cp.chrome.blend_over(cp.bg_bottom);
-            let sidebar = cp.sidebar.blend_over(cp.bg_bottom);
-            assert!(ratio(cp.ink, content) >= 4.5, "{kind:?} ink/content");
-            assert!(ratio(cp.ink, card) >= 4.5, "{kind:?} ink/card");
-            assert!(ratio(cp.muted, content) >= 4.5, "{kind:?} muted/content");
-            assert!(ratio(cp.chrome_ink, chrome) >= 4.5, "{kind:?} chrome ink");
-            assert!(ratio(cp.chrome_ink, sidebar) >= 4.5, "{kind:?} sidebar ink");
-            assert!(ratio(cp.on_accent, cp.accent) >= 4.5, "{kind:?} on accent");
-            assert!(ratio(cp.teal, content) >= 3.0, "{kind:?} teal/content");
+            let d = ClipboardDesign::derive(kind, AccentChoice::Coral, false, false);
+            let content = d.surface_dialog.blend_over(d.surface_canvas_bottom);
+            let card = d.surface_card_opaque.blend_over(content);
+            let chrome = d.surface_chrome.blend_over(d.surface_canvas_bottom);
+            let sidebar = d.surface_sidebar.blend_over(d.surface_canvas_bottom);
+            assert!(ratio(d.ink, content) >= 4.5, "{kind:?} ink/content");
+            assert!(ratio(d.ink, card) >= 4.5, "{kind:?} ink/card");
+            assert!(ratio(d.muted, content) >= 4.5, "{kind:?} muted/content");
+            assert!(ratio(d.chrome_ink, chrome) >= 4.5, "{kind:?} chrome ink");
+            assert!(ratio(d.chrome_ink, sidebar) >= 4.5, "{kind:?} sidebar ink");
+            assert!(
+                ratio(d.on_accent, d.accent_fill) >= 4.5,
+                "{kind:?} on accent"
+            );
+            assert!(ratio(d.teal, content) >= 3.0, "{kind:?} teal/content");
         }
     }
 
