@@ -2861,11 +2861,10 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
-    match s.to_ascii_lowercase().as_str() {
-        "light" => Some(ThemeChoice::Light),
-        "dark" => Some(ThemeChoice::Dark),
-        "glass" => Some(ThemeChoice::Glass),
-        _ => None,
+    match crabby_suite_ui::theme_from_str(s)? {
+        ui::ThemeKind::Light => Some(ThemeChoice::Light),
+        ui::ThemeKind::Dark => Some(ThemeChoice::Dark),
+        ui::ThemeKind::Glass => Some(ThemeChoice::Glass),
     }
 }
 
