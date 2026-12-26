@@ -7088,10 +7088,11 @@ fn main() {
         None
     };
     let mut dirty = true;
+    // Reused frame buffers (previously allocated per frame); `presented`
+    // holds the previously presented frame for damage comparison.
+    let mut fb = Framebuffer::new(w.max(1), h.max(1));
+    let mut presented = Framebuffer::new(w.max(1), h.max(1));
     loop {
-        // Reused frame buffers (previously allocated per frame).
-        let mut fb = Framebuffer::new(w.max(1), h.max(1));
-        let mut presented = Framebuffer::new(w.max(1), h.max(1));
         if app.dirty_since.is_some() {
             dirty = true;
         }
