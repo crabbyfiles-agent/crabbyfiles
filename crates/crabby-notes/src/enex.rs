@@ -1863,7 +1863,11 @@ fn markdown_to_enml(note: &Note, media: &[(String, String, String)]) -> String {
 /// either separator), every component below `base` must be a
 /// real directory / regular file (a planted symlink — file or
 /// intermediate folder — is refused, so an export can never
-/// embed bytes from outside the store), and the read itself is
+/// embed bytes from outside the store; a hardlinked attachment
+/// is refused too -- on Unix its link count must be 1, checked
+/// on the opened handle so a swap cannot race it, since a hard
+/// link is the same escape with no symlink to spot), and the
+/// read itself is
 /// capped at [`MAX_ENEX_RESOURCE_BYTES`] via `take`, so a file
 /// that grows or is swapped after the metadata check is never
 /// materialised without bound. `None` = export without the
@@ -1894,6 +1898,14 @@ pub fn read_export_attachment(base: &Path, att: &Attachment) -> Option<Vec<u8>> 
         }
     }
     let file = open_regular(&path, false).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // Hardlink escape: the inode checked is the inode read.
+        if file.metadata().map(|m| m.nlink()).unwrap_or(2) > 1 {
+            return None;
+        }
+    }
     let mut buf = Vec::new();
     file.take(MAX_ENEX_RESOURCE_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -2508,6 +2520,15 @@ mod tests {
             std::os::unix::fs::symlink(&dir, base.join("linked")).unwrap();
             assert_eq!(
                 read_export_attachment(&base, &att("linked/secret.txt")),
+                None
+            );
+            // A hardlink to a file outside the store is the same
+            // escape with no symlink to spot: refused by link
+            // count on the opened handle.
+            std::fs::hard_link(dir.join("secret.txt"), base.join("attachments/hard.png"))
+                .unwrap();
+            assert_eq!(
+                read_export_attachment(&base, &att("attachments/hard.png")),
                 None
             );
         }
