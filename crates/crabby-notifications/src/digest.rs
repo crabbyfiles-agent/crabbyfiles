@@ -113,7 +113,7 @@ impl DigestPolicy {
 /// One silenced notification, title only. `notification_id`
 /// ties it to the live item so handling the item (dismiss,
 /// action, read, clear, expiry) removes it from the digest.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DigestEntry {
     pub notification_id: u64,
     pub app_id: String,
@@ -121,6 +121,54 @@ pub struct DigestEntry {
     pub title: String,
     pub urgency: Urgency,
     pub queued_unix: i64,
+}
+
+// Manual Debug: titles/app names are notification content and
+// must never reach logs (matching model.rs redaction). Counts,
+// ids, urgency, and timestamps stay for diagnosability.
+impl std::fmt::Debug for DigestEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DigestEntry")
+            .field("notification_id", &self.notification_id)
+            .field("app_id", &"<redacted>")
+            .field("app_name", &"<redacted>")
+            .field("title", &"<redacted>")
+            .field("urgency", &self.urgency)
+            .field("queued_unix", &self.queued_unix)
+            .finish()
+    }
+}
+impl std::fmt::Debug for DigestGroup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DigestGroup")
+            .field("app_id", &"<redacted>")
+            .field("app_name", &"<redacted>")
+            .field("count", &self.count)
+            .field("critical", &self.critical)
+            .field("latest_unix", &self.latest_unix)
+            .field("titles", &self.titles.len())
+            .finish()
+    }
+}
+impl std::fmt::Debug for DigestSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DigestSummary")
+            .field("generated_unix", &self.generated_unix)
+            .field("total", &self.total)
+            .field("critical", &self.critical)
+            .field("oldest_unix", &self.oldest_unix)
+            .field("newest_unix", &self.newest_unix)
+            .field("groups", &self.groups)
+            .finish()
+    }
+}
+impl std::fmt::Debug for DigestQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DigestQueue")
+            .field("policy", &self.policy)
+            .field("entries", &self.entries.len())
+            .finish()
+    }
 }
 
 impl DigestEntry {
@@ -145,7 +193,7 @@ impl DigestEntry {
 }
 
 /// One app's slice of a [`DigestSummary`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DigestGroup {
     pub app_id: String,
     pub app_name: String,
@@ -159,7 +207,7 @@ pub struct DigestGroup {
 
 /// The grouped "what you missed" summary. `title()`/`body()`
 /// are bounded and ready to post/banner as one notification.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DigestSummary {
     pub generated_unix: i64,
     pub total: usize,
@@ -283,7 +331,7 @@ impl DigestStatus {
 
 /// Bounded queue of silenced notifications awaiting summary.
 /// Entries are kept oldest-first.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct DigestQueue {
     pub policy: DigestPolicy,
     entries: Vec<DigestEntry>,
@@ -1261,5 +1309,43 @@ mod third_pass_tests {
             other => panic!("unexpected {other:?}"),
         }
         assert_eq!(c.digest.len(), 1, "queue kept queued");
+    }
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn digest_debug_never_leaks_titles_or_app_names() {
+        let secret_title = "OTP 483920 for bank transfer";
+        let secret_app = "Secret Bank App";
+        let entry = DigestEntry {
+            notification_id: 7,
+            app_id: "secret-bank".into(),
+            app_name: secret_app.into(),
+            title: secret_title.into(),
+            urgency: Urgency::Critical,
+            queued_unix: 1_000,
+        };
+        let mut queue = DigestQueue::default();
+        assert!(queue.enqueue(entry.clone(), 1_000));
+        let summary = queue.take_due(1_000, true).expect("summary");
+        for rendered in [
+            format!("{entry:?}"),
+            format!("{summary:?}"),
+            format!("{:?}", summary.groups),
+        ] {
+            assert!(!rendered.contains(secret_title), "{rendered}");
+            assert!(!rendered.contains(secret_app), "{rendered}");
+            assert!(!rendered.contains("secret-bank"), "{rendered}");
+            assert!(rendered.contains("<redacted>"), "{rendered}");
+        }
+        // Queue Debug is counts/policy only, even pre-flush.
+        let mut queue = DigestQueue::default();
+        assert!(queue.enqueue(entry, 1_000));
+        let rendered = format!("{queue:?}");
+        assert!(!rendered.contains(secret_title), "{rendered}");
+        assert!(rendered.contains("entries: 1"), "{rendered}");
     }
 }
