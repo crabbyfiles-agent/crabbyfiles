@@ -4170,11 +4170,19 @@ impl App {
             // full verified download.
             let base_bytes = if allow_delta {
                 installed_version.as_ref().and_then(|v| {
-                    std::fs::read(
-                        home.join("install")
+                    // Bounded nofollow read: a FIFO/symlink/
+                    // oversize file swapped in at the installed
+                    // artifact path must not hang or OOM the
+                    // download thread; any refusal just falls
+                    // back to the full verified download.
+                    read_bounded_path(
+                        &home
+                            .join("install")
                             .join(&app_id)
                             .join(&v.raw)
                             .join("artifact.bin"),
+                        MAX_ARTIFACT_BYTES,
+                        "installed artifact",
                     )
                     .ok()
                 })
@@ -7215,7 +7223,7 @@ impl App {
         // artifact, and verification must not load it whole.
         let digest = match (|| -> std::io::Result<(String, u64)> {
             use std::io::Read as _;
-            let mut file = std::fs::File::open(&path)?;
+            let mut file = open_regular_nofollow(&path)?;
             let mut hasher = foundation::crypto::Sha256::new();
             let mut buffer = [0u8; 64 * 1024];
             let mut total = 0u64;
@@ -7361,8 +7369,7 @@ impl App {
             "Installing {app_id} v{target} from local file (SHA-256 re-verified before staging)"
         );
         std::thread::spawn(move || {
-            let result = std::fs::read(&path)
-                .map_err(|e| format!("cannot read {}: {e}", path.display()))
+            let result = read_bounded_path(&path, entry.size_bytes, "local artifact")
                 .and_then(|bytes| {
                     stage_artifact_bytes(&entry, &bytes, &home.join("stage"), "local-file")
                         .map_err(|e| e.to_string())
@@ -8512,13 +8519,8 @@ impl App {
     /// Nothing persists until Apply import is pressed.
     fn preview_import_gui(&mut self) {
         let path = self.bundle_path();
-        let result = std::fs::read_to_string(&path)
-            .map_err(|e| {
-                format!(
-                    "reading {}: {e} (place a bundle there, or Export state first)",
-                    path.display()
-                )
-            })
+        let result = read_bundle_text(&path)
+            .map_err(|e| format!("{e} (place a bundle there, or Export state first)"))
             .and_then(|text| parse_bundle(&text));
         match result {
             Ok(bundle) => {
@@ -8557,9 +8559,7 @@ impl App {
         }
         self.import_armed = false;
         let path = self.bundle_path();
-        let result = std::fs::read_to_string(&path)
-            .map_err(|e| format!("reading {}: {e}", path.display()))
-            .and_then(|text| parse_bundle(&text))
+        let result = read_bundle_text(&path).and_then(|text| parse_bundle(&text))
             .and_then(|bundle| {
                 let merged = apply_import(&self.state, &bundle, ImportPolicy::MergeNewer);
                 save_state(&self.home, &merged).map(|_| merged)
@@ -13362,17 +13362,36 @@ fn cli_channel_gate(args: &[String], manifest: &Manifest) -> Result<(), String> 
 }
 
 fn read_bounded(path: &str, max: u64, what: &str) -> Result<Vec<u8>, String> {
+    read_bounded_path(std::path::Path::new(path), max, what)
+}
+
+/// Bounded single-open regular-file nofollow read: a symlink
+/// is not followed, a FIFO/device swapped in at the path
+/// refuses promptly instead of hanging, and at most
+/// `max + 1` bytes are read before refusing by name.
+fn read_bounded_path(path: &std::path::Path, max: u64, what: &str) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
-    let file = open_regular_nofollow(std::path::Path::new(path))
-        .map_err(|e| format!("cannot read {what} {path}: {e}"))?;
+    let shown = path.display();
+    let file = open_regular_nofollow(path)
+        .map_err(|e| format!("cannot read {what} {shown}: {e}"))?;
     let mut buf = Vec::new();
     file.take(max + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("cannot read {what} {path}: {e}"))?;
+        .map_err(|e| format!("cannot read {what} {shown}: {e}"))?;
     if buf.len() as u64 > max {
-        return Err(format!("{what} {path} exceeds {max} byte cap"));
+        return Err(format!("{what} {shown} exceeds {max} byte cap"));
     }
     Ok(buf)
+}
+
+/// Portability bundle text: bounded nofollow read at the
+/// bundle cap `parse_bundle` enforces, UTF-8 checked here so
+/// a hostile oversize/FIFO/symlink bundle refuses before it
+/// is materialised whole.
+fn read_bundle_text(path: &std::path::Path) -> Result<String, String> {
+    let bytes = read_bounded_path(path, MAX_BUNDLE_BYTES as u64, "bundle")?;
+    String::from_utf8(bytes)
+        .map_err(|_| format!("reading {}: bundle is not UTF-8", path.display()))
 }
 
 fn same_path(a: &str, b: &str) -> bool {
@@ -14470,7 +14489,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             let file =
                 arg_value(args, "--import-state").ok_or("--import-state needs a bundle file")?;
-            let text = std::fs::read_to_string(file).map_err(|e| format!("reading {file}: {e}"))?;
+            let text = read_bundle_text(std::path::Path::new(file))?;
             let bundle = parse_bundle(&text)?;
             let policy = match arg_value(args, "--policy") {
                 Some(name) => ImportPolicy::parse(name)
@@ -19493,5 +19512,40 @@ mod gui_wiring_tests {
             parse_present_spec(&format!("com.example.app:2.0.0:1234:{}", "A".repeat(64))).is_err()
         );
         assert!(parse_present_spec(&format!("com.example.app:2.0.0:1234:{hash}")).is_ok());
+    }
+
+    #[test]
+    fn read_bounded_path_refuses_oversize_symlink_and_fifo() {
+        // Chief 0611: main.rs plain reads (delta base, local
+        // artifact, bundle import) now go through the bounded
+        // nofollow helper; oversize, symlink and FIFO targets
+        // refuse by name / promptly instead of materialising
+        // whole, following, or hanging.
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-read-bounded-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("big.bin");
+        std::fs::write(&big, vec![7u8; 64]).unwrap();
+        assert!(read_bounded_path(&big, 16, "test file")
+            .unwrap_err()
+            .contains("exceeds 16 byte cap"));
+        assert_eq!(read_bounded_path(&big, 64, "test file").unwrap().len(), 64);
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.bin");
+            std::os::unix::fs::symlink(&big, &link).unwrap();
+            assert!(read_bounded_path(&link, 64, "test file").is_err());
+            let fifo = dir.join("fifo");
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            assert!(read_bounded_path(&fifo, 64, "test file").is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
