@@ -522,13 +522,12 @@ impl App {
         let mut audit = state.audit;
         // Render mode must not mutate durable state: no
         // session-open audit entry, no persist (below).
-        if !render {
-            audit.append_local(
+        let session_audited = render
+            || audit.append_local(
                 "security.center.opened",
                 &report.hostname,
                 "session audit started; agent scopes deny-by-default unless granted",
             );
-        }
         let vault_header = read_vault_header(state_dir.as_deref());
         let held_count = state
             .quarantine
@@ -575,6 +574,10 @@ impl App {
         // session unrecorded. Failure is surfaced in the
         // status line by persist() and marks the state dirty
         // (so refresh will not reload over it).
+        if !session_audited {
+            app.status =
+                "The audit log is full: this session could not be recorded, and actions that need an audit entry will be refused.".into();
+        }
         if render {
             app.status = "Render mode: real probes shown, nothing audited or saved.".into();
         } else if app.state_dir.is_some() {
@@ -670,6 +673,34 @@ impl App {
             }
         }
         false
+    }
+    /// Audit-capacity gate for privilege-increasing or
+    /// destructive actions: no room for the entry (count OR
+    /// serialized bytes), no action. Checking only the entry
+    /// count let a byte-full log drop the entry silently
+    /// while the action proceeded unaudited.
+    fn audit_ready(&mut self, what: &str) -> bool {
+        if self.audit.can_append() {
+            return true;
+        }
+        self.status = format!(
+            "The audit log is full, so {what} could not be recorded and was refused; nothing was changed."
+        );
+        false
+    }
+    /// Record an action that must proceed even when the log
+    /// is full because it only ever reduces privilege or
+    /// exposure (revoke, lock, hide): blocking those on a
+    /// full log would keep the dangerous state. The failure
+    /// is surfaced in the status line, never swallowed.
+    /// Call AFTER setting the outcome status.
+    fn audit_or_warn(&mut self, action: &str, target: &str, detail: &str) {
+        if !self.audit.append_local(action, target, detail) {
+            self.status = format!(
+                "{} (WARNING: the audit log is full, so this could not be recorded.)",
+                self.status.trim_end_matches('.')
+            );
+        }
     }
     /// Persist privacy/policy/quarantine/audit after a mutation.
     /// Failure is surfaced in the status line, never swallowed.
@@ -800,6 +831,10 @@ impl App {
     }
     fn hash_self(&mut self, scan: bool) {
         self.quarantine_arm = None;
+        if !self.audit_ready(if scan { "this scan" } else { "this hash check" }) {
+            self.last_scan = None;
+            return;
+        }
         let exe = match std::env::current_exe() {
             Ok(e) => e,
             Err(e) => {
@@ -820,7 +855,7 @@ impl App {
         };
         match result {
             Ok(r) => {
-                self.audit.append_local(
+                let recorded = self.audit.append_local(
                     if scan {
                         "security.scan.file"
                     } else {
@@ -829,7 +864,14 @@ impl App {
                     &r.hash.path.to_string_lossy(),
                     &r.verdict.label(),
                 );
-                self.status = r.verdict.label();
+                self.status = if recorded {
+                    r.verdict.label()
+                } else {
+                    format!(
+                        "{} (WARNING: the audit log filled before this could be recorded.)",
+                        r.verdict.label()
+                    )
+                };
                 self.last_scan = Some(r);
                 self.persist();
             }
@@ -844,14 +886,25 @@ impl App {
     fn scan_dropped(&mut self, path: std::path::PathBuf) {
         self.set_page(Page::Scan);
         self.quarantine_arm = None;
+        if !self.audit_ready("this scan") {
+            self.last_scan = None;
+            return;
+        }
         match scan_file(&path, &self.engine) {
             Ok(r) => {
-                self.audit.append_local(
+                let recorded = self.audit.append_local(
                     "security.scan.file",
                     &r.hash.path.to_string_lossy(),
                     &r.verdict.label(),
                 );
-                self.status = r.verdict.label();
+                self.status = if recorded {
+                    r.verdict.label()
+                } else {
+                    format!(
+                        "{} (WARNING: the audit log filled before this could be recorded.)",
+                        r.verdict.label()
+                    )
+                };
                 self.last_scan = Some(r);
                 self.persist();
             }
@@ -956,18 +1009,30 @@ impl App {
             return;
         }
         self.quarantine_arm = None;
-        if self.audit.entries().len() >= MAX_AUDIT_ENTRIES {
+        // Reserve BOTH entries (intent + outcome) under the
+        // count and serialized-byte caps before anything
+        // moves. The old count-only check passed a byte-full
+        // log, the intent append dropped silently, persist
+        // succeeded on the unchanged log, and the file moved
+        // unaudited.
+        if !self.audit.can_append_n(2) {
             self.open_dialog(Dialog::Info {
                 title: "Quarantine refused".into(),
                 body: "The audit log is full, so this quarantine could not be recorded; nothing was moved.".into(),
             });
             return;
         }
-        self.audit.append_local(
+        if !self.audit.append_local(
             "security.quarantine.intent",
             &path.to_string_lossy(),
             &format!("sha256 {expected_hash} size {expected_size}"),
-        );
+        ) {
+            self.open_dialog(Dialog::Info {
+                title: "Quarantine refused".into(),
+                body: "The audit log is full, so this quarantine could not be recorded; nothing was moved.".into(),
+            });
+            return;
+        }
         if !self.persist() {
             let why = self.status.clone();
             self.open_dialog(Dialog::Info {
@@ -984,14 +1049,22 @@ impl App {
         {
             Ok(id) => {
                 self.recount_held();
-                self.audit.append_local(
+                // Reserved up front, so this records; if it
+                // somehow does not, say so loudly — the file
+                // has moved and only the intent entry stands.
+                let recorded = self.audit.append_local(
                     "security.quarantine.add",
                     &path.to_string_lossy(),
                     &format!("entry {id}"),
                 );
                 self.status = format!(
-                    "Quarantined as entry {id} in {}.",
-                    sanitize_display(&dir.to_string_lossy(), 256)
+                    "Quarantined as entry {id} in {}.{}",
+                    sanitize_display(&dir.to_string_lossy(), 256),
+                    if recorded {
+                        ""
+                    } else {
+                        " WARNING: the audit log filled before the outcome could be recorded; only the intent entry stands."
+                    }
                 );
                 if !self.persist() && !self.persist() {
                     // Registry re-save attempted; surface the
@@ -1015,9 +1088,17 @@ impl App {
                 // could not be removed, sync failure): persist
                 // whatever registry state resulted.
                 self.recount_held();
-                self.audit
-                    .append_local("security.quarantine.failed", &path.to_string_lossy(), &e);
+                let recorded = self.audit.append_local(
+                    "security.quarantine.failed",
+                    &path.to_string_lossy(),
+                    &e,
+                );
                 self.persist();
+                if !recorded {
+                    self.status =
+                        "WARNING: the audit log filled before the failed quarantine could be recorded; only the intent entry stands."
+                            .into();
+                }
                 self.open_dialog(Dialog::Info {
                     title: "Quarantine refused".into(),
                     body: e,
@@ -1027,26 +1108,50 @@ impl App {
     }
     fn toggle_privacy(&mut self, id: &'static str) {
         let cur = self.privacy.get(id).map(|t| t.enabled).unwrap_or(false);
+        // Turning a toggle ON can widen exposure (agent-api
+        // above all): gate it on audit capacity. Turning one
+        // OFF only narrows exposure and proceeds regardless,
+        // with the unaudited warning below.
+        if !cur && !self.audit_ready("turning this setting on") {
+            return;
+        }
         match self.privacy.set(id, !cur) {
             Ok(_) => {
                 let t = self.privacy.get(id).unwrap();
-                self.audit.append_local(
+                let (label, source, enabled) = (t.label, t.source, t.enabled);
+                let recorded = self.audit.append_local(
                     "security.privacy.set",
                     id,
-                    if t.enabled { "on" } else { "off" },
+                    if enabled { "on" } else { "off" },
                 );
-                self.status = if t.source == ToggleSource::SystemModel {
+                if !recorded && enabled {
+                    // Gated above, so unreachable in practice;
+                    // never leave an unaudited enable standing.
+                    let _ = self.privacy.set(id, false);
+                    self.status =
+                        "The audit log is full, so turning this setting on was refused and rolled back; nothing was changed."
+                            .into();
+                    self.persist();
+                    return;
+                }
+                self.status = if source == ToggleSource::SystemModel {
                     format!(
                         "\"{}\" recorded as a model only; change it in system settings to apply.",
-                        t.label
+                        label
                     )
                 } else {
                     format!(
                         "\"{}\" is now {}.",
-                        t.label,
-                        if t.enabled { "on" } else { "off" }
+                        label,
+                        if enabled { "on" } else { "off" }
                     )
                 };
+                if !recorded {
+                    self.status = format!(
+                        "{} (WARNING: the audit log is full, so this could not be recorded.)",
+                        self.status.trim_end_matches('.')
+                    );
+                }
                 if id == "agent-api" {
                     self.report = probe_all_with_agent_api(
                         &self.policy,
@@ -1082,9 +1187,10 @@ impl App {
                 self.status = format!("Could not revoke agent scope {}: {e}", scope.id());
                 return;
             }
-            self.audit
-                .append_local("security.permissions.revoke", scope.id(), "revoked by user");
             self.status = format!("Revoked agent scope {}.", scope.id());
+            // Revoke proceeds even on a full log (blocking it
+            // would keep the grant); warn if unrecorded.
+            self.audit_or_warn("security.permissions.revoke", scope.id(), "revoked by user");
             self.report =
                 probe_all_with_agent_api(&self.policy, &self.engine, self.agent_api_enabled());
             self.persist();
@@ -1094,13 +1200,23 @@ impl App {
             // first, expiring in 120 seconds.
             self.open_dialog(Dialog::ConfirmGrant(scope, now_unix() + 120, now_unix()));
         } else {
+            if !self.audit_ready("granting this agent scope") {
+                return;
+            }
             match self.policy.set_granted(scope, true) {
                 Ok(()) => {
-                    self.audit.append_local(
+                    if !self.audit.append_local(
                         "security.permissions.grant",
                         scope.id(),
                         "granted by user",
-                    );
+                    ) {
+                        let _ = self.policy.set_granted(scope, false);
+                        self.status =
+                            "The audit log is full, so the grant was refused and rolled back; nothing was granted."
+                                .into();
+                        self.persist();
+                        return;
+                    }
                     self.status = format!(
                         "Granted {}. It takes effect only while the Agent API privacy toggle is on.",
                         scope.id()
@@ -1125,16 +1241,24 @@ impl App {
     /// already wiped by the form on every outcome). The audit
     /// entry carries only the entry id and a fixed label.
     fn submit_totp_form(&mut self) {
+        let mode = match &self.dialog {
+            Some(Dialog::Totp(form)) => form.mode(),
+            _ => return,
+        };
+        // Enroll writes a secret; verify consumes a code.
+        // Neither proceeds unaudited.
+        if !self.audit_ready("this authenticator action") {
+            return;
+        }
         let Some(Dialog::Totp(form)) = &mut self.dialog else {
             return;
         };
-        let mode = form.mode();
         let message = form.submit(self.state_dir.as_deref(), now_unix());
         let entry_label = message
             .entry_id()
             .map(|id| format!("entry {id}"))
             .unwrap_or_else(|| "entry unknown".into());
-        self.audit.append_local(
+        let recorded = self.audit.append_local(
             match mode {
                 totp_gui::TotpFormMode::Enroll => "security.totp.enroll",
                 totp_gui::TotpFormMode::Verify => "security.totp.verify",
@@ -1143,6 +1267,12 @@ impl App {
             message.audit_label(),
         );
         self.status = totp_message_text(&message);
+        if !recorded {
+            self.status = format!(
+                "{} (WARNING: the audit log filled before this could be recorded.)",
+                self.status.trim_end_matches('.')
+            );
+        }
         self.persist();
         if message.is_success() {
             self.dialog = None;
@@ -1157,12 +1287,18 @@ impl App {
     /// an unlock, which may have re-sealed with upgraded KDF
     /// parameters) so the vault card reflects the file on disk.
     fn submit_vault_form(&mut self) {
+        let mode = match &self.dialog {
+            Some(Dialog::Vault(form)) => form.mode(),
+            _ => return,
+        };
+        if !self.audit_ready("this vault action") {
+            return;
+        }
         let Some(Dialog::Vault(form)) = &mut self.dialog else {
             return;
         };
-        let mode = form.mode();
         let message = form.submit(self.state_dir.as_deref(), now_unix());
-        self.audit.append_local(
+        let recorded = self.audit.append_local(
             match mode {
                 vault_gui::VaultFormMode::Create => "security.vault.create",
                 vault_gui::VaultFormMode::Unlock => "security.vault.unlock",
@@ -1171,6 +1307,12 @@ impl App {
             message.audit_label(),
         );
         self.status = vault_message_text(&message);
+        if !recorded {
+            self.status = format!(
+                "{} (WARNING: the audit log filled before this could be recorded.)",
+                self.status.trim_end_matches('.')
+            );
+        }
         self.persist();
         if message.is_success() {
             self.vault_header = read_vault_header(self.state_dir.as_deref());
@@ -1182,10 +1324,16 @@ impl App {
     /// the audit entry names only the entry id and a fixed
     /// label — never a title or secret.
     fn add_vault_entry(&mut self) {
+        let editing = match &self.dialog {
+            Some(Dialog::Vault(form)) => form.editing_id().is_some(),
+            _ => return,
+        };
+        if !self.audit_ready("this vault change") {
+            return;
+        }
         let Some(Dialog::Vault(form)) = &mut self.dialog else {
             return;
         };
-        let editing = form.editing_id().is_some();
         let message = if editing {
             form.save_edit(self.state_dir.as_deref(), now_unix())
         } else {
@@ -1197,7 +1345,7 @@ impl App {
             }
             _ => "vault".into(),
         };
-        self.audit.append_local(
+        let recorded = self.audit.append_local(
             if editing {
                 "security.vault.edit"
             } else {
@@ -1207,6 +1355,12 @@ impl App {
             message.audit_label(),
         );
         self.status = vault_message_text(&message);
+        if !recorded {
+            self.status = format!(
+                "{} (WARNING: the audit log filled before this could be recorded.)",
+                self.status.trim_end_matches('.')
+            );
+        }
         self.persist();
         if message.is_success() {
             self.vault_header = read_vault_header(self.state_dir.as_deref());
@@ -1217,25 +1371,34 @@ impl App {
     /// revealed/hidden label; the secret itself is rendered
     /// for 15 seconds and never logged or announced.
     fn toggle_vault_reveal(&mut self) {
+        let now = now_unix();
+        let (id, revealed) = match &self.dialog {
+            Some(Dialog::Vault(form)) => match form.selected_id() {
+                Some(id) => (id, form.is_revealed(id, now)),
+                None => return,
+            },
+            _ => return,
+        };
+        // Revealing a secret never proceeds unaudited;
+        // hiding one always proceeds (warn if unrecorded).
+        if !revealed && !self.audit_ready("revealing this secret") {
+            return;
+        }
         let Some(Dialog::Vault(form)) = &mut self.dialog else {
             return;
         };
-        let now = now_unix();
-        let Some(id) = form.selected_id() else {
-            return;
-        };
-        let message = if form.is_revealed(id, now) {
+        let message = if revealed {
             form.hide_secret()
         } else {
             Some(form.reveal_entry(id, now))
         };
         if let Some(message) = message {
-            self.audit.append_local(
+            self.status = vault_message_text(&message);
+            self.audit_or_warn(
                 "security.vault.reveal",
                 &format!("entry {id}"),
                 message.audit_label(),
             );
-            self.status = vault_message_text(&message);
             self.persist();
         }
     }
@@ -1256,17 +1419,22 @@ impl App {
     /// Confirm the armed deletion. The audit entry names
     /// only the entry id and a fixed label.
     fn confirm_delete_vault_entry(&mut self) {
+        let pending = match &self.dialog {
+            Some(Dialog::Vault(form)) => form.pending_delete_id(),
+            _ => return,
+        };
+        if !self.audit_ready("deleting this vault entry") {
+            return;
+        }
         let Some(Dialog::Vault(form)) = &mut self.dialog else {
             return;
         };
-        let pending = form.pending_delete_id();
         let message = form.confirm_delete(self.state_dir.as_deref(), now_unix());
         let target = pending
             .map(|id| format!("entry {id}"))
             .unwrap_or_else(|| "vault".into());
-        self.audit
-            .append_local("security.vault.delete", &target, message.audit_label());
         self.status = vault_message_text(&message);
+        self.audit_or_warn("security.vault.delete", &target, message.audit_label());
         self.persist();
         if message.is_success()
             || !matches!(&self.dialog, Some(Dialog::Vault(f)) if f.is_unlocked())
@@ -1295,22 +1463,22 @@ impl App {
         let Some(message) = form.tick(now_unix()) else {
             return false;
         };
-        match &message {
+        // Auto-lock / re-mask only reduce exposure: they
+        // proceed on a full log, with the warning surfaced.
+        let audit_entry = match &message {
             vault_gui::VaultFormMessage::AutoLocked => {
-                self.audit
-                    .append_local("security.vault.auto_lock", "vault", message.audit_label());
                 self.vault_header = read_vault_header(self.state_dir.as_deref());
+                Some(("security.vault.auto_lock", "vault".to_string()))
             }
             vault_gui::VaultFormMessage::SecretHidden(id) => {
-                self.audit.append_local(
-                    "security.vault.reveal",
-                    &format!("entry {id}"),
-                    message.audit_label(),
-                );
+                Some(("security.vault.reveal", format!("entry {id}")))
             }
-            _ => {}
-        }
+            _ => None,
+        };
         self.status = vault_message_text(&message);
+        if let Some((action, target)) = audit_entry {
+            self.audit_or_warn(action, &target, message.audit_label());
+        }
         self.persist();
         true
     }
@@ -1322,9 +1490,8 @@ impl App {
             return;
         };
         let message = form.lock();
-        self.audit
-            .append_local("security.vault.lock", "vault", message.audit_label());
         self.status = vault_message_text(&message);
+        self.audit_or_warn("security.vault.lock", "vault", message.audit_label());
         self.persist();
         self.dialog = None;
         self.vault_header = read_vault_header(self.state_dir.as_deref());
@@ -1367,13 +1534,23 @@ impl App {
                 );
                 return;
             }
+            if !self.audit_ready("granting this write scope") {
+                return;
+            }
             match self.policy.set_granted(scope, true) {
                 Ok(()) => {
-                    self.audit.append_local(
+                    if !self.audit.append_local(
                         "security.permissions.grant",
                         scope.id(),
                         "write scope granted after confirmation",
-                    );
+                    ) {
+                        let _ = self.policy.set_granted(scope, false);
+                        self.status =
+                            "The audit log is full, so the grant was refused and rolled back; nothing was granted."
+                                .into();
+                        self.persist();
+                        return;
+                    }
                     self.status = format!(
                         "Granted write scope {}. Each agent action still needs your confirmation.",
                         scope.id()
@@ -5864,15 +6041,15 @@ fn main() {
                             match outcome {
                                 vault_gui::VaultEscape::CloseDialog => app.lock_vault(),
                                 vault_gui::VaultEscape::HidSecret => {
+                                    app.status = "Secret hidden again.".into();
                                     if let Some(id) = revealed_id {
-                                        app.audit.append_local(
+                                        app.audit_or_warn(
                                             "security.vault.reveal",
                                             &format!("entry {id}"),
                                             "hidden",
                                         );
                                         app.persist();
                                     }
-                                    app.status = "Secret hidden again.".into();
                                 }
                                 vault_gui::VaultEscape::CancelledDelete => {
                                     app.status = "Deletion cancelled; the entry was kept.".into();
