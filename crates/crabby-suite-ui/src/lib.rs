@@ -16,6 +16,9 @@
 //!   `ui::HoverMap`, reduced-motion snap) and [`hover_fill`]
 //!   alpha scaling; the single owner replacing the per-app
 //!   `hover_fade` / `hover_fill` copies.
+//! * [`tokens`] — shared token-plus-offset helpers
+//!   ([`space_token`] density-scaled, [`type_token`] nominal)
+//!   replacing the per-app copies, mirroring [`radius_token`].
 //!
 //! Glass rule (suite-wide): only chrome is translucent. Content
 //! surfaces that carry reading material (paper, canvas, display,
@@ -30,8 +33,12 @@
 //! [`space`] / [`radius`] accessors over [`density::Metrics`]
 //! (the single owner; `os::RADIUS_*` are nominal 100% values;
 //! [`radius_token`] maps a nominal corner radius onto the
-//! scaled `radius.*` token preserving its band offset);
-//! `type.*` is [`type_scale`] (`os::TYPE_*` alias it);
+//! scaled `radius.*` token preserving its band offset, and
+//! [`space_token`] does the same for `space.*` lengths);
+//! `type.*` is [`type_scale`] (`os::TYPE_*` alias it;
+//! [`type_token`] names a nominal font size by its band
+//! token plus offset, returning the nominal size because
+//! text drawing applies the density text multiplier);
 //! `motion.*` is [`motion`] (frame pacing only; transition
 //! durations live in `ui::animation`); `density.*` is
 //! [`UiDensity`] / [`Metrics`] in [`density`]. All of
@@ -60,6 +67,7 @@ pub mod icons;
 pub mod os;
 pub mod palette;
 pub mod png;
+pub mod tokens;
 
 pub use chrome::{
     button, button_ex, button_surface, button_width, card, card_selected, chip, draw_background,
@@ -82,6 +90,7 @@ pub use palette::{
     app_palette_with_accent, load_shared_accent, AccentChoice, AppPalette,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
+pub use tokens::{space_token, space_token_with, type_token, type_token_with};
 pub use ui::{Density, DensityMetrics, UiScaleSettings};
 
 pub use a11y::{settings_from_shared_config, A11yKey, A11yKeyOutcome, SuiteA11y};
@@ -108,6 +117,10 @@ mod token_tests {
             motion::frame_pacer,
             radius_token,
             radius_token_with,
+            space_token,
+            space_token_with,
+            type_token,
+            type_token_with,
         );
         let _ = type_scale::BODY;
         let _ = app_palette(ThemeKind::Light);
