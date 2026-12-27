@@ -638,6 +638,7 @@ name = "crabby-login"
 version = "0.2.0"
 dependencies = [
  "crabby-auth",
+ "crabby-redact",
  "crabby-suite-ui",
  "crabby-text",
  "foundation",
