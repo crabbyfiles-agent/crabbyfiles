@@ -1,6 +1,8 @@
 //! Network file access, std only: a minimal HTTP/1.1 client (redirects,
 //! chunked transfer decoding, Basic auth, streaming request bodies so
-//! large uploads are never held whole in memory), a WebDAV client built
+//! large uploads are never held whole in memory, and streaming
+//! response bodies via [`HttpClient::request_streaming`] so large
+//! downloads are not either), a WebDAV client built
 //! on it (PROPFIND/GET/PUT/DELETE/MKCOL plus OPTIONS/HEAD/range/
 //! conditional and streaming PUT/MOVE/COPY/PROPPATCH/LOCK/UNLOCK and
 //! bounded recursive listing),
@@ -443,9 +445,435 @@ impl Default for HttpClient {
 }
 
 /// Plain TCP and TLS streams behind one interface for request handling.
-trait ReadWrite: Read + Write {}
+trait ReadWrite: Read + Write + Send {}
 impl ReadWrite for TcpStream {}
 impl ReadWrite for TlsStream {}
+
+/// An HTTP response whose body is streamed from the connection
+/// instead of buffered whole in memory; see
+/// [`HttpClient::request_streaming`]. Read [`Self::body`] until
+/// it returns `Ok(0)`: that final read is what validates the
+/// body framing (chunk terminators/trailers, declared length,
+/// and the byte cap), so stopping early proves nothing about
+/// the bytes already received. Dropping the response closes
+/// the connection (`Connection: close` is always sent).
+pub struct HttpStreamingResponse {
+    pub status: u16,
+    pub reason: String,
+    pub headers: Vec<(String, String)>,
+    /// Final URL after redirects.
+    pub url: Url,
+    /// Streaming body reader, capped as documented on
+    /// [`HttpClient::request_streaming`].
+    pub body: HttpBodyReader,
+}
+
+impl HttpStreamingResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// Declared body length when the body is framed by
+    /// `Content-Length`; `None` for chunked, close-delimited,
+    /// and no-body responses. For progress reporting only:
+    /// the reader enforces the real framing either way.
+    pub fn content_length(&self) -> Option<u64> {
+        self.body.content_length()
+    }
+}
+
+impl fmt::Debug for HttpStreamingResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpStreamingResponse")
+            .field("status", &self.status)
+            .field("reason", &self.reason)
+            .field("headers", &self.headers)
+            .field("url", &self.url)
+            .field("body", &self.body)
+            .finish()
+    }
+}
+
+/// How a streamed response body is framed on the wire.
+#[derive(Clone, Copy)]
+enum BodyFraming {
+    /// `HEAD`, 1xx, 204, 304: no body bytes follow the head.
+    Empty,
+    /// `Content-Length` bytes, then the body is complete
+    /// (any further bytes on the closing connection are not
+    /// part of the body, matching the buffered reader).
+    Length { remaining: u64 },
+    /// `Transfer-Encoding: chunked`, decoded incrementally.
+    Chunked(ChunkState),
+    /// No length and no chunking: body runs to connection
+    /// close, as the buffered reader already supported.
+    Close,
+    /// Framing fully consumed and validated.
+    Done,
+}
+
+#[derive(Clone, Copy)]
+enum ChunkState {
+    /// Next bytes are a chunk-size line.
+    Size,
+    /// Inside a chunk's data.
+    Data { remaining: u64 },
+    /// Chunk data done; the CRLF terminator is next.
+    DataEnd,
+    /// Terminal chunk seen; trailer field lines follow,
+    /// bounded like a response head.
+    Trailer { bytes: u64, lines: usize },
+}
+
+/// Streaming HTTP response body: implements [`Read`], handing
+/// out body bytes in whatever pieces the caller's buffer and
+/// the connection produce, without ever holding the whole
+/// body. Framing errors (truncation, bad chunk sizes,
+/// overflow, bad trailers) and byte-cap breaches surface as
+/// `io::Error` from `read` with the refusal named in the
+/// message; once a read has failed, every later read fails
+/// the same way rather than reporting a clean EOF, so a
+/// partial body can never look complete. Socket reads carry
+/// the client's per-read inactivity timeout; there is no
+/// total-download deadline.
+pub struct HttpBodyReader {
+    reader: BufReader<Box<dyn ReadWrite>>,
+    framing: BodyFraming,
+    /// Effective cap: `min(caller max_bytes, client max_body_bytes)`.
+    cap: u64,
+    delivered: u64,
+    declared: Option<u64>,
+    failed: Option<(io::ErrorKind, String)>,
+}
+
+impl fmt::Debug for HttpBodyReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpBodyReader")
+            .field("cap", &self.cap)
+            .field("delivered", &self.delivered)
+            .field("declared", &self.declared)
+            .field("failed", &self.failed.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl HttpBodyReader {
+    /// Decide the framing from the response head, refusing
+    /// header/body mismatches by name instead of guessing:
+    /// duplicate or non-numeric `Content-Length`, a
+    /// `Content-Length` alongside chunked encoding, and any
+    /// transfer-encoding other than exactly `chunked` are
+    /// all errors here, before any body byte is delivered.
+    /// A declared length over the cap is likewise refused
+    /// up front, matching the buffered reader.
+    fn new(
+        reader: BufReader<Box<dyn ReadWrite>>,
+        method: &str,
+        status: u16,
+        headers: &[(String, String)],
+        cap: u64,
+    ) -> Result<HttpBodyReader> {
+        let values = |name: &str| {
+            headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.trim().to_string())
+                .collect::<Vec<_>>()
+        };
+        let no_body = method == "HEAD" || status == 204 || status == 304 || status < 200;
+        let (framing, declared) = if no_body {
+            (BodyFraming::Empty, None)
+        } else {
+            let lengths = values("Content-Length");
+            if lengths.len() > 1 {
+                return invalid("duplicate Content-Length headers in response");
+            }
+            let declared = match lengths.first() {
+                Some(value) => {
+                    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                        return invalid(format!("bad Content-Length header: {value}"));
+                    }
+                    Some(value.parse::<u64>().map_err(|_| {
+                        NetError::Invalid(format!("Content-Length overflow: {value}"))
+                    })?)
+                }
+                None => None,
+            };
+            let encodings: Vec<String> = values("Transfer-Encoding")
+                .iter()
+                .flat_map(|v| v.split(','))
+                .map(|token| token.trim().to_ascii_lowercase())
+                .filter(|token| !token.is_empty())
+                .collect();
+            if encodings.is_empty() {
+                match declared {
+                    Some(len) => {
+                        if len > cap {
+                            return invalid(format!("response body exceeds {cap} byte cap"));
+                        }
+                        (BodyFraming::Length { remaining: len }, Some(len))
+                    }
+                    None => (BodyFraming::Close, None),
+                }
+            } else if encodings == ["chunked"] {
+                if declared.is_some() {
+                    return invalid(
+                        "Content-Length with chunked Transfer-Encoding in response".to_string(),
+                    );
+                }
+                (BodyFraming::Chunked(ChunkState::Size), None)
+            } else {
+                return invalid(format!(
+                    "unsupported Transfer-Encoding in response: {}",
+                    encodings.join(", ")
+                ));
+            }
+        };
+        Ok(HttpBodyReader {
+            reader,
+            framing,
+            cap,
+            delivered: 0,
+            declared,
+            failed: None,
+        })
+    }
+
+    /// Body bytes delivered to the caller so far.
+    pub fn bytes_read(&self) -> u64 {
+        self.delivered
+    }
+
+    /// Declared `Content-Length`, when the body is framed by
+    /// one; see [`HttpStreamingResponse::content_length`].
+    pub fn content_length(&self) -> Option<u64> {
+        self.declared
+    }
+
+    /// Record a terminal failure and return it; later reads
+    /// repeat it instead of faking EOF.
+    fn fail<T>(&mut self, kind: io::ErrorKind, message: String) -> io::Result<T> {
+        self.failed = Some((kind, message.clone()));
+        Err(io::Error::new(kind, message))
+    }
+
+    fn fail_cap<T>(&mut self) -> io::Result<T> {
+        let cap = self.cap;
+        self.fail(
+            io::ErrorKind::InvalidData,
+            format!("response body exceeds {cap} byte cap"),
+        )
+    }
+
+    /// Read from the connection, retrying `Interrupted`;
+    /// other I/O errors become terminal for this body.
+    fn read_wire(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.reader.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let (kind, message) = (e.kind(), e.to_string());
+                    return self.fail(kind, message);
+                }
+                Ok(n) => return Ok(n),
+            }
+        }
+    }
+
+    /// Read one CRLF-terminated framing line (chunk size or
+    /// trailer), bounded by [`MAX_NET_LINE_BYTES`], returned
+    /// without the CRLF. Bare-LF, overlong, and truncated
+    /// lines are refused by name.
+    fn read_framing_line(&mut self, what: &str) -> io::Result<Vec<u8>> {
+        let mut line = Vec::new();
+        loop {
+            // Retry an interrupted read appending to the same
+            // buffer, so a partially read line is never lost
+            // or reparsed from the middle.
+            let budget = (MAX_NET_LINE_BYTES + 1).saturating_sub(line.len() as u64);
+            match self
+                .reader
+                .by_ref()
+                .take(budget)
+                .read_until(b'\n', &mut line)
+            {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let (kind, message) = (e.kind(), e.to_string());
+                    return self.fail(kind, message);
+                }
+                Ok(_) => break,
+            }
+        }
+        if line.len() as u64 > MAX_NET_LINE_BYTES {
+            return self.fail(
+                io::ErrorKind::InvalidData,
+                format!("{what} exceeds {MAX_NET_LINE_BYTES} byte cap"),
+            );
+        }
+        if !line.ends_with(b"\n") {
+            return self.fail(io::ErrorKind::UnexpectedEof, format!("truncated {what}"));
+        }
+        if !line.ends_with(b"\r\n") {
+            return self.fail(
+                io::ErrorKind::InvalidData,
+                format!("{what} not terminated by CRLF"),
+            );
+        }
+        line.truncate(line.len() - 2);
+        Ok(line)
+    }
+}
+
+impl Read for HttpBodyReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Some((kind, message)) = &self.failed {
+            return Err(io::Error::new(*kind, message.clone()));
+        }
+        loop {
+            // Bytes the caller may still receive under the cap.
+            let allowance = self.cap - self.delivered;
+            match self.framing {
+                BodyFraming::Empty | BodyFraming::Done => return Ok(0),
+                BodyFraming::Length { remaining } => {
+                    if remaining == 0 {
+                        self.framing = BodyFraming::Done;
+                        return Ok(0);
+                    }
+                    if allowance == 0 {
+                        return self.fail_cap();
+                    }
+                    let want = (buf.len() as u64).min(remaining).min(allowance) as usize;
+                    let n = self.read_wire(&mut buf[..want])?;
+                    if n == 0 {
+                        let declared = self.declared.unwrap_or(self.delivered + remaining);
+                        let received = self.delivered;
+                        return self.fail(
+                            io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "truncated response body: {declared} bytes declared, {received} received"
+                            ),
+                        );
+                    }
+                    self.delivered += n as u64;
+                    self.framing = BodyFraming::Length {
+                        remaining: remaining - n as u64,
+                    };
+                    return Ok(n);
+                }
+                BodyFraming::Close => {
+                    if allowance == 0 {
+                        // Exactly at the cap: only a clean EOF
+                        // proves the body really ended here.
+                        let mut probe = [0u8; 1];
+                        if self.read_wire(&mut probe)? == 0 {
+                            self.framing = BodyFraming::Done;
+                            return Ok(0);
+                        }
+                        return self.fail_cap();
+                    }
+                    let want = (buf.len() as u64).min(allowance) as usize;
+                    let n = self.read_wire(&mut buf[..want])?;
+                    if n == 0 {
+                        self.framing = BodyFraming::Done;
+                        return Ok(0);
+                    }
+                    self.delivered += n as u64;
+                    return Ok(n);
+                }
+                BodyFraming::Chunked(state) => match state {
+                    ChunkState::Size => {
+                        let line = self.read_framing_line("chunk header")?;
+                        let size = match parse_chunk_size_line(&line) {
+                            Ok(size) => size,
+                            Err(e) => return self.fail(io::ErrorKind::InvalidData, e.to_string()),
+                        };
+                        if size == 0 {
+                            self.framing =
+                                BodyFraming::Chunked(ChunkState::Trailer { bytes: 0, lines: 0 });
+                        } else if allowance == 0 {
+                            return self.fail_cap();
+                        } else {
+                            self.framing =
+                                BodyFraming::Chunked(ChunkState::Data { remaining: size });
+                        }
+                    }
+                    ChunkState::Data { remaining } => {
+                        if allowance == 0 {
+                            return self.fail_cap();
+                        }
+                        let want = (buf.len() as u64).min(remaining).min(allowance) as usize;
+                        let n = self.read_wire(&mut buf[..want])?;
+                        if n == 0 {
+                            return self.fail(
+                                io::ErrorKind::UnexpectedEof,
+                                format!("truncated chunk body: {remaining} bytes of chunk missing"),
+                            );
+                        }
+                        self.delivered += n as u64;
+                        let left = remaining - n as u64;
+                        self.framing = BodyFraming::Chunked(if left == 0 {
+                            ChunkState::DataEnd
+                        } else {
+                            ChunkState::Data { remaining: left }
+                        });
+                        return Ok(n);
+                    }
+                    ChunkState::DataEnd => {
+                        let mut terminator = [0u8; 2];
+                        let mut filled = 0;
+                        while filled < terminator.len() {
+                            let n = self.read_wire(&mut terminator[filled..])?;
+                            if n == 0 {
+                                return self.fail(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "truncated chunk terminator".to_string(),
+                                );
+                            }
+                            filled += n;
+                        }
+                        if terminator != *b"\r\n" {
+                            return self.fail(
+                                io::ErrorKind::InvalidData,
+                                "chunk not terminated by CRLF".to_string(),
+                            );
+                        }
+                        self.framing = BodyFraming::Chunked(ChunkState::Size);
+                    }
+                    ChunkState::Trailer { bytes, lines } => {
+                        let line = self.read_framing_line("chunk trailer")?;
+                        if line.is_empty() {
+                            self.framing = BodyFraming::Done;
+                            return Ok(0);
+                        }
+                        if let Err(e) = validate_chunk_trailer_line(&line) {
+                            return self.fail(io::ErrorKind::InvalidData, e.to_string());
+                        }
+                        let bytes = bytes + line.len() as u64 + 2;
+                        let lines = lines + 1;
+                        if bytes > MAX_HTTP_HEAD_BYTES || lines > MAX_HTTP_HEADERS {
+                            return self.fail(
+                                io::ErrorKind::InvalidData,
+                                format!("chunk trailer exceeds {MAX_HTTP_HEAD_BYTES} byte cap"),
+                            );
+                        }
+                        self.framing = BodyFraming::Chunked(ChunkState::Trailer { bytes, lines });
+                    }
+                },
+            }
+        }
+    }
+}
 
 /// Build a raw HTTP request. Pure, so request shape is unit-testable.
 pub fn build_http_request(
@@ -505,6 +933,46 @@ pub fn decode_chunked(data: &[u8]) -> Result<Vec<u8>> {
     decode_chunked_capped(data, MAX_HTTP_BODY_BYTES)
 }
 
+/// Parse one chunk-size line (without its CRLF), shared by the
+/// buffered decoder and the streaming body reader so both refuse
+/// exactly the same hostile sizes by name.
+fn parse_chunk_size_line(line: &[u8]) -> Result<u64> {
+    if !line.is_ascii() || line.iter().any(|b| b.is_ascii_control()) {
+        return invalid("bad chunk header");
+    }
+    let line = std::str::from_utf8(line).unwrap_or("");
+    let mut parts = line.split(';');
+    let size_str = parts.next().unwrap_or("");
+    // Canonical hex size: digits only (no sign/space padding),
+    // no leading zero unless the size is exactly "0".
+    if size_str.is_empty()
+        || !size_str.bytes().all(|b| b.is_ascii_hexdigit())
+        || (size_str.len() > 1 && size_str.starts_with('0'))
+        || parts.any(|ext| ext.trim().is_empty())
+    {
+        return invalid(format!("bad chunk size: {size_str}"));
+    }
+    u64::from_str_radix(size_str, 16)
+        .map_err(|_| NetError::Invalid(format!("chunk size overflow: {size_str}")))
+}
+
+/// Validate one chunk trailer field line (without its CRLF),
+/// shared by the buffered decoder and the streaming reader.
+fn validate_chunk_trailer_line(trailer: &[u8]) -> Result<()> {
+    let Some(colon) = trailer.iter().position(|b| *b == b':') else {
+        return invalid("bad chunk trailer");
+    };
+    if colon == 0
+        || !trailer[..colon]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        || trailer.iter().any(|b| b.is_ascii_control() && *b != b'\t')
+    {
+        return invalid("bad chunk trailer");
+    }
+    Ok(())
+}
+
 /// [`decode_chunked`] refusing a decoded body over `cap` bytes,
 /// checked before each chunk is copied out.
 pub fn decode_chunked_capped(data: &[u8], cap: u64) -> Result<Vec<u8>> {
@@ -514,24 +982,7 @@ pub fn decode_chunked_capped(data: &[u8], cap: u64) -> Result<Vec<u8>> {
         let Some(line_end) = find_crlf(&data[pos..]) else {
             return invalid("truncated chunk header");
         };
-        let line = &data[pos..pos + line_end];
-        if !line.is_ascii() || line.iter().any(|b| b.is_ascii_control()) {
-            return invalid("bad chunk header");
-        }
-        let line = std::str::from_utf8(line).unwrap_or("");
-        let mut parts = line.split(';');
-        let size_str = parts.next().unwrap_or("");
-        // Canonical hex size: digits only (no sign/space padding),
-        // no leading zero unless the size is exactly "0".
-        if size_str.is_empty()
-            || !size_str.bytes().all(|b| b.is_ascii_hexdigit())
-            || (size_str.len() > 1 && size_str.starts_with('0'))
-            || parts.any(|ext| ext.trim().is_empty())
-        {
-            return invalid(format!("bad chunk size: {size_str}"));
-        }
-        let size = usize::from_str_radix(size_str, 16)
-            .map_err(|_| NetError::Invalid(format!("bad chunk size: {size_str}")))?;
+        let size = parse_chunk_size_line(&data[pos..pos + line_end])?;
         pos += line_end + 2;
         if size == 0 {
             // Trailer section: field lines ended by an empty line,
@@ -547,30 +998,18 @@ pub fn decode_chunked_capped(data: &[u8], cap: u64) -> Result<Vec<u8>> {
                     }
                     return Ok(out);
                 }
-                let trailer = &data[pos..pos + end];
-                let Some(colon) = trailer.iter().position(|b| *b == b':') else {
-                    return invalid("bad chunk trailer");
-                };
-                if colon == 0
-                    || !trailer[..colon]
-                        .iter()
-                        .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
-                    || trailer.iter().any(|b| b.is_ascii_control() && *b != b'\t')
-                {
-                    return invalid("bad chunk trailer");
-                }
+                validate_chunk_trailer_line(&data[pos..pos + end])?;
                 pos += end + 2;
             }
         }
-        let end = pos
-            .checked_add(size)
-            .ok_or_else(|| NetError::Invalid("chunk size overflow".into()))?;
-        if end > data.len() {
+        if size > (data.len() - pos) as u64 {
             return invalid("truncated chunk body");
         }
-        if out.len() as u64 + size as u64 > cap {
+        if out.len() as u64 + size > cap {
             return invalid(format!("response body exceeds {cap} byte cap"));
         }
+        // `size` fits the remaining slice, so it fits `usize`.
+        let end = pos + size as usize;
         out.extend_from_slice(&data[pos..end]);
         pos = end;
         if data[pos..].starts_with(b"\r\n") {
@@ -656,6 +1095,45 @@ fn write_streamed_body(
         std::mem::swap(&mut current, &mut pending);
         pending_len = n;
     }
+}
+
+/// Parse a response status line and headers under the shared
+/// head limits ([`MAX_NET_LINE_BYTES`] per line,
+/// [`MAX_HTTP_HEAD_BYTES`] and [`MAX_HTTP_HEADERS`] overall),
+/// leaving `reader` positioned at the body. Used by both the
+/// buffered and streaming response paths.
+fn read_response_head<R: BufRead>(reader: &mut R) -> Result<(u16, String, Vec<(String, String)>)> {
+    let status_line = read_line_capped(reader, MAX_NET_LINE_BYTES, "status line")?;
+    let mut parts = status_line.trim_end().splitn(3, ' ');
+    let _version = parts.next().unwrap_or("");
+    let status: u16 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| NetError::Invalid(format!("bad status line: {status_line:?}")))?;
+    let reason = parts.next().unwrap_or("").to_string();
+
+    let mut response_headers = Vec::new();
+    let mut head_bytes = status_line.len() as u64;
+    loop {
+        let line = read_line_capped(reader, MAX_NET_LINE_BYTES, "header line")?;
+        if line.is_empty() {
+            break;
+        }
+        head_bytes += line.len() as u64;
+        if head_bytes > MAX_HTTP_HEAD_BYTES || response_headers.len() >= MAX_HTTP_HEADERS {
+            return invalid(format!(
+                "response head exceeds {MAX_HTTP_HEAD_BYTES} byte cap"
+            ));
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            response_headers.push((name.trim().to_string(), value.trim().to_string()));
+        }
+    }
+    Ok((status, reason, response_headers))
 }
 
 impl HttpClient {
@@ -793,6 +1271,115 @@ impl HttpClient {
         invalid("too many redirects")
     }
 
+    /// One request whose response body is streamed: returns
+    /// as soon as the response head is parsed, with the body
+    /// behind an [`HttpBodyReader`] the caller drains in
+    /// bounded pieces, so a large download (a store delta,
+    /// say) is never held whole in memory. The request side
+    /// is exactly [`HttpClient::request`]'s (an optional
+    /// in-memory body); auth, custom headers, TLS, timeouts,
+    /// and the response-head limits are shared with it.
+    ///
+    /// The body is capped at `min(max_bytes,
+    /// self.max_body_bytes)`, enforced while streaming and
+    /// never by silent truncation: a declared
+    /// `Content-Length` over the cap is refused before this
+    /// returns, and a chunked or close-delimited body that
+    /// grows past the cap delivers exactly the cap and then
+    /// fails the next read. A body of exactly the cap,
+    /// properly terminated, succeeds. Callers that need a
+    /// cap above the client's default must raise
+    /// [`HttpClient::max_body_bytes`] as well as passing
+    /// `max_bytes`. Read the body until `Ok(0)` to validate
+    /// its framing; see [`HttpStreamingResponse`].
+    ///
+    /// Redirects follow [`HttpClient::request`]'s rules for
+    /// bodyless requests (including 303 switching to GET,
+    /// and `follow_redirects == false` returning the
+    /// redirect unfollowed for callers that validate each
+    /// hop themselves), with one tightening: a request body
+    /// is never replayed. A redirect that would need a
+    /// non-empty body resent (301/302/307/308) is returned
+    /// to the caller unfollowed, body stream included,
+    /// matching [`HttpClient::request_reader`]. Intermediate
+    /// redirect bodies are dropped unread (the connection
+    /// closes), so their framing and size are not judged;
+    /// only the returned response's body is validated.
+    pub fn request_streaming(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+        max_bytes: u64,
+    ) -> Result<HttpStreamingResponse> {
+        let cap = max_bytes.min(self.max_body_bytes);
+        let mut current = Url::parse(url)?;
+        let mut method = method.to_string();
+        let mut body: Option<Vec<u8>> = body.map(<[u8]>::to_vec);
+        for _ in 0..=self.max_redirects {
+            let (status, reason, response_headers, reader) =
+                self.open_response(&method, &current, headers, body.as_deref())?;
+            let redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
+            let location = response_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("Location"))
+                .map(|(_, v)| v.clone());
+            let switches_to_get = status == 303 && method != "HEAD";
+            let replayable = body.as_deref().is_none_or(|body| body.is_empty());
+            if !redirect
+                || !self.follow_redirects
+                || location.is_none()
+                || (!switches_to_get && !replayable)
+            {
+                let body = HttpBodyReader::new(reader, &method, status, &response_headers, cap)?;
+                return Ok(HttpStreamingResponse {
+                    status,
+                    reason,
+                    headers: response_headers,
+                    url: current,
+                    body,
+                });
+            }
+            // Following: the intermediate body is dropped
+            // unread with its connection, never drained.
+            drop(reader);
+            current = current.resolve(location.as_deref().unwrap_or_default())?;
+            if switches_to_get {
+                method = "GET".to_string();
+                body = None;
+            }
+        }
+        invalid("too many redirects")
+    }
+
+    /// Connect (TLS when `https`), send the request head and
+    /// optional in-memory body, and parse the response head,
+    /// leaving the connection positioned at the body. Shared
+    /// by the buffered and streaming response paths so their
+    /// wire behavior and head limits cannot drift apart.
+    fn open_response(
+        &self,
+        method: &str,
+        url: &Url,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> Result<(
+        u16,
+        String,
+        Vec<(String, String)>,
+        BufReader<Box<dyn ReadWrite>>,
+    )> {
+        let mut reader = self.open_stream(
+            method,
+            url,
+            headers,
+            body.map(|bytes| RequestBody::Bytes(bytes)),
+        )?;
+        let (status, reason, response_headers) = read_response_head(&mut reader)?;
+        Ok((status, reason, response_headers, reader))
+    }
+
     fn request_once(
         &self,
         method: &str,
@@ -803,13 +1390,18 @@ impl HttpClient {
         self.request_once_body(method, url, headers, body.map(RequestBody::Bytes))
     }
 
-    fn request_once_body(
+    /// Connect (TLS when `https`) and send the request head
+    /// plus body, returning the connection ready to read the
+    /// response from. The one place wire requests are sent,
+    /// shared by buffered, streamed-request, and
+    /// streamed-response calls.
+    fn open_stream(
         &self,
         method: &str,
         url: &Url,
         headers: &[(String, String)],
         body: Option<RequestBody<'_>>,
-    ) -> Result<HttpResponse> {
+    ) -> Result<BufReader<Box<dyn ReadWrite>>> {
         if url.scheme != "http" && url.scheme != "https" {
             return Err(NetError::Unsupported("only http:// and https:// urls"));
         }
@@ -846,38 +1438,18 @@ impl HttpClient {
                 write_streamed_body(&mut stream, reader, len)?;
             }
         }
-        let mut reader = BufReader::new(stream);
+        Ok(BufReader::new(stream))
+    }
 
-        let status_line = read_line_capped(&mut reader, MAX_NET_LINE_BYTES, "status line")?;
-        let mut parts = status_line.trim_end().splitn(3, ' ');
-        let _version = parts.next().unwrap_or("");
-        let status: u16 = parts
-            .next()
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| NetError::Invalid(format!("bad status line: {status_line:?}")))?;
-        let reason = parts.next().unwrap_or("").to_string();
-
-        let mut response_headers = Vec::new();
-        let mut head_bytes = status_line.len() as u64;
-        loop {
-            let line = read_line_capped(&mut reader, MAX_NET_LINE_BYTES, "header line")?;
-            if line.is_empty() {
-                break;
-            }
-            head_bytes += line.len() as u64;
-            if head_bytes > MAX_HTTP_HEAD_BYTES || response_headers.len() >= MAX_HTTP_HEADERS {
-                return invalid(format!(
-                    "response head exceeds {MAX_HTTP_HEAD_BYTES} byte cap"
-                ));
-            }
-            let line = line.trim_end_matches(['\r', '\n']);
-            if line.is_empty() {
-                break;
-            }
-            if let Some((name, value)) = line.split_once(':') {
-                response_headers.push((name.trim().to_string(), value.trim().to_string()));
-            }
-        }
+    fn request_once_body(
+        &self,
+        method: &str,
+        url: &Url,
+        headers: &[(String, String)],
+        body: Option<RequestBody<'_>>,
+    ) -> Result<HttpResponse> {
+        let mut reader = self.open_stream(method, url, headers, body)?;
+        let (status, reason, response_headers) = read_response_head(&mut reader)?;
 
         let header = |name: &str| {
             response_headers
@@ -3537,6 +4109,430 @@ mod tests {
         assert_eq!(ftp.stor_reader("up.bin", &mut reader).unwrap(), 4);
         assert_eq!(*uploaded.lock().unwrap(), vec![9, 8, 7, 6]);
         ftp.quit();
+    }
+
+    /// Drain a streamed body in fixed-size pieces, returning
+    /// the bytes and how many non-empty reads produced them.
+    fn chief1841_drain_pieces(
+        body: &mut HttpBodyReader,
+        piece: usize,
+    ) -> io::Result<(Vec<u8>, usize)> {
+        let mut out = Vec::new();
+        let mut pieces = 0;
+        loop {
+            let mut buf = vec![0u8; piece];
+            let n = body.read(&mut buf)?;
+            if n == 0 {
+                return Ok((out, pieces));
+            }
+            pieces += 1;
+            out.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    #[test]
+    fn chief1841_content_length_streaming_in_pieces() {
+        // The server withholds the second half until the
+        // client has read the first: the body is genuinely
+        // streamed, not buffered whole before returning.
+        use std::sync::mpsc;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\nhello",
+                )
+                .unwrap();
+            release_rx.recv().unwrap();
+            stream.write_all(b" world").unwrap();
+        });
+        let mut client = HttpClient::default();
+        client.timeout = Duration::from_secs(10);
+        let mut response = client
+            .request_streaming(
+                "GET",
+                &format!("http://127.0.0.1:{port}/x"),
+                &[],
+                None,
+                1024,
+            )
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert!(response.is_success());
+        assert_eq!(response.header("Content-Type"), Some("text/plain"));
+        assert_eq!(response.content_length(), Some(11));
+        let mut first = [0u8; 5];
+        response.body.read_exact(&mut first).unwrap();
+        assert_eq!(&first, b"hello");
+        assert_eq!(response.body.bytes_read(), 5);
+        release_tx.send(()).unwrap();
+        let (rest, pieces) = chief1841_drain_pieces(&mut response.body, 3).unwrap();
+        assert_eq!(rest, b" world");
+        assert!(pieces >= 2, "body arrived in {pieces} pieces");
+        assert_eq!(response.body.bytes_read(), 11);
+        // Clean EOF is stable.
+        assert_eq!(response.body.read(&mut [0u8; 4]).unwrap(), 0);
+    }
+
+    #[test]
+    fn chief1841_chunked_streaming() {
+        let (base, _) = mock_http(|_| {
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: 1\r\n\r\n"
+                .to_vec()
+        });
+        let client = HttpClient::default();
+        // Cap exactly at the decoded size succeeds.
+        let mut response = client
+            .request_streaming("GET", &format!("{base}/x"), &[], None, 11)
+            .unwrap();
+        assert_eq!(response.content_length(), None);
+        let (body, pieces) = chief1841_drain_pieces(&mut response.body, 2).unwrap();
+        assert_eq!(body, b"hello world");
+        assert!(pieces >= 6, "body arrived in {pieces} pieces");
+        assert_eq!(response.body.bytes_read(), 11);
+        assert_eq!(response.body.read(&mut [0u8; 4]).unwrap(), 0);
+    }
+
+    #[test]
+    fn chief1841_close_delimited_and_no_body_streaming() {
+        // No length, no chunking: body runs to connection
+        // close, as the buffered reader already supported.
+        let (base, _) = mock_http(|_| b"HTTP/1.1 200 OK\r\n\r\nhello".to_vec());
+        let client = HttpClient::default();
+        let mut response = client
+            .request_streaming("GET", &format!("{base}/x"), &[], None, 5)
+            .unwrap();
+        assert_eq!(response.content_length(), None);
+        let (body, _) = chief1841_drain_pieces(&mut response.body, 2).unwrap();
+        assert_eq!(body, b"hello");
+        // HEAD: declared length describes a hypothetical GET
+        // body; the streamed body is empty.
+        let (base, _) = mock_http(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n".to_vec());
+        let mut response = client
+            .request_streaming("HEAD", &format!("{base}/x"), &[], None, 5)
+            .unwrap();
+        assert_eq!(response.body.read(&mut [0u8; 4]).unwrap(), 0);
+        assert_eq!(response.body.bytes_read(), 0);
+    }
+
+    #[test]
+    fn chief1841_cap_exceeded_mid_stream() {
+        let client = HttpClient::default();
+        // Chunked: exactly the cap is delivered, then the
+        // next read fails by name instead of truncating.
+        let (base, _) = mock_http(|_| {
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+                .to_vec()
+        });
+        let mut response = client
+            .request_streaming("GET", &format!("{base}/x"), &[], None, 8)
+            .unwrap();
+        let mut collected = Vec::new();
+        let err = loop {
+            let mut buf = [0u8; 3];
+            match response.body.read(&mut buf) {
+                Ok(0) => panic!("over-cap body reported clean EOF"),
+                Ok(n) => collected.extend_from_slice(&buf[..n]),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(collected, b"hello wo");
+        assert!(err.to_string().contains("byte cap"), "{err}");
+        assert_eq!(response.body.bytes_read(), 8);
+        // Failure is terminal, never a later clean EOF.
+        let err = response.body.read(&mut [0u8; 4]).unwrap_err();
+        assert!(err.to_string().contains("byte cap"), "{err}");
+        // Declared length over the cap: refused up front.
+        let (base, _) = mock_http(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n".to_vec());
+        let err = client
+            .request_streaming("GET", &format!("{base}/x"), &[], None, 10)
+            .unwrap_err();
+        assert!(err.to_string().contains("byte cap"), "{err}");
+        // Close-delimited over the cap: cut at the cap, error.
+        let (base, _) = mock_http(|_| {
+            let mut r = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+            r.extend_from_slice(&[b'x'; 50]);
+            r
+        });
+        let mut response = client
+            .request_streaming("GET", &format!("{base}/x"), &[], None, 10)
+            .unwrap();
+        let mut collected = Vec::new();
+        let err = response.body.read_to_end(&mut collected).unwrap_err();
+        assert!(err.to_string().contains("byte cap"), "{err}");
+        assert_eq!(collected.len(), 10);
+        // The client's own cap still binds when it is tighter
+        // than the caller's max_bytes.
+        let (base, _) =
+            mock_http(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec());
+        let mut tight = HttpClient::default();
+        tight.max_body_bytes = 4;
+        let err = tight
+            .request_streaming("GET", &format!("{base}/x"), &[], None, 100)
+            .unwrap_err();
+        assert!(err.to_string().contains("4 byte cap"), "{err}");
+    }
+
+    #[test]
+    fn chief1841_redirect_get_streaming() {
+        let (base, captured) = mock_http(|request| {
+            if request.starts_with("GET /old ") {
+                b"HTTP/1.1 302 Found\r\nLocation: /new\r\nContent-Length: 0\r\n\r\n".to_vec()
+            } else {
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+                    .to_vec()
+            }
+        });
+        let client = HttpClient::default();
+        let mut response = client
+            .request_streaming("GET", &format!("{base}/old"), &[], None, 1024)
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.url.path, "/new");
+        let (body, _) = chief1841_drain_pieces(&mut response.body, 2).unwrap();
+        assert_eq!(body, b"hello");
+        assert_eq!(captured.lock().unwrap().len(), 2);
+        // follow_redirects == false returns the redirect
+        // unfollowed, for callers validating each hop.
+        let mut manual = HttpClient::default();
+        manual.follow_redirects = false;
+        let mut response = manual
+            .request_streaming("GET", &format!("{base}/old"), &[], None, 1024)
+            .unwrap();
+        assert_eq!(response.status, 302);
+        assert_eq!(response.header("Location"), Some("/new"));
+        assert_eq!(response.body.read(&mut [0u8; 4]).unwrap(), 0);
+        assert_eq!(captured.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn chief1841_redirect_never_replays_body() {
+        // 307 would need the body resent: the redirect comes
+        // back unfollowed and no second request is sent.
+        let (base, captured) = mock_http(|request| {
+            if request.starts_with("POST /submit ") {
+                b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /elsewhere\r\nContent-Length: 2\r\n\r\nno"
+                    .to_vec()
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nreplayed!".to_vec()
+            }
+        });
+        let client = HttpClient::default();
+        let mut response = client
+            .request_streaming(
+                "POST",
+                &format!("{base}/submit"),
+                &[],
+                Some(b"payload"),
+                1024,
+            )
+            .unwrap();
+        assert_eq!(response.status, 307);
+        let (body, _) = chief1841_drain_pieces(&mut response.body, 8).unwrap();
+        assert_eq!(body, b"no");
+        let captured = captured.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert!(captured[0].contains("payload"));
+        drop(captured);
+        // 303 switches to a bodyless GET, which is followed.
+        let (base, captured) = mock_http(|request| {
+            if request.starts_with("POST /submit ") {
+                b"HTTP/1.1 303 See Other\r\nLocation: /done\r\nContent-Length: 0\r\n\r\n".to_vec()
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone".to_vec()
+            }
+        });
+        let mut response = client
+            .request_streaming(
+                "POST",
+                &format!("{base}/submit"),
+                &[],
+                Some(b"payload"),
+                1024,
+            )
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let (body, _) = chief1841_drain_pieces(&mut response.body, 8).unwrap();
+        assert_eq!(body, b"done");
+        let captured = captured.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert!(captured[1].starts_with("GET /done "), "{}", captured[1]);
+        assert!(!captured[1].contains("payload"));
+    }
+
+    #[test]
+    fn chief1841_truncated_body_error() {
+        let client = HttpClient::default();
+        // Declared length not delivered before close.
+        let (base, _) = mock_http(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhi".to_vec());
+        let mut response = client
+            .request_streaming("GET", &format!("{base}/x"), &[], None, 1024)
+            .unwrap();
+        let mut collected = Vec::new();
+        let err = response.body.read_to_end(&mut collected).unwrap_err();
+        assert_eq!(collected, b"hi");
+        assert!(err.to_string().contains("truncated"), "{err}");
+        // Still an error on the next read, never clean EOF.
+        assert!(response.body.read(&mut [0u8; 4]).is_err());
+        // Chunk data cut short.
+        let (base, _) = mock_http(|_| {
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel".to_vec()
+        });
+        let mut response = client
+            .request_streaming("GET", &format!("{base}/x"), &[], None, 1024)
+            .unwrap();
+        let mut collected = Vec::new();
+        let err = response.body.read_to_end(&mut collected).unwrap_err();
+        assert_eq!(collected, b"hel");
+        assert!(err.to_string().contains("truncated chunk body"), "{err}");
+        // Terminal chunk without the closing empty line.
+        let (base, _) = mock_http(|_| {
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n".to_vec()
+        });
+        let mut response = client
+            .request_streaming("GET", &format!("{base}/x"), &[], None, 1024)
+            .unwrap();
+        let mut collected = Vec::new();
+        let err = response.body.read_to_end(&mut collected).unwrap_err();
+        assert_eq!(collected, b"hello");
+        assert!(err.to_string().contains("truncated chunk trailer"), "{err}");
+    }
+
+    #[test]
+    fn chief1841_chunk_size_overflow_and_hostile_refusal() {
+        let client = HttpClient::default();
+        // Framing refusals that surface while reading.
+        let read_cases: Vec<(Vec<u8>, &str)> = vec![
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffffff\r\n"
+                    .to_vec(),
+                "chunk size overflow",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n".to_vec(),
+                "bad chunk size",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n01\r\na\r\n0\r\n\r\n"
+                    .to_vec(),
+                "bad chunk size",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\nhello\r\n0\r\n\r\n"
+                    .to_vec(),
+                "not terminated by CRLF",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n"
+                    .to_vec(),
+                "chunk not terminated by CRLF",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nGARBAGE\r\n\r\n"
+                    .to_vec(),
+                "bad chunk trailer",
+            ),
+        ];
+        for (raw, expected) in read_cases {
+            let (base, _) = mock_http(move |_| raw.clone());
+            let mut response = client
+                .request_streaming("GET", &format!("{base}/x"), &[], None, 1024)
+                .unwrap();
+            let mut collected = Vec::new();
+            let err = response.body.read_to_end(&mut collected).unwrap_err();
+            assert!(
+                err.to_string().contains(expected),
+                "expected {expected:?}, got {err}"
+            );
+        }
+        // Header/body mismatches refused before any body byte.
+        let head_cases: Vec<(Vec<u8>, &str)> = vec![
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"
+                    .to_vec(),
+                "duplicate Content-Length",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+                    .to_vec(),
+                "Content-Length with chunked",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 12x\r\n\r\nhello".to_vec(),
+                "bad Content-Length",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999\r\n\r\n".to_vec(),
+                "Content-Length overflow",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nhello".to_vec(),
+                "unsupported Transfer-Encoding",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+                    .to_vec(),
+                "unsupported Transfer-Encoding",
+            ),
+        ];
+        for (raw, expected) in head_cases {
+            let (base, _) = mock_http(move |_| raw.clone());
+            let err = client
+                .request_streaming("GET", &format!("{base}/x"), &[], None, 1024)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains(expected),
+                "expected {expected:?}, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn chief1841_chunked_truncation_mutation_never_panics() {
+        let client = HttpClient::default();
+        let full: &[u8] = b"5\r\nhello\r\n6\r\n world\r\n0\r\nX-T: 1\r\n\r\n";
+        // Every proper prefix is an incomplete body: an
+        // error, never a panic and never clean EOF.
+        for cut in 0..full.len() {
+            let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            raw.extend_from_slice(&full[..cut]);
+            let (base, _) = mock_http(move |_| raw.clone());
+            let mut response = client
+                .request_streaming("GET", &format!("{base}/x"), &[], None, 1024)
+                .unwrap();
+            let mut collected = Vec::new();
+            assert!(
+                response.body.read_to_end(&mut collected).is_err(),
+                "prefix of {cut} bytes accepted"
+            );
+        }
+        // Mutated chunk sizes are refused, not reinterpreted.
+        for mutated in [b'z', b'9', b'0'] {
+            let mut payload = full.to_vec();
+            payload[0] = mutated;
+            let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            raw.extend_from_slice(&payload);
+            let (base, _) = mock_http(move |_| raw.clone());
+            let mut response = client
+                .request_streaming("GET", &format!("{base}/x"), &[], None, 1024)
+                .unwrap();
+            let mut collected = Vec::new();
+            assert!(
+                response.body.read_to_end(&mut collected).is_err(),
+                "mutated size {:?} accepted",
+                mutated as char
+            );
+        }
     }
 
     #[test]

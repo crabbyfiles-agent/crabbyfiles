@@ -494,9 +494,9 @@ pub use net::{
     parse_epsv_response, parse_feat_reply, parse_list_line, parse_mlsd_line, parse_mlsd_time,
     parse_multistatus, parse_pasv_response, percent_decode, percent_encode, xml_escape,
     DavCapabilities, DavClient, DavEntry, DavHead, DavLock, DavRange, FtpClient, FtpEntry,
-    HttpClient, HttpResponse, NetError, Url, MAX_DAV_LISTING_BYTES, MAX_FTP_FILE_BYTES,
-    MAX_FTP_LISTING_BYTES, MAX_FTP_REPLY_BYTES, MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADERS,
-    MAX_HTTP_HEAD_BYTES, MAX_NET_LINE_BYTES,
+    HttpBodyReader, HttpClient, HttpResponse, HttpStreamingResponse, NetError, Url,
+    MAX_DAV_LISTING_BYTES, MAX_FTP_FILE_BYTES, MAX_FTP_LISTING_BYTES, MAX_FTP_REPLY_BYTES,
+    MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADERS, MAX_HTTP_HEAD_BYTES, MAX_NET_LINE_BYTES,
 };
 
 pub use library::{
