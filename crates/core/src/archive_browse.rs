@@ -42,6 +42,7 @@
 use std::collections::HashMap;
 
 use crate::archive::ArchiveEntry;
+use crate::entry::lower_cow;
 use crate::unicode_norm::equivalence_key;
 
 /// Deepest entry path (components) the browser will index.
@@ -448,19 +449,27 @@ impl ArchiveTree {
                 }
             }
             let mut children = std::mem::take(&mut self.nodes[i].children);
+            // Chief1441: lowercase each child name once, not
+            // twice per comparison (a flat 100k-entry archive
+            // sorted with ~1.7M comparisons allocated ~3.4M
+            // strings). Stable sort over positions with the
+            // identical comparator keys, so tie order is
+            // unchanged.
+            let lowers: Vec<String> = children
+                .iter()
+                .map(|&c| self.nodes[c].name.to_lowercase())
+                .collect();
             let nodes = &self.nodes;
-            children.sort_by(|&a, &b| {
+            let mut order: Vec<usize> = (0..children.len()).collect();
+            order.sort_by(|&x, &y| {
+                let (a, b) = (children[x], children[y]);
                 nodes[b]
                     .is_dir()
                     .cmp(&nodes[a].is_dir())
-                    .then_with(|| {
-                        nodes[a]
-                            .name
-                            .to_lowercase()
-                            .cmp(&nodes[b].name.to_lowercase())
-                    })
+                    .then_with(|| lowers[x].cmp(&lowers[y]))
                     .then_with(|| nodes[a].full.cmp(&nodes[b].full))
             });
+            children = order.into_iter().map(|x| children[x]).collect();
             self.nodes[i].children = children;
         }
         self.diagnostics.equivalent_groups = equivalent_groups;
@@ -557,15 +566,17 @@ impl ArchiveTree {
         }
         let mut ranked: Vec<(SearchMatchKind, usize, usize)> = Vec::new();
         for (i, node) in self.nodes.iter().enumerate().skip(1) {
-            let name = node.name.to_lowercase();
-            let full = node.full.to_lowercase();
+            // Borrow when already lowercase (most archive
+            // paths); exact same strings either way.
+            let name = lower_cow(&node.name);
+            let full = lower_cow(&node.full);
             // A hit's kind is its weakest term: every term must
             // match somewhere, and one parent-only term keeps
             // the row below rows matching in their own name.
             let mut kind = SearchMatchKind::ExactName;
             let mut matched = true;
             for term in &terms {
-                let term_kind = if &name == term {
+                let term_kind = if name.as_ref() == term.as_str() {
                     SearchMatchKind::ExactName
                 } else if name.starts_with(term.as_str()) {
                     SearchMatchKind::NamePrefix
@@ -1039,5 +1050,39 @@ mod tests {
         let tree = ArchiveTree::build(&[entry("/", 0, true), entry("./", 0, true)]);
         assert!(tree.children("").is_empty());
         assert_eq!(tree.diagnostics().unsafe_count(), 2);
+    }
+
+    #[test]
+    fn chief1441_cached_sort_and_search_semantics() {
+        // Folders first, then case-insensitive name, then full
+        // path for case-only ties (A.txt before a.txt).
+        let entries = vec![
+            entry("b.txt", 1, false),
+            entry("aaa.txt", 1, false),
+            entry("Zdir/", 0, true),
+            entry("a.txt", 1, false),
+            entry("A.txt", 1, false),
+            entry("Mdir/", 0, true),
+        ];
+        let tree = ArchiveTree::build(&entries);
+        let names: Vec<String> = tree.children("").iter().map(|r| r.name.clone()).collect();
+        assert_eq!(
+            names,
+            ["Mdir", "Zdir", "A.txt", "a.txt", "aaa.txt", "b.txt"]
+        );
+        // Search ranking unchanged for upper/lowercase paths.
+        let entries = vec![
+            entry("Docs/REPORT.txt", 1, false),
+            entry("report.txt", 1, false),
+            entry("my-report.txt", 1, false),
+        ];
+        let tree = ArchiveTree::build(&entries);
+        let hits = tree.search("REPORT", 10);
+        let fulls: Vec<&str> = hits.iter().map(|r| r.full.as_str()).collect();
+        assert_eq!(
+            fulls,
+            ["report.txt", "Docs/REPORT.txt", "my-report.txt"],
+            "exact/prefix name hits rank above substring"
+        );
     }
 }
