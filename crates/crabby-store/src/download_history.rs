@@ -21,45 +21,7 @@ pub const MAX_BYTES: usize = 256 * 1024;
 pub const MAX_ENTRIES: usize = 500;
 
 fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
-    if text.trim().is_empty() || text.trim() != text {
-        return Err(format!("{what} is empty or padded"));
-    }
-    if text.chars().count() > max {
-        return Err(format!("{what} over {max} chars; refusing"));
-    }
-    if text
-        .chars()
-        .any(|c| c.is_control() || crate::is_format_char(c) || c == '|' || c == ';')
-    {
-        return Err(format!("{what} holds control or separator characters"));
-    }
-    let lower = text.to_ascii_lowercase();
-    for marker in [
-        "password=",
-        "password:",
-        "token=",
-        "secret=",
-        "api_key=",
-        "apikey=",
-        "private key",
-        "bearer ",
-    ] {
-        if lower.contains(marker) {
-            return Err(format!(
-                "{what} carries credential-shaped material; refusing to store secrets"
-            ));
-        }
-    }
-    if let Some(pos) = lower.find("://") {
-        let rest = &lower[pos + 3..];
-        let authority = rest.split('/').next().unwrap_or("");
-        if authority.contains('@') {
-            return Err(format!(
-                "{what} carries URL credentials; refusing to store secrets"
-            ));
-        }
-    }
-    Ok(())
+    foundation::text::valid_store_text(text, what, max)
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
     foundation::text::parse_canonical_u64_field(text, what)
