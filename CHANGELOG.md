@@ -68,6 +68,45 @@ version (currently 0.2.0, pre-release).
   equivalence tests (final sigma, first-wins dedupe,
   duplicate tombstones, move-vertical reference model).
 
+### Chief 1441 cycle 2026-12-27: Explorer/core perf bundle -- batch-rename grouping, shared search match cache, allocation-free organize/archive scans
+
+- `rename::plan_batch_rename` is no longer quadratic in the
+  batch and linear-in-folder per row: equivalence keys are
+  computed once per name, rows are grouped by parent with
+  target/source/moving-source key-count maps (duplicate =
+  count >= 2 in the parent group), and each distinct parent
+  directory is scanned once into a key-to-names map instead
+  of once per row. A 10k-row batch in a 100k-file folder
+  previously cost on the order of 10^9 equivalence-key
+  computations. Conflict semantics unchanged: duplicate
+  targets/sources, existing non-moving occupants,
+  chain/swap moving sources, case-only self-renames, and
+  the unreadable-parent existence-probe fallback.
+  `analyze_batch_rename` likewise precomputes keys and
+  counts instead of an O(n^2) pairwise scan recomputing
+  both keys per comparison.
+- `search::Query` matching shares one lazy per-entry cache
+  across all terms (and `!`/`|` recursion): the lowercased
+  name and formatted modified date are computed at most
+  once per entry, and filter-only queries (`ext:`/`size:`/
+  `kind:`) no longer lowercase every name in a 100k-entry
+  index at all. Path terms skip the backslash-replace
+  allocation when no backslash is present.
+- New `entry::lower_cow`: exactly `to_lowercase()`, borrowed
+  when the text is already its own lowercase form.
+  `organize_plan` rule matching uses it for name/needle/
+  prefix/suffix (and skips name lowering entirely when no
+  name condition is set), and compares extensions
+  allocation-free instead of normalizing per candidate;
+  `archive_browse` search uses it for name/full-path.
+- `archive_browse` child sorting lowercases each child name
+  once instead of twice per comparison (a flat 100k-entry
+  archive previously allocated millions of strings to
+  sort); stable order and tie-breaking unchanged.
+- Pinned by new `chief1441*` tests in rename, search,
+  organize_plan, and archive_browse, including a 2000-row
+  batch in a 4000-file folder and non-ASCII extension
+  non-folding. No new dependencies; CI untouched (off).
 ### Chief 1441 cycle 2026-12-27 lane 2: Search residuals -- bounded length guards, fold-free validators, indexed unit lookup
 
 - Length guards no longer scan hostile input whole

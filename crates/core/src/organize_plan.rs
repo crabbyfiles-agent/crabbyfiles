@@ -58,7 +58,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use crate::dup_detect::sanitize_display_name;
-use crate::entry::format_date_utc;
+use crate::entry::{format_date_utc, lower_cow};
 use crate::grouping::wildcard_match;
 use crate::rename::validate_new_name;
 use crate::sha256::{sha256, to_hex};
@@ -295,28 +295,39 @@ impl OrganizeRuleSpec {
         let name = candidate.file_name();
         if !self.extensions.is_empty() {
             let ext = extension_of(&name);
-            if !self
-                .extensions
-                .iter()
-                .any(|e| normalize_extension(e) == ext)
-            {
+            // `normalize_extension(e) == ext` without allocating
+            // per candidate per extension: normalization is
+            // trim + strip leading dots + ASCII-lowercase (byte
+            // length preserving), and `ext` is already
+            // ASCII-lowercased, so this comparison is exact.
+            if !self.extensions.iter().any(|e| {
+                let trimmed = e.trim().trim_start_matches('.');
+                trimmed.len() == ext.len() && trimmed.eq_ignore_ascii_case(&ext)
+            }) {
                 return false;
             }
         }
-        let lower = name.to_lowercase();
-        if let Some(needle) = &self.name_contains {
-            if !lower.contains(&needle.to_lowercase()) {
-                return false;
+        // Chief1441: only lowercase the name when a name condition
+        // actually needs it, borrow when already lowercase, and
+        // don't re-lowercase the rule's needle/prefix/suffix for
+        // every candidate in a large folder scan.
+        if self.name_contains.is_some() || self.name_prefix.is_some() || self.name_suffix.is_some()
+        {
+            let lower = lower_cow(&name);
+            if let Some(needle) = &self.name_contains {
+                if !lower.contains(lower_cow(needle).as_ref()) {
+                    return false;
+                }
             }
-        }
-        if let Some(prefix) = &self.name_prefix {
-            if !lower.starts_with(&prefix.to_lowercase()) {
-                return false;
+            if let Some(prefix) = &self.name_prefix {
+                if !lower.starts_with(lower_cow(prefix).as_ref()) {
+                    return false;
+                }
             }
-        }
-        if let Some(suffix) = &self.name_suffix {
-            if !lower.ends_with(&suffix.to_lowercase()) {
-                return false;
+            if let Some(suffix) = &self.name_suffix {
+                if !lower.ends_with(lower_cow(suffix).as_ref()) {
+                    return false;
+                }
             }
         }
         if let Some(glob) = &self.name_glob {
@@ -2195,5 +2206,34 @@ mod tests {
             plan.moves[0].to,
             PathBuf::from("/base/no-extension/LICENSE")
         );
+    }
+
+    #[test]
+    fn chief1441_rule_match_alloc_free_semantics() {
+        let mut rule = OrganizeRuleSpec::new("r", "dest");
+        // Unnormalized extension spellings fold exactly as
+        // normalize_extension did (trim, leading dots, ASCII case).
+        rule.extensions = vec![" .PDF ".into(), "..Txt".into(), "md".into()];
+        assert!(rule.matches(&OrganizeCandidate::new("/x/Report.PDF", 1), 0));
+        assert!(rule.matches(&OrganizeCandidate::new("/x/notes.txt", 1), 0));
+        assert!(!rule.matches(&OrganizeCandidate::new("/x/photo.png", 1), 0));
+        // Non-ASCII extension letters are NOT folded (ASCII-only
+        // normalization): töt does not match TÖT, tÖt does.
+        rule.extensions = vec!["töt".into()];
+        assert!(!rule.matches(&OrganizeCandidate::new("/x/a.TÖT", 1), 0));
+        rule.extensions = vec!["tÖt".into()];
+        assert!(rule.matches(&OrganizeCandidate::new("/x/a.TÖT", 1), 0));
+        // Unicode name conditions, needle in any case.
+        rule.extensions = Vec::new();
+        rule.name_contains = Some("CAFÉ".into());
+        rule.name_prefix = Some("CAFÉ-".into());
+        rule.name_suffix = Some(".PDF".into());
+        assert!(rule.matches(&OrganizeCandidate::new("/x/café-report.pdf", 1), 0));
+        assert!(!rule.matches(&OrganizeCandidate::new("/x/report-café.pdf", 1), 0));
+        // No name conditions: any name matches.
+        rule.name_contains = None;
+        rule.name_prefix = None;
+        rule.name_suffix = None;
+        assert!(rule.matches(&OrganizeCandidate::new("/x/ANYTHING.BIN", 1), 0));
     }
 }
