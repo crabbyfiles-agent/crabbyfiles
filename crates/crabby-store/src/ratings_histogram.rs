@@ -45,7 +45,7 @@ fn valid_text(t: &str, w: &str, m: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(t: &str, w: &str) -> Result<u64, String> {
-    crate::parse_canonical_u64(t).ok_or_else(|| format!("{w} wants a canonical number, got {t:?}"))
+    foundation::text::parse_canonical_u64_field(t, w)
 }
 #[allow(dead_code)]
 fn inum(t: &str, w: &str) -> Result<i64, String> {
@@ -59,18 +59,10 @@ fn unesc(t: &str) -> Result<String, String> {
     crate::unesc_canonical(t, false)
 }
 fn one_of(v: &str, a: &[&str], w: &str) -> Result<(), String> {
-    if a.contains(&v) {
-        Ok(())
-    } else {
-        Err(format!("{w} {v:?} wants one of {}; refusing", a.join("|")))
-    }
+    foundation::text::one_of_field(v, a, w)
 }
 fn bounded(v: u64, m: u64, w: &str) -> Result<(), String> {
-    if v > m {
-        Err(format!("{w} {v} over {m}; refusing"))
-    } else {
-        Ok(())
-    }
+    foundation::text::bounded_field(v, m, w)
 }
 #[allow(dead_code)]
 fn yes_no(v: &str, w: &str) -> Result<bool, String> {
