@@ -137,6 +137,10 @@ fn member(m: &Message) -> DuplicateMember {
 /// FNV-1a over the whitespace-normalized body: re-wrapped or
 /// re-quoted copies still hash alike, different bodies do not.
 pub fn normalized_body_hash(body: &str) -> String {
+    format!("{:016x}", normalized_body_hash_u64(body))
+}
+
+fn normalized_body_hash_u64(body: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut last_space = true;
     for ch in body.chars() {
@@ -149,15 +153,19 @@ pub fn normalized_body_hash(body: &str) -> String {
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         } else {
             last_space = false;
+            // Lower-case in place: collecting a String per
+            // character made hashing a large body allocate
+            // once per character.
             let mut buf = [0u8; 4];
-            for b in ch.to_lowercase().collect::<String>().as_bytes() {
-                hash ^= *b as u64;
-                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            for lower in ch.to_lowercase() {
+                for b in lower.encode_utf8(&mut buf).as_bytes() {
+                    hash ^= *b as u64;
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
             }
-            let _ = &mut buf;
         }
     }
-    format!("{hash:016x}")
+    hash
 }
 
 fn recommend(members: &[DuplicateMember]) -> (usize, String) {
@@ -226,7 +234,14 @@ pub fn detect_duplicates(messages: &[Message]) -> DuplicateReport {
         });
     }
 
-    let mut by_near: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    // Group by tuple first so the formatted key string is
+    // built once per distinct (subject, sender, body)
+    // instead of once per message, then merge by that
+    // formatted key: grouping identity has always been the
+    // `subject|sender|hash` string, so a `|` inside a
+    // subject or sender that makes two tuples format to
+    // one key still merges them, in input order.
+    let mut by_tuple: BTreeMap<(String, String, u64), Vec<usize>> = BTreeMap::new();
     for (i, m) in messages.iter().enumerate() {
         if grouped[i] {
             continue;
@@ -235,26 +250,38 @@ pub fn detect_duplicates(messages: &[Message]) -> DuplicateReport {
         if subject.is_empty() || m.body_text.trim().is_empty() {
             continue;
         }
-        let key = format!(
-            "{}|{}|{}",
+        let key = (
             subject,
             m.from.email.trim().to_ascii_lowercase(),
-            normalized_body_hash(&m.body_text)
+            normalized_body_hash_u64(&m.body_text),
         );
-        by_near.entry(key).or_default().push(i);
+        by_tuple.entry(key).or_default().push(i);
     }
-    for (key, idxs) in by_near {
+    let mut by_near: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for ((subject, sender, hash), idxs) in by_tuple {
+        by_near
+            .entry(format!("{subject}|{sender}|{hash:016x}"))
+            .or_default()
+            .extend(idxs);
+    }
+    for (key, mut idxs) in by_near {
+        if !idxs.is_sorted() {
+            idxs.sort_unstable();
+        }
         if idxs.len() < 2 {
             continue;
         }
         // Near groups need a plausible re-delivery shape: same
         // sender is in the key; also require dates within a
         // year so a yearly identical reminder is not flagged.
-        let dates: Vec<i64> = idxs.iter().map(|&i| messages[i].date_unix).collect();
+        let (mut min_date, mut max_date) = (i64::MAX, i64::MIN);
+        for &i in &idxs {
+            min_date = min_date.min(messages[i].date_unix);
+            max_date = max_date.max(messages[i].date_unix);
+        }
         // i128: hostile/imported dates at i64 extremes must
         // not overflow the span into a false near-duplicate.
-        let span =
-            i128::from(*dates.iter().max().unwrap()) - i128::from(*dates.iter().min().unwrap());
+        let span = i128::from(max_date) - i128::from(min_date);
         if span > 366 * 86_400 {
             continue;
         }
@@ -486,5 +513,59 @@ mod tests {
         assert_eq!(plan.message_ids, vec!["1".to_string()]);
         state.cycle_keep(0);
         assert_eq!(state.plan().message_ids, vec!["2".to_string()]);
+    }
+
+    #[test]
+    fn chief1441_body_hash_and_key_collision_exact() {
+        // Hash values pinned against the previous
+        // collect-per-char implementation, including
+        // multi-char lower-casing and whitespace folding.
+        fn reference(body: &str) -> String {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            let mut last_space = true;
+            for ch in body.chars() {
+                if ch.is_whitespace() {
+                    if last_space {
+                        continue;
+                    }
+                    last_space = true;
+                    hash ^= b' ' as u64;
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                } else {
+                    last_space = false;
+                    for b in ch.to_lowercase().collect::<String>().as_bytes() {
+                        hash ^= *b as u64;
+                        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                }
+            }
+            format!("{hash:016x}")
+        }
+        for body in [
+            "",
+            "Hello  World\n",
+            "\u{130}STANBUL \u{df}",
+            "a\u{a0}b",
+            "Re: \u{212a}",
+        ] {
+            assert_eq!(normalized_body_hash(body), reference(body), "{body:?}");
+        }
+        // Grouping identity is the formatted
+        // `subject|sender|hash` string: a `|` in the subject
+        // of one copy and in the sender of the other formats
+        // to the same key and still merges, in input order.
+        let mut a = msg("1", None, "a|b", "same body", 100);
+        a.from = Address::new(None, "c@example.com");
+        let mut b = msg("2", None, "a", "same body", 200);
+        b.from = Address::new(None, "b|c@example.com");
+        let report = detect_duplicates(&[a, b]);
+        assert_eq!(report.near_groups, 1);
+        assert_eq!(report.groups.len(), 1);
+        let ids: Vec<&str> = report.groups[0]
+            .members
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(ids, ["1", "2"]);
     }
 }

@@ -6,6 +6,50 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1441 cycle 2026-12-27: Mail threading/MIME residuals -- deep-chain depth cap linear, encoded-word and QP scans bounded, base64 streaming
+
+- `threading::plan_threads` depth cap is one index-order
+  pass with maintained depths (re-parenting only shallows
+  the moved subtree, so the caps performed and their order
+  are identical) instead of recomputing all depths after
+  every cap, which was cubic on a deep reply chain;
+  `compute_depths` is memoized with the old bounded walk
+  kept as a cycle fallback. Children sort no longer clones
+  every node id, thread sort lower-cases each subject once
+  instead of per comparison, and a hostile References list
+  over 128 entries dedups through a hash set instead of a
+  quadratic scan (counts unchanged).
+- `normalize_thread_subject` strips stacked `Re:`/`[list]`
+  prefixes by slicing instead of copying the remaining
+  subject per prefix, and checks the trailing `(fwd)`
+  without lower-casing the whole subject;
+  `canonical_message_id` borrows when nothing needs
+  stripping, so an oversized header is refused without
+  first allocating a cleaned copy.
+- `decode_header_value` bounds its encoded-word delimiter
+  searches by the charset/encoding/payload caps it already
+  enforced, so a value full of unterminated `=?a?B?`
+  prefixes no longer rescans the tail per prefix;
+  `decode_quoted_printable` emits a non-padding space run
+  whole instead of rescanning it from every space;
+  `parse_id_list` keeps only the last 64 References ids in
+  a ring of slices instead of allocating every id named;
+  header value/folding caps and the display-text cap now
+  slice/truncate in place instead of collecting copies,
+  and `sanitize_display_text` stops at its cap instead of
+  scanning an invisible-character tail.
+- `base64_decode` decodes streaming in 4-symbol groups
+  with range-matched symbol values: no intermediate symbol
+  vector (up to 96 MiB on a maximal body) and no linear
+  alphabet scan per character, with identical strict
+  padding/trailing-bit refusals; `base64_encode`
+  pre-sizes its output.
+- Duplicate detection hashes bodies without allocating a
+  String per character and builds the formatted near-key
+  once per distinct (subject, sender, body) instead of
+  once per message, merging by that key exactly as before
+  (a `|` in a subject/sender that formats two tuples to
+  one key still merges them, in input order).
 ### Chief 1441 cycle 2026-12-27: Store sidecar-book hardening -- decode byte caps, linear validate/findings/merge scans
 
 - Every sidecar-book `decode()` now refuses oversized
