@@ -297,7 +297,11 @@ impl RatingsHistogramBook {
                     self.header
                 ))
             }
-            if e.total() > 0 && e.one * 2 > e.total() {
+            // u128: unvalidated pub buckets can hold
+            // u64::MAX / 1<<63, where e.one * 2 panics
+            // in debug and wraps (suppressing the
+            // skewed finding) in release.
+            if e.total() > 0 && (e.one as u128) * 2 > e.total() as u128 {
                 l.push(format!(
                     "skewed: over half of {} ratings are one star",
                     e.app
@@ -500,6 +504,30 @@ mod tests {
         assert_eq!(h.total(), u64::MAX);
         assert_eq!(h.avg100(), 300);
         assert!(h.line().contains("average 3.00"));
+    }
+    #[test]
+    fn skewed_finding_survives_extreme_one_star() {
+        // findings()/lines() must report skewed for
+        // all-MAX and 1<<63 one-star buckets instead
+        // of panicking or wrapping the comparison.
+        for one in [u64::MAX, 1u64 << 63] {
+            let book = RatingsHistogramBook {
+                owner: "store".into(),
+                header: 0,
+                entries: vec![RatingsHistogram {
+                    app: "x".into(),
+                    one,
+                    two: 0,
+                    three: 0,
+                    four: 0,
+                    five: 0,
+                    state: "current".into(),
+                }],
+            };
+            let f = book.findings().join("\n");
+            assert!(f.contains("skewed: over half of x"), "{one}: {f}");
+            assert!(book.lines(10).join("\n").contains("skewed"), "{one}");
+        }
     }
     #[test]
     fn bounds_refuse() {

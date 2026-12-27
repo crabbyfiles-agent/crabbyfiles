@@ -736,8 +736,14 @@ impl ClearReport {
             "cleared cache/logs: {} target(s), {} removed ({} file(s), {} dir(s)); app data, documents, downloads and app binaries untouched",
             self.cleared.len(),
             human_bytes(self.total_bytes),
-            self.cleared.iter().map(|c| c.files_removed).sum::<u64>(),
-            self.cleared.iter().map(|c| c.dirs_removed).sum::<u64>(),
+            // Pub counts are unvalidated; saturate so
+            // extreme entries cannot panic/wrap.
+            self.cleared
+                .iter()
+                .fold(0u64, |acc, c| acc.saturating_add(c.files_removed)),
+            self.cleared
+                .iter()
+                .fold(0u64, |acc, c| acc.saturating_add(c.dirs_removed)),
         )
     }
     pub fn lines(&self) -> Vec<String> {
@@ -1155,6 +1161,27 @@ mod tests {
             .join("app-storage/com.crabbyfiles.notes/data/state.txt")
             .exists());
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn clear_summary_saturates_extreme_counts() {
+        let entry = |files: u64, dirs: u64| ClearedCategory {
+            app_id: "com.crabbyfiles.notes".into(),
+            category: UsageCategory::Cache,
+            bytes_removed: 0,
+            files_removed: files,
+            dirs_removed: dirs,
+        };
+        let report = ClearReport {
+            cleared: vec![entry(u64::MAX, u64::MAX), entry(u64::MAX, 1)],
+            total_bytes: 0,
+        };
+        let s = report.summary();
+        assert!(
+            s.contains(&format!("({} file(s), {} dir(s))", u64::MAX, u64::MAX)),
+            "{s}"
+        );
+        assert_eq!(report.lines().len(), 3);
     }
 
     #[test]
