@@ -42,8 +42,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
 }
 #[allow(dead_code)]
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    crate::parse_canonical_u64(text)
-        .ok_or_else(|| format!("{what} wants a canonical number, got {text:?}"))
+    foundation::text::parse_canonical_u64_field(text, what)
 }
 fn esc(text: &str) -> String {
     foundation::text::escape_pipe_field(text)
@@ -53,14 +52,7 @@ fn unesc(text: &str) -> Result<String, String> {
 }
 #[allow(dead_code)]
 fn one_of(value: &str, allowed: &[&str], what: &str) -> Result<(), String> {
-    if allowed.contains(&value) {
-        Ok(())
-    } else {
-        Err(format!(
-            "{what} {value:?} wants one of {}; refusing",
-            allowed.join("|")
-        ))
-    }
+    foundation::text::one_of_field(value, allowed, what)
 }
 
 pub const PERIODS: [&str; 3] = ["monthly", "yearly", "lifetime"];
