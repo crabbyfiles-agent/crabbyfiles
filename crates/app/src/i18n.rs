@@ -321,6 +321,18 @@ const STRINGS: &[(&str, [&str; 7])] = &[
             "الطرفية",
         ],
     ),
+    (
+        "top.more",
+        [
+            "More actions",
+            "Más acciones",
+            "Plus d'actions",
+            "Weitere Aktionen",
+            "Ещё действия",
+            "その他の操作",
+            "إجراءات إضافية",
+        ],
+    ),
     // Views / columns / header
     (
         "view.list",

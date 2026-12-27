@@ -35,6 +35,7 @@ pub(crate) const EXTRA_STRINGS: &[(&str, [&str; 5])] = &[
     ("top.preview", ["पूर्वावलोकन", "Pré-visualização", "预览", "미리 보기", "Anteprima"]),
     ("top.dual", ["दोहरा", "Duplo", "双栏", "듀얼", "Doppio"]),
     ("top.term", ["टर्मिनल", "Terminal", "终端", "터미널", "Terminale"]),
+    ("top.more", ["और क्रियाएँ", "Mais ações", "更多操作", "추가 작업", "Altre azioni"]),
     ("view.list", ["सूची", "Lista", "列表", "목록", "Elenco"]),
     ("view.grid", ["ग्रिड", "Grade", "网格", "격자", "Griglia"]),
     ("view.columns", ["कॉलम", "Colunas", "分栏", "열", "Colonne"]),

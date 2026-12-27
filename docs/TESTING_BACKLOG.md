@@ -56,11 +56,15 @@ app, the testing still owed before the app can be called done.
       still owed from
       #1333: sidebar collapse landed 2026-12-25 23:11 EST
       chief cycle (below 760px; geometry tests only, real
-      resize proof owed with the #1333 retest),
-      list-header/Hidden-pill overlap at
-      very narrow widths, and an overflow menu for the top
-      buttons hidden below 520px (shortcuts/menus reach them
-      meanwhile). Overlay dialog fields have Ctrl+V but not
+      resize proof owed with the #1333 retest).
+      List-header/Hidden-pill overlap at very narrow widths
+      and the overflow menu for the top buttons hidden below
+      520px landed 2026-12-26 20:41 EST chief lane 2
+      (geometry/model tests `chief2041_*` only; real-Windows
+      resize proof at ~400/480/610px still owed with the
+      #1333 retest: overflow button + menu, header hint and
+      column labels clear of the Hidden pill). Overlay
+      dialog fields have Ctrl+V but not
       yet Ctrl+C/Ctrl+X (edit_field_key has no window).
 
 ## Chief 22:41 EST header/ODS/reserved-name proof owed (2026-12-25)
