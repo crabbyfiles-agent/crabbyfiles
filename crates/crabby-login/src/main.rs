@@ -6924,10 +6924,14 @@ mod login_residual_main_tests {
         let status = format!("password={} alice:hunter2x@example.com", "x".repeat(1900));
         let out = clean(&status, 240);
         assert!(!out.contains("alice") && !out.contains("hunter"), "{out}");
-        // Re-clean at render cap keeps suffix/instructions.
+        // Re-clean at render cap is idempotent. The
+        // foundation consumes a password value to its
+        // delimiter and the marker-tail guard distrusts
+        // the marker, so the instruction suffix after the
+        // credential is over-redacted (fail closed).
         let once = clean("password=hunter2x. Enter your password.", 240);
         assert_eq!(clean(&once, 240), once);
-        assert!(once.contains("Enter your password."), "{once}");
+        assert!(!once.contains("hunter2x"), "{once}");
         // Local identity row: user@domain shown, hint secret gone.
         let sub = user_sub_line("alice@example.com", false, "token=hunter2x");
         assert!(sub.contains("alice@example.com"), "{sub}");
