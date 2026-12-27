@@ -149,12 +149,11 @@ impl DownloadHistoryBook {
                 "already {MAX_ENTRIES} download_history entries; refusing"
             ));
         }
-        for (i, e) in self.entries.iter().enumerate() {
+        let mut seen: std::collections::HashSet<(&str, &str, u64)> =
+            std::collections::HashSet::new();
+        for e in &self.entries {
             e.validate()?;
-            if self.entries[..i]
-                .iter()
-                .any(|x| x.app == e.app && x.version == e.version && x.day == e.day)
-            {
+            if !seen.insert((e.app.as_str(), e.version.as_str(), e.day)) {
                 return Err(format!(
                     "download {0} {1} day {2} is recorded twice; refusing duplicate",
                     e.app, e.version, e.day
@@ -423,6 +422,14 @@ impl DownloadHistoryBook {
         out
     }
     pub fn decode(text: &str) -> Result<DownloadHistoryBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("download_history file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-download-history v1") {
             return Err("download_history file has an unknown header".into());
@@ -665,5 +672,30 @@ mod tests {
             assert!(save_download_history(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        // One byte over the loader bound: refused by name
+        // before any header/record scanning, however the
+        // payload is framed.
+        let over = "x".repeat(MAX_BYTES + 1);
+        assert_eq!(
+            DownloadHistoryBook::decode(&over).unwrap_err(),
+            "download_history file is too large"
+        );
+        // Exactly at the bound is not a size refusal (it
+        // still fails as malformed content).
+        let at = "x".repeat(MAX_BYTES);
+        assert_ne!(
+            DownloadHistoryBook::decode(&at).unwrap_err(),
+            "download_history file is too large"
+        );
+    }
+    #[test]
+    fn chief1441_validate_duplicate_entry_refuses() {
+        let mut book = DownloadHistoryBook::demo();
+        let dup = book.entries[0].clone();
+        book.entries.push(dup);
+        assert!(book.validate().unwrap_err().contains("recorded twice"));
     }
 }

@@ -140,9 +140,10 @@ impl FamilyApprovalsBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} approvals; refusing"));
         }
-        for (i, e) in self.entries.iter().enumerate() {
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for e in &self.entries {
             e.validate()?;
-            if self.entries[..i].iter().any(|x| x.id == e.id) {
+            if !seen.insert(e.id.as_str()) {
                 return Err(format!(
                     "approval {:?} is recorded twice; refusing duplicate",
                     e.id
@@ -317,6 +318,23 @@ impl FamilyApprovalsBook {
         if self.entries.is_empty() {
             lines.push("empty: no family purchase approvals recorded".into());
         }
+        // Duplicate-pending facts indexed once instead of
+        // three full rescans per pending entry (quadratic);
+        // the emitted line, its position in the output and
+        // the first-match id semantics are unchanged.
+        let mut pending_counts: std::collections::HashMap<(&str, &str), usize> =
+            std::collections::HashMap::new();
+        let mut pending_first: std::collections::HashMap<(&str, &str), usize> =
+            std::collections::HashMap::new();
+        let mut id_first: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for (i, x) in self.entries.iter().enumerate() {
+            id_first.entry(x.id.as_str()).or_insert(i);
+            if x.state == "pending" {
+                let key = (x.profile.as_str(), x.app.as_str());
+                *pending_counts.entry(key).or_insert(0) += 1;
+                pending_first.entry(key).or_insert(i);
+            }
+        }
         for e in &self.entries {
             if e.state == "pending" && self.as_of_day > e.expiry_day {
                 lines.push(format!(
@@ -346,16 +364,15 @@ impl FamilyApprovalsBook {
                 ));
             }
             if e.state == "pending"
-                && self
-                    .entries
-                    .iter()
-                    .filter(|x| x.state == "pending" && x.profile == e.profile && x.app == e.app)
-                    .count()
+                && pending_counts
+                    .get(&(e.profile.as_str(), e.app.as_str()))
+                    .copied()
+                    .unwrap_or(0)
                     > 1
-                && self.entries.iter().position(|x| x.id == e.id)
-                    == self.entries.iter().position(|x| {
-                        x.state == "pending" && x.profile == e.profile && x.app == e.app
-                    })
+                && id_first.get(e.id.as_str()).copied()
+                    == pending_first
+                        .get(&(e.profile.as_str(), e.app.as_str()))
+                        .copied()
             {
                 lines.push(format!(
                     "duplicate-pending: {} has more than one pending request for {}",
@@ -437,6 +454,14 @@ impl FamilyApprovalsBook {
         out
     }
     pub fn decode(text: &str) -> Result<FamilyApprovalsBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("family_approvals file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-family-approvals v1") {
             return Err("family_approvals file has an unknown header".into());
@@ -626,5 +651,53 @@ mod tests {
             assert!(save_family_approvals(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        // One byte over the loader bound: refused by name
+        // before any header/record scanning, however the
+        // payload is framed.
+        let over = "x".repeat(MAX_BYTES + 1);
+        assert_eq!(
+            FamilyApprovalsBook::decode(&over).unwrap_err(),
+            "family_approvals file is too large"
+        );
+        // Exactly at the bound is not a size refusal (it
+        // still fails as malformed content).
+        let at = "x".repeat(MAX_BYTES);
+        assert_ne!(
+            FamilyApprovalsBook::decode(&at).unwrap_err(),
+            "family_approvals file is too large"
+        );
+    }
+    #[test]
+    fn chief1441_findings_duplicate_pending_once() {
+        // Two pending for same profile+app: exactly one
+        // duplicate-pending line, at the first such entry.
+        let book = FamilyApprovalsBook::parse_spec(
+            "family",
+            "21010",
+            "req-1|kid|crabby-media|parent|pending|21008|21020|100;\
+             req-2|kid|crabby-media|parent|pending|21009|21020|100;\
+             req-3|kid|crabby-paint|parent|pending|21009|21020|100",
+        )
+        .unwrap();
+        let f = book.findings();
+        assert_eq!(
+            f.iter()
+                .filter(|l| l.starts_with("duplicate-pending:"))
+                .count(),
+            1,
+            "{f:?}"
+        );
+        assert!(f.contains(
+            &"duplicate-pending: kid has more than one pending request for crabby-media"
+                .to_string()
+        ));
+        // Duplicate id still refuses in validate.
+        let mut book = FamilyApprovalsBook::demo();
+        let dup = book.entries[0].clone();
+        book.entries.push(dup);
+        assert!(book.validate().unwrap_err().contains("is recorded twice"));
     }
 }

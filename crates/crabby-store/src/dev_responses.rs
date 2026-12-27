@@ -178,12 +178,12 @@ impl DevResponsesBook {
                 "already {MAX_ENTRIES} developer responses; refusing"
             ));
         }
-        for (i, entry) in self.entries.iter().enumerate() {
+        // Seen-set instead of rescanning prior entries per
+        // entry; error order/message unchanged.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for entry in &self.entries {
             entry.validate()?;
-            if self.entries[..i]
-                .iter()
-                .any(|e| e.review_id == entry.review_id)
-            {
+            if !seen.insert(entry.review_id.as_str()) {
                 return Err(format!(
                     "review {:?} is recorded twice; refusing",
                     entry.review_id
@@ -412,6 +412,14 @@ impl DevResponsesBook {
         out
     }
     pub fn decode(text: &str) -> Result<DevResponsesBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("dev-responses file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-dev-responses v1") {
             return Err("developer responses file has an unknown header".into());
@@ -619,5 +627,30 @@ mod tests {
             assert!(save_dev_responses(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        // One byte over the loader bound: refused by name
+        // before any header/record scanning, however the
+        // payload is framed.
+        let over = "x".repeat(MAX_BYTES + 1);
+        assert_eq!(
+            DevResponsesBook::decode(&over).unwrap_err(),
+            "dev-responses file is too large"
+        );
+        // Exactly at the bound is not a size refusal (it
+        // still fails as malformed content).
+        let at = "x".repeat(MAX_BYTES);
+        assert_ne!(
+            DevResponsesBook::decode(&at).unwrap_err(),
+            "dev-responses file is too large"
+        );
+    }
+    #[test]
+    fn chief1441_validate_duplicate_entry_refuses() {
+        let mut book = DevResponsesBook::demo();
+        let dup = book.entries[0].clone();
+        book.entries.push(dup);
+        assert!(book.validate().unwrap_err().contains("recorded twice"));
     }
 }

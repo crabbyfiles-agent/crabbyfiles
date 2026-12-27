@@ -163,9 +163,10 @@ impl UpdateSchedulingBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} update schedules; refusing"));
         }
-        for (i, e) in self.entries.iter().enumerate() {
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for e in &self.entries {
             e.validate()?;
-            if self.entries[..i].iter().any(|x| x.app == e.app) {
+            if !seen.insert(e.app.as_str()) {
                 return Err(format!(
                     "update schedule for {:?} is recorded twice; refusing duplicate",
                     e.app
@@ -398,6 +399,14 @@ impl UpdateSchedulingBook {
         out
     }
     pub fn decode(text: &str) -> Result<UpdateSchedulingBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("update_scheduling file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-update-scheduling v1") {
             return Err("update_scheduling file has an unknown header".into());
@@ -587,5 +596,25 @@ mod tests {
             assert!(save_update_scheduling(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        let over = "x".repeat(MAX_BYTES + 1);
+        assert_eq!(
+            UpdateSchedulingBook::decode(&over).unwrap_err(),
+            "update_scheduling file is too large"
+        );
+        let at = "x".repeat(MAX_BYTES);
+        assert_ne!(
+            UpdateSchedulingBook::decode(&at).unwrap_err(),
+            "update_scheduling file is too large"
+        );
+    }
+    #[test]
+    fn chief1441_validate_duplicate_entry_refuses() {
+        let mut book = UpdateSchedulingBook::demo();
+        let dup = book.entries[0].clone();
+        book.entries.push(dup);
+        assert!(book.validate().unwrap_err().contains("recorded twice"));
     }
 }
