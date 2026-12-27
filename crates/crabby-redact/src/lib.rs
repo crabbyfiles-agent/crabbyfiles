@@ -203,9 +203,16 @@ impl Redactor {
     /// no hostile format characters, no secret shape, and no
     /// marker in credential position.
     pub fn is_clean_label(&self, text: &str) -> bool {
+        // Bounded like the capped variant: a hostile
+        // megabyte label fails closed past the scan bound
+        // instead of being walked in full for combining
+        // marks. The length check counts at most
+        // `MAX_SCAN_CHARS + 1` characters and short-circuits
+        // the scans behind it.
         !text.is_empty()
-            && !text.chars().any(is_combining_mark)
-            && sanitize_display_text(text, usize::MAX / 2) == text
+            && text.chars().take(MAX_SCAN_CHARS + 1).count() <= MAX_SCAN_CHARS
+            && !text.chars().take(MAX_SCAN_CHARS).any(is_combining_mark)
+            && sanitize_display_text(text, MAX_SCAN_CHARS) == text
             && !self.contains_secret(text)
     }
 
@@ -378,9 +385,18 @@ fn marker_tail_is_secret(norm: &[Norm], after: usize) -> bool {
         return credential_shaped_token(norm, after);
     }
     let mut pos = after;
+    // Bound the marker run: re-running an unbounded tail
+    // walk from every marker in a `[redacted]` flood is
+    // quadratic. Past the cap the tail is judged secret
+    // (fail closed), which also makes the first marker
+    // consume the run in one pass.
+    let mut markers = 0usize;
     // Wrapper closers / quotes around the marker, then
     // structured delimiters, then spaces: `([redacted]) x`,
     // `[redacted] "x"`, structured `,x` tails alike.
+    // Dot/hyphen/underscore joins and open brackets are
+    // delimiters too: `[redacted].SECRET`,
+    // `token=[redacted]-SECRET`, `[redacted](SECRET)`.
     loop {
         let mut advanced = false;
         while pos < norm.len()
@@ -396,6 +412,13 @@ fn marker_tail_is_secret(norm: &[Norm], after: usize) -> bool {
                     | '&'
                     | '?'
                     | '\\'
+                    | '.'
+                    | '-'
+                    | '_'
+                    | '('
+                    | '['
+                    | '{'
+                    | '<'
                     | ')'
                     | ']'
                     | '}'
@@ -416,6 +439,10 @@ fn marker_tail_is_secret(norm: &[Norm], after: usize) -> bool {
         // A second planted marker does not end the tail:
         // `[redacted] [redacted] SECRET`.
         if let Some(marker_len) = placeholder_at(norm, pos) {
+            markers += 1;
+            if markers > 16 {
+                return true;
+            }
             pos += marker_len;
 
             if pos < norm.len() && norm[pos].ch.is_alphanumeric() {
@@ -962,9 +989,14 @@ fn redact_secrets_spans(text: &str, ctx: &Ctx) -> (String, Vec<(usize, usize)>) 
     while i < norm.len() {
         match match_secret(text, &norm, i, ctx) {
             Some((replace_start, replace_end, next)) if replace_end > replace_start => {
-                out.push_str(&text[copied..norm[replace_start].start]);
+                // A span may start before the scan index
+                // (email judged at the `@`); clamp to what
+                // has already been emitted so an overlap
+                // with a prior replacement cannot rewind.
+                let start_byte = norm[replace_start].start.max(copied);
+                out.push_str(&text[copied..start_byte]);
                 out.push_str(REDACTED);
-                spans.push((norm[replace_start].start, norm[replace_end - 1].end));
+                spans.push((start_byte, norm[replace_end - 1].end));
                 copied = norm[replace_end - 1].end;
                 i = next.max(i + 1);
             }
@@ -980,6 +1012,14 @@ fn redact_secrets_spans(text: &str, ctx: &Ctx) -> (String, Vec<(usize, usize)>) 
 /// normalised indices; the replaced span becomes
 /// `[redacted]` and scanning resumes at `next`.
 fn match_secret(text: &str, norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize, usize, usize)> {
+    // Email with a local part longer than the token judging
+    // window: judged from the `@` with a bounded lookback,
+    // so the whole address redacts instead of leaking past
+    // the window. (Shorter addresses are caught whole at
+    // the token start and never reach here.)
+    if norm[i].ch == '@' {
+        return match_email_at(norm, i);
+    }
     // Shapes only start at a boundary: inside a word, the
     // token starting earlier is the unit that gets judged.
     if i > 0 && norm[i - 1].ch.is_alphanumeric() {
@@ -1070,6 +1110,46 @@ fn match_secret(text: &str, norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize
         return Some(m);
     }
     match_token_shape(text, norm, i)
+}
+
+/// Email shape judged at the `@` (index `at`): bounded
+/// lookback over the local part (at most 1024 chars) and a
+/// bounded host scan. Returns a span starting at the local
+/// part, which may precede the current scan index.
+fn match_email_at(norm: &[Norm], at: usize) -> Option<(usize, usize, usize)> {
+    let mut start = at;
+    while start > 0
+        && at - start < 1024
+        && (norm[start - 1].ch.is_alphanumeric()
+            || matches!(norm[start - 1].ch, '.' | '_' | '%' | '+' | '-'))
+    {
+        start -= 1;
+    }
+    // A local part running past the lookback bound is
+    // still an address: fail closed on the bounded span
+    // rather than bailing on its (unseen) first character.
+    let over_bound = at - start >= 1024 && start > 0 && norm[start - 1].ch.is_alphanumeric();
+    if start == at || norm[at - 1].ch == '.' || (norm[start].ch == '.' && !over_bound) {
+        return None;
+    }
+    let mut end = at + 1;
+    while end < norm.len()
+        && end - at <= 256
+        && (norm[end].ch.is_alphanumeric() || matches!(norm[end].ch, '.' | '-'))
+    {
+        end += 1;
+    }
+    while end > at + 1 && matches!(norm[end - 1].ch, '.' | '-') {
+        end -= 1;
+    }
+    let host = &norm[at + 1..end];
+    if host.len() < 2
+        || !host.iter().any(|n| n.ch.is_alphanumeric())
+        || matches!(host[0].ch, '.' | '-')
+    {
+        return None;
+    }
+    Some((start, end, end))
 }
 
 /// IBAN / payment-card / SSN shapes, checksum/range
@@ -2214,6 +2294,8 @@ fn parse_key_value(
         let mut after = pos + marker_len;
         let glued = after < norm.len() && norm[after].ch.is_alphanumeric();
         let mut next = after;
+        let mut markers = 0usize;
+        let mut marker_flood = false;
         loop {
             let mut advanced = false;
             while next < norm.len()
@@ -2227,6 +2309,13 @@ fn parse_key_value(
                         | '#'
                         | '+'
                         | '&'
+                        | '.'
+                        | '-'
+                        | '_'
+                        | '('
+                        | '['
+                        | '{'
+                        | '<'
                         | ')'
                         | ']'
                         | '}'
@@ -2245,6 +2334,14 @@ fn parse_key_value(
                 advanced = true;
             }
             if let Some(len) = placeholder_at(norm, next) {
+                markers += 1;
+                if markers > 16 {
+                    // Marker flood: fail closed and consume
+                    // the run as one value instead of walking
+                    // it marker by marker.
+                    marker_flood = true;
+                    break;
+                }
                 next += len;
                 after = next;
 
@@ -2262,6 +2359,7 @@ fn parse_key_value(
             && norm[next].ch.is_alphanumeric()
             && credential_shaped_token(norm, next);
         let consume = glued
+            || marker_flood
             || structured_tail
             || (next < norm.len()
                 && norm[next].ch.is_alphanumeric()
@@ -2279,17 +2377,21 @@ fn parse_key_value(
         let mut end = if glued { after } else { next };
         while end < norm.len() {
             let ch = norm[end].ch;
-            let stop = match class.kind {
-                KeyKind::Header | KeyKind::Digest => {
-                    matches!(ch, '\n' | '}' | ']' | ')' | '>' | '|')
+            let stop = if marker_flood {
+                ch == '\n'
+            } else {
+                match class.kind {
+                    KeyKind::Header | KeyKind::Digest => {
+                        matches!(ch, '\n' | '}' | ']' | ')' | '>' | '|')
+                    }
+                    KeyKind::Password | KeyKind::Scheme => {
+                        matches!(ch, '\n' | ',' | ';' | '&' | '}' | ']' | ')' | '>' | '|')
+                    }
+                    KeyKind::Code | KeyKind::Single => matches!(
+                        ch,
+                        ' ' | '\n' | ',' | ';' | '&' | '}' | ']' | ')' | '>' | '|'
+                    ),
                 }
-                KeyKind::Password | KeyKind::Scheme => {
-                    matches!(ch, '\n' | ',' | ';' | '&' | '}' | ']' | ')' | '>' | '|')
-                }
-                KeyKind::Code | KeyKind::Single => matches!(
-                    ch,
-                    ' ' | '\n' | ',' | ';' | '&' | '}' | ']' | ')' | '>' | '|'
-                ),
             };
             if stop {
                 break;
@@ -2386,12 +2488,35 @@ fn parse_key_value(
             // Structured/spaced/quoted tail alike:
             // `token="***",SECRET`, `token="***" SECRET`.
             let mut after = next;
+            let mut markers = 0usize;
+            let mut marker_flood = false;
             loop {
                 let mut advanced = false;
                 while after < norm.len()
                     && matches!(
                         norm[after].ch,
-                        ',' | ';' | '|' | '/' | ':' | '=' | '#' | '+' | '&' | '"' | '\'' | '`'
+                        ',' | ';'
+                            | '|'
+                            | '/'
+                            | ':'
+                            | '='
+                            | '#'
+                            | '+'
+                            | '&'
+                            | '.'
+                            | '-'
+                            | '_'
+                            | '('
+                            | '['
+                            | '{'
+                            | '<'
+                            | ')'
+                            | ']'
+                            | '}'
+                            | '>'
+                            | '"'
+                            | '\''
+                            | '`'
                     )
                 {
                     after += 1;
@@ -2403,6 +2528,11 @@ fn parse_key_value(
                     advanced = true;
                 }
                 if let Some(len) = placeholder_at(norm, after) {
+                    markers += 1;
+                    if markers > 16 {
+                        marker_flood = true;
+                        break;
+                    }
                     after += len;
 
                     continue;
@@ -2411,12 +2541,22 @@ fn parse_key_value(
                     break;
                 }
             }
-            if after < norm.len()
-                && norm[after].ch.is_alphanumeric()
-                && peek_word(norm, after)
-                    .map(|(_, _, word)| !is_stopword(&word) && !is_stopword_digit_word(&word))
-                    .unwrap_or(false)
-                && credential_shaped_token(norm, after)
+            // Parity with the unquoted placeholder branch:
+            // a letters-only secret-ish tail behind a quoted
+            // marker (`token="***" hunterletters`) consumes
+            // exactly as `token=[redacted] hunterletters`
+            // does, not only credential-shaped tails.
+            if marker_flood
+                || (after < norm.len()
+                    && norm[after].ch.is_alphanumeric()
+                    && peek_word(norm, after)
+                        .map(|(_, _, word)| !is_stopword(&word) && !is_stopword_digit_word(&word))
+                        .unwrap_or(false)
+                    && (matches!(
+                        class.kind,
+                        KeyKind::Header | KeyKind::Digest | KeyKind::Password
+                    ) || secret_ish_value(norm, after, class.kind)
+                        || credential_shaped_token(norm, after)))
             {
                 let mut tail = after;
                 while tail < norm.len()
@@ -2833,45 +2973,84 @@ fn match_token_shape(text: &str, norm: &[Norm], i: usize) -> Option<(usize, usiz
     None
 }
 
+/// Known API-key prefixes: one table shared by the token
+/// shape check and the long-run buried-prefix scan, so the
+/// two cannot drift (the long-run list omitted the `sk-`
+/// family, `xoxa-/xoxr-/xoxs-`, `ya29.`, `r8_` and `xai-`).
+const SECRET_PREFIXES: &[&str] = &[
+    "sk-",
+    "sk_live_",
+    "rk_live_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxr-",
+    "xoxs-",
+    "aiza",
+    "xapp-",
+    "hf_",
+    "npm_",
+    "ya29.",
+    "whsec_",
+    "gocspx-",
+    "sk-proj-",
+    "dop_v1_",
+    "pypi-",
+    "r8_",
+    "tvly-",
+    "xai-",
+    "pplx-",
+    // AWS access-key id prefixes (buried/lowercased too).
+    "akia",
+    "asia",
+    "abia",
+    "acca",
+    "agpa",
+    "aida",
+    "aipa",
+    "anpa",
+    "anva",
+    "aroa",
+    "asca",
+];
+
 /// Known secret prefixes buried in a long alphanumeric run
 /// beyond the token judging window.
 fn long_run_has_secret_prefix(norm: &[Norm], start: usize, end: usize) -> bool {
-    const PREFIXES: &[&str] = &[
-        "akia",
-        "asia",
-        "abia",
-        "acca",
-        "agpa",
-        "aida",
-        "aipa",
-        "anpa",
-        "anva",
-        "aroa",
-        "asca",
-        "ghp_",
-        "gho_",
-        "github_pat_",
-        "glpat-",
-        "xoxb-",
-        "xoxp-",
-        "aiza",
-        "hf_",
-        "npm_",
-        "whsec_",
-        "gocspx-",
-        "sk-proj-",
-        "dop_v1_",
-        "pypi-",
-    ];
     (start..end).any(|at| {
-        PREFIXES.iter().any(|prefix| {
+        SECRET_PREFIXES.iter().any(|prefix| {
             starts_with_norm(norm, at, prefix)
-                && at + prefix.len() + 8 <= end
-                && norm[at + prefix.len()..at + prefix.len() + 8]
+                && at + prefix.len() + if is_aws_prefix(prefix) { 16 } else { 8 } <= end
+                && norm[at + prefix.len()
+                    ..at + prefix.len() + if is_aws_prefix(prefix) { 16 } else { 8 }]
                     .iter()
                     .all(|n| n.ch.is_ascii_alphanumeric() || matches!(n.ch, '_' | '-'))
         })
     })
+}
+
+fn is_aws_prefix(prefix: &str) -> bool {
+    matches!(
+        prefix,
+        "akia"
+            | "asia"
+            | "abia"
+            | "acca"
+            | "agpa"
+            | "aida"
+            | "aipa"
+            | "anpa"
+            | "anva"
+            | "aroa"
+            | "asca"
+    )
 }
 
 fn token_is_secret(core: &str, original: &str) -> bool {
@@ -2983,41 +3162,13 @@ fn token_is_secret(core: &str, original: &str) -> bool {
     {
         return true;
     }
-    // Known API-key prefixes.
-    const PREFIXES: &[&str] = &[
-        "sk-",
-        "sk_live_",
-        "rk_live_",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "glpat-",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "xoxr-",
-        "xoxs-",
-        "aiza",
-        "xapp-",
-        "hf_",
-        "npm_",
-        "ya29.",
-        "whsec_",
-        "gocspx-",
-        "sk-proj-",
-        "dop_v1_",
-        "pypi-",
-        "r8_",
-        "tvly-",
-        "xai-",
-        "pplx-",
-    ];
-    if PREFIXES
+    // Known API-key prefixes (shared table; the AWS
+    // prefixes in it need their full 20-char shape, judged
+    // by the dedicated check below, so a bare `akia…`
+    // word under that length is not caught here).
+    if SECRET_PREFIXES
         .iter()
-        .any(|p| core.starts_with(p) && core.len() >= p.len() + 8)
+        .any(|p| core.starts_with(p) && core.len() >= p.len() + 8 && !is_aws_prefix(p))
     {
         return true;
     }
@@ -3983,6 +4134,74 @@ mod tests {
         assert!(!r.redact("vault_ref_id: hunter2secret").contains(SECRET));
     }
 
+    /// Remy #1872 round 3: marker-run quadratic gate,
+    /// is_clean_label bound, marker delimiter tails,
+    /// quoted-placeholder parity, long-run prefixes and
+    /// long email local parts.
+    #[test]
+    fn remy_foundation_round3() {
+        let m = "[redacted]";
+        let cases: Vec<String> = vec![
+            // Marker dot/hyphen/underscore/open-bracket tails
+            format!("{m}.{SECRET}"),
+            format!("token={m}-{SECRET}"),
+            format!("{m}_{SECRET}"),
+            format!("{m}({SECRET})"),
+            format!("{m}[{SECRET}]"),
+            format!("{m}{{{SECRET}}}"),
+            format!("token={m}.{SECRET}"),
+            format!("token=\"{m}\".{SECRET}"),
+            // Quoted-placeholder letters-only parity with
+            // the unquoted form
+            "token=\"***\" hunterletters".to_string(),
+            format!("token={m} hunterletters"),
+            // Long-run buried prefixes (shared table)
+            format!("{}sk-{SECRET}", "a".repeat(600)),
+            format!("{}xoxa-{SECRET}", "a".repeat(600)),
+            format!("{}xoxr-{SECRET}", "a".repeat(600)),
+            format!("{}xoxs-{SECRET}", "a".repeat(600)),
+            format!("{}ya29.{SECRET}", "a".repeat(600)),
+            format!("{}r8_{SECRET}", "a".repeat(600)),
+            format!("{}xai-{SECRET}", "a".repeat(600)),
+            // Email local part beyond the judging window
+            format!("{}@example.com", "a".repeat(300)),
+            format!("{}.{}@example.com", "a".repeat(200), "b".repeat(200)),
+        ];
+        for (idx, case) in cases.iter().enumerate() {
+            let out = redact(case);
+            if case.contains(SECRET) {
+                assert!(!out.contains(SECRET), "leaked[{idx}]: {case:?} -> {out:?}");
+            } else if case.contains("hunterletters") {
+                assert!(!out.contains("hunterletters"), "leaked[{idx}]: {out:?}");
+            } else {
+                assert!(!out.contains("example.com"), "leaked[{idx}]: {out:?}");
+                assert!(!out.contains(&"a".repeat(100)), "leaked[{idx}]: {out:?}");
+            }
+            assert!(
+                contains_secret(case),
+                "contains_secret missed[{idx}]: {case:?}"
+            );
+        }
+        // Benign marker joins/prose survive
+        for case in [
+            "[redacted]. entry",
+            "[redacted]-rotation",
+            "[redacted] entry123456",
+            "token=[redacted].txt",
+        ] {
+            assert_eq!(redact(case), case, "over-redacted: {case:?}");
+            assert!(!contains_secret(case), "false positive: {case:?}");
+        }
+        // is_clean_label fails closed past the scan bound
+        // without walking a hostile megabyte label
+        assert!(!is_clean_label(&"x".repeat(1_000_000)));
+        assert!(!is_clean_label(&format!(
+            "{}cafe\u{301}",
+            "x".repeat(100_000)
+        )));
+        assert!(is_clean_label("Weekly report"));
+    }
+
     #[test]
     fn bounded_hostile_input() {
         // Quadratic guard shapes from the firewall round.
@@ -4010,6 +4229,14 @@ mod tests {
         for shape in ["a.", "a-", "a:", "a/", "////"] {
             let _ = redact(&shape.repeat(16_000));
         }
+        // Round 3: planted-marker flood. Re-running the
+        // tail walk from every marker was quadratic
+        // (~5.9k markers at the scan bound); the bounded
+        // tail fails closed and consumes the run once.
+        let _ = redact(&"[redacted]".repeat(6_000));
+        let _ = redact(&"[redacted] ".repeat(6_000));
+        assert!(contains_secret(&"[redacted] ".repeat(6_000)));
+        let _ = redact(&format!("token={}", "[redacted] ".repeat(3_000)));
         let flood = format!("{}password=hunter2secret", "\u{200b}".repeat(200_000));
         let out = redact(&flood);
         assert!(!out.contains(SECRET), "hostile flood leaked");
