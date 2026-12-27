@@ -6,6 +6,44 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1341 cycle 2026-12-27: Explorer grouping/filter residuals -- sigma neighbours probed once and cached, grouped-grid hit fast paths
+
+- Residuals from the 1241 pass, all in
+  `crates/core/src/grouping.rs`, semantics preserved exactly:
+- Sigma neighbours outside the static classification table no
+  longer force an allocating whole-name `to_lowercase()`
+  reference fold per candidate. The neighbour is classified
+  once by folding a tiny probe context (`"{c}Σ1A{c}Σ"`) with
+  std's own final-sigma rule -- the reference semantics
+  themselves -- and cached in the per-listing scratch (bounded
+  at 512 distinct neighbours; past the cap it is probed
+  exactly but not cached). Repeated candidates sharing a
+  modifier letter, titlecase digraph, Hebrew/Thai mark, kana,
+  or any other unlisted neighbour now fold in the reused
+  buffer like every other sigma candidate. The allocating
+  reference fold remains only as a fallback for a neighbour
+  even the probe cannot read (in practice only `Σ`/`σ`/`ς`
+  themselves, which the static table already classifies).
+  Pinned against the whole-string reference across the
+  neighbour battery in every sigma position, cache reuse and
+  cap, and 100k candidates carrying an unlisted neighbour.
+- `grouped_grid_hit` without precomputed tops: the general
+  case stays O(groups) -- that is a lower bound, since every
+  earlier segment's remainder modulo `cols` moves the band
+  tops, so repeated hit-testing should use
+  `grouped_grid_hit_with_tops` -- but the cases with a direct
+  formula are now sublinear: single-column grids and
+  nothing-visible grids binary-search direct-formula band
+  tops, and a point past an O(1) upper bound on total height
+  (clicks below the last group) returns `None` without
+  scanning. The remaining linear scan avoids the `div_ceil`
+  division for empty/single-row groups, with its cumulative
+  arithmetic order unchanged. All paths pinned against the
+  linear scan across layouts (collapsed groups, rows before
+  the first band, bands past the visible end, zero/negative
+  band height, NaN/infinite points) and at 100k rows /
+  5k groups.
+
 ### Chief 1341 cycle 2026-12-27: Mail search index -- suggest range scan, removal run drain, negated clauses as exclusions
 
 - All in `crates/crabby-mail/src/search_index.rs`, semantics
