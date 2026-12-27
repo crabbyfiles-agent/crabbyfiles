@@ -9,7 +9,10 @@
 //! and an FTP client (extended passive mode per RFC 2428 with
 //! classic PASV fallback, streaming RETR to a writer via
 //! [`FtpClient::retr_to_writer`], incl. recursive folder
-//! upload/download/delete; FEAT discovery with RFC 3659 MLSD
+//! upload/download/delete with each downloaded file streamed
+//! to disk in bounded chunks (fresh files via a temp file
+//! published only on success, partial files resumed by
+//! streaming append); FEAT discovery with RFC 3659 MLSD
 //! machine-readable listings preferred over locale-shaped LIST
 //! when the server advertises MLST, LIST as the fallback; RFC 3659
 //! MDTM/MFMT timestamps, with modification times preserved across
@@ -399,6 +402,15 @@ pub const MAX_DAV_LISTING_BYTES: u64 = 32 * 1024 * 1024;
 
 fn is_cap_error(e: &NetError) -> bool {
     matches!(e, NetError::Invalid(m) if m.contains("byte cap"))
+}
+
+/// Cooperative cancellation of a streaming FTP transfer, as
+/// reported by [`stream_ftp_data_to_writer`]. Distinct from a
+/// transport failure: the final control reply was drained
+/// best-effort, so the session stays usable when the server
+/// answers.
+fn is_cancel_error(e: &NetError) -> bool {
+    matches!(e, NetError::Invalid(m) if m.contains("ftp transfer cancelled"))
 }
 
 /// Read one line, refusing a line longer than `cap` bytes
@@ -3148,16 +3160,38 @@ impl FtpClient {
     /// with an error rather than allowed to escape `local` or inject
     /// FTP commands, `.`/`..` listing rows are ignored, symlinks are
     /// never followed (skipped with an error, so cycles cannot
-    /// loop), and a duplicate name within one listing is skipped
-    /// after the first. Existing local files are never overwritten:
+    /// loop), a duplicate name within one listing is skipped
+    /// after the first, and a file whose listed size exceeds
+    /// [`MAX_FTP_FILE_BYTES`] is refused by name before any RETR.
+    /// Existing local files are never overwritten:
     /// they land in [`FtpDownloadReport::errors`] and siblings still
-    /// download. A server-refused LIST/RETR is likewise per-item; a
-    /// transport-level failure aborts the rest of the walk, since
-    /// the session can no longer be trusted. Depth is capped at 64
-    /// and the walk at 100,000 entries. Only upfront validation
-    /// (empty or CR/LF remote path, local path is an existing file)
-    /// returns `Err`. Files are held whole in memory, like
-    /// [`FtpClient::retr`]. A file whose MLSD listing carried a
+    /// download, except that a strictly-smaller regular file is
+    /// resumed (see below). A server-refused LIST/RETR is likewise
+    /// per-item; a transport-level failure aborts the rest of the
+    /// walk, since the session can no longer be trusted. Depth is
+    /// capped at 64 and the walk at 100,000 entries. Only upfront
+    /// validation (empty or CR/LF remote path, local path is an
+    /// existing file) returns `Err`.
+    ///
+    /// Files stream to disk in bounded chunks via
+    /// [`FtpClient::retr_from_to_writer`], never held whole in
+    /// memory. A fresh file streams to a temp file in the
+    /// destination directory and is published under its final
+    /// name (hard link, checked rename fallback) only after the
+    /// transfer completes, so a cancelled/failed transfer leaves
+    /// no partial file claiming to be the download and a name
+    /// taken meanwhile is never overwritten. The stream is
+    /// capped at the listed size when the listing carries one
+    /// (a server sending more than it listed fails that file),
+    /// else at [`MAX_FTP_FILE_BYTES`] (a listed size of 0 is
+    /// ambiguous between empty and unknown). A partial local
+    /// file is resumed by streaming append from `REST`, capped
+    /// at exactly the remaining listed bytes and verified to
+    /// reach the listed size before it counts as downloaded;
+    /// a short tail stays on disk as a still-resumable partial,
+    /// and a tail that overruns the listed size is truncated
+    /// back to the pre-resume length rather than left looking
+    /// complete. A file whose MLSD listing carried a
     /// `modify` timestamp gets that instant restored locally
     /// (counted in [`FtpDownloadReport::mtimes_preserved`]);
     /// LIST-only entries keep the download moment, since their
@@ -3167,8 +3201,15 @@ impl FtpClient {
     }
 
     /// [`FtpClient::download_dir`] with progress and cooperative
-    /// cancellation between entries (see
-    /// [`FtpClient::upload_dir_progress`]).
+    /// cancellation: `progress(items_done, 0)` (the total is not
+    /// known before the walk) is polled between entries and
+    /// after each streamed chunk of a file in progress, so
+    /// returning `false` also stops a large file mid-transfer
+    /// and sets [`FtpDownloadReport::cancelled`]. A chunk that
+    /// reaches the file's listed size is not cancelled: the
+    /// transfer is allowed to prove EOF, that file counts as
+    /// downloaded, and cancellation lands before the next entry
+    /// instead of leaving a complete-length file uncounted.
     pub fn download_dir_progress(
         &mut self,
         remote: &str,
@@ -3268,6 +3309,8 @@ impl FtpClient {
             seen.push(entry.name.clone());
             let child_remote = ftp_join(remote, &entry.name);
             let child_local = local.join(&entry.name);
+            let items_done =
+                (report.files_downloaded + report.dirs_created + report.dirs_existing) as u64;
             if entry.is_symlink {
                 report
                     .errors
@@ -3283,23 +3326,41 @@ impl FtpClient {
                 ) {
                     return false;
                 }
+            } else if entry.size > MAX_FTP_FILE_BYTES {
+                // Refuse an absurd listed size by name before
+                // any RETR (or resume append): the listing is
+                // server-supplied and a multi-GiB promise is
+                // either hostile or beyond the per-file cap the
+                // stream would enforce anyway.
+                report.errors.push(format!(
+                    "{child_remote}: skipped, listed size {} exceeds {MAX_FTP_FILE_BYTES} byte cap",
+                    entry.size
+                ));
             } else if child_local.exists() {
                 // Resume, never overwrite: a local regular file
                 // strictly smaller than the listed remote size is
                 // treated as a partial download of this file (the
                 // standard FTP resume assumption — the prefix cannot
                 // be verified without a hash the protocol does not
-                // offer) and completed with REST + append. Anything
-                // else (same size, larger, not a regular file, or a
-                // listing with no usable size) is left untouched and
-                // reported, exactly as before.
+                // offer) and completed with REST + streaming append.
+                // Anything else (same size, larger, not a regular
+                // file, or a listing with no usable size) is left
+                // untouched and reported, exactly as before.
                 let local_len = std::fs::metadata(&child_local)
                     .ok()
                     .filter(|m| m.is_file())
                     .map(|m| m.len());
                 match local_len {
                     Some(len) if len > 0 && len < entry.size => {
-                        if !self.resume_download(&child_remote, &child_local, len, &entry, report) {
+                        if !self.resume_download(
+                            &child_remote,
+                            &child_local,
+                            len,
+                            &entry,
+                            items_done,
+                            report,
+                            progress,
+                        ) {
                             return false;
                         }
                     }
@@ -3310,122 +3371,255 @@ impl FtpClient {
                         ));
                     }
                 }
-            } else {
-                match self.retr(&child_remote) {
-                    Ok(data) => match std::fs::write(&child_local, &data) {
-                        Ok(()) => {
-                            report.files_downloaded += 1;
-                            report.bytes_downloaded += data.len() as u64;
-                            // Keep the server's modification time
-                            // (MLSD `modify`) instead of stamping
-                            // the download moment. LIST entries
-                            // carry no trustworthy instant, so
-                            // their files keep the write time.
-                            if let Some(unix) = entry.modified_unix {
-                                match set_local_mtime(&child_local, unix) {
-                                    Ok(()) => report.mtimes_preserved += 1,
-                                    Err(e) => report.errors.push(format!(
-                                        "{}: downloaded, timestamp not preserved: {e}",
-                                        child_local.display()
-                                    )),
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            // Never leave a partial file claiming
-                            // to be the download.
-                            let _ = std::fs::remove_file(&child_local);
-                            report
-                                .errors
-                                .push(format!("{}: {e}", child_local.display()));
-                        }
-                    },
-                    Err(e @ NetError::Ftp { .. }) => {
-                        report.errors.push(format!("{child_remote}: {e}"));
-                    }
-                    Err(e) if is_cap_error(&e) => {
-                        report.errors.push(format!("{child_remote}: {e}"));
-                    }
-                    Err(e) => {
-                        report.errors.push(format!("{child_remote}: {e}"));
-                        return false;
-                    }
+            } else if !self.download_fresh_streaming(
+                &child_remote,
+                &child_local,
+                &entry,
+                items_done,
+                report,
+                progress,
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Count one completed download and restore the server's
+    /// modification time (MLSD `modify`) instead of stamping
+    /// the download moment. LIST entries carry no trustworthy
+    /// instant, so their files keep the write time.
+    fn note_downloaded_file(
+        report: &mut FtpDownloadReport,
+        local: &Path,
+        entry: &FtpEntry,
+        bytes: u64,
+        resumed: bool,
+    ) {
+        report.files_downloaded += 1;
+        if resumed {
+            report.files_resumed += 1;
+        }
+        report.bytes_downloaded += bytes;
+        if let Some(unix) = entry.modified_unix {
+            match set_local_mtime(local, unix) {
+                Ok(()) => report.mtimes_preserved += 1,
+                Err(e) => report.errors.push(format!(
+                    "{}: downloaded, timestamp not preserved: {e}",
+                    local.display()
+                )),
+            }
+        }
+    }
+
+    /// Stream one fresh file to a temp file in the destination
+    /// directory and publish it under its final name only after
+    /// the transfer completes, so a cancelled/failed transfer
+    /// leaves no partial file claiming to be the download and
+    /// an existing destination is never overwritten. Returns
+    /// false when the walk must stop (cancellation, or a
+    /// transport/local-write failure after which continuing
+    /// would only repeat it); a server-refused or over-cap
+    /// transfer is per-item and siblings still download.
+    fn download_fresh_streaming(
+        &mut self,
+        remote: &str,
+        local: &Path,
+        entry: &FtpEntry,
+        items_done: u64,
+        report: &mut FtpDownloadReport,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> bool {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let parent = local
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut temp = None;
+        for _ in 0..100 {
+            let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(
+                ".crabby-ftp-download-{}-{n}.part",
+                std::process::id()
+            ));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    temp = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    report.errors.push(format!("{}: {e}", local.display()));
+                    return true;
+                }
+            }
+        }
+        let Some((temp_path, mut file)) = temp else {
+            report.errors.push(format!(
+                "{}: could not create a temp download file",
+                local.display()
+            ));
+            return true;
+        };
+        // Cap at the listed size when the listing carries one:
+        // a server sending more than it listed fails this file
+        // instead of filling the disk past its promise. A
+        // listed 0 is empty-or-unknown, so the per-file cap
+        // applies and the actual bytes are accepted.
+        let cap = if entry.size > 0 {
+            entry.size
+        } else {
+            MAX_FTP_FILE_BYTES
+        };
+        let result = {
+            // Poll cancellation after each chunk, except a
+            // chunk reaching the cap: let that transfer prove
+            // EOF and count as downloaded, with cancellation
+            // landing before the next entry (see
+            // `download_dir_progress`).
+            let mut poll = |written: u64, _: u64| written >= cap || progress(items_done, 0);
+            self.retr_from_to_writer(remote, 0, cap, &mut file, &mut poll)
+        };
+        let written = match result {
+            Ok(written) => match file.flush() {
+                Ok(()) => written,
+                Err(e) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(&temp_path);
+                    report.errors.push(format!("{}: {e}", local.display()));
+                    return true;
+                }
+            },
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(&temp_path);
+                if is_cancel_error(&e) {
+                    report.cancelled = true;
+                    return false;
+                }
+                let per_item = matches!(e, NetError::Ftp { .. }) || is_cap_error(&e);
+                report.errors.push(format!("{remote}: {e}"));
+                return per_item;
+            }
+        };
+        drop(file);
+        // Publish without ever overwriting: hard link first
+        // (fails if the name was taken meanwhile), checked
+        // rename only on filesystems without hard links.
+        let publish = match std::fs::hard_link(&temp_path, local) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&temp_path);
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+            Err(_) if !local.exists() => std::fs::rename(&temp_path, local),
+            Err(e) => Err(e),
+        };
+        match publish {
+            Ok(()) => Self::note_downloaded_file(report, local, entry, written, false),
+            Err(e) => {
+                let _ = std::fs::remove_file(&temp_path);
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    report.errors.push(format!(
+                        "{}: skipped, local file already exists",
+                        local.display()
+                    ));
+                } else {
+                    report.errors.push(format!("{}: {e}", local.display()));
                 }
             }
         }
         true
     }
 
-    /// Complete a partial local file (`local_len` bytes already on
-    /// disk) from `remote` with `REST` + append. Returns false only
-    /// on a transport failure, where the session can no longer be
-    /// trusted and the walk must stop. The completed length is
-    /// verified against the listed remote size: a short or overlong
-    /// tail is a per-item error and the file is left as-is (still
-    /// resumable), never counted as downloaded. A refused `REST`
-    /// likewise leaves the partial file untouched.
+    /// Complete a partial local file (`local_len` bytes already
+    /// on disk) from `remote` with `REST` + streaming append,
+    /// capped at exactly the remaining listed bytes. Returns
+    /// false when the walk must stop (cancellation, or a
+    /// transport/local-write failure). The appended length is
+    /// verified against the listed remote size before the file
+    /// counts as downloaded: a short tail is a per-item error
+    /// and stays on disk as a still-resumable partial, while a
+    /// tail that reaches the listed size without a clean EOF
+    /// (overrun past the cap, refused final reply, dropped
+    /// connection) is truncated back to `local_len` rather
+    /// than left looking complete. A refused `REST` appends
+    /// nothing and leaves the partial file untouched.
     fn resume_download(
         &mut self,
         remote: &str,
         local: &Path,
         local_len: u64,
         entry: &FtpEntry,
+        items_done: u64,
         report: &mut FtpDownloadReport,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> bool {
-        use std::io::Write as _;
-        let tail = match self.retr_from_capped(remote, local_len, entry.size - local_len) {
-            Ok(tail) => tail,
-            Err(e @ NetError::Ftp { .. }) => {
-                report
-                    .errors
-                    .push(format!("{remote}: resume refused, partial file kept: {e}"));
-                return true;
-            }
-            Err(e) if is_cap_error(&e) => {
-                report
-                    .errors
-                    .push(format!("{remote}: resume refused, partial file kept: {e}"));
-                return true;
-            }
-            Err(e) => {
-                report.errors.push(format!("{remote}: {e}"));
-                return false;
-            }
-        };
-        if local_len + tail.len() as u64 != entry.size {
-            report.errors.push(format!(
-                "{remote}: resume sent {} bytes for a {}-byte file with {local_len} already present; partial file kept",
-                tail.len(),
-                entry.size
-            ));
-            return true;
-        }
-        let appended = std::fs::OpenOptions::new()
-            .append(true)
-            .open(local)
-            .and_then(|mut f| f.write_all(&tail));
-        match appended {
-            Ok(()) => {
-                report.files_downloaded += 1;
-                report.files_resumed += 1;
-                report.bytes_downloaded += tail.len() as u64;
-                if let Some(unix) = entry.modified_unix {
-                    match set_local_mtime(local, unix) {
-                        Ok(()) => report.mtimes_preserved += 1,
-                        Err(e) => report.errors.push(format!(
-                            "{}: downloaded, timestamp not preserved: {e}",
-                            local.display()
-                        )),
-                    }
-                }
-            }
+        let mut file = match std::fs::OpenOptions::new().append(true).open(local) {
+            Ok(file) => file,
             Err(e) => {
                 report
                     .errors
                     .push(format!("{}: resume append failed: {e}", local.display()));
+                return true;
+            }
+        };
+        let remaining = entry.size - local_len;
+        let result = {
+            let mut poll = |written: u64, _: u64| written >= remaining || progress(items_done, 0);
+            self.retr_from_to_writer(remote, local_len, remaining, &mut file, &mut poll)
+        };
+        match result {
+            Ok(written) => {
+                if let Err(e) = file.flush() {
+                    if file.metadata().map(|m| m.len()).unwrap_or(0) >= entry.size {
+                        let _ = file.set_len(local_len);
+                    }
+                    report
+                        .errors
+                        .push(format!("{}: resume append failed: {e}", local.display()));
+                    return true;
+                }
+                drop(file);
+                if written != remaining {
+                    report.errors.push(format!(
+                        "{remote}: resume sent {written} bytes for a {}-byte file with {local_len} already present; partial file kept",
+                        entry.size
+                    ));
+                    return true;
+                }
+                Self::note_downloaded_file(report, local, entry, written, true);
+                true
+            }
+            Err(e) => {
+                // Bytes appended before the failure are a
+                // genuine prefix (TCP order) and stay resumable,
+                // unless they already reach the listed size
+                // without a clean EOF: that length must not
+                // pass as a completed download on the next walk.
+                if file.metadata().map(|m| m.len()).unwrap_or(0) >= entry.size {
+                    let _ = file.set_len(local_len);
+                }
+                drop(file);
+                if is_cancel_error(&e) {
+                    report.cancelled = true;
+                    return false;
+                }
+                if matches!(e, NetError::Ftp { .. }) || is_cap_error(&e) {
+                    report
+                        .errors
+                        .push(format!("{remote}: resume refused, partial file kept: {e}"));
+                    return true;
+                }
+                report.errors.push(format!("{remote}: {e}"));
+                false
             }
         }
-        true
     }
 
     /// Recursively delete the remote directory `remote`: children
@@ -3617,7 +3811,11 @@ pub struct FtpDownloadReport {
     /// restored on the local copy.
     pub mtimes_preserved: usize,
     pub errors: Vec<String>,
-    /// See [`FtpUploadReport::cancelled`].
+    /// The progress callback requested cancellation, between
+    /// entries or mid-file; counts describe what was already
+    /// transferred, never a completed tree, and no partial
+    /// fresh file is left under its final name (a resumed
+    /// partial stays resumable, short of the listed size).
     pub cancelled: bool,
 }
 
@@ -6307,6 +6505,306 @@ mod tests {
         assert_eq!(report.errors.len(), 1, "{report:?}");
         assert!(report.errors[0].contains("550"), "{report:?}");
         ftp.quit();
+    }
+
+    /// Deterministic multi-chunk file body for the chief2041
+    /// streaming folder-download tests (larger than the 64 KiB
+    /// stream buffer, so progress polls land mid-file).
+    const CHIEF2041_BIG_LEN: usize = 300_000;
+    fn chief2041_pattern() -> Vec<u8> {
+        (0..CHIEF2041_BIG_LEN)
+            .map(|i| ((i * 31 + 7) % 251) as u8)
+            .collect()
+    }
+
+    /// Mock FTP server for chief2041 folder-download streaming,
+    /// modelled on `mock_ftp_tree`: `/pub/Stream` holds a small
+    /// file, a multi-chunk `big.bin`, a `huge.bin` whose listed
+    /// size exceeds the per-file cap, and `sub/` with a nested
+    /// file plus a `../escape.txt` traversal entry; `/pub/Resume`
+    /// holds only `big.bin`. RETR honours a preceding REST
+    /// offset. Traversal/huge entries answer 550 if ever RETR'd,
+    /// so a walk that attempts them is visible in `commands`.
+    fn mock_ftp_stream_tree() -> (u16, Arc<Mutex<Vec<String>>>) {
+        fn listing(path: &str) -> Option<String> {
+            Some(match path {
+                "/pub/Stream" => format!(
+                    concat!(
+                        "-rw-r--r-- 1 a b 5 Dec 13 2026 a.txt\r\n",
+                        "-rw-r--r-- 1 a b {big} Dec 13 2026 big.bin\r\n",
+                        "-rw-r--r-- 1 a b {huge} Dec 13 2026 huge.bin\r\n",
+                        "drwxr-xr-x 2 a b 4096 Dec 13 2026 sub\r\n",
+                    ),
+                    big = CHIEF2041_BIG_LEN,
+                    huge = MAX_FTP_FILE_BYTES + 1,
+                ),
+                "/pub/Stream/sub" => concat!(
+                    "-rw-r--r-- 1 a b 4 Dec 13 2026 deep.txt\r\n",
+                    "-rw-r--r-- 1 a b 4 Dec 13 2026 ../escape.txt\r\n",
+                )
+                .to_string(),
+                "/pub/Resume" => format!(
+                    "-rw-r--r-- 1 a b {big} Dec 13 2026 big.bin\r\n",
+                    big = CHIEF2041_BIG_LEN,
+                ),
+                _ => return None,
+            })
+        }
+        fn content(path: &str) -> Option<Vec<u8>> {
+            Some(match path {
+                "/pub/Stream/a.txt" => b"alpha".to_vec(),
+                "/pub/Stream/sub/deep.txt" => b"deep".to_vec(),
+                "/pub/Stream/big.bin" | "/pub/Resume/big.bin" => chief2041_pattern(),
+                _ => return None,
+            })
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let commands_c = commands.clone();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let _ = writer.write_all(b"220 mock ftp\r\n");
+            let mut data_listener: Option<TcpListener> = None;
+            let mut rest_offset: usize = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let line = line.trim_end().to_string();
+                commands_c.lock().unwrap().push(line.clone());
+                let mut reply = |text: &str| {
+                    let _ = writer.write_all(text.as_bytes());
+                };
+                if line.starts_with("USER ") {
+                    reply("331 password please\r\n");
+                } else if line.starts_with("PASS ") {
+                    reply("230 logged in\r\n");
+                } else if line == "TYPE I" {
+                    reply("200 binary\r\n");
+                } else if line == "PASV" {
+                    let dl = TcpListener::bind("127.0.0.1:0").unwrap();
+                    let p = dl.local_addr().unwrap().port();
+                    reply(&format!(
+                        "227 Entering Passive Mode (127,0,0,1,{},{}).\r\n",
+                        p / 256,
+                        p % 256
+                    ));
+                    data_listener = Some(dl);
+                } else if let Some(arg) = line.strip_prefix("REST ") {
+                    rest_offset = arg.parse().unwrap_or(0);
+                    reply("350 restart position accepted\r\n");
+                } else if let Some(path) = line.strip_prefix("LIST ") {
+                    match listing(path) {
+                        Some(text) => {
+                            reply("150 listing\r\n");
+                            let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                            let _ = data.write_all(text.as_bytes());
+                            drop(data);
+                            reply("226 done\r\n");
+                        }
+                        None => reply("550 no such directory\r\n"),
+                    }
+                } else if let Some(path) = line.strip_prefix("RETR ") {
+                    match content(path) {
+                        Some(bytes) => {
+                            reply("150 sending\r\n");
+                            let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                            let tail = &bytes[rest_offset.min(bytes.len())..];
+                            for chunk in tail.chunks(8192) {
+                                if data.write_all(chunk).is_err() {
+                                    break;
+                                }
+                            }
+                            drop(data);
+                            rest_offset = 0;
+                            reply("226 done\r\n");
+                        }
+                        None => reply("550 permission denied\r\n"),
+                    }
+                } else if line == "QUIT" {
+                    reply("221 bye\r\n");
+                    break;
+                } else {
+                    reply("502 not implemented\r\n");
+                }
+            }
+        });
+        (port, commands)
+    }
+
+    #[test]
+    fn chief2041_ftp_download_dir_streams_nested_folder_byte_exact() {
+        use crate::entry::testutil::TempDir;
+        let local = TempDir::new("chief2041-stream-nested");
+        let target = local.mkdir("Stream");
+        let (port, _commands) = mock_ftp_stream_tree();
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        let mut polls = 0u64;
+        let report = ftp
+            .download_dir_progress("/pub/Stream", &target, &mut |_, _| {
+                polls += 1;
+                true
+            })
+            .unwrap();
+        ftp.quit();
+        // a.txt, big.bin, sub/deep.txt stream to disk byte-exact;
+        // huge.bin (absurd listed size) and ../escape.txt
+        // (traversal) are the only errors.
+        assert_eq!(report.files_downloaded, 3, "{report:?}");
+        assert_eq!(
+            report.bytes_downloaded,
+            5 + CHIEF2041_BIG_LEN as u64 + 4,
+            "{report:?}"
+        );
+        assert_eq!(report.errors.len(), 2, "{report:?}");
+        assert!(!report.cancelled, "{report:?}");
+        assert_eq!(std::fs::read(target.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(
+            std::fs::read(target.join("big.bin")).unwrap(),
+            chief2041_pattern()
+        );
+        assert_eq!(std::fs::read(target.join("sub/deep.txt")).unwrap(), b"deep");
+        // Progress polled per streamed chunk, not only between
+        // the handful of entries: big.bin alone spans several
+        // 64 KiB chunks.
+        assert!(polls >= 8, "polls={polls}");
+        // No temp download files left behind.
+        let names: Vec<String> = std::fs::read_dir(&target)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.contains("crabby-ftp-download")),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn chief2041_ftp_download_dir_cancel_mid_file_no_partial_session_usable() {
+        use crate::entry::testutil::TempDir;
+        let local = TempDir::new("chief2041-stream-cancel");
+        let target = local.mkdir("Stream");
+        let (port, _commands) = mock_ftp_stream_tree();
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        // Poll order: a.txt entry, a.txt chunk, big.bin entry,
+        // then big.bin chunk polls. Cancelling on the fifth poll
+        // lands mid-big.bin, well short of its listed size.
+        let mut polls = 0u64;
+        let report = ftp
+            .download_dir_progress("/pub/Stream", &target, &mut |_, _| {
+                polls += 1;
+                polls < 5
+            })
+            .unwrap();
+        assert!(report.cancelled, "{report:?}");
+        // Only a.txt counts; the interrupted big.bin is neither
+        // counted nor left under its final name, and no temp
+        // file remains. Entries after big.bin never ran.
+        assert_eq!(report.files_downloaded, 1, "{report:?}");
+        assert_eq!(report.bytes_downloaded, 5, "{report:?}");
+        assert_eq!(std::fs::read(target.join("a.txt")).unwrap(), b"alpha");
+        assert!(!target.join("big.bin").exists());
+        assert!(!target.join("sub").exists());
+        let names: Vec<String> = std::fs::read_dir(&target)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["a.txt"], "{names:?}");
+        // The session survives the mid-transfer cancel: the
+        // final control reply was drained, so the next transfer
+        // on the same connection works.
+        assert_eq!(ftp.retr("/pub/Stream/a.txt").unwrap(), b"alpha");
+        ftp.quit();
+    }
+
+    #[test]
+    fn chief2041_ftp_download_dir_refuses_traversal_and_absurd_size() {
+        use crate::entry::testutil::TempDir;
+        let local = TempDir::new("chief2041-stream-hostile");
+        let target = local.mkdir("Stream");
+        let (port, commands) = mock_ftp_stream_tree();
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        let report = ftp.download_dir("/pub/Stream", &target).unwrap();
+        ftp.quit();
+        // Siblings still download; the hostile entries are
+        // refused by name in the report.
+        assert_eq!(report.files_downloaded, 3, "{report:?}");
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("escape.txt") && e.contains("unsafe name")),
+            "{report:?}"
+        );
+        assert!(
+            report.errors.iter().any(|e| e.contains("huge.bin")
+                && e.contains("listed size")
+                && e.contains("byte cap")),
+            "{report:?}"
+        );
+        // Nothing escaped the target folder and no huge file
+        // was created.
+        assert!(!local.path().join("escape.txt").exists());
+        assert!(!target.join("escape.txt").exists());
+        assert!(!target.join("sub/escape.txt").exists());
+        assert!(!target.join("huge.bin").exists());
+        // Neither hostile entry was ever RETR'd.
+        let commands = commands.lock().unwrap();
+        assert!(
+            !commands.iter().any(|c| c.contains("escape")),
+            "{commands:?}"
+        );
+        assert!(!commands.iter().any(|c| c.contains("huge")), "{commands:?}");
+    }
+
+    #[test]
+    fn chief2041_ftp_download_dir_resume_cancel_then_complete() {
+        use crate::entry::testutil::TempDir;
+        let local = TempDir::new("chief2041-stream-resume");
+        let target = local.mkdir("Resume");
+        let pattern = chief2041_pattern();
+        std::fs::write(target.join("big.bin"), &pattern[..100_000]).unwrap();
+        let (port, commands) = mock_ftp_stream_tree();
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        // Poll order: big.bin entry, then chunk polls of the
+        // streamed tail. Cancelling on the fourth poll leaves a
+        // grown but still-short partial: not counted, prefix
+        // byte-exact, still resumable.
+        let mut polls = 0u64;
+        let report = ftp
+            .download_dir_progress("/pub/Resume", &target, &mut |_, _| {
+                polls += 1;
+                polls < 4
+            })
+            .unwrap();
+        assert!(report.cancelled, "{report:?}");
+        assert_eq!(report.files_downloaded, 0, "{report:?}");
+        assert_eq!(report.files_resumed, 0, "{report:?}");
+        let partial = std::fs::read(target.join("big.bin")).unwrap();
+        assert!(
+            partial.len() > 100_000 && partial.len() < CHIEF2041_BIG_LEN,
+            "partial len {}",
+            partial.len()
+        );
+        assert_eq!(partial, pattern[..partial.len()]);
+        // Same session resumes from the new length and completes
+        // byte-exact, counted once as a resumed download.
+        let report = ftp.download_dir("/pub/Resume", &target).unwrap();
+        ftp.quit();
+        assert_eq!(report.files_downloaded, 1, "{report:?}");
+        assert_eq!(report.files_resumed, 1, "{report:?}");
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(std::fs::read(target.join("big.bin")).unwrap(), pattern);
+        let commands = commands.lock().unwrap();
+        assert!(commands.iter().any(|c| c == "REST 100000"), "{commands:?}");
     }
 
     #[test]

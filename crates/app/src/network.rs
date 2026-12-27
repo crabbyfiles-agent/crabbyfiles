@@ -34,9 +34,10 @@
 //! chunks (a server without range support falls back to one
 //! capped whole-body read, written out in slices), and
 //! FTP/SFTP stream over the data connection / read-at-offset
-//! (chief1911). FTP folder download still
-//! runs the core walk (resume + mtime), which buffers each
-//! file the same way. Folder paste-upload and Ctrl+D folder
+//! (chief1911), and FTP folder download streams each file
+//! the same way inside the core walk (temp-file publish for
+//! fresh files, streaming-append resume, mtime preserved;
+//! chief2041). Folder paste-upload and Ctrl+D folder
 //! download recurse on every protocol (FTP via the core
 //! MKD/STOR and LIST/RETR walks; WebDAV/SFTP/SMB/HTTP-download via
 //! the protocol-neutral tree walker below, each with per-item
@@ -1868,7 +1869,8 @@ impl RemoteSession {
 
     /// Recursively download a remote folder tree into `local`:
     /// FTP via the core LIST + RETR walk (kept for its resume
-    /// and mtime handling; it still buffers each file), every
+    /// and mtime handling; it streams each file to a temp
+    /// file / streaming-append resume, chief2041), every
     /// other protocol (HTTP autoindex included) via the tree
     /// walker, streaming each file to a temp file first. The
     /// report carries per-file errors for partial downloads.
