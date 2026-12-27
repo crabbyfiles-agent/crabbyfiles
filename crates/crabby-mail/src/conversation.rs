@@ -23,15 +23,30 @@ pub const MAX_MUTED_THREADS: usize = 4_096;
 /// Longest a mute may run (a year; renew it if still noisy).
 pub const MAX_MUTE_SECS: i64 = 366 * 86_400;
 
+/// First-wins id index: `messages.iter().find(...)` returns the
+/// first message with an id, so the index must too.
+fn message_index<'a>(messages: &'a [Message]) -> HashMap<&'a str, &'a Message> {
+    let mut index: HashMap<&str, &Message> = HashMap::with_capacity(messages.len());
+    for m in messages {
+        index.entry(m.id.as_str()).or_insert(m);
+    }
+    index
+}
+
 /// Stable identity for a conversation: the normalized subject
 /// plus the sorted participant addresses, so the same thread
 /// keeps its mute across folders and new arrivals join it.
 pub fn thread_key(thread: &Thread, messages: &[Message]) -> String {
+    thread_key_indexed(thread, &message_index(messages))
+}
+
+fn thread_key_indexed(thread: &Thread, index: &HashMap<&str, &Message>) -> String {
+    let mut seen: HashSet<String> = HashSet::new();
     let mut participants: Vec<String> = Vec::new();
     for id in &thread.message_ids {
-        if let Some(m) = messages.iter().find(|m| &m.id == id) {
+        if let Some(m) = index.get(id.as_str()) {
             let email = m.from.email.to_ascii_lowercase();
-            if !participants.contains(&email) {
+            if seen.insert(email.clone()) {
                 participants.push(email);
             }
         }
@@ -151,6 +166,7 @@ impl MuteList {
 
     pub fn deserialize(text: &str) -> MuteList {
         let mut list = MuteList::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for line in text.lines().take(MAX_MUTED_THREADS) {
             let mut parts = line.splitn(3, '\t');
             let (Some(key), Some(until), Some(subject)) =
@@ -169,7 +185,7 @@ impl MuteList {
                     Err(_) => continue,
                 }
             };
-            if !list.items.iter().any(|i| i.key == key) {
+            if seen.insert(key.to_string()) {
                 list.items.push(MutedThread {
                     key: key.to_string(),
                     subject: subject.chars().take(200).collect(),
@@ -210,18 +226,29 @@ pub fn summarize_conversations(
         .iter()
         .map(|a| a.trim().to_ascii_lowercase())
         .collect();
+    // One id index + one muted-key set for every thread: the
+    // per-member `messages.iter().find(...)` rescans (here and
+    // inside `thread_key`) made summarizing O(messages^2), and
+    // `is_muted` rescanned the mute list per thread.
+    let index = message_index(messages);
+    let muted_keys: HashSet<&str> = mutes
+        .items()
+        .iter()
+        .filter(|i| i.until_unix.map(|until| until > now_unix).unwrap_or(true))
+        .map(|i| i.key.as_str())
+        .collect();
     group_threads(&refs)
         .into_iter()
         .map(|thread| {
-            let key = thread_key(&thread, messages);
+            let key = thread_key_indexed(&thread, &index);
             let members: Vec<&Message> = thread
                 .message_ids
                 .iter()
-                .filter_map(|id| messages.iter().find(|m| &m.id == id))
+                .filter_map(|id| index.get(id.as_str()).copied())
                 .collect();
             let latest = members.iter().max_by_key(|m| m.date_unix);
             ConversationSummary {
-                muted: mutes.is_muted(&key, now_unix),
+                muted: muted_keys.contains(key.as_str()),
                 awaiting_reply: latest
                     .map(|m| m.is_unread() && !own.contains(&m.from.email.to_ascii_lowercase()))
                     .unwrap_or(false),
@@ -278,11 +305,12 @@ pub fn plan_conversation_action(
     messages: &[Message],
     action: ConversationAction,
 ) -> ConversationPlan {
+    let index = message_index(messages);
     let message_ids = thread
         .message_ids
         .iter()
         .filter(|id| {
-            let Some(m) = messages.iter().find(|m| &m.id == *id) else {
+            let Some(m) = index.get(id.as_str()) else {
                 return false;
             };
             match action {
@@ -642,5 +670,37 @@ mod tests {
         let store = demo_mailbox(1_700_000_000);
         let account_id = store.accounts[0].id.clone();
         let _ctx = FocusContext::from_store(&store, &account_id);
+    }
+
+    #[test]
+    fn indexed_lookup_keeps_first_duplicate_and_scales() {
+        // Duplicate ids: the old linear `find` returned the
+        // first match; the index must preserve that.
+        let messages = vec![
+            msg("dup", "first@example.com", "Plan", 100),
+            msg("dup", "second@example.com", "Plan", 200),
+        ];
+        let refs: Vec<&Message> = messages.iter().collect();
+        let threads = group_threads(&refs);
+        let key = thread_key(&threads[0], &messages);
+        assert!(key.contains("first@example.com"), "{key}");
+        assert!(!key.contains("second@example.com"), "{key}");
+
+        // Many single-message threads: summarize stays correct
+        // (and, with the index, linear instead of quadratic).
+        let many: Vec<Message> = (0..4_000)
+            .map(|i| {
+                msg(
+                    &format!("m{i}"),
+                    &format!("user{}@example.com", i % 50),
+                    &format!("Subject {i}"),
+                    1_000 + i as i64,
+                )
+            })
+            .collect();
+        let summaries = summarize_conversations(&many, &[], &MuteList::new(), 10_000);
+        assert_eq!(summaries.len(), 4_000);
+        assert!(summaries.iter().all(|s| s.message_count == 1));
+        assert!(summaries.iter().all(|s| !s.muted));
     }
 }
