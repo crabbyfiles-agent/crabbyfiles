@@ -3974,7 +3974,9 @@ pub struct Interp<'d> {
     next_listener_id: u64,
     session_storage: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, String>>>,
     timers: Vec<Value>,
-    microtasks: Vec<Microtask>,
+    // VecDeque: draining a Vec with remove(0) made the
+    // microtask checkpoint quadratic in queued jobs.
+    microtasks: std::collections::VecDeque<Microtask>,
     rng_state: u64,
     web_animations: Vec<Rc<RefCell<WebAnimation>>>,
     anim_facades: HashMap<u64, AnimFacade>,
@@ -4179,7 +4181,7 @@ impl<'d> Interp<'d> {
                 std::collections::BTreeMap::new(),
             )),
             timers: Vec::new(),
-            microtasks: Vec::new(),
+            microtasks: std::collections::VecDeque::new(),
             rng_state: 0x9e37_79b9_7f4a_7c15,
             web_animations: Vec::new(),
             anim_facades: HashMap::new(),
@@ -4273,7 +4275,7 @@ impl<'d> Interp<'d> {
             next_listener_id: runtime.next_listener_id,
             session_storage: runtime.session_storage,
             timers: Vec::new(),
-            microtasks: Vec::new(),
+            microtasks: std::collections::VecDeque::new(),
             rng_state: runtime.rng_state,
             web_animations: Vec::new(),
             anim_facades: HashMap::new(),
@@ -4332,7 +4334,7 @@ impl<'d> Interp<'d> {
             next_listener_id: runtime.next_listener_id,
             session_storage: runtime.session_storage,
             timers: Vec::new(),
-            microtasks: Vec::new(),
+            microtasks: std::collections::VecDeque::new(),
             rng_state: runtime.rng_state,
             web_animations: runtime.web_animations,
             anim_facades: runtime.anim_facades,
@@ -5051,9 +5053,8 @@ impl<'d> Interp<'d> {
     /// finishing and `await`.
     fn drain_round(&mut self, errors: &mut Vec<String>) -> bool {
         let mut progressed = false;
-        while !self.microtasks.is_empty() {
+        while let Some(task) = self.microtasks.pop_front() {
             progressed = true;
-            let task = self.microtasks.remove(0);
             if let Some(error) = self.run_microtask(task) {
                 errors.push(error);
             }
@@ -5067,8 +5068,7 @@ impl<'d> Interp<'d> {
             // they run before the next timer task (spec
             // microtask checkpoint), so a setTimeout(0)
             // observer sees finished/cancelled callbacks.
-            while !self.microtasks.is_empty() {
-                let task = self.microtasks.remove(0);
+            while let Some(task) = self.microtasks.pop_front() {
                 if let Some(error) = self.run_microtask(task) {
                     errors.push(error);
                 }
@@ -7564,7 +7564,7 @@ fn settle_promise(
             Ok(_) => on_ok,
             Err(_) => on_err,
         };
-        interp.microtasks.push(Microtask::Then {
+        interp.microtasks.push_back(Microtask::Then {
             callback,
             arg: result.clone(),
             target,
@@ -7600,7 +7600,7 @@ fn subscribe_promise(
                 Ok(_) => on_ok,
                 Err(_) => on_err,
             };
-            interp.microtasks.push(Microtask::Then {
+            interp.microtasks.push_back(Microtask::Then {
                 callback,
                 arg: result,
                 target,
@@ -7684,7 +7684,7 @@ fn resolve_promise(interp: &mut Interp, state: &Rc<RefCell<PromiseState>>, value
                     }
                     Ok(Value::Undefined)
                 });
-                interp.microtasks.push(Microtask::Job(job));
+                interp.microtasks.push_back(Microtask::Job(job));
             } else {
                 settle_promise(interp, state, Ok(value));
             }
@@ -13801,8 +13801,7 @@ fn deliver_message_tasks(interp: &mut Interp, errors: &mut Vec<String>) -> bool 
             }
             None => deliver_one_task(interp, task, errors),
         }
-        while !interp.microtasks.is_empty() {
-            let microtask = interp.microtasks.remove(0);
+        while let Some(microtask) = interp.microtasks.pop_front() {
             if let Some(error) = interp.run_microtask(microtask) {
                 errors.push(error);
             }
@@ -17119,7 +17118,7 @@ impl<'d> Interp<'d> {
             "queueMicrotask",
             Value::native("queueMicrotask", |interp, _t, args| match args.first() {
                 Some(callback) if is_callable(callback) => {
-                    interp.microtasks.push(Microtask::Job(callback.clone()));
+                    interp.microtasks.push_back(Microtask::Job(callback.clone()));
                     Ok(Value::Undefined)
                 }
                 _ => Err(type_error(
@@ -26944,5 +26943,31 @@ mod tests {
         ));
         assert_eq!(report.failed, 0, "{:?}", report.errors);
         assert!(doc.plain_text().contains("alive"));
+    }
+
+    #[test]
+    fn many_queued_microtasks_drain() {
+        // Regression seed: the microtask queue was a Vec drained
+        // with remove(0), so a page queueing tens of thousands
+        // of jobs (promise-heavy frameworks do) paid quadratic
+        // memmoves at the microtask checkpoint.
+        let (doc, report) = run(&page(
+            r#"
+            let count = 0;
+            for (let i = 0; i < 100000; i++) {
+              queueMicrotask(() => { count++; });
+            }
+            queueMicrotask(() => {
+              document.getElementById("h").textContent =
+                "microtasks " + count;
+            });
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains("microtasks 100000"),
+            "{}",
+            doc.plain_text()
+        );
     }
 }
