@@ -87,11 +87,67 @@ pub fn parse_bool(s: &str) -> Option<bool> {
     }
 }
 
+/// Loose unsigned field: surrounding whitespace is trimmed and
+/// any spelling `u64` parsing accepts (`+7`, `007`) is taken.
+/// The error quotes the original, untrimmed text.
+pub fn parse_u64_field(text: &str, what: &str) -> Result<u64, String> {
+    text.trim()
+        .parse()
+        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+}
+
+/// Canonical unsigned field after trimming: no sign, no leading
+/// zeros -- `+7`/`007` are not shapes the writers emit and must
+/// not alias the same value. The error quotes the trimmed text.
+pub fn parse_trimmed_canonical_u64_field(text: &str, what: &str) -> Result<u64, String> {
+    let text = text.trim();
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return Err(format!("{what} wants a number, got {text:?}"));
+    }
+    text.parse()
+        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+}
+
+/// Exact canonical unsigned field, no trimming: the only
+/// spelling the writers emit. Refuses `+1`, `001` and padded
+/// forms, which are second spellings of one recorded value.
+pub fn parse_canonical_u64_field(text: &str, what: &str) -> Result<u64, String> {
+    text.parse::<u64>()
+        .ok()
+        .filter(|value| value.to_string() == text)
+        .ok_or_else(|| format!("{what} wants a canonical number, got {text:?}"))
+}
+
+/// Refuse a field value outside its allowed vocabulary.
+pub fn one_of_field(value: &str, allowed: &[&str], what: &str) -> Result<(), String> {
+    if allowed.contains(&value) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{what} {value:?} wants one of {}; refusing",
+            allowed.join("|")
+        ))
+    }
+}
+
+/// Refuse a field value over its recorded maximum.
+pub fn bounded_field(value: u64, max: u64, what: &str) -> Result<(), String> {
+    if value > max {
+        Err(format!("{what} {value} over {max}; refusing"))
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        escape_field, escape_pipe_comma_field, escape_pipe_field, hex_encode, parse_bool,
-        unescape_field,
+        bounded_field, escape_field, escape_pipe_comma_field, escape_pipe_field, hex_encode,
+        one_of_field, parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_u64_field,
+        parse_u64_field, unescape_field,
     };
 
     #[test]
@@ -141,6 +197,65 @@ mod tests {
         assert_eq!(parse_bool("True"), None);
         assert_eq!(parse_bool("1"), None);
         assert_eq!(parse_bool(""), None);
+    }
+
+    #[test]
+    fn parse_u64_field_loose_spelling() {
+        assert_eq!(parse_u64_field("7", "count"), Ok(7));
+        assert_eq!(parse_u64_field(" 7 ", "count"), Ok(7));
+        assert_eq!(parse_u64_field("+7", "count"), Ok(7));
+        assert_eq!(parse_u64_field("007", "count"), Ok(7));
+        // Error quotes the original, untrimmed text.
+        assert_eq!(
+            parse_u64_field(" x ", "count"),
+            Err("count wants a number, got \" x \"".to_string())
+        );
+        assert!(parse_u64_field("", "count").is_err());
+        assert!(parse_u64_field("-1", "count").is_err());
+        assert!(parse_u64_field("18446744073709551616", "count").is_err());
+    }
+
+    #[test]
+    fn parse_trimmed_canonical_u64_field_canonical_digits() {
+        assert_eq!(parse_trimmed_canonical_u64_field("7", "count"), Ok(7));
+        assert_eq!(parse_trimmed_canonical_u64_field(" 7 ", "count"), Ok(7));
+        assert_eq!(parse_trimmed_canonical_u64_field("0", "count"), Ok(0));
+        // Error quotes the trimmed text.
+        assert_eq!(
+            parse_trimmed_canonical_u64_field(" +7 ", "count"),
+            Err("count wants a number, got \"+7\"".to_string())
+        );
+        assert!(parse_trimmed_canonical_u64_field("007", "count").is_err());
+        assert!(parse_trimmed_canonical_u64_field("", "count").is_err());
+        assert!(parse_trimmed_canonical_u64_field("18446744073709551616", "count").is_err());
+    }
+
+    #[test]
+    fn parse_canonical_u64_field_exact_spelling() {
+        assert_eq!(parse_canonical_u64_field("7", "count"), Ok(7));
+        assert_eq!(parse_canonical_u64_field("0", "count"), Ok(0));
+        assert_eq!(
+            parse_canonical_u64_field(" 7", "count"),
+            Err("count wants a canonical number, got \" 7\"".to_string())
+        );
+        assert!(parse_canonical_u64_field("+7", "count").is_err());
+        assert!(parse_canonical_u64_field("007", "count").is_err());
+        assert!(parse_canonical_u64_field("", "count").is_err());
+        assert!(parse_canonical_u64_field("18446744073709551616", "count").is_err());
+    }
+
+    #[test]
+    fn one_of_and_bounded_field_errors() {
+        assert_eq!(one_of_field("yes", &["yes", "no"], "flag"), Ok(()));
+        assert_eq!(
+            one_of_field("maybe", &["yes", "no"], "flag"),
+            Err("flag \"maybe\" wants one of yes|no; refusing".to_string())
+        );
+        assert_eq!(bounded_field(5, 5, "count"), Ok(()));
+        assert_eq!(
+            bounded_field(6, 5, "count"),
+            Err("count 6 over 5; refusing".to_string())
+        );
     }
 
     #[test]
