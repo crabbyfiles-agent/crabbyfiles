@@ -58,6 +58,23 @@ version (currently 0.2.0, pre-release).
   tests. New `list_partial_snapshots_bounded` exposes
   the truncation flag.
 
+### Chief 1041 cycle 2026-12-27: Browser bookmark toggle/remove index-preserving
+
+- `Bookmarks` URL/id indexes now store stable sequence
+  numbers instead of item positions, so `toggle`/`remove`
+  delete only the removed bookmark's own index entries
+  instead of retaining over the whole list and rebuilding
+  both indexes (cloning and rehashing every URL) on each
+  star-button click or delete. Positions are recovered by
+  binary search over the bounded removed-sequence list,
+  with an amortized compaction rebuild once removals
+  outnumber live items; the only remaining linear cost
+  is memmoving the tail structs to keep survivor order
+  in the contiguous item list. Ordering, duplicate
+  handling, cap, refusal, and profile/export persistence
+  semantics are unchanged, pinned by a model-based churn
+  test, at-cap order/export tests, and duplicate-key
+  fallback tests.
 ### Chief 1011 cycle 2026-12-27: Search exclusion patterns fold once
 
 - Index scan, manifest diff, query, signature polling,
