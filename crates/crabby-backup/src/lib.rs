@@ -6127,6 +6127,45 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
             }
         }
     }
+    // Path indexes for the preflight cross-checks below
+    // (hard-link primaries, duplicate/conflicting empty dirs,
+    // links and dir metadata). Set/ancestor lookups, never
+    // pairwise scans: a snapshot with thousands of files and
+    // thousands of links/dirs is legitimate, and the pairwise
+    // form is O(files x links) with allocations per pair, so
+    // restore hung in preflight before writing anything.
+    fn ancestor_prefixes(path: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut rest = path;
+        while let Some((parent, _)) = rest.rsplit_once('/') {
+            out.push(parent);
+            rest = parent;
+        }
+        out
+    }
+    let action_by_path: HashMap<&str, (usize, &RestoreAction)> = plan
+        .actions
+        .iter()
+        .enumerate()
+        .map(|(i, a)| (a.rel_path.as_str(), (i, a)))
+        .collect();
+    let action_paths: HashSet<&str> = action_by_path.keys().copied().collect();
+    let action_ancestors: HashSet<&str> = plan
+        .actions
+        .iter()
+        .flat_map(|a| ancestor_prefixes(&a.rel_path))
+        .collect();
+    let empty_paths: HashSet<&str> = plan
+        .empty_dirs
+        .iter()
+        .map(|d| d.rel_path.as_str())
+        .collect();
+    let empty_ancestors: HashSet<&str> = plan
+        .empty_dirs
+        .iter()
+        .flat_map(|d| ancestor_prefixes(&d.rel_path))
+        .collect();
+    let link_paths: HashSet<&str> = plan.links.iter().map(|l| l.rel_path.as_str()).collect();
     // Preflight every action before writing anything.
     for (index, a) in plan.actions.iter().enumerate() {
         if a.kind == RestoreActionKind::Skip {
@@ -6317,11 +6356,7 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
             // same inode and not itself be a secondary. A
             // primary filtered out of a selective plan is
             // allowed: the secondary copies its bytes instead.
-            let primary = plan
-                .actions
-                .iter()
-                .enumerate()
-                .find(|(_, p)| &p.rel_path == primary_rel);
+            let primary = action_by_path.get(primary_rel.as_str()).copied();
             let bad = primary_rel >= &a.rel_path
                 || matches!(
                     primary,
@@ -6399,7 +6434,8 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
     // Preflight empty directories the same way: destinations must
     // be exactly target_root/<rel>, no symlink/file may block the
     // path, and the target must not have changed since planning.
-    for (i, d) in plan.empty_dirs.iter().enumerate() {
+    let mut seen_empty_dirs: HashSet<&str> = HashSet::new();
+    for d in &plan.empty_dirs {
         check_rel_path(&d.rel_path)?;
         if d.destination != plan.target_root.join(&d.rel_path) {
             return invalid(format!(
@@ -6409,10 +6445,8 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                 d.rel_path
             ));
         }
-        if plan.empty_dirs[..i]
-            .iter()
-            .any(|o| o.rel_path == d.rel_path)
-            || plan.actions.iter().any(|a| a.rel_path == d.rel_path)
+        if !seen_empty_dirs.insert(d.rel_path.as_str())
+            || action_paths.contains(d.rel_path.as_str())
         {
             return invalid(format!(
                 "restore refused: duplicate or file-conflicting empty directory {:?}",
@@ -6509,7 +6543,8 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                 ));
             }
         }
-        for (i, l) in plan.links.iter().enumerate() {
+        let mut seen_links: HashSet<&str> = HashSet::new();
+        for l in &plan.links {
             check_rel_path(&l.rel_path)?;
             if l.target.is_empty()
                 || l.target.len() > MAX_LINK_TARGET_LEN
@@ -6559,17 +6594,14 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                     l.rel_path
                 ));
             }
-            if plan.links[..i].iter().any(|o| o.rel_path == l.rel_path)
-                || plan.actions.iter().any(|a| {
-                    a.rel_path == l.rel_path
-                        || a.rel_path.starts_with(&format!("{}/", l.rel_path))
-                        || l.rel_path.starts_with(&format!("{}/", a.rel_path))
-                })
-                || plan.empty_dirs.iter().any(|d| {
-                    d.rel_path == l.rel_path
-                        || d.rel_path.starts_with(&format!("{}/", l.rel_path))
-                        || l.rel_path.starts_with(&format!("{}/", d.rel_path))
-                })
+            if !seen_links.insert(l.rel_path.as_str())
+                || action_paths.contains(l.rel_path.as_str())
+                || action_ancestors.contains(l.rel_path.as_str())
+                || ancestor_prefixes(&l.rel_path)
+                    .iter()
+                    .any(|a| action_paths.contains(a) || empty_paths.contains(a))
+                || empty_paths.contains(l.rel_path.as_str())
+                || empty_ancestors.contains(l.rel_path.as_str())
             {
                 return invalid(format!(
                     "restore refused: duplicate or conflicting symlink {:?}",
@@ -6631,7 +6663,8 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                 _ => {}
             }
         }
-        for (i, d) in plan.dir_meta.iter().enumerate() {
+        let mut seen_dir_meta: HashSet<&str> = HashSet::new();
+        for d in &plan.dir_meta {
             check_rel_path(&d.rel_path)?;
             if d.modified_unix != 0 && recorded_time(d.modified_unix).is_none() {
                 return invalid(format!(
@@ -6662,9 +6695,9 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                     d.rel_path
                 ));
             }
-            if plan.dir_meta[..i].iter().any(|o| o.rel_path == d.rel_path)
-                || plan.actions.iter().any(|a| a.rel_path == d.rel_path)
-                || plan.links.iter().any(|l| l.rel_path == d.rel_path)
+            if !seen_dir_meta.insert(d.rel_path.as_str())
+                || action_paths.contains(d.rel_path.as_str())
+                || link_paths.contains(d.rel_path.as_str())
             {
                 return invalid(format!(
                     "restore refused: duplicate or conflicting directory metadata {:?}",
@@ -12026,6 +12059,103 @@ mod agent_audit_tests {
         fs::write(target.join("0-src/a.txt"), b"newer").unwrap();
         assert!(execute_restore(&plan).is_err());
         assert_eq!(fs::read(target.join("0-src/a.txt")).unwrap(), b"newer");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Hostile/large snapshot shape: thousands of files AND
+    /// thousands of symlinks. Restore preflight cross-checks
+    /// (duplicate/conflict scans across actions, links,
+    /// empty dirs, dir metadata) must be set-based, not
+    /// pairwise: the pairwise form is O(files x links) with
+    /// two `format!` allocations per pair, so a snapshot a
+    /// user can legitimately hold (or a planted one) hangs
+    /// restore before anything is written.
+    #[cfg(unix)]
+    #[test]
+    fn execute_restore_preflight_scales_with_files_and_links() {
+        const N: usize = 6_000;
+        const EMPTY_SHA256: &str =
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let root = tempdir("preflight-scale");
+        let snapshot_dir = root.join("snapshots/20261227-000000");
+        let files_dir = snapshot_dir.join("files/0-src");
+        fs::create_dir_all(&files_dir).unwrap();
+        let mut manifest = SnapshotManifest {
+            version: MANIFEST_VERSION,
+            snapshot_id: "20261227-000000".into(),
+            job_id: "docs".into(),
+            job_name: "Docs".into(),
+            created_unix: 1_700_000_000,
+            parent_id: None,
+            parent_manifest_sha256: None,
+            sources: vec!["src".into()],
+            empty_dirs: vec![],
+            symlinks: Vec::new(),
+            dirs: vec![],
+            files: Vec::new(),
+        };
+        let target = root.join("target");
+        let mut actions = Vec::new();
+        let mut links = Vec::new();
+        for i in 0..N {
+            let rel = format!("0-src/f{i:05}.txt");
+            fs::write(files_dir.join(format!("f{i:05}.txt")), b"").unwrap();
+            manifest.files.push(FileEntry {
+                rel_path: rel.clone(),
+                size: 0,
+                modified_unix: 0,
+                sha256_hex: EMPTY_SHA256.into(),
+                chunks: vec![],
+                mode: None,
+                hardlink_of: None,
+            });
+            actions.push(RestoreAction {
+                rel_path: rel.clone(),
+                source: snapshot_dir.join("files").join(&rel),
+                destination: target.join(&rel),
+                kind: RestoreActionKind::Copy,
+                size: 0,
+                sha256_hex: EMPTY_SHA256.into(),
+                chunks: vec![],
+                modified_unix: 0,
+                mode: None,
+                hardlink_of: None,
+            });
+            let link_rel = format!("0-src/l{i:05}");
+            manifest.symlinks.push(SymlinkEntry {
+                rel_path: link_rel.clone(),
+                target: "f00000.txt".into(),
+                target_kind: LinkTargetKind::File,
+                stored: false,
+            });
+            links.push(RestoreLinkAction {
+                rel_path: link_rel.clone(),
+                destination: target.join(&link_rel),
+                target: "f00000.txt".into(),
+                target_kind: LinkTargetKind::File,
+                kind: RestoreLinkActionKind::Create,
+            });
+        }
+        fs::write(snapshot_dir.join(MANIFEST_NAME), manifest.to_text()).unwrap();
+        let plan = RestorePlan {
+            snapshot_id: manifest.snapshot_id.clone(),
+            snapshot_dir: snapshot_dir.clone(),
+            target_root: target.clone(),
+            policy: ConflictPolicy::FailOnConflict,
+            actions,
+            empty_dirs: vec![],
+            links,
+            dir_meta: vec![],
+        };
+        let started = std::time::Instant::now();
+        let report = execute_restore(&plan).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(report.copied, N);
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "restore of {N} files + {N} links took {elapsed:?}; \
+             preflight cross-checks must not be pairwise"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }
