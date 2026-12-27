@@ -184,6 +184,7 @@ pub use sharing::{
 };
 pub mod sync_session;
 pub mod tasks;
+pub(crate) mod textfold;
 pub use tasks::{
     busy_minutes_in_working_hours, find_free_slots, overdue_tasks, parse_tasks, plan_task_sync,
     ready_tasks, sorted_tasks, task_blocked_by, task_content_hash, task_dependency_cycles,

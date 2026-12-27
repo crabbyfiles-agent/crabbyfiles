@@ -1189,11 +1189,18 @@ fn build_observance(
                         rrule.line
                     ));
                 } else {
-                    if rrule.value.to_ascii_uppercase().contains("UNTIL=")
+                    // ASCII case-insensitive scans in place;
+                    // uppercasing the whole value (and every
+                    // part) allocated per observance.
+                    if rrule
+                        .value
+                        .as_bytes()
+                        .windows(6)
+                        .any(|w| w.eq_ignore_ascii_case(b"UNTIL="))
                         && rrule
                             .value
                             .split(';')
-                            .any(|part| part.trim().to_ascii_uppercase().ends_with('Z'))
+                            .any(|part| part.trim().ends_with(['z', 'Z']))
                     {
                         push_warning(
                             warnings,
@@ -1842,7 +1849,21 @@ fn build_event(
     definitions: &TzDefinitions,
     warnings: &mut Vec<String>,
 ) -> Result<Event, IcsError> {
-    let get = |name: &str| props.iter().find(|p| p.name == name);
+    // One pass indexing first occurrence + second-occurrence
+    // line per property name. The previous form rescanned
+    // every prop for each of the 15 singleton names and again
+    // for each `get` below (quadratic on a hostile VEVENT
+    // carrying thousands of props).
+    let mut first_prop: std::collections::HashMap<&str, &Prop> = std::collections::HashMap::new();
+    let mut second_line: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for prop in props {
+        if first_prop.contains_key(prop.name.as_str()) {
+            second_line.entry(prop.name.as_str()).or_insert(prop.line);
+        } else {
+            first_prop.insert(prop.name.as_str(), prop);
+        }
+    }
+    let get = |name: &str| first_prop.get(name).copied();
     // Singleton properties repeated in one VEVENT have no RFC
     // semantics; keep the first and say so instead of silently
     // picking one. (ATTENDEE/CATEGORIES/EXDATE/RDATE repeat
@@ -1864,14 +1885,10 @@ fn build_event(
         "RRULE",
         "RECURRENCE-ID",
     ] {
-        let mut occurrences = props.iter().filter(|p| p.name == name);
-        if let (Some(_), Some(second)) = (occurrences.next(), occurrences.next()) {
+        if let Some(line) = second_line.get(name) {
             push_warning(
                 warnings,
-                format!(
-                    "line {}: duplicate {name} in one VEVENT; keeping the first",
-                    second.line
-                ),
+                format!("line {line}: duplicate {name} in one VEVENT; keeping the first"),
             );
         }
     }
@@ -2041,10 +2058,16 @@ fn build_event(
                 .unwrap_or_else(|| sanitize_imported_text(value))
         };
     }
+    // Hash dedupe: a linear `contains` per item was quadratic
+    // at the 256-category cap on hostile imports.
+    let mut seen_categories: std::collections::HashSet<String> =
+        event.categories.iter().cloned().collect();
     for p in props.iter().filter(|p| p.name == "CATEGORIES") {
         for item in split_unescaped_commas(&p.value) {
             let item = sanitize_imported_text(&unescape_text(item.trim()));
-            if !item.is_empty() && event.categories.len() < 256 && !event.categories.contains(&item)
+            if !item.is_empty()
+                && event.categories.len() < 256
+                && seen_categories.insert(item.clone())
             {
                 event.categories.push(item);
             }
@@ -2136,6 +2159,17 @@ fn build_event(
             }
         };
     }
+    // Hash dedupe for attendees/partstats: linear scans per
+    // ATTENDEE were quadratic at the 5,000 cap (25M string
+    // comparisons on a hostile import). Seeded from any
+    // pre-existing entries so semantics are unchanged.
+    let mut seen_attendees: std::collections::HashSet<String> =
+        event.attendees.iter().cloned().collect();
+    let mut seen_partstats: std::collections::HashSet<String> = event
+        .attendee_partstats
+        .iter()
+        .map(|(a, _)| a.to_ascii_lowercase())
+        .collect();
     for p in props.iter().filter(|p| p.name == "ATTENDEE") {
         let addr = strip_mailto(&p.value).to_string();
         // Keep the address when there is a valid one (it is what
@@ -2161,7 +2195,7 @@ fn build_event(
                 .map(|s| sanitize_imported_text(s))
                 .unwrap_or_else(|| sanitize_imported_text(&addr))
         };
-        if !who.is_empty() && event.attendees.len() < 5_000 && !event.attendees.contains(&who) {
+        if !who.is_empty() && event.attendees.len() < 5_000 && seen_attendees.insert(who.clone()) {
             event.attendees.push(who.clone());
         }
         // Leap-15: keep the RSVP state instead of discarding
@@ -2174,10 +2208,7 @@ fn build_event(
                     "NEEDS-ACTION" | "ACCEPTED" | "DECLINED" | "TENTATIVE" | "DELEGATED"
                 ) && partstat != "NEEDS-ACTION"
                     && event.attendee_partstats.len() < 5_000
-                    && !event
-                        .attendee_partstats
-                        .iter()
-                        .any(|(a, _)| a.eq_ignore_ascii_case(&who))
+                    && seen_partstats.insert(who.to_ascii_lowercase())
                 {
                     event.attendee_partstats.push((who, partstat));
                 }
@@ -2191,10 +2222,21 @@ fn build_event(
                 // a date UNTIL on a date-time series (or the
                 // reverse) is read as written, with a warning,
                 // rather than silently shifting the last day.
-                let until_is_date = p.value.split(';').any(|part| {
-                    let part = part.trim().to_ascii_uppercase();
-                    part.strip_prefix("UNTIL=").is_some_and(|v| v.len() == 8)
-                });
+                // One alloc-free pass for both UNTIL checks
+                // (was two split scans uppercasing every part).
+                let mut until_is_date = false;
+                let mut until_is_utc = false;
+                for part in p.value.split(';') {
+                    let part = part.trim();
+                    if part
+                        .get(..6)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNTIL="))
+                    {
+                        let value = &part[6..];
+                        until_is_date |= value.len() == 8;
+                        until_is_utc |= value.ends_with(['z', 'Z']);
+                    }
+                }
                 let has_until = rule.until.is_some();
                 if has_until && until_is_date != start.date_only {
                     push_warning(
@@ -2208,11 +2250,6 @@ fn build_event(
                 // A UTC UNTIL (the form RFC 5545 requires with a TZID
                 // DTSTART) names an instant: compare it in the
                 // series' wall time, not as a wall time itself.
-                let until_is_utc = p.value.split(';').any(|part| {
-                    let part = part.trim().to_ascii_uppercase();
-                    part.strip_prefix("UNTIL=")
-                        .is_some_and(|v| v.ends_with('Z'))
-                });
                 if until_is_utc && !start.date_only {
                     if let Some(wall) = rule.until.and_then(|u| event.timezone.utc_to_wall(u)) {
                         rule.until = Some(wall);
@@ -2983,7 +3020,7 @@ fn write_ics_method(
     // zone counts too: an override whose series zone is UTC but
     // whose RECURRENCE-ID carries a VTIMEZONE definition would
     // otherwise export a TZID with no definition.
-    let mut emitted: Vec<&str> = Vec::new();
+    let mut emitted: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for event in events.iter().filter(|e| e.calendar_id == calendar.id) {
         let mut zones = vec![&event.timezone];
         if event.recurrence_id.is_some() {
@@ -2996,17 +3033,16 @@ fn write_ics_method(
         }
         for zone in zones {
             if let Some(definition) = &zone.vtimezone {
-                if !emitted.contains(&definition.tzid.as_str()) {
-                    emitted.push(definition.tzid.as_str());
+                if emitted.insert(definition.tzid.as_str()) {
                     out.push_str(&write_vtimezone(definition));
                 }
             } else if zone.kind == TzKind::NamedResolved && zone.id != "UTC" {
                 // Leap-29: Crabby-created named-zone events
                 // carry a generated VTIMEZONE so strict
                 // importers never guess the DST rules.
-                if !emitted.contains(&zone.id.as_str()) {
+                if !emitted.contains(zone.id.as_str()) {
                     if let Some(definition) = crate::tz_generate::generate_vtimezone(&zone.id) {
-                        emitted.push(zone.id.as_str());
+                        emitted.insert(zone.id.as_str());
                         out.push_str(&write_vtimezone(&definition));
                     }
                 }
@@ -6693,7 +6729,9 @@ mod hostile_reference_tests {
     fn single_char_mutations_never_panic() {
         // Deterministic mutation sweep: replace sampled positions
         // with structural/hostile characters.
-        let hostile = [':', ';', '=', ',', '\\', '\n', '\r', '\0', '9', '-', 'Z', ' '];
+        let hostile = [
+            ':', ';', '=', ',', '\\', '\n', '\r', '\0', '9', '-', 'Z', ' ',
+        ];
         let bytes: Vec<char> = SAMPLE.chars().collect();
         for pos in (0..bytes.len()).step_by(7) {
             for h in hostile {
@@ -6708,11 +6746,21 @@ mod hostile_reference_tests {
     #[test]
     fn scalar_parsers_never_panic_on_hostile_input() {
         let cases = [
-            "", "P", "PT", "P999999999999999999999W", "-P1DT2H", "PT-5M",
-            "FREQ=", "FREQ=DAILY;COUNT=99999999999999999999",
-            "FREQ=DAILY;INTERVAL=0", "FREQ=DAILY;BYDAY=99XX",
-            "FREQ=DAILY;UNTIL=99999999T999999Z", ";;;", "====",
-            "FREQ=DAILY;COUNT=-1", "FREQ=DAILY;BYSETPOS=0",
+            "",
+            "P",
+            "PT",
+            "P999999999999999999999W",
+            "-P1DT2H",
+            "PT-5M",
+            "FREQ=",
+            "FREQ=DAILY;COUNT=99999999999999999999",
+            "FREQ=DAILY;INTERVAL=0",
+            "FREQ=DAILY;BYDAY=99XX",
+            "FREQ=DAILY;UNTIL=99999999T999999Z",
+            ";;;",
+            "====",
+            "FREQ=DAILY;COUNT=-1",
+            "FREQ=DAILY;BYSETPOS=0",
         ];
         for c in cases {
             let _ = parse_ics_duration(c);

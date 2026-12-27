@@ -289,13 +289,18 @@ pub fn tag_merge_suggestions(store: &Store) -> Vec<TagMergeSuggestion> {
             }
         }
     }
+    // Separator-stripped forms were already built for the
+    // candidate index; rebuild the per-tag vec once instead
+    // of re-replacing both tags per candidate pair, and test
+    // the plural rule by suffix instead of formatting.
+    let norms: Vec<String> = tags.iter().map(|t| t.replace(['-', '_'], "")).collect();
     let mut out = Vec::new();
     for (i, j) in candidates {
         let (a, b) = (tags[i], tags[j]);
-        let norm = |t: &str| t.replace(['-', '_'], "");
-        let reason = if norm(a) == norm(b) {
+        let reason = if norms[i] == norms[j] {
             Some("separator variant".to_string())
-        } else if format!("{a}s") == *b || format!("{b}s") == *a {
+        } else if b.strip_suffix('s') == Some(a.as_str()) || a.strip_suffix('s') == Some(b.as_str())
+        {
             Some("plural/singular variant".to_string())
         } else if a.len() >= 4 && b.len() >= 4 && levenshtein(a, b) == 1 {
             Some("edit distance 1 (likely typo)".to_string())

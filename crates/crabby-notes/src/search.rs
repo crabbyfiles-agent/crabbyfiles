@@ -211,10 +211,58 @@ pub(crate) fn fold_case(text: &str) -> String {
 
 /// Normalise a notebook name for `notebook:` matching.
 pub fn normalize_notebook_name(name: &str) -> String {
-    fold_case(name.trim())
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join("-")
+    let folded = fold_case(name.trim());
+    let mut out = String::with_capacity(folded.len());
+    for part in folded.split_whitespace() {
+        if !out.is_empty() {
+            out.push('-');
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+/// Exactly `normalize_notebook_name(name) == want`, streamed
+/// with no allocation: field filters run per note, and the
+/// previous form folded+joined the notebook name (two
+/// allocations) for every note judged.
+fn notebook_name_matches(name: &str, want: &str) -> bool {
+    let mut want_chars = want.chars();
+    let mut pending_dash = false;
+    let mut emitted = false;
+    let mut folded = String::new();
+    for ch in name.trim().chars() {
+        folded.clear();
+        push_folded(&mut folded, ch);
+        for folded_ch in folded.chars() {
+            if folded_ch.is_whitespace() {
+                if emitted {
+                    pending_dash = true;
+                }
+                continue;
+            }
+            if pending_dash {
+                if want_chars.next() != Some('-') {
+                    return false;
+                }
+                pending_dash = false;
+            }
+            if want_chars.next() != Some(folded_ch) {
+                return false;
+            }
+            emitted = true;
+        }
+    }
+    want_chars.next().is_none()
+}
+
+/// Exactly `id.to_string() == want`, with no allocation
+/// (canonical decimal only: no sign, no leading zeros).
+fn id_matches(id: Id, want: &str) -> bool {
+    !want.is_empty()
+        && want.bytes().all(|b| b.is_ascii_digit())
+        && (want.len() == 1 || !want.starts_with('0'))
+        && want.parse::<Id>() == Ok(id)
 }
 
 impl FieldFilter {
@@ -242,10 +290,10 @@ impl FieldFilter {
             FieldFilter::CreatedBefore(t) => ctx.created_at < *t,
             FieldFilter::CreatedAfter(t) => ctx.created_at >= *t,
             FieldFilter::Notebook(want) => {
-                ctx.notebook_id.is_some_and(|id| id.to_string() == *want)
+                ctx.notebook_id.is_some_and(|id| id_matches(id, want))
                     || ctx
                         .notebook_name
-                        .is_some_and(|name| normalize_notebook_name(name) == *want)
+                        .is_some_and(|name| notebook_name_matches(name, want))
             }
             FieldFilter::Words(cmp) => match cmp {
                 WordCmp::Gt(n) => ctx.word_count > *n,
@@ -1419,5 +1467,44 @@ mod tests {
         let mut sorted = ids.clone();
         sorted.sort_unstable();
         assert_eq!(ids, sorted);
+    }
+
+    #[test]
+    fn notebook_name_matches_streaming_equivalence() {
+        for (name, want) in [
+            ("My Notes", "my-notes"),
+            ("  My   Café  Notes ", "my-café-notes"),
+            ("STRASSE", "strasse"),
+            ("Straße", "strasse"),
+            ("ΟΣ", "οσ"),
+            ("", ""),
+            ("   ", ""),
+            ("a", "a"),
+            ("a b", "a-b"),
+            ("a\tb\nc", "a-b-c"),
+        ] {
+            assert_eq!(
+                notebook_name_matches(name, want),
+                normalize_notebook_name(name) == want,
+                "{name:?} vs {want:?}"
+            );
+            assert!(notebook_name_matches(name, &normalize_notebook_name(name)));
+        }
+        for (id, want) in [
+            (0, "0"),
+            (7, "7"),
+            (7, "07"),
+            (7, "+7"),
+            (7, " 7"),
+            (7, ""),
+            (u64::MAX, "18446744073709551615"),
+            (7, "18446744073709551616"),
+        ] {
+            assert_eq!(
+                id_matches(id, want),
+                id.to_string() == want,
+                "{id} vs {want:?}"
+            );
+        }
     }
 }

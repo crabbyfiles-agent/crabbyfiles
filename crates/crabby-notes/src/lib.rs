@@ -39,6 +39,7 @@ pub mod transport;
 pub use crabby_suite_ui::png;
 pub mod search;
 pub mod sync;
+pub(crate) mod textfold;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,

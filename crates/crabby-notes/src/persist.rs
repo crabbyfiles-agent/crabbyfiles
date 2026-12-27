@@ -1174,16 +1174,23 @@ pub fn load_or_create_store(path: &Path) -> Result<(Store, bool)> {
 /// Filesystem-safe slug for a note title.
 pub fn slugify(title: &str) -> String {
     let mut slug = String::new();
+    let mut slug_chars = 0usize;
     let mut last_dash = true; // suppress leading dash
     for ch in title.chars() {
         if ch.is_alphanumeric() {
-            slug.extend(ch.to_lowercase());
+            for lower in ch.to_lowercase() {
+                slug.push(lower);
+                slug_chars += 1;
+            }
             last_dash = false;
         } else if !last_dash {
             slug.push('-');
+            slug_chars += 1;
             last_dash = true;
         }
-        if slug.chars().count() >= 60 {
+        // Tracked count instead of recounting the slug per
+        // title character.
+        if slug_chars >= 60 {
             break;
         }
     }
