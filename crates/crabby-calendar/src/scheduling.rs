@@ -54,6 +54,7 @@ use crate::datetime::{Date, DateTime, TimeZone, TzKind};
 use crate::i18n::LocaleNames;
 use crate::model::CalendarStore;
 use crate::tasks::WorkingHours;
+use crate::textfold::char_count_exceeds;
 
 /// Widest scheduling window one search may scan (days).
 pub const MAX_SCHEDULING_WINDOW_DAYS: i64 = 62;
@@ -232,7 +233,7 @@ impl AttendeeAvailability {
         if self.address.trim().is_empty() {
             problems.push("attendee address is empty".into());
         }
-        if self.address.chars().count() > MAX_ADDRESS_CHARS {
+        if char_count_exceeds(&self.address, MAX_ADDRESS_CHARS) {
             problems.push(format!(
                 "attendee address too long (max {MAX_ADDRESS_CHARS} characters)"
             ));
@@ -599,14 +600,12 @@ pub fn find_meeting_slots(
     if attendees.len() > MAX_ATTENDEES {
         problems.push(format!("too many attendees (max {MAX_ATTENDEES})"));
     }
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for attendee in attendees {
         problems.extend(attendee.validate());
         let key = attendee.address.trim().to_ascii_lowercase();
-        if seen.contains(&key) {
+        if !seen.insert(key) {
             problems.push(format!("duplicate attendee {}", attendee.address));
-        } else {
-            seen.push(key);
         }
     }
     if !problems.is_empty() {
@@ -897,7 +896,10 @@ fn mailto_address(value: &str) -> Result<String, String> {
         .or_else(|| value.strip_prefix("MAILTO:"))
         .unwrap_or(value)
         .trim();
-    if address.is_empty() || !address.contains('@') || address.chars().count() > MAX_ADDRESS_CHARS {
+    if address.is_empty()
+        || !address.contains('@')
+        || char_count_exceeds(address, MAX_ADDRESS_CHARS)
+    {
         return Err(format!("malformed calendar address: {value}"));
     }
     Ok(address.to_string())
@@ -1301,12 +1303,12 @@ impl HoldBook {
         created: DateTime,
         expires: DateTime,
     ) -> Result<TentativeHold, String> {
-        if title.trim().is_empty() || title.chars().count() > MAX_HOLD_TITLE_CHARS {
+        if title.trim().is_empty() || char_count_exceeds(title, MAX_HOLD_TITLE_CHARS) {
             return Err(format!(
                 "hold title must be 1..={MAX_HOLD_TITLE_CHARS} characters"
             ));
         }
-        if organizer.trim().is_empty() || organizer.chars().count() > MAX_ADDRESS_CHARS {
+        if organizer.trim().is_empty() || char_count_exceeds(organizer, MAX_ADDRESS_CHARS) {
             return Err("hold organizer address is empty or too long".into());
         }
         if attendees.len() > MAX_ATTENDEES {
@@ -1553,13 +1555,13 @@ impl HoldBook {
                         attendees_raw.split('\u{1f}').map(str::to_string).collect()
                     };
                     if title.trim().is_empty()
-                        || title.chars().count() > MAX_HOLD_TITLE_CHARS
+                        || char_count_exceeds(&title, MAX_HOLD_TITLE_CHARS)
                         || organizer.trim().is_empty()
-                        || organizer.chars().count() > MAX_ADDRESS_CHARS
+                        || char_count_exceeds(&organizer, MAX_ADDRESS_CHARS)
                         || attendees.len() > MAX_ATTENDEES
                         || attendees
                             .iter()
-                            .any(|a| a.chars().count() > MAX_ADDRESS_CHARS)
+                            .any(|a| char_count_exceeds(a, MAX_ADDRESS_CHARS))
                     {
                         return Err(format!("hold {id} fields out of range"));
                     }

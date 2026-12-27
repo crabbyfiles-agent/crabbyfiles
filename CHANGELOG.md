@@ -60,6 +60,68 @@ version (currently 0.2.0, pre-release).
   poison order/pin restore, and near-match search. No new
   dependencies.
 
+### Chief 1611 cycle 2026-12-27 lane 2: Calendar+Notes fold/index residuals
+
+- Calendar search no longer allocates a lowercased copy of
+  every haystack field per event/entry: a prepared
+  `LowercaseNeedle` (new `textfold` module) streams ASCII
+  haystacks through a KMP automaton and falls back to the
+  exact allocating expression for non-ASCII haystacks
+  (Unicode lowercasing is context-sensitive: final sigma),
+  so results are bit-identical. Agent event/journal search,
+  journal search (needle folded once, not per entry), the
+  Leap-33 event filter (needles prepared once per search)
+  and the agent filter re-check all use it; agent event
+  search also indexes calendar names by id and computes
+  `next_occurrence` once per hit instead of per sort
+  comparison. Journal/task sorts use cached keys (lowercased
+  summary built once, not twice per comparison), journal
+  category counts hash-index by folded category (first
+  spelling wins), the writing streak binary-searches its
+  sorted days, and journal excerpts stream at most cap+1
+  chars instead of materialising a whole description.
+- Calendar quadratic dedupe/merge paths are indexed: ICS
+  import categories (256 cap), attendees and partstats
+  (5,000 caps), exported VTIMEZONE emission, `attendees_of`
+  partstat lookup + dedupe, iTIP reply distinct/seen sets,
+  scheduling duplicate attendees, CalDAV schedule user
+  addresses, and export filename collision checks.
+  `build_event` indexes props in one pass instead of
+  rescanning per singleton name and per `get`; RRULE UNTIL
+  checks are one alloc-free pass. Graph fetch merge indexes
+  store positions by id and retires tombstones in one
+  retain (duplicate tombstones still count once); graph
+  write-queue enqueue coalescing is one scan per verb with
+  unchanged precedence. Agent task/journal
+  ambiguity+index is one pass. Length caps across agent,
+  presence, scheduling, Leap-31 and transition planner stop
+  at cap+1 chars instead of counting hostile input whole.
+- Notes: tag counts hash-count by borrowed tag; title sort
+  lowercases each title once (index-decorated); agent export
+  counts each body once, bounded by the remaining budget,
+  instead of counting oversized bodies whole twice; audit
+  detail cap is bounded. Dedup tokenising tracks its char
+  count instead of recounting per character, fingerprints
+  stream without a refs Vec, and exact-group splitting
+  verifies equality only within a secondary-hash bucket.
+  ENEX embed renames, import hashes and export media are
+  first-wins hash indexes (no per-span link clone).
+  `notebook:` field filters stream the folded-name
+  comparison and compare ids without allocating, per note.
+  Editor vertical movement walks newline-to-newline instead
+  of collecting every line per arrow press (clamping and
+  column semantics pinned against a reference model);
+  single-char insert checks are bounded. Tag/notebook
+  normalisation, markdown excerpt collapse and slugify no
+  longer collect/recount per character; tag-merge
+  suggestions reuse separator-stripped forms and test the
+  plural rule by suffix. Markdown link-destination cap is
+  bounded.
+- Semantics pinned by new `calendar7_hardening` /
+  `notes7_hardening` integration tests plus unit
+  equivalence tests (final sigma, first-wins dedupe,
+  duplicate tombstones, move-vertical reference model).
+
 ### Chief 1441 cycle 2026-12-27: Explorer/core perf bundle -- batch-rename grouping, shared search match cache, allocation-free organize/archive scans
 
 - `rename::plan_batch_rename` is no longer quadratic in the

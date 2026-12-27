@@ -12156,14 +12156,15 @@ fn export_ics(app: &App, path: &str) -> Result<(), String> {
         .iter()
         .map(|cal| export_file_stem(path, &cal.id, ".ics"))
         .collect();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for file in &files {
-        if seen.contains(&file.to_ascii_lowercase()) || path_is_store(app, file) {
+        // Fold once per file (was twice) and hash-lookup
+        // instead of a linear scan per calendar.
+        if !seen.insert(file.to_ascii_lowercase()) || path_is_store(app, file) {
             return Err(format!(
                 "calendar ids collide on export file {file}; refusing to overwrite"
             ));
         }
-        seen.push(file.to_ascii_lowercase());
     }
     for (cal, file) in app.store.calendars.iter().zip(&files) {
         write_file_atomic(file, &write_ics(cal, &app.store.events, stamp))?;
@@ -12201,14 +12202,15 @@ fn export_jscalendar(app: &App, path: &str) -> Result<(), String> {
         .iter()
         .map(|cal| export_file_stem(path, &cal.id, ".json"))
         .collect();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for file in &files {
-        if seen.contains(&file.to_ascii_lowercase()) || path_is_store(app, file) {
+        // Fold once per file (was twice) and hash-lookup
+        // instead of a linear scan per calendar.
+        if !seen.insert(file.to_ascii_lowercase()) || path_is_store(app, file) {
             return Err(format!(
                 "calendar ids collide on export file {file}; refusing to overwrite"
             ));
         }
-        seen.push(file.to_ascii_lowercase());
     }
     for (cal, file) in app.store.calendars.iter().zip(&files) {
         let events: Vec<Event> = app
