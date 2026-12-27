@@ -30,7 +30,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::entry::{format_date_utc, now_unix};
+use crate::entry::{format_date_utc, lower_cow, now_unix};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexEntry {
@@ -783,36 +783,52 @@ pub(crate) struct MatchFields<'a> {
     pub extension: &'a str,
 }
 
-impl Term {
-    fn matches(&self, entry: &IndexEntry) -> bool {
-        self.matches_fields(&MatchFields {
-            name: &entry.name,
-            path: &entry.path,
-            is_dir: entry.is_dir,
-            size: entry.size,
-            modified_unix: entry.modified_unix,
-            extension: &entry.extension,
-        })
-    }
+/// Per-entry values shared across every term of one query
+/// evaluation, computed lazily: a query of only `ext:`/`size:`
+/// terms over a 100k-entry index must not lowercase (allocate)
+/// every name, and a multi-term query lowercases a name / formats
+/// its date at most once instead of once per term (and again per
+/// `!`/`|` recursion).
+#[derive(Default)]
+struct MatchCache {
+    name_lower: Option<String>,
+    day: Option<String>,
+}
 
-    pub(crate) fn matches_fields(&self, entry: &MatchFields) -> bool {
-        // Unicode case folding, matching the query side:
-        // `café` must find `CAFÉ`, not only ASCII-folded names.
-        let name_lower = entry.name.to_lowercase();
+impl Term {
+    fn matches_cached(&self, entry: &MatchFields, cache: &mut MatchCache) -> bool {
         match self {
-            Term::Substring(s) => name_lower.contains(s),
-            Term::Wildcard(p) => wildcard_match(p, &name_lower),
-            Term::PathSubstring(s) => entry
-                .path
-                .to_string_lossy()
-                .to_lowercase()
-                .replace('\\', "/")
-                .contains(s),
+            // Unicode case folding, matching the query side:
+            // `café` must find `CAFÉ`, not only ASCII-folded names.
+            Term::Substring(term) => cache
+                .name_lower
+                .get_or_insert_with(|| entry.name.to_lowercase())
+                .contains(term.as_str()),
+            Term::Wildcard(pattern) => wildcard_match(
+                pattern,
+                cache
+                    .name_lower
+                    .get_or_insert_with(|| entry.name.to_lowercase()),
+            ),
+            Term::PathSubstring(term) => {
+                let lossy = entry.path.to_string_lossy();
+                let lower = lower_cow(&lossy);
+                // `replace` allocates even with nothing to
+                // replace; only pay for it when a backslash is
+                // actually present. Result is identical either way.
+                if lower.contains('\\') {
+                    lower.replace('\\', "/").contains(term.as_str())
+                } else {
+                    lower.contains(term.as_str())
+                }
+            }
             // Negated content is deferred to the caller's content
             // check (like positive content); every other negated
             // term inverts its inner match.
-            Term::Not(inner) => matches!(**inner, Term::Content(_)) || !inner.matches_fields(entry),
-            Term::Or(parts) => parts.iter().any(|t| t.matches_fields(entry)),
+            Term::Not(inner) => {
+                matches!(**inner, Term::Content(_)) || !inner.matches_cached(entry, cache)
+            }
+            Term::Or(parts) => parts.iter().any(|t| t.matches_cached(entry, cache)),
             Term::Ext(exts) => exts.iter().any(|e| e == entry.extension),
             Term::Size(filter) => match filter {
                 SizeFilter::GreaterThan(v) => entry.size > *v,
@@ -823,12 +839,16 @@ impl Term {
                 SizeFilter::Range(lo, hi) => entry.size >= *lo && entry.size <= *hi,
             },
             Term::Modified(filter) => {
-                let day = format_date_utc(entry.modified_unix);
+                let day = cache
+                    .day
+                    .get_or_insert_with(|| format_date_utc(entry.modified_unix));
                 match filter {
-                    DateFilter::On(d) => &day == d,
-                    DateFilter::After(d) => &day > d,
-                    DateFilter::Before(d) => &day < d,
-                    DateFilter::Range(lo, hi) => &day >= lo && &day <= hi,
+                    DateFilter::On(d) => day == d,
+                    DateFilter::After(d) => day.as_str() > d.as_str(),
+                    DateFilter::Before(d) => day.as_str() < d.as_str(),
+                    DateFilter::Range(lo, hi) => {
+                        day.as_str() >= lo.as_str() && day.as_str() <= hi.as_str()
+                    }
                 }
             }
             Term::FoldersOnly => entry.is_dir,
@@ -845,11 +865,24 @@ impl Term {
 
 impl Query {
     pub fn matches(&self, entry: &IndexEntry) -> bool {
-        self.terms.iter().all(|t| t.matches(entry))
+        self.matches_fields(&MatchFields {
+            name: &entry.name,
+            path: &entry.path,
+            is_dir: entry.is_dir,
+            size: entry.size,
+            modified_unix: entry.modified_unix,
+            extension: &entry.extension,
+        })
     }
 
     pub(crate) fn matches_fields(&self, fields: &MatchFields) -> bool {
-        self.terms.iter().all(|t| t.matches_fields(fields))
+        // One cache for the whole query: name lowercase and
+        // formatted date are computed at most once per entry,
+        // however many terms (or `!`/`|` branches) need them.
+        let mut cache = MatchCache::default();
+        self.terms
+            .iter()
+            .all(|t| t.matches_cached(fields, &mut cache))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -2106,5 +2139,42 @@ mod tests {
         assert!(index.remove_path(Path::new("/elsewhere/outside.txt")));
         assert!(!index.remove_path(Path::new("/elsewhere/outside.txt")));
         assert_eq!(index.remove_subtree(&dir.path().join("sub")), 1);
+    }
+
+    #[test]
+    fn chief1441_shared_match_cache_semantics() {
+        // lower_cow is exactly to_lowercase, borrowed or not.
+        for text in ["already-lower.txt", "CAFÉ.PDF", "İstanbul", ""] {
+            assert_eq!(
+                crate::entry::lower_cow(text).as_ref(),
+                text.to_lowercase().as_str()
+            );
+        }
+        assert!(matches!(
+            crate::entry::lower_cow("plain.txt"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        let mut e = entry("CAFÉ-report.PDF");
+        e.modified_unix = 1_768_435_200; // 2026-01-15 UTC
+                                         // Name + ext + two date terms + negated + OR branch in
+                                         // one query (shared lowercase/date cache path).
+        assert!(parse_query(
+            "café ext:pdf dm:2026-01-15 dm:2026-01-01..2026-02-01 !draft (café|thé)"
+        )
+        .matches(&e));
+        assert!(!parse_query("café dm:2026-01-16").matches(&e));
+        assert!(!parse_query("café !report").matches(&e));
+        // Filter-only query: no name term needed to match.
+        assert!(parse_query("ext:pdf size:>1kb kind:file").matches(&e));
+        assert!(!parse_query("ext:txt size:>1kb").matches(&e));
+        // Path term: backslashes in the stored path match a
+        // forward-slash query term, case-insensitively.
+        let mut win = entry("Report.PDF");
+        win.path = PathBuf::from("C:\\Users\\Report.PDF");
+        assert!(parse_query("path:users/report").matches(&win));
+        assert!(!parse_query("path:users/other").matches(&win));
+        let mut unix = entry("report.pdf");
+        unix.path = PathBuf::from("/home/user/report.pdf");
+        assert!(parse_query("path:home/user").matches(&unix));
     }
 }
