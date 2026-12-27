@@ -187,15 +187,7 @@ pub fn serialize_with_tray_pins(state: &QuickState, pins: &[(String, String)]) -
 
 /// Canonical decimal as `serialize` writes it.
 fn canon_i64(s: &str) -> Option<i64> {
-    let digits = s.strip_prefix('-').unwrap_or(s);
-    if digits.is_empty()
-        || !digits.bytes().all(|b| b.is_ascii_digit())
-        || (digits.len() > 1 && digits.starts_with('0'))
-        || s == "-0"
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_i64_option(s)
 }
 
 fn parse_on_off(s: Option<&str>) -> Option<bool> {
