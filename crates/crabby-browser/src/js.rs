@@ -26945,4 +26945,30 @@ mod tests {
         assert_eq!(report.failed, 0, "{:?}", report.errors);
         assert!(doc.plain_text().contains("alive"));
     }
+
+    #[test]
+    fn many_queued_microtasks_drain() {
+        // Regression seed: the microtask queue was a Vec drained
+        // with remove(0), so a page queueing tens of thousands
+        // of jobs (promise-heavy frameworks do) paid quadratic
+        // memmoves at the microtask checkpoint.
+        let (doc, report) = run(&page(
+            r#"
+            let count = 0;
+            for (let i = 0; i < 100000; i++) {
+              queueMicrotask(() => { count++; });
+            }
+            queueMicrotask(() => {
+              document.getElementById("h").textContent =
+                "microtasks " + count;
+            });
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains("microtasks 100000"),
+            "{}",
+            doc.plain_text()
+        );
+    }
 }
