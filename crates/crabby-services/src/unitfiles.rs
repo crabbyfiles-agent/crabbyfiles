@@ -16,7 +16,7 @@ pub(crate) const MAX_UNIT_FILE_BYTES: u64 = 256 * 1024;
 const MAX_UNITS: usize = 4096;
 const MAX_DEPS: usize = 256;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct UnitFile {
     pub id: String,
     pub path: String,
@@ -64,6 +64,65 @@ pub struct UnitFile {
     pub exec_binaries: Vec<String>,
 }
 
+/// Debug is a display boundary too: free-form fields are pub and
+/// parser-stored listen/calendar/path values can carry a
+/// credential shape, so they are redacted (and capped) here
+/// rather than printed verbatim into logs/panics.
+impl std::fmt::Debug for UnitFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn red(v: &str) -> String {
+            sanitize_text(&redact_free_text(v), 256)
+        }
+        fn red_list(v: &[String]) -> Vec<String> {
+            v.iter().take(64).map(|x| red(x)).collect()
+        }
+        fn red_pairs(v: &[(String, String)]) -> Vec<(String, String)> {
+            v.iter().take(64).map(|(k, x)| (red(k), red(x))).collect()
+        }
+        f.debug_struct("UnitFile")
+            .field("id", &red(&self.id))
+            .field("path", &red(&self.path))
+            .field("description", &red(&self.description))
+            .field("exec_start", &red(&self.exec_start))
+            .field("user", &red(&self.user))
+            .field("service_type", &red(&self.service_type))
+            .field("restart", &red(&self.restart))
+            .field("wanted_by", &red_list(&self.wanted_by))
+            .field("requires", &red_list(&self.requires))
+            .field("wants", &red_list(&self.wants))
+            .field("after", &red_list(&self.after))
+            .field("before", &red_list(&self.before))
+            .field("conflicts", &red_list(&self.conflicts))
+            .field("masked", &self.masked)
+            .field("has_install", &self.has_install)
+            .field("enabled_link", &self.enabled_link)
+            .field("socket_listen", &red_list(&self.socket_listen))
+            .field("socket_accept", &self.socket_accept)
+            .field(
+                "triggered_unit",
+                &if crate::units::parse_unit_name(&self.triggered_unit)
+                    .is_ok_and(|n| n.kind == crate::units::UnitKind::Service && !n.is_template)
+                {
+                    red(&self.triggered_unit)
+                } else if self.triggered_unit.is_empty() {
+                    String::new()
+                } else {
+                    "[redacted]".to_string()
+                },
+            )
+            .field("timer_on_calendar", &red_list(&self.timer_on_calendar))
+            .field("timer_monotonic", &red_pairs(&self.timer_monotonic))
+            .field("timer_persistent", &self.timer_persistent)
+            .field("path_triggers", &red_pairs(&self.path_triggers))
+            .field("also", &red_list(&self.also))
+            .field("aliases", &red_list(&self.aliases))
+            .field("incomplete", &self.incomplete)
+            .field("exec_argv0", &red(&self.exec_argv0))
+            .field("exec_binaries", &red_list(&self.exec_binaries))
+            .finish()
+    }
+}
+
 impl UnitFile {
     pub fn kind(&self) -> crate::units::UnitKind {
         crate::units::parse_unit_name(&self.id)
@@ -79,6 +138,17 @@ impl UnitFile {
         // carry `token=…`; never join them verbatim into a summary.
         // Cap the joins first so a hand-built unit with a huge
         // list cannot make the summary allocate without bound.
+        // A hand-built triggered_unit is not a proven unit name:
+        // only a validated .service id may be spliced into the
+        // summary (a bare secret there has no key for the
+        // redactor to judge).
+        let triggered = if crate::units::parse_unit_name(&self.triggered_unit)
+            .is_ok_and(|n| n.kind == crate::units::UnitKind::Service && !n.is_template)
+        {
+            self.triggered_unit.as_str()
+        } else {
+            ""
+        };
         let summary = match self.kind() {
             UnitKind::Socket => format!(
                 "listens on {} -> {}",
@@ -92,7 +162,7 @@ impl UnitFile {
                         .collect::<Vec<_>>()
                         .join(", ")
                 },
-                self.triggered_unit
+                triggered
             ),
             UnitKind::Timer => {
                 let mut when: Vec<String> = self
@@ -114,7 +184,7 @@ impl UnitFile {
                     } else {
                         when.join(", ")
                     },
-                    self.triggered_unit,
+                    triggered,
                     if self.timer_persistent {
                         " (persistent)"
                     } else {
@@ -134,7 +204,7 @@ impl UnitFile {
                         .collect::<Vec<_>>()
                         .join(", ")
                 },
-                self.triggered_unit
+                triggered
             ),
             _ => String::new(),
         };
@@ -282,6 +352,14 @@ pub(crate) fn redact_free_text(text: &str) -> String {
 }
 
 pub(crate) fn redact_exec(exec: &str) -> String {
+    redact_exec_capped(exec, 512)
+}
+
+/// [`redact_exec`] with an explicit display cap, for callers
+/// whose cap is larger than 512 (journal messages): redaction
+/// must run over the whole displayed range, not stop at 512
+/// and silently truncate the rest of the message.
+pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
     // Fold an argument for credential detection, keeping a map
     // from every folded byte index back to the original byte
     // index. Fullwidth letters/digits/separators fold to ASCII,
@@ -438,7 +516,7 @@ pub(crate) fn redact_exec(exec: &str) -> String {
         {
             return true;
         }
-        const LONG: [&str; 22] = [
+        const LONG: [&str; 24] = [
             "password",
             "passwd",
             "passphrase",
@@ -461,6 +539,10 @@ pub(crate) fn redact_exec(exec: &str) -> String {
             "bearertoken",
             "clientsecret",
             "private",
+            // Digest auth: the response hash is credential
+            // material (offline-crackable), cnonce likewise.
+            "response",
+            "cnonce",
         ];
         LONG.iter().any(|k| compact.contains(k))
             || compact.ends_with("pass")
@@ -510,7 +592,7 @@ pub(crate) fn redact_exec(exec: &str) -> String {
     {
         // Output is capped at 512 chars below; stop once well
         // past it so a hostile argv cannot make us fold forever.
-        if out_len > 600 {
+        if out_len > cap.saturating_add(88) {
             break;
         }
         // One hostile argument (256 KiB of `pin=a;` repeats)
@@ -551,11 +633,41 @@ pub(crate) fn redact_exec(exec: &str) -> String {
             continue;
         }
         // Bare known-token shapes carry no credential key.
-        if ["ghp_", "gho_", "github_pat_", "akia", "xoxb-", "xoxp-"]
+        // Distinctive token prefixes at any value boundary
+        // (`x=ghp_…`, `--header=ghp_…`): arg-start-only missed
+        // every nested spelling. `akia` needs its 16-char
+        // uppercase/digit tail (folded lowercase here) so an
+        // ordinary word containing it survives.
+        let known_token = ["ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-"]
             .iter()
-            .any(|p| folded.starts_with(p))
+            .any(|p| {
+                folded.match_indices(p).any(|(pos, _)| {
+                    pos == 0
+                        || matches!(
+                            folded.as_bytes()[pos - 1],
+                            b'=' | b':' | b'"' | b'\'' | b'&' | b';' | b',' | b'{' | b'['
+                        )
+                })
+            })
+            || folded.match_indices("akia").any(|(pos, _)| {
+                folded[pos + 4..]
+                    .chars()
+                    .take(16)
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .count()
+                    == 16
+                    && folded[pos + 4..]
+                        .chars()
+                        .take(16)
+                        .all(|c| c.is_ascii_digit() || ('a'..='z').contains(&c))
+            })
             || (folded.starts_with("eyj") && folded.matches('.').count() >= 2)
-        {
+            || folded.match_indices("eyj").any(|(pos, _)| {
+                pos > 0
+                    && matches!(folded.as_bytes()[pos - 1], b'=' | b':' | b'"' | b'\'')
+                    && folded[pos..].matches('.').count() >= 2
+            });
+        if known_token {
             push_out!("[redacted]".into());
             continue;
         }
@@ -579,32 +691,51 @@ pub(crate) fn redact_exec(exec: &str) -> String {
                 .collect()
         };
         let mut percent_cred = false;
-        for (pos, _) in folded.match_indices("%3d") {
-            if is_cred_key(&key_before(pos)) {
-                percent_cred = true;
-                break;
-            }
-        }
-        if !percent_cred {
-            for (pos, _) in folded.match_indices("%3a") {
-                // Credential key before an encoded colon
-                // (`password%3Ahunter2`, `pass%77ord%3Ahunter2`)
-                // is an assignment even without userinfo `@`.
+        // Encoded separators, every occurrence: percent (single
+        // and double-encoded), JSON/C escapes (`\u003d`,
+        // `\x3d`) and HTML entities (`&#61;`) all become a
+        // real separator under one downstream decode, so a
+        // credential key before any of them redacts the arg.
+        for sep in [
+            "%3d", "%253d", "\\u003d", "\\x3d", "&#61;", "&#x3d;", "&equals;",
+        ] {
+            for (pos, _) in folded.match_indices(sep) {
                 if is_cred_key(&key_before(pos)) {
                     percent_cred = true;
                     break;
                 }
-                // Userinfo shape: an `@` after the encoded colon
-                // with no path separator in between, so
-                // `https://user%3Ahunter2@host` redacts while an
-                // encoded colon in a path (`/a%3Ab`, `/a%3Ab/@me`)
-                // does not.
-                let rest = &folded[pos + 3..];
-                if let Some(at) = rest.find('@') {
-                    if !rest[..at].contains(['/', '?', '#']) {
+            }
+            if percent_cred {
+                break;
+            }
+        }
+        if !percent_cred {
+            for sep in [
+                "%3a", "%253a", "\\u003a", "\\x3a", "&#58;", "&#x3a;", "&colon;",
+            ] {
+                for (pos, _) in folded.match_indices(sep) {
+                    // Credential key before an encoded colon
+                    // (`password%3Ahunter2`) is an assignment
+                    // even without userinfo `@`.
+                    if is_cred_key(&key_before(pos)) {
                         percent_cred = true;
                         break;
                     }
+                    // Userinfo shape: an `@` after the encoded
+                    // colon with no path separator in between,
+                    // so `https://user%3Ahunter2@host` redacts
+                    // while an encoded colon in a path
+                    // (`/a%3Ab`, `/a%3Ab/@me`) does not.
+                    let rest = &folded[pos + sep.len()..];
+                    if let Some(at) = rest.find('@') {
+                        if !rest[..at].contains(['/', '?', '#']) {
+                            percent_cred = true;
+                            break;
+                        }
+                    }
+                }
+                if percent_cred {
+                    break;
                 }
             }
         }
@@ -665,7 +796,9 @@ pub(crate) fn redact_exec(exec: &str) -> String {
                 continue;
             }
             push_out!("[redacted]".into());
-            redact_next = false;
+            // `hunter\ tail`: the escaped space makes the next
+            // whitespace token part of the same credential.
+            redact_next = arg.ends_with('\\') && !arg.ends_with("\\\\");
             continue;
         }
         if pending_user {
@@ -699,7 +832,15 @@ pub(crate) fn redact_exec(exec: &str) -> String {
         // (port/profile/path), but this is display redaction:
         // over-redacting an option value beats leaking a
         // password. `--long` options are handled by key below.
-        if folded == "-p" {
+        if folded == "-p"
+            || (folded.len() >= 3
+                && folded.len() <= 5
+                && folded.starts_with('-')
+                && !folded.starts_with("--")
+                && folded.ends_with('p')
+                && folded[1..].chars().all(|c| c.is_ascii_alphabetic()))
+        {
+            // `-p` alone or combined (`-vp hunter2`).
             push_out!(arg.to_string());
             redact_next = true;
             continue;
@@ -913,6 +1054,13 @@ pub(crate) fn redact_exec(exec: &str) -> String {
                     .map(|rel| vstart + rel)
                     .unwrap_or(folded.len())
             };
+            // `password:= hunter2`: a lone separator as the
+            // value is not the credential; the next arg is.
+            if vend == folded.len() && matches!(&folded[vstart..vend], "=" | ":") {
+                redact_next = true;
+                i = vend;
+                continue;
+            }
             // `--token=Bearer abc`: value is the scheme, the
             // credential is the next argument.
             if vend == folded.len() && auth_scheme_folded(&folded[vstart..vend]) {
@@ -944,6 +1092,11 @@ pub(crate) fn redact_exec(exec: &str) -> String {
             }
             built.push_str(&arg[orig(pos)..]);
             push_out!(built);
+            // `--password=hunter\ tail`: escaped space, the
+            // next token is still credential material.
+            if pos >= folded.len() && arg.ends_with('\\') && !arg.ends_with("\\\\") {
+                redact_next = true;
+            }
             continue;
         }
         if redact_next {
@@ -966,7 +1119,7 @@ pub(crate) fn redact_exec(exec: &str) -> String {
         }
         push_out!(arg.to_string());
     }
-    sanitize_text(&out.join(" "), 512)
+    sanitize_text(&out.join(" "), cap)
 }
 
 /// Strip a valid systemd ExecStart prefix run, or `None` for a
@@ -1226,6 +1379,8 @@ fn parse_unit_text_into(u: &mut UnitFile, text: &str, exec: &mut ExecParseState)
     // CRLF files: `\\\r\n` is a continuation too. Joining only
     // `\\\n` left the next line to be parsed as its own directive
     // (a continuation line naming ExecStart= would inject one).
+    // A UTF-8 BOM is not part of the first section header.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let joined = text.replace("\\\r\n", " ").replace("\\\n", " ");
     let mut section = String::new();
     for raw in joined.lines() {
@@ -1236,27 +1391,67 @@ fn parse_unit_text_into(u: &mut UnitFile, text: &str, exec: &mut ExecParseState)
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].to_string();
-            if section == "Install" {
-                u.has_install = true;
+        if line.starts_with('[') {
+            let inner = line
+                .strip_prefix('[')
+                .and_then(|l| l.strip_suffix(']'))
+                .filter(|inner| {
+                    !inner.is_empty()
+                        && inner
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                });
+            match inner {
+                Some(inner) => {
+                    section = inner.to_string();
+                    if section == "Install" {
+                        u.has_install = true;
+                    }
+                }
+                None => {
+                    // Malformed section header: following
+                    // directives must not be parsed under the
+                    // previous section as if proven, and the
+                    // merged definition is not fully known.
+                    section.clear();
+                    u.incomplete = true;
+                }
             }
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
+            // A non-comment line with no `=` is invalid unit
+            // grammar systemd logs and ignores; silently
+            // skipping it presented the unit as fully known.
+            u.incomplete = true;
             continue;
         };
         let (key, value) = (
             key.trim_matches([' ', '\t']),
             value.trim_matches([' ', '\t']),
         );
+        if matches!(
+            section.as_str(),
+            "Unit" | "Service" | "Socket" | "Timer" | "Path" | "Install"
+        ) && (key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric()))
+        {
+            // `Exec Start=`, `=value`, format-spoofed keys in a
+            // modelled section: refused grammar, not a clean
+            // unknown directive.
+            u.incomplete = true;
+            continue;
+        }
         let list_slot = match (section.as_str(), key) {
-            ("Unit", "Requires") => Some(&mut u.requires),
+            ("Unit", "Requires") | ("Unit", "Requisite") | ("Unit", "BindsTo") => {
+                Some(&mut u.requires)
+            }
             ("Unit", "Wants") => Some(&mut u.wants),
             ("Unit", "After") => Some(&mut u.after),
             ("Unit", "Before") => Some(&mut u.before),
             ("Unit", "Conflicts") => Some(&mut u.conflicts),
-            ("Install", "WantedBy") => Some(&mut u.wanted_by),
+            // RequiredBy is enablement like WantedBy (stronger);
+            // ignoring it labelled an enableable unit Static.
+            ("Install", "WantedBy") | ("Install", "RequiredBy") => Some(&mut u.wanted_by),
             ("Install", "Also") => Some(&mut u.also),
             ("Install", "Alias") => Some(&mut u.aliases),
             _ => None,
@@ -1270,6 +1465,32 @@ fn parse_unit_text_into(u: &mut UnitFile, text: &str, exec: &mut ExecParseState)
                 if incomplete {
                     u.incomplete = true;
                 }
+                let names: Vec<String> = if key == "Alias" {
+                    // An alias names this unit under the same
+                    // kind and template-ness, and never itself:
+                    // `Alias=foo.timer` on a service (or a bare
+                    // template alias) is wrong-target identity
+                    // that enablement/detail resolution must
+                    // not follow.
+                    let unit_name = crate::units::parse_unit_name(&u.id).ok();
+                    names
+                        .into_iter()
+                        .filter(|alias| {
+                            let ok = alias != &u.id
+                                && unit_name.as_ref().is_some_and(|un| {
+                                    crate::units::parse_unit_name(alias).is_ok_and(|an| {
+                                        an.kind == un.kind && an.is_template == un.is_template
+                                    })
+                                });
+                            if !ok {
+                                u.incomplete = true;
+                            }
+                            ok
+                        })
+                        .collect()
+                } else {
+                    names
+                };
                 let fresh: Vec<String> = names.into_iter().filter(|d| !slot.contains(d)).collect();
                 if fresh.len() > room {
                     u.incomplete = true;
@@ -1469,10 +1690,13 @@ fn parse_unit_text_into(u: &mut UnitFile, text: &str, exec: &mut ExecParseState)
             ("Socket", "Accept") => {
                 // An invalid boolean is ignored by systemd; it
                 // must not erase a previously parsed value, but
-                // the merged definition is not fully known.
-                if let Some(b) = systemd_bool(value) {
+                // the merged definition is not fully known. An
+                // empty assignment resets to the default.
+                if value.is_empty() {
+                    u.socket_accept = None;
+                } else if let Some(b) = systemd_bool(value) {
                     u.socket_accept = Some(b);
-                } else if !value.is_empty() {
+                } else {
                     u.incomplete = true;
                 }
             }
@@ -1529,10 +1753,15 @@ fn parse_unit_text_into(u: &mut UnitFile, text: &str, exec: &mut ExecParseState)
             }
             ("Timer", "Persistent") => {
                 // Invalid boolean ignored, previous value kept,
-                // but the definition is not fully known.
-                if let Some(b) = systemd_bool(value) {
+                // but the definition is not fully known. An
+                // empty assignment resets to the default (off):
+                // keeping `true` presented a reset timer as
+                // persistent.
+                if value.is_empty() {
+                    u.timer_persistent = false;
+                } else if let Some(b) = systemd_bool(value) {
                     u.timer_persistent = b;
-                } else if !value.is_empty() {
+                } else {
                     u.incomplete = true;
                 }
             }
@@ -1643,6 +1872,23 @@ fn read_unit_file_bounded(path: &Path) -> UnitRead {
         || buf.len() as u64 != m.len()
     {
         return UnitRead::Unreadable;
+    }
+    // Re-read through the same fd and compare: a same-size
+    // rewrite inside one mtime tick otherwise passes the
+    // metadata check below with torn/mixed bytes parsed as
+    // the complete unit.
+    {
+        use std::io::{Seek as _, SeekFrom};
+        let mut again = Vec::new();
+        if f.seek(SeekFrom::Start(0)).is_err()
+            || f.by_ref()
+                .take(MAX_UNIT_FILE_BYTES + 1)
+                .read_to_end(&mut again)
+                .is_err()
+            || again != buf
+        {
+            return UnitRead::Unreadable;
+        }
     }
     match f.metadata() {
         Ok(m2) if m2.len() == m.len() && m2.modified().ok() == m.modified().ok() => {
@@ -1766,7 +2012,7 @@ pub fn enumerate_unit_files_report_in_kinds(
                             if !link.file_type().map(|t| t.is_symlink()).unwrap_or(false)
                                 || crate::validate_service_id(&link_name).is_err()
                                 || !crate::units::parse_unit_name(&link_name)
-                                    .is_ok_and(|n| n.kind.is_parsed_file_kind())
+                                    .is_ok_and(|n| n.kind.is_parsed_file_kind() && !n.is_template)
                             {
                                 continue;
                             }
@@ -1822,7 +2068,7 @@ pub fn enumerate_unit_files_report_in_kinds(
     // itself, an alias target in the search path, or the
     // template an instance was enabled from
     // (`foo@bar.service -> ../foo@.service`).
-    let mut enabled: HashSet<String> = HashSet::new();
+    let mut enabled: HashMap<String, Vec<(String, String)>> = HashMap::new();
     for (link_name, link_path) in enabled_links {
         let Ok(canonical) = std::fs::canonicalize(&link_path) else {
             continue;
@@ -1862,9 +2108,51 @@ pub fn enumerate_unit_files_report_in_kinds(
                 || candidate_names.contains(&target_name)
                 || (target.is_template && target.template == link.template))
         {
-            enabled.insert(link_name);
+            // Record where the link actually points, not just
+            // its name: `wants/evil.service -> ../app.service`
+            // must not mark evil Enabled (wrong target), while
+            // a declared-alias link (`wants/app-alias.service
+            // -> ../app.service`) enables app through its
+            // alias list. Assignment below checks identity.
+            enabled
+                .entry(link_name)
+                .or_default()
+                .push((target_name, canonical_name));
         }
     }
+    // A wants link enables a unit only when the link's target
+    // identity is that unit: the link name is the unit (or a
+    // declared alias of it) and the target/canonical name is
+    // the unit itself, the alias symlink name, or the template
+    // an instance was enabled from.
+    let link_enables = |enabled: &HashMap<String, Vec<(String, String)>>,
+                        unit_id: &str,
+                        aliases: &[String]|
+     -> bool {
+        let template_of = |name: &str| {
+            crate::units::parse_unit_name(name)
+                .ok()
+                .filter(|n| !n.is_template)
+                .and_then(|n| n.template)
+        };
+        let check = |link_name: &str, is_alias: bool| {
+            enabled.get(link_name).is_some_and(|targets| {
+                targets.iter().any(|(target, canonical)| {
+                    target == unit_id
+                        || canonical == unit_id
+                        || (is_alias && target == link_name)
+                        || (crate::units::parse_unit_name(target).is_ok_and(|t| t.is_template)
+                            && template_of(unit_id).is_some()
+                            && template_of(unit_id)
+                                == crate::units::parse_unit_name(target)
+                                    .ok()
+                                    .and_then(|t| t.template)
+                            && link_name == unit_id)
+                })
+            })
+        };
+        check(unit_id, false) || aliases.iter().any(|a| check(a, true))
+    };
     let mut seen: HashMap<String, UnitFile> = HashMap::new();
     // Alias symlinks (`alias.service -> real.service` in the
     // search path) are not second units: they name the target.
@@ -1886,7 +2174,15 @@ pub fn enumerate_unit_files_report_in_kinds(
                         p.parent()
                             .is_some_and(|parent| canonical_dirs.iter().any(|d| d == parent))
                     });
+                    let same_identity = match (
+                        crate::units::parse_unit_name(name),
+                        crate::units::parse_unit_name(&target_name),
+                    ) {
+                        (Ok(a), Ok(t)) => a.kind == t.kind && a.is_template == t.is_template,
+                        _ => false,
+                    };
                     if target_name != *name
+                        && same_identity
                         && candidate_names.contains(&target_name)
                         && target_in_path
                         && crate::validate_service_id(&target_name).is_ok()
@@ -1949,8 +2245,14 @@ pub fn enumerate_unit_files_report_in_kinds(
                                     }
                                 }
                                 let mut dropins: HashMap<String, PathBuf> = HashMap::new();
-                                for dropin_name in &dropin_names {
-                                    for dir in dirs {
+                                // Search-path precedence is
+                                // primary (a high dir's template
+                                // drop-in beats a low dir's
+                                // instance drop-in of the same
+                                // name); within one dir the
+                                // instance dir wins.
+                                for dir in dirs {
+                                    for dropin_name in &dropin_names {
                                         let dropin_dir = dir.join(dropin_name);
                                         if std::fs::symlink_metadata(&dropin_dir)
                                             .map(|m| m.file_type().is_symlink())
@@ -2068,32 +2370,101 @@ pub fn enumerate_unit_files_report_in_kinds(
                     ..Default::default()
                 },
             };
-            u.enabled_link =
-                enabled.contains(name) || u.aliases.iter().any(|a| enabled.contains(a));
+            u.enabled_link = link_enables(&enabled, name, &u.aliases);
             seen.insert(name.clone(), u);
         }
     }
-    // Resolve alias links onto their target unit; an alias whose
-    // target never enumerated (excluded template, cap) falls
-    // back to parsing the link content as its own unit.
-    for (alias, target, path) in alias_links {
-        if let Some(u) = seen.get_mut(&target) {
-            if !u.aliases.contains(&alias) {
-                u.aliases.push(alias.clone());
+    // Resolve alias links onto their target unit, following
+    // alias-to-alias chains (`alias2 -> alias1 -> real`):
+    // resolving only one hop re-parsed the chain head as a
+    // second copy of the real unit. An alias whose target
+    // never enumerated (excluded template, cap) falls back to
+    // parsing the link content as its own unit; one that
+    // cannot even be read (cycle, dangling) is a tombstone,
+    // never a silently vanished unit.
+    let mut alias_target: HashMap<String, String> = HashMap::new();
+    let mut pending_aliases = alias_links;
+    loop {
+        let mut progressed = false;
+        let mut still: Vec<(String, String, PathBuf)> = Vec::new();
+        for (alias, target, path) in pending_aliases {
+            let real = if seen.contains_key(&target) {
+                Some(target.clone())
+            } else {
+                alias_target.get(&target).cloned()
+            };
+            match real {
+                Some(real) => {
+                    progressed = true;
+                    alias_target.insert(alias.clone(), real.clone());
+                    if let Some(u) = seen.get_mut(&real) {
+                        if !u.aliases.contains(&alias) {
+                            u.aliases.push(alias.clone());
+                        }
+                        if link_enables(&enabled, &real, std::slice::from_ref(&alias)) {
+                            u.enabled_link = true;
+                        }
+                    }
+                }
+                None => still.push((alias, target, path)),
             }
-            if enabled.contains(&alias) {
-                u.enabled_link = true;
-            }
-        } else if seen.len() < MAX_UNITS {
-            if let UnitRead::Bytes(bytes) = read_unit_file_bounded(&path) {
-                if let Ok(text) = std::str::from_utf8(&bytes) {
+        }
+        pending_aliases = still;
+        if !progressed {
+            break;
+        }
+    }
+    for (alias, _target, path) in pending_aliases {
+        if seen.len() >= MAX_UNITS {
+            truncated = true;
+            continue;
+        }
+        match read_unit_file_bounded(&path) {
+            UnitRead::Bytes(bytes) => match std::str::from_utf8(&bytes) {
+                Ok(text) => {
                     let mut u = parse_unit_file(&alias, &path.display().to_string(), text);
-                    u.enabled_link = enabled.contains(&alias);
+                    u.enabled_link = link_enables(&enabled, &alias, &u.aliases);
                     seen.insert(alias, u);
                 }
+                Err(_) => {
+                    truncated = true;
+                    seen.insert(
+                        alias.clone(),
+                        UnitFile {
+                            id: alias,
+                            path: path.display().to_string(),
+                            description: "alias target is not valid UTF-8".into(),
+                            incomplete: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+            },
+            UnitRead::Masked => {
+                seen.insert(
+                    alias.clone(),
+                    UnitFile {
+                        id: alias,
+                        path: path.display().to_string(),
+                        masked: true,
+                        ..Default::default()
+                    },
+                );
             }
-        } else {
-            truncated = true;
+            UnitRead::Unreadable => {
+                truncated = true;
+                seen.insert(
+                    alias.clone(),
+                    UnitFile {
+                        id: alias,
+                        path: path.display().to_string(),
+                        description: "unreadable alias target (shadows lower-precedence copies)"
+                            .into(),
+                        incomplete: true,
+                        ..Default::default()
+                    },
+                );
+            }
         }
     }
     // Alias collisions: an alias naming a real unit, or claimed
@@ -2194,12 +2565,43 @@ fn clean_binary_path(bin: &str) -> bool {
 /// kernel reports (`/proc/<pid>/exe`, `None` when unreadable —
 /// e.g. another user's process), and start time (field 22 of
 /// `/proc/<pid>/stat`) so a caller can recheck PID reuse.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProcEvidence {
     pub pid: u32,
     pub argv: Vec<String>,
     pub exe: Option<String>,
     pub starttime: Option<u64>,
+}
+
+/// Debug redacts argv as one joined command line: element-wise
+/// redaction would miss `--password` / `hunter2` split across
+/// argv elements, and raw argv in a log is a credential leak.
+impl std::fmt::Debug for ProcEvidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcEvidence")
+            .field("pid", &self.pid)
+            .field(
+                "argv",
+                &redact_exec(
+                    &self
+                        .argv
+                        .iter()
+                        .take(64)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
+            )
+            .field(
+                "exe",
+                &self
+                    .exe
+                    .as_deref()
+                    .map(|e| sanitize_text(&redact_free_text(e), 256)),
+            )
+            .field("starttime", &self.starttime)
+            .finish()
+    }
 }
 
 /// Merged-usr equivalence: `/bin/x` and `/usr/bin/x` (likewise
@@ -2277,15 +2679,21 @@ pub fn apply_proc_evidence(
     let mut binary_owners: HashMap<String, usize> = HashMap::new();
     let mut unit_by_id: HashMap<&str, &UnitFile> = HashMap::new();
     let mut duplicate_ids: HashSet<&str> = HashSet::new();
+    // Binaries computed once per unit: recomputing them in
+    // every phase (and per service below) cloned the same
+    // strings O(units) times over.
+    let all_binaries: Vec<Vec<String>> = units.iter().map(unit_binaries).collect();
     // Incomplete unit with unknown exec could own any binary:
     // attribution uniqueness is unproven while one exists.
     let unknown_exec_twin = units
         .iter()
-        .any(|u| u.incomplete && !u.masked && unit_binaries(u).is_empty());
+        .zip(&all_binaries)
+        .any(|(u, bins)| u.incomplete && !u.masked && bins.is_empty());
     if unknown_exec_twin {
         return 0;
     }
-    for u in units {
+    let mut binaries_by_id: HashMap<&str, &Vec<String>> = HashMap::new();
+    for (u, bins) in units.iter().zip(&all_binaries) {
         if let Some(prev) = unit_by_id.get(u.id.as_str()) {
             // Identical duplicate is one definition; a differing
             // twin poisons attribution for that id.
@@ -2300,14 +2708,15 @@ pub fn apply_proc_evidence(
             }
         } else {
             unit_by_id.insert(u.id.as_str(), u);
+            binaries_by_id.insert(u.id.as_str(), bins);
         }
         // Ownership counts every unit claiming the binary,
         // including masked/incomplete ones: excluding them
         // let a process be uniquely attributed to a complete
         // unit when an incomplete twin could own it.
         let mut bases: HashSet<String> = HashSet::new();
-        for bin in unit_binaries(u) {
-            bases.insert(basename(&bin).to_string());
+        for bin in bins {
+            bases.insert(basename(bin).to_string());
         }
         for base in bases {
             *binary_owners.entry(base).or_default() += 1;
@@ -2341,6 +2750,42 @@ pub fn apply_proc_evidence(
         .into_values()
         .filter(|p| !poisoned_pids.contains(&p.pid))
         .collect();
+    // Group processes by every basename that could claim a
+    // binary (argv0, exe, sanitize-repaired argv0, argv1 exact
+    // path): scanning all procs per unit x binary was
+    // quadratic at the caps (16k units x 8k procs), and a proc
+    // in none of a binary's groups can neither match nor block.
+    let mut proc_groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, p) in procs.iter().enumerate() {
+        let argv0 = p.argv.first().map(String::as_str).unwrap_or("");
+        proc_groups
+            .entry(basename(argv0).to_string())
+            .or_default()
+            .push(idx);
+        if argv0
+            .chars()
+            .any(|c| c.is_control() || crate::bundle::is_format_char(c))
+        {
+            let repaired = sanitize_text(argv0, 512);
+            proc_groups
+                .entry(basename(&repaired).to_string())
+                .or_default()
+                .push(idx);
+        }
+        if let Some(exe) = p.exe.as_deref() {
+            let exe = exe.strip_suffix(" (deleted)").unwrap_or(exe);
+            proc_groups
+                .entry(basename(exe).to_string())
+                .or_default()
+                .push(idx);
+        }
+        if let Some(argv1) = p.argv.get(1) {
+            proc_groups
+                .entry(format!("\0argv1\0{argv1}"))
+                .or_default()
+                .push(idx);
+        }
+    }
 
     let mut matched = 0;
     let mut seen_ids: HashSet<String> = HashSet::new();
@@ -2360,7 +2805,11 @@ pub fn apply_proc_evidence(
         if u.masked || u.incomplete || !proc_evidence_eligible(u) {
             continue;
         }
-        let binaries = unit_binaries(u);
+        let binaries = binaries_by_id
+            .get(svc.id.as_str())
+            .copied()
+            .cloned()
+            .unwrap_or_default();
         if binaries.is_empty()
             || binaries
                 .iter()
@@ -2372,7 +2821,22 @@ pub fn apply_proc_evidence(
         let mut blocked = false;
         for bin in &binaries {
             let base = basename(bin);
-            for p in &procs {
+            let mut proc_idx: Vec<usize> = Vec::new();
+            for key in [
+                Some(base.to_string()),
+                (!u.exec_argv0.is_empty()).then(|| basename(&u.exec_argv0).to_string()),
+                Some(format!("\0argv1\0{bin}")),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(group) = proc_groups.get(&key) {
+                    proc_idx.extend(group.iter().copied());
+                }
+            }
+            proc_idx.sort_unstable();
+            proc_idx.dedup();
+            for p in proc_idx.iter().map(|&i| procs[i]) {
                 let argv0 = p.argv.first().map(String::as_str).unwrap_or("");
                 if argv0
                     .chars()
@@ -2688,7 +3152,17 @@ pub fn unit_file_detail(id: &str) -> Option<ServiceDetail> {
     }
     // Declared/alias-link names resolve to their unit, but only
     // when exactly one unit claims the alias.
-    let mut claimants = units.iter().filter(|u| u.aliases.iter().any(|a| a == id));
+    // The alias must name the claimant under the same kind and
+    // template-ness: a wrong-kind alias must not resolve a
+    // `.timer` lookup to a service detail (wrong target).
+    let alias_ok = crate::units::parse_unit_name(id).ok();
+    let mut claimants = units.iter().filter(|u| {
+        u.aliases.iter().any(|a| a == id)
+            && alias_ok.as_ref().is_some_and(|an| {
+                crate::units::parse_unit_name(&u.id)
+                    .is_ok_and(|un| un.kind == an.kind && un.is_template == an.is_template)
+            })
+    });
     match (claimants.next(), claimants.next()) {
         (Some(u), None) => Some(u.to_detail()),
         _ => None,
@@ -3750,6 +4224,7 @@ mod services5_resume1_tests {
         let low = base.join("low");
         std::fs::create_dir_all(high.join("app.service.d")).unwrap();
         std::fs::create_dir_all(low.join("app.service.d")).unwrap();
+        std::fs::create_dir_all(low.join("app@q1.service.d")).unwrap();
         std::fs::create_dir_all(high.join("multi-user.target.wants")).unwrap();
         std::fs::create_dir_all(high.join("random.service.wants")).unwrap();
         std::fs::write(
@@ -4173,6 +4648,189 @@ mod services5_resume1_tests {
         assert!(
             !enabled("notes.service"),
             "alias chain ending at a non-unit file"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod services_depth2_tests {
+    use super::*;
+
+    #[test]
+    fn redact_digest_encoded_separators_and_nested_tokens() {
+        for exec in [
+            // Digest response hash is credential material.
+            "/bin/x Authorization: Digest username=\"u\", response=\"hunter2\", nonce=\"abc\"",
+            "/bin/x --header=Authorization:Digest response=hunter2",
+            // Double-encoded and escape/entity separators.
+            "/bin/x https://host/x?token%253Dhunter2",
+            "/bin/x password\\u003dhunter2",
+            "/bin/x password\\x3dhunter2",
+            "/bin/x password&#61;hunter2",
+            "/bin/x password&equals;hunter2",
+            "/bin/x user%253Ahunter2@db.example",
+            // Known-token shapes nested at a value boundary.
+            "/bin/x --header=ghp_hunter2hunter2",
+            "/bin/x x=github_pat_hunter2",
+            "/bin/x --aws=AKIAIOSFODNN7EXAMPLE",
+            "/bin/x --jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature",
+            // Lone separator value, escaped-space tail, combined -p.
+            "/bin/x password:= hunter2",
+            "/bin/x --password=hunter2\\ tailsecret",
+            "/bin/x --password hunter2\\ tailsecret",
+            "/bin/mysql -vp hunter2",
+            "/bin/x bearer=hunter2",
+            "/bin/x Authorization: Basic hunter2",
+        ] {
+            let out = redact_exec(exec);
+            assert!(!out.contains("hunter2"), "{exec:?} -> {out:?}");
+            assert!(!out.contains("tailsecret"), "{exec:?} -> {out:?}");
+            assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"), "{exec:?} -> {out:?}");
+        }
+        // Ordinary words containing token-ish substrings survive.
+        assert!(redact_exec("/bin/x --mode=akia").contains("akia"));
+        assert!(redact_exec("/bin/x https://host/a%253Ab").contains("a%253Ab"));
+    }
+
+    #[test]
+    fn debug_and_summary_do_not_leak_hand_built_secrets() {
+        let u = UnitFile {
+            id: "app.socket".into(),
+            description: "token=hunter2".into(),
+            socket_listen: vec!["stream:/run/token=hunter2.sock".into()],
+            triggered_unit: "hunter2".into(),
+            ..Default::default()
+        };
+        assert!(!format!("{u:?}").contains("hunter2"), "{u:?}");
+        assert!(
+            !u.activation_summary().contains("hunter2"),
+            "{}",
+            u.activation_summary()
+        );
+        let p = ProcEvidence {
+            pid: 42,
+            argv: vec!["/bin/app".into(), "--password".into(), "hunter2".into()],
+            exe: Some("/bin/app".into()),
+            starttime: Some(1),
+        };
+        assert!(!format!("{p:?}").contains("hunter2"), "{p:?}");
+    }
+
+    #[test]
+    fn parser_malformed_grammar_resets_and_enablement_directives() {
+        // Malformed section header: directives after it are not
+        // parsed under the previous section, unit incomplete.
+        let u = parse_unit_file("x.service", "/x", "[Service]\n[Unit\nExecStart=/bin/evil\n");
+        assert_eq!(u.exec_start, "");
+        assert!(u.incomplete);
+        // Line with no `=` and a spaced key are refused grammar.
+        for text in [
+            "[Service]\nExecStart /bin/evil\n",
+            "[Service]\nExec Start=/bin/evil\n",
+            "[Service]\n=/bin/evil\n",
+        ] {
+            let u = parse_unit_file("x.service", "/x", text);
+            assert_eq!(u.exec_start, "", "{text:?}");
+            assert!(u.incomplete, "{text:?}");
+        }
+        // Empty boolean assignments reset to defaults.
+        let sock = parse_unit_file("a.socket", "/x", "[Socket]\nAccept=yes\nAccept=\n");
+        assert_eq!(sock.socket_accept, None);
+        let timer = parse_unit_file("a.timer", "/x", "[Timer]\nPersistent=yes\nPersistent=\n");
+        assert!(!timer.timer_persistent);
+        // RequiredBy/Requisite/BindsTo are modelled, not dropped.
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Unit]\nRequisite=db.service\nBindsTo=cache.service\n[Install]\nRequiredBy=multi-user.target\n",
+        );
+        assert_eq!(u.requires, ["db.service", "cache.service"]);
+        assert_eq!(u.wanted_by, ["multi-user.target"]);
+        assert_eq!(u.startup(), Startup::Disabled);
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            "\u{feff}[Service]\nExecStart=/bin/true\n",
+        );
+        assert_eq!(u.exec_start, "/bin/true");
+        assert!(!u.incomplete);
+        // Wrong-kind / self aliases are refused identity.
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Install]\nAlias=foo.timer\nAlias=x.service\nAlias=ok.service\nWantedBy=multi-user.target\n",
+        );
+        assert_eq!(u.aliases, ["ok.service"]);
+        assert!(u.incomplete);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enumeration_wrong_target_wants_alias_chain_dropin_precedence() {
+        let base = std::env::temp_dir().join(format!("crabby-depth2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let high = base.join("high");
+        let low = base.join("low");
+        std::fs::create_dir_all(high.join("multi-user.target.wants")).unwrap();
+        std::fs::create_dir_all(low.join("app@q1.service.d")).unwrap();
+        std::fs::create_dir_all(high.join("app@.service.d")).unwrap();
+        for name in [
+            "app.service",
+            "evil.service",
+            "real.service",
+            "app@q1.service",
+        ] {
+            std::fs::write(
+                high.join(name),
+                "[Service]\nExecStart=/usr/bin/app\n[Install]\nWantedBy=multi-user.target\n",
+            )
+            .unwrap();
+        }
+        // Wants link named evil but pointing at app's file:
+        // wrong target, evil is not Enabled.
+        std::os::unix::fs::symlink(
+            "../app.service",
+            high.join("multi-user.target.wants/evil.service"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../app.service",
+            high.join("multi-user.target.wants/app.service"),
+        )
+        .unwrap();
+        // Alias chain alias2 -> alias1 -> real resolves to real,
+        // not a second copy of real's definition.
+        std::os::unix::fs::symlink("real.service", high.join("alias1.service")).unwrap();
+        std::os::unix::fs::symlink("alias1.service", high.join("alias2.service")).unwrap();
+        // Wrong-kind alias symlink is not an alias of the service.
+        std::os::unix::fs::symlink("real.service", high.join("wrong.timer")).unwrap();
+        // Drop-in precedence: high dir's template drop-in beats
+        // low dir's instance drop-in of the same filename.
+        std::fs::write(
+            low.join("app@q1.service.d/10-x.conf"),
+            "[Unit]\nDescription=low instance\n",
+        )
+        .unwrap();
+        std::fs::write(
+            high.join("app@.service.d/10-x.conf"),
+            "[Unit]\nDescription=high template\n",
+        )
+        .unwrap();
+        let report = enumerate_unit_files_report_in_kinds(&[high, low], false);
+        let find = |id: &str| report.units.iter().find(|u| u.id == id);
+        assert!(find("app.service").is_some_and(|u| u.enabled_link));
+        assert!(
+            find("evil.service").is_some_and(|u| !u.enabled_link),
+            "wrong-target wants link enabled evil"
+        );
+        let real = find("real.service").unwrap();
+        assert!(real.aliases.iter().any(|a| a == "alias1.service"));
+        assert!(real.aliases.iter().any(|a| a == "alias2.service"));
+        assert!(find("alias2.service").is_none(), "alias chain duplicated");
+        assert_eq!(
+            find("app@q1.service").map(|u| u.description.as_str()),
+            Some("high template")
         );
         let _ = std::fs::remove_dir_all(&base);
     }

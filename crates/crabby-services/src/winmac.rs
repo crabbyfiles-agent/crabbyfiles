@@ -63,7 +63,7 @@ pub fn startup_from_sc_start_type(code: u32) -> Startup {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct ScConfig {
     /// The `SERVICE_NAME:` header this config is bound to;
     /// empty when the output had no valid header (and then
@@ -78,6 +78,55 @@ pub struct ScConfig {
     /// True when a cap or dropped token cut the output: the
     /// config is a prefix, not the whole definition.
     pub incomplete: bool,
+}
+
+/// Manual `Debug`: fields are cleaned at parse time, but the
+/// struct is public and constructible, so a derived impl
+/// could print a credential-bearing binary path/account
+/// verbatim into a log. Every text field goes through the
+/// redact-before-cap path; the dependency list is capped.
+impl std::fmt::Debug for ScConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut deps: Vec<String> = self
+            .dependencies
+            .iter()
+            .take(64)
+            .map(|d| crate::bundle::redact_retained(&crate::bundle::sanitize_text(d, 256)))
+            .collect();
+        if self.dependencies.len() > 64 {
+            deps.push(format!("… {} more", self.dependencies.len() - 64));
+        }
+        f.debug_struct("ScConfig")
+            .field(
+                "service_name",
+                &crate::bundle::redact_retained(&crate::bundle::sanitize_text(
+                    &self.service_name,
+                    256,
+                )),
+            )
+            .field("startup", &self.startup)
+            .field(
+                "binary_path",
+                &crate::bundle::redact_retained(&crate::bundle::sanitize_text(
+                    &self.binary_path,
+                    1024,
+                )),
+            )
+            .field(
+                "display_name",
+                &crate::bundle::redact_retained(&crate::bundle::sanitize_text(
+                    &self.display_name,
+                    300,
+                )),
+            )
+            .field(
+                "account",
+                &crate::bundle::redact_retained(&crate::bundle::sanitize_text(&self.account, 256)),
+            )
+            .field("dependencies", &deps)
+            .field("incomplete", &self.incomplete)
+            .finish()
+    }
 }
 
 impl Default for Startup {
@@ -117,6 +166,14 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
     let mut lines = text.lines();
     for line in lines.by_ref().take(4096) {
         let Some((key_raw, value_raw)) = line.split_once(':') else {
+            // A non-blank line with no colon inside a bound
+            // block is dropped payload (a garbled field line
+            // such as `DISPLAY_NAME Print Spooler`), not a
+            // clean complete reading. Blank lines and the
+            // pre-header preamble (`[SC] ... SUCCESS`) are not.
+            if bound && !line.trim_matches([' ', '\t', '\r']).is_empty() {
+                cfg.incomplete = true;
+            }
             in_dependencies = false;
             continue;
         };
@@ -149,6 +206,43 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
                 .bytes()
                 .all(|b| b == b' ' || b.is_ascii_uppercase() || b == b'_');
         if !canonical_key {
+            // A garbled spelling of a known field (tab/NBSP
+            // indent, lower case, internal space) inside a
+            // bound block is dropped evidence: flag it rather
+            // than present the surviving fields as complete.
+            // A garbled second SERVICE_NAME header ends the
+            // block like a canonical one, so the next
+            // service's fields cannot fill this config.
+            // Normalised once, bounded: a hostile megabyte
+            // key must not be re-collected per known field.
+            let normalised: String = key_raw
+                .trim_matches([' ', '\t', '\u{a0}', '\u{feff}'])
+                .chars()
+                .filter(|c| !matches!(c, ' ' | '\t'))
+                .take(32)
+                .collect();
+            let resembles = |known: &str| normalised.eq_ignore_ascii_case(known);
+            if bound && resembles("SERVICE_NAME") {
+                cfg.incomplete = true;
+                break;
+            }
+            if bound
+                && [
+                    "START_TYPE",
+                    "BINARY_PATH_NAME",
+                    "DISPLAY_NAME",
+                    "DEPENDENCIES",
+                    "SERVICE_START_NAME",
+                    "TYPE",
+                    "ERROR_CONTROL",
+                    "LOAD_ORDER_GROUP",
+                    "TAG",
+                ]
+                .iter()
+                .any(|known| resembles(known))
+            {
+                cfg.incomplete = true;
+            }
             in_dependencies = false;
             continue;
         }
@@ -188,6 +282,11 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
         // continuation lines append nothing.
         if key == "DEPENDENCIES" {
             if dependencies_seen {
+                // Second block: its tokens (header line and
+                // any continuations, which now read as
+                // orphans) are dropped, so the dependency
+                // list is not the whole truth.
+                cfg.incomplete = true;
                 in_dependencies = false;
                 continue;
             }
@@ -269,21 +368,35 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
             // Identity fields judged whole: a format/control char
             // refuses the value instead of sanitizing it into a
             // clean account/path.
+            // A present-but-empty identity field, a refused
+            // (format/control/NBSP) value, and a value that
+            // had to be credential-redacted are all payload
+            // the config does not carry whole: disclose via
+            // `incomplete` instead of presenting the empty /
+            // changed field as the complete definition.
             "BINARY_PATH_NAME" => {
                 cfg.binary_path = clean_exec(value);
-                cfg.incomplete |= cfg.binary_path.is_empty() && !value.is_empty();
+                cfg.incomplete |= cfg.binary_path.is_empty() || cfg.binary_path != value;
             }
             "DISPLAY_NAME" => {
                 cfg.display_name = clean_display(value);
-                // Dropped (control/format-only) or truncated
-                // display text is not a complete reading, the
-                // same as a dropped binary path/account.
-                cfg.incomplete |= (cfg.display_name.is_empty() && !value.is_empty())
-                    || value.chars().count() > 300;
+                // Dropped (control/format-only), sanitised
+                // (format/control stripped), redacted or
+                // truncated display text is not a complete
+                // reading, the same as a dropped binary
+                // path/account. The length check is bounded:
+                // counting a hostile megabyte value whole to
+                // learn it exceeds 300 is wasted work.
+                cfg.incomplete |= cfg.display_name.is_empty()
+                    || value.chars().take(301).count() > 300
+                    || value
+                        .chars()
+                        .any(|c| c.is_control() || crate::bundle::is_format_char(c))
+                    || cfg.display_name != value;
             }
             "SERVICE_START_NAME" => {
                 cfg.account = clean_account(value);
-                cfg.incomplete |= cfg.account.is_empty() && !value.is_empty();
+                cfg.incomplete |= cfg.account.is_empty() || cfg.account != value;
             }
             "DEPENDENCIES" => {
                 if push_sc_dependencies(&mut cfg.dependencies, value) {
@@ -332,10 +445,15 @@ fn sc_value(raw: &str) -> Option<&str> {
 }
 
 fn sc_identity(value: &str) -> String {
-    if value.chars().count() > 1024
-        || value
-            .chars()
-            .any(|c| c.is_control() || crate::bundle::is_format_char(c))
+    // Bounded count (a hostile value is refused after 1025
+    // chars, not scanned whole), and non-ASCII whitespace
+    // refuses whole: `Local\u{a0}System` / a NBSP-joined
+    // binary path is not the clean identity it displays as.
+    // ASCII space stays (account names and paths carry it).
+    if value.chars().take(1025).count() > 1024
+        || value.chars().any(|c| {
+            c.is_control() || crate::bundle::is_format_char(c) || (c.is_whitespace() && c != ' ')
+        })
     {
         String::new()
     } else {
@@ -351,16 +469,21 @@ fn sc_identity(value: &str) -> String {
 /// the UI, JSON/CSV export, or logs uncleaned.
 fn clean_display(value: &str) -> String {
     // Display text reaches GUI/JSON/CSV: credential shapes in
-    // a display name are redacted like exec text.
-    crate::bundle::sanitize_text(&crate::unitfiles::redact_free_text(value), 300)
+    // a display name are redacted like exec text. Judged on
+    // the retained (sanitised, 300-char) form so format-char
+    // padding cannot pull a credential into the display
+    // region past the redactor's scan prefix.
+    let retained = crate::bundle::sanitize_text(value, 300);
+    crate::bundle::sanitize_text(&crate::bundle::redact_retained(&retained), 300)
 }
 
 fn clean_account(value: &str) -> String {
-    if value.chars().count() > 256 {
+    if value.chars().take(257).count() > 256 {
         return String::new();
     }
     let identity = sc_identity(value);
-    crate::bundle::sanitize_text(&crate::unitfiles::redact_free_text(&identity), 256)
+    let retained = crate::bundle::sanitize_text(&identity, 256);
+    crate::bundle::sanitize_text(&crate::bundle::redact_retained(&retained), 256)
 }
 
 fn clean_exec(value: &str) -> String {
@@ -368,7 +491,10 @@ fn clean_exec(value: &str) -> String {
     if identity.is_empty() {
         String::new()
     } else {
-        crate::unitfiles::redact_free_text(&identity)
+        // Retained form is the identity itself (<=1024
+        // chars): a credential past the shared redactor's
+        // scan prefix must not ride through unexamined.
+        crate::bundle::redact_retained(&identity)
     }
 }
 
@@ -387,7 +513,15 @@ fn push_sc_dependencies(deps: &mut Vec<String>, value: &str) -> bool {
         return true;
     }
     let mut dropped = false;
-    for token in value.split(' ') {
+    // Bound tokens scanned, not just tokens kept: a line of
+    // a million duplicate tokens otherwise keeps the
+    // case-insensitive dedupe scan busy long after the
+    // 64-entry cap stopped admitting anything new.
+    for (scanned, token) in value.split(' ').enumerate() {
+        if scanned >= 512 {
+            dropped = true;
+            break;
+        }
         if crate::validate_for_backend(crate::Backend::WindowsScm, token).is_err() {
             dropped = true;
             continue;
@@ -406,7 +540,7 @@ fn push_sc_dependencies(deps: &mut Vec<String>, value: &str) -> bool {
     dropped
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct LaunchdPrint {
     /// The header target this print is bound to
     /// (`system/com.apple.sshd`); empty when no valid header
@@ -419,6 +553,31 @@ pub struct LaunchdPrint {
     /// True when the line cap cut the block or it never closed:
     /// fields are a prefix, not the whole job.
     pub incomplete: bool,
+}
+
+/// Manual `Debug` for the same reason as [`ScConfig`]: a
+/// constructed value must not print a credential-bearing
+/// program/target verbatim.
+impl std::fmt::Debug for LaunchdPrint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchdPrint")
+            .field(
+                "target",
+                &crate::bundle::redact_retained(&crate::bundle::sanitize_text(&self.target, 512)),
+            )
+            .field("pid", &self.pid)
+            .field(
+                "state",
+                &crate::bundle::redact_retained(&crate::bundle::sanitize_text(&self.state, 64)),
+            )
+            .field(
+                "program",
+                &crate::bundle::redact_retained(&crate::bundle::sanitize_text(&self.program, 1024)),
+            )
+            .field("last_exit_code", &self.last_exit_code)
+            .field("incomplete", &self.incomplete)
+            .finish()
+    }
 }
 
 /// Parse the interesting fields of `launchctl print system/<label>`:
@@ -445,7 +604,7 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
     for raw in lines.by_ref().take(8192) {
         if depth == 0 {
             if let Some(target) = raw.strip_suffix(" = {") {
-                let plausible = target.chars().count() <= 512
+                let plausible = target.chars().take(513).count() <= 512
                     && !target.split('/').any(|seg| seg == ".." || seg == ".")
                     && target.contains('/')
                     && !target.starts_with('/')
@@ -472,7 +631,30 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
             }
             continue;
         }
-        if trimmed.ends_with(" = {") {
+        if (trimmed == ")" || trimmed == ");") && depth > 1 {
+            depth -= 1;
+            continue;
+        }
+        if trimmed.ends_with(" = {") || trimmed.ends_with(" = (") {
+            // Nested dictionary/array scope: its keys are
+            // not the job's. A known field in scope shape
+            // (`pid = { ... }`) is garbled evidence for that
+            // field: it claims the key and flags incomplete,
+            // so a later clean `pid = 412` cannot silently
+            // replace it. Unknown scope fields (`child = {`,
+            // `program arguments = {`) claim nothing.
+            if depth == 1 {
+                let key_part = &trimmed[..trimmed.len() - 4];
+                if ["state", "program", "pid", "last exit code"].contains(&key_part) {
+                    let _ = seen.insert(match key_part {
+                        "state" => "state",
+                        "program" => "program",
+                        "pid" => "pid",
+                        _ => "last exit code",
+                    });
+                    out.incomplete = true;
+                }
+            }
             depth += 1;
             continue;
         }
@@ -561,9 +743,15 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
         // value instead of sanitizing `run\u{200b}ning` into a
         // running verdict.
         let identity = |v: &str, cap: usize| -> String {
-            if v.chars().count() > cap
-                || v.chars()
-                    .any(|c| c.is_control() || crate::bundle::is_format_char(c))
+            // Bounded count; non-ASCII whitespace refuses
+            // whole (`/usr/sbin/sshd\u{a0}--token` is not the
+            // clean program it displays as).
+            if v.chars().take(cap + 1).count() > cap
+                || v.chars().any(|c| {
+                    c.is_control()
+                        || crate::bundle::is_format_char(c)
+                        || (c.is_whitespace() && c != ' ')
+                })
             {
                 String::new()
             } else {
@@ -585,7 +773,7 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
             // complete detail.
             "program" => {
                 out.program = clean_exec(&identity(value, 1024));
-                if out.program.is_empty() && !value.is_empty() {
+                if (out.program.is_empty() && !value.is_empty()) || out.program != value {
                     out.incomplete = true;
                 }
             }
@@ -626,10 +814,12 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
         // not refuse an otherwise complete detail.
         out.incomplete = true;
     }
-    // A bound block with no state, or running without a pid,
-    // is not a complete detail.
+    // A bound block with no state, an unrecognised state
+    // word (not a verdict this model can mint), or running
+    // without a pid, is not a complete detail.
     if out.target.is_empty()
         || out.state.is_empty()
+        || launchd_state(&out.state) == ServiceState::Unknown
         || (out.state == "running" && out.pid.is_none())
     {
         out.incomplete = true;
@@ -787,9 +977,12 @@ const LAUNCHCTL_PATH: &str = "/bin/launchctl";
 /// 4 MiB capture cap verbatim into the UI/log.
 #[cfg(any(target_os = "macos", test))]
 fn sanitize_error_output(text: &str) -> String {
-    // Cap before redaction: output is capped at 512 by
-    // redact_exec, but a huge single token must not make the
-    // redaction pass itself unbounded.
+    // Redact-before-cap: the retained region is the first
+    // 8192 cleaned chars, probed past the shared redactor's
+    // scan prefix, and only then capped to the 512-char
+    // display form. (Capping first and trusting the shared
+    // pass left a credential straddling/past its prefix
+    // unexamined in the retained text.)
     let capped: String = text.chars().take(8192).collect();
     let cleaned: String = capped
         .chars()
@@ -801,7 +994,30 @@ fn sanitize_error_output(text: &str) -> String {
             }
         })
         .collect();
-    crate::unitfiles::redact_exec(cleaned.trim())
+    crate::bundle::sanitize_text(&crate::bundle::redact_retained(cleaned.trim()), 512)
+}
+
+/// Pure outcome judgement for a captured launchctl run.
+/// Exit 0 with non-blank stderr is not a clean success:
+/// launchctl warnings on stderr (a job that only partially
+/// applied, a domain complaint) were silently dropped and
+/// the caller minted a "done" message. Refuse and surface
+/// the sanitised stderr instead. Fixture-tested; the macOS
+/// runner is the only caller.
+#[cfg(any(target_os = "macos", test))]
+fn capture_outcome(success: bool, stdout: &str, stderr: &str) -> Result<String, String> {
+    if success {
+        if stderr.trim().is_empty() {
+            Ok(stdout.to_string())
+        } else {
+            Err(format!(
+                "exited 0 but wrote to stderr: {}",
+                sanitize_error_output(stderr)
+            ))
+        }
+    } else {
+        Err(sanitize_error_output(stderr))
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -842,7 +1058,14 @@ fn run_capture_typed(program: &str, args: &[&str]) -> Result<String, CaptureErro
         )));
     }
     if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        // Exit 0 with stderr is refused, not a clean success
+        // (see capture_outcome).
+        capture_outcome(
+            true,
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+        )
+        .map_err(|e| failed(format!("{program} {}: {e}", args.join(" "))))
     } else {
         // Not-found is judged on the raw OS wording (line
         // anchored) before sanitising folds newlines to spaces.
@@ -2163,5 +2386,146 @@ mod audit_resume1_tests {
             "Could not find serviceXYZ in the registry"
         ));
         assert!(launchctl_not_found("could not find specified service"));
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    #[test]
+    fn sc_duplicate_dependencies_block_is_incomplete() {
+        let cfg = parse_sc_qc(
+            "SERVICE_NAME: Svc\n        START_TYPE         : 2   AUTO_START\n        DEPENDENCIES       : RPCSS\n        DEPENDENCIES       : EVIL\n",
+        );
+        assert_eq!(cfg.dependencies, vec!["RPCSS"]);
+        assert!(cfg.incomplete, "{cfg:?}");
+    }
+
+    #[test]
+    fn sc_garbled_and_empty_fields_are_incomplete() {
+        for bad in [
+            // No-colon field line inside the bound block.
+            "SERVICE_NAME: Svc\n        START_TYPE         : 2   AUTO_START\n        DISPLAY_NAME Print Spooler\n",
+            // Tab-indented / lower-case known field.
+            "SERVICE_NAME: Svc\n        START_TYPE         : 2   AUTO_START\n\tDISPLAY_NAME       : Print Spooler\n",
+            "SERVICE_NAME: Svc\n        START_TYPE         : 2   AUTO_START\n        display_name       : Print Spooler\n",
+            // Present-but-empty identity fields.
+            "SERVICE_NAME: Svc\n        START_TYPE         : 2   AUTO_START\n        BINARY_PATH_NAME   :\n",
+            "SERVICE_NAME: Svc\n        START_TYPE         : 2   AUTO_START\n        DISPLAY_NAME       :\n",
+            "SERVICE_NAME: Svc\n        START_TYPE         : 2   AUTO_START\n        SERVICE_START_NAME :\n",
+            // Format-char display sanitised away: disclosed.
+            "SERVICE_NAME: Svc\n        START_TYPE         : 2   AUTO_START\n        DISPLAY_NAME       : Print\u{200b}Spooler\n",
+            // NBSP identity laundering refused whole.
+            "SERVICE_NAME: Svc\n        START_TYPE         : 2   AUTO_START\n        SERVICE_START_NAME : Local\u{a0}System\n",
+            "SERVICE_NAME: Svc\n        START_TYPE         : 2   AUTO_START\n        BINARY_PATH_NAME   : C:\\Win\u{a0}dows\\svc.exe\n",
+        ] {
+            let cfg = parse_sc_qc(bad);
+            assert!(cfg.incomplete, "{bad:?} -> {cfg:?}");
+        }
+        // Garbled second header ends the block: the next
+        // service's fields cannot fill this config.
+        let cfg = parse_sc_qc(
+            "SERVICE_NAME: Spooler\n\tSERVICE_NAME: Fax\n        START_TYPE         : 4   DISABLED\n",
+        );
+        assert_eq!(cfg.service_name, "Spooler");
+        assert_eq!(cfg.startup, Startup::Unknown);
+        assert!(cfg.incomplete);
+        // Format-spoofed service name binds nothing.
+        let cfg = parse_sc_qc(
+            "SERVICE_NAME: Spoo\u{200b}ler\n        START_TYPE         : 2   AUTO_START\n",
+        );
+        assert_eq!(cfg.service_name, "");
+        assert!(cfg.incomplete);
+    }
+
+    #[test]
+    fn sc_dependency_token_flood_is_bounded_and_flagged() {
+        let many = vec!["RPCSS"; 2000].join(" ");
+        let cfg = parse_sc_qc(&format!(
+            "SERVICE_NAME: Svc\n        START_TYPE         : 2   AUTO_START\n        DEPENDENCIES       : {many}\n"
+        ));
+        assert_eq!(cfg.dependencies, vec!["RPCSS"]);
+        assert!(cfg.incomplete, "{cfg:?}");
+    }
+
+    #[test]
+    fn launchctl_scope_and_state_strictness() {
+        // Array scope keys do not spoof the job's fields.
+        let p = parse_launchctl_print(
+            "system/com.example = {\n\tstate = running\n\tpid = 412\n\targuments = (\n\tpid = 999\n\tstate = exited\n\t)\n}\n",
+        );
+        assert_eq!(p.pid, Some(412));
+        assert_eq!(p.state, "running");
+        // Dict-shaped known field claims the key + flags.
+        let p = parse_launchctl_print(
+            "system/com.example = {\n\tstate = running\n\tpid = {\n\t\tvalue = 999\n\t}\n\tpid = 412\n}\n",
+        );
+        assert_eq!(p.pid, None, "{p:?}");
+        assert!(p.incomplete);
+        // Unrecognised state word is not a complete detail.
+        let p = parse_launchctl_print("system/com.example = {\n\tstate = banana\n\tpid = 412\n}\n");
+        assert!(p.incomplete, "{p:?}");
+        // NBSP program identity refused whole.
+        let p = parse_launchctl_print(
+            "system/com.example = {\n\tstate = running\n\tprogram = /usr/sbin/sshd\u{a0}--token\n\tpid = 412\n}\n",
+        );
+        assert_eq!(p.program, "");
+        assert!(p.incomplete);
+    }
+
+    #[test]
+    fn winmac_redact_before_cap_surfaces() {
+        // Late credential in exec text (past scan prefix).
+        let pad = "ordinary words here ".repeat(30); // credential past scan prefix, inside identity cap
+        let cfg = parse_sc_qc(&format!(
+            "SERVICE_NAME: Svc\n        START_TYPE         : 2   AUTO_START\n        BINARY_PATH_NAME   : C:\\svc.exe {pad}password=hunter2\n"
+        ));
+        assert!(!cfg.binary_path.contains("hunter2"), "{}", cfg.binary_path);
+        assert!(cfg.incomplete, "redacted payload disclosed: {cfg:?}");
+        // Format padding pulling a credential into the
+        // 300-char display region.
+        let cfg = parse_sc_qc(&format!(
+            "SERVICE_NAME: Svc\n        START_TYPE         : 2   AUTO_START\n        DISPLAY_NAME       : {}password=hunter2\n",
+            "\u{200b}".repeat(400)
+        ));
+        assert!(
+            !cfg.display_name.contains("hunter2"),
+            "{}",
+            cfg.display_name
+        );
+        // Error output: late + scheme shapes.
+        let err = sanitize_error_output(&format!("{pad}Authorization: Basic hunter2"));
+        assert!(!err.contains("hunter2"), "{err}");
+        let err = sanitize_error_output(&format!("{pad}bearer=hunter2"));
+        assert!(!err.contains("hunter2"), "{err}");
+    }
+
+    #[test]
+    fn winmac_debug_redacts_constructed_fields() {
+        let cfg = ScConfig {
+            service_name: "Svc".into(),
+            binary_path: "C:\\svc.exe password=hunter2".into(),
+            account: "token=hunter2".into(),
+            ..Default::default()
+        };
+        assert!(!format!("{cfg:?}").contains("hunter2"), "{cfg:?}");
+        let p = LaunchdPrint {
+            target: "system/com.example".into(),
+            program: "/bin/app password=hunter2".into(),
+            ..Default::default()
+        };
+        assert!(!format!("{p:?}").contains("hunter2"), "{p:?}");
+    }
+
+    #[test]
+    fn capture_exit_zero_with_stderr_is_not_success() {
+        assert_eq!(capture_outcome(true, "out", "").unwrap(), "out");
+        assert_eq!(capture_outcome(true, "out", "  \n").unwrap(), "out");
+        let err = capture_outcome(true, "out", "warning: partial").unwrap_err();
+        assert!(err.contains("stderr"), "{err}");
+        let err = capture_outcome(true, "", "password=hunter2").unwrap_err();
+        assert!(!err.contains("hunter2"), "{err}");
+        assert!(capture_outcome(false, "", "boom").is_err());
     }
 }
