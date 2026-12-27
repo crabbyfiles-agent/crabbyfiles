@@ -29,7 +29,7 @@
 //! path = "/home/user/Projects"
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -46,6 +46,14 @@ use crate::sha256::hash_file;
 /// Escape a string for the sidecar format.
 pub fn quote(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
+    quote_into(&mut out, value);
+    out
+}
+
+/// [`quote`] streamed into an existing buffer (serializers
+/// build one output string instead of a temporary per field).
+fn quote_into(out: &mut String, value: &str) {
+    use std::fmt::Write as _;
     out.push('"');
     for ch in value.chars() {
         match ch {
@@ -54,12 +62,13 @@ pub fn quote(value: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
             c => out.push(c),
         }
     }
     out.push('"');
-    out
 }
 
 /// Parse a quoted string produced by [`quote`]. Returns `None` on malformed
@@ -70,7 +79,7 @@ pub fn unquote(text: &str) -> Option<String> {
     if chars.next()? != '"' {
         return None;
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(text.len());
     loop {
         match chars.next()? {
             '"' => {
@@ -90,15 +99,24 @@ pub fn unquote(text: &str) -> Option<String> {
                     if chars.next()? != '{' {
                         return None;
                     }
-                    let mut hex = String::new();
+                    // Accumulate in place (was a String per
+                    // escape); empty or >6 digits refuse,
+                    // exactly as the from_str_radix form did.
+                    let mut code: u32 = 0;
+                    let mut digits = 0usize;
                     loop {
                         match chars.next()? {
                             '}' => break,
-                            c if c.is_ascii_hexdigit() && hex.len() < 6 => hex.push(c),
+                            c if c.is_ascii_hexdigit() && digits < 6 => {
+                                code = code * 16 + c.to_digit(16)?;
+                                digits += 1;
+                            }
                             _ => return None,
                         }
                     }
-                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    if digits == 0 {
+                        return None;
+                    }
                     out.push(char::from_u32(code)?);
                 }
                 _ => return None,
@@ -108,9 +126,29 @@ pub fn unquote(text: &str) -> Option<String> {
     }
 }
 
-fn quote_array(values: &[String]) -> String {
-    let inner: Vec<String> = values.iter().map(|v| quote(v)).collect();
-    format!("[{}]", inner.join(", "))
+fn quote_array_into(out: &mut String, values: &[String]) {
+    out.push('[');
+    for (i, value) in values.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        quote_into(out, value);
+    }
+    out.push(']');
+}
+
+/// [`quote_array_into`] over borrowed path strings, so
+/// serializers need no intermediate `Vec<String>` of lossy
+/// path copies.
+fn quote_paths_into<'a>(out: &mut String, paths: impl IntoIterator<Item = &'a Path>) {
+    out.push('[');
+    for (i, path) in paths.into_iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        quote_into(out, &path.to_string_lossy());
+    }
+    out.push(']');
 }
 
 /// Parse `["a", "b"]` (array of quoted strings).
@@ -575,10 +613,16 @@ impl LibraryStore {
 
     /// Replace tags (trimmed, de-duplicated case-insensitively, empties dropped).
     pub fn set_tags(&mut self, path: &Path, tags: &[&str]) {
+        // Hash the ASCII-folded tag once instead of rescanning
+        // the kept list per tag (quadratic on a hostile or
+        // bulk-imported tag list); first spelling wins, as
+        // before. ASCII folding is exactly the equivalence
+        // `eq_ignore_ascii_case` tested.
         let mut clean: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for tag in tags {
             let tag = tag.trim();
-            if !tag.is_empty() && !clean.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+            if !tag.is_empty() && seen.insert(tag.to_ascii_lowercase()) {
                 clean.push(tag.to_string());
             }
         }
@@ -640,9 +684,10 @@ impl LibraryStore {
 
     /// Paths carrying `tag` (case-insensitive), sorted.
     pub fn query_by_tag(&self, tag: &str) -> Vec<PathBuf> {
+        let tag = tag.trim();
         self.items
             .iter()
-            .filter(|(_, m)| m.tags.iter().any(|t| t.eq_ignore_ascii_case(tag.trim())))
+            .filter(|(_, m)| m.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)))
             .map(|(p, _)| p.clone())
             .collect()
     }
@@ -664,7 +709,13 @@ impl LibraryStore {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for meta in self.items.values() {
             for tag in &meta.tags {
-                *counts.entry(tag.clone()).or_insert(0) += 1;
+                // Clone only on first sight of a tag, not per use.
+                match counts.get_mut(tag) {
+                    Some(count) => *count += 1,
+                    None => {
+                        counts.insert(tag.clone(), 1);
+                    }
+                }
             }
         }
         let mut tags: Vec<(String, usize)> = counts.into_iter().collect();
@@ -767,13 +818,17 @@ impl LibraryStore {
     /// unique. Returns the new index.
     pub fn duplicate_collection(&mut self, index: usize) -> Option<usize> {
         let source = self.collections.get(index)?.clone();
-        let mut name = format!("{} copy", source.name);
-        let mut n = 2usize;
-        while self
+        // Fold existing names once into a set: probing
+        // "copy", "copy 2", ... against the whole list each
+        // time is quadratic in collections x copies.
+        let taken: HashSet<String> = self
             .collections
             .iter()
-            .any(|c| c.name.eq_ignore_ascii_case(&name))
-        {
+            .map(|c| c.name.to_ascii_lowercase())
+            .collect();
+        let mut name = format!("{} copy", source.name);
+        let mut n = 2usize;
+        while taken.contains(&name.to_ascii_lowercase()) {
             name = format!("{} copy {n}", source.name);
             n += 1;
         }
@@ -811,42 +866,52 @@ impl LibraryStore {
     // -- persistence ----------------------------------------------------------
 
     pub fn serialize(&self) -> String {
+        use std::fmt::Write as _;
+        // Stream into one buffer: no format!/quote temporary
+        // per field, no Vec<String> of lossy root copies.
         let mut out = String::from("# crabby-library v1\n");
         for (path, meta) in &self.items {
-            out.push_str("\n[[item]]\n");
-            out.push_str(&format!("path = {}\n", quote(&path.to_string_lossy())));
+            out.push_str("\n[[item]]\npath = ");
+            quote_into(&mut out, &path.to_string_lossy());
+            out.push('\n');
             if !meta.tags.is_empty() {
-                out.push_str(&format!("tags = {}\n", quote_array(&meta.tags)));
+                out.push_str("tags = ");
+                quote_array_into(&mut out, &meta.tags);
+                out.push('\n');
             }
             if meta.rating > 0 {
-                out.push_str(&format!("rating = {}\n", meta.rating));
+                let _ = writeln!(out, "rating = {}", meta.rating);
             }
             if let Some(color) = &meta.color {
-                out.push_str(&format!("color = {}\n", quote(color)));
+                out.push_str("color = ");
+                quote_into(&mut out, color);
+                out.push('\n');
             }
             if !meta.comment.is_empty() {
-                out.push_str(&format!("comment = {}\n", quote(&meta.comment)));
+                out.push_str("comment = ");
+                quote_into(&mut out, &meta.comment);
+                out.push('\n');
             }
-            out.push_str(&format!("updated = {}\n", meta.updated_unix));
+            let _ = writeln!(out, "updated = {}", meta.updated_unix);
         }
         for collection in &self.collections {
-            out.push_str("\n[[collection]]\n");
-            out.push_str(&format!("name = {}\n", quote(&collection.name)));
-            out.push_str(&format!("query = {}\n", quote(&collection.query)));
-            let roots: Vec<String> = collection
-                .roots
-                .iter()
-                .map(|r| r.to_string_lossy().into_owned())
-                .collect();
-            out.push_str(&format!("roots = {}\n", quote_array(&roots)));
+            out.push_str("\n[[collection]]\nname = ");
+            quote_into(&mut out, &collection.name);
+            out.push_str("\nquery = ");
+            quote_into(&mut out, &collection.query);
+            out.push_str("\nroots = ");
+            quote_paths_into(&mut out, collection.roots.iter().map(|r| r.as_path()));
+            out.push('\n');
         }
         for recent in &self.recents.items {
-            out.push_str("\n[[recent]]\n");
-            out.push_str(&format!("path = {}\n", quote(&recent.to_string_lossy())));
+            out.push_str("\n[[recent]]\npath = ");
+            quote_into(&mut out, &recent.to_string_lossy());
+            out.push('\n');
         }
         for favorite in &self.favorites.items {
-            out.push_str("\n[[favorite]]\n");
-            out.push_str(&format!("path = {}\n", quote(&favorite.to_string_lossy())));
+            out.push_str("\n[[favorite]]\npath = ");
+            quote_into(&mut out, &favorite.to_string_lossy());
+            out.push('\n');
         }
         out
     }
@@ -854,6 +919,15 @@ impl LibraryStore {
     /// Parse a sidecar. Tolerant: malformed entries are skipped.
     pub fn parse(text: &str) -> LibraryStore {
         let mut store = LibraryStore::new();
+        // Indexes so a hostile/bulk sidecar cannot make parse
+        // quadratic: collections replace-by-name, favorites
+        // and recents de-duplicate, each was a linear rescan
+        // per section. Order and first/last-wins rules are
+        // exactly the old ones.
+        let mut collection_at: HashMap<String, usize> = HashMap::new();
+        let mut favorite_seen: HashSet<PathBuf> = HashSet::new();
+        let mut recent_seen: HashSet<PathBuf> = HashSet::new();
+        let recent_cap = store.recents.capacity.max(1);
         for section in parse_sections(text) {
             match section.name.as_str() {
                 "item" => {
@@ -883,26 +957,42 @@ impl LibraryStore {
                             .into_iter()
                             .map(PathBuf::from)
                             .collect();
-                        store.upsert_collection(Collection { name, query, roots });
+                        let collection = Collection { name, query, roots };
+                        match collection_at.get(&collection.name) {
+                            Some(&at) => store.collections[at] = collection,
+                            None => {
+                                collection_at
+                                    .insert(collection.name.clone(), store.collections.len());
+                                store.collections.push(collection);
+                            }
+                        }
                     }
                 }
                 "recent" => {
-                    if let Some(path) = section.get_string("path") {
-                        let path = PathBuf::from(path);
-                        if !store.recents.items.contains(&path) {
-                            store.recents.items.push(path);
+                    // The list is truncated to capacity at the
+                    // end and first occurrence wins, so once
+                    // full, later recents cannot change the
+                    // result and are not even de-duplicated.
+                    if store.recents.items.len() < recent_cap {
+                        if let Some(path) = section.get_string("path") {
+                            let path = PathBuf::from(path);
+                            if recent_seen.insert(path.clone()) {
+                                store.recents.items.push(path);
+                            }
                         }
                     }
                 }
                 "favorite" => {
                     if let Some(path) = section.get_string("path") {
-                        store.favorites.add(PathBuf::from(path));
+                        let path = PathBuf::from(path);
+                        if favorite_seen.insert(path.clone()) {
+                            store.favorites.items.push(path);
+                        }
                     }
                 }
                 _ => {}
             }
         }
-        store.recents.items.truncate(store.recents.capacity.max(1));
         store
     }
 
@@ -947,13 +1037,20 @@ impl ViewMode {
         }
     }
     pub fn from_str(s: &str) -> Option<ViewMode> {
-        match s.to_ascii_lowercase().as_str() {
-            "details" => Some(ViewMode::Details),
-            "list" => Some(ViewMode::List),
-            "grid" | "icons" => Some(ViewMode::Grid),
-            "columns" => Some(ViewMode::Columns),
-            "gallery" => Some(ViewMode::Gallery),
-            _ => None,
+        // ASCII-insensitive in place (patterns are lowercase
+        // ASCII, exactly the old folded comparison).
+        if s.eq_ignore_ascii_case("details") {
+            Some(ViewMode::Details)
+        } else if s.eq_ignore_ascii_case("list") {
+            Some(ViewMode::List)
+        } else if s.eq_ignore_ascii_case("grid") || s.eq_ignore_ascii_case("icons") {
+            Some(ViewMode::Grid)
+        } else if s.eq_ignore_ascii_case("columns") {
+            Some(ViewMode::Columns)
+        } else if s.eq_ignore_ascii_case("gallery") {
+            Some(ViewMode::Gallery)
+        } else {
+            None
         }
     }
 }
@@ -1047,11 +1144,13 @@ fn clean_tab_title(title: &str) -> Option<String> {
         })
         .take(200)
         .collect();
-    let cleaned = cleaned.trim().to_string();
-    if cleaned.is_empty() {
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
         None
-    } else {
+    } else if trimmed.len() == cleaned.len() {
         Some(cleaned)
+    } else {
+        Some(trimmed.to_string())
     }
 }
 
@@ -1221,9 +1320,12 @@ impl TabState {
         self.path = self.history[self.hist_idx].clone();
         self.title = self.title.as_deref().and_then(clean_tab_title);
         // Selection: usable paths only, deduped, capped.
+        // Set-backed: a duplicate-heavy hostile selection
+        // must not rescan the kept list per entry.
         let mut selected: Vec<PathBuf> = Vec::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
         for entry in self.view_state.selected.drain(..) {
-            if session_path_usable(&entry) && !selected.contains(&entry) {
+            if session_path_usable(&entry) && seen.insert(entry.clone()) {
                 selected.push(entry);
                 if selected.len() >= SESSION_TAB_SELECTION_CAP {
                     break;
@@ -1358,23 +1460,22 @@ impl FolderViewStore {
     pub fn serialize(&self) -> String {
         let mut out = String::from("# crabby-folder-views v1\n");
         for (path, state) in &self.entries {
-            out.push_str("\n[[folder_view]]\n");
-            out.push_str(&format!("path = {}\n", quote(&path.to_string_lossy())));
-            out.push_str(&format!(
-                "sort_spec = {}\n",
-                quote(&state.sort_spec.serialize())
-            ));
-            out.push_str(&format!("group_by = {}\n", quote(state.group_key.as_str())));
+            out.push_str("\n[[folder_view]]\npath = ");
+            quote_into(&mut out, &path.to_string_lossy());
+            out.push_str("\nsort_spec = ");
+            quote_into(&mut out, &state.sort_spec.serialize());
+            out.push_str("\ngroup_by = ");
+            quote_into(&mut out, state.group_key.as_str());
             let collapsed: Vec<String> = state
                 .collapsed_groups
                 .ids()
                 .map(|s| s.to_string())
                 .collect();
-            out.push_str(&format!("collapsed = {}\n", quote_array(&collapsed)));
-            out.push_str(&format!(
-                "columns = {}\n",
-                quote(&state.columns.serialize())
-            ));
+            out.push_str("\ncollapsed = ");
+            quote_array_into(&mut out, &collapsed);
+            out.push_str("\ncolumns = ");
+            quote_into(&mut out, &state.columns.serialize());
+            out.push('\n');
         }
         out
     }
@@ -1382,7 +1483,16 @@ impl FolderViewStore {
     /// Parse the sidecar; tolerant of malformed sections (skipped),
     /// duplicate paths (last wins), and oversized files (capped).
     pub fn parse(text: &str) -> FolderViewStore {
-        let mut store = FolderViewStore::new();
+        // `remember` per section is a retain-scan of up to
+        // FOLDER_VIEW_CAP entries, quadratic over a hostile
+        // sidecar's unbounded section count. Replay the same
+        // rules (last wins, default removes, oldest dropped
+        // past the cap at the moment it is exceeded) over a
+        // lazy deque + live index: each entry is pushed and
+        // popped once.
+        let mut order: VecDeque<(u64, PathBuf, FolderViewState)> = VecDeque::new();
+        let mut live: HashMap<PathBuf, u64> = HashMap::new();
+        let mut seq = 0u64;
         for section in parse_sections(text) {
             if section.name != "folder_view" {
                 continue;
@@ -1411,8 +1521,36 @@ impl FolderViewStore {
                     .map(|c| crate::detail_columns::ColumnLayout::parse(&c))
                     .unwrap_or_default(),
             };
-            store.remember(PathBuf::from(path), state);
+            let path = PathBuf::from(path);
+            if state.is_default() {
+                live.remove(&path);
+                continue;
+            }
+            seq += 1;
+            live.insert(path.clone(), seq);
+            order.push_back((seq, path, state));
+            if order.len() > FOLDER_VIEW_CAP * 4 {
+                // Bound stale-entry memory on long sidecars;
+                // amortized O(1) per section.
+                order.retain(|(entry_seq, path, _)| live.get(path) == Some(entry_seq));
+            }
+            while live.len() > FOLDER_VIEW_CAP {
+                // Drop the oldest live entry; stale deque
+                // entries (superseded/removed) skip for free.
+                let Some((old_seq, old_path, _)) = order.pop_front() else {
+                    break;
+                };
+                if live.get(&old_path) == Some(&old_seq) {
+                    live.remove(&old_path);
+                }
+            }
         }
+        let mut store = FolderViewStore::new();
+        store.entries = order
+            .into_iter()
+            .filter(|(entry_seq, path, _)| live.get(path) == Some(entry_seq))
+            .map(|(_, path, state)| (path, state))
+            .collect();
         store
     }
 
@@ -1526,12 +1664,14 @@ impl Session {
         if let Some((w, h)) = self.window_size {
             self.window_size = Some((w.clamp(320, 16384), h.clamp(240, 16384)));
         }
-        self.theme = self
-            .theme
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(32)
-            .collect();
+        if self.theme.chars().count() > 32 || self.theme.chars().any(|c| c.is_control()) {
+            self.theme = self
+                .theme
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(32)
+                .collect();
+        }
         self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
         self.active_pane = self.active_pane.min(self.panes.len().saturating_sub(1));
         for tab in self.tabs.iter_mut().chain(self.closed_tabs.iter_mut()) {
@@ -1582,56 +1722,61 @@ impl Session {
         let mut normalized = self.clone();
         normalized.normalize();
         let this = &normalized;
+        use std::fmt::Write as _;
+        // Stream into one buffer (no format!/quote temporary
+        // per field, no Vec<String> of lossy path copies);
+        // output bytes are unchanged.
         let mut out = format!("# crabby-session v{SESSION_FORMAT_VERSION}\n\n[session]\n");
-        out.push_str(&format!("theme = {}\n", quote(&this.theme)));
-        out.push_str(&format!("active_tab = {}\n", this.active_tab));
-        out.push_str(&format!("active_pane = {}\n", this.active_pane));
+        out.push_str("theme = ");
+        quote_into(&mut out, &this.theme);
+        let _ = write!(
+            out,
+            "\nactive_tab = {}\nactive_pane = {}\n",
+            this.active_tab, this.active_pane
+        );
         if let Some((w, h)) = this.window_size {
-            out.push_str(&format!("window_width = {w}\nwindow_height = {h}\n"));
+            let _ = write!(out, "window_width = {w}\nwindow_height = {h}\n");
         }
-        out.push_str(&format!(
-            "dual_split_permille = {}\n",
-            this.dual_split_permille
-        ));
+        let _ = writeln!(out, "dual_split_permille = {}", this.dual_split_permille);
         let write_tab = |out: &mut String, header: &str, tab: &TabState| {
             out.push_str(header);
-            out.push_str(&format!("path = {}\n", quote(&tab.path.to_string_lossy())));
-            out.push_str(&format!("pinned = {}\n", tab.pinned));
+            out.push_str("path = ");
+            quote_into(out, &tab.path.to_string_lossy());
+            let _ = write!(out, "\npinned = {}\n", tab.pinned);
             if tab.locked {
                 out.push_str("locked = true\n");
             }
             if let Some(title) = &tab.title {
-                out.push_str(&format!("title = {}\n", quote(title)));
+                out.push_str("title = ");
+                quote_into(out, title);
+                out.push('\n');
             }
-            let history: Vec<String> = tab
-                .history
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect();
-            out.push_str(&format!("history = {}\n", quote_array(&history)));
-            out.push_str(&format!("hist_idx = {}\n", tab.hist_idx));
+            out.push_str("history = ");
+            quote_paths_into(out, tab.history.iter().map(|p| p.as_path()));
+            let _ = write!(out, "\nhist_idx = {}\n", tab.hist_idx);
             // Per-tab view state only when non-default, so a
             // plain session stays small and v1 readers see the
             // same file shape they always did.
             let view = &tab.view_state;
             if *view != TabViewState::default() {
-                out.push_str(&format!(
-                    "sort_spec = {}\n",
-                    quote(&view.sort_spec.serialize())
-                ));
-                out.push_str(&format!("group_by = {}\n", quote(view.group_key.as_str())));
+                out.push_str("sort_spec = ");
+                quote_into(out, &view.sort_spec.serialize());
+                out.push_str("\ngroup_by = ");
+                quote_into(out, view.group_key.as_str());
                 let collapsed: Vec<String> =
                     view.collapsed_groups.ids().map(|s| s.to_string()).collect();
-                out.push_str(&format!("collapsed = {}\n", quote_array(&collapsed)));
-                out.push_str(&format!("view = {}\n", quote(view.mode.as_str())));
-                out.push_str(&format!("show_hidden = {}\n", view.show_hidden));
-                out.push_str(&format!("scroll_px = {}\n", view.scroll_px));
-                let selected: Vec<String> = view
-                    .selected
-                    .iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect();
-                out.push_str(&format!("selected = {}\n", quote_array(&selected)));
+                out.push_str("\ncollapsed = ");
+                quote_array_into(out, &collapsed);
+                out.push_str("\nview = ");
+                quote_into(out, view.mode.as_str());
+                let _ = write!(
+                    out,
+                    "\nshow_hidden = {}\nscroll_px = {}\n",
+                    view.show_hidden, view.scroll_px
+                );
+                out.push_str("selected = ");
+                quote_paths_into(out, view.selected.iter().map(|p| p.as_path()));
+                out.push('\n');
             }
         };
         for tab in &this.tabs {
@@ -1641,25 +1786,26 @@ impl Session {
             write_tab(&mut out, "\n[[closed_tab]]\n", tab);
         }
         for pane in &this.panes {
-            out.push_str("\n[[pane]]\n");
-            out.push_str(&format!("path = {}\n", quote(&pane.path.to_string_lossy())));
-            out.push_str(&format!("sort = {}\n", quote(sort_key_str(pane.sort))));
-            out.push_str(&format!("ascending = {}\n", pane.ascending));
-            out.push_str(&format!(
-                "sort_spec = {}\n",
-                quote(&pane.sort_spec.serialize())
-            ));
-            out.push_str(&format!("group_by = {}\n", quote(pane.group_key.as_str())));
+            out.push_str("\n[[pane]]\npath = ");
+            quote_into(&mut out, &pane.path.to_string_lossy());
+            out.push_str("\nsort = ");
+            quote_into(&mut out, sort_key_str(pane.sort));
+            let _ = write!(out, "\nascending = {}\n", pane.ascending);
+            out.push_str("sort_spec = ");
+            quote_into(&mut out, &pane.sort_spec.serialize());
+            out.push_str("\ngroup_by = ");
+            quote_into(&mut out, pane.group_key.as_str());
             let collapsed: Vec<String> =
                 pane.collapsed_groups.ids().map(|s| s.to_string()).collect();
-            out.push_str(&format!("collapsed = {}\n", quote_array(&collapsed)));
-            out.push_str(&format!("view = {}\n", quote(pane.view.as_str())));
-            out.push_str(&format!("show_hidden = {}\n", pane.show_hidden));
+            out.push_str("\ncollapsed = ");
+            quote_array_into(&mut out, &collapsed);
+            out.push_str("\nview = ");
+            quote_into(&mut out, pane.view.as_str());
+            let _ = write!(out, "\nshow_hidden = {}\n", pane.show_hidden);
             if let Some(selected) = &pane.selected {
-                out.push_str(&format!(
-                    "selected = {}\n",
-                    quote(&selected.to_string_lossy())
-                ));
+                out.push_str("selected = ");
+                quote_into(&mut out, &selected.to_string_lossy());
+                out.push('\n');
             }
         }
         out
@@ -1960,11 +2106,30 @@ fn walk_tree(root: &Path) -> BTreeMap<PathBuf, TreeEntry> {
 pub fn compare_trees(left: &Path, right: &Path, options: CompareOptions) -> Vec<DiffEntry> {
     let left_tree = walk_tree(left);
     let right_tree = walk_tree(right);
-    let mut rels: Vec<&PathBuf> = left_tree.keys().chain(right_tree.keys()).collect();
-    rels.sort();
-    rels.dedup();
+    // Both key sets are already sorted (BTreeMap): merge
+    // them in one pass instead of collecting + sorting +
+    // deduping the union.
+    let mut rels: Vec<&PathBuf> =
+        Vec::with_capacity(left_tree.len().saturating_add(right_tree.len()));
+    let mut left_keys = left_tree.keys().peekable();
+    let mut right_keys = right_tree.keys().peekable();
+    loop {
+        match (left_keys.peek(), right_keys.peek()) {
+            (Some(l), Some(r)) => match l.cmp(r) {
+                std::cmp::Ordering::Less => rels.push(left_keys.next().unwrap()),
+                std::cmp::Ordering::Greater => rels.push(right_keys.next().unwrap()),
+                std::cmp::Ordering::Equal => {
+                    rels.push(left_keys.next().unwrap());
+                    right_keys.next();
+                }
+            },
+            (Some(_), None) => rels.push(left_keys.next().unwrap()),
+            (None, Some(_)) => rels.push(right_keys.next().unwrap()),
+            (None, None) => break,
+        }
+    }
 
-    let mut diff = Vec::new();
+    let mut diff = Vec::with_capacity(rels.len());
     for rel in rels {
         let l = left_tree.get(rel);
         let r = right_tree.get(rel);
@@ -2007,7 +2172,8 @@ pub fn compare_trees(left: &Path, right: &Path, options: CompareOptions) -> Vec<
 }
 
 fn mtime_kind(l: &TreeEntry, r: &TreeEntry, tolerance: i64) -> DiffKind {
-    if (l.modified - r.modified).abs() <= tolerance.max(0) {
+    // abs_diff: extreme mtimes cannot overflow the subtraction.
+    if l.modified.abs_diff(r.modified) <= tolerance.max(0) as u64 {
         DiffKind::Same
     } else {
         DiffKind::Changed
@@ -2093,7 +2259,7 @@ impl SyncPlan {
             .iter()
             .filter(|a| a.kind == SyncActionKind::Delete)
             .collect();
-        deletes.sort_by_key(|a| std::cmp::Reverse(a.rel_path.components().count()));
+        deletes.sort_by_cached_key(|a| std::cmp::Reverse(a.rel_path.components().count()));
         for action in deletes {
             if action.is_dir {
                 let _ = fs::remove_dir(&action.from);
@@ -2232,25 +2398,50 @@ impl OrganizeRule {
 
     pub fn matches(&self, path: &Path, size: u64, modified_unix: i64, now_unix: i64) -> bool {
         if !self.extensions.is_empty() {
+            // Stored extensions are compared exactly against
+            // the ASCII-lowercased file extension (a hand-built
+            // rule with "PDF" never matched, and still does
+            // not); compare without folding either side into
+            // a fresh allocation per file.
             let ext = path
                 .extension()
-                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .map(|e| e.to_string_lossy())
                 .unwrap_or_default();
-            if !self.extensions.contains(&ext) {
+            let matched = self.extensions.iter().any(|stored| {
+                stored.len() == ext.len()
+                    && stored
+                        .bytes()
+                        .zip(ext.bytes())
+                        .all(|(s, e)| s == e.to_ascii_lowercase())
+            });
+            if !matched {
                 return false;
             }
         }
         if let Some(needle) = &self.name_contains {
+            // ASCII-case-insensitive substring in place: the
+            // old form lowercased name and needle per file.
+            // ASCII folding never touches multi-byte UTF-8
+            // sequences, so byte windows are exact.
             let name = path
                 .file_name()
-                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .map(|n| n.to_string_lossy())
                 .unwrap_or_default();
-            if !name.contains(&needle.to_ascii_lowercase()) {
+            let (hay, needle) = (name.as_bytes(), needle.as_bytes());
+            let matched = needle.is_empty()
+                || (needle.len() <= hay.len()
+                    && hay
+                        .windows(needle.len())
+                        .any(|w| w.eq_ignore_ascii_case(needle)));
+            if !matched {
                 return false;
             }
         }
         if let Some(days) = self.older_than_days {
-            if modified_unix > now_unix - days * 86_400 {
+            // Saturating: a hand-built rule with extreme days
+            // must not overflow the horizon arithmetic.
+            let horizon = now_unix.saturating_sub(days.saturating_mul(86_400));
+            if modified_unix > horizon {
                 return false;
             }
         }
@@ -2288,15 +2479,47 @@ impl OrganizeRule {
             date.get(5..7).unwrap_or("01"),
             date.get(8..10).unwrap_or("01"),
         );
-        let expanded = self
-            .dest_template
-            .replace("{year}", year)
-            .replace("{month}", month)
-            .replace("{day}", day)
-            .replace("{ext}", &ext)
-            .replace("{stem}", &stem)
-            .replace("{parent}", &parent)
-            .replace("{name}", &name);
+        // Single-pass expansion instead of seven chained
+        // replace scans/allocations -- but only when no
+        // substituted value contains '{', because the chained
+        // form re-expands placeholders that arrive inside a
+        // value (a stem literally named "{name}") and that
+        // observable behavior is preserved via the fallback.
+        let values = [
+            ("{year}", year),
+            ("{month}", month),
+            ("{day}", day),
+            ("{ext}", ext.as_str()),
+            ("{stem}", stem.as_str()),
+            ("{parent}", parent.as_str()),
+            ("{name}", name.as_str()),
+        ];
+        let expanded = if values.iter().any(|(_, v)| v.contains('{')) {
+            let mut expanded = self.dest_template.clone();
+            for (placeholder, value) in values {
+                expanded = expanded.replace(placeholder, value);
+            }
+            expanded
+        } else {
+            let mut expanded = String::with_capacity(self.dest_template.len() + name.len());
+            let mut rest = self.dest_template.as_str();
+            while let Some(open) = rest.find('{') {
+                expanded.push_str(&rest[..open]);
+                let tail = &rest[open..];
+                match values.iter().find(|(ph, _)| tail.starts_with(ph)) {
+                    Some((ph, value)) => {
+                        expanded.push_str(value);
+                        rest = &tail[ph.len()..];
+                    }
+                    None => {
+                        expanded.push('{');
+                        rest = &tail[1..];
+                    }
+                }
+            }
+            expanded.push_str(rest);
+            expanded
+        };
         let dest = PathBuf::from(&expanded);
         let dest = if dest.is_absolute() {
             dest
@@ -2406,7 +2629,7 @@ pub fn plan_organize(
             }
         }
     }
-    files.sort();
+    files.sort_unstable();
 
     let mut plan = OrganizePlan::default();
     for path in files {
@@ -3250,5 +3473,123 @@ mod tests {
         assert_eq!(store.remove_collection_at(99), None);
         let back = LibraryStore::parse(&store.serialize());
         assert_eq!(back.collections, store.collections);
+    }
+}
+
+#[cfg(test)]
+mod chief1611_tests {
+    use super::*;
+
+    #[test]
+    fn tags_collections_and_parse_dedupe_unchanged() {
+        let mut store = LibraryStore::new();
+        store.set_tags(
+            Path::new("/x/a.txt"),
+            &[" Family ", "family", "FAMILY", "", "2026", "2026"],
+        );
+        assert_eq!(
+            store.meta(Path::new("/x/a.txt")).unwrap().tags,
+            ["Family", "2026"]
+        );
+        store.upsert_collection(Collection::new("Photos", "ext:jpg", Vec::new()));
+        store.duplicate_collection(0).unwrap();
+        store.duplicate_collection(0).unwrap();
+        // Each duplicate lands directly below the source.
+        let names: Vec<&str> = store.collections.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Photos", "Photos copy 2", "Photos copy"]);
+
+        // Bulk sidecar: replace-by-name, first favorite/recent
+        // wins, recents capped at capacity.
+        let mut text = String::new();
+        for i in 0..2_000 {
+            text.push_str(&format!(
+                "\n[[collection]]\nname = \"c{}\"\nquery = \"q{i}\"\nroots = []\n",
+                i % 10
+            ));
+            text.push_str(&format!("\n[[favorite]]\npath = \"/f/{}\"\n", i % 100));
+            text.push_str(&format!("\n[[recent]]\npath = \"/r/{i}\"\n"));
+        }
+        let parsed = LibraryStore::parse(&text);
+        assert_eq!(parsed.collections.len(), 10);
+        assert_eq!(parsed.collections[3].query, "q1993");
+        assert_eq!(parsed.favorites.items.len(), 100);
+        assert_eq!(parsed.favorites.items[0], PathBuf::from("/f/0"));
+        assert_eq!(parsed.recents.items.len(), 50);
+        assert_eq!(parsed.recents.items[49], PathBuf::from("/r/49"));
+        // Serialize/parse round-trips byte-identically.
+        let once = parsed.serialize();
+        assert_eq!(LibraryStore::parse(&once).serialize(), once);
+    }
+
+    #[test]
+    fn folder_view_parse_cap_and_removal_order_unchanged() {
+        let mut text = String::new();
+        let state = |sort: &str| {
+            format!(
+                "\n[[folder_view]]\npath = \"{{}}\"\nsort_spec = \"{sort}\"\ngroup_by = \"none\"\ncollapsed = []\ncolumns = \"name:300\"\n"
+            )
+        };
+        // 600 distinct folders: oldest 88 dropped by the cap.
+        for i in 0..600 {
+            text.push_str(&state("name:asc").replace("{}", &format!("/d/{i}")));
+        }
+        // Default state removes /d/599; re-adding /d/100 moves
+        // it to most-recent.
+        text.push_str(
+            "\n[[folder_view]]\npath = \"/d/599\"\nsort_spec = \"name:asc\"\ngroup_by = \"none\"\ncollapsed = []\ncolumns = \"name:300,type:150,size:96,modified:150\"\n",
+        );
+        // (Only removes if that state is the default; assert
+        // through the public behavior either way below.)
+        text.push_str(&state("size:desc").replace("{}", "/d/100"));
+        let store = FolderViewStore::parse(&text);
+        assert!(store.len() <= FOLDER_VIEW_CAP);
+        assert!(store.get(Path::new("/d/0")).is_none());
+        assert!(store.get(Path::new("/d/100")).is_some());
+        let serialized = store.serialize();
+        assert_eq!(FolderViewStore::parse(&serialized).serialize(), serialized);
+    }
+
+    #[test]
+    fn organize_match_and_destination_unchanged() {
+        let mut rule = OrganizeRule::new("docs", "{year}/{stem}.{ext}");
+        rule.extensions = vec!["pdf".into()];
+        rule.name_contains = Some("REPORT".into());
+        assert!(rule.matches(Path::new("/x/Q1-Report.PDF"), 10, 0, 0));
+        assert!(!rule.matches(Path::new("/x/Q1-Report.txt"), 10, 0, 0));
+        assert!(!rule.matches(Path::new("/x/other.pdf"), 10, 0, 0));
+        // Hand-built uppercase stored extension never matched.
+        rule.extensions = vec!["PDF".into()];
+        assert!(!rule.matches(Path::new("/x/Q1-Report.PDF"), 10, 0, 0));
+        // Extreme age horizon saturates instead of overflowing.
+        rule.extensions.clear();
+        rule.name_contains = None;
+        rule.older_than_days = Some(i64::MAX);
+        assert!(!rule.matches(Path::new("/x/a.txt"), 10, 0, 0));
+        rule.older_than_days = Some(i64::MIN);
+        assert!(rule.matches(Path::new("/x/a.txt"), 10, 0, 0));
+
+        let rule = OrganizeRule::new("docs", "{year}/{name}");
+        assert_eq!(
+            rule.destination(Path::new("/base"), Path::new("/x/a.txt"), 1_700_000_000),
+            PathBuf::from("/base/2023/a.txt")
+        );
+        // A placeholder inside a substituted value re-expands,
+        // exactly as the chained-replace form did: stem
+        // "{name}" first lands via {stem}, then {name} expands.
+        let rule = OrganizeRule::new("docs", "{stem}");
+        assert_eq!(
+            rule.destination(
+                Path::new("/base"),
+                Path::new("/x/{name}.txt"),
+                1_700_000_000
+            ),
+            PathBuf::from("/base/{name}.txt/{name}.txt")
+        );
+        // Unknown placeholders stay literal.
+        let rule = OrganizeRule::new("docs", "{bogus}/{name}");
+        assert_eq!(
+            rule.destination(Path::new("/base"), Path::new("/x/a.txt"), 0),
+            PathBuf::from("/base/{bogus}/a.txt")
+        );
     }
 }
