@@ -1401,8 +1401,12 @@ fn read_escape(chars: &[char], i: &mut usize) -> Result<char, String> {
         'v' => '\u{000b}',
         '0' => '\0',
         'x' => {
-            let hex: String = chars[*i..(*i + 2).min(chars.len())].iter().collect();
-            *i += hex.len();
+            // Advance by characters taken, not the collected
+            // string's byte length: non-hex multibyte digits
+            // (\xéé) must not swallow following characters.
+            let take = 2.min(chars.len() - *i);
+            let hex: String = chars[*i..*i + take].iter().collect();
+            *i += take;
             u32::from_str_radix(&hex, 16)
                 .ok()
                 .and_then(char::from_u32)
@@ -1422,8 +1426,9 @@ fn read_escape(chars: &[char], i: &mut usize) -> Result<char, String> {
                     .and_then(char::from_u32)
                     .unwrap_or('\u{fffd}')
             } else {
-                let hex: String = chars[*i..(*i + 4).min(chars.len())].iter().collect();
-                *i += hex.len();
+                let take = 4.min(chars.len() - *i);
+                let hex: String = chars[*i..*i + take].iter().collect();
+                *i += take;
                 u32::from_str_radix(&hex, 16)
                     .ok()
                     .and_then(char::from_u32)
@@ -5676,7 +5681,11 @@ impl<'d> Interp<'d> {
                     value
                 } else {
                     let current = self.eval(target, env)?;
-                    let binary_op = &op[..op.len() - 1];
+                    // Parser only emits ASCII compound ops
+                    // (+=, **=, ...), but strip the suffix
+                    // instead of slicing at len-1 so this
+                    // never assumes a char boundary there.
+                    let binary_op = op.strip_suffix('=').unwrap_or(op);
                     self.eval_binary(binary_op, &current, &value)?
                 };
                 self.assign_target(target, value.clone(), env)?;
@@ -8853,7 +8862,11 @@ impl<'d> Interp<'d> {
             }
             Value::Document => {
                 if name.starts_with("on") && name.len() > 2 {
-                    self.set_property_handler(ListenerTarget::Global, &name[2..], value.clone());
+                    self.set_property_handler(
+                        ListenerTarget::Global,
+                        name.strip_prefix("on").unwrap_or(name),
+                        value.clone(),
+                    );
                 }
                 if name == "cookie" {
                     // Real jar write; HttpOnly from script refused.
@@ -8878,7 +8891,11 @@ impl<'d> Interp<'d> {
                 if name == "location" {
                     self.navigation = Some(value.to_js_string());
                 } else if name.starts_with("on") && name.len() > 2 {
-                    self.set_property_handler(ListenerTarget::Global, &name[2..], value.clone());
+                    self.set_property_handler(
+                        ListenerTarget::Global,
+                        name.strip_prefix("on").unwrap_or(name),
+                        value.clone(),
+                    );
                     self.globals.declare(name, value);
                 } else {
                     self.globals.declare(name, value);
@@ -9701,7 +9718,11 @@ impl<'d> Interp<'d> {
             _ if name.starts_with("on") && name.len() > 2 => self
                 .listeners
                 .iter()
-                .find(|l| l.property && l.target == listener_target && l.event == name[2..])
+                .find(|l| {
+                    l.property
+                        && l.target == listener_target
+                        && l.event == name.strip_prefix("on").unwrap_or(name)
+                })
                 .map(|l| l.handler.clone())
                 .unwrap_or(Value::Null),
             "animate" if matches!(self.realm, Realm::Page) => {
@@ -9893,7 +9914,11 @@ impl<'d> Interp<'d> {
                     _ => None,
                 };
                 if let Some(target) = target {
-                    self.set_property_handler(target, &name[2..], value);
+                    self.set_property_handler(
+                        target,
+                        name.strip_prefix("on").unwrap_or(name),
+                        value,
+                    );
                 }
             }
             _ => {
@@ -11091,14 +11116,33 @@ fn string_prop(s: String, name: &str) -> Value {
                     };
                     out.push_str(&rest[..byte_at]);
                     out.push_str(&apply_replacement(interp, &found)?);
-                    let advance = byte_at + needle.len().max(1);
+                    // Empty needle: copy and advance one
+                    // character, not one byte (&rest[1..]
+                    // panics inside a multibyte first
+                    // character, and skipping it dropped it).
+                    let advance = byte_at
+                        + if needle.is_empty() {
+                            match rest[byte_at..].chars().next() {
+                                Some(c) => {
+                                    out.push(c);
+                                    c.len_utf8()
+                                }
+                                None => 0,
+                            }
+                        } else {
+                            needle.len()
+                        };
                     offset_chars = found.end + usize::from(needle.is_empty());
                     rest = &rest[advance.min(rest.len())..];
                     if !replace_all {
                         out.push_str(rest);
                         break;
                     }
-                    if needle.is_empty() && rest.is_empty() {
+                    // Advance 0 only for the final empty
+                    // match at end-of-string, which JS
+                    // includes ("ab".replaceAll("", "-")
+                    // is "-a-b-"); stop after processing it.
+                    if advance == 0 {
                         break;
                     }
                 }
@@ -26969,5 +27013,28 @@ mod tests {
             "{}",
             doc.plain_text()
         );
+    }
+
+    #[test]
+    fn chief0941_multibyte_replace_and_escape_advance_by_chars() {
+        // Empty-needle replace advances one *character*, not one
+        // byte: &rest[1..] panicked inside a multibyte first char.
+        // \x/\u escapes with non-hex multibyte digits advanced the
+        // char index by the collected string's byte length,
+        // silently swallowing the following characters.
+        let (doc, report) = run(&page(
+            r#"
+            let n = 2; n **= 3; n += 1;
+            const a = "éx".replaceAll("", "-");
+            const b = "é".replace("", "-");
+            const c = "\xééAB";
+            const d = "\uééééCD";
+            document.getElementById("h").textContent =
+              n + "|" + a + "|" + b + "|" + c + "|" + d;
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(text.contains("9|-é-x-|-é|\u{fffd}AB|\u{fffd}CD"), "{text}");
     }
 }

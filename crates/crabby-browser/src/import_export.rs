@@ -69,7 +69,7 @@ use crate::library::{
     clean_display_text, html_escape, parse_netscape_links, storable_url, Bookmark, Bookmarks,
     History, HistoryEntry, MAX_BOOKMARKS, MAX_IMPORT_BYTES, MAX_TITLE_CHARS, MAX_URL_BYTES,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// Hard cap on planned add/update/merge actions in one import,
 /// whatever the policy asks for.
@@ -1477,6 +1477,10 @@ pub fn plan_import(
     // Pass 2: resolve against the existing library, folder
     // merge, and the action caps.
     let mut folders_to_create: Vec<String> = Vec::new();
+    // Mirror set for O(1) membership: scanning the Vec per
+    // folder segment per row is quadratic at the caps
+    // (10k rows x depth x 2k folders).
+    let mut folders_seen: HashSet<String> = HashSet::new();
     let mut planned_actions = 0usize;
     let mut planned_bookmark_adds = 0usize;
     let mut planned_history_adds = 0usize;
@@ -1646,10 +1650,11 @@ pub fn plan_import(
                         probe.push(segment.clone());
                         let joined = probe.join("/");
                         if existing_folders.contains_key(&joined.to_ascii_lowercase())
-                            || folders_to_create.contains(&joined)
+                            || folders_seen.contains(&joined)
                         {
                             kept = probe;
                         } else if folders_to_create.len() < policy.max_folders {
+                            folders_seen.insert(joined.clone());
                             folders_to_create.push(joined);
                             kept = probe;
                         } else {
@@ -1810,8 +1815,9 @@ pub fn apply_import_plan(
         history.restore(merged);
         // Count only rows still present after the store cap:
         // a row truncated out by restore was not added.
+        let present: HashSet<&str> = history.entries().iter().map(|e| e.url.as_str()).collect();
         for url in by_url.keys() {
-            if history.entries().iter().any(|e| &e.url == url) {
+            if present.contains(url.as_str()) {
                 if before.contains(url) {
                     report.history_updated += 1;
                 } else {

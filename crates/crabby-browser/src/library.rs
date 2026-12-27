@@ -4,7 +4,7 @@
 //! the shell renders them as internal pages. Timestamps are Unix
 //! seconds supplied by the caller so the models stay testable.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Bounds so a hostile page, import file, agent call or corrupt
 /// profile cannot grow the library (and the profile file on
@@ -500,10 +500,18 @@ impl Bookmarks {
         for b in self.items.iter().filter(|b| b.folder.is_empty()) {
             line(&mut out, b, "    ");
         }
+        // First-seen folder order, grouped in one pass:
+        // a Vec membership scan plus a full items scan per
+        // folder is quadratic at the 10k bookmark cap.
         let mut folders: Vec<&str> = Vec::new();
+        let mut seen_folders: HashSet<&str> = HashSet::new();
+        let mut by_folder: BTreeMap<&str, Vec<&Bookmark>> = BTreeMap::new();
         for b in &self.items {
-            if !b.folder.is_empty() && !folders.contains(&b.folder.as_str()) {
-                folders.push(&b.folder);
+            if !b.folder.is_empty() {
+                if seen_folders.insert(b.folder.as_str()) {
+                    folders.push(&b.folder);
+                }
+                by_folder.entry(b.folder.as_str()).or_default().push(b);
             }
         }
         for folder in folders {
@@ -511,7 +519,7 @@ impl Bookmarks {
                 "    <DT><H3>{}</H3>\n    <DL><p>\n",
                 html_escape(folder)
             ));
-            for b in self.items.iter().filter(|b| b.folder == folder) {
+            for b in &by_folder[folder] {
                 line(&mut out, b, "        ");
             }
             out.push_str("    </DL><p>\n");
