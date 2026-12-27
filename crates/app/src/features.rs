@@ -827,6 +827,29 @@ pub(crate) fn top_button_shows_label(rect_w: f32, label_w: f32) -> bool {
     rect_w >= 54.0 && label_w + 22.0 <= rect_w - 4.0
 }
 
+/// Top-button actions hidden below 520px, in overflow-menu
+/// order (panes first, then the two hidden view modes). The
+/// overflow menu lists exactly these; `top_buttons_for` keeps
+/// the other four essentials plus the overflow button itself
+/// on screen, so every top action stays reachable (#1333).
+pub(crate) const TOP_OVERFLOW_IDS: [&str; 5] = [
+    "preview",
+    "dual",
+    "terminal",
+    "view-columns",
+    "view-gallery",
+];
+
+/// Hidden top-button ids at window width `w`: the overflow set
+/// below 520px, none at/above it (pure, for geometry tests).
+pub(crate) fn top_hidden_ids(w: f32) -> &'static [&'static str] {
+    if w < 520.0 {
+        &TOP_OVERFLOW_IDS
+    } else {
+        &[]
+    }
+}
+
 impl App {
     // ---- breadcrumbs -----------------------------------------------------
     /// Ancestor chain + fitted labels + overflow layout for the
@@ -1034,9 +1057,12 @@ impl App {
         ];
         // Narrow windows shrink the cluster (see
         // `top_cluster_width`): proportional at >=700px,
-        // uniform icon-only below, four essentials below
-        // 520px. The old fixed 664px cluster clipped off the
-        // leading edge around 610px (#1333).
+        // uniform icon-only below, four essentials plus the
+        // overflow ("More") button below 520px. The old fixed
+        // 664px cluster clipped off the leading edge around
+        // 610px (#1333); the overflow button keeps the five
+        // hidden actions reachable by pointer/keyboard/AT
+        // instead of shortcuts/menus only.
         let cluster = crate::top_cluster_width(w);
         let scaled: Vec<(&'static str, f32)> = if w >= 700.0 {
             let scale = cluster / 664.0;
@@ -1044,11 +1070,16 @@ impl App {
         } else if w >= 520.0 {
             labels.iter().map(|(id, _)| (*id, 42.0)).collect()
         } else {
-            labels
-                .iter()
-                .filter(|(id, _)| matches!(*id, "settings" | "theme" | "view-grid" | "view-list"))
-                .map(|(id, _)| (*id, 42.0))
-                .collect()
+            // Label order is trailing-first: settings at the
+            // trailing edge, overflow beside it, then the
+            // remaining essentials.
+            vec![
+                ("settings", 42.0),
+                ("overflow", 42.0),
+                ("theme", 42.0),
+                ("view-grid", 42.0),
+                ("view-list", 42.0),
+            ]
         };
         let mut out = Vec::new();
         if rtl {
@@ -1088,7 +1119,8 @@ impl App {
                 "view-list" => (i18n::t("view.list"), self.view == ViewMode::List),
                 "view-grid" => (i18n::t("view.grid"), self.view == ViewMode::Grid),
                 "view-columns" => (i18n::t("view.columns"), self.view == ViewMode::Columns),
-                _ => (i18n::t("view.gallery"), self.view == ViewMode::Gallery),
+                "view-gallery" => (i18n::t("view.gallery"), self.view == ViewMode::Gallery),
+                _ => (i18n::t("top.more"), false),
             };
             let d = self.design();
             p.rounded_rect(
@@ -1116,7 +1148,8 @@ impl App {
                 "view-list" => Some(crate::icons::Glyph::List),
                 "view-grid" => Some(crate::icons::Glyph::Grid),
                 "view-columns" => Some(crate::icons::Glyph::Columns),
-                _ => Some(crate::icons::Glyph::Gallery),
+                "view-gallery" => Some(crate::icons::Glyph::Gallery),
+                _ => Some(crate::icons::Glyph::More),
             };
             // Compact (narrow-window) buttons are icon-only:
             // the label would not fit beside the glyph, and a
@@ -1166,6 +1199,89 @@ impl App {
                 );
             }
         }
+    }
+
+    /// Overflow-menu entries: exactly the top-button actions
+    /// hidden below 520px, with the same checked state the
+    /// buttons themselves show. Ids are the top-button ids, so
+    /// activation routes through `menu_action` to the same
+    /// toggles/view switches as a button click.
+    pub(crate) fn top_overflow_entries(&self) -> Vec<MenuEntry> {
+        TOP_OVERFLOW_IDS
+            .iter()
+            .map(|id| {
+                let (label, checked, shortcut) = match *id {
+                    "preview" => (
+                        i18n::t("a11y.preview_pane"),
+                        self.preview_open,
+                        "Ctrl+Shift+V",
+                    ),
+                    "dual" => (i18n::t("a11y.dual_pane"), self.dual, ""),
+                    "terminal" => (i18n::t("menu.terminal"), self.terminal.open, "Ctrl+`"),
+                    "view-columns" => (
+                        i18n::t("menu.column_view"),
+                        self.view == ViewMode::Columns,
+                        "Ctrl+3",
+                    ),
+                    _ => (
+                        i18n::t("menu.gallery_view"),
+                        self.view == ViewMode::Gallery,
+                        "Ctrl+4",
+                    ),
+                };
+                let mut item = MenuItem::new(id, label).checked(checked).shortcut(shortcut);
+                if let Some(icon) = crate::menu_icon_for(id) {
+                    item = item.icon(icon);
+                }
+                MenuEntry::Item(item)
+            })
+            .collect()
+    }
+
+    /// Open the narrow-window overflow menu under its button.
+    /// Mouse activation passes the real `text` measurer;
+    /// keyboard/AT activation has none in scope, so it passes
+    /// `None` and a conservative width estimate sizes the menu
+    /// (the 248px menu minimum dominates these short labels;
+    /// the estimate only widens, never clips). Selection, Esc,
+    /// and outside click follow the shared `ContextMenu`
+    /// conventions in `on_key`/`on_mouse_down`.
+    pub(crate) fn open_top_overflow_menu(&mut self, w: f32, h: f32, text: Option<&TextRenderer>) {
+        let Some((_, btn)) = Self::top_buttons(w)
+            .into_iter()
+            .find(|(id, _)| *id == "overflow")
+        else {
+            return;
+        };
+        struct EstimateText;
+        impl TextDraw for EstimateText {
+            fn measure(&self, text: &str, size: f32) -> f32 {
+                text.chars().count() as f32 * size * 0.62
+            }
+            fn draw(
+                &self,
+                _painter: &mut Painter,
+                _text: &str,
+                _x: f32,
+                _y_baseline: f32,
+                _size: f32,
+                _color: Color,
+            ) {
+            }
+        }
+        let mut menu = ContextMenu::new(self.top_overflow_entries());
+        menu.set_reduced_motion(self.settings.reduce_motion);
+        // Anchor at the button's trailing-bottom corner;
+        // open_at clamps the menu inside the viewport (in RTL
+        // the button sits at the leading edge and the clamp
+        // keeps the menu on-window the same way).
+        let at = Point::new(btn.right(), btn.bottom() + 4.0);
+        let viewport = Rect::new(0.0, 0.0, w, h);
+        match text {
+            Some(text) => menu.open_at(at, viewport, text, self.theme.font_size),
+            None => menu.open_at(at, viewport, &EstimateText, self.theme.font_size),
+        }
+        self.menu = Some(menu);
     }
 
     // ---- dual pane -------------------------------------------------------
