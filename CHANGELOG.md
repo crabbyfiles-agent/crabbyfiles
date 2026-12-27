@@ -31,6 +31,49 @@ version (currently 0.2.0, pre-release).
   precedence are unchanged, pinned by exact-score,
   phrase/negation, engine-vs-`score_item` equivalence,
   and a 20,000-candidate multi-token test.
+### Chief 1211 cycle 2026-12-27: Store catalog/deps/addons/facets scans indexed
+
+- Residuals from the Store update-check indexing:
+  `revoked_installed` still rescanned every
+  manifest entry per installed row, `merge_remote_catalog`
+  counted and then rescanned the whole growing catalog
+  (plus its release-note list) per manifest entry, and
+  `Catalog::search` allocated a formatted, lowercased
+  haystack per app. Revoked-installed now binary-searches
+  the same sorted manifest index as `check_updates`
+  (extracted as a shared helper), the merge folds through
+  a folded-id index that marks case-variant duplicates
+  ambiguous and joins newly pushed apps, with lazily
+  seeded per-app note-version sets, and search reuses one
+  haystack buffer (ASCII folded in place, non-ASCII
+  char-wise into a second reused buffer, `Σ` keeping the
+  whole-string final-sigma path) with duplicate query
+  tokens folded after the 16-token cap. Semantics are
+  unchanged: duplicate installed rows each name their
+  yank, ambiguous manifest/catalog duplicates merge/find
+  nothing, yanked offers are never presented, no
+  downgrade, first note per version kept.
+- Deps: `merge_relations` and `merge_ranged_relations`
+  no longer rescan merged rows/deps/conflicts/relations
+  per input row (exact case-sensitive identity,
+  first-seen order, stricter minimum preserved), and
+  `signed_install_blockers` plus its ranged companion
+  look installed versions up in a shared first-match
+  folded-id index instead of rescanning the installed
+  set per dependency/conflict/range, blocker order and
+  first-record-wins unchanged.
+- Addons/search-facets: book validation uses folded-id
+  sets instead of linear probes and per-record rescans
+  (error precedence pinned), the collection quote and
+  listing use a first-match ownership index and indexed
+  per-currency totals (first-seen currency order and
+  overflow point unchanged), facet counts are one pass
+  over the filtered set instead of a rescan per
+  category/platform/age, and `lines_filtered` filters
+  once instead of up to four times. Pinned by
+  naive-reference equivalence tests for search and
+  revoked-installed, precedence/order tests for the
+  rest, and 5,000-20,000-row scale tests per surface.
 
 ### Chief 1141 cycle 2026-12-27: Backup --partials single scan, discard re-verifies identity
 
