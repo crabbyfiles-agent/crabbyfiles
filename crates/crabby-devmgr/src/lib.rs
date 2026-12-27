@@ -3114,40 +3114,17 @@ pub fn now_unix_secs() -> i64 {
 
 /// Age of a snapshot in seconds; `None` when unstamped (0) or future.
 pub fn snapshot_age_secs(captured_at: i64, now: i64) -> Option<i64> {
-    if captured_at <= 0 || now < captured_at {
-        None
-    } else {
-        Some(now - captured_at)
-    }
+    foundation::time::snapshot_age_secs(captured_at, now)
 }
 
 pub fn snapshot_is_stale(captured_at: i64, now: i64, max_age_secs: i64) -> bool {
-    match snapshot_age_secs(captured_at, now) {
-        Some(age) => age > max_age_secs.max(0),
-        None => true,
-    }
+    foundation::time::snapshot_is_stale(captured_at, now, max_age_secs)
 }
 
 /// Human freshness label, e.g. `captured 5s ago` / `stale (2m old)` /
 /// `capture time unknown`.
 pub fn freshness_label(captured_at: i64, now: i64, max_age_secs: i64) -> String {
-    match snapshot_age_secs(captured_at, now) {
-        None => "capture time unknown".to_string(),
-        Some(age) => {
-            let human = if age < 60 {
-                format!("{age}s")
-            } else if age < 3600 {
-                format!("{}m", age / 60)
-            } else {
-                format!("{}h", age / 3600)
-            };
-            if age > max_age_secs.max(0) {
-                format!("stale ({human} old)")
-            } else {
-                format!("captured {human} ago")
-            }
-        }
-    }
+    foundation::time::freshness_label(captured_at, now, max_age_secs)
 }
 
 /// Bounded read of a regular file (sysfs/proc/config): opens
