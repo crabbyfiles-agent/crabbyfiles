@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    format_bytes, now_unix, redact_secret_text, sane_point_time, sanitize_text, RestorePoint,
+    format_bytes, now_unix, redact_wide_head, sane_point_time, sanitize_text, RestorePoint,
     SnapshotKind,
 };
 
@@ -23,12 +23,11 @@ use crate::{
 /// last so control/format characters introduced by neither
 /// step survive into a report, step, blocker or `Debug`.
 fn redacted_capped(s: &str, cap_chars: usize) -> String {
-    sanitize_text(
-        &redact_secret_text(s)
-            .chars()
-            .take(cap_chars)
-            .collect::<String>(),
-    )
+    // Bounded wide head only: redacting the whole input
+    // first copied a fabricated multi-MB path whole
+    // before the cap ever ran.
+    let (redacted, _) = redact_wide_head(s, cap_chars + 4096);
+    sanitize_text(&redacted.chars().take(cap_chars).collect::<String>())
 }
 
 /// Bounded redacted rendering of a report list for `Debug`:
@@ -3651,5 +3650,17 @@ mod recovery_depth2_tests {
         let report = verify_manifest(&m, &actual);
         assert_eq!(report.verified, 1, "{report:?}");
         assert!(!report.is_clean());
+    }
+
+    #[test]
+    fn redacted_capped_bounded_and_straddling() {
+        let huge = format!("Digest response=hunter2secret {}", "x".repeat(1_000_000));
+        let out = redacted_capped(&huge, 128);
+        assert!(
+            out.chars().count() <= 128 && !out.contains("hunter2"),
+            "{out}"
+        );
+        let s = format!("{} password : hunter2secret", "a ".repeat(100));
+        assert!(!redacted_capped(&s, 128).contains("hunter2"));
     }
 }

@@ -15,8 +15,8 @@
 //! words — never invented restore points.
 
 use crate::{
-    format_unix_utc, now_unix, redact_secret_text, sane_point_time, sanitize_text,
-    unix_from_ymd_hms, RestorePoint, SnapshotKind,
+    format_unix_utc, now_unix, redact_wide_head, sane_point_time, sanitize_text, unix_from_ymd_hms,
+    RestorePoint, SnapshotKind,
 };
 
 /// Redact secrets BEFORE capping an excerpt/label: capping
@@ -24,12 +24,11 @@ use crate::{
 /// `password=...`/userinfo value in the report and can hide
 /// the key that would have triggered redaction.
 fn redacted_capped(s: &str, cap_chars: usize) -> String {
-    sanitize_text(
-        &redact_secret_text(s)
-            .chars()
-            .take(cap_chars)
-            .collect::<String>(),
-    )
+    // Bounded wide head only: redacting the whole input
+    // first copied a fabricated multi-MB label whole
+    // before the cap ever ran.
+    let (redacted, _) = redact_wide_head(s, cap_chars + 4096);
+    sanitize_text(&redacted.chars().take(cap_chars).collect::<String>())
 }
 
 /// A single tool-output line longer than this is not a field
@@ -3247,5 +3246,19 @@ mod recovery_depth2_tests {
             parse_vssadmin_shadows_report(&complete_set(1, &format!("password={secret}")));
         assert!(!points[0].label.contains(secret), "{}", points[0].label);
         assert!(!points[0].created_label.contains(secret));
+    }
+
+    #[test]
+    fn redacted_capped_bounded_and_straddling() {
+        // Huge input: output stays capped; a secret
+        // straddling the cap is redacted before capping.
+        let huge = format!("password : hunter2secret {}", "x".repeat(1_000_000));
+        let out = redacted_capped(&huge, 128);
+        assert!(
+            out.chars().count() <= 128 && !out.contains("hunter2"),
+            "{out}"
+        );
+        let s = format!("{} password%3dhunter2secret", "a ".repeat(100));
+        assert!(!redacted_capped(&s, 128).contains("hunter2"));
     }
 }

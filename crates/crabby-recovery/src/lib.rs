@@ -722,8 +722,56 @@ pub fn sanitize_text(s: &str) -> String {
 /// retained text (audit fields, findings).
 #[doc(hidden)]
 pub fn redact_secret_text(s: &str) -> String {
+    redact_secret_inner(s, 0)
+}
+
+/// Depth bounds percent-decoding recursion: a token may be
+/// double/triple-encoded (`%253d`), never infinitely.
+fn redact_secret_inner(s: &str, depth: u8) -> String {
+    /// One percent-decoding pass, `None` when no valid
+    /// `%XX` escape is present. Recognition only: callers
+    /// keep the original spelling unless the decoded form
+    /// proves credential-shaped.
+    fn pct_decode(s: &str) -> Option<String> {
+        if !s.contains('%') {
+            return None;
+        }
+        let bytes = s.as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(s.len());
+        let mut i = 0;
+        let mut any = false;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit()
+            {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+                any = true;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        any.then(|| String::from_utf8_lossy(&out).into_owned())
+    }
+    fn pct_decode_passes(s: &str) -> String {
+        let mut cur = s.to_string();
+        for _ in 0..3 {
+            match pct_decode(&cur) {
+                Some(next) if next != cur => cur = next,
+                _ => break,
+            }
+        }
+        cur
+    }
     fn secret_key(key: &str) -> bool {
-        let key: String = key
+        // Percent-encoded keys (`pass%77ord`, double-encoded
+        // `pass%2577ord`) name the same credential.
+        let decoded = pct_decode_passes(key);
+        let key: String = decoded
             .chars()
             .filter(|c| !is_format_char(*c))
             .collect::<String>()
@@ -749,6 +797,8 @@ pub fn redact_secret_text(s: &str) -> String {
                     | "cookie"
                     | "bearer"
                     | "basic"
+                    | "authenticate"
+                    | "cnonce"
             )
         }) || key.contains("password")
             || key.contains("api_key")
@@ -837,13 +887,16 @@ pub fn redact_secret_text(s: &str) -> String {
         }
         tok.to_string()
     }
-    // An auth scheme word, however quoted/escaped/punctuated:
-    // `Bearer`, `"Bearer`, `Bearer"`, `\"Bearer`, `'Basic`.
-    // The credential follows the scheme, so recognising only
-    // the bare spelling leaked every JSON/escaped-quote form
-    // (`{"Authorization": "Bearer <secret>"}`).
-    fn scheme_word(tok: &str) -> bool {
-        let bare = tok.trim_matches(|c: char| {
+    // An auth scheme word, however quoted/escaped/punctuated
+    // or percent-encoded: `Bearer`, `"Bearer`, `Bearer"`,
+    // `\"Bearer`, `'Basic`, `%42earer`, `Bearer%20<secret>`
+    // (the decoded first word names the scheme; the token
+    // carrying an encoded secret is redacted whole by the
+    // percent branch below, never echoed).
+    fn scheme_kind(tok: &str) -> Option<&'static str> {
+        let decoded = pct_decode_passes(tok);
+        let first = decoded.split_whitespace().next().unwrap_or("");
+        let bare = first.trim_matches(|c: char| {
             matches!(
                 c,
                 '"' | '\''
@@ -862,9 +915,83 @@ pub fn redact_secret_text(s: &str) -> String {
                     | '>'
             )
         });
-        bare.eq_ignore_ascii_case("bearer")
-            || bare.eq_ignore_ascii_case("basic")
-            || bare.eq_ignore_ascii_case("digest")
+        ["bearer", "basic", "digest", "negotiate", "ntlm"]
+            .into_iter()
+            .find(|k| bare.eq_ignore_ascii_case(k))
+    }
+    fn scheme_word(tok: &str) -> bool {
+        scheme_kind(tok).is_some()
+    }
+    /// Digest/Negotiate/NTLM carry comma parameters
+    /// (`username="..", response="..", cnonce=..`): every
+    /// following token on the line is credential material,
+    /// not just the first.
+    fn scheme_rest_of_line(kind: Option<&str>) -> bool {
+        matches!(kind, Some("digest" | "negotiate" | "ntlm"))
+    }
+    /// A separator standing alone between key and value:
+    /// `password : <secret>`, `password := <secret>`,
+    /// percent-encoded `%3A`. Consuming it as the secret
+    /// leaked the real value after it.
+    fn is_separator(tok: &str) -> bool {
+        let decoded = pct_decode_passes(tok);
+        matches!(decoded.trim(), ":" | "=" | ":=" | "=:" | "=>" | "::" | "==")
+    }
+    /// State a decoded percent-token tail leaves behind:
+    /// `password%3A` awaits a value, `Bearer%20` awaits a
+    /// credential, `Digest%20` awaits parameters,
+    /// `x%20password%20:` likewise. Returns
+    /// (redact_next, pending_key, rest_of_line).
+    fn awaiting_tail(decoded: &str) -> (bool, bool, bool, Option<char>) {
+        let trimmed = decoded.trim_end();
+        let mut words = trimmed.rsplit(char::is_whitespace);
+        let last = words.next().unwrap_or("");
+        if is_separator(last) {
+            let prev = words.next().unwrap_or("");
+            if secret_key(prev) || scheme_word(prev) {
+                return (true, false, scheme_rest_of_line(scheme_kind(prev)), None);
+            }
+            return (false, false, false, None);
+        }
+        if let Some(kind) = scheme_kind(last) {
+            // Exact scheme as the last word only: a scheme
+            // with its credential attached (`Bearer%20x`
+            // decoded) was already redacted whole.
+            let bare = last.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '"' | '\'' | '\\' | '{' | '}' | '[' | ']' | ',' | ';' | ':' | '='
+                )
+            });
+            if bare.eq_ignore_ascii_case(kind) {
+                return (
+                    !scheme_rest_of_line(Some(kind)),
+                    false,
+                    scheme_rest_of_line(Some(kind)),
+                    None,
+                );
+            }
+            return (false, false, false, None);
+        }
+        if (last.ends_with(':') || last.ends_with('='))
+            && secret_key(last.trim_end_matches([':', '=']))
+        {
+            return (true, false, false, None);
+        }
+        if !last.contains(['=', ':']) && secret_key(last) {
+            return (false, true, false, None);
+        }
+        // A quoted value opened inside the encoded token
+        // (`token%3d%22two` + `words%22`) keeps redacting
+        // until its closing quote, encoded or not.
+        if let Some(eq) = last.find(['=', ':']) {
+            if secret_key(&last[..eq]) {
+                if let Some(q) = unclosed_quote(&last[eq + 1..]) {
+                    return (false, false, false, Some(q));
+                }
+            }
+        }
+        (false, false, false, None)
     }
     // A quoted secret value may span tokens
     // (`password="two words"`): the opening quote, if not
@@ -888,10 +1015,15 @@ pub fn redact_secret_text(s: &str) -> String {
     let mut redact_next = false;
     let mut redact_until_quote: Option<char> = None;
     let mut pending_secret_key = false;
+    // Digest/Negotiate/NTLM parameters run to end of line.
+    let mut redact_rest_of_line = false;
     let mut rest = s;
     while !rest.is_empty() {
         let ws_len = rest.len() - rest.trim_start().len();
         if ws_len > 0 {
+            if rest[..ws_len].contains(['\n', '\r']) {
+                redact_rest_of_line = false;
+            }
             out.push_str(&rest[..ws_len]);
             rest = &rest[ws_len..];
             continue;
@@ -899,19 +1031,103 @@ pub fn redact_secret_text(s: &str) -> String {
         let tok_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let tok = &rest[..tok_len];
         rest = &rest[tok_len..];
+        if redact_rest_of_line {
+            out.push_str("[redacted]");
+            continue;
+        }
         if let Some(q) = redact_until_quote {
             out.push_str("[redacted]");
-            if tok.contains(q) {
+            if tok.contains(q) || pct_decode(tok).is_some_and(|d| d.contains(q)) {
                 redact_until_quote = None;
             }
             continue;
         }
+        // Percent-encoded token: decode for recognition.
+        // `password%3d<secret>`, `password%20%3A%20<secret>`,
+        // `Bearer%20<secret>`, `Digest%20response%3D..`,
+        // double-encoded spellings. The original spelling
+        // is kept only when the decoded form proves
+        // non-credential (`hello%20world`, `100%25off`);
+        // a decoded form that redacts, or that ends
+        // awaiting a value (`password%3A`, `Bearer%20`),
+        // drives the same state machine as plain text.
+        if depth < 3 {
+            if let Some(decoded) = pct_decode(tok) {
+                if redact_next {
+                    if is_separator(&decoded) {
+                        out.push_str(tok);
+                        continue;
+                    }
+                    out.push_str("[redacted]");
+                    redact_next = false;
+                    let kind = scheme_kind(&decoded);
+                    if scheme_rest_of_line(kind) {
+                        redact_rest_of_line = true;
+                    } else if kind.is_some() && awaiting_tail(&decoded).0 {
+                        redact_next = true;
+                    } else {
+                        redact_until_quote = unclosed_quote(decoded.trim());
+                    }
+                    continue;
+                }
+                if pending_secret_key {
+                    pending_secret_key = false;
+                    if is_separator(&decoded) {
+                        out.push_str(tok);
+                        redact_next = true;
+                        continue;
+                    }
+                    out.push_str("[redacted]");
+                    let kind = scheme_kind(decoded.trim_start_matches([':', '=']));
+                    if scheme_rest_of_line(kind) {
+                        redact_rest_of_line = true;
+                    } else if kind.is_some() && awaiting_tail(&decoded).0 {
+                        redact_next = true;
+                    } else {
+                        redact_until_quote = unclosed_quote(decoded.trim_start_matches([':', '=']));
+                    }
+                    continue;
+                }
+                let redacted_decoded = redact_secret_inner(&decoded, depth + 1);
+                if redacted_decoded != decoded {
+                    out.push_str(&redacted_decoded);
+                    let (next, pending, line, quote) = awaiting_tail(&decoded);
+                    redact_next = next;
+                    pending_secret_key = pending;
+                    redact_rest_of_line = line;
+                    redact_until_quote = quote;
+                    continue;
+                }
+                let (next, pending, line, quote) = awaiting_tail(&decoded);
+                if next || pending || line || quote.is_some() {
+                    out.push_str(tok);
+                    redact_next = next;
+                    pending_secret_key = pending;
+                    redact_rest_of_line = line;
+                    redact_until_quote = quote;
+                    continue;
+                }
+                // Non-credential encoding: fall through and
+                // keep the original spelling.
+            }
+        }
         if redact_next {
+            // A spaced separator (`password: : <secret>`,
+            // `Bearer : <secret>`) is not the secret.
+            if is_separator(tok) {
+                out.push_str(tok);
+                continue;
+            }
             out.push_str("[redacted]");
             // "Authorization: Bearer <secret>": Bearer is
             // itself redacted and the secret follows it,
-            // quoted or escaped spellings included.
-            if scheme_word(tok) {
+            // quoted or escaped spellings included. Digest
+            // parameters run to end of line.
+            let kind = scheme_kind(tok);
+            if scheme_rest_of_line(kind) {
+                redact_next = false;
+                redact_rest_of_line = true;
+            } else if kind.is_some() {
                 redact_next = true;
             } else {
                 redact_next = false;
@@ -919,29 +1135,39 @@ pub fn redact_secret_text(s: &str) -> String {
             }
             continue;
         }
-        // "password: value", "Authorization: Bearer value",
-        // bare "Bearer value": the secret is the next token.
+        // "password : value", "password = value",
+        // "--password <secret>": bare secret key, the
+        // value follows an optional spaced separator.
         if pending_secret_key {
             pending_secret_key = false;
-            if tok == "=" {
+            if is_separator(tok) {
                 out.push_str(tok);
                 redact_next = true;
                 continue;
             }
-            if let Some(value) = tok.strip_prefix('=') {
-                out.push_str("=[redacted]");
-                if scheme_word(value) {
+            if let Some(value) = tok.strip_prefix([':', '=']) {
+                if value.is_empty() {
+                    out.push_str(tok);
+                    redact_next = true;
+                    continue;
+                }
+                out.push_str(&tok[..tok.len() - value.len()]);
+                out.push_str("[redacted]");
+                let kind = scheme_kind(value);
+                if scheme_rest_of_line(kind) {
+                    redact_rest_of_line = true;
+                } else if kind.is_some() {
                     redact_next = true;
                 } else {
                     redact_until_quote = unclosed_quote(value);
                 }
                 continue;
             }
-            // "--password <secret>" spaced CLI form: the
-            // token after a bare secret key is the secret,
-            // equals sign or not.
             out.push_str("[redacted]");
-            if scheme_word(tok) {
+            let kind = scheme_kind(tok);
+            if scheme_rest_of_line(kind) {
+                redact_rest_of_line = true;
+            } else if kind.is_some() {
                 redact_next = true;
             } else {
                 redact_until_quote = unclosed_quote(tok);
@@ -949,25 +1175,48 @@ pub fn redact_secret_text(s: &str) -> String {
             continue;
         }
         let bare = tok.trim_end_matches(':');
-        if (tok.ends_with(':') && secret_key(bare))
-            || (scheme_word(tok)
-                && bare
-                    .trim_matches(|c: char| {
-                        matches!(c, '"' | '\'' | '\\' | '{' | '}' | '[' | ']' | ',' | ';')
-                    })
-                    .eq_ignore_ascii_case("bearer"))
-        {
+        if tok.ends_with(':') && secret_key(bare) {
             out.push_str(tok);
             redact_next = true;
             continue;
         }
+        // Bare auth scheme: `Bearer <secret>`,
+        // `Digest username="..", response=".."` (parameters
+        // to end of line; a lone following word is the
+        // credential). Basic falls through to the secret-key
+        // pending path (`basic` is a secret key segment).
+        if let Some(kind) = scheme_kind(tok) {
+            if scheme_rest_of_line(Some(kind)) {
+                out.push_str(tok);
+                let next_tok = rest
+                    .trim_start()
+                    .split(char::is_whitespace)
+                    .next()
+                    .unwrap_or("");
+                if next_tok.contains(['=', ',']) || next_tok.starts_with(['"', '\'']) {
+                    redact_rest_of_line = true;
+                } else {
+                    redact_next = true;
+                }
+                continue;
+            }
+            if kind == "bearer" {
+                out.push_str(tok);
+                redact_next = true;
+                continue;
+            }
+        }
         // "password:value" colon form. When the value is an
         // auth scheme ("Authorization:Bearer <secret>"),
-        // the credential is the following token.
+        // the credential is the following token; Digest
+        // parameters run to end of line.
         if let Some((key, value)) = tok.split_once(':') {
             if secret_key(key) && !tok.contains("://") {
                 out.push_str(&format!("{key}:[redacted]"));
-                if scheme_word(value) {
+                let kind = scheme_kind(value);
+                if scheme_rest_of_line(kind) {
+                    redact_rest_of_line = true;
+                } else if kind.is_some() {
                     redact_next = true;
                 } else {
                     redact_until_quote = unclosed_quote(value);
@@ -976,7 +1225,7 @@ pub fn redact_secret_text(s: &str) -> String {
             }
         }
         // "password = value" / "password= value": bare secret
-        // key, secret follows the equals sign.
+        // key, secret follows the separator.
         if secret_key(tok.trim_end_matches('=')) && !tok.contains('=') {
             pending_secret_key = true;
         } else if tok.ends_with('=') && secret_key(tok.trim_end_matches('=')) {
@@ -994,7 +1243,10 @@ pub fn redact_secret_text(s: &str) -> String {
                 .next()
                 .unwrap_or(before);
             if secret_key(key) {
-                if scheme_word(&value[1..]) {
+                let kind = scheme_kind(&value[1..]);
+                if scheme_rest_of_line(kind) {
+                    redact_rest_of_line = true;
+                } else if kind.is_some() {
                     redact_next = true;
                 } else {
                     redact_until_quote = unclosed_quote(&value[1..]);
@@ -1015,7 +1267,7 @@ pub fn redact_secret_text(s: &str) -> String {
 /// e.g. `user:partial…` whose `@host` fell past the head,
 /// or a URL password containing `/`) is replaced whole:
 /// its retained prefix cannot be proven non-secret.
-fn redact_wide_head(s: &str, wide_chars: usize) -> (String, bool) {
+pub(crate) fn redact_wide_head(s: &str, wide_chars: usize) -> (String, bool) {
     let wide: String = s.chars().take(wide_chars).collect();
     let beyond = s.chars().take(wide_chars + 1).count() > wide_chars;
     (redact_wide_str(&wide, beyond), beyond)
@@ -2913,7 +3165,8 @@ impl CreatePlan {
 /// zero-width, soft hyphen, word joiner, BOM, ...): the same
 /// set `sanitize_text` escapes. A label carrying them does not
 /// display as the identity it claims.
-fn has_format_or_control(c: char) -> bool {
+#[doc(hidden)]
+pub fn has_format_or_control(c: char) -> bool {
     c.is_control() || is_format_char(c)
 }
 
@@ -2975,10 +3228,12 @@ pub fn validate_label(label: &str) -> Result<String, String> {
     // (`password=…`, `Bearer …`, URL userinfo) would publish
     // the secret it names. Plain prose mentioning passwords
     // ("password rotation") carries no credential and stays.
-    if (label.contains(['=', ':', '@'])
-        || label
-            .split_whitespace()
-            .any(|t| t.eq_ignore_ascii_case("bearer") || t.eq_ignore_ascii_case("basic")))
+    if (label.contains(['=', ':', '@', '%'])
+        || label.split_whitespace().any(|t| {
+            ["bearer", "basic", "digest", "negotiate", "ntlm"]
+                .iter()
+                .any(|k| t.eq_ignore_ascii_case(k))
+        }))
         && redact_secret_text(label) != label
     {
         return Err("Label must not contain a credential or secret value.".into());
@@ -7995,5 +8250,95 @@ mod recovery8_tests {
         assert_eq!(r.code, "planned_not_executed", "{}", r.message);
         let (dirs, truncated) = list_subdirs_capped(Path::new("/"), 8192, 0).unwrap();
         assert!(dirs.is_empty() && truncated);
+    }
+}
+
+#[cfg(test)]
+mod recovery9_tests {
+    use super::*;
+    const SECRET: &str = "s3cr3t-value";
+
+    #[test]
+    fn spaced_colon_separator_redacts_value() {
+        for raw in [
+            format!("password : {SECRET}"),
+            format!("password := {SECRET}"),
+            format!("password : = {SECRET}"),
+            format!("password = : {SECRET}"),
+            format!("password: : {SECRET}"),
+            format!("Authorization : Bearer {SECRET}"),
+            format!("Bearer : {SECRET}"),
+            format!("\"password\" : \"{SECRET}\""),
+            format!("password\t:\t{SECRET}"),
+        ] {
+            let out = redact_secret_text(&raw);
+            assert!(!out.contains(SECRET), "{raw} -> {out}");
+        }
+    }
+
+    #[test]
+    fn percent_encoded_forms_redact() {
+        for raw in [
+            format!("password%3d{SECRET}"),
+            format!("password%3D{SECRET}"),
+            format!("pass%77ord={SECRET}"),
+            format!("%70assword={SECRET}"),
+            format!("password%3a{SECRET}"),
+            format!("password%3A {SECRET}"),
+            format!("password %3A {SECRET}"),
+            format!("password%20%3A%20{SECRET}"),
+            format!("password%20:%20{SECRET}"),
+            format!("password %20:%20 {SECRET}"),
+            format!("Authorization%3A%20Bearer%20{SECRET}"),
+            format!("Authorization: Bearer%20{SECRET}"),
+            format!("Bearer%20{SECRET}"),
+            format!("%42earer {SECRET}"),
+            format!("password%253d{SECRET}"),
+            format!("pass%2577ord%253d{SECRET}"),
+            format!("https://host/password%3d{SECRET}"),
+            format!("https://host/pass%77ord={SECRET}"),
+            format!("token%3d%22{SECRET} second%22"),
+        ] {
+            let out = redact_secret_text(&raw);
+            assert!(!out.contains(SECRET), "{raw} -> {out}");
+            assert!(!out.contains("second"), "{raw} -> {out}");
+        }
+        // Non-credential encodings keep their spelling.
+        assert_eq!(redact_secret_text("hello%20world"), "hello%20world");
+        assert_eq!(redact_secret_text("100%25off today"), "100%25off today");
+        assert_eq!(redact_secret_text("/mnt/my%20backup"), "/mnt/my%20backup");
+    }
+
+    #[test]
+    fn digest_parameters_redact_to_end_of_line() {
+        for raw in [
+            format!(
+                "Authorization: Digest username=\"u\", response=\"{SECRET}\", cnonce=\"{SECRET}\""
+            ),
+            format!("Authorization:Digest username=u, response={SECRET}"),
+            format!("Authorization=Digest username=u, response={SECRET}"),
+            format!("Digest username=\"u\", response=\"{SECRET}\""),
+            format!("WWW-Authenticate: Digest realm=\"r\", nonce=\"{SECRET}\""),
+            format!("Authorization: Negotiate {SECRET} {SECRET}"),
+            format!("Authorization%3A%20Digest%20response%3D{SECRET}"),
+            format!("Digest%20response%3D{SECRET}"),
+        ] {
+            let out = redact_secret_text(&raw);
+            assert!(!out.contains(SECRET), "{raw} -> {out}");
+        }
+        // The next line is not credential material.
+        let out = redact_secret_text(&format!(
+            "Authorization: Digest response=\"{SECRET}\"\nstatus ok"
+        ));
+        assert!(!out.contains(SECRET) && out.contains("status ok"), "{out}");
+    }
+
+    #[test]
+    fn label_rejects_residual_forms_prose_kept() {
+        assert!(validate_label(&format!("password : {SECRET}")).is_err());
+        assert!(validate_label(&format!("password%3d{SECRET}")).is_err());
+        assert!(validate_label(&format!("Digest response={SECRET}")).is_err());
+        assert!(validate_label("password rotation").is_ok());
+        assert!(validate_label("100% backup").is_ok());
     }
 }
