@@ -687,11 +687,7 @@ fn split_escaped(text: &str) -> Result<Vec<String>, String> {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace(',', "%2C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_comma_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
