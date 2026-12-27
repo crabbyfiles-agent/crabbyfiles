@@ -318,11 +318,7 @@ fn wipe_desktop_session(session: &mut DesktopSession) {
 
 #[cfg(unix)]
 pub(crate) fn euid() -> u32 {
-    extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: geteuid takes no arguments and cannot fail.
-    unsafe { geteuid() }
+    foundation::fs::effective_uid()
 }
 
 /// Lexically normalise an absolute path (`.` dropped, `..`
