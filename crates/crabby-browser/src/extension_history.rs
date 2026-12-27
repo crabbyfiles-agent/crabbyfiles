@@ -51,7 +51,7 @@
 //! live wiring, and executing extension code, remain owed
 //! (see GAPS.md). Caps below are labeled subset limits.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::library::{
     clean_display_text, matches_tokens, query_tokens, storable_url, History, MAX_TITLE_CHARS,
@@ -204,18 +204,26 @@ struct Item {
     visit_count: u32,
     typed_count: u32,
     visits: Vec<Visit>,
+    /// Cached max visit time. Recomputing it scanned every
+    /// visit of the item, and it is read on every record
+    /// (the result view), every search comparison, and
+    /// every cap-eviction candidate scan -- with up to
+    /// 100,000 visits on one URL that made each of those
+    /// linear in the visit count. Maintained by every
+    /// mutator: recording raises it, range deletion
+    /// recomputes it for touched items, cap pruning never
+    /// lowers it (pruning removes oldest visits first and
+    /// always leaves one, so the maximum survives).
+    last_visit_time_ms: Option<u64>,
 }
 
 impl Item {
-    fn last_visit_time_ms(&self) -> Option<u64> {
-        self.visits.iter().map(|v| v.visit_time_ms).max()
-    }
     fn view(&self) -> HistoryItem {
         HistoryItem {
             id: self.id.to_string(),
             url: self.url.clone(),
             title: self.title.clone(),
-            last_visit_time_ms: self.last_visit_time_ms(),
+            last_visit_time_ms: self.last_visit_time_ms,
             visit_count: self.visit_count,
             typed_count: self.typed_count,
         }
@@ -224,12 +232,58 @@ impl Item {
 
 /// The `chrome.history` store. One per browser profile; the
 /// API host owns it and the shell adopts it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ExtensionHistory {
     items: Vec<Item>,
     next_item_id: u64,
     next_visit_id: u64,
+    /// URL -> sequence number, kept in sync by every
+    /// mutator below. Without it `record_visit` /
+    /// `get_visits` / `delete_url` scan every item
+    /// comparing URL strings, and `seed_from_library`
+    /// (a batch of up to 5,000 library entries) is
+    /// quadratic against the 10,000-item cap.
+    ///
+    /// Sequence numbers are assigned consecutively on
+    /// append, never reused between rebuilds, and `items`
+    /// is always in increasing sequence order, so storing
+    /// sequences instead of positions keeps the index
+    /// valid when deletions shift positions. The position
+    /// of a live sequence is recovered in
+    /// `position_of_seq`.
+    url_index: HashMap<String, u64>,
+    /// Sequence numbers removed since the last rebuild,
+    /// sorted ascending for binary-search rank queries.
+    /// Bounded by compaction in `remove_at_seq` /
+    /// `enforce_caps`: never more than `items.len() + 1`
+    /// entries (or 64, whichever is larger).
+    removed_seqs: Vec<u64>,
+    next_seq: u64,
+    /// Every live visit ID. Referring-visit validation
+    /// used to scan every visit of every item (100,000 at
+    /// the cap) on each recorded navigation that named a
+    /// referrer.
+    visit_ids: HashSet<u64>,
+    /// Total stored visits, maintained incrementally:
+    /// summing per-item visit counts made `visit_count`
+    /// and the cap check in `enforce_caps` linear per
+    /// recorded visit.
+    total_visits: usize,
 }
+
+/// Equality is over the history itself (items and ID
+/// counters), not the derived indexes: two stores with the
+/// same history compare equal however their indexes were
+/// compacted, which is what serialize/deserialize
+/// round-trip equality relies on.
+impl PartialEq for ExtensionHistory {
+    fn eq(&self, other: &Self) -> bool {
+        self.items == other.items
+            && self.next_item_id == other.next_item_id
+            && self.next_visit_id == other.next_visit_id
+    }
+}
+impl Eq for ExtensionHistory {}
 
 impl Default for ExtensionHistory {
     fn default() -> Self {
@@ -243,6 +297,11 @@ impl ExtensionHistory {
             items: Vec::new(),
             next_item_id: 1,
             next_visit_id: 1,
+            url_index: HashMap::new(),
+            removed_seqs: Vec::new(),
+            next_seq: 0,
+            visit_ids: HashSet::new(),
+            total_visits: 0,
         }
     }
 
@@ -251,7 +310,92 @@ impl ExtensionHistory {
     }
 
     pub fn visit_count(&self) -> usize {
-        self.items.iter().map(|i| i.visits.len()).sum()
+        self.total_visits
+    }
+
+    /// Rebuild every index from `items`, renumbering
+    /// sequences to positions. Used by `deserialize`, by
+    /// bulk deletion (`delete_range`), and as amortized
+    /// compaction when removals outnumber live items.
+    /// O(items + visits), so point mutations must not
+    /// call it.
+    fn rebuild_index(&mut self) {
+        self.url_index.clear();
+        self.removed_seqs.clear();
+        self.visit_ids.clear();
+        self.total_visits = 0;
+        for (index, item) in self.items.iter().enumerate() {
+            self.url_index
+                .entry(item.url.clone())
+                .or_insert(index as u64);
+            self.visit_ids
+                .extend(item.visits.iter().map(|v| v.visit_id));
+            self.total_visits += item.visits.len();
+        }
+        self.next_seq = self.items.len() as u64;
+    }
+
+    /// Position in `items` of a live sequence number:
+    /// sequences below it were assigned consecutively, so
+    /// exactly the removed ones are missing before it.
+    /// O(log r) in removals since the last rebuild.
+    fn position_of_seq(&self, seq: u64) -> usize {
+        debug_assert!(seq < self.next_seq);
+        debug_assert!(self.removed_seqs.binary_search(&seq).is_err());
+        seq as usize - self.removed_seqs.partition_point(|&r| r < seq)
+    }
+
+    /// Sequence numbers aligned with `items` positions, in
+    /// one merge pass. Cap enforcement works in position
+    /// space but must retire the evicted items' sequences.
+    fn seqs_for_positions(&self) -> Vec<u64> {
+        let mut seqs = Vec::with_capacity(self.items.len());
+        let mut removed = self.removed_seqs.iter().peekable();
+        let mut seq = 0u64;
+        for _ in 0..self.items.len() {
+            while removed.peek() == Some(&&seq) {
+                removed.next();
+                seq += 1;
+            }
+            seqs.push(seq);
+            seq += 1;
+        }
+        seqs
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.removed_seqs.len() > self.items.len() && self.removed_seqs.len() >= 64 {
+            self.rebuild_index();
+        }
+    }
+
+    /// Remove the item with live sequence `seq`, preserving
+    /// the order of the rest and dropping its visits from
+    /// the visit index. Index work is O(visits removed):
+    /// every other entry keeps its sequence.
+    fn remove_at_seq(&mut self, seq: u64) -> Item {
+        let position = self.position_of_seq(seq);
+        let removed = self.items.remove(position);
+        self.url_index.remove(&removed.url);
+        for visit in &removed.visits {
+            self.visit_ids.remove(&visit.visit_id);
+        }
+        self.total_visits -= removed.visits.len();
+        let at = self.removed_seqs.partition_point(|&r| r < seq);
+        self.removed_seqs.insert(at, seq);
+        self.maybe_compact();
+        removed
+    }
+
+    /// Append a new item, assigning its sequence.
+    fn push_item(&mut self, item: Item) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.url_index.insert(item.url.clone(), seq);
+        self.visit_ids
+            .extend(item.visits.iter().map(|v| v.visit_id));
+        self.total_visits += item.visits.len();
+        self.items.push(item);
     }
 
     fn canonical(url: &str) -> Result<String, String> {
@@ -292,12 +436,7 @@ impl ExtensionHistory {
                 let id: u64 = raw
                     .parse()
                     .map_err(|_| format!("referringVisitId \"{raw}\" is not a visit ID"))?;
-                if id == 0
-                    || !self
-                        .items
-                        .iter()
-                        .any(|i| i.visits.iter().any(|v| v.visit_id == id))
-                {
+                if id == 0 || !self.visit_ids.contains(&id) {
                     return Err(format!(
                         "referringVisitId \"{raw}\" does not name an existing visit"
                     ));
@@ -316,25 +455,28 @@ impl ExtensionHistory {
             .next_visit_id
             .checked_add(1)
             .ok_or_else(|| "history visit IDs exhausted".to_string())?;
-        let pos = match self.items.iter().position(|i| i.url == url) {
-            Some(pos) => pos,
+        let pos = match self.url_index.get(&url) {
+            Some(&seq) => self.position_of_seq(seq),
             None => {
                 let id = self.next_item_id;
                 self.next_item_id = self
                     .next_item_id
                     .checked_add(1)
                     .ok_or_else(|| "history item IDs exhausted".to_string())?;
-                self.items.push(Item {
+                self.push_item(Item {
                     id,
                     url: url.clone(),
                     title: String::new(),
                     visit_count: 0,
                     typed_count: 0,
                     visits: Vec::new(),
+                    last_visit_time_ms: None,
                 });
                 self.items.len() - 1
             }
         };
+        self.visit_ids.insert(visit.visit_id);
+        self.total_visits += 1;
         let item = &mut self.items[pos];
         if !title.is_empty() {
             item.title = title;
@@ -343,6 +485,10 @@ impl ExtensionHistory {
         if transition == TransitionType::Typed {
             item.typed_count = item.typed_count.saturating_add(1);
         }
+        item.last_visit_time_ms = Some(match item.last_visit_time_ms {
+            Some(last) => last.max(visit.visit_time_ms),
+            None => visit.visit_time_ms,
+        });
         item.visits.push(visit.clone());
         let view = item.view();
         let visit_view = VisitItem {
@@ -374,53 +520,216 @@ impl ExtensionHistory {
     /// for items that left history entirely, if any. The most
     /// recent visit overall is never pruned by this pass, so
     /// the visit that triggered it survives.
+    ///
+    /// Semantics are the old one-at-a-time loop's, batched:
+    /// item-cap eviction repeatedly took the minimum
+    /// (last-visit, id) item, which is a prefix of that
+    /// ordering; visit pruning repeatedly took the oldest
+    /// visit (ties by item order, then visit order) among
+    /// items still holding at least two visits, falling back
+    /// to whole-item eviction in the same (last-visit, id)
+    /// order when no such visit remained. The old loop
+    /// rescanned every visit per pruned visit, so a bulk
+    /// seed landing thousands of visits over the cap was
+    /// quadratic (100,000 visits rescanned per prune). Here
+    /// one bounded-selection scan collects the only
+    /// candidates that can be taken (see below), they are
+    /// simulated in the old order, and the removals are
+    /// applied in one sweep.
     fn enforce_caps(&mut self) -> Option<HistoryRemoved> {
-        let mut urls = Vec::new();
-        while self.items.len() > MAX_HISTORY_ITEMS {
-            let oldest = self
-                .items
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, i)| (i.last_visit_time_ms().unwrap_or(0), i.id))
-                .map(|(pos, _)| pos)?;
-            urls.push(self.items.remove(oldest).url);
+        if self.items.len() <= MAX_HISTORY_ITEMS && self.total_visits <= MAX_HISTORY_VISITS {
+            return None;
         }
-        while self.visit_count() > MAX_HISTORY_VISITS {
-            // Oldest visit that is not its item's only visit;
-            // if every item has one visit, evict the oldest
-            // item whole instead.
-            let mut target: Option<(usize, usize, u64)> = None;
+        let seqs = self.seqs_for_positions();
+        let mut evict = vec![false; self.items.len()];
+        let mut urls: Vec<String> = Vec::new();
+        let mut total = self.total_visits;
+
+        // Item cap: evict the excess smallest (last-visit,
+        // id) items. Selection, not a full sort: the excess
+        // is usually one.
+        if self.items.len() > MAX_HISTORY_ITEMS {
+            let excess = self.items.len() - MAX_HISTORY_ITEMS;
+            let mut order: Vec<usize> = (0..self.items.len()).collect();
+            let by_age = |a: &usize, b: &usize| {
+                let (ia, ib) = (&self.items[*a], &self.items[*b]);
+                ia.last_visit_time_ms
+                    .unwrap_or(0)
+                    .cmp(&ib.last_visit_time_ms.unwrap_or(0))
+                    .then(ia.id.cmp(&ib.id))
+            };
+            if excess < order.len() {
+                order.select_nth_unstable_by(excess, by_age);
+                order.truncate(excess);
+            }
+            for pos in order {
+                evict[pos] = true;
+                total -= self.items[pos].visits.len();
+                urls.push(self.items[pos].url.clone());
+            }
+        }
+
+        // Visit cap: prune oldest visits from items holding
+        // at least two, in (time, item order, visit order).
+        let mut pruned_ids: HashSet<u64> = HashSet::new();
+        let mut pruned_per_item = vec![0usize; self.items.len()];
+        let mut typed_pruned_per_item = vec![0u32; self.items.len()];
+        if total > MAX_HISTORY_VISITS {
+            let need = total - MAX_HISTORY_VISITS;
+            // Bounded selection of the smallest candidates.
+            // Simulating in ascending order, a candidate is
+            // skipped only when its item has been pruned
+            // down to one visit, which required an earlier
+            // prune from that same item -- so skips never
+            // outnumber prunes, and the smallest `2 * need`
+            // candidates always suffice to make `need`
+            // prunes (or to prove none are left). The scan
+            // keeps only that many, however many visits the
+            // store holds.
+            let keep = need.saturating_mul(2);
+            // (time, seq, position, visit position, visit id, typed)
+            let mut candidates: Vec<(u64, u64, usize, usize, u64, bool)> = Vec::new();
+            let mut threshold: Option<(u64, u64, usize)> = None;
             for (pos, item) in self.items.iter().enumerate() {
-                if item.visits.len() < 2 {
+                if evict[pos] || item.visits.len() < 2 {
                     continue;
                 }
                 for (vpos, visit) in item.visits.iter().enumerate() {
-                    let key = visit.visit_time_ms;
-                    if target.is_none_or(|(_, _, t)| key < t) {
-                        target = Some((pos, vpos, key));
+                    let key = (visit.visit_time_ms, seqs[pos], vpos);
+                    if threshold.is_some_and(|t| key >= t) {
+                        continue;
+                    }
+                    candidates.push((
+                        visit.visit_time_ms,
+                        seqs[pos],
+                        pos,
+                        vpos,
+                        visit.visit_id,
+                        visit.transition == TransitionType::Typed,
+                    ));
+                    if candidates.len() >= keep.saturating_mul(2).max(64) {
+                        candidates.select_nth_unstable_by(keep - 1, |a, b| {
+                            (a.0, a.1, a.3).cmp(&(b.0, b.1, b.3))
+                        });
+                        candidates.truncate(keep);
+                        threshold = candidates
+                            .iter()
+                            .map(|c| (c.0, c.1, c.3))
+                            .max()
+                            .map(|(t, seq, vpos)| (t, seq, vpos));
                     }
                 }
             }
-            match target {
-                Some((pos, vpos, _)) => {
-                    let visit = self.items[pos].visits.remove(vpos);
-                    let item = &mut self.items[pos];
-                    item.visit_count = item.visit_count.saturating_sub(1).max(1);
-                    if visit.transition == TransitionType::Typed {
-                        item.typed_count = item.typed_count.saturating_sub(1);
-                    }
+            candidates.sort_by(|a, b| (a.0, a.1, a.3).cmp(&(b.0, b.1, b.3)));
+            let mut remaining: Vec<usize> = self.items.iter().map(|i| i.visits.len()).collect();
+            for (_, _, pos, _, visit_id, typed) in candidates {
+                if total <= MAX_HISTORY_VISITS {
+                    break;
                 }
-                None => {
-                    let oldest = self
-                        .items
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, i)| (i.last_visit_time_ms().unwrap_or(0), i.id))
-                        .map(|(pos, _)| pos)?;
-                    urls.push(self.items.remove(oldest).url);
+                if remaining[pos] < 2 {
+                    continue;
+                }
+                remaining[pos] -= 1;
+                total -= 1;
+                pruned_ids.insert(visit_id);
+                pruned_per_item[pos] += 1;
+                if typed {
+                    typed_pruned_per_item[pos] += 1;
+                }
+            }
+            // No prunable visit left (every remaining item
+            // holds one visit): evict whole items oldest
+            // first, as the old loop did. Last-visit times
+            // are unchanged by pruning (the maximum visit
+            // of a pruned item always survives), so this
+            // ordering is the one the old loop saw.
+            if total > MAX_HISTORY_VISITS {
+                let mut order: Vec<usize> =
+                    (0..self.items.len()).filter(|&pos| !evict[pos]).collect();
+                order.sort_by(|a, b| {
+                    let (ia, ib) = (&self.items[*a], &self.items[*b]);
+                    ia.last_visit_time_ms
+                        .unwrap_or(0)
+                        .cmp(&ib.last_visit_time_ms.unwrap_or(0))
+                        .then(ia.id.cmp(&ib.id))
+                });
+                for pos in order {
+                    if total <= MAX_HISTORY_VISITS {
+                        break;
+                    }
+                    evict[pos] = true;
+                    total -= remaining[pos];
+                    urls.push(self.items[pos].url.clone());
                 }
             }
         }
+
+        // Apply in one sweep: drop evicted items, drop
+        // pruned visits from the rest, decrement counts
+        // exactly as the one-at-a-time loop did
+        // (`visit_count` floors at 1 per prune, which
+        // composes to the same floor applied once).
+        let mut kept: Vec<Item> = Vec::with_capacity(self.items.len());
+        let mut evicted_seqs: Vec<u64> = Vec::new();
+        for (pos, mut item) in std::mem::take(&mut self.items).into_iter().enumerate() {
+            if evict[pos] {
+                evicted_seqs.push(seqs[pos]);
+                self.url_index.remove(&item.url);
+                for visit in &item.visits {
+                    self.visit_ids.remove(&visit.visit_id);
+                }
+                continue;
+            }
+            if pruned_per_item[pos] > 0 {
+                item.visits.retain(|v| !pruned_ids.contains(&v.visit_id));
+                item.visit_count = item
+                    .visit_count
+                    .saturating_sub(pruned_per_item[pos] as u32)
+                    .max(1);
+                item.typed_count = item.typed_count.saturating_sub(typed_pruned_per_item[pos]);
+            }
+            kept.push(item);
+        }
+        self.items = kept;
+        for visit_id in &pruned_ids {
+            self.visit_ids.remove(visit_id);
+        }
+        self.total_visits = total;
+        if !evicted_seqs.is_empty() {
+            evicted_seqs.sort_unstable();
+            // Merge two sorted lists of retired sequences.
+            let mut merged = Vec::with_capacity(self.removed_seqs.len() + evicted_seqs.len());
+            let mut a = self.removed_seqs.iter().peekable();
+            let mut b = evicted_seqs.iter().peekable();
+            loop {
+                match (a.peek(), b.peek()) {
+                    (Some(x), Some(y)) => {
+                        if x <= y {
+                            merged.push(**x);
+                            a.next();
+                        } else {
+                            merged.push(**y);
+                            b.next();
+                        }
+                    }
+                    (Some(x), None) => {
+                        merged.push(**x);
+                        a.next();
+                    }
+                    (None, Some(y)) => {
+                        merged.push(**y);
+                        b.next();
+                    }
+                    (None, None) => break,
+                }
+            }
+            self.removed_seqs = merged;
+            self.maybe_compact();
+        }
+        debug_assert_eq!(
+            self.total_visits,
+            self.items.iter().map(|i| i.visits.len()).sum::<usize>()
+        );
         if urls.is_empty() {
             None
         } else {
@@ -458,8 +767,8 @@ impl ExtensionHistory {
             })
             .collect();
         hits.sort_by(|a, b| {
-            b.last_visit_time_ms()
-                .cmp(&a.last_visit_time_ms())
+            b.last_visit_time_ms
+                .cmp(&a.last_visit_time_ms)
                 .then(b.id.cmp(&a.id))
         });
         hits.truncate(query.max_results);
@@ -471,9 +780,10 @@ impl ExtensionHistory {
     /// list, as in Chrome; an invalid URL refuses by name.
     pub fn get_visits(&self, url: &str) -> Result<Vec<VisitItem>, String> {
         let url = Self::canonical(url)?;
-        let Some(item) = self.items.iter().find(|i| i.url == url) else {
+        let Some(&seq) = self.url_index.get(&url) else {
             return Ok(Vec::new());
         };
+        let item = &self.items[self.position_of_seq(seq)];
         let mut visits: Vec<&Visit> = item.visits.iter().collect();
         visits.sort_by_key(|v| (v.visit_time_ms, v.visit_id));
         Ok(visits
@@ -493,10 +803,10 @@ impl ExtensionHistory {
     /// history is a no-op with no removal record.
     pub fn delete_url(&mut self, url: &str) -> Result<Option<HistoryRemoved>, String> {
         let url = Self::canonical(url)?;
-        let Some(pos) = self.items.iter().position(|i| i.url == url) else {
+        let Some(&seq) = self.url_index.get(&url) else {
             return Ok(None);
         };
-        let item = self.items.remove(pos);
+        let item = self.remove_at_seq(seq);
         Ok(Some(HistoryRemoved {
             all_history: false,
             urls: vec![item.url],
@@ -539,10 +849,17 @@ impl ExtensionHistory {
                     .saturating_sub(gone as u32)
                     .max(item.visits.len() as u32);
                 item.typed_count = item.typed_count.saturating_sub(typed_removed);
+                item.last_visit_time_ms = item.visits.iter().map(|v| v.visit_time_ms).max();
             }
             kept.push(item);
         }
         self.items = kept;
+        if visits_removed > 0 {
+            // Range deletion is already O(visits); rebuild
+            // the indexes in the same pass class rather
+            // than retiring sequences item by item.
+            self.rebuild_index();
+        }
         urls.sort();
         Ok(DeleteRangeOutcome {
             visits_removed,
@@ -562,6 +879,11 @@ impl ExtensionHistory {
     /// event for the call.
     pub fn delete_all(&mut self) -> HistoryRemoved {
         self.items.clear();
+        self.url_index.clear();
+        self.removed_seqs.clear();
+        self.next_seq = 0;
+        self.visit_ids.clear();
+        self.total_visits = 0;
         HistoryRemoved {
             all_history: true,
             urls: Vec::new(),
@@ -579,7 +901,7 @@ impl ExtensionHistory {
         // Library entries are most-recent-first; seed oldest
         // first so IDs increase with recency.
         for entry in library.entries().iter().rev() {
-            if self.items.iter().any(|i| i.url == entry.url) {
+            if self.url_index.contains_key(&entry.url) {
                 continue;
             }
             let Some(url) = storable_url(&entry.url, false) else {
@@ -602,7 +924,7 @@ impl ExtensionHistory {
             };
             self.next_item_id = next_item;
             self.next_visit_id = next_visit;
-            self.items.push(Item {
+            self.push_item(Item {
                 id,
                 url,
                 title: clean_display_text(&entry.title, MAX_TITLE_CHARS),
@@ -614,6 +936,7 @@ impl ExtensionHistory {
                     referring_visit_id: 0,
                     transition: TransitionType::Link,
                 }],
+                last_visit_time_ms: Some(visit_time_ms),
             });
             added += 1;
         }
@@ -722,6 +1045,7 @@ impl ExtensionHistory {
                         visit_count,
                         typed_count,
                         visits: Vec::new(),
+                        last_visit_time_ms: None,
                     });
                     if items.len() > MAX_HISTORY_ITEMS {
                         return Err("persisted history carries too many items".into());
@@ -764,6 +1088,14 @@ impl ExtensionHistory {
                 _ => return Err("persisted history state has an unknown line".into()),
             }
         }
+        // Attach visits through an id map: a linear find per
+        // visit made loading a full state quadratic
+        // (100,000 visits against 10,000 items).
+        let item_positions: HashMap<u64, usize> = items
+            .iter()
+            .enumerate()
+            .map(|(pos, i)| (i.id, pos))
+            .collect();
         for (_, item_id, visit) in pending_visits {
             if visit.referring_visit_id != 0 && !visit_ids.contains(&visit.referring_visit_id) {
                 return Err(format!(
@@ -771,13 +1103,14 @@ impl ExtensionHistory {
                     visit.visit_id, visit.referring_visit_id
                 ));
             }
-            let item = items
-                .iter_mut()
-                .find(|i| i.id == item_id)
+            let item = item_positions
+                .get(&item_id)
+                .map(|&pos| &mut items[pos])
                 .ok_or_else(|| format!("persisted history visit names missing item {item_id}"))?;
             item.visits.push(visit);
         }
-        for item in &items {
+        for item in &mut items {
+            item.last_visit_time_ms = item.visits.iter().map(|v| v.visit_time_ms).max();
             if item.visits.is_empty() {
                 return Err(format!("persisted history item {} has no visits", item.id));
             }
@@ -799,11 +1132,18 @@ impl ExtensionHistory {
                 ));
             }
         }
-        Ok(ExtensionHistory {
+        let mut history = ExtensionHistory {
             items,
             next_item_id,
             next_visit_id,
-        })
+            url_index: HashMap::new(),
+            removed_seqs: Vec::new(),
+            next_seq: 0,
+            visit_ids: HashSet::new(),
+            total_visits: 0,
+        };
+        history.rebuild_index();
+        Ok(history)
     }
 }
 
@@ -1132,5 +1472,253 @@ mod tests {
             assert_eq!(TransitionType::parse(transition.label()), Some(transition));
         }
         assert_eq!(TransitionType::parse("LINK"), None);
+    }
+    #[test]
+    fn chief1111_index_churn_roundtrip_equivalence() {
+        // After any churn, a serialize/deserialize round
+        // trip (which rebuilds every index canonically)
+        // must behave identically to the churned store:
+        // same search/getVisits answers and same outcomes
+        // for the next mutations. Divergence means an
+        // index fell out of sync.
+        let mut h = ExtensionHistory::new();
+        // Referrers chain within one URL only, and the
+        // range deletion below takes the newest visits:
+        // deleting a visit another visit refers to leaves
+        // a dangling referring ID that deserialize refuses
+        // (pre-existing semantics, not this index work).
+        let mut last_visit: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for i in 0..120u64 {
+            let url = format!("https://example.com/p{}", i % 17);
+            let outcome = h
+                .record_visit(
+                    &url,
+                    &format!("Page {}", i % 17),
+                    if i % 3 == 0 {
+                        TransitionType::Typed
+                    } else {
+                        TransitionType::Link
+                    },
+                    last_visit.get(&url).map(String::as_str),
+                    false,
+                    T0 + i * 1_000,
+                )
+                .unwrap()
+                .unwrap();
+            last_visit.insert(url, outcome.visit.visit_id);
+            if i % 29 == 28 {
+                let gone = format!("https://example.com/p{}", i % 17);
+                h.delete_url(&gone).unwrap();
+                last_visit.remove(&gone);
+            }
+        }
+        h.delete_range(T0 + 110_000, T0 + 119_000).unwrap();
+        let mut library = History::new();
+        for i in 0..30u64 {
+            library.record(
+                &format!("https://seed.example/{i}"),
+                "Seed",
+                1_700_000_000 + i,
+            );
+        }
+        assert_eq!(h.seed_from_library(&library), 30);
+        assert_eq!(h.seed_from_library(&library), 0, "re-seed adds nothing");
+
+        let mut loaded = ExtensionHistory::deserialize(&h.serialize()).unwrap();
+        assert_eq!(loaded, h);
+        assert_eq!(loaded.visit_count(), h.visit_count());
+        assert_eq!(loaded.item_count(), h.item_count());
+        assert_eq!(
+            loaded.search(&query("page")).unwrap(),
+            h.search(&query("page")).unwrap()
+        );
+        for i in 0..17 {
+            let url = format!("https://example.com/p{i}");
+            assert_eq!(
+                loaded.get_visits(&url).unwrap(),
+                h.get_visits(&url).unwrap()
+            );
+        }
+        // Same next mutations, same outcomes.
+        let a = h
+            .record_visit(
+                "https://example.com/p3",
+                "Again",
+                TransitionType::Typed,
+                None,
+                false,
+                T0 + 999_000,
+            )
+            .unwrap();
+        let b = loaded
+            .record_visit(
+                "https://example.com/p3",
+                "Again",
+                TransitionType::Typed,
+                None,
+                false,
+                T0 + 999_000,
+            )
+            .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(
+            h.delete_url("https://example.com/p4").unwrap(),
+            loaded.delete_url("https://example.com/p4").unwrap()
+        );
+        assert_eq!(
+            h.delete_range(T0, T0 + 50_000).unwrap(),
+            loaded.delete_range(T0, T0 + 50_000).unwrap()
+        );
+        assert_eq!(loaded, h);
+        assert_eq!(loaded.serialize(), h.serialize());
+    }
+
+    #[test]
+    fn chief1111_delete_range_recomputes_last_visit() {
+        let mut h = ExtensionHistory::new();
+        for (i, t) in [T0, T0 + 1_000, T0 + 2_000].iter().enumerate() {
+            h.record_visit(
+                "https://example.com/a",
+                "A",
+                TransitionType::Link,
+                None,
+                false,
+                *t,
+            )
+            .unwrap();
+            let _ = i;
+        }
+        let outcome = h.delete_range(T0 + 2_000, T0 + 2_000).unwrap();
+        assert_eq!(outcome.visits_removed, 1);
+        let hits = h.search(&query("example")).unwrap();
+        assert_eq!(hits[0].last_visit_time_ms, Some(T0 + 1_000));
+        assert_eq!(hits[0].visit_count, 2);
+        assert_eq!(h.visit_count(), 2);
+        // The deleted visit ID no longer validates as a
+        // referrer; a surviving one does.
+        let visits = h.get_visits("https://example.com/a").unwrap();
+        assert!(h
+            .record_visit(
+                "https://example.com/b",
+                "B",
+                TransitionType::Link,
+                Some(&visits[0].visit_id),
+                false,
+                T0 + 3_000,
+            )
+            .is_ok());
+        assert!(h
+            .record_visit(
+                "https://example.com/c",
+                "C",
+                TransitionType::Link,
+                Some("3"),
+                false,
+                T0 + 4_000,
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn chief1111_cap_enforcement_batch_prune_and_item_eviction() {
+        // Bulk seed landing 1,000 visits over the visit cap:
+        // pruning takes the oldest visits first, stops at
+        // one remaining visit per item, and decrements
+        // counts (typed included) per pruned visit.
+        let items = 200usize;
+        let visits_per_item = 480usize;
+        let mut text = String::from("# crabby-extension-history v1\n");
+        text.push_str(&format!(
+            "next\t{}\t{}\n",
+            items + 1,
+            items * visits_per_item + 1
+        ));
+        for i in 0..items {
+            text.push_str(&format!(
+                "item\t{}\t{visits_per_item}\t48\thttps://example.com/i{i}\tItem {i}\n",
+                i + 1
+            ));
+        }
+        let mut visit_id = 0u64;
+        for i in 0..items {
+            for v in 0..visits_per_item {
+                visit_id += 1;
+                let transition = if v % 10 == 0 { "typed" } else { "link" };
+                text.push_str(&format!(
+                    "visit\t{visit_id}\t{}\t{}\t0\t{transition}\n",
+                    i + 1,
+                    T0 + visit_id
+                ));
+            }
+        }
+        let mut h = ExtensionHistory::deserialize(&text).unwrap();
+        assert_eq!(h.visit_count(), 96_000);
+        let mut library = History::new();
+        let seed_entries: Vec<crate::library::HistoryEntry> = (0..5_000)
+            .map(|i| crate::library::HistoryEntry {
+                url: format!("https://seed.example/{i}"),
+                title: "Seed".into(),
+                last_visited: 1_800_000_000 + i as u64,
+                visit_count: 1,
+            })
+            .collect();
+        library.restore(seed_entries);
+        assert_eq!(h.seed_from_library(&library), 5_000);
+        assert_eq!(h.item_count(), 5_200);
+        assert_eq!(h.visit_count(), MAX_HISTORY_VISITS);
+        // Oldest 1,000 visits pruned: item 0 and item 1
+        // down to their last visit (479 pruned each), item
+        // 2 loses 42, the rest are untouched.
+        assert_eq!(h.get_visits("https://example.com/i0").unwrap().len(), 1);
+        assert_eq!(h.get_visits("https://example.com/i1").unwrap().len(), 1);
+        assert_eq!(h.get_visits("https://example.com/i2").unwrap().len(), 438);
+        assert_eq!(h.get_visits("https://example.com/i3").unwrap().len(), 480);
+        let hits = h.search(&query("i0")).unwrap();
+        let item0 = hits.iter().find(|x| x.url.ends_with("/i0")).unwrap();
+        assert_eq!(item0.visit_count, 1);
+        assert_eq!(item0.typed_count, 0);
+        assert_eq!(item0.last_visit_time_ms, Some(T0 + 480));
+
+        // Item cap: one record past 10,000 items evicts the
+        // least-recently-visited item and reports it.
+        let mut text = String::from("# crabby-extension-history v1\n");
+        text.push_str(&format!(
+            "next\t{}\t{}\n",
+            MAX_HISTORY_ITEMS + 1,
+            MAX_HISTORY_ITEMS + 1
+        ));
+        for i in 0..MAX_HISTORY_ITEMS {
+            text.push_str(&format!(
+                "item\t{}\t1\t0\thttps://example.com/j{i}\tJ{i}\n",
+                i + 1
+            ));
+        }
+        for i in 0..MAX_HISTORY_ITEMS {
+            text.push_str(&format!(
+                "visit\t{}\t{}\t{}\t0\tlink\n",
+                i + 1,
+                i + 1,
+                T0 + i as u64
+            ));
+        }
+        let mut h = ExtensionHistory::deserialize(&text).unwrap();
+        let outcome = h
+            .record_visit(
+                "https://example.com/new",
+                "New",
+                TransitionType::Typed,
+                None,
+                false,
+                T0 + 999_999,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(h.item_count(), MAX_HISTORY_ITEMS);
+        assert_eq!(h.visit_count(), MAX_HISTORY_ITEMS);
+        let evicted = outcome.evicted.expect("eviction reported");
+        assert_eq!(evicted.urls, vec!["https://example.com/j0".to_string()]);
+        assert!(h.get_visits("https://example.com/j0").unwrap().is_empty());
+        assert_eq!(h.get_visits("https://example.com/j1").unwrap().len(), 1);
     }
 }
