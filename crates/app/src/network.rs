@@ -32,10 +32,9 @@
 //! existing destination is never overwritten: SMB reads in
 //! bounded offset chunks and WebDAV/HTTP in bounded `Range`
 //! chunks (a server without range support falls back to one
-//! capped whole-body read, written out in slices), while
-//! FTP/SFTP core clients expose only whole-file reads, so
-//! those two still buffer one capped file in memory before
-//! slice-writing it (chief1841). FTP folder download still
+//! capped whole-body read, written out in slices), and
+//! FTP/SFTP stream over the data connection / read-at-offset
+//! (chief1911). FTP folder download still
 //! runs the core walk (resume + mtime), which buffers each
 //! file the same way. Folder paste-upload and Ctrl+D folder
 //! download recurse on every protocol (FTP via the core
@@ -627,6 +626,37 @@ impl DownloadSink<'_> {
         for slice in data.chunks(DOWNLOAD_STREAM_CHUNK_BYTES as usize) {
             self.write_chunk(slice)?;
         }
+        Ok(())
+    }
+}
+
+
+/// `io::Write` adapter over [`DownloadSink`] (chief1911):
+/// lets core streaming FTP/SFTP downloads write straight
+/// into the capped/progress/cancel sink. The first sink
+/// error is retained verbatim for the caller; core sees a
+/// generic write failure and stops the transfer.
+struct DownloadSinkWriter<'a, 'b> {
+    sink: &'a mut DownloadSink<'b>,
+    error: Option<StreamDownloadError>,
+}
+
+impl std::io::Write for DownloadSinkWriter<'_, '_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.sink.write_chunk(buf) {
+            Ok(()) => Ok(buf.len()),
+            Err(e) => {
+                if self.error.is_none() {
+                    self.error = Some(e);
+                }
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "download sink stopped the transfer",
+                ))
+            }
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
 }
@@ -1622,14 +1652,13 @@ impl RemoteSession {
         }
     }
 
-    /// Stream one remote file to `writer` (chief1841).
-    /// SMB reads at bounded offsets and WebDAV/HTTP by
-    /// bounded `Range` chunks, so those never hold the file
-    /// whole; FTP (`retr`/`retr_from` return the whole tail,
-    /// no length-bounded read in core) and SFTP (`read_file`
-    /// only) still buffer one capped file in memory and
-    /// slice-write it — progress/cancel/cap apply between
-    /// slices, but the read itself cannot be interrupted.
+    /// Stream one remote file to `writer` (chief1841,
+    /// FTP/SFTP chief1911). Every backend streams in
+    /// bounded chunks — SMB at bounded offsets, WebDAV/HTTP
+    /// by bounded `Range` chunks, FTP over the data
+    /// connection, SFTP by read-at-offset — so no backend
+    /// holds the file whole; cap/progress/cancel apply
+    /// between chunks throughout.
     fn download_to_writer(
         &mut self,
         rel: &str,
@@ -1672,11 +1701,25 @@ impl RemoteSession {
                 )
             }
             Client::Ftp(ftp) => {
-                let data = ftp
-                    .retr(&format!("/{}", full))
-                    .map_err(|e| StreamDownloadError::Failed(failed(&e)))?;
-                sink.write_sliced(&data)?;
-                Ok(sink.done)
+                let mut out = DownloadSinkWriter {
+                    sink: &mut sink,
+                    error: None,
+                };
+                let result = ftp.retr_from_to_writer(
+                    &format!("/{}", full),
+                    0,
+                    cap,
+                    &mut out,
+                    &mut |_, _| true,
+                );
+                match (result, out.error) {
+                    (_, Some(e)) => Err(e),
+                    (Ok(_), None) => Ok(out.sink.done),
+                    (Err(e), None) if e.to_string().contains("byte cap") => {
+                        Err(StreamDownloadError::CapExceeded(cap))
+                    }
+                    (Err(e), None) => Err(StreamDownloadError::Failed(failed(&e))),
+                }
             }
             Client::Smb(smb) => {
                 let created = smb
@@ -1704,11 +1747,20 @@ impl RemoteSession {
                 result
             }
             Client::Sftp(sftp) => {
-                let data = sftp
-                    .read_file(&full)
-                    .map_err(|e| StreamDownloadError::Failed(failed(&e)))?;
-                sink.write_sliced(&data)?;
-                Ok(sink.done)
+                let mut out = DownloadSinkWriter {
+                    sink: &mut sink,
+                    error: None,
+                };
+                let result =
+                    sftp.read_file_from_to_writer(&full, 0, cap, &mut out, &mut |_, _| true);
+                match (result, out.error) {
+                    (_, Some(e)) => Err(e),
+                    (Ok(_), None) => Ok(out.sink.done),
+                    (Err(e), None) if e.to_string().contains("byte cap") => {
+                        Err(StreamDownloadError::CapExceeded(cap))
+                    }
+                    (Err(e), None) => Err(StreamDownloadError::Failed(failed(&e))),
+                }
             }
             Client::Http { client, base } => {
                 let url = format!(
@@ -5492,6 +5544,47 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+
+    #[test]
+    fn chief1911_sink_writer_cap_and_cancel() {
+        use std::io::Write as _;
+        // Cap: second chunk crosses cap, error retained verbatim.
+        let mut buf: Vec<u8> = Vec::new();
+        let mut progress = |_: u64, _: u64| true;
+        let mut sink = DownloadSink {
+            writer: &mut buf,
+            progress: &mut progress,
+            total_hint: 0,
+            cap: 5,
+            done: 0,
+        };
+        let mut out = DownloadSinkWriter {
+            sink: &mut sink,
+            error: None,
+        };
+        assert_eq!(out.write(b"abc").unwrap(), 3);
+        assert!(out.write(b"def").is_err());
+        assert_eq!(out.error, Some(StreamDownloadError::CapExceeded(5)));
+        assert_eq!(out.sink.done, 3);
+        // Cancel: progress false stops after that chunk.
+        let mut buf2: Vec<u8> = Vec::new();
+        let mut progress2 = |_: u64, _: u64| false;
+        let mut sink2 = DownloadSink {
+            writer: &mut buf2,
+            progress: &mut progress2,
+            total_hint: 0,
+            cap: 100,
+            done: 0,
+        };
+        let mut out2 = DownloadSinkWriter {
+            sink: &mut sink2,
+            error: None,
+        };
+        assert!(out2.write(b"xy").is_err());
+        assert_eq!(out2.error, Some(StreamDownloadError::Cancelled));
     }
 
     #[test]

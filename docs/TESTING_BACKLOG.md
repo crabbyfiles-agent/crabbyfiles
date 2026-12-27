@@ -6895,3 +6895,5 @@ app, the testing still owed before the app can be called done.
       threaded into series_starts with skip-ahead + COUNT credit;
       unit tests added). Real-hardware/UI proof still owed in
       the normal cycle.
+
+- Chief 1911 (2026-12-26): real FTP/SFTP server streaming download proof; 7z LZMA2 streaming archive cross-check with 7-Zip/py7zr; ZIP64 deflated-entry >4 GiB saturation + reader at >4 GiB; app archive UI adoption of streaming 7z creation (progress/cancel/temp-rename).

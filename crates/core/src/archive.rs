@@ -2785,13 +2785,11 @@ pub fn write_zip_file(path: &Path, files: &[(&str, &[u8])], compress: bool) -> R
 /// trailing header (see
 /// [`crate::sevenzip::SevenZipStreamWriter`]).
 ///
-/// Honest limits, i.e. why this is not a drop-in replacement
-/// for the whole-archive LZMA creation path
-/// (`SevenZipWriter::finish_with_coder`): the streaming writer
-/// is stored-only (Copy coder), because core's LZMA/Deflate
-/// encoders take a whole slice and cannot code a stream
-/// incrementally without buffering the solid folder. Choosing
-/// this path trades compression ratio for bounded memory.
+/// The solid folder is LZMA2-coded in bounded 1 MiB spans
+/// (chief1911 `SevenZipStreamWriter::with_lzma2`): dictionary
+/// resets at span boundaries, so ratios trail a
+/// shared-dictionary encoder on long-range-redundant data,
+/// but memory stays bounded regardless of entry size.
 /// The sink must be seekable so the signature header can be
 /// patched at the end, entry names are refused when unsafe or
 /// duplicated, a source that changes size while streaming is
@@ -2802,7 +2800,7 @@ pub fn write_sevenzip_stream<W: io::Write + io::Seek>(
     sink: W,
     entries: &[(&str, &Path)],
 ) -> io::Result<W> {
-    let mut writer = crate::sevenzip::SevenZipStreamWriter::new(sink);
+    let mut writer = crate::sevenzip::SevenZipStreamWriter::with_lzma2(sink);
     for (name, source) in entries {
         let meta = fs::metadata(source).map_err(|e| {
             io::Error::new(
@@ -2823,7 +2821,7 @@ pub fn write_sevenzip_stream<W: io::Write + io::Seek>(
 
 /// [`write_sevenzip_stream`] into a new/truncated file at
 /// `path`, mirroring [`write_zip_file`]'s shape for the 7z
-/// format. Same stored-only limit; on error a partial file
+/// format. Same bounded-span LZMA2 limit; on error a partial file
 /// may remain at `path` (write to a temp sibling and rename
 /// if that matters).
 pub fn write_sevenzip_file(path: &Path, entries: &[(&str, &Path)]) -> Result<()> {

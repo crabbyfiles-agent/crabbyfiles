@@ -6,6 +6,32 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1911 cycle 2026-12-26: FTP/SFTP streaming, 7z LZMA2 streaming, ZIP64 proof
+
+- FTP downloads stream over the data connection
+  (`retr_to_writer`/`retr_from_to_writer`, REST resume,
+  byte cap with exact prefix, progress/cancel, session
+  stays usable after a stopped transfer) and SFTP by
+  sequential read-at-offset (`read_file_to_writer`/
+  `read_file_from_to_writer`, short reads are not EOF,
+  overflow refused). App network downloads now use both,
+  so no download backend buffers a whole file. Honest
+  limits: mock-server proof only, no real-server proof;
+  SFTP streaming is sequential, not pipelined; FTP folder
+  download still runs the core resume/mtime walk.
+- 7z streaming writer gained LZMA2 compression
+  (`SevenZipStreamWriter::with_lzma2`, bounded 1 MiB
+  spans, dictionary reset per span) and archive
+  `write_sevenzip_stream`/`write_sevenzip_file` create 7z
+  from disk without holding a file or the archive in
+  memory. Copy mode remains byte-identical. Verified
+  through core's own reader, not yet 7-Zip/py7zr.
+- ZIP64 >4 GiB streaming proof: a 4 GiB+ stored entry
+  streamed into a counting sink, tail structures asserted
+  at exact offsets (ZIP64 EOCD/locator/extras, saturated
+  classic fields); no writer bug found. Deflated-entry
+  saturation and reader-at->4 GiB remain unproven.
+
 ### Chief 1841 cycle 2026-12-26: streaming downloads + 7z writer
 
 - HTTP responses stream: new core
