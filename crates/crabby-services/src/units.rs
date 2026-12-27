@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::bundle::sanitize_text;
-use crate::unitfiles::{redact_exec, UnitFile};
+use crate::unitfiles::UnitFile;
 use crate::validate_service_id;
 
 // ---------- unit names / kinds ----------
@@ -236,13 +236,31 @@ pub fn unescape_instance(instance: &str) -> String {
     sanitize_text(&String::from_utf8_lossy(&out), 256)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct InstantiatedUnit {
     pub id: String,
     pub text: String,
     /// Specifiers left unexpanded because they need runtime context
     /// this crate does not have (e.g. `%H` hostname, `%u` user).
     pub unexpanded: Vec<String>,
+}
+
+/// Debug redacts the preview text line by line (hand-built
+/// values bypass instantiate_template's redaction) and caps it.
+impl std::fmt::Debug for InstantiatedUnit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text: Vec<String> = self
+            .text
+            .lines()
+            .take(128)
+            .map(|l| sanitize_text(&crate::unitfiles::redact_free_text(l), 512))
+            .collect();
+        f.debug_struct("InstantiatedUnit")
+            .field("id", &sanitize_text(&self.id, 255))
+            .field("text", &text.join("\n"))
+            .field("unexpanded", &self.unexpanded)
+            .finish()
+    }
 }
 
 /// Expand a template unit (`foo@.service`) for one instance: unit id
@@ -332,7 +350,10 @@ pub fn instantiate_template(
                     replaced = Some(format!("{key}=<redacted>"));
                 }
                 k if k.starts_with("Exec") || k == "Description" => {
-                    replaced = Some(crate::unitfiles::redact_exec(line));
+                    // Preview lines may exceed redact_exec's
+                    // 512 cap; truncating an ExecStart preview
+                    // silently hid its tail arguments.
+                    replaced = Some(crate::unitfiles::redact_exec_capped(line, 8192));
                 }
                 _ => {}
             }
@@ -1368,7 +1389,12 @@ pub fn journal_tail_plan(
             "refusing journal plan for {unit:?}: not a runnable .service unit"
         ));
     }
-    let lines = lines.clamp(1, 10_000);
+    if lines == 0 {
+        // Clamping 0 to 1 silently ran a different plan than
+        // the caller asked for.
+        return Err("journal plan lines must be at least 1".into());
+    }
+    let lines = lines.min(10_000);
     let mut args: Vec<String> = Vec::new();
     if scope == UnitScope::User {
         args.push("--user".into());
@@ -1389,13 +1415,32 @@ pub fn journal_tail_plan(
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct JournalEntry {
     pub epoch_us: Option<i64>,
     pub unit: String,
     /// Syslog priority 0 (emerg) .. 7 (debug); 6 when absent.
     pub priority: u8,
     pub message: String,
+}
+
+/// Debug redacts the message (hand-built entries bypass the
+/// parser's redaction) instead of printing it verbatim.
+impl std::fmt::Debug for JournalEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JournalEntry")
+            .field("epoch_us", &self.epoch_us)
+            .field("unit", &sanitize_text(&self.unit, 255))
+            .field("priority", &self.priority)
+            .field(
+                "message",
+                &sanitize_text(
+                    &crate::unitfiles::redact_exec_capped(&self.message, 2048),
+                    2048,
+                ),
+            )
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1765,7 +1810,10 @@ pub fn parse_journal_json_report(text: &str) -> JournalParseReport {
             // first deletes the format char in
             // `password\u{200b}hunter2`, joining key and secret
             // into one token the redactor then keeps whole.
-            message: sanitize_text(&redact_exec(&message), 2048),
+            // Redact over the full 2048 display range:
+            // redact_exec's 512 cap silently truncated every
+            // longer journal message.
+            message: sanitize_text(&crate::unitfiles::redact_exec_capped(&message, 2048), 2048),
         })
     }
 
@@ -2728,5 +2776,53 @@ mod services5_resume1_tests {
         .unwrap();
         assert!(!out.text.contains('\u{202e}'), "{}", out.text);
         assert!(out.text.contains("ExecStart=/bin/app one"), "{}", out.text);
+    }
+}
+
+#[cfg(test)]
+mod services_depth2_tests {
+    use super::*;
+
+    #[test]
+    fn journal_message_redacted_over_full_display_cap() {
+        // A credential past redact_exec's old 512 cap must be
+        // redacted, and the message must not silently truncate
+        // at 512 either.
+        let filler = "x".repeat(600);
+        let line = format!("{{\"MESSAGE\":\"{filler} password=hunter2 tail\",\"PRIORITY\":\"6\"}}");
+        let entries = parse_journal_json(&line);
+        assert_eq!(entries.len(), 1);
+        assert!(
+            !entries[0].message.contains("hunter2"),
+            "{}",
+            entries[0].message
+        );
+        assert!(
+            entries[0].message.contains("tail"),
+            "{}",
+            entries[0].message
+        );
+        assert!(entries[0].message.chars().count() > 512);
+        // Debug of a hand-built entry redacts too.
+        let entry = JournalEntry {
+            epoch_us: None,
+            unit: "app.service".into(),
+            priority: 6,
+            message: "token=hunter2".into(),
+        };
+        assert!(!format!("{entry:?}").contains("hunter2"), "{entry:?}");
+        let inst = InstantiatedUnit {
+            id: "app@one.service".into(),
+            text: "[Service]\nEnvironment=PASSWORD=hunter2\n".into(),
+            unexpanded: Vec::new(),
+        };
+        assert!(!format!("{inst:?}").contains("hunter2"), "{inst:?}");
+    }
+
+    #[test]
+    fn journal_plan_zero_lines_refused_not_clamped() {
+        assert!(journal_tail_plan("sshd.service", UnitScope::System, 0, false).is_err());
+        let plan = journal_tail_plan("sshd.service", UnitScope::System, 999_999, false).unwrap();
+        assert!(plan.args.contains(&"--lines=10000".to_string()));
     }
 }

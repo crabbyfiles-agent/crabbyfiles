@@ -134,6 +134,10 @@ fn header_h() -> f32 {
 /// An armed confirmation expires: a dialog left open must not
 /// execute minutes later against a state the user no longer sees.
 const CONFIRM_EXPIRY: Duration = Duration::from_secs(120);
+/// Minimum dwell between arming and confirming: the second
+/// click of a double-click (or a queued Enter) that armed the
+/// dialog must not also confirm it before it was ever seen.
+const CONFIRM_DWELL: Duration = Duration::from_millis(300);
 /// Smallest window in which the full confirmation (title,
 /// consequence, exact command, both buttons) is legible. Below
 /// this, confirming is refused rather than guessed at.
@@ -171,6 +175,15 @@ fn confirm_text_fits(pending: &PendingAction, w: f32, width: &dyn Fn(&str, f32) 
     if !w.is_finite() {
         return false;
     }
+    // Bounded measurement: hostile field lengths fail closed
+    // instead of being measured whole on every frame.
+    if pending.service_id.chars().count() > 512
+        || pending.command.chars().count() > 2048
+        || pending.consequence.chars().count() > 2048
+        || pending.undo_note.chars().count() > 1024
+    {
+        return false;
+    }
     let dw = dialog::CONFIRM_LG
         .width
         .min(w - space_token(dialog::EDGE_MARGIN));
@@ -204,7 +217,10 @@ fn confirm_text_fits(pending: &PendingAction, w: f32, width: &dyn Fn(&str, f32) 
     let space_w = width(" ", type_token(14.0));
     let mut lines = 1usize;
     let mut cur_w = 0.0f32;
-    for word in pending.consequence.split_whitespace() {
+    for (n_words, word) in pending.consequence.split_whitespace().enumerate() {
+        if n_words >= 512 {
+            return false;
+        }
         let word_w = width(word, type_token(14.0));
         if word_w > inner_w {
             return false;
@@ -227,6 +243,52 @@ fn confirm_text_fits(pending: &PendingAction, w: f32, width: &dyn Fn(&str, f32) 
     true
 }
 
+/// Whole-dialog gate: exact text *and* vertical geometry at
+/// the current density. Width-only fitting let scaled text /
+/// button heights overlap the administrator note or buttons
+/// while still confirmable (clipped confirmation).
+fn confirm_dialog_fits(
+    pending: &PendingAction,
+    w: f32,
+    h: f32,
+    width: &dyn Fn(&str, f32) -> f32,
+) -> bool {
+    if !dialog_fits(w, h) || !confirm_text_fits(pending, w, width) {
+        return false;
+    }
+    let scale = crabby_suite_ui::current_density().text();
+    if !scale.is_finite() || scale <= 0.0 || 19.0 * scale > 46.0 || 14.0 * scale > 23.0 {
+        return false;
+    }
+    let (panel, cancel, confirm) = dialog_layout(w, h);
+    // Worst case: 3 consequence lines, then command inset,
+    // undo and administrator lines, all above the buttons.
+    let content_bottom = panel.y()
+        + 82.0
+        + 3.0 * 20.0
+        + space_token(8.0)
+        + control_token(38.0)
+        + space_token(28.0)
+        + 20.0;
+    cancel.x() >= panel.x()
+        && confirm.right() <= panel.right()
+        && confirm.y() >= content_bottom + 4.0
+        && confirm.bottom() <= panel.bottom()
+        && cancel.bottom() <= panel.bottom()
+        && panel.bottom() <= h
+        && panel.x() >= 0.0
+}
+
+/// A pending action whose fields carry a credential-looking
+/// value can never be shown exactly (the dialog redacts), so
+/// it is cancel-only rather than confirmable blind.
+fn pending_has_secret(pending: &PendingAction) -> bool {
+    contains_secret(&pending.service_id)
+        || contains_secret(&pending.command)
+        || contains_secret(&pending.consequence)
+        || contains_secret(&pending.undo_note)
+}
+
 /// Env vars are parsed exactly once, strictly: present but empty,
 /// non-UTF-8, or invalid is a usage error, never silently ignored
 /// (a typo'd theme/locale/render path must not fall back quietly).
@@ -240,6 +302,9 @@ fn env_render_path(raw: Option<std::ffi::OsString>) -> Result<Option<String>, St
             if v.is_empty() {
                 return Err("CRABBY_SERVICES_RENDER is set but empty".into());
             }
+            if v.len() > 4096 || v.chars().any(|c| c.is_control() || is_format_char(c)) {
+                return Err("CRABBY_SERVICES_RENDER is too long or contains controls".into());
+            }
             Ok(Some(v))
         }
     }
@@ -252,9 +317,12 @@ fn env_theme(raw: Option<std::ffi::OsString>) -> Result<Option<ThemeChoice>, Str
             let v = v
                 .into_string()
                 .map_err(|_| "CRABBY_SERVICES_THEME is not valid UTF-8".to_string())?;
-            parse_theme(&v)
-                .map(Some)
-                .ok_or_else(|| format!("unknown CRABBY_SERVICES_THEME {v:?} (light|dark|glass)"))
+            parse_theme(&v).map(Some).ok_or_else(|| {
+                format!(
+                    "unknown CRABBY_SERVICES_THEME {:?} (light|dark|glass)",
+                    terminal_line(&v, 64)
+                )
+            })
         }
     }
 }
@@ -266,9 +334,12 @@ fn env_locale(raw: Option<std::ffi::OsString>) -> Result<Option<Locale>, String>
             let v = v
                 .into_string()
                 .map_err(|_| "CRABBY_SERVICES_LOCALE is not valid UTF-8".to_string())?;
-            parse_locale(&v)
-                .map(Some)
-                .ok_or_else(|| format!("unknown CRABBY_SERVICES_LOCALE {v:?} (en|fr|de|es)"))
+            parse_locale(&v).map(Some).ok_or_else(|| {
+                format!(
+                    "unknown CRABBY_SERVICES_LOCALE {:?} (en|fr|de|es)",
+                    terminal_line(&v, 64)
+                )
+            })
         }
     }
 }
@@ -280,9 +351,12 @@ fn env_accent(raw: Option<std::ffi::OsString>) -> Result<Option<AccentChoice>, S
             let v = v
                 .into_string()
                 .map_err(|_| "CRABBY_SERVICES_ACCENT is not valid UTF-8".to_string())?;
-            AccentChoice::from_name(&v)
-                .map(Some)
-                .ok_or_else(|| format!("unknown CRABBY_SERVICES_ACCENT {v:?} (coral|teal|navy)"))
+            AccentChoice::from_name(&v).map(Some).ok_or_else(|| {
+                format!(
+                    "unknown CRABBY_SERVICES_ACCENT {:?} (coral|teal|navy)",
+                    terminal_line(&v, 64)
+                )
+            })
         }
     }
 }
@@ -299,7 +373,8 @@ fn env_ui_state(raw: Option<std::ffi::OsString>) -> Result<Option<UiState>, Stri
                 "error" => Ok(Some(UiState::Error)),
                 "loading" => Ok(Some(UiState::Loading)),
                 _ => Err(format!(
-                    "unknown CRABBY_SERVICES_STATE {v:?} (empty|error|loading)"
+                    "unknown CRABBY_SERVICES_STATE {:?} (empty|error|loading)",
+                    terminal_line(&v, 64)
                 )),
             }
         }
@@ -307,7 +382,15 @@ fn env_ui_state(raw: Option<std::ffi::OsString>) -> Result<Option<UiState>, Stri
 }
 
 fn parse_render_size(s: &str) -> Option<(u32, u32)> {
+    // Canonical WxH only: no leading zeros, no padding, bounded
+    // length ("01000x0720" is a typo, not a size).
+    if s.len() > 9 {
+        return None;
+    }
     let (w, h) = s.split_once('x')?;
+    if (w.len() > 1 && w.starts_with('0')) || (h.len() > 1 && h.starts_with('0')) {
+        return None;
+    }
     if w.is_empty()
         || h.is_empty()
         || !w.bytes().all(|b| b.is_ascii_digit())
@@ -330,7 +413,10 @@ fn env_render_size(raw: Option<std::ffi::OsString>) -> Result<Option<(u32, u32)>
                 .into_string()
                 .map_err(|_| "CRABBY_SERVICES_RENDER_SIZE is not valid UTF-8".to_string())?;
             parse_render_size(&v).map(Some).ok_or_else(|| {
-                format!("invalid CRABBY_SERVICES_RENDER_SIZE {v:?} (WxH, 1000x720..3840x2160)")
+                format!(
+                    "invalid CRABBY_SERVICES_RENDER_SIZE {:?} (WxH, 1000x720..3840x2160)",
+                    terminal_line(&v, 64)
+                )
             })
         }
     }
@@ -472,7 +558,7 @@ fn validate_mode_args(args: &Args, env_render: bool) -> Result<(), String> {
             state.as_str(),
             "dependencies" | "no-matches" | "failed" | "offline"
         ) {
-            return Err(format!("unknown --state {state:?}"));
+            return Err(format!("unknown --state {:?}", terminal_line(state, 64)));
         }
         if !args.demo && !render {
             return Err(format!(
@@ -525,16 +611,466 @@ fn discovery_failure(source_note: &str) -> Option<&str> {
         .then_some(source_note)
 }
 
+/// Credential redaction for every display/status/dialog/terminal
+/// sink this binary owns. The library redacts some backend
+/// fields, but status text, errors, env/argv echoes, the search
+/// query, source notes and the confirmation dialog are built
+/// here, and a secret must be removed *before* any cap/fit
+/// truncation: capping first can leave the visible half of a
+/// value that straddles the cap. Covers `key=value`/`key: value`
+/// (quoted, escaped, percent-encoded and fullwidth keys,
+/// `--key value`), `Authorization: Basic/Bearer/Digest ...`,
+/// bare `Basic`/`Bearer` tokens, `bearer=...`, URL userinfo,
+/// PEM private-key blocks and common token shapes (JWT, AKIA,
+/// ghp_/github_pat_, sk-, xox*-). Over-redacting a prose word
+/// after a credential key is accepted; leaking is not.
+fn redact_secrets(text: &str) -> String {
+    redact_secrets_prefix(text, usize::MAX).0
+}
+
+/// Redact at most `max_chars` of input, reporting whether more
+/// input followed. Callers cap display well below `max_chars`,
+/// so a key/value straddling the display cap is already
+/// redacted, while a hostile megabyte string is never scanned
+/// (or allocated) whole on a frame path.
+fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
+    let mut chars: Vec<char> = Vec::new();
+    let mut more = false;
+    for c in text.chars() {
+        if chars.len() >= max_chars {
+            more = true;
+            break;
+        }
+        chars.push(c);
+    }
+    fn fold_char(c: char) -> Option<char> {
+        if is_format_char(c)
+            || matches!(c, '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}'
+                | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
+        {
+            None
+        } else if ('\u{ff21}'..='\u{ff3a}').contains(&c) {
+            Some(char::from_u32(c as u32 - 0xff21 + 0x61).unwrap_or(c))
+        } else if ('\u{ff41}'..='\u{ff5a}').contains(&c) {
+            Some(char::from_u32(c as u32 - 0xff41 + 0x61).unwrap_or(c))
+        } else if ('\u{ff10}'..='\u{ff19}').contains(&c) {
+            Some(char::from_u32(c as u32 - 0xff10 + 0x30).unwrap_or(c))
+        } else {
+            Some(match c {
+                '\u{ff1d}' => '=',
+                '\u{ff1a}' => ':',
+                '\u{ff0d}' => '-',
+                '\u{ff3f}' => '_',
+                'а' | 'А' | 'α' | 'Α' => 'a',
+                'с' | 'С' => 'c',
+                'е' | 'Е' | 'ε' | 'Ε' => 'e',
+                'і' | 'ι' | 'Ι' => 'i',
+                'о' | 'О' | 'ο' | 'Ο' => 'o',
+                'р' | 'Р' | 'ρ' | 'Ρ' => 'p',
+                'ѕ' => 's',
+                'х' | 'Х' | 'χ' | 'Χ' => 'x',
+                'у' => 'y',
+                c => c.to_ascii_lowercase(),
+            })
+        }
+    }
+    fn normalize_key(raw: &[char]) -> String {
+        // Percent-decode repeatedly (bounded) so double-encoded
+        // keys judge as a downstream decoder would see them.
+        let mut cur: String = raw.iter().collect();
+        for _ in 0..3 {
+            if !cur.contains('%') {
+                break;
+            }
+            let b = cur.as_bytes();
+            let mut out = String::with_capacity(cur.len());
+            let mut i = 0usize;
+            let mut changed = false;
+            while i < b.len() {
+                if b[i] == b'%' && i + 2 < b.len() {
+                    let hex = |x: u8| (x as char).to_digit(16);
+                    if let (Some(hi), Some(lo)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                        let byte = (hi * 16 + lo) as u8;
+                        if byte.is_ascii() {
+                            out.push(if byte.is_ascii_control() {
+                                '-'
+                            } else {
+                                (byte as char).to_ascii_lowercase()
+                            });
+                            i += 3;
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                let c = cur[i..].chars().next().unwrap_or('\u{fffd}');
+                out.push(c);
+                i += c.len_utf8();
+            }
+            if !changed {
+                break;
+            }
+            cur = out;
+        }
+        cur.chars()
+            .filter_map(fold_char)
+            .filter(|c| {
+                !matches!(
+                    c,
+                    '-' | '_' | '.' | '\\' | '"' | '\'' | '{' | '}' | '[' | ']'
+                )
+            })
+            .collect()
+    }
+    fn is_sensitive_key(norm: &str) -> bool {
+        const CONTAINS: &[&str] = &[
+            "password",
+            "passwd",
+            "passphrase",
+            "secret",
+            "token",
+            "apikey",
+            "credential",
+            "privatekey",
+            "accesskey",
+            "authkey",
+            "authorization",
+            "cookie",
+            "sessionkey",
+            "encryptionkey",
+            "signingkey",
+            "sharedkey",
+        ];
+        const EXACT: &[&str] = &[
+            "pwd", "pass", "auth", "bearer", "basic", "digest", "session", "otp", "response",
+            "nonce", "cnonce", "keyfile", "username",
+        ];
+        CONTAINS.iter().any(|k| norm.contains(k)) || EXACT.contains(&norm)
+    }
+    let starts_with = |i: usize, pat: &str| -> bool {
+        pat.chars()
+            .enumerate()
+            .all(|(j, c)| chars.get(i + j).is_some_and(|x| fold_char(*x) == Some(c)))
+    };
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        // PEM private-key block: redact through the END line.
+        if starts_with(i, "-----begin")
+            && (i..(i + 48).min(chars.len())).any(|j| starts_with(j, "private key-----"))
+        {
+            // Key material follows; in display text nothing
+            // after the header is safe to show.
+            out.push_str("[redacted]");
+            break;
+        }
+        // URL userinfo: scheme://user:password@host
+        if chars[i] == ':' && chars.get(i + 1) == Some(&'/') && chars.get(i + 2) == Some(&'/') {
+            let mut at = None;
+            let mut colon = None;
+            let mut j = i + 3;
+            while j < chars.len() && j < i + 1024 {
+                match chars[j] {
+                    '@' => {
+                        at = Some(j);
+                        break;
+                    }
+                    ':' if colon.is_none() => colon = Some(j),
+                    c if c.is_whitespace() || matches!(c, '/' | '?' | '#') => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if let (Some(at), Some(colon)) = (at, colon) {
+                if colon > i + 3 && colon < at {
+                    out.extend(&chars[i..=colon]);
+                    out.push_str("[redacted]");
+                    i = at;
+                    continue;
+                }
+            }
+        }
+        // Standalone token shapes at a word boundary.
+        let boundary = i == 0 || !chars[i - 1].is_alphanumeric();
+        if boundary {
+            let token_shape = [
+                "akia",
+                "asia",
+                "ghp_",
+                "gho_",
+                "ghu_",
+                "ghs_",
+                "ghr_",
+                "github_pat_",
+                "sk-",
+                "xoxb-",
+                "xoxp-",
+                "xoxa-",
+                "xoxr-",
+                "xoxs-",
+            ]
+            .iter()
+            .any(|p| starts_with(i, p))
+                || (starts_with(i, "eyj")
+                    && (i..(i + 512).min(chars.len()))
+                        .filter(|&j| chars[j] == '.')
+                        .count()
+                        >= 2);
+            if token_shape {
+                let mut j = i;
+                while j < chars.len()
+                    && (chars[j].is_alphanumeric()
+                        || matches!(chars[j], '_' | '-' | '.' | '~' | '+' | '/' | '='))
+                {
+                    j += 1;
+                }
+                if j - i >= 12 {
+                    out.push_str("[redacted]");
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        // Key token: optional escaped/quoted key, then key chars.
+        let key_start = i;
+        let mut j = i;
+        let mut quote: Option<char> = None;
+        if chars[j] == '\\' && matches!(chars.get(j + 1), Some('"' | '\'')) {
+            quote = chars.get(j + 1).copied();
+            j += 2;
+        } else if matches!(chars[j], '"' | '\'') {
+            quote = Some(chars[j]);
+            j += 1;
+        }
+        let body_start = j;
+        while j < chars.len() {
+            let c = chars[j];
+            // An encoded separator ends the key: password%3Dv
+            if c == '%'
+                && matches!(chars.get(j + 1), Some('3'))
+                && matches!(chars.get(j + 2), Some('d' | 'D' | 'a' | 'A'))
+            {
+                break;
+            }
+            if c.is_alphanumeric()
+                || matches!(c, '_' | '-' | '.' | '%' | '\\')
+                || is_format_char(c)
+                || matches!(c, '\u{0300}'..='\u{036f}')
+            {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if j == body_start {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let mut key_end = j;
+        if let Some(q) = quote {
+            if chars.get(j) == Some(&q) {
+                key_end = j + 1;
+            } else if chars.get(j) == Some(&'\\') && chars.get(j + 1) == Some(&q) {
+                key_end = j + 2;
+            } else {
+                // Unterminated quote: not a key occurrence.
+                out.extend(&chars[key_start..key_end]);
+                i = key_end;
+                continue;
+            }
+        }
+        let norm = normalize_key(&chars[body_start..j]);
+        let dashed = chars[body_start..j]
+            .iter()
+            .take(2)
+            .filter(|c| **c == '-')
+            .count()
+            == 2;
+        // Separator lookahead.
+        let mut k = key_end;
+        if chars.get(k) == Some(&']') {
+            k += 1;
+        }
+        let mut m = k;
+        while matches!(chars.get(m), Some(' ' | '\t')) {
+            m += 1;
+        }
+        let (sep_end, sep_is_space) =
+            if matches!(chars.get(m), Some('=' | ':' | '\u{ff1d}' | '\u{ff1a}')) {
+                (m + 1, false)
+            } else if chars.get(m) == Some(&'%')
+                && chars.get(m + 1) == Some(&'3')
+                && matches!(chars.get(m + 2), Some('d' | 'D' | 'a' | 'A'))
+            {
+                (m + 3, false)
+            } else if m > k {
+                (m, true)
+            } else {
+                (k, false)
+            };
+        let has_sep = sep_end > k;
+        let auth_scheme = matches!(norm.as_str(), "basic" | "bearer" | "digest");
+        let sensitive = is_sensitive_key(&norm) || (norm == "key" && (dashed || quote.is_some()));
+        if !has_sep
+            || (!auth_scheme && !sensitive)
+            || (sep_is_space
+                && !dashed
+                && quote.is_none()
+                && !auth_scheme
+                && !matches!(
+                    norm.as_str(),
+                    "password" | "passwd" | "token" | "secret" | "authorization" | "cookie"
+                ))
+        {
+            out.extend(&chars[key_start..key_end]);
+            i = key_end;
+            continue;
+        }
+        // Copy key + separator + following blanks.
+        let mut v = sep_end;
+        while matches!(chars.get(v), Some(' ' | '\t')) {
+            v += 1;
+        }
+        out.extend(&chars[key_start..v]);
+        i = v;
+        if norm == "digest" {
+            // Parameters are redacted individually by the main
+            // loop (username/response/nonce/... are sensitive).
+            continue;
+        }
+        if norm == "authorization"
+            && ["basic", "bearer", "digest"]
+                .iter()
+                .any(|p| starts_with(i, p))
+        {
+            continue;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        // Quoted value (possibly escaped quotes).
+        let (vquote, vq_len) = if chars[i] == '\\' && matches!(chars.get(i + 1), Some('"' | '\'')) {
+            (chars.get(i + 1).copied(), 2usize)
+        } else if matches!(chars[i], '"' | '\'') {
+            (Some(chars[i]), 1usize)
+        } else {
+            (None, 0usize)
+        };
+        if let Some(q) = vquote {
+            out.extend(&chars[i..i + vq_len]);
+            i += vq_len;
+            let val_start = i;
+            while i < chars.len() {
+                if chars[i] == '\\' && chars.get(i + 1) == Some(&q) && vq_len == 2 {
+                    // Escaped-quote delimiter closes the value.
+                    break;
+                } else if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                } else if chars[i] == q {
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            if i > val_start {
+                out.push_str("[redacted]");
+            }
+            continue;
+        }
+        if norm.contains("cookie") {
+            // Cookie values run to end of line / closing quote.
+            let val_start = i;
+            while i < chars.len() && chars[i] != '\n' && chars[i] != '"' {
+                i += 1;
+            }
+            if i > val_start {
+                out.push_str("[redacted]");
+            }
+            continue;
+        }
+        // Bare value: to whitespace / delimiters, honouring
+        // backslash escapes (escaped spaces stay in the value).
+        let val_start = i;
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '\\' && i + 1 < chars.len() {
+                i += 2;
+            } else if c.is_whitespace()
+                || matches!(
+                    c,
+                    ',' | ';' | '&' | ']' | '}' | ')' | '"' | '\'' | '<' | '>'
+                )
+            {
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        if i > val_start {
+            // A lone short prose word after Basic/Bearer is not
+            // a credential ("bearer of news"); real tokens are
+            // longer or carry digits/punctuation.
+            let val: String = chars[val_start..i].iter().collect();
+            if auth_scheme
+                && sep_is_space
+                && val.len() < 8
+                && val.chars().all(|c| c.is_alphabetic())
+            {
+                out.push_str(&val);
+            } else {
+                out.push_str("[redacted]");
+            }
+        }
+    }
+    (out, more)
+}
+
+fn contains_secret(text: &str) -> bool {
+    let prefix: String = text.chars().take(8192).collect();
+    redact_secrets(&prefix) != prefix
+}
+
+/// Stored display text (status, source note, detail error):
+/// redacted and capped at assignment, so no secret sits in
+/// app state waiting for a later sink, and controls cannot
+/// spoof a second line.
+fn clean_stored(text: &str, cap: usize) -> String {
+    let (redacted, more) = redact_secrets_prefix(text, cap.saturating_add(512));
+    let mut out = String::new();
+    let mut truncated = more;
+    let mut n = 0usize;
+    for c in redacted.chars() {
+        if n >= cap {
+            truncated = true;
+            break;
+        }
+        n += 1;
+        out.push(if c.is_control() || is_format_char(c) {
+            ' '
+        } else {
+            c
+        });
+    }
+    if truncated && cap > 0 {
+        out.push('\u{2026}');
+    }
+    out
+}
+
 /// Plain-text output (--once/--detail/stderr notes) carries
 /// backend-supplied strings: a description or error containing
 /// ESC/newline/bidi controls could spoof rows or drive the
 /// terminal. Replace controls/format chars, cap by chars with
 /// an honest ellipsis marker.
 fn terminal_line(s: &str, cap: usize) -> String {
+    // Redact before capping: a value straddling the cap must
+    // not leave its visible half behind.
+    let (redacted, more) = redact_secrets_prefix(s, cap.saturating_add(512));
     let mut out = String::new();
     let mut n = 0usize;
-    let mut truncated = false;
-    for c in s.chars() {
+    let mut truncated = more;
+    for c in redacted.chars() {
         if n >= cap {
             truncated = true;
             break;
@@ -592,9 +1128,10 @@ fn wheel_scroll(scroll: usize, delta_y: f32, n: usize, page: usize) -> usize {
     if !delta_y.is_finite() {
         return clamped_scroll(scroll, n, page);
     }
-    let max_scroll = n.saturating_sub(page.max(1)) as i64;
+    let max_scroll = n.saturating_sub(page.max(1)).min(i64::MAX as usize) as i64;
     let step = (delta_y * 3.0).round().clamp(-1e9, 1e9) as i64;
-    (clamped_scroll(scroll, n, page) as i64 + step).clamp(0, max_scroll) as usize
+    let base = clamped_scroll(scroll, n, page).min(i64::MAX as usize) as i64;
+    base.saturating_add(step).clamp(0, max_scroll) as usize
 }
 
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
@@ -619,6 +1156,11 @@ impl Text {
         self.font.is_some()
     }
     fn width(&self, s: &str, size: f32) -> f32 {
+        if s.len() > 65_536 {
+            // Fail closed: measuring a hostile string whole is
+            // unbounded work; every real label is far shorter.
+            return f32::INFINITY;
+        }
         let size = size * crabby_suite_ui::current_density().text();
         self.font
             .as_ref()
@@ -635,9 +1177,13 @@ impl Text {
         let k = if k.is_finite() && k > 0.0 { k } else { 1.0 };
         let ds = size * k;
         let mut pen = x;
+        // Last-resort sink guard: even an un-fitted caller
+        // cannot paint a credential. fit()/wrap() already
+        // redact; this is idempotent on their output.
+        let (redacted, _) = redact_secrets_prefix(s, 4096);
         // Bounded glyph work per call: callers fit() first, but
         // a hostile un-fitted string must not rasterize forever.
-        for ch in s.chars().take(4096) {
+        for ch in redacted.chars().take(4096) {
             let key = (ch, (ds * 16.0).round() as u32);
             let mut cache = self.cache.borrow_mut();
             if cache.len() > 4096 {
@@ -689,13 +1235,18 @@ impl Text {
         if !max.is_finite() || max <= 0.0 || !size.is_finite() || size <= 0.0 {
             return String::new();
         }
+        // Redact before any truncation (a secret straddling
+        // the fit cap must not leave a visible half), bounded
+        // so a hostile string is never scanned whole per frame.
+        let (redacted, more) = redact_secrets_prefix(s, 8192);
+        let s = redacted.as_str();
         // Linear, bounded scan: re-measuring the growing prefix per
         // char is quadratic on long dependency lists/descriptions.
         let ellipsis_w = self.width("\u{2026}", size);
         let mut out = String::new();
         let mut widths: Vec<f32> = Vec::new();
         let mut w = 0.0f32;
-        let mut truncated = false;
+        let mut truncated = more;
         for ch in s.chars().take(4096) {
             let mut buf = [0u8; 4];
             let cw = self.width(ch.encode_utf8(&mut buf), size);
@@ -733,13 +1284,25 @@ impl Text {
         if max_lines == 0 || !max.is_finite() || max <= 0.0 || !size.is_finite() || size <= 0.0 {
             return Vec::new();
         }
+        let (redacted, more) = redact_secrets_prefix(s, 8192);
+        let s = redacted.as_str();
         let mut lines: Vec<String> = Vec::new();
         let mut cur = String::new();
         let mut cur_w = 0.0f32;
         let space_w = self.width(" ", size);
-        let mut truncated = false;
+        let mut truncated = more;
         let mut words = s.split_whitespace();
-        for word in words.by_ref().take(1024) {
+        for raw_word in words.by_ref().take(1024) {
+            // Cap a single hostile word before measuring or
+            // copying it whole; fit() marks the truncation.
+            let word_owned;
+            let word = if raw_word.chars().count() > 512 {
+                truncated = true;
+                word_owned = raw_word.chars().take(512).collect::<String>();
+                word_owned.as_str()
+            } else {
+                raw_word
+            };
             let word_w = self.width(word, size);
             let trial_w = if cur.is_empty() {
                 word_w
@@ -837,6 +1400,15 @@ struct App {
     gate: ConfirmationGate,
     /// When the pending confirmation was armed (expiry).
     pending_since: Option<Instant>,
+    /// Generation + identity the pending action was armed
+    /// against: a refresh/selection change since arming must
+    /// not let the dialog act on a different incarnation.
+    pending_generation: u64,
+    pending_key: Option<String>,
+    /// Space held / armed-while-held, mirroring Enter: a held
+    /// Space's auto-repeat must not re-request after cancel.
+    space_down: bool,
+    space_suppressed: bool,
     /// Enter is currently held down (key-repeat suppression).
     enter_down: bool,
     /// Armed while Enter was held: Enter repeats must not confirm
@@ -902,6 +1474,10 @@ impl App {
             status_is_error: false,
             gate: ConfirmationGate::new(),
             pending_since: None,
+            pending_generation: 0,
+            pending_key: None,
+            space_down: false,
+            space_suppressed: false,
             enter_down: false,
             enter_suppressed: false,
             demo,
@@ -925,7 +1501,10 @@ impl App {
     }
 
     fn set_status(&mut self, msg: String, is_error: bool) {
-        self.status = msg;
+        // Redacted + capped at rest: errors embed backend
+        // strings (exec lines, paths) that may carry secrets,
+        // and the status outlives the frame that produced it.
+        self.status = clean_stored(&msg, 512);
         self.status_is_error = is_error;
     }
 
@@ -955,7 +1534,7 @@ impl App {
         let d = discover();
         self.services = d.services;
         self.backend = d.backend;
-        self.source_note = d.source_note;
+        self.source_note = clean_stored(&d.source_note, 512);
         if let Some(key) = &self.selected {
             if !self.services.iter().any(|s| &s.identity_key() == key) {
                 self.selected = None;
@@ -980,7 +1559,7 @@ impl App {
                 }
                 Err(e) => {
                     self.detail = None;
-                    self.detail_error = Some(e);
+                    self.detail_error = Some(clean_stored(&e, 512));
                 }
             }
         }
@@ -1008,6 +1587,10 @@ impl App {
     fn sync_pending_tracking(&mut self) {
         if self.gate.pending().is_none() {
             self.pending_since = None;
+            self.pending_key = None;
+            if !self.space_down {
+                self.space_suppressed = false;
+            }
             // Keep suppression until Enter is released: clearing
             // it on confirm let a held Enter's auto-repeat
             // immediately re-arm the same action.
@@ -1053,7 +1636,13 @@ impl App {
         match save_prefs(&Prefs {
             theme: self.theme_choice,
             filter: self.filter,
-            query: self.query.clone(),
+            // A credential-looking search string is not written
+            // to prefs at rest; the live query still matches.
+            query: if contains_secret(&self.query) {
+                String::new()
+            } else {
+                self.query.clone()
+            },
             selected: encode_selected_for_prefs(self.selected.as_deref()),
             locale: self.saved_locale,
         }) {
@@ -1186,7 +1775,7 @@ impl App {
             {
                 Some(Ok(d)) => Some(d),
                 Some(Err(e)) => {
-                    self.detail_error = Some(e);
+                    self.detail_error = Some(clean_stored(&e, 512));
                     None
                 }
                 None => None,
@@ -1259,9 +1848,13 @@ impl App {
         match self.gate.request(&svc, action) {
             Ok(_) => {
                 self.pending_since = Some(Instant::now());
-                // Armed by (or during) a held Enter: its auto-repeat
-                // must not confirm. Release + fresh press required.
+                self.pending_generation = self.generation;
+                self.pending_key = self.selected.clone();
+                // Armed by (or during) a held Enter/Space: its
+                // auto-repeat must not confirm or re-request.
+                // Release + fresh press required.
                 self.enter_suppressed = self.enter_down;
+                self.space_suppressed = self.space_down;
                 self.set_status(String::new(), false);
             }
             Err(e) => self.set_status(e, true),
@@ -1270,6 +1863,43 @@ impl App {
 
     fn confirm(&mut self, text: &Text, w: f32, h: f32) {
         if self.expire_pending(Instant::now()) || self.gate.pending().is_none() {
+            return;
+        }
+        if self
+            .pending_since
+            .is_some_and(|t| t.elapsed() < CONFIRM_DWELL)
+        {
+            self.set_status(
+                "Confirmation just opened; review it, then confirm again".into(),
+                true,
+            );
+            return;
+        }
+        let bound = self.pending_generation == self.generation
+            && self.pending_key.is_some()
+            && self.pending_key == self.selected
+            && self
+                .gate
+                .pending()
+                .zip(self.selected_service())
+                .is_some_and(|(p, svc)| p.service_id == svc.id);
+        if !bound {
+            self.gate.cancel();
+            self.sync_pending_tracking();
+            self.set_status(
+                "Service changed since the confirmation was opened; nothing was executed".into(),
+                true,
+            );
+            return;
+        }
+        if self.gate.pending().is_some_and(pending_has_secret) {
+            // Cancel-only: the exact command cannot be shown
+            // without exposing the credential it contains.
+            self.set_status(
+                "Confirmation contains a credential-looking value that cannot be shown exactly; nothing was executed \u{2014} press Escape to cancel"
+                    .into(),
+                true,
+            );
             return;
         }
         if !text.available() {
@@ -1297,7 +1927,7 @@ impl App {
         let exact = self
             .gate
             .pending()
-            .is_some_and(|p| confirm_text_fits(p, w, &|s, size| text.width(s, size)));
+            .is_some_and(|p| confirm_dialog_fits(p, w, h, &|s, size| text.width(s, size)));
         if !exact {
             self.set_status(
                 "Confirmation text is too long to show exactly; \
@@ -1478,7 +2108,7 @@ fn dialog_layout(w: f32, h: f32) -> (Rect, Rect, Rect) {
     let panel = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
     let confirm = Rect::new(
         panel.right() - space_token(24.0) - 150.0,
-        panel.bottom() - space_token(24.0) - 42.0,
+        panel.bottom() - space_token(24.0) - control_token(42.0),
         150.0,
         control_token(42.0),
     );
@@ -1535,14 +2165,33 @@ fn hover_damage_rects(w: f32, h: f32, dialog_open: bool) -> Vec<Rect> {
     rects
 }
 
+/// Clamp a damage rect to the window before i32 conversion:
+/// layout rects extend past tiny/NaN windows and must not
+/// become huge or negative damage.
+fn damage_rect_clamped(r: Rect, w: f32, h: f32) -> Option<DamageRect> {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let x0 = r.x().floor().clamp(0.0, w);
+    let y0 = r.y().floor().clamp(0.0, h);
+    let x1 = r.right().ceil().clamp(0.0, w);
+    let y1 = r.bottom().ceil().clamp(0.0, h);
+    if !(x1 > x0 && y1 > y0) {
+        return None;
+    }
+    Some(DamageRect::new(
+        x0 as i32,
+        y0 as i32,
+        (x1 - x0) as i32,
+        (y1 - y0) as i32,
+    ))
+}
+
 fn add_hover_damage(damage: &mut DamageSet, w: f32, h: f32, dialog_open: bool) {
     for r in hover_damage_rects(w, h, dialog_open) {
-        damage.add_rect(DamageRect::new(
-            r.x().floor() as i32,
-            r.y().floor() as i32,
-            r.width().ceil().max(0.0) as i32,
-            r.height().ceil().max(0.0) as i32,
-        ));
+        if let Some(d) = damage_rect_clamped(r, w, h) {
+            damage.add_rect(d);
+        }
     }
 }
 
@@ -1978,14 +2627,18 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 
 /// Empty/error/loading overlay card (render-only forced;
 /// error Refresh is the real refresh click target in pill).
-fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
-    let pal = app_palette(app.theme.kind);
-    let card = Rect::new(
+fn state_card_rect(l: &Layout) -> Rect {
+    Rect::new(
         l.content.center().x - panel_size::STATE_W / 2.0,
         300.0,
         panel_size::STATE_W,
         panel_size::STATE_H,
-    );
+    )
+}
+
+fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let pal = app_palette(app.theme.kind);
+    let card = state_card_rect(l);
     p.rounded_rect(card, radius_token(18.0), pal.content.with_alpha(255));
     p.border(card, radius_token(18.0), stroke::HAIRLINE, pal.line);
     suite::crab_mark(
@@ -2182,13 +2835,20 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
 
     if vis.is_empty() {
         let msg = if app.services.is_empty() {
-            text.fit(
-                &app.source_note,
-                type_token(14.0),
-                l.table.width() - space_token(48.0),
-            )
-        } else {
+            // Distinguish failed discovery from an authoritative
+            // empty list; never render a blank explanation.
+            let raw = if let Some(note) = discovery_failure(&app.source_note) {
+                format!("Discovery failed or degraded: {note}")
+            } else if app.source_note.trim().is_empty() {
+                "No services discovered.".to_string()
+            } else {
+                app.source_note.clone()
+            };
+            text.fit(&raw, type_token(14.0), l.table.width() - space_token(48.0))
+        } else if !app.query.is_empty() {
             "No services match your search and filter.".to_string()
+        } else {
+            "No services in this filter.".to_string()
         };
         text.draw_center(
             p,
@@ -2339,6 +2999,21 @@ fn state_guidance(state: ServiceState) -> &'static str {
     }
 }
 
+/// Dependency list for display: capped before joining, so a
+/// hostile unit with 100k deps is not joined whole per frame;
+/// the remainder is named, not silently dropped.
+fn join_display_capped(v: &[String], cap: usize) -> String {
+    if v.is_empty() {
+        return "\u{2014}".to_string();
+    }
+    let shown: Vec<&str> = v.iter().take(cap).map(|s| s.as_str()).collect();
+    if v.len() > cap {
+        format!("{} \u{2026} (+{} more)", shown.join(", "), v.len() - cap)
+    } else {
+        shown.join(", ")
+    }
+}
+
 fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
     panel(app, p, l.detail, t.radius_lg);
@@ -2456,13 +3131,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         if !d.fragment_path.is_empty() {
             fields.push(("Unit file", d.fragment_path.clone()));
         }
-        let dep = |v: &[String]| {
-            if v.is_empty() {
-                "—".to_string()
-            } else {
-                v.join(", ")
-            }
-        };
+        let dep = |v: &[String]| join_display_capped(v, 64);
         let mut at = 4.min(fields.len());
         for (label, v) in [
             ("Requires", &d.requires),
@@ -2496,6 +3165,11 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         y += 18.0;
     }
 
+    // A detail error with no room to render is hidden content
+    // too; count it in the note below instead of dropping it.
+    if app.detail_error.is_some() && y >= btn_top - 30.0 {
+        hidden_fields += 1;
+    }
     if hidden_fields > 0 {
         // Fields that do not fit are named as hidden, not
         // silently dropped (deps/exec were unreachable at
@@ -2657,12 +3331,15 @@ fn draw_confirm_dialog(
         stroke::HAIRLINE,
         t.border.with_alpha(255),
     );
-    let fits = dialog_fits(w, h) && confirm_text_fits(pending, w, &|s, size| text.width(s, size));
+    let secret = pending_has_secret(pending);
+    let fits = !secret && confirm_dialog_fits(pending, w, h, &|s, size| text.width(s, size));
     if !fits {
         text.draw_center(
             p,
             &text.fit(
-                if dialog_fits(w, h) {
+                if secret {
+                    "Confirmation contains a credential that cannot be shown exactly: press Escape to cancel"
+                } else if dialog_fits(w, h) {
                     "Confirmation text too long to show exactly: press Escape to cancel"
                 } else {
                     "Window too small: enlarge to confirm, or press Escape to cancel"
@@ -2817,23 +3494,50 @@ fn draw_confirm_dialog(
 }
 
 // ---------- input ----------
-fn click(app: &mut App, text: &Text, x: f32, y: f32, w: f32, h: f32) {
-    let pt = Point::new(x, y);
-    // A click that lands after expiry was aimed at the dialog:
-    // consume it instead of falling through to the UI beneath.
-    if app.expire_pending(Instant::now()) {
-        return;
+/// A press target, captured on MouseDown and re-derived on
+/// MouseUp: activation requires press *and* release on the
+/// same target, so dragging off a button (or a dialog opening
+/// under the pointer between press and release) never fires.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum ClickTarget {
+    DialogConfirm,
+    DialogCancel,
+    Action(usize),
+    Accent,
+    Theme(usize),
+    Refresh,
+    Nav(usize),
+    Row(String),
+}
+
+fn release_activates(pressed: Option<&ClickTarget>, released: Option<&ClickTarget>) -> bool {
+    pressed.is_some() && pressed == released
+}
+
+/// Exact hit test mirroring draw order (topmost first) and
+/// drawn rects: row gaps, the scrollbar strip and table
+/// margins are not row hits.
+fn target_at(app: &App, x: f32, y: f32, w: f32, h: f32) -> Option<ClickTarget> {
+    if !x.is_finite() || !y.is_finite() {
+        return None;
     }
+    let pt = Point::new(x, y);
     if app.gate.pending().is_some() {
         let (_, cancel, confirm) = dialog_layout(w, h);
         if confirm.contains(pt) {
-            app.confirm(text, w, h);
-        } else if cancel.contains(pt) {
-            app.cancel_pending();
+            return Some(ClickTarget::DialogConfirm);
         }
-        return;
+        if cancel.contains(pt) {
+            return Some(ClickTarget::DialogCancel);
+        }
+        return None;
     }
     let l = layout_content(w, h);
+    // Forced-state overlay card is drawn over the content;
+    // clicks must not fall through it to controls beneath.
+    if app.ui_state != UiState::Normal && state_card_rect(&l).contains(pt) {
+        return None;
+    }
     // Action buttons are drawn last (topmost): in a small
     // window they overlap the chips/search area, and the
     // visible button must be the one that receives the click.
@@ -2841,25 +3545,69 @@ fn click(app: &mut App, text: &Text, x: f32, y: f32, w: f32, h: f32) {
     // this area is empty detail pane and must not be an
     // invisible click target.
     if app.selected_service().is_some() {
-        for (i, action) in Action::ALL.iter().enumerate() {
+        for i in 0..Action::ALL.len() {
             if l.action_btns[i].contains(pt) {
-                app.request(*action);
-                return;
+                return Some(ClickTarget::Action(i));
             }
         }
     }
     if l.accent_btn.contains(pt) {
-        app.accent = app.accent.next();
-        app.theme = services_theme(app.theme.kind, app.accent);
-        app.set_status(format!("Accent: {}", app.accent.name()), false);
-        return;
+        return Some(ClickTarget::Accent);
     }
-    for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
-        .iter()
-        .enumerate()
-    {
+    for i in 0..3 {
         if l.theme_btns[i].contains(pt) {
-            app.theme = services_theme(*kind, app.accent);
+            return Some(ClickTarget::Theme(i));
+        }
+    }
+    if l.refresh_btn.contains(pt) {
+        return Some(ClickTarget::Refresh);
+    }
+    for i in 0..StateFilter::ALL.len() {
+        if l.nav[i].contains(pt) {
+            return Some(ClickTarget::Nav(i));
+        }
+    }
+    if l.table.contains(pt) {
+        let page = page_size(&l);
+        let vis = app.visible();
+        // Same clamped start draw_table used, so the clicked
+        // row is the row drawn under the pointer.
+        let start = clamped_scroll(app.scroll, vis.len(), page);
+        let rows_y = l.table.y() + header_h();
+        for i in 0..page {
+            let r = Rect::new(
+                l.table.x() + 6.0,
+                rows_y + 4.0 + i as f32 * row_h(),
+                l.table.width() - space_token(12.0),
+                row_h() - 2.0,
+            );
+            if r.contains(pt) {
+                return vis
+                    .get(start + i)
+                    .map(|svc| ClickTarget::Row(svc.identity_key()));
+            }
+        }
+    }
+    None
+}
+
+fn activate(app: &mut App, text: &Text, target: ClickTarget, w: f32, h: f32) {
+    match target {
+        ClickTarget::DialogConfirm => app.confirm(text, w, h),
+        ClickTarget::DialogCancel => app.cancel_pending(),
+        ClickTarget::Action(i) => {
+            if let Some(action) = Action::ALL.get(i) {
+                app.request(*action);
+            }
+        }
+        ClickTarget::Accent => {
+            app.accent = app.accent.next();
+            app.theme = services_theme(app.theme.kind, app.accent);
+            app.set_status(format!("Accent: {}", app.accent.name()), false);
+        }
+        ClickTarget::Theme(i) => {
+            let kind = [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i];
+            app.theme = services_theme(kind, app.accent);
             // An explicit click is the one theme change that
             // persists (CLI/env themes do not).
             app.theme_choice = Some(match kind {
@@ -2868,44 +3616,59 @@ fn click(app: &mut App, text: &Text, x: f32, y: f32, w: f32, h: f32) {
                 ThemeKind::Glass => ThemeChoice::Glass,
             });
             app.persist();
-            return;
+        }
+        ClickTarget::Refresh => {
+            app.refresh();
+            let degraded = !app.demo && discovery_failure(&app.source_note).is_some();
+            let msg = app.refresh_status();
+            app.set_status(msg, degraded);
+        }
+        ClickTarget::Nav(i) => {
+            if let Some(filter) = StateFilter::ALL.get(i) {
+                app.filter = *filter;
+                app.scroll = 0;
+                app.persist();
+            }
+        }
+        ClickTarget::Row(key) => {
+            // The row must still exist at release time.
+            if app.services.iter().any(|svc| svc.identity_key() == key) {
+                app.select(&key);
+            }
         }
     }
-    if l.refresh_btn.contains(pt) {
-        app.refresh();
-        let degraded = !app.demo && discovery_failure(&app.source_note).is_some();
-        let msg = app.refresh_status();
-        app.set_status(msg, degraded);
+}
+
+/// Press+release at one point (synthetic click for tests;
+/// the live loop records press and release separately).
+#[cfg(test)]
+fn click(app: &mut App, text: &Text, x: f32, y: f32, w: f32, h: f32) {
+    // A click that lands after expiry was aimed at the dialog:
+    // consume it instead of falling through to the UI beneath.
+    if app.expire_pending(Instant::now()) {
         return;
     }
-    for (i, filter) in StateFilter::ALL.iter().enumerate() {
-        if l.nav[i].contains(pt) {
-            app.filter = *filter;
-            app.scroll = 0;
-            app.persist();
-            return;
-        }
+    if let Some(target) = target_at(app, x, y, w, h) {
+        activate(app, text, target, w, h);
     }
-    if l.table.contains(pt) && y > l.table.y() + header_h() {
-        let page = page_size(&l);
-        let vis = app.visible();
-        // Same clamped start draw_table used, so the clicked
-        // row is the row drawn under the pointer.
-        let start = clamped_scroll(app.scroll, vis.len(), page);
-        let row = ((y - l.table.y() - header_h() - 4.0) / row_h())
-            .floor()
-            .max(0.0);
-        if !row.is_finite() || row >= page as f32 {
-            // Blank strip below the last drawn row must not
-            // select the first (invisible) row of next page.
-            return;
-        }
-        let idx = start + row as usize;
-        if let Some(svc) = vis.get(idx) {
-            let key = svc.identity_key();
-            app.select(&key);
-        }
+}
+
+/// Chord guard: plain keys only for navigation/activation.
+/// Ctrl/Cmd/Alt+Enter must not confirm, Alt+Escape must not
+/// cancel, Cmd+Backspace must not edit the search, etc.
+/// Shift+Tab (reverse focus) and Ctrl/Cmd+R (refresh, no
+/// Alt/Shift) are the only modified keys honoured.
+fn chord_allows(key: Key, modifiers: platform::Modifiers) -> bool {
+    let plain = !modifiers.ctrl && !modifiers.alt && !modifiers.meta;
+    match key {
+        Key::Tab => plain,
+        Key::Char('r') => modifiers.primary() && !modifiers.alt && !modifiers.shift,
+        _ => plain && !modifiers.shift,
     }
+}
+
+fn mouse_modifiers_clean(modifiers: platform::Modifiers) -> bool {
+    !modifiers.ctrl && !modifiers.alt && !modifiers.meta
 }
 
 fn theme_from(choice: ThemeChoice) -> Theme {
@@ -3044,7 +3807,7 @@ fn render_png(
                 if app.status.is_empty() {
                     " (no running service to stop)".to_string()
                 } else {
-                    format!(": {}", app.status)
+                    format!(": {}", terminal_line(&app.status, 256))
                 }
             );
             return 1;
@@ -3055,27 +3818,49 @@ fn render_png(
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
     if let Err(e) = write_render_png(path, &png) {
-        eprintln!("{e}");
+        eprintln!("{}", terminal_line(&e, 512));
         return 1;
     }
-    emit_stdout(&format!("rendered {path} ({w}x{h})\n")).unwrap_or(0)
+    emit_stdout(&format!(
+        "rendered {} ({w}x{h})\n",
+        terminal_line(path, 256)
+    ))
+    .unwrap_or(0)
 }
 
 fn main() {
     let argv = match utf8_args(std::env::args_os().skip(1)) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("crabby-services: {e}");
+            eprintln!("crabby-services: {}", terminal_line(&e, 256));
             std::process::exit(2);
         }
     };
+    // Strict argv caps before parsing: no unbounded argument
+    // (or argument count) reaches the parser or an echo.
+    if argv.len() > 64 || argv.iter().any(|a| a.len() > 4096) {
+        eprintln!("crabby-services: too many or too long arguments");
+        std::process::exit(2);
+    }
     let args = match parse_args(argv.into_iter()) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("crabby-services: {e}");
+            eprintln!("crabby-services: {}", terminal_line(&e, 256));
             std::process::exit(2);
         }
     };
+    if args
+        .render
+        .as_deref()
+        .is_some_and(|p| p.is_empty() || p.chars().any(|c| c.is_control() || is_format_char(c)))
+        || args.detail.as_deref().is_some_and(|d| {
+            d.len() > 512 || d.chars().any(|c| c.is_control() || is_format_char(c))
+        })
+        || args.state.as_deref().is_some_and(|st| st.len() > 64)
+    {
+        eprintln!("crabby-services: invalid argument value (too long or contains controls)");
+        std::process::exit(2);
+    }
     if args.help {
         std::process::exit(emit_stdout(HELP).unwrap_or(0));
     }
@@ -3084,42 +3869,42 @@ fn main() {
     let env_render = match env_render_path(std::env::var_os("CRABBY_SERVICES_RENDER")) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("crabby-services: {e}");
+            eprintln!("crabby-services: {}", terminal_line(&e, 256));
             std::process::exit(2);
         }
     };
     let env_theme_choice = match env_theme(std::env::var_os("CRABBY_SERVICES_THEME")) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("crabby-services: {e}");
+            eprintln!("crabby-services: {}", terminal_line(&e, 256));
             std::process::exit(2);
         }
     };
     let env_locale_choice = match env_locale(std::env::var_os("CRABBY_SERVICES_LOCALE")) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("crabby-services: {e}");
+            eprintln!("crabby-services: {}", terminal_line(&e, 256));
             std::process::exit(2);
         }
     };
     let env_accent_choice = match env_accent(std::env::var_os("CRABBY_SERVICES_ACCENT")) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("crabby-services: {e}");
+            eprintln!("crabby-services: {}", terminal_line(&e, 256));
             std::process::exit(2);
         }
     };
     let env_state = match env_ui_state(std::env::var_os("CRABBY_SERVICES_STATE")) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("crabby-services: {e}");
+            eprintln!("crabby-services: {}", terminal_line(&e, 256));
             std::process::exit(2);
         }
     };
     let env_size = match env_render_size(std::env::var_os("CRABBY_SERVICES_RENDER_SIZE")) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("crabby-services: {e}");
+            eprintln!("crabby-services: {}", terminal_line(&e, 256));
             std::process::exit(2);
         }
     };
@@ -3132,7 +3917,7 @@ fn main() {
         std::process::exit(2);
     }
     if let Err(e) = validate_mode_args(&args, env_render.is_some()) {
-        eprintln!("crabby-services: {e}");
+        eprintln!("crabby-services: {}", terminal_line(&e, 256));
         std::process::exit(2);
     }
     if args.json {
@@ -3168,13 +3953,15 @@ fn main() {
             // Absence in a degraded listing is unproven: the
             // backend fallback could pick the wrong domain.
             [] if degraded.is_some() => Err(format!(
-                "{id:?} not found in a degraded listing ({}); absence is unproven",
-                degraded.as_deref().unwrap_or_default()
+                "{:?} not found in a degraded listing ({}); absence is unproven",
+                terminal_line(id, 128),
+                terminal_line(degraded.as_deref().unwrap_or_default(), 256)
             )),
             [] => service_detail(d.backend, id),
             _ => Err(format!(
-                "{id:?} matches {} discovered services (same label in multiple domains); \
+                "{:?} matches {} discovered services (same label in multiple domains); \
                  pick the exact job from the service list",
+                terminal_line(id, 128),
                 matches.len()
             )),
         };
@@ -3260,7 +4047,10 @@ fn main() {
             app.generation = app.generation.wrapping_add(1);
         }
         Some(other) => {
-            eprintln!("crabby-services: unknown --state {other:?}");
+            eprintln!(
+                "crabby-services: unknown --state {:?}",
+                terminal_line(other, 64)
+            );
             std::process::exit(2);
         }
         None => {}
@@ -3285,7 +4075,7 @@ fn main() {
     let mut window = match create_window(&config) {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("crabby-services: {e}");
+            eprintln!("crabby-services: {}", terminal_line(&e.to_string(), 256));
             std::process::exit(1);
         }
     };
@@ -3303,6 +4093,7 @@ fn main() {
     let mut pending = PendingRedraw::default();
     pending.request_full();
     let mut hover_last_tick = Instant::now();
+    let mut pressed_target: Option<ClickTarget> = None;
     loop {
         if app.expire_pending(Instant::now()) {
             app.swallow_next_input = true;
@@ -3342,7 +4133,25 @@ fn main() {
                 w = width;
                 h = height;
                 retained = None;
+                pressed_target = None;
                 pending.request_full();
+            }
+            Some(Event::PointerLeave) | Some(Event::Focus(false)) => {
+                // No stuck hover, held-key or press state when
+                // the pointer/focus leaves mid-gesture.
+                app.hover = Point::new(-100.0, -100.0);
+                app.enter_down = false;
+                app.enter_suppressed = false;
+                app.space_down = false;
+                app.space_suppressed = false;
+                pressed_target = None;
+                add_hover_damage(
+                    &mut damage,
+                    w as f32,
+                    h as f32,
+                    app.gate.pending().is_some(),
+                );
+                pending.invalidate_region();
             }
             Some(Event::MouseMove { x, y, .. }) => {
                 app.hover = Point::new(x as f32, y as f32);
@@ -3360,19 +4169,53 @@ fn main() {
                 x,
                 y,
                 button: MouseButton::Left,
-                ..
+                modifiers,
             }) => {
+                // Press only records the target; activation is
+                // on release over the same target. Modified
+                // clicks (Ctrl/Cmd/Alt) never activate.
+                pressed_target = None;
                 if app.swallow_next_input {
                     app.swallow_next_input = false;
-                } else {
-                    click(&mut app, &text, x as f32, y as f32, w as f32, h as f32);
+                } else if mouse_modifiers_clean(modifiers) && !app.expire_pending(Instant::now()) {
+                    pressed_target = target_at(&app, x as f32, y as f32, w as f32, h as f32);
+                }
+            }
+            Some(Event::MouseDown { .. }) => {
+                pressed_target = None;
+            }
+            Some(Event::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers,
+            }) => {
+                let pressed = pressed_target.take();
+                if app.swallow_next_input {
+                    app.swallow_next_input = false;
+                } else if mouse_modifiers_clean(modifiers) && !app.expire_pending(Instant::now()) {
+                    let released = target_at(&app, x as f32, y as f32, w as f32, h as f32);
+                    if release_activates(pressed.as_ref(), released.as_ref()) {
+                        if let Some(target) = released {
+                            activate(&mut app, &text, target, w as f32, h as f32);
+                        }
+                    }
                     pending.request_full();
                 }
             }
-            Some(Event::Wheel { delta_y, .. }) => {
+            Some(Event::MouseUp { .. }) => {
+                pressed_target = None;
+            }
+            Some(Event::Wheel {
+                delta_y, modifiers, ..
+            }) => {
+                pressed_target = None;
                 if app.swallow_next_input {
                     app.swallow_next_input = false;
-                } else if !app.expire_pending(Instant::now()) && app.gate.pending().is_none() {
+                } else if mouse_modifiers_clean(modifiers)
+                    && !app.expire_pending(Instant::now())
+                    && app.gate.pending().is_none()
+                {
                     let page = page_size(&layout_content(w as f32, h as f32));
                     let n = app.visible().len();
                     app.scroll = wheel_scroll(app.scroll, delta_y, n, page);
@@ -3398,6 +4241,14 @@ fn main() {
                 }
             }
             Some(Event::Key {
+                key: Key::Space,
+                pressed: false,
+                ..
+            }) => {
+                app.space_down = false;
+                app.space_suppressed = false;
+            }
+            Some(Event::Key {
                 key: Key::Enter,
                 pressed: false,
                 ..
@@ -3417,6 +4268,10 @@ fn main() {
                 if key == Key::Enter {
                     app.enter_down = true;
                 }
+                if key == Key::Space {
+                    app.space_down = true;
+                }
+                let chord_ok = chord_allows(key, modifiers);
                 if app.swallow_next_input {
                     app.swallow_next_input = false;
                     // consumed: aimed at the expired dialog
@@ -3428,6 +4283,7 @@ fn main() {
                     // consumed
                 } else if app.gate.pending().is_some() {
                     match key {
+                        _ if !chord_ok => {}
                         Key::Enter if app.enter_suppressed => {
                             app.set_status(
                                 "Release Enter, then press it again to confirm".into(),
@@ -3441,6 +4297,7 @@ fn main() {
                 } else {
                     let page = page_size(&layout_content(w as f32, h as f32));
                     match key {
+                        _ if !chord_ok => {}
                         Key::Escape => {
                             app.query.clear();
                             app.filter = StateFilter::All;
@@ -3455,12 +4312,27 @@ fn main() {
                         }
                         Key::Down => app.move_selection(1, page),
                         Key::Up => app.move_selection(-1, page),
-                        Key::PageDown => app.move_selection(page as i32, page),
-                        Key::PageUp => app.move_selection(-(page as i32), page),
+                        Key::PageDown => {
+                            app.move_selection(page.min(i32::MAX as usize) as i32, page)
+                        }
+                        Key::PageUp => {
+                            app.move_selection(-(page.min(i32::MAX as usize) as i32), page)
+                        }
+                        Key::Delete => {
+                            // Search-safe Delete: edits the query
+                            // only, never a service. (No text
+                            // cursor model, so it clears.)
+                            if !app.query.is_empty() {
+                                app.query.clear();
+                                app.scroll = 0;
+                                app.persist();
+                            }
+                        }
                         Key::Tab => {
                             let n = Action::ALL.len();
                             app.focus_action = Some(match app.focus_action {
                                 None => 0,
+                                Some(i) if modifiers.shift => (i + n - 1) % n,
                                 Some(i) => (i + 1) % n,
                             });
                             if let Some(i) = app.focus_action {
@@ -3479,7 +4351,12 @@ fn main() {
                             }
                         }
                         Key::Enter | Key::Space => {
-                            if key == Key::Enter && app.enter_suppressed {
+                            if key == Key::Space && app.space_suppressed {
+                                app.set_status(
+                                    "Release Space, then press it again to request".into(),
+                                    true,
+                                );
+                            } else if key == Key::Enter && app.enter_suppressed {
                                 app.set_status(
                                     "Release Enter, then press it again to request".into(),
                                     true,
@@ -4482,5 +5359,255 @@ mod services_audit_tests {
             .collect();
         assert_eq!(got, want);
         assert!(!got.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod services_depth2_tests {
+    use super::*;
+
+    fn text() -> Text {
+        Text {
+            font: None,
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    #[test]
+    fn redact_auth_schemes_and_bearer_equals() {
+        for (input, secret) in [
+            ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+            ("Authorization: Bearer abc123.token-xyz", "abc123"),
+            ("Bearer abc123token", "abc123token"),
+            ("bearer=abc123token", "abc123token"),
+            ("--bearer abc123token", "abc123token"),
+            (
+                "Authorization: Digest username=\"u1\", response=\"abc123\", nonce=\"n1\"",
+                "abc123",
+            ),
+        ] {
+            let out = redact_secrets(input);
+            assert!(!out.contains(secret), "{input} -> {out}");
+            assert!(out.contains("[redacted]"), "{input} -> {out}");
+        }
+        // Prose is not a credential.
+        assert_eq!(redact_secrets("bearer of news"), "bearer of news");
+        assert_eq!(redact_secrets("monkey=banana"), "monkey=banana");
+        assert_eq!(redact_secrets("author=alice"), "author=alice");
+    }
+
+    #[test]
+    fn redact_quoted_escaped_percent_and_fullwidth_keys() {
+        for input in [
+            "\"password\": \"hunter2\"",
+            "'api_key'='hunter2'",
+            "\\\"password\\\":\\\"hunter2\\\"",
+            "password=\\\"hunter 2\\\"",
+            "pass%77ord=hunter2",
+            "%70assword=hunter2",
+            "pass%2577ord=hunter2",
+            "password%3Dhunter2",
+            "api%2dkey=hunter2",
+            "--password hunter2",
+            "--api-key=\"hunter 2\"",
+            "ｐａｓｓｗｏｒｄ＝hunter2",
+            "https://user:hunter2@example.com/x",
+            "Cookie: session=abc123; theme=dark",
+            "token: hunter2",
+        ] {
+            let out = redact_secrets(input);
+            assert!(
+                !out.contains("hunter") && !out.contains("abc123"),
+                "{input} -> {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_before_cap_straddling_secret() {
+        // Value straddles the terminal cap: no visible half.
+        let input = format!("{} password=hunter2secret", "a".repeat(20));
+        let out = terminal_line(&input, 28);
+        assert!(!out.contains("hunt"), "{out}");
+        // Same for pixel-fit truncation.
+        let fitted = text().fit("svc password=hunter2secret", 10.0, 70.0);
+        assert!(!fitted.contains("hunt"), "{fitted}");
+        let wrapped = text().wrap("svc password=hunter2secret tail", 10.0, 60.0, 2);
+        assert!(wrapped.iter().all(|l| !l.contains("hunt")), "{wrapped:?}");
+        // Token shapes.
+        assert!(
+            !redact_secrets("jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sigpart").contains("eyJ")
+        );
+    }
+
+    #[test]
+    fn status_stored_redacted_and_capped() {
+        let mut app = App::new(theme_from(ThemeChoice::Dark), true, None);
+        app.set_status(format!("failed: --token=abc123 {}", "x".repeat(900)), true);
+        assert!(!app.status.contains("abc123"), "{}", app.status);
+        assert!(app.status.chars().count() <= 513);
+        assert!(!contains_secret("ordinary status"));
+        assert!(contains_secret("password=hunter2"));
+    }
+
+    fn pending(command: &str) -> PendingAction {
+        PendingAction {
+            backend: Backend::Systemd,
+            launchd_domain: None,
+            action: Action::Stop,
+            service_id: "demo.service".into(),
+            command: command.into(),
+            consequence: "It will stop.".into(),
+            undo_note: "Undo: start it.".into(),
+            armed_state: ServiceState::Running,
+            armed_startup: Startup::Enabled,
+            armed_main_pid: None,
+        }
+    }
+
+    #[test]
+    fn secret_pending_is_cancel_only_and_dialog_vertical_gate() {
+        assert!(pending_has_secret(&pending(
+            "systemctl stop x --password=hunter2"
+        )));
+        assert!(!pending_has_secret(&pending("systemctl stop demo.service")));
+        let width = |s: &str, _size: f32| s.len() as f32 * 4.0;
+        assert!(confirm_dialog_fits(
+            &pending("systemctl stop demo.service"),
+            1180.0,
+            760.0,
+            &width
+        ));
+        assert!(!confirm_dialog_fits(
+            &pending("systemctl stop demo.service"),
+            1180.0,
+            300.0,
+            &width
+        ));
+        assert!(!confirm_dialog_fits(
+            &pending(&"x".repeat(3000)),
+            1180.0,
+            760.0,
+            &width
+        ));
+    }
+
+    #[test]
+    fn confirm_dwell_and_generation_binding() {
+        let mut app = App::new(theme_from(ThemeChoice::Dark), true, None);
+        let key = app
+            .services
+            .iter()
+            .find(|s| s.state.is_running())
+            .unwrap()
+            .identity_key();
+        app.select(&key);
+        app.demo = false;
+        for svc in &mut app.services {
+            svc.load_state = "loaded".into();
+        }
+        app.request(Action::Stop);
+        assert!(app.gate.pending().is_some());
+        // Immediate confirm is refused by the dwell gate.
+        app.confirm(&text(), 1180.0, 760.0);
+        assert!(app.gate.pending().is_some());
+        assert!(app.status.contains("review"), "{}", app.status);
+        // A refresh generation change disarms instead of acting.
+        app.pending_since = Some(Instant::now() - Duration::from_secs(2));
+        app.generation = app.generation.wrapping_add(1);
+        app.confirm(&text(), 1180.0, 760.0);
+        assert!(app.gate.pending().is_none());
+        assert!(app.status.contains("changed"), "{}", app.status);
+    }
+
+    #[test]
+    fn press_release_same_target_and_exact_row_hits() {
+        let a = ClickTarget::Row("a".into());
+        let b = ClickTarget::Row("b".into());
+        assert!(release_activates(Some(&a), Some(&a)));
+        assert!(!release_activates(Some(&a), Some(&b)));
+        assert!(!release_activates(None, Some(&a)));
+        assert!(!release_activates(
+            Some(&ClickTarget::DialogConfirm),
+            Some(&ClickTarget::DialogCancel)
+        ));
+        let app = App::new(theme_from(ThemeChoice::Dark), true, None);
+        let l = layout_content(1100.0, 720.0);
+        let rows_y = l.table.y() + header_h();
+        let x = l.table.x() + 40.0;
+        assert!(matches!(
+            target_at(&app, x, rows_y + 10.0, 1100.0, 720.0),
+            Some(ClickTarget::Row(_))
+        ));
+        // Gap between drawn rows and the scrollbar strip miss.
+        assert_eq!(
+            target_at(&app, x, rows_y + 4.0 + row_h() - 1.0, 1100.0, 720.0),
+            None
+        );
+        assert_eq!(
+            target_at(&app, l.table.right() - 3.0, rows_y + 10.0, 1100.0, 720.0),
+            None
+        );
+        assert_eq!(target_at(&app, f32::NAN, 10.0, 1100.0, 720.0), None);
+    }
+
+    #[test]
+    fn chord_guards_block_masquerading_keys() {
+        let mods = |shift, ctrl, alt, meta| platform::Modifiers {
+            shift,
+            ctrl,
+            alt,
+            meta,
+        };
+        assert!(chord_allows(Key::Enter, mods(false, false, false, false)));
+        assert!(!chord_allows(Key::Enter, mods(false, true, false, false)));
+        assert!(!chord_allows(Key::Enter, mods(false, false, false, true)));
+        assert!(!chord_allows(Key::Escape, mods(false, false, true, false)));
+        assert!(!chord_allows(
+            Key::Backspace,
+            mods(false, false, false, true)
+        ));
+        assert!(!chord_allows(Key::Delete, mods(false, true, false, false)));
+        assert!(chord_allows(Key::Delete, mods(false, false, false, false)));
+        assert!(chord_allows(Key::Tab, mods(true, false, false, false)));
+        assert!(!chord_allows(Key::Tab, mods(false, true, false, false)));
+        assert!(chord_allows(
+            Key::Char('r'),
+            mods(false, true, false, false)
+        ));
+        assert!(!chord_allows(
+            Key::Char('r'),
+            mods(true, true, false, false)
+        ));
+        assert!(!chord_allows(
+            Key::Char('r'),
+            mods(false, true, true, false)
+        ));
+        assert!(!mouse_modifiers_clean(mods(false, true, false, false)));
+        assert!(mouse_modifiers_clean(mods(true, false, false, false)));
+    }
+
+    #[test]
+    fn env_and_render_size_strict_caps() {
+        assert!(env_render_path(Some(std::ffi::OsString::from("x".repeat(5000)))).is_err());
+        assert!(env_render_path(Some(std::ffi::OsString::from("a\nb.png"))).is_err());
+        let err = env_theme(Some(std::ffi::OsString::from("token=abc123"))).unwrap_err();
+        assert!(!err.contains("abc123"), "{err}");
+        assert_eq!(parse_render_size("1366x768"), Some((1366, 768)));
+        assert_eq!(parse_render_size("01366x768"), None);
+        assert_eq!(parse_render_size("1366x0768"), None);
+        assert_eq!(parse_render_size("1366x768 "), None);
+    }
+
+    #[test]
+    fn join_and_damage_caps() {
+        let v: Vec<String> = (0..100).map(|i| format!("dep{i}")).collect();
+        let joined = join_display_capped(&v, 64);
+        assert!(joined.contains("+36 more"), "{joined}");
+        assert!(!joined.contains("dep99"));
+        assert_eq!(join_display_capped(&[], 64), "\u{2014}");
+        let d = damage_rect_clamped(Rect::new(-50.0, -50.0, 5000.0, 5000.0), 800.0, 600.0).unwrap();
+        assert_eq!((d.x, d.y, d.w, d.h), (0, 0, 800, 600));
+        assert!(damage_rect_clamped(Rect::new(0.0, 0.0, 10.0, 10.0), f32::NAN, 600.0).is_none());
     }
 }

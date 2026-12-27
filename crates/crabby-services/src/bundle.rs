@@ -167,13 +167,36 @@ pub fn labels(locale: Locale) -> Labels {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Prefs {
     pub theme: Option<ThemeChoice>,
     pub filter: StateFilter,
     pub query: String,
     pub selected: Option<String>,
     pub locale: Locale,
+}
+
+/// Manual `Debug`: the search query and selected id are
+/// user/hostile text and may carry a credential shape
+/// (`password=…` typed into search). A derived impl would
+/// print them verbatim into any log that formats prefs, so
+/// both go through the same redact-before-cap path as export.
+impl std::fmt::Debug for Prefs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Prefs")
+            .field("theme", &self.theme)
+            .field("filter", &self.filter)
+            .field("query", &redact_retained(&sanitize_text(&self.query, 200)))
+            .field(
+                "selected",
+                &self
+                    .selected
+                    .as_deref()
+                    .map(|s| redact_retained(&sanitize_text(s, 256))),
+            )
+            .field("locale", &self.locale)
+            .finish()
+    }
 }
 
 impl Default for Prefs {
@@ -232,6 +255,136 @@ pub(crate) fn sanitize_text(s: &str, cap: usize) -> String {
         .filter(|c| !c.is_control() && !is_format_char(*c))
         .take(cap)
         .collect()
+}
+
+/// Does any short token window of `text` carry a credential
+/// shape the shared redactor recognises? Windows (not just
+/// the whole string) because `redact_exec` stops scanning
+/// once its 512-char display output is full: a credential
+/// after ~600 chars of padding is never examined there, and
+/// `redact_free_text` then returns the original text whole.
+/// Single tokens catch assignments/userinfo/encoded keys at
+/// any offset; multi-token windows catch the spaced forms
+/// (`password = …`, `Authorization: Bearer …`, quoted
+/// values, `Cookie: …`, `-u user:pass`) whose key and value
+/// are separate arguments. Already-redacted marker values
+/// do not count (see below).
+fn credential_probe(text: &str) -> bool {
+    // Tokenise, classifying tokens that already carry the
+    // redaction marker as their value (`token=[redacted]`,
+    // a bare `[redacted]` after a scheme word, userinfo
+    // with a redacted password): windows containing one are
+    // already-safe and skipped, since probing them would
+    // flag the marker itself as a credential value and
+    // collapse every redacted field to a whole-field
+    // marker. A token where removing the marker still
+    // leaves a credential assignment with a real value
+    // (`password=hunter[redacted]`) is probed normally, and
+    // sub-windows beside a marker token are still probed,
+    // so a second leaked shape cannot hide behind the
+    // first redaction.
+    #[derive(Clone)]
+    enum Tok {
+        Normal(String),
+        Marker,
+    }
+    let tokens: Vec<Tok> = text
+        .split(|c: char| c.is_whitespace())
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            if !t.contains("[redacted]") {
+                return Tok::Normal(t.to_string());
+            }
+            let stripped = t.replace("[redacted]", "");
+            let leakish = stripped.split('=').skip(1).any(|v| {
+                v.chars()
+                    .take_while(|c| !matches!(c, '&' | ';' | ','))
+                    .any(|c| c.is_ascii_alphanumeric())
+            }) || stripped
+                .split(':')
+                .skip(1)
+                .any(|v| v.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()));
+            if leakish {
+                Tok::Normal(stripped)
+            } else {
+                Tok::Marker
+            }
+        })
+        .collect();
+    for start in 0..tokens.len() {
+        for width in 1..=5usize {
+            let Some(window) = tokens.get(start..start + width) else {
+                break;
+            };
+            if window.iter().any(|t| matches!(t, Tok::Marker)) {
+                continue;
+            }
+            let joined = window
+                .iter()
+                .map(|t| match t {
+                    Tok::Normal(s) => s.as_str(),
+                    Tok::Marker => unreachable!(),
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if crate::unitfiles::redact_exec(&joined).contains("[redacted]") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Redact a field that has already been cleaned and capped
+/// to exactly what will be retained/displayed, guaranteeing
+/// the retained region was actually scanned. The shared
+/// redactor only scans a bounded prefix (its output caps at
+/// 512 chars), so feeding it a 4096-char export field and
+/// trusting "no marker" leaked any credential past the scan
+/// prefix into the CSV. Here: a short field with no
+/// user-option token is fully scanned by the shared
+/// redactor as before; anything longer (or carrying a
+/// `-u`/`--user` token, after which the shared redactor
+/// passes the next argument through as a bare user name —
+/// even when that argument is itself `password=…`) is
+/// probed window by window. When a credential is present
+/// the shared redactor's output is used only after the
+/// probe verifies it clean; otherwise the whole field is
+/// replaced by the marker rather than risk a partial leak.
+pub(crate) fn redact_retained(retained: &str) -> String {
+    let redacted = crate::unitfiles::redact_free_text(retained);
+    if redacted.contains("[redacted]") {
+        // Marker present, but a second credential shape the
+        // shared pass passed through verbatim could ride
+        // along in the same output: verify before trusting.
+        if credential_probe(&redacted) {
+            return "[redacted]".into();
+        }
+        return redacted;
+    }
+    let has_user_option = retained.split(|c: char| c.is_whitespace()).any(|t| {
+        matches!(
+            t.trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | ',' | ';'))
+                .to_ascii_lowercase()
+                .as_str(),
+            "-u" | "--user" | "--proxy-user" | "--username"
+        )
+    });
+    if retained.chars().count() <= 600 && !has_user_option {
+        // Fully inside the shared redactor's scan prefix and
+        // no pass-through context: "no marker" means clean.
+        return retained.to_string();
+    }
+    if !credential_probe(retained) {
+        return retained.to_string();
+    }
+    let scrubbed = retained.replace("[redacted]", "[x]");
+    let redacted = crate::unitfiles::redact_exec(&scrubbed);
+    if credential_probe(&redacted) {
+        "[redacted]".into()
+    } else {
+        redacted
+    }
 }
 
 pub fn serialize_prefs(p: &Prefs) -> String {
@@ -699,12 +852,30 @@ pub fn export_csv(services: &[Service]) -> String {
         let startup = s.startup.label().to_ascii_lowercase();
         let pid = s.main_pid.map(|p| p.to_string()).unwrap_or_default();
         let domain = s.launchd_domain.map(|d| d.label()).unwrap_or_default();
-        let name = crate::unitfiles::redact_free_text(&s.name);
-        let description = crate::unitfiles::redact_free_text(&s.description);
-        let id = crate::unitfiles::redact_free_text(&s.id);
-        let load_state = crate::unitfiles::redact_free_text(&s.load_state);
-        let active_state = crate::unitfiles::redact_free_text(&s.active_state);
-        let sub_state = crate::unitfiles::redact_free_text(&s.sub_state);
+        // Redact-before-cap, judged on exactly the region
+        // `csv_field` retains (control/format stripped, 4096
+        // chars): stripping first also means a credential
+        // pulled into the retained region by format-char
+        // padding is seen, and `redact_retained` probes past
+        // the shared redactor's scan prefix so a credential
+        // late in the field cannot ride the original text
+        // through into the export.
+        let field = |text: &str| {
+            let retained: String = text
+                .chars()
+                .filter(|c| {
+                    matches!(c, '\t' | '\r' | '\n') || (!c.is_control() && !is_format_char(*c))
+                })
+                .take(4096)
+                .collect();
+            redact_retained(&retained)
+        };
+        let name = field(&s.name);
+        let description = field(&s.description);
+        let id = field(&s.id);
+        let load_state = field(&s.load_state);
+        let active_state = field(&s.active_state);
+        let sub_state = field(&s.sub_state);
         let row: [&str; 11] = [
             &id,
             &name,
@@ -765,7 +936,16 @@ pub fn health(services: &[Service]) -> Health {
     } else {
         // Not "all healthy": stopped/paused/masked services are in
         // this list too, and state alone does not prove health.
-        "no failed or unknown-state services".to_string()
+        // Paused/masked counts ride along so the verdict does
+        // not read as a clean bill for a list containing them.
+        let mut verdict = "no failed or unknown-state services".to_string();
+        if counts.paused > 0 {
+            verdict.push_str(&format!("; {} paused", counts.paused));
+        }
+        if masked > 0 {
+            verdict.push_str(&format!("; {masked} masked"));
+        }
+        verdict
     };
     Health {
         captured_at: crate::now_unix_secs(),
@@ -1259,5 +1439,100 @@ mod audit_resume1_tests {
             & 0o777;
         assert_eq!(mode, 0o755);
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    fn csv_with_description(desc: String) -> String {
+        let mut svcs = crate::demo_services();
+        svcs[0].description = desc;
+        export_csv(&svcs)
+    }
+
+    #[test]
+    fn export_redacts_credential_past_scan_prefix() {
+        // Padding past the shared redactor's scan prefix must
+        // not let a late credential ride the original field
+        // into the CSV (retained region is 4096 chars).
+        let pad = "ordinary words here ".repeat(60); // >1200 chars
+        for shape in [
+            "password=hunter2",
+            "Authorization: Basic hunter2",
+            "Authorization: Digest hunter2",
+            "Authorization: Bearer hunter2",
+            "bearer=hunter2",
+            "Bearer hunter2",
+            "password = hunter2",
+            "password=\"hunter2 secret\"",
+            "password=\\\"hunter2\\\"",
+            "https://user:hunter2@example.invalid/x",
+            "pass%77ord=hunter2",
+            "api%2dkey=hunter2",
+            "Cookie: session=hunter2",
+            "-u user:hunter2",
+        ] {
+            let csv = csv_with_description(format!("{pad}{shape}"));
+            assert!(!csv.contains("hunter2"), "{shape}: {csv}");
+        }
+        // Format-char padding pulling the credential into the
+        // retained region is judged on the retained form.
+        let csv = csv_with_description(format!("{}password=hunter2", "\u{200b} ".repeat(2000)));
+        assert!(!csv.contains("hunter2"), "{csv}");
+    }
+
+    #[test]
+    fn export_user_option_pass_through_and_clean_long_field() {
+        // `--user` makes the shared redactor pass the next
+        // argument through as a bare user name, even when it
+        // is itself a credential assignment.
+        let csv = csv_with_description("--user password=hunter2".into());
+        assert!(!csv.contains("hunter2"), "{csv}");
+        let csv = csv_with_description("--user alice token=abc123 password=hunter2".into());
+        assert!(!csv.contains("hunter2"), "{csv}");
+        // A clean long field is retained past 512 chars, not
+        // truncated by the redaction path.
+        let long = "lorem ipsum dolor sit amet ".repeat(60);
+        let csv = csv_with_description(long.clone());
+        assert!(csv.contains(long.trim_end()), "clean field retained");
+    }
+
+    #[test]
+    fn export_redacted_field_keeps_context() {
+        // Verification must not flag the marker itself and
+        // collapse the whole field.
+        let csv = csv_with_description("Cron token=hunter2 nightly".into());
+        assert!(csv.contains("Cron token=[redacted] nightly"), "{csv}");
+        let csv = csv_with_description("Authorization: Bearer hunter2 ok".into());
+        assert!(csv.contains("Bearer [redacted]"), "{csv}");
+        assert!(!csv.contains("hunter2"), "{csv}");
+    }
+
+    #[test]
+    fn prefs_debug_redacts_query_and_selected() {
+        let p = Prefs {
+            query: "password=hunter2".into(),
+            selected: Some("token=hunter2".into()),
+            ..Prefs::default()
+        };
+        let dbg = format!("{p:?}");
+        assert!(!dbg.contains("hunter2"), "{dbg}");
+    }
+
+    #[test]
+    fn health_verdict_mentions_masked_and_paused() {
+        let mut svcs = crate::demo_services();
+        for s in &mut svcs {
+            s.state = ServiceState::Stopped;
+            s.startup = Startup::Manual;
+        }
+        svcs[0].startup = Startup::Masked;
+        svcs[1].state = ServiceState::Paused;
+        let h = health(&svcs);
+        assert_eq!(h.masked, 1);
+        assert!(h.verdict.contains("1 masked"), "{}", h.verdict);
+        assert!(h.verdict.contains("1 paused"), "{}", h.verdict);
     }
 }

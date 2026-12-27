@@ -29,13 +29,24 @@ pub fn transition(state: ServiceState, action: Action) -> Result<ServiceState, S
             "{} changes boot-time startup, not the runtime state",
             action.label()
         )),
+        // Unknown/transitional take precedence over the
+        // per-action arms below: previously `(Unknown, Pause)`
+        // and `(Starting, Resume)` fell into the generic
+        // pause/resume errors, understating that the state
+        // itself is not actionable evidence. Every arm here
+        // is still a refusal — nothing fails open.
+        (Unknown, _) => Err("state is unknown; refresh before acting".into()),
+        (Starting, Start) => Err("already starting".into()),
+        (Stopping, Stop) => Err("already stopping".into()),
+        (Starting | Stopping, _) => Err(format!(
+            "service is {}; wait for it to settle",
+            state.label().to_ascii_lowercase()
+        )),
         (Stopped | Failed | Exited, Start) => Ok(Starting),
         (Running, Start) => Err("already running".into()),
         (Paused, Start) => Err("paused; resume it instead of starting".into()),
-        (Starting, Start) => Err("already starting".into()),
         (Running | Paused | Failed, Stop) => Ok(Stopping),
         (Stopped | Exited, Stop) => Err("not running".into()),
-        (Stopping, Stop) => Err("already stopping".into()),
         // systemd/launchd restart also starts a stopped unit.
         (Running | Paused | Failed | Stopped | Exited, Restart) => Ok(Starting),
         (Running, Pause) => Ok(Paused),
@@ -43,11 +54,6 @@ pub fn transition(state: ServiceState, action: Action) -> Result<ServiceState, S
         (_, Pause) => Err("only a running service can be paused".into()),
         (Paused, Resume) => Ok(Running),
         (_, Resume) => Err("only a paused service can be resumed".into()),
-        (Unknown, _) => Err("state is unknown; refresh before acting".into()),
-        (Starting | Stopping, _) => Err(format!(
-            "service is {}; wait for it to settle",
-            state.label().to_ascii_lowercase()
-        )),
     }
 }
 
@@ -64,6 +70,10 @@ pub fn can_transition(state: ServiceState, action: Action) -> bool {
 /// `requires`/`wants` are pull-in dependencies; `after`/`before` are
 /// ordering only. Keeping them distinct matters: an `After=` unit
 /// that fails does not block this unit, a `Requires=` unit does.
+/// `conflicts` is carried for the caller to check: neither
+/// [`DependencyGraph`] nor [`start_plan`] incorporates it, so a
+/// plan can still name two conflicting services — presenting
+/// the parse as a complete start decision would be a lie.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UnitDependencies {
     /// True when input exceeded the line/entry caps and later
@@ -199,6 +209,20 @@ pub struct DependencyGraph {
 const MAX_GRAPH_SERVICES: usize = 65_536;
 const MAX_GRAPH_EDGES: usize = 262_144;
 
+/// Identity for an error message: Debug-escaped (no raw
+/// control/newline injection) and capped. Targets passed to
+/// the order/plan queries are unvalidated caller text, so a
+/// multi-megabyte "id" must not be copied whole into an
+/// error that lands in a log or UI banner.
+fn display_id(id: &str) -> String {
+    let capped: String = id.chars().take(128).collect();
+    if capped.len() < id.len() {
+        format!("{capped:?}…")
+    } else {
+        format!("{id:?}")
+    }
+}
+
 impl DependencyGraph {
     pub fn new() -> Self {
         Self::default()
@@ -289,7 +313,7 @@ impl DependencyGraph {
         let mut marks: HashMap<&str, Mark> = HashMap::new();
         for target in targets {
             if !self.deps.contains_key(*target) {
-                return Err(format!("unknown service {target:?}"));
+                return Err(format!("unknown service {}", display_id(target)));
             }
             if marks.get(target) == Some(&Mark::Done) {
                 continue;
@@ -311,12 +335,21 @@ impl DependencyGraph {
                                 let mut cycle: Vec<&str> =
                                     stack[p..].iter().map(|(n, _)| *n).collect();
                                 cycle.push(dep);
-                                return Err(format!("dependency cycle: {}", cycle.join(" -> ")));
+                                // Cap the named path: a cycle
+                                // through tens of thousands of
+                                // services must not mint a
+                                // megabyte error string.
+                                let shown = cycle.len().min(16);
+                                let mut path = cycle[..shown].join(" -> ");
+                                if cycle.len() > shown {
+                                    path.push_str(&format!(" -> … ({} more)", cycle.len() - shown));
+                                }
+                                return Err(format!("dependency cycle: {path}"));
                             }
                         }
                         None => {
                             if !self.deps.contains_key(dep) {
-                                return Err(format!("unknown service {dep:?}"));
+                                return Err(format!("unknown service {}", display_id(dep)));
                             }
                             pos.insert(dep, stack.len());
                             marks.insert(dep, Mark::Visiting);
@@ -339,6 +372,17 @@ impl DependencyGraph {
     /// need. This is the reverse of the start order of the whole
     /// affected set, restricted to services that are not already
     /// stopped/exited when `states` is provided.
+    ///
+    /// State-evidence contract: an explicit `Unknown` (or
+    /// transitional/stopped) entry excludes the service, but a
+    /// service *missing* from `states` is kept planned — the map
+    /// is treated as partial evidence. A caller holding a
+    /// complete discovery snapshot must therefore fill in
+    /// `Unknown` for anything it could not observe, or this
+    /// order will plan stops for services whose state was
+    /// never proven. The order is also not bound to the
+    /// snapshot: re-derive it (or re-check each state) at
+    /// execution time rather than acting on a stale plan.
     pub fn stop_order(
         &self,
         targets: &[&str],
@@ -357,7 +401,7 @@ impl DependencyGraph {
         let mut queue: Vec<String> = targets.iter().map(|s| s.to_string()).collect();
         while let Some(id) = queue.pop() {
             if !self.deps.contains_key(&id) {
-                return Err(format!("unknown service {id:?}"));
+                return Err(format!("unknown service {}", display_id(&id)));
             }
             if affected.insert(id.clone()) {
                 if let Some(ds) = dependents.get(id.as_str()) {
@@ -502,6 +546,23 @@ pub fn start_plan(
     Ok(plan)
 }
 
+/// Is `plan` still exactly the plan [`start_plan`] derives
+/// from the *current* graph/targets/states? A plan carries
+/// no snapshot binding of its own, so a confirmation shown
+/// for one state of the world must not authorise execution
+/// in another: re-check with fresh evidence immediately
+/// before acting, and re-confirm if this returns false.
+/// Any derivation error (unknown target, cycle) is "not
+/// current", never a pass.
+pub fn start_plan_is_current(
+    graph: &DependencyGraph,
+    targets: &[&str],
+    states: &HashMap<String, ServiceState>,
+    plan: &[PlannedStart],
+) -> bool {
+    start_plan(graph, targets, states).is_ok_and(|fresh| fresh == plan)
+}
+
 // ------------------------------------------------------------ restart policy
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -610,11 +671,6 @@ impl RestartPolicy {
         restarts_so_far: u32,
         uptime_secs: u64,
     ) -> RestartDecision {
-        if let Err(e) = self.validate() {
-            return RestartDecision::GiveUp {
-                reason: format!("invalid restart policy ({e}); leaving it failed for a human"),
-            };
-        }
         let wanted = match self.mode {
             RestartMode::Never => false,
             RestartMode::OnFailure => !exit_success,
@@ -632,6 +688,16 @@ impl RestartPolicy {
                         "with failure"
                     }
                 ),
+            };
+        }
+        // Validation gates only an actual restart: a policy
+        // that does not want one (Never, or the wrong exit
+        // kind) is an honest NoRestart even when its delays
+        // are nonsense, not a GiveUp claiming it was left
+        // failed for a human.
+        if let Err(e) = self.validate() {
+            return RestartDecision::GiveUp {
+                reason: format!("invalid restart policy ({e}); leaving it failed for a human"),
             };
         }
         let effective = if uptime_secs >= self.reset_after_secs && self.reset_after_secs > 0 {
@@ -664,15 +730,20 @@ impl RestartPolicy {
 
 /// Parse `Restart=` / `RestartSec=` from `systemctl show` text.
 /// RestartSec may be `5`, `5s`, `1min 30s` style systemd spans;
-/// plain seconds and `Ns`/`Nmin` are handled, anything else keeps
-/// the default delay rather than guessing.
+/// plain seconds and `Ns`/`Nmin` are handled; an unparseable
+/// RestartSec= falls back to a conservative 3600s delay (never
+/// the 1s default rapid loop) and flags incompleteness in the
+/// checked variant rather than guessing.
 pub fn parse_restart_policy(show_text: &str) -> RestartPolicy {
     parse_restart_policy_checked(show_text).0
 }
 
-/// As [`parse_restart_policy`], plus whether input past the
-/// 4096-line cap was dropped (a later Restart=/RestartSec= line
-/// may have been missed, so the policy is a prefix reading).
+/// As [`parse_restart_policy`], plus an incompleteness flag:
+/// true when input past the 4096-line cap was dropped (a
+/// later Restart=/RestartSec= line may have been missed),
+/// or a Restart=/RestartSec= line was garbled, duplicated,
+/// unparseable or clamped — in every case the policy is a
+/// partial reading, not the whole truth.
 pub fn parse_restart_policy_checked(show_text: &str) -> (RestartPolicy, bool) {
     // systemd's default is Restart=no: a missing/malformed
     // Restart= must not invent an on-failure rapid-restart policy.
@@ -1496,5 +1567,128 @@ mod audit_resume1_tests {
             .stop_order(&["evil\u{1b}[31m"], &HashMap::new())
             .unwrap_err();
         assert!(!err.contains('\u{1b}'), "{err:?}");
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    #[test]
+    fn transition_unknown_and_transitional_refuse_everything() {
+        for action in [
+            Action::Start,
+            Action::Stop,
+            Action::Restart,
+            Action::Pause,
+            Action::Resume,
+            Action::Enable,
+            Action::Disable,
+        ] {
+            assert!(
+                transition(ServiceState::Unknown, action).is_err(),
+                "{action:?}"
+            );
+            assert!(
+                transition(ServiceState::Starting, action).is_err(),
+                "{action:?}"
+            );
+            assert!(
+                transition(ServiceState::Stopping, action).is_err(),
+                "{action:?}"
+            );
+        }
+        // Reason honesty: unknown/transitional, not the
+        // generic pause/resume wording.
+        assert!(transition(ServiceState::Unknown, Action::Pause)
+            .unwrap_err()
+            .contains("unknown"));
+        assert!(transition(ServiceState::Starting, Action::Resume)
+            .unwrap_err()
+            .contains("starting"));
+    }
+
+    #[test]
+    fn restart_unwanted_is_no_restart_even_if_delays_invalid() {
+        let never = RestartPolicy {
+            mode: RestartMode::Never,
+            base_delay_secs: 0,
+            max_delay_secs: 0,
+            ..RestartPolicy::default()
+        };
+        assert!(matches!(
+            never.decide(false, 0, 0),
+            RestartDecision::NoRestart { .. }
+        ));
+        let on_failure = RestartPolicy {
+            mode: RestartMode::OnFailure,
+            base_delay_secs: 0,
+            ..RestartPolicy::default()
+        };
+        assert!(matches!(
+            on_failure.decide(false, 0, 0),
+            RestartDecision::GiveUp { .. }
+        ));
+        assert!(matches!(
+            on_failure.decide(true, 0, 0),
+            RestartDecision::NoRestart { .. }
+        ));
+    }
+
+    #[test]
+    fn graph_errors_cap_hostile_identity_and_cycle() {
+        let g = DependencyGraph::new();
+        let huge = format!("{}\npassword=hunter2", "x".repeat(100_000));
+        let err = g.start_order(&[&huge]).unwrap_err();
+        assert!(err.len() < 300, "error capped: {}", err.len());
+        assert!(!err.contains('\n'));
+        // Long cycle: named path is capped with a count.
+        let mut g = DependencyGraph::new();
+        for i in 0..100 {
+            g.add_dependency(
+                &format!("s{i}.service"),
+                &format!("s{}.service", (i + 1) % 100),
+            )
+            .unwrap();
+        }
+        let err = g.start_order(&["s0.service"]).unwrap_err();
+        assert!(err.contains("more"), "{err}");
+        assert!(err.len() < 600, "cycle error capped: {}", err.len());
+    }
+
+    #[test]
+    fn start_plan_currency_recheck() {
+        let mut g = DependencyGraph::new();
+        g.add_dependency("app.service", "db.service").unwrap();
+        let states = HashMap::from([
+            ("app.service".to_string(), ServiceState::Stopped),
+            ("db.service".to_string(), ServiceState::Stopped),
+        ]);
+        let plan = start_plan(&g, &["app.service"], &states).unwrap();
+        assert!(start_plan_is_current(&g, &["app.service"], &states, &plan));
+        // State moved after confirmation: plan is stale.
+        let mut moved = states.clone();
+        moved.insert("db.service".to_string(), ServiceState::Failed);
+        assert!(!start_plan_is_current(&g, &["app.service"], &moved, &plan));
+        // Unknown target is not current, never a pass.
+        assert!(!start_plan_is_current(
+            &g,
+            &["nope.service"],
+            &states,
+            &plan
+        ));
+    }
+
+    #[test]
+    fn stop_order_missing_state_planned_unknown_excluded() {
+        let mut g = DependencyGraph::new();
+        g.add_dependency("app.service", "db.service").unwrap();
+        // Partial evidence: missing = planned (documented).
+        let order = g.stop_order(&["db.service"], &HashMap::new()).unwrap();
+        assert_eq!(order, vec!["app.service", "db.service"]);
+        // Explicit Unknown = excluded.
+        let states = HashMap::from([("app.service".to_string(), ServiceState::Unknown)]);
+        let order = g.stop_order(&["db.service"], &states).unwrap();
+        assert_eq!(order, vec!["db.service"]);
     }
 }
