@@ -38,14 +38,72 @@ pub struct WindowsVolume {
     pub read_only: Option<bool>,
 }
 
+/// A free-text field that is itself a bare secret key word
+/// (`password`, `--token`, `secret:`): on its own it is not
+/// credential material, but it turns a credential-shaped
+/// sibling field into its value when the two are stored /
+/// printed together.
+fn bare_secret_field(s: &str) -> bool {
+    crate::bare_secret_key(s.trim())
+}
+
+/// Whether a sibling free-text field is credential-shaped:
+/// judged per whitespace/path segment, so an innocent mount
+/// (`/Volumes/Data`) or filesystem (`NTFS`) is not condemned
+/// by its whole-field length, while `/Volumes/hunter2secret`
+/// or a bare `hunter2secret` filesystem is.
+fn credential_sibling_field(s: &str) -> bool {
+    s.trim()
+        .split(|c: char| c.is_whitespace() || c == '/' || c == '\\')
+        .any(|segment| crate::credential_shaped_value(segment))
+}
+
+/// Cross-field redaction for storage/snapshot construction:
+/// when one free-text field is a bare secret key word, a
+/// credential-shaped sibling is stored as `***` rather than
+/// as the key's apparent value. Innocent pairs
+/// (`My Passport` / `NTFS`) are untouched: neither is a bare
+/// key, and `NTFS` is not credential-shaped.
+fn redact_credential_sibling(key_bare: bool, field: &mut Option<String>) {
+    if key_bare && field.as_deref().is_some_and(credential_sibling_field) {
+        *field = Some("***".to_string());
+    }
+}
+
+/// Debug rendering of a free-text field whose sibling may be
+/// a bare secret key word (see [`redact_credential_sibling`]).
+fn debug_cross_redacted(key_bare: bool, value: &str) -> String {
+    if key_bare && credential_sibling_field(value) {
+        "***".to_string()
+    } else {
+        crate::debug_redacted(value)
+    }
+}
+
+fn debug_cross_redacted_opt(key_bare: bool, value: &Option<String>) -> Option<String> {
+    value.as_deref().map(|v| debug_cross_redacted(key_bare, v))
+}
+
 /// Manual Debug: derived Debug would print a hand-built
-/// label/filesystem verbatim, secret shapes included.
+/// label/filesystem verbatim, secret shapes included. A bare
+/// secret key in one field also redacts a credential-shaped
+/// sibling, which per-field redaction alone would leave as
+/// the key's apparent value.
 impl std::fmt::Debug for WindowsVolume {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label_bare = bare_secret_field(&self.label);
+        let filesystem_bare = bare_secret_field(&self.filesystem);
+        let letter_bare = bare_secret_field(&self.letter);
         f.debug_struct("WindowsVolume")
             .field("letter", &crate::debug_redacted(&self.letter))
-            .field("label", &crate::debug_redacted(&self.label))
-            .field("filesystem", &crate::debug_redacted(&self.filesystem))
+            .field(
+                "label",
+                &debug_cross_redacted(filesystem_bare || letter_bare, &self.label),
+            )
+            .field(
+                "filesystem",
+                &debug_cross_redacted(label_bare || letter_bare, &self.filesystem),
+            )
             .field("drive_type", &self.drive_type)
             .field("usage", &self.usage)
             .field("serial", &self.serial)
@@ -158,9 +216,17 @@ pub fn snapshot_from_windows_volumes(mut volumes: Vec<WindowsVolume>) -> DiskSna
         let mount = format!("{}\\", v.letter);
         let usage = v.usage.and_then(valid_usage);
         let size = usage.map(|u| u.total_bytes).unwrap_or(0);
-        let label = clean_text(&v.label).then(|| crate::redact_display_text(&v.label, 512));
-        let filesystem =
+        let mut label = clean_text(&v.label).then(|| crate::redact_display_text(&v.label, 512));
+        let mut filesystem =
             clean_text(&v.filesystem).then(|| crate::redact_display_text(&v.filesystem, 512));
+        // Cross-field: a bare secret key as the label turns a
+        // credential-shaped filesystem into its apparent
+        // value in the stored snapshot (and vice versa);
+        // per-field redaction alone leaves both halves.
+        let label_bare = label.as_deref().is_some_and(bare_secret_field);
+        let filesystem_bare = filesystem.as_deref().is_some_and(bare_secret_field);
+        redact_credential_sibling(filesystem_bare, &mut label);
+        redact_credential_sibling(label_bare, &mut filesystem);
         // Writable requires both a writable-capable type
         // (removable 2, fixed 3) and OS evidence the volume is
         // not read-only; CD-ROM, remote, RAM, unknown/no-root,
@@ -432,6 +498,17 @@ pub fn parse_diskutil_list(text: &str) -> Vec<Disk> {
             let size = parse_diskutil_size(tokens[tokens.len() - 3], tokens[tokens.len() - 2])
                 .filter(|n| *n > 0)?;
             let type_and_name = tokens[..tokens.len() - 3].join(" ");
+            // Redact the joined type+name before splitting it:
+            // a bare secret key as the type with a
+            // credential-shaped name (or a secret shape
+            // straddling the split) is only recognisable
+            // across the join; splitting first and redacting
+            // each field alone leaves both halves. Innocent
+            // rows (`EFI System`, `Microsoft Basic Data
+            // My Passport`) survive: `Basic` only redacts a
+            // credential-shaped next token. The split fields
+            // are still clean-checked below.
+            let type_and_name = crate::redact_display_text(&type_and_name, 512);
             const MULTIWORD_TYPES: &[&str] = &[
                 "Microsoft Basic Data",
                 "Microsoft Reserved",
@@ -507,16 +584,25 @@ pub fn parse_diskutil_list(text: &str) -> Vec<Disk> {
         }
         partition_ids.insert(identifier.clone());
         partition_numbers.insert((idx, number));
+        let mut filesystem = Some(crate::redact_display_text(&fs_type, 512));
+        let mut label = label
+            .filter(|l| l != "-")
+            .map(|l| crate::redact_display_text(&l, 512));
+        // Cross-field in the reverse order too (credential
+        // type, bare-key label), which joined redaction
+        // before the split cannot see.
+        let filesystem_bare = filesystem.as_deref().is_some_and(bare_secret_field);
+        let label_bare = label.as_deref().is_some_and(bare_secret_field);
+        redact_credential_sibling(label_bare, &mut filesystem);
+        redact_credential_sibling(filesystem_bare, &mut label);
         disk.partitions.push(Partition {
             name: identifier,
             parent: disk.name.clone(),
             number: Some(number),
             size_bytes: size,
             start_sector: None,
-            filesystem: Some(crate::redact_display_text(&fs_type, 512)),
-            label: label
-                .filter(|l| l != "-")
-                .map(|l| crate::redact_display_text(&l, 512)),
+            filesystem,
+            label,
             uuid: None,
             mount_points: Vec::new(),
             usage: None,
@@ -549,14 +635,38 @@ pub struct DiskutilInfo {
 
 /// Manual Debug: derived Debug would print a hand-built
 /// volume name/mount point/filesystem verbatim, secret
-/// shapes included.
+/// shapes included. A bare secret key in one free-text field
+/// also redacts credential-shaped siblings, which per-field
+/// redaction alone would leave as the key's apparent value.
 impl std::fmt::Debug for DiskutilInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name_bare = self.volume_name.as_deref().is_some_and(bare_secret_field);
+        let mount_bare = self.mount_point.as_deref().is_some_and(bare_secret_field);
+        let filesystem_bare = self.filesystem.as_deref().is_some_and(bare_secret_field);
+        let identifier_bare = bare_secret_field(&self.identifier);
         f.debug_struct("DiskutilInfo")
             .field("identifier", &crate::debug_redacted(&self.identifier))
-            .field("volume_name", &crate::debug_redacted_opt(&self.volume_name))
-            .field("mount_point", &crate::debug_redacted_opt(&self.mount_point))
-            .field("filesystem", &crate::debug_redacted_opt(&self.filesystem))
+            .field(
+                "volume_name",
+                &debug_cross_redacted_opt(
+                    mount_bare || filesystem_bare || identifier_bare,
+                    &self.volume_name,
+                ),
+            )
+            .field(
+                "mount_point",
+                &debug_cross_redacted_opt(
+                    name_bare || filesystem_bare || identifier_bare,
+                    &self.mount_point,
+                ),
+            )
+            .field(
+                "filesystem",
+                &debug_cross_redacted_opt(
+                    name_bare || mount_bare || identifier_bare,
+                    &self.filesystem,
+                ),
+            )
             .field("total_bytes", &self.total_bytes)
             .field("free_bytes", &self.free_bytes)
             .field("uuid", &crate::debug_redacted_opt(&self.uuid))
@@ -824,6 +934,17 @@ pub fn parse_diskutil_info(text: &str) -> DiskutilInfo {
             _ => {}
         }
     }
+    // Cross-field: a bare secret key as the volume name
+    // turns a credential-shaped mount point / filesystem
+    // into its apparent value in the stored info (and any
+    // bare-key sibling does the same to the others);
+    // per-field redaction alone leaves both halves.
+    let name_bare = info.volume_name.as_deref().is_some_and(bare_secret_field);
+    let mount_bare = info.mount_point.as_deref().is_some_and(bare_secret_field);
+    let filesystem_bare = info.filesystem.as_deref().is_some_and(bare_secret_field);
+    redact_credential_sibling(mount_bare || filesystem_bare, &mut info.volume_name);
+    redact_credential_sibling(name_bare || filesystem_bare, &mut info.mount_point);
+    redact_credential_sibling(name_bare || mount_bare, &mut info.filesystem);
     info.read_only = ro_poison || ro_yes || ro_no.is_empty();
     info
 }
@@ -849,6 +970,29 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
     // are ignored and reported, never silently trusted.
     let infos_overflow = infos.len().saturating_sub(4096);
     let infos = &infos[..infos.len().min(4096)];
+    // Cross-field redaction for hand-built infos (parsed ones
+    // already had it at storage): a bare secret key as the
+    // volume name turns a credential-shaped mount point /
+    // filesystem into its apparent value in the snapshot,
+    // its warnings, and its volumes. Applying it to an owned
+    // copy up front keeps every downstream use (claims,
+    // duplicate warnings, partition/disk/volume fields)
+    // consistent; a redacted mount (`***`) is then simply
+    // non-canonical and untrusted, as any other bad mount.
+    let infos_owned: Vec<DiskutilInfo> = infos
+        .iter()
+        .cloned()
+        .map(|mut info| {
+            let name_bare = info.volume_name.as_deref().is_some_and(bare_secret_field);
+            let mount_bare = info.mount_point.as_deref().is_some_and(bare_secret_field);
+            let filesystem_bare = info.filesystem.as_deref().is_some_and(bare_secret_field);
+            redact_credential_sibling(mount_bare || filesystem_bare, &mut info.volume_name);
+            redact_credential_sibling(name_bare || filesystem_bare, &mut info.mount_point);
+            redact_credential_sibling(name_bare || mount_bare, &mut info.filesystem);
+            info
+        })
+        .collect();
+    let infos: &[DiskutilInfo] = &infos_owned;
     let (mut disks, list_complete) = parse_diskutil_list_checked(list_text);
     let mut volumes = Vec::new();
     let mut warnings = Vec::new();
@@ -981,6 +1125,14 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
                 None => None,
             };
             part.read_only = info.read_only;
+            // Final stored pair cross-field: the label may
+            // come from the list row and the filesystem from
+            // info (or vice versa), so neither source's own
+            // cross-field pass saw both halves.
+            let label_bare = part.label.as_deref().is_some_and(bare_secret_field);
+            let filesystem_bare = part.filesystem.as_deref().is_some_and(bare_secret_field);
+            redact_credential_sibling(filesystem_bare, &mut part.label);
+            redact_credential_sibling(label_bare, &mut part.filesystem);
             if let (Some(total), Some(free)) = (info.total_bytes, info.free_bytes) {
                 part.usage = valid_usage(Usage {
                     total_bytes: total,
@@ -1039,6 +1191,10 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
                 if let Some(label) = info.volume_name.as_deref().filter(|l| clean_value(l)) {
                     disk.label = Some(crate::redact_display_text(label, 512));
                 }
+                let label_bare = disk.label.as_deref().is_some_and(bare_secret_field);
+                let filesystem_bare = disk.filesystem.as_deref().is_some_and(bare_secret_field);
+                redact_credential_sibling(filesystem_bare, &mut disk.label);
+                redact_credential_sibling(label_bare, &mut disk.filesystem);
                 if let Some(uuid) = info
                     .uuid
                     .as_deref()

@@ -7,7 +7,7 @@
 /// partition carrying it is a valid boot configuration.
 pub const GPT_ATTR_LEGACY_BOOTABLE: u64 = 0b100;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TablePartition {
     pub index: u32,
     pub type_name: String,
@@ -36,6 +36,26 @@ pub struct TablePartition {
     /// appears here.
     pub bootable: bool,
 }
+// Manual Debug impls (here and below): derived Debug would print
+// hand-built names/labels/sources/options verbatim, leaking
+// secret-shaped fields into logs. Field names/order match the
+// derives; only string fields are redacted, nested manual
+// Debugs compose.
+impl std::fmt::Debug for TablePartition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TablePartition")
+            .field("index", &self.index)
+            .field("type_name", &crate::debug_redacted(&self.type_name))
+            .field("raw_type", &crate::debug_redacted(&self.raw_type))
+            .field("attributes", &self.attributes)
+            .field("first_lba", &self.first_lba)
+            .field("last_lba", &self.last_lba)
+            .field("name", &crate::debug_redacted(&self.name))
+            .field("unique_guid", &crate::debug_redacted_opt(&self.unique_guid))
+            .field("bootable", &self.bootable)
+            .finish()
+    }
+}
 impl TablePartition {
     pub fn sectors(&self) -> u64 {
         if self.last_lba < self.first_lba {
@@ -57,7 +77,7 @@ pub struct GptGeometry {
     pub last_usable_lba: u64,
     pub alternate_lba: u64,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PartitionTable {
     pub kind: &'static str, // "GPT" | "MBR" | "hybrid"
     pub disk_guid: Option<String>,
@@ -69,6 +89,19 @@ pub struct PartitionTable {
     pub header_crc_ok: Option<bool>,
     pub entries_crc_ok: Option<bool>,
     pub warnings: Vec<String>,
+}
+impl std::fmt::Debug for PartitionTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PartitionTable")
+            .field("kind", &crate::debug_redacted(self.kind))
+            .field("disk_guid", &crate::debug_redacted_opt(&self.disk_guid))
+            .field("gpt_geometry", &self.gpt_geometry)
+            .field("partitions", &self.partitions)
+            .field("header_crc_ok", &self.header_crc_ok)
+            .field("entries_crc_ok", &self.entries_crc_ok)
+            .field("warnings", &crate::debug_redacted_list(&self.warnings))
+            .finish()
+    }
 }
 fn crc32(data: &[u8]) -> u32 {
     foundation::checksum::crc32(data)
@@ -560,10 +593,15 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
                         attributes: attrs,
                         first_lba,
                         last_lba,
-                        name: crate::redact_path_secrets(&crate::sanitize_untrusted(
-                            &String::from_utf16_lossy(&name_units),
+                        // Redact over a scan window past the cap
+                        // first, then sanitise/cap: sanitising to
+                        // 36 first leaked a straddling secret's
+                        // prefix, and path-segment redaction does
+                        // not cover free-text secret shapes.
+                        name: crate::sanitize_untrusted(
+                            &crate::redact_display_text(&String::from_utf16_lossy(&name_units), 36),
                             36,
-                        )),
+                        ),
                         // All-zero is "no GUID", not an identity.
                         unique_guid: (!e[16..32].iter().all(|&b| b == 0))
                             .then(|| guid_str(&e[16..32])),
@@ -1120,6 +1158,10 @@ pub fn probe_partition_table_with_sector_size(
     path: &str,
 ) -> Result<(PartitionTable, usize), String> {
     use std::io::Read;
+    // Error strings embed the path once, display-safe: a
+    // secret-shaped or control/format-bearing path must not
+    // leak or spoof a log line through a probe error.
+    let shown_path = crate::display_safe(path);
     // Open nonblocking first, then fstat the opened file: a path
     // swapped to a FIFO between stat and open must not block, and
     // only regular files / block devices are probed.
@@ -1137,10 +1179,14 @@ pub fn probe_partition_table_with_sector_size(
         let nonblock = 0x0004;
         opts.custom_flags(nonblock);
     }
-    let mut f = opts.open(path).map_err(|e| format!("open {path}: {e}"))?;
+    let mut f = opts
+        .open(path)
+        .map_err(|e| format!("open {shown_path}: {e}"))?;
     let mut disk_bytes: Option<u64> = None;
     {
-        let md = f.metadata().map_err(|e| format!("stat {path}: {e}"))?;
+        let md = f
+            .metadata()
+            .map_err(|e| format!("stat {shown_path}: {e}"))?;
         if md.is_file() && md.len() > 0 {
             disk_bytes = Some(md.len());
         }
@@ -1149,12 +1195,14 @@ pub fn probe_partition_table_with_sector_size(
             use std::os::unix::fs::FileTypeExt as _;
             let ft = md.file_type();
             if !(ft.is_file() || ft.is_block_device()) {
-                return Err(format!("{path} is not a regular file or block device"));
+                return Err(format!(
+                    "{shown_path} is not a regular file or block device"
+                ));
             }
         }
         #[cfg(not(unix))]
         if !md.is_file() {
-            return Err(format!("{path} is not a regular file"));
+            return Err(format!("{shown_path} is not a regular file"));
         }
     }
     let mut buf = vec![0u8; 1024 * 1024];
@@ -1164,7 +1212,7 @@ pub fn probe_partition_table_with_sector_size(
             Ok(0) => break,
             Ok(m) => n += m,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("read {path}: {e}")),
+            Err(e) => return Err(format!("read {shown_path}: {e}")),
         }
     }
     buf.truncate(n);
@@ -1230,7 +1278,7 @@ pub fn probe_partition_table_with_sector_size(
                 (false, true) => b,
                 (both, _) => {
                     return Err(format!(
-                        "ambiguous partition table in {path}: GPT headers at both 512- and \
+                        "ambiguous partition table in {shown_path}: GPT headers at both 512- and \
                          4096-byte sector offsets {} core geometry \
                          (protective count/alternate LBA coherence); refusing to guess \
                          the sector size",
@@ -1259,7 +1307,7 @@ pub fn probe_partition_table_with_sector_size(
                 // MBR would hide the GPT, returning the GPT
                 // would trust a spec-invalid layout.
                 return Err(format!(
-                    "ambiguous partition table in {path}: complete GPT at the {}-byte \
+                    "ambiguous partition table in {shown_path}: complete GPT at the {}-byte \
                      sector offset has no protective MBR entry and the MBR candidate \
                      is empty; refusing to guess the sector size",
                     gpt.sector
@@ -1291,7 +1339,7 @@ pub fn probe_partition_table_with_sector_size(
             let protective_count = protective_mbr_entries(&buf).len();
             if protective_count != 1 {
                 return Err(format!(
-                    "refusing partition table in {path}: GPT header at the {}-byte \
+                    "refusing partition table in {shown_path}: GPT header at the {}-byte \
                      sector offset has {protective_count} protective MBR entries; \
                      exactly one is required",
                     c.sector
@@ -1300,7 +1348,9 @@ pub fn probe_partition_table_with_sector_size(
         }
         c
     } else {
-        return Err(format!("no MBR/GPT signature in first {n} bytes of {path}"));
+        return Err(format!(
+            "no MBR/GPT signature in first {n} bytes of {shown_path}"
+        ));
     };
     if chosen.table.kind != "MBR" && !chosen.plausible && chosen.table.warnings.is_empty() {
         // Never hand back a warning-free table that failed
@@ -1317,7 +1367,7 @@ pub fn probe_partition_table_with_sector_size(
 }
 
 // ---------- fstab ----------
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FstabEntry {
     pub spec: String,
     pub mount_point: String,
@@ -1325,6 +1375,18 @@ pub struct FstabEntry {
     pub options: Vec<String>,
     pub dump: u32,
     pub pass: u32,
+}
+impl std::fmt::Debug for FstabEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FstabEntry")
+            .field("spec", &crate::debug_redacted(&self.spec))
+            .field("mount_point", &crate::debug_redacted(&self.mount_point))
+            .field("fs_type", &crate::debug_redacted(&self.fs_type))
+            .field("options", &crate::debug_redacted_list(&self.options))
+            .field("dump", &self.dump)
+            .field("pass", &self.pass)
+            .finish()
+    }
 }
 impl FstabEntry {
     pub fn is_swap(&self) -> bool {
@@ -1474,9 +1536,31 @@ pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
             .filter(|o| !o.is_empty())
             .map(str::to_string)
             .collect();
+        // A spec carrying whitespace (decoded \040, or a
+        // percent-encoded space/tab/newline/CR) is free text,
+        // not a single mount source: decode the percent forms
+        // to spaces and run the display-text redactor, which
+        // tracks secret continuation fragments across the
+        // whitespace. A whitespace-free spec keeps the
+        // mount-source redactor, preserving innocent shapes
+        // like `UUID=<guid>` and `LABEL=MyPassport`.
+        let spec_decoded = spec
+            .replace("%20", " ")
+            .replace("%09", " ")
+            .replace("%0a", " ")
+            .replace("%0A", " ")
+            .replace("%0d", " ")
+            .replace("%0D", " ");
+        let spec = if spec.contains(char::is_whitespace) || spec_decoded != spec {
+            crate::redact_display_text(&spec_decoded, 4096)
+        } else {
+            crate::redact_mount_source(&spec)
+        };
         out.push(FstabEntry {
-            spec: crate::redact_mount_source(&spec),
-            mount_point,
+            spec,
+            // Mount points can carry secret-shaped segments
+            // (`/mnt/password=...`, userinfo); never store raw.
+            mount_point: crate::redact_display_text(&mount_point, 4096),
             fs_type: f[2].into(),
             options,
             dump,
@@ -1548,12 +1632,25 @@ pub fn read_fstab() -> Vec<FstabEntry> {
 }
 
 // ---------- prefs + i18n ----------
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DiskPrefs {
     pub theme: String,
     pub locale: String,
     pub selected_disk: Option<String>,
     pub show_pseudo: bool,
+}
+impl std::fmt::Debug for DiskPrefs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskPrefs")
+            .field("theme", &crate::debug_redacted(&self.theme))
+            .field("locale", &crate::debug_redacted(&self.locale))
+            .field(
+                "selected_disk",
+                &crate::debug_redacted_opt(&self.selected_disk),
+            )
+            .field("show_pseudo", &self.show_pseudo)
+            .finish()
+    }
 }
 impl Default for DiskPrefs {
     fn default() -> Self {
@@ -1567,19 +1664,24 @@ impl Default for DiskPrefs {
 }
 impl DiskPrefs {
     pub fn serialize(&self) -> String {
-        fn clean(s: &str) -> String {
-            // Never mint a different value by stripping/truncating:
-            // invalid values serialise empty (parse then defaults).
-            if s.chars().count() > 128 || s.chars().any(|c| c.is_control()) {
-                String::new()
-            } else {
-                s.to_string()
-            }
-        }
+        // Same allowlists as `parse`: a hand-built theme/locale
+        // outside them (secret-shaped or otherwise) serialises
+        // empty, never verbatim; parse then defaults. Never
+        // mint a different value by stripping/truncating.
+        let theme = if ["light", "dark", "glass"].contains(&self.theme.as_str()) {
+            self.theme.as_str()
+        } else {
+            ""
+        };
+        let locale = if ["en", "fr", "de", "es"].contains(&self.locale.as_str()) {
+            self.locale.as_str()
+        } else {
+            ""
+        };
         format!(
             "theme={}\nlocale={}\nselected_disk={}\nshow_pseudo={}\n",
-            clean(&self.theme),
-            clean(&self.locale),
+            theme,
+            locale,
             self.selected_disk
                 .as_deref()
                 .filter(|d| crate::clean_device_name(d))
