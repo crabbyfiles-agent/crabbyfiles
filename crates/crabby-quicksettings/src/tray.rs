@@ -609,8 +609,15 @@ impl TrayItem {
         // junk cannot crowd a real Quit out of the menu.
         // reintroduce them.
         let had_menu_entries = !self.menu_entries.is_empty();
-        let mut kept: Vec<TrayMenuEntry> = Vec::new();
-        let mut poisoned_ids: Vec<i32> = Vec::new();
+        // Indexed dedup with tombstones: the input vec is
+        // unbounded (filter-before-cap), so a position scan
+        // plus remove(i) per entry was quadratic. Slot order
+        // and the poison rule are unchanged; compaction at
+        // the end drops tombstones in original order.
+        let mut kept: Vec<Option<TrayMenuEntry>> = Vec::new();
+        let mut kept_index: std::collections::HashMap<i32, usize> =
+            std::collections::HashMap::new();
+        let mut poisoned_ids: std::collections::HashSet<i32> = std::collections::HashSet::new();
         for e in self.menu_entries.iter() {
             let entry = TrayMenuEntry {
                 id: e.id,
@@ -626,15 +633,20 @@ impl TrayItem {
             if poisoned_ids.contains(&entry.id) {
                 continue;
             }
-            match kept.iter().position(|k| k.id == entry.id) {
-                Some(i) if kept[i] == entry => {}
-                Some(i) => {
-                    kept.remove(i);
-                    poisoned_ids.push(entry.id);
+            match kept_index.get(&entry.id) {
+                Some(&i) if kept[i].as_ref() == Some(&entry) => {}
+                Some(&i) => {
+                    kept[i] = None;
+                    kept_index.remove(&entry.id);
+                    poisoned_ids.insert(entry.id);
                 }
-                None => kept.push(entry),
+                None => {
+                    kept_index.insert(entry.id, kept.len());
+                    kept.push(Some(entry));
+                }
             }
         }
+        let mut kept: Vec<TrayMenuEntry> = kept.into_iter().flatten().collect();
         kept.truncate(MAX_MENU_ITEMS);
         self.menu_entries = kept;
         if had_menu_entries {
@@ -808,6 +820,45 @@ impl TrayRegistry {
             }
             None => false,
         }
+    }
+
+    /// (service, path) of every pinned item, in registry
+    /// order. Callers restoring pins after a registry swap
+    /// do not need the display sort `ordered()` performs.
+    pub fn pinned_keys(&self) -> Vec<(String, String)> {
+        self.items
+            .iter()
+            .filter(|i| i.pinned)
+            .map(|i| (i.service.clone(), i.path.clone()))
+            .collect()
+    }
+
+    /// Re-apply saved pins in one pass. Exactly the old
+    /// per-pin `set_pinned` loop: the first item matching
+    /// each (service, path) is pinned, later duplicates and
+    /// pins with no matching item are untouched/ignored.
+    pub fn restore_pins(&mut self, pins: &[(String, String)]) {
+        let wanted: std::collections::HashSet<(&str, &str)> =
+            pins.iter().map(|(s, p)| (s.as_str(), p.as_str())).collect();
+        let mut applied: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
+        for item in &mut self.items {
+            let key = (item.service.as_str(), item.path.as_str());
+            if wanted.contains(&key) && applied.insert(key) {
+                item.pinned = true;
+            }
+        }
+    }
+
+    /// True when some item's [`TrayItem::key`] equals `key`,
+    /// compared in place instead of formatting every item's
+    /// key (and sorting via `ordered()`) per check.
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.items.iter().any(|i| {
+            key.len() == i.service.len() + 1 + i.path.len()
+                && key.starts_with(i.service.as_str())
+                && key.as_bytes()[i.service.len()] == 0x1f
+                && &key[i.service.len() + 1..] == i.path.as_str()
+        })
     }
 
     /// Update display fields in place (SNI NewTitle/NewToolTip/
@@ -2008,5 +2059,81 @@ mod proof24_tests {
         reg.try_register(proof24_item(":1.42")).unwrap();
         assert!(reg.try_register(proof24_item(":01.42")).is_err());
         assert_eq!(reg.len(), 1, "alias became a second identity");
+    }
+}
+
+#[cfg(test)]
+mod lane4_tests {
+    use super::*;
+
+    fn item(service: &str, entries: Vec<TrayMenuEntry>) -> TrayItem {
+        TrayItem {
+            service: service.into(),
+            path: "/StatusNotifierItem".into(),
+            app_id: "mail".into(),
+            title: "Mail".into(),
+            category: TrayCategory::Communications,
+            status: TrayStatus::Active,
+            icon_name: "mail".into(),
+            icon: None,
+            attention_icon_name: String::new(),
+            attention_icon: None,
+            overlay_icon_name: String::new(),
+            overlay_icon: None,
+            tooltip: String::new(),
+            menu_path: "/MenuBar".into(),
+            menu_entries: entries,
+            menu_items: vec![],
+            pinned: false,
+            seq: 0,
+        }
+    }
+
+    fn entry(id: i32, label: &str) -> TrayMenuEntry {
+        TrayMenuEntry {
+            id,
+            label: label.into(),
+            enabled: true,
+            visible: true,
+            separator: false,
+            depth: 0,
+        }
+    }
+
+    #[test]
+    fn lane4_menu_poison_order_and_pin_restore_unchanged() {
+        // Identical duplicate collapses, differing duplicate
+        // poisons both, a third same-id entry stays out, and
+        // survivor order is the original order.
+        let mut it = item(
+            ":1.4",
+            vec![
+                entry(1, "Open"),
+                entry(2, "Sync"),
+                entry(1, "Open"),
+                entry(3, "Quit"),
+                entry(2, "Delete"),
+                entry(2, "Sync"),
+            ],
+        );
+        it.validate_and_sanitize().unwrap();
+        let labels: Vec<&str> = it.menu_entries.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["Open", "Quit"]);
+
+        // restore_pins pins only the first duplicate identity,
+        // exactly like repeated set_pinned calls.
+        let mut reg = TrayRegistry::new();
+        reg.items = vec![
+            item(":1.4", vec![]),
+            item(":1.4", vec![]),
+            item(":1.5", vec![]),
+        ];
+        reg.restore_pins(&[(":1.4".into(), "/StatusNotifierItem".into())]);
+        assert!(reg.items[0].pinned);
+        assert!(!reg.items[1].pinned);
+        assert!(!reg.items[2].pinned);
+        assert!(reg.contains_key(":1.5\u{1f}/StatusNotifierItem"));
+        assert!(!reg.contains_key(":1.5\u{1f}/Other"));
+        assert!(!reg.contains_key(":1.55\u{1f}/StatusNotifierItem"));
     }
 }

@@ -245,37 +245,49 @@ pub fn deserialize_with_tray_pins(
         None => text,
     };
     let mut saw_header = false;
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     // First value wins: an appended duplicate record must
     // not override the value the store first declared (the
     // repair note still surfaces the corruption).
     let mut is_duplicate = |key: &str, repairs: &mut Vec<String>| -> bool {
-        if seen.iter().any(|k| k == key) {
+        if seen.contains(key) {
             repairs.push(format!("duplicate {key} record ignored; first value wins"));
             true
         } else {
-            seen.push(key.to_string());
+            seen.insert(key.to_string());
             false
         }
     };
     // split('\n'), not lines(): lines() strips a trailing CR,
     // laundering a CRLF file into canonical records. A final
     // segment with no LF is a torn record, dropped with a note.
-    let mut raw_lines: Vec<&str> = text.split('\n').collect();
-    if text.ends_with('\n') {
-        raw_lines.pop();
-    } else if !text.is_empty() {
-        raw_lines.pop();
+    // Stream the split instead of collecting every line
+    // slice first: the final segment is always dropped
+    // (the empty artifact after a trailing LF, or the torn
+    // unterminated record, noted before any line repairs
+    // exactly as before). Empty text keeps its one blank
+    // segment, as the collected version did.
+    if !text.is_empty() && !text.ends_with('\n') {
         repairs.push("unterminated final record ignored (torn write?)".into());
     }
-    for (lineno, raw) in raw_lines.into_iter().enumerate() {
+    let mut segments = text.split('\n').peekable();
+    let mut lineno = 0usize;
+    while let Some(raw) = segments.next() {
+        if !text.is_empty() && segments.peek().is_none() {
+            break; // final segment: artifact or torn record
+        }
+        let lineno = {
+            let n = lineno;
+            lineno += 1;
+            n
+        };
         if lineno >= MAX_STORE_LINES {
             repairs.push(format!(
                 "store truncated at {MAX_STORE_LINES} lines; rest ignored"
             ));
             break;
         }
-        if raw.chars().count() > MAX_LINE_CHARS {
+        if raw.chars().take(MAX_LINE_CHARS + 1).count() > MAX_LINE_CHARS {
             repairs.push(format!("line {} too long; ignored", lineno + 1));
             continue;
         }
