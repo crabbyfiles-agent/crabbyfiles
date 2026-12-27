@@ -1685,15 +1685,36 @@ pub fn disk_identity_fingerprint(disk: &Disk) -> String {
 /// must have cross-checked the table against this disk first;
 /// binding records the identity, it does not prove the table
 /// came from this disk. Returns false (and leaves the plan
-/// unbound) for an infeasible plan or a disk whose size does not
-/// match the geometry the plan was built for — a blocked or
-/// wrong-sized plan must not acquire a device identity.
+/// unchanged) for an infeasible plan, a disk whose size does not
+/// match the geometry the plan was built for, a blank disk
+/// identity (no kernel name to bind to) or blank plan
+/// fingerprint, or a plan already bound to a *different* disk:
+/// a confirmed binding must never be silently rebound or
+/// blanked by a later call. Re-binding to the same disk
+/// identity is idempotent and returns true.
 pub fn bind_plan_to_disk(plan: &mut OperationPlan, disk: &Disk, disk_size_bytes: u64) -> bool {
-    if !plan.feasible || disk.size_bytes != disk_size_bytes || disk_size_bytes == 0 {
+    if !plan.feasible
+        || disk.size_bytes != disk_size_bytes
+        || disk_size_bytes == 0
+        || disk.name.trim().is_empty()
+        || plan.expected_table_fingerprint.trim().is_empty()
+    {
         return false;
     }
-    plan.expected_disk_fingerprint = Some(disk_identity_fingerprint(disk));
-    true
+    let fingerprint = disk_identity_fingerprint(disk);
+    if fingerprint.trim().is_empty() {
+        return false;
+    }
+    match &plan.expected_disk_fingerprint {
+        // Already bound: only the identical identity may
+        // re-bind; a different (or blank) stored fingerprint is
+        // left exactly as it was.
+        Some(existing) => existing == &fingerprint,
+        None => {
+            plan.expected_disk_fingerprint = Some(fingerprint);
+            true
+        }
+    }
 }
 
 /// Execution gate: true only for a feasible, disk-bound plan
@@ -1932,50 +1953,62 @@ const ZERO_GUID: &str = "00000000-0000-0000-0000-000000000000";
 /// the named target looks clean. `scanned` is the capped prefix
 /// of `table.partitions` the caller is willing to inspect; the
 /// caller blocks separately when the table exceeds the cap.
-/// Empty `raw_type`/`disk_guid`/`unique_guid` stay allowed:
-/// hand-built fixtures legitimately do not know them, and the
-/// parser always fills them (with warnings that block planning
-/// when they are zero/malformed on disk).
+/// Missing identity blocks too, not just malformed identity: a
+/// destructive plan on a table with no disk GUID/MBR signature,
+/// no raw type, or (GPT) no unique GUID binds to nothing a
+/// confirmation could name — the parser reports zero GUIDs /
+/// signatures as `None`, so `None` here *is* the empty-identity
+/// case, not a fixture convenience. The legitimately-absent
+/// fields stay absent: GPT partition names are optional, and
+/// MBR entries carry neither a name nor a PARTUUID.
 fn identity_blockers(
     table: &PartitionTable,
     kind: TableKind,
     scanned: &[TablePartition],
 ) -> Vec<PlanIssue> {
     let mut out = Vec::new();
-    // Disk identity, when stated, must be well-formed and
-    // non-zero: an all-zero disk GUID / MBR signature is shared
-    // by every uninitialised disk and binds nothing.
-    if let Some(g) = &table.disk_guid {
-        let g = g.trim();
-        let ok = match kind {
-            TableKind::Gpt | TableKind::Hybrid => {
-                let inner = strip_one_brace_pair(g);
-                looks_like_guid(inner) && !inner.eq_ignore_ascii_case(ZERO_GUID)
+    // Disk identity must be present, well-formed and non-zero:
+    // a missing/empty/all-zero disk GUID or MBR signature is
+    // shared by every uninitialised disk and binds nothing.
+    // (Unknown kind is already blocked as unmodelled; do not
+    // pile a second identity guess onto it.)
+    if kind != TableKind::Unknown {
+        let ok = match &table.disk_guid {
+            Some(g) => {
+                let g = g.trim();
+                match kind {
+                    TableKind::Gpt | TableKind::Hybrid => {
+                        let inner = strip_one_brace_pair(g);
+                        looks_like_guid(inner) && !inner.eq_ignore_ascii_case(ZERO_GUID)
+                    }
+                    TableKind::Mbr => g.strip_prefix("mbr-signature-").is_some_and(|hex| {
+                        hex.len() == 8
+                            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                            && hex.bytes().any(|b| b != b'0')
+                    }),
+                    TableKind::Unknown => true,
+                }
             }
-            TableKind::Mbr => g.strip_prefix("mbr-signature-").is_some_and(|hex| {
-                hex.len() == 8
-                    && hex.bytes().all(|b| b.is_ascii_hexdigit())
-                    && hex.bytes().any(|b| b != b'0')
-            }),
-            TableKind::Unknown => true,
+            None => false,
         };
         if !ok {
             out.push(PlanIssue::new(
                 "corrupt-disk-guid",
-                "disk GUID/signature is malformed or all-zero; disk identity is unbound".into(),
+                "disk GUID/signature is missing, empty, malformed or all-zero; disk identity is unbound".into(),
             ));
         }
     }
     let mut names: BTreeSet<String> = BTreeSet::new();
     let mut bootable_count = 0usize;
     for p in scanned {
-        // Raw type identity, when stated, must name a real
+        // Raw type identity must be present and name a real
         // partition of this table kind. A zero GPT type GUID is
         // an unused entry and MBR 0x00/0xee are empty/protective
-        // markers: listing one as a partition with a friendly
-        // type name must not make it deletable/resizable.
+        // markers: listing one (or an empty raw type) as a
+        // partition with a friendly type name must not make it
+        // deletable/resizable.
         let raw = p.raw_type.trim();
-        if !raw.is_empty() {
+        {
             let ok = match kind {
                 TableKind::Gpt | TableKind::Hybrid => {
                     let inner = strip_one_brace_pair(raw);
@@ -1996,7 +2029,7 @@ fn identity_blockers(
                 out.push(PlanIssue::new(
                     "corrupt-type-identity",
                     format!(
-                        "partition #{} raw type {:?} does not name a real {} partition type; refusing to guess its identity",
+                        "partition #{} raw type {:?} is missing/empty or does not name a real {} partition type; refusing to guess its identity",
                         p.index,
                         display_clean(raw),
                         kind.label()
@@ -2004,24 +2037,33 @@ fn identity_blockers(
                 ));
             }
         }
-        // Unique GUID, when stated, must be a real GUID (and GPT
-        // only: an MBR partition has no PARTUUID to reference).
-        if let Some(g) = &p.unique_guid {
-            let inner = strip_one_brace_pair(g.trim());
-            if kind == TableKind::Mbr
-                || !looks_like_guid(inner)
-                || inner.eq_ignore_ascii_case(ZERO_GUID)
-            {
+        // Unique GUID: GPT entries must carry a real one
+        // (missing/empty/all-zero is the parser's "no identity"
+        // case and binds nothing); MBR entries must carry none
+        // (an MBR partition has no PARTUUID to reference, so a
+        // stated one is contradictory identity).
+        {
+            let bad = match (&p.unique_guid, kind) {
+                (None, TableKind::Gpt | TableKind::Hybrid) => true,
+                (None, TableKind::Mbr | TableKind::Unknown) => false,
+                (Some(_), TableKind::Mbr) => true,
+                (Some(g), _) => {
+                    let inner = strip_one_brace_pair(g.trim());
+                    !looks_like_guid(inner) || inner.eq_ignore_ascii_case(ZERO_GUID)
+                }
+            };
+            if bad {
                 out.push(PlanIssue::new(
                     "corrupt-partition-guid",
                     format!(
-                        "partition #{} unique GUID is malformed, all-zero, or stated on an MBR table; PARTUUID identity is unbound",
+                        "partition #{} unique GUID is missing, empty, malformed, all-zero, or stated on an MBR table; PARTUUID identity is unbound",
                         p.index
                     ),
                 ));
             }
         }
-        // Names: GPT names are at most 36 UTF-16 units with no
+        // Names: GPT names are optional (empty is legitimate,
+        // not missing identity), at most 36 UTF-16 units with no
         // control/format characters, and a name shared by two
         // entries makes by-partlabel references ambiguous. MBR
         // entries have no name field, so a stated name is an
@@ -2115,25 +2157,25 @@ fn identity_blockers(
                 }
             }
         }
-        if p.bootable {
+        // Bootable is legitimate on both families, with
+        // different meanings: the MBR 0x80 boot flag, or the GPT
+        // legacy-BIOS-bootable attribute (bit 2), which the
+        // parser surfaces as `bootable: true`. Neither is
+        // contradictory identity, and neither may brick planning
+        // for unrelated partitions. Only MBR counts toward the
+        // ambiguous-boot-target blocker (BIOS boot picks one
+        // flagged primary); GPT legacy-bootable is a per-entry
+        // attribute, and target-specific delete/shrink guards
+        // still protect a bootable partition itself.
+        if p.bootable && kind == TableKind::Mbr {
             bootable_count += 1;
-            if kind.is_gpt_family() {
-                out.push(PlanIssue::new(
-                    "corrupt-boot-flag",
-                    format!(
-                        "partition #{} carries an MBR boot flag on a {} table; identity is contradictory",
-                        p.index,
-                        kind.label()
-                    ),
-                ));
-            }
         }
     }
     if bootable_count > 1 {
         out.push(PlanIssue::new(
             "ambiguous-boot-partition",
             format!(
-                "{bootable_count} partitions are marked bootable; the boot target is ambiguous"
+                "{bootable_count} MBR partitions are marked bootable; the boot target is ambiguous"
             ),
         ));
     }
@@ -2141,7 +2183,7 @@ fn identity_blockers(
 }
 
 /// GPT attribute guards for a target partition. Required (bit 0),
-/// hidden (bit 1) and no-automount (bit 2) block delete/shrink;
+/// no-block-IO (bit 1) and legacy-BIOS-bootable (bit 2) block delete/shrink;
 /// growing one only warns. (Reserved bits and type-identity
 /// contradictions are table-wide: see `identity_blockers`.)
 fn attribute_issues(
@@ -2152,11 +2194,15 @@ fn attribute_issues(
 ) {
     for (bit, code, label) in [
         (0u32, "required-partition", "required (GPT attribute bit 0)"),
-        (1, "hidden-partition", "hidden (GPT attribute bit 1)"),
+        (
+            1,
+            "no-block-io-partition",
+            "no-block-IO (GPT attribute bit 1)",
+        ),
         (
             2,
-            "no-automount-partition",
-            "no-automount (GPT attribute bit 2)",
+            "legacy-bootable-partition",
+            "legacy-BIOS-bootable (GPT attribute bit 2)",
         ),
     ] {
         if p.attributes & (1u64 << bit) != 0 {
@@ -4337,7 +4383,11 @@ mod tests {
             first_lba: first,
             last_lba: last,
             name: String::new(),
-            unique_guid: None,
+            // GPT entries carry a PARTUUID; MBR entries (0x.. raw
+            // type) legitimately carry none. Missing identity is
+            // a planner blocker, so clean fixtures state theirs.
+            unique_guid: (!raw_type.starts_with("0x"))
+                .then(|| format!("{index:08x}-1234-1234-1234-1234567890ab")),
             bootable: false,
         }
     }
@@ -4358,7 +4408,13 @@ mod tests {
         let crc = if kind == "MBR" { None } else { Some(true) };
         PartitionTable {
             kind,
-            disk_guid: None,
+            // Clean fixtures carry a disk identity, as the parser
+            // reports for an initialised disk.
+            disk_guid: Some(if kind == "MBR" {
+                "mbr-signature-1234abcd".into()
+            } else {
+                "12345678-1234-1234-1234-1234567890ab".into()
+            }),
             // Geometry matching the 100 MiB / 512-byte fixture disk.
             gpt_geometry: if matches!(kind, "GPT" | "hybrid") {
                 geom(128, 34, 204_766, 204_799)
@@ -5188,11 +5244,11 @@ mod tests {
         let mut req = ResizeRequest::new(2, 10 * MIB);
         req.min_size_bytes = Some(MIB);
         assert!(plan_resize(&t, DISK, SECTOR, &req).has_blocker("extended-container"));
-        // Required/hidden/no-automount block delete and shrink.
+        // Required/no-block-IO/legacy-bootable block delete and shrink.
         for (bit, code) in [
             (1u64, "required-partition"),
-            (2, "hidden-partition"),
-            (4, "no-automount-partition"),
+            (2, "no-block-io-partition"),
+            (4, "legacy-bootable-partition"),
         ] {
             let mut t = gpt_two();
             t.partitions[1].attributes = bit;
@@ -5449,7 +5505,7 @@ mod disk4_opplan_tests {
     fn mbr(parts: Vec<TablePartition>) -> PartitionTable {
         PartitionTable {
             kind: "MBR",
-            disk_guid: None,
+            disk_guid: Some("mbr-signature-1234abcd".into()),
             gpt_geometry: None,
             partitions: parts,
             header_crc_ok: None,
@@ -5558,14 +5614,16 @@ mod depth2_tests {
             first_lba: first,
             last_lba: last,
             name: String::new(),
-            unique_guid: None,
+            // GPT entries carry a PARTUUID; MBR (0x.. raw) none.
+            unique_guid: (!raw.starts_with("0x") && !raw.starts_with("0X"))
+                .then(|| format!("{index:08x}-1234-1234-1234-1234567890ab")),
             bootable: false,
         }
     }
     fn gpt(parts: Vec<TablePartition>) -> PartitionTable {
         PartitionTable {
             kind: "GPT",
-            disk_guid: None,
+            disk_guid: Some("12345678-1234-1234-1234-1234567890ab".into()),
             gpt_geometry: Some(GptGeometry {
                 entry_count: 128,
                 entry_size: 128,
@@ -5583,7 +5641,7 @@ mod depth2_tests {
     fn mbr(parts: Vec<TablePartition>) -> PartitionTable {
         PartitionTable {
             kind: "MBR",
-            disk_guid: None,
+            disk_guid: Some("mbr-signature-1234abcd".into()),
             gpt_geometry: None,
             partitions: parts,
             header_crc_ok: None,
@@ -5728,12 +5786,14 @@ mod depth2_tests {
         let t = mbr(vec![a, b]);
         assert!(plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(1))
             .has_blocker("ambiguous-boot-partition"));
-        // MBR boot flag on GPT is contradictory identity.
+        // GPT legacy-BIOS-bootable is legitimate identity, not a
+        // stray MBR flag: deleting the *other* partition plans
+        // fine (see gpt_legacy_bootable_does_not_brick_planning).
         let mut t = two();
         t.partitions[0].bootable = true;
-        assert!(
-            plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2)).has_blocker("corrupt-boot-flag")
-        );
+        t.partitions[0].attributes = 0b100;
+        let plan = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2));
+        assert!(plan.feasible, "{}", plan.summary());
         // A name stated on MBR (no such field) blocks; so does an
         // unbounded create name even where it would be dropped.
         let mut p = part(1, 2048, 43_007, "Linux", "0x83");
@@ -5745,6 +5805,201 @@ mod depth2_tests {
         let mut req = CreateRequest::new(gap, MIB, "Linux");
         req.name = "x".repeat(300);
         assert!(plan_create(&t, DISK, SECTOR, &req).has_blocker("invalid-name"));
+    }
+
+    #[test]
+    fn gpt_legacy_bootable_does_not_brick_planning() {
+        // Parser shape for a legacy-BIOS-bootable GPT entry:
+        // attribute bit 2 set and bootable=true. That is
+        // legitimate identity, so plans that do not touch the
+        // bootable entry itself stay feasible.
+        let gap = SectorRange::new(43_008, 61_439);
+        let mut t = two();
+        t.partitions[0].bootable = true;
+        t.partitions[0].attributes = 0b100;
+        let plan = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2));
+        assert!(plan.feasible, "{}", plan.summary());
+        assert!(!plan.has_blocker("corrupt-boot-flag"));
+        assert!(!plan.has_blocker("ambiguous-boot-partition"));
+        let plan = plan_create(
+            &t,
+            DISK,
+            SECTOR,
+            &CreateRequest::new(gap, MIB, "Linux filesystem"),
+        );
+        assert!(plan.feasible, "{}", plan.summary());
+        // Growing the other partition, and growing the bootable
+        // one itself (warning, not a blanket blocker).
+        let plan = plan_resize(&t, DISK, SECTOR, &ResizeRequest::new(2, 30 * MIB));
+        assert!(plan.feasible, "{}", plan.summary());
+        let plan = plan_resize(&t, DISK, SECTOR, &ResizeRequest::new(1, 29 * MIB));
+        assert!(plan.feasible, "{}", plan.summary());
+        assert!(plan.has_warning("system-or-boot-grow"));
+        // Target-specific protection remains: deleting or
+        // shrinking the bootable entry itself is refused.
+        assert!(plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(1)).has_blocker("boot-partition"));
+        let mut req = ResizeRequest::new(1, 10 * MIB);
+        req.min_size_bytes = Some(MIB);
+        assert!(plan_resize(&t, DISK, SECTOR, &req).has_blocker("boot-partition-shrink"));
+        // Two GPT legacy-bootable entries still do not brick an
+        // unrelated create (unlike two MBR boot flags, above).
+        let mut t = two();
+        for p in &mut t.partitions {
+            p.bootable = true;
+            p.attributes = 0b100;
+        }
+        let plan = plan_create(
+            &t,
+            DISK,
+            SECTOR,
+            &CreateRequest::new(gap, MIB, "Linux filesystem"),
+        );
+        assert!(plan.feasible, "{}", plan.summary());
+        assert!(!plan.has_blocker("ambiguous-boot-partition"));
+    }
+
+    #[test]
+    fn missing_or_empty_identity_never_feasible() {
+        let gap = SectorRange::new(43_008, 61_439);
+        // Clean baseline: GPT names are optional, so empty names
+        // with real GUIDs plan fine.
+        assert!(plan_delete(&two(), DISK, SECTOR, &DeleteRequest::new(2)).feasible);
+        // Missing/empty disk GUID blocks delete, create and
+        // resize alike (destructive ops bind to no disk).
+        for disk_guid in [None, Some(String::new()), Some("   ".into())] {
+            let mut t = two();
+            t.disk_guid = disk_guid;
+            let plan = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2));
+            assert!(
+                !plan.feasible && plan.has_blocker("corrupt-disk-guid"),
+                "{}",
+                plan.summary()
+            );
+            assert!(plan_create(
+                &t,
+                DISK,
+                SECTOR,
+                &CreateRequest::new(gap, MIB, "Linux filesystem")
+            )
+            .has_blocker("corrupt-disk-guid"));
+            assert!(
+                plan_resize(&t, DISK, SECTOR, &ResizeRequest::new(2, 30 * MIB))
+                    .has_blocker("corrupt-disk-guid")
+            );
+            let mut req = ResizeRequest::new(2, 10 * MIB);
+            req.min_size_bytes = Some(MIB);
+            assert!(plan_resize(&t, DISK, SECTOR, &req).has_blocker("corrupt-disk-guid"));
+        }
+        // Missing/empty unique GUID on the target, and on a
+        // non-target entry (table-wide: rewriting the table
+        // would carry the unbound entry along).
+        for idx in [0, 1] {
+            for unique in [None, Some(String::new())] {
+                let mut t = two();
+                t.partitions[idx].unique_guid = unique;
+                let plan = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2));
+                assert!(
+                    !plan.feasible && plan.has_blocker("corrupt-partition-guid"),
+                    "idx {idx}: {}",
+                    plan.summary()
+                );
+            }
+        }
+        // Empty raw type identity, target or not.
+        for idx in [0, 1] {
+            let mut t = two();
+            t.partitions[idx].raw_type = String::new();
+            let plan = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2));
+            assert!(
+                !plan.feasible && plan.has_blocker("corrupt-type-identity"),
+                "idx {idx}: {}",
+                plan.summary()
+            );
+        }
+        // Empty GPT disk with no disk GUID cannot be created on.
+        let mut t = gpt(vec![]);
+        t.disk_guid = None;
+        assert!(plan_create(
+            &t,
+            DISK,
+            SECTOR,
+            &CreateRequest::new(SectorRange::new(2048, 43_007), MIB, "Linux filesystem")
+        )
+        .has_blocker("corrupt-disk-guid"));
+        // MBR: missing/zero/empty signature and empty raw type
+        // block; a clean MBR entry (no PARTUUID, no name — both
+        // legitimately absent) deletes fine.
+        let clean = mbr(vec![part(1, 2048, 43_007, "Linux", "0x83")]);
+        assert!(plan_delete(&clean, DISK, SECTOR, &DeleteRequest::new(1)).feasible);
+        for disk_guid in [
+            None,
+            Some(String::new()),
+            Some("mbr-signature-00000000".into()),
+        ] {
+            let mut t = clean.clone();
+            t.disk_guid = disk_guid;
+            let plan = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(1));
+            assert!(
+                !plan.feasible && plan.has_blocker("corrupt-disk-guid"),
+                "{}",
+                plan.summary()
+            );
+        }
+        let mut t = clean;
+        t.partitions[0].raw_type = String::new();
+        assert!(plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(1))
+            .has_blocker("corrupt-type-identity"));
+    }
+
+    #[test]
+    fn bind_plan_to_disk_never_rebinds_or_blanks() {
+        let t = two();
+        let disk = live_disk();
+        let mut plan = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2));
+        assert!(plan.feasible, "{}", plan.summary());
+        assert!(bind_plan_to_disk(&mut plan, &disk, DISK));
+        let bound = plan.expected_disk_fingerprint.clone();
+        assert!(bound.as_deref().is_some_and(|fp| !fp.is_empty()));
+        // Re-binding the same identity is idempotent.
+        assert!(bind_plan_to_disk(&mut plan, &disk, DISK));
+        assert_eq!(plan.expected_disk_fingerprint, bound);
+        // A different disk (same size) cannot silently rebind a
+        // confirmed plan, and the stored fingerprint survives.
+        let mut other = live_disk();
+        other.name = "sdb".into();
+        assert!(!bind_plan_to_disk(&mut plan, &other, DISK));
+        assert_eq!(plan.expected_disk_fingerprint, bound);
+        let mut other = live_disk();
+        other.model = Some("Other SSD".into());
+        assert!(!bind_plan_to_disk(&mut plan, &other, DISK));
+        assert_eq!(plan.expected_disk_fingerprint, bound);
+        // Blank disk identity refuses and never blanks the
+        // existing binding.
+        let mut blank = live_disk();
+        blank.name = String::new();
+        assert!(!bind_plan_to_disk(&mut plan, &blank, DISK));
+        assert_eq!(plan.expected_disk_fingerprint, bound);
+        // Blank identity on an unbound plan leaves it unbound.
+        for name in ["", "   "] {
+            let mut fresh = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2));
+            let mut blank = live_disk();
+            blank.name = name.into();
+            assert!(!bind_plan_to_disk(&mut fresh, &blank, DISK));
+            assert!(fresh.expected_disk_fingerprint.is_none());
+        }
+        // Blank plan fingerprints refuse, leaving the plan as-is:
+        // a blank table fingerprint, and a pre-existing blank or
+        // foreign disk fingerprint, are never overwritten.
+        let mut fresh = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2));
+        fresh.expected_table_fingerprint = String::new();
+        assert!(!bind_plan_to_disk(&mut fresh, &disk, DISK));
+        assert!(fresh.expected_disk_fingerprint.is_none());
+        for existing in ["", "   ", "0123456789abcdef"] {
+            let mut fresh = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2));
+            fresh.expected_disk_fingerprint = Some(existing.into());
+            assert!(!bind_plan_to_disk(&mut fresh, &disk, DISK));
+            assert_eq!(fresh.expected_disk_fingerprint.as_deref(), Some(existing));
+        }
     }
 
     #[test]
