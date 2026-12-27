@@ -39,12 +39,7 @@ pub const MAX_QUARANTINE_ROWS: usize = 200;
 pub const MAX_DIAGNOSTIC_ERRORS: usize = 64;
 
 fn clean(s: &str, max: usize) -> String {
-    s.chars()
-        .filter(|c| !c.is_control())
-        .take(max)
-        .collect::<String>()
-        .trim()
-        .to_string()
+    foundation::text::clean_line(s, max)
 }
 
 fn q(s: &str) -> String {
