@@ -6,6 +6,20 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0541 cycle 2026-12-27: Mail claimed attachment-size cap at ingest
+
+- Attachment sizes claimed by untrusted metadata (JMAP
+  `size`, store-file JSON, TNEF `PR_ATTACH_SIZE`) are now
+  clamped at ingest to `MAX_CLAIMED_ATTACHMENT_BYTES`
+  (256 MiB, the largest message this client imports or
+  sends) instead of being stored verbatim, so display,
+  audit, retention, quota, search, and sieve decisions
+  read a bounded value. The message still loads; sizes
+  measured from bytes in hand are untouched, and
+  downstream totals still saturate as defense in depth.
+  Regression tests pin the bound at the store and JMAP
+  ingest boundaries and that normal sizes pass through.
+
 ### Chief 0011 cycle 2026-12-27: Notes extreme-delta clamp hardening
 
 - `EditorBuffer::move_vertical` and the note-list
