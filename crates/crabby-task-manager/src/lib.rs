@@ -153,11 +153,7 @@ use crabby_suite_ui::{adler32, png_chunk};
 /// accepts `+1`/`001`, which `/proc` never prints — accepting
 /// them lets a fake/hostile file pass as kernel output.
 fn canon_u64(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_u64_option(s)
 }
 
 fn canon_u32(s: &str) -> Option<u32> {

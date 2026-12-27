@@ -162,15 +162,51 @@ impl Bundle {
     /// Complete-my-bundle quote: owned items credit their
     /// individual price against the bundle price.
     pub fn quote(&self, owned: &[String]) -> Result<BundleQuote, String> {
-        for app in owned {
+        // `owned` is caller-sized with no cap (agent/CLI csv),
+        // so the old per-entry full-list duplicate scan was
+        // O(n^2) and the per-item `owned.contains` O(items*n).
+        // One borrowed-key map makes both O(n log n) with no
+        // clones. Error precedence is preserved exactly: the
+        // old loop, at each index in order, validated that
+        // entry first and then refused if it occurred anywhere
+        // else in the list — so the earliest index that is
+        // invalid or duplicated decides, validation winning a
+        // tie at the same index, and a duplicate whose first
+        // occurrence precedes a later invalid entry is still
+        // reported first.
+        let mut first_at: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
+        let mut first_duplicate: Option<usize> = None;
+        for (index, app) in owned.iter().enumerate() {
+            match first_at.get(app.as_str()) {
+                Some(&first) => {
+                    first_duplicate = Some(match first_duplicate {
+                        Some(earlier) => earlier.min(first),
+                        None => first,
+                    });
+                }
+                None => {
+                    first_at.insert(app.as_str(), index);
+                }
+            }
+        }
+        for (index, app) in owned.iter().enumerate() {
+            if let Some(duplicate) = first_duplicate {
+                if duplicate < index {
+                    return Err(format!(
+                        "owned list repeats {:?}; refusing",
+                        owned[duplicate]
+                    ));
+                }
+            }
             valid_label(app, "owned app id")?;
-            if owned.iter().filter(|o| *o == app).count() > 1 {
+            if first_duplicate == Some(index) {
                 return Err(format!("owned list repeats {app:?}; refusing"));
             }
         }
         let (mut owned_items, mut missing) = (Vec::new(), Vec::new());
         for item in &self.items {
-            if owned.contains(&item.app_id) {
+            if first_at.contains_key(item.app_id.as_str()) {
                 owned_items.push(item.clone());
             } else {
                 missing.push(item.clone());
@@ -585,6 +621,57 @@ mod tests {
                 "com.crabbyfiles.notes".into()
             ])
             .is_err());
+    }
+
+    #[test]
+    fn quote_owned_error_precedence_and_large_list() {
+        let bundles = Bundles::demo();
+        let bundle = bundles.get("crabby-essentials").unwrap();
+        let owned = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // A duplicate whose first occurrence precedes a later
+        // invalid entry is reported first (the old scan saw
+        // the repeat from the first occurrence's index).
+        assert_eq!(
+            bundle.quote(&owned(&["a", "", "a"])).unwrap_err(),
+            "owned list repeats \"a\"; refusing"
+        );
+        assert_eq!(
+            bundle.quote(&owned(&["a", "b", "b", ""])).unwrap_err(),
+            "owned list repeats \"b\"; refusing"
+        );
+        // The earliest duplicated first occurrence wins even
+        // when another repeat is encountered earlier in a
+        // left-to-right scan.
+        assert_eq!(
+            bundle.quote(&owned(&["b", "a", "a", "b"])).unwrap_err(),
+            "owned list repeats \"b\"; refusing"
+        );
+        // An invalid entry before any duplicate's first
+        // occurrence wins, as does validation on a tie (the
+        // duplicated entry itself is invalid).
+        assert!(bundle
+            .quote(&owned(&["", "a", "a"]))
+            .unwrap_err()
+            .contains("empty or padded"));
+        assert!(bundle
+            .quote(&owned(&["", ""]))
+            .unwrap_err()
+            .contains("empty or padded"));
+        // Duplicate matching stays exact/case-sensitive.
+        assert!(bundle.quote(&owned(&["App", "app"])).is_ok());
+        // Large caller-sized list: distinct ids plus one real
+        // item at the end quote exactly; a repeat of the
+        // first id at the far end still refuses by name.
+        let mut large: Vec<String> = (0..50_000).map(|i| format!("com.example.app{i}")).collect();
+        large.push("com.crabbyfiles.notes".into());
+        let quote = bundle.quote(&large).unwrap();
+        assert_eq!(quote.owned_credit_cents, 499);
+        assert_eq!(quote.missing.len(), 2);
+        large.push("com.example.app0".into());
+        assert_eq!(
+            bundle.quote(&large).unwrap_err(),
+            "owned list repeats \"com.example.app0\"; refusing"
+        );
     }
 
     #[test]
