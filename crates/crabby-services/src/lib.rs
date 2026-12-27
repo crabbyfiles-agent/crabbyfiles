@@ -248,6 +248,26 @@ impl Service {
 
     /// Identity key distinguishing same-label jobs in different
     /// launchd domains; plain id for every other backend.
+    /// Allocation-free `identity_key() == key` (per-frame row
+    /// and selection compares must not mint a String per row).
+    pub fn identity_matches(&self, key: &str) -> bool {
+        match (self.backend, self.launchd_domain) {
+            (Backend::Launchd, Some(LaunchdDomain::System)) => {
+                key.strip_prefix("system/") == Some(self.id.as_str())
+            }
+            (Backend::Launchd, Some(LaunchdDomain::Gui(uid))) => {
+                let Some(rest) = key.strip_prefix("gui/") else {
+                    return false;
+                };
+                let Some((uid_part, label)) = rest.split_once('/') else {
+                    return false;
+                };
+                uid_part.parse::<u32>() == Ok(uid) && label == self.id
+            }
+            _ => key == self.id,
+        }
+    }
+
     pub fn identity_key(&self) -> String {
         match (self.backend, self.launchd_domain) {
             (Backend::Launchd, Some(domain)) => domain.target(&self.id),
@@ -274,6 +294,8 @@ pub struct ServiceDetail {
     pub tasks_current: Option<u64>,
     pub active_since: String,
     pub requires: Vec<String>,
+    pub requisite: Vec<String>,
+    pub binds_to: Vec<String>,
     pub wants: Vec<String>,
     pub after: Vec<String>,
     pub before: Vec<String>,
@@ -305,6 +327,8 @@ impl std::fmt::Debug for ServiceDetail {
             .field("tasks_current", &self.tasks_current)
             .field("active_since", &debug_redacted(&self.active_since, 128))
             .field("requires", &deps(&self.requires))
+            .field("requisite", &deps(&self.requisite))
+            .field("binds_to", &deps(&self.binds_to))
             .field("wants", &deps(&self.wants))
             .field("after", &deps(&self.after))
             .field("before", &deps(&self.before))
@@ -793,7 +817,7 @@ pub fn parse_systemctl_show(text: &str) -> ServiceDetail {
     // incarnation). Values sanitised/capped, dependency ids
     // validated and de-duplicated; a dependency list cut at the
     // cap poisons too instead of presenting as complete.
-    const KNOWN_KEYS: [&str; 20] = [
+    const KNOWN_KEYS: [&str; 22] = [
         "Id",
         "Description",
         "LoadState",
@@ -810,6 +834,8 @@ pub fn parse_systemctl_show(text: &str) -> ServiceDetail {
         "ActiveEnterTimestamp",
         "ExecStart",
         "Requires",
+        "Requisite",
+        "BindsTo",
         "Wants",
         "After",
         "Before",
@@ -954,6 +980,16 @@ pub fn parse_systemctl_show(text: &str) -> ServiceDetail {
             "Requires" => {
                 let (v, over) = deps(raw_value);
                 d.requires = v;
+                poisoned |= over;
+            }
+            "Requisite" => {
+                let (v, over) = deps(raw_value);
+                d.requisite = v;
+                poisoned |= over;
+            }
+            "BindsTo" => {
+                let (v, over) = deps(raw_value);
+                d.binds_to = v;
                 poisoned |= over;
             }
             "Wants" => {
@@ -2112,8 +2148,21 @@ pub fn run_action_target(
         if output.timed_out {
             return Err(format!("{program} timed out after 60s"));
         }
-        if output.status.success() {
+        if output.clean_success() {
             Ok(format!("{}: {} done", id, action.verb()))
+        } else if output.status.success() && !output.truncated {
+            Err(format!(
+                "{} {}: exited 0 but wrote to stderr: {}",
+                display_id(id),
+                action.verb(),
+                redact_exec_capped(&String::from_utf8_lossy(&output.stderr), 512)
+            ))
+        } else if output.status.success() {
+            Err(format!(
+                "{} {}: output exceeded the capture cap; refusing to report success",
+                display_id(id),
+                action.verb()
+            ))
         } else {
             Err(describe_action_error(
                 action,
@@ -2660,6 +2709,9 @@ pub fn discover() -> Discovery {
                 let (mut services, units_partial) =
                     parse_systemctl_list_units_checked(&String::from_utf8_lossy(&out.stdout));
                 let mut partial: Vec<&str> = Vec::new();
+                if out.stderr_nonblank() {
+                    partial.push("list-units exited 0 but wrote to stderr");
+                }
                 if units_partial {
                     partial.push("list-units exceeded the 8192-line cap");
                 }
@@ -2675,6 +2727,9 @@ pub fn discover() -> Discovery {
                     8 * 1024 * 1024,
                 ) {
                     Ok(files) if files.success() => {
+                        if files.stderr_nonblank() {
+                            partial.push("list-unit-files exited 0 but wrote to stderr");
+                        }
                         let (map, files_partial) =
                             parse_unit_files_checked(&String::from_utf8_lossy(&files.stdout));
                         if files_partial {
@@ -2939,6 +2994,13 @@ pub fn service_detail(backend: Backend, id: &str) -> Result<ServiceDetail, Strin
                 "systemctl show output exceeded the capture cap; refusing partial detail".into(),
             );
         }
+        if out.status.success() && out.stderr_nonblank() {
+            return Err(format!(
+                "Could not load detail for {}: systemctl exited 0 but wrote to stderr: {}",
+                display_id(id),
+                redact_exec_capped(&String::from_utf8_lossy(&out.stderr), 512)
+            ));
+        }
         if !out.status.success() {
             if let Some(d) = unitfiles::unit_file_detail(id) {
                 return checked_service_detail(backend, id, d);
@@ -3155,6 +3217,19 @@ pub struct AgentApi {
     /// stale confirmations expire instead of executing later
     /// against a changed system.
     armed_at: Option<std::time::Instant>,
+    /// Discovery was partial/failed: reads work, control is
+    /// refused (the row being acted on may be a stale or
+    /// incomplete picture). Set from `Discovery::source_note`.
+    degraded: bool,
+}
+
+/// Whether a discovery source note means partial/failed
+/// discovery rather than an authoritative listing.
+pub(crate) fn discovery_degraded(source_note: &str) -> bool {
+    let lower = source_note.to_ascii_lowercase();
+    ["failed", "unavailable", "not wired up", "partial listing"]
+        .iter()
+        .any(|m| lower.contains(m))
 }
 
 /// How long an armed agent confirmation stays confirmable.
@@ -3196,11 +3271,15 @@ impl AgentApi {
             permissions,
             gate: ConfirmationGate::new(),
             armed_at: None,
+            degraded: false,
         }
     }
 
     pub fn from_discovery(d: Discovery, permissions: AgentPermissions) -> Self {
-        Self::new_captured(d.services, d.backend, permissions, d.captured_at)
+        let degraded = discovery_degraded(&d.source_note);
+        let mut api = Self::new_captured(d.services, d.backend, permissions, d.captured_at);
+        api.degraded = degraded;
+        api
     }
 
     /// Replace the snapshot with a fresh discovery. Any armed
@@ -3209,9 +3288,47 @@ impl AgentApi {
     pub fn refresh(&mut self, d: Discovery) {
         self.gate.cancel();
         self.armed_at = None;
+        self.degraded = discovery_degraded(&d.source_note);
         self.services = d.services;
         self.backend = d.backend;
         self.captured_at = d.captured_at;
+    }
+
+    /// Replace the snapshot with fresh discovery, preserving an
+    /// armed confirmation only if the fresh list still shows
+    /// the exact incarnation armed (backend/domain/id/state/
+    /// startup/pid, still available, discovery not degraded).
+    /// Otherwise the arm is cancelled (audited) — confirming
+    /// against the stale snapshot alone could stop a new
+    /// incarnation that restarted after arming. Returns
+    /// whether the arm survived. The confirm TTL is unchanged.
+    /// Callers must revalidate between arm and confirm; the
+    /// GUI does the equivalent re-discovery before confirming.
+    pub fn refresh_revalidate(&mut self, d: Discovery) -> bool {
+        let degraded = discovery_degraded(&d.source_note);
+        let preserved = !degraded
+            && self.gate.pending.as_ref().is_some_and(|pending| {
+                let mut matches = d.services.iter().filter(|svc| {
+                    svc.backend == pending.backend
+                        && svc.launchd_domain == pending.launchd_domain
+                        && svc.id == pending.service_id
+                });
+                match (matches.next(), matches.next()) {
+                    (Some(svc), None) => {
+                        pending.matches_service(svc) && pending.action.availability(svc).is_ok()
+                    }
+                    _ => false,
+                }
+            });
+        if !preserved {
+            self.gate.cancel();
+            self.armed_at = None;
+        }
+        self.degraded = degraded;
+        self.services = d.services;
+        self.backend = d.backend;
+        self.captured_at = d.captured_at;
+        preserved
     }
 
     pub fn captured_at(&self) -> i64 {
@@ -3436,6 +3553,13 @@ impl AgentApi {
             self.armed_at = None;
             self.gate.record_refusal(action, id, &stale);
             return Err(stale);
+        }
+        if self.degraded {
+            self.gate.discard_pending();
+            self.armed_at = None;
+            let msg = "discovery was partial or failed; refresh with a complete listing before controlling services";
+            self.gate.record_refusal(action, id, msg);
+            return Err(msg.into());
         }
         // Resolution failures (no such / ambiguous / blank id, or
         // can_read revoked since arming) are audited refusals too,
@@ -3985,6 +4109,16 @@ impl BoundedOutput {
         // Truncated output is a partial listing/detail, never a
         // complete one (a failed unit may be past the cut).
         !self.timed_out && !self.truncated && self.status.success()
+    }
+    /// Exit 0 with non-blank stderr is not a clean success
+    /// (the winmac launchctl path already refused it; the
+    /// systemctl/service paths reported "done" / a complete
+    /// listing while the manager was warning on stderr).
+    pub fn stderr_nonblank(&self) -> bool {
+        self.stderr.iter().any(|b| !b.is_ascii_whitespace())
+    }
+    pub fn clean_success(&self) -> bool {
+        self.success() && !self.stderr_nonblank()
     }
     pub fn stdout_text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
@@ -6367,13 +6501,10 @@ mod services5_resume1_tests {
 
     #[test]
     fn agent_unknown_age_refresh_disarm_and_gate_fingerprint() {
-        let running = svc(
-            "cron.service",
-            Backend::Systemd,
-            ServiceState::Running,
-            Startup::Enabled,
-            Some(42),
-        );
+        let mut running = Service::new("cron.service", Backend::Systemd);
+        running.state = ServiceState::Running;
+        running.startup = Startup::Enabled;
+        running.main_pid = Some(42);
         let perms = AgentPermissions {
             can_read: true,
             can_control: true,
@@ -7298,5 +7429,73 @@ mod services_residuals_lib_tests {
         );
         svc.description = "ordinary description".into();
         assert!(service_json(&svc).contains("ordinary description"));
+    }
+
+    #[test]
+    fn residuals2_agent_revalidate_and_degraded() {
+        let mut running = Service::new("cron.service", Backend::Systemd);
+        running.state = ServiceState::Running;
+        running.startup = Startup::Enabled;
+        running.main_pid = Some(42);
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let disc = |svc: Service, note: &str| Discovery {
+            captured_at: now_unix_secs(),
+            services: vec![svc],
+            backend: Backend::Systemd,
+            source_note: note.into(),
+        };
+        // Arm, service restarts (new pid), revalidate disarms.
+        let mut api = AgentApi::from_discovery(disc(running.clone(), "systemd"), perms);
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, false, |_, _| panic!("arm"))
+            .is_err());
+        let mut restarted = running.clone();
+        restarted.main_pid = Some(99);
+        assert!(!api.refresh_revalidate(disc(restarted, "systemd")));
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, true, |_, _| {
+                panic!("must not stop new incarnation")
+            })
+            .is_err());
+        // Same incarnation: arm survives revalidation and confirms.
+        let mut api = AgentApi::from_discovery(disc(running.clone(), "systemd"), perms);
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, false, |_, _| panic!("arm"))
+            .is_err());
+        assert!(api.refresh_revalidate(disc(running.clone(), "systemd")));
+        let out = api
+            .request_action_with("cron.service", Action::Stop, true, |a, id| {
+                Ok(format!("{} {id}", a.verb()))
+            })
+            .unwrap();
+        assert_eq!(out, "stop cron.service");
+        // Degraded discovery cannot arm control.
+        let mut api =
+            AgentApi::from_discovery(disc(running, "partial listing: list-units failed"), perms);
+        let err = api
+            .request_action_with("cron.service", Action::Stop, false, |_, _| panic!("arm"))
+            .unwrap_err();
+        assert!(err.contains("partial or failed"), "{err}");
+    }
+
+    #[test]
+    fn residuals2_exit0_stderr_not_clean_success() {
+        let status = std::process::Command::new("true").status().unwrap();
+        let mk = |stderr: &[u8], truncated: bool| BoundedOutput {
+            stdout: Vec::new(),
+            stderr: stderr.to_vec(),
+            status,
+            timed_out: false,
+            truncated,
+        };
+        assert!(mk(b"", false).clean_success());
+        assert!(mk(b"  \n", false).clean_success());
+        assert!(!mk(b"warning: something", false).clean_success());
+        assert!(mk(b"warning: something", false).stderr_nonblank());
+        assert!(!mk(b"", true).clean_success());
     }
 }

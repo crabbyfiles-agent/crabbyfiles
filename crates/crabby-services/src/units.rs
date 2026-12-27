@@ -534,6 +534,8 @@ struct GraphUnit<'a> {
     is_template: bool,
     aliases: &'a [String],
     requires: &'a [String],
+    requisite: &'a [String],
+    binds_to: &'a [String],
     wants: &'a [String],
     after: &'a [String],
     before: &'a [String],
@@ -605,6 +607,8 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
             is_template: parsed_name.is_template,
             aliases: capped(&u.aliases, &mut budget, &mut input_truncated),
             requires: capped(&u.requires, &mut budget, &mut input_truncated),
+            requisite: capped(&u.requisite, &mut budget, &mut input_truncated),
+            binds_to: capped(&u.binds_to, &mut budget, &mut input_truncated),
             wants: capped(&u.wants, &mut budget, &mut input_truncated),
             after: capped(&u.after, &mut budget, &mut input_truncated),
             before: capped(&u.before, &mut budget, &mut input_truncated),
@@ -674,6 +678,8 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
         for dep in u
             .requires
             .iter()
+            .chain(u.requisite.iter())
+            .chain(u.binds_to.iter())
             .chain(u.wants.iter())
             .chain(u.after.iter())
             .chain(u.before.iter())
@@ -688,7 +694,13 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
                 missing_pairs.insert((u.id, dep.as_str()));
             }
         }
-        for dep in u.requires.iter().chain(u.wants.iter()) {
+        for dep in u
+            .requires
+            .iter()
+            .chain(u.requisite.iter())
+            .chain(u.binds_to.iter())
+            .chain(u.wants.iter())
+        {
             if let Some(real) = resolve(dep.as_str()) {
                 wanted_by.entry(real).or_default().insert(u.id);
             }
@@ -747,6 +759,8 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
             .after
             .iter()
             .chain(u.requires.iter())
+            .chain(u.requisite.iter())
+            .chain(u.binds_to.iter())
             .filter_map(|d| resolve(d.as_str()))
             .collect();
         deps.sort();

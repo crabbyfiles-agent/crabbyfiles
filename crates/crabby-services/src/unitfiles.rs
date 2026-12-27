@@ -33,6 +33,12 @@ pub struct UnitFile {
     /// the enablement the unit declares.
     pub required_by: Vec<String>,
     pub requires: Vec<String>,
+    /// [Unit] Requisite= / BindsTo=, kept apart from `requires`:
+    /// an empty assignment resets only its own directive in
+    /// systemd, so one shared slot let `BindsTo=` wipe a base
+    /// unit's `Requires=` (and vice versa) across drop-ins.
+    pub requisite: Vec<String>,
+    pub binds_to: Vec<String>,
     pub wants: Vec<String>,
     pub after: Vec<String>,
     pub before: Vec<String>,
@@ -99,6 +105,8 @@ impl std::fmt::Debug for UnitFile {
             .field("wanted_by", &red_list(&self.wanted_by))
             .field("required_by", &red_list(&self.required_by))
             .field("requires", &red_list(&self.requires))
+            .field("requisite", &red_list(&self.requisite))
+            .field("binds_to", &red_list(&self.binds_to))
             .field("wants", &red_list(&self.wants))
             .field("after", &red_list(&self.after))
             .field("before", &red_list(&self.before))
@@ -306,6 +314,8 @@ impl UnitFile {
             },
             user: clean_user(&self.user).unwrap_or_default(),
             requires: deps(&self.requires),
+            requisite: deps(&self.requisite),
+            binds_to: deps(&self.binds_to),
             wants: deps(&self.wants),
             after: deps(&self.after),
             before: deps(&self.before),
@@ -1446,9 +1456,9 @@ fn parse_unit_text_into(u: &mut UnitFile, text: &str, exec: &mut ExecParseState)
             continue;
         }
         let list_slot = match (section.as_str(), key) {
-            ("Unit", "Requires") | ("Unit", "Requisite") | ("Unit", "BindsTo") => {
-                Some(&mut u.requires)
-            }
+            ("Unit", "Requires") => Some(&mut u.requires),
+            ("Unit", "Requisite") => Some(&mut u.requisite),
+            ("Unit", "BindsTo") => Some(&mut u.binds_to),
             ("Unit", "Wants") => Some(&mut u.wants),
             ("Unit", "After") => Some(&mut u.after),
             ("Unit", "Before") => Some(&mut u.before),
@@ -1950,7 +1960,26 @@ pub fn enumerate_unit_files_report_in_kinds(
     const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
     const MAX_DROPINS: usize = 64;
     let mut truncated = dirs.len() > 64;
-    let dirs = &dirs[..dirs.len().min(64)];
+    // Caller-supplied dirs are untrusted input too: an over-long
+    // or control-laden path is refused (and flagged), not
+    // cloned into every candidate path / probed per unit.
+    let usable_dirs: Vec<PathBuf> = dirs
+        .iter()
+        .take(64)
+        .filter(|d| {
+            let ok = d.as_os_str().len() <= 4096
+                && !d
+                    .to_string_lossy()
+                    .chars()
+                    .any(|c| c.is_control() || crate::bundle::is_format_char(c));
+            if !ok {
+                truncated = true;
+            }
+            ok
+        })
+        .cloned()
+        .collect();
+    let dirs: &[PathBuf] = &usable_dirs;
     let mut scanned = 0usize;
     let mut total_bytes: u64 = 0;
 
@@ -2187,13 +2216,15 @@ pub fn enumerate_unit_files_report_in_kinds(
     // search path) are not second units: they name the target.
     let mut alias_links: Vec<(String, String, PathBuf)> = Vec::new();
     let mut alias_names: HashSet<String> = HashSet::new();
+    let mut alias_probes = 0usize;
     for candidates in &per_dir {
         for cand in candidates {
             let name = &cand.name;
             if seen.contains_key(name) || alias_names.contains(name) {
                 continue;
             }
-            if cand.is_symlink {
+            if cand.is_symlink && alias_probes < MAX_UNITS * 2 {
+                alias_probes += 1;
                 if let Ok(target) = std::fs::read_link(&cand.path) {
                     let target_name = target
                         .file_name()
@@ -2231,18 +2262,41 @@ pub fn enumerate_unit_files_report_in_kinds(
                 continue;
             }
             let path = &cand.path;
-            let mut u = match read_unit_file_bounded(path) {
-                UnitRead::Masked => UnitFile {
+            // Byte budget gates the read itself, not just the
+            // parse: checking after reading let 4096 x 256KiB
+            // candidates be read (twice, with the verify
+            // re-read) under a 64MiB budget. Past budget the
+            // unit tombstones unread (masked links still
+            // recognised by their cheap read_link target).
+            let mut u = if total_bytes > MAX_TOTAL_BYTES {
+                truncated = true;
+                let masked = std::fs::read_link(path).is_ok_and(|t| t == Path::new("/dev/null"));
+                UnitFile {
                     id: name.clone(),
                     path: path.display().to_string(),
-                    masked: true,
+                    description: if masked {
+                        String::new()
+                    } else {
+                        "unit file past the enumeration byte budget (shadows lower-precedence copies)"
+                            .into()
+                    },
+                    masked,
+                    incomplete: !masked,
                     ..Default::default()
-                },
-                UnitRead::Bytes(bytes) => {
-                    total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-                    if total_bytes > MAX_TOTAL_BYTES {
-                        truncated = true;
-                        UnitFile {
+                }
+            } else {
+                match read_unit_file_bounded(path) {
+                    UnitRead::Masked => UnitFile {
+                        id: name.clone(),
+                        path: path.display().to_string(),
+                        masked: true,
+                        ..Default::default()
+                    },
+                    UnitRead::Bytes(bytes) => {
+                        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                        if total_bytes > MAX_TOTAL_BYTES {
+                            truncated = true;
+                            UnitFile {
                             id: name.clone(),
                             path: path.display().to_string(),
                             description:
@@ -2251,8 +2305,8 @@ pub fn enumerate_unit_files_report_in_kinds(
                             incomplete: true,
                             ..Default::default()
                         }
-                    } else {
-                        match std::str::from_utf8(&bytes) {
+                        } else {
+                            match std::str::from_utf8(&bytes) {
                             Ok(text) => {
                                 let mut u = new_unit_file(name, &path.display().to_string());
                                 let mut exec = ExecParseState::default();
@@ -2282,6 +2336,17 @@ pub fn enumerate_unit_files_report_in_kinds(
                                 // instance dir wins.
                                 for dir in dirs {
                                     for dropin_name in &dropin_names {
+                                        // Probes are work too: a
+                                        // missing/empty drop-in dir
+                                        // consumed no budget, so
+                                        // units x dirs x names
+                                        // probed unbounded.
+                                        scanned += 1;
+                                        if scanned > MAX_SCANNED {
+                                            truncated = true;
+                                            u.incomplete = true;
+                                            continue;
+                                        }
                                         let dropin_dir = dir.join(dropin_name);
                                         if std::fs::symlink_metadata(&dropin_dir)
                                             .map(|m| m.file_type().is_symlink())
@@ -2343,6 +2408,11 @@ pub fn enumerate_unit_files_report_in_kinds(
                                     dropin_files.truncate(MAX_DROPINS);
                                 }
                                 for (_, dropin_path) in &dropin_files {
+                                    if total_bytes > MAX_TOTAL_BYTES {
+                                        truncated = true;
+                                        u.incomplete = true;
+                                        continue;
+                                    }
                                     match read_unit_file_bounded(dropin_path) {
                                         UnitRead::Masked => {}
                                         UnitRead::Bytes(dropin_bytes) => {
@@ -2384,20 +2454,22 @@ pub fn enumerate_unit_files_report_in_kinds(
                                 ..Default::default()
                             },
                         }
+                        }
                     }
+                    // Tombstone: a higher-precedence unit that
+                    // cannot be read (unreadable/FIFO/oversized/
+                    // dangling) shadows lower-precedence copies;
+                    // resurrecting the vendor unit would list a
+                    // definition systemd would not use.
+                    UnitRead::Unreadable => UnitFile {
+                        id: name.clone(),
+                        path: path.display().to_string(),
+                        description: "unreadable unit file (shadows lower-precedence copies)"
+                            .into(),
+                        incomplete: true,
+                        ..Default::default()
+                    },
                 }
-                // Tombstone: a higher-precedence unit that
-                // cannot be read (unreadable/FIFO/oversized/
-                // dangling) shadows lower-precedence copies;
-                // resurrecting the vendor unit would list a
-                // definition systemd would not use.
-                UnitRead::Unreadable => UnitFile {
-                    id: name.clone(),
-                    path: path.display().to_string(),
-                    description: "unreadable unit file (shadows lower-precedence copies)".into(),
-                    incomplete: true,
-                    ..Default::default()
-                },
             };
             u.enabled_link = link_enables(&enabled, name, &u.aliases, &u.wanted_by, &u.required_by);
             seen.insert(name.clone(), u);
@@ -2455,28 +2527,52 @@ pub fn enumerate_unit_files_report_in_kinds(
             truncated = true;
             continue;
         }
+        if total_bytes > MAX_TOTAL_BYTES {
+            truncated = true;
+            seen.insert(
+                alias.clone(),
+                UnitFile {
+                    id: alias,
+                    path: path.display().to_string(),
+                    description:
+                        "alias target past the enumeration byte budget (shadows lower-precedence copies)"
+                            .into(),
+                    incomplete: true,
+                    ..Default::default()
+                },
+            );
+            continue;
+        }
         match read_unit_file_bounded(&path) {
-            UnitRead::Bytes(bytes) => match std::str::from_utf8(&bytes) {
-                Ok(text) => {
-                    let mut u = parse_unit_file(&alias, &path.display().to_string(), text);
-                    u.enabled_link =
-                        link_enables(&enabled, &alias, &u.aliases, &u.wanted_by, &u.required_by);
-                    seen.insert(alias, u);
+            UnitRead::Bytes(bytes) => {
+                total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                match std::str::from_utf8(&bytes) {
+                    Ok(text) => {
+                        let mut u = parse_unit_file(&alias, &path.display().to_string(), text);
+                        u.enabled_link = link_enables(
+                            &enabled,
+                            &alias,
+                            &u.aliases,
+                            &u.wanted_by,
+                            &u.required_by,
+                        );
+                        seen.insert(alias, u);
+                    }
+                    Err(_) => {
+                        truncated = true;
+                        seen.insert(
+                            alias.clone(),
+                            UnitFile {
+                                id: alias,
+                                path: path.display().to_string(),
+                                description: "alias target is not valid UTF-8".into(),
+                                incomplete: true,
+                                ..Default::default()
+                            },
+                        );
+                    }
                 }
-                Err(_) => {
-                    truncated = true;
-                    seen.insert(
-                        alias.clone(),
-                        UnitFile {
-                            id: alias,
-                            path: path.display().to_string(),
-                            description: "alias target is not valid UTF-8".into(),
-                            incomplete: true,
-                            ..Default::default()
-                        },
-                    );
-                }
-            },
+            }
             UnitRead::Masked => {
                 seen.insert(
                     alias.clone(),
@@ -4789,7 +4885,9 @@ mod services_depth2_tests {
             "/x",
             "[Unit]\nRequisite=db.service\nBindsTo=cache.service\n[Install]\nRequiredBy=multi-user.target\n",
         );
-        assert_eq!(u.requires, ["db.service", "cache.service"]);
+        assert!(u.requires.is_empty());
+        assert_eq!(u.requisite, ["db.service"]);
+        assert_eq!(u.binds_to, ["cache.service"]);
         assert_eq!(u.wanted_by, Vec::<String>::new());
         assert_eq!(u.required_by, ["multi-user.target"]);
         assert_eq!(u.startup(), Startup::Disabled);
@@ -5110,5 +5208,25 @@ mod services_residuals_tests {
         assert!(!enabled("a2.service"), "ambiguous alias claimant");
         assert!(find("a1.service").is_some_and(|u| u.incomplete));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn residuals2_requires_requisite_binds_to_separate_slots() {
+        let u = parse_unit_file(
+            "app.service",
+            "/etc/systemd/system/app.service",
+            "[Unit]\nRequires=db.service shared.service\nRequisite=req.service shared.service\nBindsTo=cache.service\nBindsTo=\nBindsTo=cache2.service\n",
+        );
+        // Empty BindsTo= reset only its own slot.
+        assert_eq!(u.requires, vec!["db.service", "shared.service"]);
+        assert_eq!(u.requisite, vec!["req.service", "shared.service"]);
+        assert_eq!(u.binds_to, vec!["cache2.service"]);
+        let u = parse_unit_file(
+            "app.service",
+            "/etc/systemd/system/app.service",
+            "[Unit]\nBindsTo=cache.service\nRequires=\n",
+        );
+        assert!(u.requires.is_empty());
+        assert_eq!(u.binds_to, vec!["cache.service"]);
     }
 }

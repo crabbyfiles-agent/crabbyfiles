@@ -847,6 +847,9 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
             "response",
             "nonce",
             "cnonce",
+            "opaque",
+            "nextnonce",
+            "rspauth",
             "keyfile",
             "username",
         ];
@@ -900,7 +903,10 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
                 | "authorization"
                 | "cookie"
                 | "auth"
-        ) || has_key_suffix(raw)
+        ) || norm.ends_with("authorization")
+            || norm.ends_with("authenticate")
+            || norm == "authenticationinfo"
+            || has_key_suffix(raw)
     }
     /// Password-like keys: the value is a passphrase and may
     /// contain spaces, so it runs to end of line.
@@ -937,6 +943,25 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
                 ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
         )
     }
+    // Digest context for the whole window: bare fragments and
+    // challenge/info headers carry realm/uri/qop/nc/algorithm/
+    // domain/stale params that are not sensitive keys alone.
+    let digest_context = {
+        let lower: String = chars.iter().collect::<String>().to_ascii_lowercase();
+        [
+            "digest",
+            "nonce",
+            "cnonce",
+            "opaque",
+            "nextnonce",
+            "rspauth",
+            "authentication-info",
+            "www-authenticate",
+            "proxy-authenticate",
+        ]
+        .iter()
+        .any(|m| lower.contains(m))
+    };
     let mut out = String::new();
     let mut i = 0usize;
     while i < chars.len() {
@@ -1111,6 +1136,14 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
         let has_sep = sep_end > k;
         let auth_scheme = matches!(norm.as_str(), "basic" | "bearer" | "digest");
         let sensitive = is_sensitive_key(&norm)
+            || norm.ends_with("authorization")
+            || norm.ends_with("authenticate")
+            || norm == "authenticationinfo"
+            || (digest_context
+                && matches!(
+                    norm.as_str(),
+                    "realm" | "uri" | "qop" | "nc" | "algorithm" | "domain" | "stale"
+                ))
             || has_key_suffix(&chars[body_start..j])
             || (norm == "key" && (dashed || quote.is_some()));
         if !has_sep
@@ -1137,14 +1170,37 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
         out.extend(&chars[key_start..v]);
         i = v;
         if norm == "digest" {
-            // Parameters are redacted individually by the main
-            // loop (username/response/nonce/... are sensitive).
+            // Digest parameters are credential-exchange material
+            // as a set (realm/uri/qop/nc/algorithm/opaque are
+            // not sensitive keys on their own, so per-param
+            // redaction leaked them). A parameter-shaped tail
+            // redacts to end of line; a bare prose word after
+            // "digest" is not a parameter list.
+            let rest: String = chars[i..].iter().take(64).collect();
+            // `=` params or colon params (`username: u, realm: r`).
+            let colon_param = rest.split([':', '=']).next().is_some_and(|k| {
+                !k.is_empty()
+                    && k.len() <= 32
+                    && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            }) && (rest.contains(':') || rest.contains('='));
+            if rest.contains('=') || colon_param {
+                let val_start = i;
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                if i > val_start {
+                    out.push_str("[redacted]");
+                }
+            }
             continue;
         }
         if i >= chars.len() {
             break;
         }
-        if norm == "authorization" {
+        if norm.ends_with("authorization")
+            || norm.ends_with("authenticate")
+            || norm == "authenticationinfo"
+        {
             // Any scheme (`Basic`, `Bearer`, `Digest`,
             // `Hawk`, `AWS4-HMAC-SHA256`, ...): keep the
             // scheme word, redact the rest of the line —
@@ -1260,6 +1316,38 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
             }
             continue;
         }
+        // Planted marker with glued residue
+        // (`Bearer [redacted]/hunter2`, `session=[redacted]/x`):
+        // the `]` ended the bare-value scan below and the
+        // slash tail stood verbatim. The whole token is the
+        // credential.
+        if chars[i..].starts_with(&['[', 'r', 'e', 'd', 'a', 'c', 't', 'e', 'd', ']']) {
+            while i < chars.len() && !chars[i].is_whitespace() {
+                i += 1;
+            }
+            // Spaced shielded tail (`Bearer [redacted]
+            // ZQXW/tail`, `token=[redacted] ZQXW:tail`): a
+            // following structured token is the live value
+            // wearing path/assignment shape. A bare benign
+            // word after a real redaction survives.
+            let mut peek = i;
+            while chars.get(peek).is_some_and(|c| is_blank(*c)) {
+                peek += 1;
+            }
+            let tok_start = peek;
+            while peek < chars.len() && !chars[peek].is_whitespace() {
+                peek += 1;
+            }
+            let tok: String = chars[tok_start..peek].iter().collect();
+            if tok_start > i
+                && tok.chars().any(|c| c.is_alphanumeric())
+                && tok.contains(['/', ':', '='])
+            {
+                i = peek;
+            }
+            out.push_str("[redacted]");
+            continue;
+        }
         // Bare value: to whitespace, honouring backslash
         // escapes (escaped spaces stay in the value).
         // Delimiter tails (`, ; & )`) glued to the value are
@@ -1333,7 +1421,64 @@ fn contains_secret(text: &str) -> bool {
     // capped at 200, pending fields capped by the fits gate),
     // and a prefix-only scan missed a credential sitting
     // past 8192 chars in a longer field.
-    redact_secrets(text) != text
+    if redact_secrets(text) != text {
+        return true;
+    }
+    // A planted marker is not proof of redaction, and the
+    // redactor leaves a clean marker value unchanged
+    // (`password=[redacted]`), so equality above read it as
+    // no secret. Marker residue glued to live material
+    // (`[redacted]/hunter2`) or a marker sitting in a
+    // credential-value position is secret-shaped for the
+    // gates that use this (persist / confirm-exactness):
+    // fail closed rather than trust the marker.
+    let lower = text.to_ascii_lowercase();
+    for (idx, _) in lower.match_indices("[redacted]") {
+        let suffix = &lower[idx + "[redacted]".len()..];
+        if suffix
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '/')
+            && suffix[1..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric())
+        {
+            return true;
+        }
+        // Spaced structured tail behind a marker
+        // (`Bearer [redacted] ZQXW/tail`).
+        let tail = suffix.trim_start_matches([' ', '\t']);
+        if tail.len() < suffix.len() {
+            let tok = tail.split_whitespace().next().unwrap_or("");
+            if tok.chars().any(|c| c.is_alphanumeric()) && tok.contains(['/', ':', '=']) {
+                return true;
+            }
+        }
+        let prefix = &lower[..idx];
+        if prefix.ends_with(['=', ':', ' '])
+            && [
+                "password",
+                "passwd",
+                "passphrase",
+                "token",
+                "secret",
+                "bearer",
+                "basic",
+                "digest",
+                "authorization",
+                "cookie",
+                "session",
+                "api-key",
+                "apikey",
+            ]
+            .iter()
+            .any(|k| prefix.contains(k))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Stored display text (status, source note, detail error):
@@ -1671,6 +1816,8 @@ struct Derived {
     counts: Counts,
     disabled: usize,
     visible: Vec<usize>,
+    selected: Option<String>,
+    selected_idx: Option<usize>,
 }
 
 struct App {
@@ -1685,6 +1832,9 @@ struct App {
     services: Vec<Service>,
     backend: Backend,
     source_note: String,
+    /// Cached `discovery_failure(&source_note).is_some()`:
+    /// the lowercase scan ran per sidebar/status frame.
+    source_failed: bool,
     query: String,
     filter: StateFilter,
     selected: Option<String>,
@@ -1787,6 +1937,7 @@ impl App {
             services: Vec::new(),
             backend: Backend::native(),
             source_note: String::new(),
+            source_failed: false,
             query: prefs.query.clone(),
             filter: prefs.filter,
             selected: decode_selected_from_prefs(prefs.selected.as_deref()),
@@ -1851,6 +2002,7 @@ impl App {
             sort_services(&mut self.services);
             self.backend = Backend::Systemd;
             self.source_note = "demo data (not real services)".into();
+            self.source_failed = false;
             self.detail_error = None;
             if let Some(key) = &self.selected {
                 if !self.services.iter().any(|s| &s.identity_key() == key) {
@@ -1871,6 +2023,10 @@ impl App {
         self.services = d.services;
         self.backend = d.backend;
         self.source_note = clean_stored(&d.source_note, 512);
+        self.source_failed = self
+            .source_failed
+            .then_some(self.source_note.as_str())
+            .is_some();
         if let Some(key) = &self.selected {
             if !self.services.iter().any(|s| &s.identity_key() == key) {
                 self.selected = None;
@@ -1908,7 +2064,7 @@ impl App {
         if self.demo {
             return "Refreshed demo data (not real services)".into();
         }
-        match discovery_failure(&self.source_note) {
+        match self.source_failed.then_some(self.source_note.as_str()) {
             Some(note) => {
                 format!("Refresh degraded: {note} \u{2014} list may be incomplete or state unknown")
             }
@@ -2007,7 +2163,10 @@ impl App {
         let stale = {
             let d = self.derived.borrow();
             d.as_ref().is_none_or(|d| {
-                d.generation != self.generation || d.query != self.query || d.filter != self.filter
+                d.generation != self.generation
+                    || d.query != self.query
+                    || d.filter != self.filter
+                    || d.selected != self.selected
             })
         };
         if stale {
@@ -2042,6 +2201,12 @@ impl App {
                     .filter(|s| StateFilter::Disabled.matches(s))
                     .count(),
                 visible,
+                selected: self.selected.clone(),
+                selected_idx: self.selected.as_ref().and_then(|key| {
+                    self.services
+                        .iter()
+                        .position(|svc| svc.identity_matches(key))
+                }),
             });
         }
     }
@@ -2049,6 +2214,11 @@ impl App {
     fn counts(&self) -> Counts {
         self.ensure_derived();
         self.derived.borrow().as_ref().unwrap().counts
+    }
+
+    fn visible_len(&self) -> usize {
+        self.ensure_derived();
+        self.derived.borrow().as_ref().unwrap().visible.len()
     }
 
     fn visible(&self) -> Vec<&Service> {
@@ -2080,8 +2250,11 @@ impl App {
     fn selected_service(&self) -> Option<&Service> {
         // Selection is by identity key, not bare id: same-label
         // launchd jobs in system vs gui domains are distinct rows.
-        let key = self.selected.as_ref()?;
-        self.services.iter().find(|s| &s.identity_key() == key)
+        // Index cached in Derived: no per-frame linear scan.
+        self.selected.as_ref()?;
+        self.ensure_derived();
+        let idx = self.derived.borrow().as_ref().unwrap().selected_idx?;
+        self.services.get(idx)
     }
 
     fn select(&mut self, key: &str) {
@@ -2317,7 +2490,7 @@ impl App {
                         is_error,
                     );
                     self.refresh();
-                    if let Some(note) = discovery_failure(&self.source_note) {
+                    if let Some(note) = self.source_failed.then_some(self.source_note.as_str()) {
                         let msg = format!("{} (refresh degraded: {note})", self.status);
                         self.set_status(msg, true);
                     }
@@ -2358,7 +2531,7 @@ impl App {
         );
         self.refresh();
         if !self.demo {
-            if let Some(note) = discovery_failure(&self.source_note) {
+            if let Some(note) = self.source_failed.then_some(self.source_note.as_str()) {
                 let msg = format!("{} (refresh degraded: {note})", self.status);
                 self.set_status(msg, true);
             }
@@ -2853,11 +3026,7 @@ fn draw_clipped(
     // Active filter summary beside search, fitted to the
     // content edge so a narrow window does not paint it
     // across the detail pane.
-    let summary = format!(
-        "{} \u{b7} {} shown",
-        app.filter.label(),
-        app.visible().len()
-    );
+    let summary = format!("{} \u{b7} {} shown", app.filter.label(), app.visible_len());
     let summary_x = sr.right() + space_token(16.0);
     text.draw(
         &mut p,
@@ -2983,7 +3152,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     p.circle(
         Point::new(34.0, base + 18.0),
         4.5,
-        if discovery_failure(&app.source_note).is_some() {
+        if app.source_failed {
             warn(app)
         } else {
             good(app)
@@ -3235,7 +3404,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
         let msg = if app.services.is_empty() {
             // Distinguish failed discovery from an authoritative
             // empty list; never render a blank explanation.
-            let raw = if let Some(note) = discovery_failure(&app.source_note) {
+            let raw = if let Some(note) = app.source_failed.then_some(app.source_note.as_str()) {
                 format!("Discovery failed or degraded: {note}")
             } else if app.source_note.trim().is_empty() {
                 "No services discovered.".to_string()
@@ -3276,7 +3445,10 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
             l.table.width() - space_token(12.0),
             row_h() - 2.0,
         );
-        let selected = app.selected.as_deref() == Some(svc.identity_key().as_str());
+        let selected = app
+            .selected
+            .as_deref()
+            .is_some_and(|k| svc.identity_matches(k));
         let _ = idx;
         if selected {
             p.rounded_rect(r, radius_token(8.0), app_palette(t.kind).teal_soft);
@@ -3537,6 +3709,8 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let mut at = 4.min(fields.len());
         for (label, v) in [
             ("Requires", &d.requires),
+            ("Requisite", &d.requisite),
+            ("BindsTo", &d.binds_to),
             ("Wants", &d.wants),
             ("After", &d.after),
             ("Conflicts", &d.conflicts),
@@ -4120,7 +4294,7 @@ fn activate(app: &mut App, text: &Text, target: ClickTarget, w: f32, h: f32) {
         }
         ClickTarget::Refresh => {
             app.refresh();
-            let degraded = !app.demo && discovery_failure(&app.source_note).is_some();
+            let degraded = !app.demo && app.source_failed;
             let msg = app.refresh_status();
             app.set_status(msg, degraded);
         }
@@ -4545,6 +4719,7 @@ fn main() {
                 svc.main_pid = None;
             }
             app.source_note = "demo offline unit-file listing (state unknown)".into();
+            app.source_failed = false;
             app.generation = app.generation.wrapping_add(1);
         }
         Some(other) => {
@@ -4732,7 +4907,7 @@ fn main() {
                     && app.gate.pending().is_none()
                 {
                     let page = page_size(&layout_content(w as f32, h as f32));
-                    let n = app.visible().len();
+                    let n = app.visible_len();
                     app.scroll = wheel_scroll(app.scroll, delta_y, n, page);
                     pending.request_full();
                 }
@@ -4886,15 +5061,13 @@ fn main() {
                         }
                         Key::F(5) => {
                             app.refresh();
-                            let degraded =
-                                !app.demo && discovery_failure(&app.source_note).is_some();
+                            let degraded = !app.demo && app.source_failed;
                             let msg = app.refresh_status();
                             app.set_status(msg, degraded);
                         }
                         Key::Char('r') if modifiers.primary() => {
                             app.refresh();
-                            let degraded =
-                                !app.demo && discovery_failure(&app.source_note).is_some();
+                            let degraded = !app.demo && app.source_failed;
                             let msg = app.refresh_status();
                             app.set_status(msg, degraded);
                         }
@@ -5353,15 +5526,15 @@ mod services_ui_tests {
         let mut app = App::new(theme_from(ThemeChoice::Dark), true, None);
         let total = app.counts().total;
         assert!(total > 0);
-        assert_eq!(app.visible().len(), total);
+        assert_eq!(app.visible_len(), total);
         app.filter = StateFilter::Failed;
-        assert_eq!(app.visible().len(), app.counts().failed);
+        assert_eq!(app.visible_len(), app.counts().failed);
         app.filter = StateFilter::All;
         app.query = "zzz-no-such-service".into();
         assert!(app.visible().is_empty());
         app.query.clear();
         app.generation = app.generation.wrapping_add(1);
-        assert_eq!(app.visible().len(), total);
+        assert_eq!(app.visible_len(), total);
     }
 
     #[test]
@@ -6417,5 +6590,25 @@ mod services_residuals_tests {
             "demo.service",
             &mk(vec![svc], "systemd failed")
         ));
+    }
+
+    #[test]
+    fn residuals2_marker_digest_proxy_shapes() {
+        for input in [
+            "Bearer [redacted] ZQXW9876/tail",
+            "session=[redacted] ZQXW9876/tail",
+            "Proxy-Authorization: Basic ZQXW9876",
+            "Proxy-Authorization: Negotiate ZQXW9876",
+            "Digest username: ZQXW9876, realm: r1, nonce: n1",
+            "username=ZQXW9876, realm=r1, nonce=n1",
+            "Authentication-Info: nextnonce=ZQXW9876",
+            "WWW-Authenticate: Digest realm=ZQXW9876, nonce=n1",
+        ] {
+            let out = redact_secrets(input);
+            assert!(!out.contains("ZQXW9876"), "{input} -> {out}");
+            assert!(contains_secret(input), "{input}");
+        }
+        assert!(contains_secret("Bearer [redacted] ZQXW9876/tail"));
+        assert!(!contains_secret("ordinary status text"));
     }
 }
