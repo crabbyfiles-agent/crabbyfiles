@@ -120,6 +120,23 @@ pub fn parse_trimmed_canonical_u64_field(text: &str, what: &str) -> Result<u64, 
         .map_err(|_| format!("{what} wants a number, got {text:?}"))
 }
 
+/// Canonical signed field after trimming: optional `-`, no
+/// leading zeros and no `-0` -- second spellings of one value
+/// are refused. The error quotes the trimmed text.
+pub fn parse_trimmed_canonical_i64_field(text: &str, what: &str) -> Result<i64, String> {
+    let text = text.trim();
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || text == "-0"
+    {
+        return Err(format!("{what} wants a whole number, got {text:?}"));
+    }
+    text.parse()
+        .map_err(|_| format!("{what} wants a whole number, got {text:?}"))
+}
+
 /// Exact canonical unsigned field, no trimming: the only
 /// spelling the writers emit. Refuses `+1`, `001` and padded
 /// forms, which are second spellings of one recorded value.
@@ -165,8 +182,8 @@ pub fn yes_no_field(value: &str, what: &str) -> Result<bool, String> {
 mod tests {
     use super::{
         bounded_field, escape_field, escape_pipe_comma_field, escape_pipe_field, hex_encode,
-        one_of_field, parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_u64_field,
-        parse_u64_field, unescape_field, unhex, yes_no_field,
+        one_of_field, parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
+        parse_trimmed_canonical_u64_field, parse_u64_field, unescape_field, unhex, yes_no_field,
     };
 
     #[test]
@@ -253,6 +270,24 @@ mod tests {
         assert!(parse_trimmed_canonical_u64_field("007", "count").is_err());
         assert!(parse_trimmed_canonical_u64_field("", "count").is_err());
         assert!(parse_trimmed_canonical_u64_field("18446744073709551616", "count").is_err());
+    }
+
+    #[test]
+    fn parse_trimmed_canonical_i64_field_canonical_digits() {
+        assert_eq!(parse_trimmed_canonical_i64_field("7", "count"), Ok(7));
+        assert_eq!(parse_trimmed_canonical_i64_field(" -7 ", "count"), Ok(-7));
+        assert_eq!(parse_trimmed_canonical_i64_field("0", "count"), Ok(0));
+        // Error quotes the trimmed text.
+        assert_eq!(
+            parse_trimmed_canonical_i64_field(" -0 ", "count"),
+            Err("count wants a whole number, got \"-0\"".to_string())
+        );
+        assert!(parse_trimmed_canonical_i64_field("+7", "count").is_err());
+        assert!(parse_trimmed_canonical_i64_field("007", "count").is_err());
+        assert!(parse_trimmed_canonical_i64_field("-007", "count").is_err());
+        assert!(parse_trimmed_canonical_i64_field("-", "count").is_err());
+        assert!(parse_trimmed_canonical_i64_field("", "count").is_err());
+        assert!(parse_trimmed_canonical_i64_field("9223372036854775808", "count").is_err());
     }
 
     #[test]
