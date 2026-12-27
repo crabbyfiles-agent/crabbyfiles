@@ -147,6 +147,80 @@ pub fn parse_canonical_u64_field(text: &str, what: &str) -> Result<u64, String> 
         .ok_or_else(|| format!("{what} wants a canonical number, got {text:?}"))
 }
 
+/// Canonical signed value, exact spelling, no trimming:
+/// optional `-`, no leading zeros and no `-0`.
+pub fn canonical_i64_option(s: &str) -> Option<i64> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || s == "-0"
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Canonical signed value, exact spelling, no trimming:
+/// optional `-`, no leading zeros and no `-0`.
+pub fn canonical_i32_option(s: &str) -> Option<i32> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || s == "-0"
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Canonical unsigned value, exact spelling, no trimming:
+/// no sign and no leading zeros.
+pub fn canonical_u64_option(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Canonical unsigned value, exact spelling, no trimming:
+/// no sign and no leading zeros.
+pub fn canonical_u32_option(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Canonical unsigned value, exact spelling, no trimming:
+/// no sign and no leading zeros.
+pub fn canonical_usize_option(text: &str) -> Option<usize> {
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// Canonical unsigned value, exact spelling, no trimming,
+/// with the recorded 20-digit length guard kept: no sign
+/// and no leading zeros.
+pub fn canonical_u64_len20_option(s: &str) -> Option<u64> {
+    if s.is_empty()
+        || s.len() > 20
+        || !s.bytes().all(|b| b.is_ascii_digit())
+        || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
 /// Refuse a field value outside its allowed vocabulary.
 pub fn one_of_field(value: &str, allowed: &[&str], what: &str) -> Result<(), String> {
     if allowed.contains(&value) {
@@ -501,11 +575,13 @@ pub fn fold_line(line: &str, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::{
-        bounded_field, escape_field, escape_pipe_comma_field, escape_pipe_field, fold_line,
-        hex_encode, is_format_char, one_of_field, parse_bool, parse_canonical_u64_field,
-        parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
-        unescape_field, unhex, valid_record_text, valid_record_text_short, valid_store_text,
-        valid_store_text_short, yes_no_field,
+        bounded_field, canonical_i32_option, canonical_i64_option, canonical_u32_option,
+        canonical_u64_len20_option, canonical_u64_option, canonical_usize_option, escape_field,
+        escape_pipe_comma_field, escape_pipe_field, fold_line, hex_encode, is_format_char,
+        one_of_field, parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
+        parse_trimmed_canonical_u64_field, parse_u64_field, unescape_field, unhex,
+        valid_record_text, valid_record_text_short, valid_store_text, valid_store_text_short,
+        yes_no_field,
     };
 
     #[test]
@@ -624,6 +700,46 @@ mod tests {
         assert!(parse_canonical_u64_field("007", "count").is_err());
         assert!(parse_canonical_u64_field("", "count").is_err());
         assert!(parse_canonical_u64_field("18446744073709551616", "count").is_err());
+    }
+
+    #[test]
+    fn canonical_option_exact_spelling() {
+        assert_eq!(canonical_i64_option("0"), Some(0));
+        assert_eq!(canonical_i64_option("-7"), Some(-7));
+        assert_eq!(canonical_i64_option("-9223372036854775808"), Some(i64::MIN));
+        for bad in [
+            "",
+            "-",
+            "-0",
+            "007",
+            "-007",
+            "+7",
+            " 7",
+            "7 ",
+            "9223372036854775808",
+        ] {
+            assert_eq!(canonical_i64_option(bad), None, "{bad:?}");
+        }
+        assert_eq!(canonical_i32_option("-2147483648"), Some(i32::MIN));
+        assert_eq!(canonical_i32_option("2147483648"), None);
+        assert_eq!(canonical_i32_option("-0"), None);
+        assert_eq!(canonical_u64_option("18446744073709551615"), Some(u64::MAX));
+        for bad in ["", "-1", "+1", "001", " 1", "18446744073709551616"] {
+            assert_eq!(canonical_u64_option(bad), None, "{bad:?}");
+        }
+        assert_eq!(canonical_u32_option("4294967295"), Some(u32::MAX));
+        assert_eq!(canonical_u32_option("4294967296"), None);
+        assert_eq!(canonical_usize_option("7"), Some(7));
+        assert_eq!(canonical_usize_option("007"), None);
+        assert_eq!(canonical_usize_option("-1"), None);
+        // The len20 variant keeps its length guard on top of
+        // the same canonical spelling rules.
+        assert_eq!(
+            canonical_u64_len20_option("18446744073709551615"),
+            Some(u64::MAX)
+        );
+        assert_eq!(canonical_u64_len20_option("100000000000000000000"), None);
+        assert_eq!(canonical_u64_len20_option("007"), None);
     }
 
     #[test]
