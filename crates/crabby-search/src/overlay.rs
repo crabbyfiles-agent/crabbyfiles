@@ -503,7 +503,9 @@ impl RecentQueries {
             if out.queries.len() >= MAX_RECENT_QUERIES {
                 break;
             }
-            if line.chars().count() > MAX_SEARCH_QUERY_CHARS * 3 {
+            if line.chars().take(MAX_SEARCH_QUERY_CHARS * 3 + 1).count()
+                > MAX_SEARCH_QUERY_CHARS * 3
+            {
                 continue;
             }
             // Only the escapes `serialize` emits, decoded in

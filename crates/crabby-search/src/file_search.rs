@@ -811,7 +811,16 @@ impl SavedSearchStore {
             if line.is_empty() {
                 continue;
             }
-            let parts: Vec<&str> = line.split('\t').collect();
+            // A valid line is bounded (80-char name + 500-char
+            // query, escaped, + three numbers): never split a
+            // hostile megabyte of tabs into a vector, or copy
+            // it through `unescape`, before rejecting it --
+            // the same guard `History::deserialize` applies.
+            if line.len() > (80 + 500) * 4 + 64 {
+                store.truncated = true;
+                continue;
+            }
+            let parts: Vec<&str> = line.splitn(6, '\t').collect();
             if parts.len() != 5 || store.searches.len() >= MAX_SAVED_SEARCHES {
                 store.truncated = true;
                 continue;
@@ -1453,5 +1462,24 @@ mod search6_tests {
                    A\treport\t1\t0\t0\n\
                    a\tother\t1\t0\t0\n";
         assert!(SavedSearchStore::deserialize(dup).is_truncated());
+    }
+
+    #[test]
+    fn hostile_oversized_lines_are_skipped_not_split_or_copied() {
+        // One line of tabs (split-collect amplification) and
+        // one oversized name (unescape-copy amplification)
+        // must be dropped as truncated evidence while a
+        // max-size valid entry still loads.
+        let tabs = "\t".repeat(100_000);
+        let big_name = "n".repeat(100_000);
+        let max_name = "n".repeat(80);
+        let max_query = "q".repeat(500);
+        let text = format!(
+            "# crabby-search saved searches v1\n{tabs}\n{big_name}\treport\t1\t0\t0\n{max_name}\t{max_query}\t1\t0\t0\n"
+        );
+        let store = SavedSearchStore::deserialize(&text);
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.list()[0].name, max_name);
+        assert!(store.is_truncated());
     }
 }
