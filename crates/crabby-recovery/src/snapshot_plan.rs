@@ -23,13 +23,45 @@ use crate::{
 /// last so control/format characters introduced by neither
 /// step survive into a report, step, blocker or `Debug`.
 fn redacted_capped(s: &str, cap_chars: usize) -> String {
+    const MARKER: &str = "...[truncated]";
     // Bounded wide head only: redacting the whole input
-    // first copied a fabricated multi-MB path whole
-    // before the cap ever ran.
-    let (redacted, _) = redact_capped_head(s, cap_chars);
+    // first copied a fabricated multi-MB string whole
+    // before the cap ever ran. `beyond` records that the
+    // original continued past the cap even when redaction
+    // shrinkage makes the output look complete.
+    let (redacted, beyond) = redact_capped_head(s, cap_chars);
     // Sanitize before capping: escaping after the cap let
     // format-char expansion blow past it.
-    sanitize_text(&redacted).chars().take(cap_chars).collect()
+    let sanitized = sanitize_text(&redacted);
+    if !beyond && sanitized.chars().count() <= cap_chars {
+        return sanitized;
+    }
+    // Truncation is marked, never silent, and the marker
+    // is reserved inside the cap so callers' length bound
+    // still holds.
+    if cap_chars == 0 {
+        return String::new();
+    }
+    if cap_chars < MARKER.len() {
+        return "\u{2026}".to_string();
+    }
+    let mut head: String = sanitized.chars().take(cap_chars - MARKER.len()).collect();
+    // Never cut inside a sanitize escape (`\`, `\u`,
+    // `\u{1b`): a severed escape reads as literal text
+    // the original never contained.
+    while let Some(pos) = head.rfind('\\') {
+        let suffix = &head[pos + 1..];
+        let incomplete = suffix.is_empty()
+            || suffix == "u"
+            || (suffix.starts_with("u{")
+                && !suffix.ends_with('}')
+                && suffix[2..].chars().all(|c| c.is_ascii_hexdigit()));
+        if !incomplete {
+            break;
+        }
+        head.truncate(pos);
+    }
+    format!("{head}{MARKER}")
 }
 
 /// Bounded redacted rendering of a report list for `Debug`:
@@ -3664,5 +3696,60 @@ mod recovery_depth2_tests {
         );
         let s = format!("{} password : hunter2secret", "a ".repeat(100));
         assert!(!redacted_capped(&s, 128).contains("hunter2"));
+    }
+}
+
+#[cfg(test)]
+mod residuals3_tests {
+    use super::*;
+
+    #[test]
+    fn redacted_capped_marks_truncation_never_silent() {
+        // Plain overflow: marker inside the cap.
+        let out = redacted_capped(&"x".repeat(500), 128);
+        assert_eq!(out.chars().count(), 128, "{out}");
+        assert!(out.ends_with("...[truncated]"), "{out}");
+        // Exactly at cap: whole, no marker.
+        let exact = "x".repeat(128);
+        assert_eq!(redacted_capped(&exact, 128), exact);
+        // One past cap marks.
+        assert!(redacted_capped(&"x".repeat(129), 128).ends_with("...[truncated]"));
+        // Redaction shrinkage: the secret is gone and the
+        // output fits, but the original ran past the cap,
+        // so truncation is still marked (beyond flag).
+        let shrunk = format!("password={}", "s".repeat(500));
+        let out = redacted_capped(&shrunk, 128);
+        assert!(!out.contains("ssss"), "{out}");
+        assert!(out.ends_with("...[truncated]"), "{out}");
+        assert!(out.chars().count() <= 128, "{out}");
+        // Sanitize expansion past the cap marks too, and
+        // the cut never lands inside a `\u{...}` escape.
+        let out = redacted_capped(&"\u{e0001}".repeat(200), 128);
+        assert!(out.chars().count() <= 128, "{out}");
+        assert!(out.ends_with("...[truncated]"), "{out}");
+        let head = out.strip_suffix("...[truncated]").unwrap();
+        assert!(
+            head.is_empty() || head.ends_with('}'),
+            "severed escape: {out}"
+        );
+        // Escape straddling the reserved-marker boundary:
+        // filler puts `\u{1b}` across the cut point.
+        for filler in 100..128 {
+            let s = format!("{}\u{1b}{}", "a".repeat(filler), "b".repeat(200));
+            let out = redacted_capped(&s, 128);
+            assert!(out.ends_with("...[truncated]"), "{filler}: {out}");
+            let head = out.strip_suffix("...[truncated]").unwrap();
+            assert!(
+                !head.ends_with('\\')
+                    && !head.ends_with("\\u")
+                    && !(head
+                        .rfind("\\u{")
+                        .is_some_and(|pos| !head[pos..].contains('}'))),
+                "{filler}: severed escape: {out}"
+            );
+        }
+        // Short caps still mark, within the cap.
+        assert_eq!(redacted_capped(&"x".repeat(50), 8), "\u{2026}");
+        assert_eq!(redacted_capped("short", 8), "short");
     }
 }

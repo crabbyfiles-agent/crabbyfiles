@@ -136,6 +136,24 @@ pub struct BootStatus {
     pub refusals: Vec<String>,
 }
 
+/// Drop a trailing sanitize escape the cap cut in half
+/// (`\`, `\u`, `\u{1b`): a severed escape reads as literal
+/// text the original never contained.
+fn trim_incomplete_escape(head: &mut String) {
+    while let Some(pos) = head.rfind('\\') {
+        let suffix = &head[pos + 1..];
+        let incomplete = suffix.is_empty()
+            || suffix == "u"
+            || (suffix.starts_with("u{")
+                && !suffix.ends_with('}')
+                && suffix[2..].chars().all(|c| c.is_ascii_hexdigit()));
+        if !incomplete {
+            break;
+        }
+        head.truncate(pos);
+    }
+}
+
 /// Redact BEFORE capping: a cap first could retain the
 /// visible half of a secret the redactor would have removed
 /// whole. Truncation is marked, never silent.
@@ -146,8 +164,9 @@ fn redact_cap(s: &str, cap: usize) -> String {
     let (redacted, beyond) = crate::redact_capped_head(s, cap);
     let sanitized = sanitize_text(&redacted);
     let mut it = sanitized.chars();
-    let head: String = it.by_ref().take(cap).collect();
+    let mut head: String = it.by_ref().take(cap).collect();
     if it.next().is_some() || beyond {
+        trim_incomplete_escape(&mut head);
         format!("{head}...[truncated]")
     } else {
         head
@@ -1087,25 +1106,25 @@ impl BootStatus {
         if let Some(root) = &self.root {
             out.push_str(&format!("root=: {}\n", sanitize_text(&redact_root(root))));
         }
-        for f in &self.findings {
-            out.push_str(&format!(
-                "finding: {}\n",
-                sanitize_text(&redact_cap(f, 512))
-            ));
+        // Caller-populated lists are capped at 64 entries
+        // with a truncation marker, exactly as in `Debug`:
+        // rendering must not walk or echo an unbounded list.
+        for f in redact_cap_list(&self.findings) {
+            out.push_str(&format!("finding: {}\n", sanitize_text(&f)));
         }
         if !self.plan.is_empty() {
             out.push_str("recovery plan (plan only, nothing executed):\n");
-            for (i, step) in self.plan.iter().enumerate() {
-                out.push_str(&format!(
-                    "  {}. {}\n",
-                    i + 1,
-                    sanitize_text(&redact_cap(step, 512))
-                ));
+            for (i, step) in redact_cap_list(&self.plan).iter().enumerate() {
+                if i == 64 && self.plan.len() > 64 {
+                    out.push_str("  ...[truncated]\n");
+                } else {
+                    out.push_str(&format!("  {}. {}\n", i + 1, sanitize_text(step)));
+                }
             }
         }
         out.push_str("refused in this build:\n");
-        for r in &self.refusals {
-            out.push_str(&format!("  - {}\n", sanitize_text(&redact_cap(r, 512))));
+        for r in redact_cap_list(&self.refusals) {
+            out.push_str(&format!("  - {}\n", sanitize_text(&r)));
         }
         out
     }
@@ -1115,6 +1134,15 @@ impl BootStatus {
             items
                 .iter()
                 .map(|s| format!("\"{}\"", escape_json(&redact_cap(s, 512))))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        // Findings/plan/refusals: 64-entry cap with a
+        // truncation marker element, as in `Debug`/text.
+        let capped_list = |items: &[String]| -> String {
+            redact_cap_list(items)
+                .iter()
+                .map(|s| format!("\"{}\"", escape_json(s)))
                 .collect::<Vec<_>>()
                 .join(",")
         };
@@ -1129,11 +1157,41 @@ impl BootStatus {
                 Some(r) => format!("\"{}\"", escape_json(&redact_root(r))),
                 None => "null".to_string(),
             },
-            list(&self.findings),
-            list(&self.plan),
-            list(&self.refusals),
+            capped_list(&self.findings),
+            capped_list(&self.plan),
+            capped_list(&self.refusals),
         )
     }
+}
+
+/// A scheme/authority/user label kept verbatim must not
+/// itself be a secret-key form joined by `-_.+`
+/// (`password-SECRET://host`, `token-SECRET;tail`): the
+/// crate helper treats those joins as prose in free text,
+/// so probe each segment through it (`segment=probe`
+/// redacts exactly when the segment names a secret key)
+/// and drop everything from the first such segment's tail.
+fn redact_root_label(label: &str) -> String {
+    let mut offset = 0usize;
+    for segment in label.split(['-', '_', '.', '+']) {
+        if !segment.is_empty()
+            && !redact_cap(&format!("{segment}=ZZPROBEZZ"), 64).contains("ZZPROBEZZ")
+        {
+            return redact_cap(&label[..offset + segment.len()], 4096);
+        }
+        offset += segment.len() + 1;
+    }
+    redact_cap(label, 4096)
+}
+
+/// First separator punctuation in an authority/userinfo
+/// head: anything beyond hostname/user characters
+/// (alphanumerics and `-_.`) joining a tail is credential
+/// punctuation, whatever separator was chosen (`:`, `;`,
+/// `|`, `,`, `=`, `+`, `%`, fullwidth/format forms, ...).
+fn userinfo_separator(s: &str) -> Option<usize> {
+    s.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+        .filter(|&pos| s[pos..].chars().any(|c| c.is_ascii_alphanumeric()))
 }
 
 /// Root values can carry URL userinfo (root=nfs://user:pass@h)
@@ -1141,32 +1199,123 @@ impl BootStatus {
 fn redact_root(root: &str) -> String {
     // Drop query/fragment whole (token=... hides there),
     // strip userinfo with or without a scheme
-    // (nfs:user:pass@host), cap length.
+    // (nfs:user:pass@host), cap length. Host/path and
+    // label components go through the crate redactor, so
+    // secret-key forms joined by any separator
+    // (`host/password|...`, `host;token:...`,
+    // `password%3d...`) redact instead of riding through
+    // a verbatim scheme/host/user kept by hand-rolled
+    // colon-only stripping.
     // Bound before copying: a fabricated multi-MB root
     // must not be cloned whole for a 128-char rendering.
     let head: String = root.chars().take(4224).collect();
     let no_query = head.split(['?', '#']).next().unwrap_or("");
-    let mut out = no_query.to_string();
-    if let Some((scheme, rest)) = no_query.split_once("://") {
-        match rest.rsplit_once('@') {
-            Some((_, host)) => out = format!("{scheme}://{host}"),
-            // Incomplete userinfo (`user:pass/with/slashes`,
-            // `@host` past the bounded head or absent): the
-            // colon in the authority segment is credential
-            // punctuation, never a host:port rendering here.
-            None => {
-                let authority = rest.split('/').next().unwrap_or(rest);
-                match authority.split_once(':') {
-                    Some((user, _)) => out = format!("{scheme}://{user}:[redacted]"),
-                    None => out = format!("{scheme}://{rest}"),
-                }
+    let component = |s: &str| redact_cap(s, 4096);
+    let out = if let Some((scheme, rest)) = no_query.split_once("://") {
+        // A scheme carrying any other punctuation is not a
+        // scheme; it is where a secret was parked.
+        let scheme = if !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            && scheme
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            redact_root_label(scheme)
+        } else {
+            "[redacted]".to_string()
+        };
+        if let Some((_, hostpath)) = rest.rsplit_once('@') {
+            // Userinfo, however its password was joined,
+            // is dropped whole.
+            format!("{scheme}://{}", component(hostpath))
+        } else {
+            let authority = rest.split('/').next().unwrap_or(rest);
+            // Bracketed IPv6 literal (optionally :port) is
+            // a host, not incomplete userinfo.
+            let ipv6 = authority
+                .strip_prefix('[')
+                .and_then(|a| a.split_once(']'))
+                .is_some_and(|(addr, tail)| {
+                    !addr.is_empty()
+                        && addr
+                            .chars()
+                            .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
+                        && (tail.is_empty()
+                            || tail.strip_prefix(':').is_some_and(|port| {
+                                !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                            }))
+                });
+            match userinfo_separator(authority) {
+                // Incomplete userinfo (`user;pass/with`,
+                // `@host` past the bounded head or absent):
+                // the separator in the authority is
+                // credential punctuation, never a host:port
+                // rendering here; the path may be password
+                // continuation, so it goes too.
+                Some(pos) if !ipv6 => format!(
+                    "{scheme}://{}:[redacted]",
+                    redact_root_label(&authority[..pos])
+                ),
+                _ => format!("{scheme}://{}", component(rest)),
             }
         }
-    } else if let Some((userinfo, host)) = no_query.rsplit_once('@') {
-        if let Some((user, _)) = userinfo.rsplit_once(':') {
-            out = format!("{user}:[redacted]@{host}");
+    } else if let Some((userinfo, hostpath)) = no_query.rsplit_once('@') {
+        if no_query.starts_with('/') && !no_query.starts_with("//") {
+            // Device path: only its last segment can be
+            // userinfo-shaped (`/dev/user;pass@host`); an
+            // `@` in a plain label (`by-label/a@b`) is not.
+            let (prefix, segment) = match userinfo.rsplit_once('/') {
+                Some((prefix, segment)) => (format!("{prefix}/"), segment),
+                None => (String::new(), userinfo),
+            };
+            match userinfo_separator(segment) {
+                Some(pos) if pos > 0 => format!(
+                    "{}{}:[redacted]@{}",
+                    component(&prefix),
+                    redact_root_label(&segment[..pos]),
+                    component(hostpath)
+                ),
+                _ => component(no_query),
+            }
+        } else {
+            let userinfo = userinfo.trim_start_matches(['/', '\\']);
+            match userinfo_separator(userinfo) {
+                Some(pos) if pos > 0 => format!(
+                    "{}:[redacted]@{}",
+                    redact_root_label(&userinfo[..pos]),
+                    component(hostpath)
+                ),
+                _ => component(no_query),
+            }
         }
-    }
+    } else if !no_query.starts_with('/') {
+        // Incomplete userinfo without scheme or `@`
+        // (`user;pass`, `user|pass/path`): a separator
+        // other than the `=`/`:` of `UUID=...`/`host:path`
+        // in the first segment joins a credential tail.
+        // Secret-key forms (`password|...`) are the crate
+        // redactor's job in `component` below.
+        let first = no_query.split('/').next().unwrap_or(no_query);
+        let separator = first
+            .find(|c: char| {
+                !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '=' | ':'))
+            })
+            .filter(|&pos| first[pos..].chars().any(|c| c.is_ascii_alphanumeric()));
+        match separator {
+            // An `=`/`:` before the separator makes it a
+            // key=value / host:path form (`UUID=<esc>[31m`),
+            // whose secret-key shapes `component` redacts.
+            Some(pos) if pos > 0 && !first[..pos].contains(['=', ':']) => {
+                format!("{}:[redacted]", component(&first[..pos]))
+            }
+            _ => component(no_query),
+        }
+    } else {
+        component(no_query)
+    };
     redact_cap(&out, 128)
 }
 
@@ -1874,5 +2023,113 @@ mod depth2_tests {
         assert!(out.len() <= 128 + 16 && !out.contains("hunter2"), "{out}");
         let root = format!("nfs://user:hunter2secret{}", "p/".repeat(100_000));
         assert!(!redact_root(&root).contains("hunter2"));
+    }
+}
+
+#[cfg(test)]
+mod residuals3_tests {
+    use super::*;
+
+    #[test]
+    fn render_lists_capped_at_64_with_marker() {
+        let mut s = boot_status_from_cmdline("boot=live crabby.recovery=1");
+        s.findings = (0..200).map(|i| format!("finding-{i}")).collect();
+        s.plan = (0..200).map(|i| format!("step-{i}")).collect();
+        s.refusals = (0..200).map(|i| format!("refusal-{i}")).collect();
+        let text = s.render_text();
+        assert!(text.contains("finding: finding-63\n"), "{text}");
+        assert!(!text.contains("finding-64"), "{text}");
+        assert!(text.contains("finding: ...[truncated]\n"), "{text}");
+        assert!(text.contains("  64. step-63\n"), "{text}");
+        assert!(!text.contains("step-64"), "{text}");
+        assert!(text.contains("  ...[truncated]\n"), "{text}");
+        assert!(text.contains("  - refusal-63\n"), "{text}");
+        assert!(!text.contains("refusal-64"), "{text}");
+        assert!(text.contains("  - ...[truncated]\n"), "{text}");
+        let json = s.render_json();
+        assert!(json.contains("\"finding-63\""), "{json}");
+        assert!(!json.contains("finding-64"), "{json}");
+        assert!(!json.contains("step-64"), "{json}");
+        assert!(!json.contains("refusal-64"), "{json}");
+        // One marker element per capped list.
+        assert_eq!(json.matches("\"...[truncated]\"").count(), 3, "{json}");
+        // Exactly 64 entries render whole, with no marker.
+        s.findings = (0..64).map(|i| format!("finding-{i}")).collect();
+        s.plan = Vec::new();
+        s.refusals = Vec::new();
+        assert!(!s.render_text().contains("[truncated]"));
+        assert!(!s.render_json().contains("[truncated]"));
+    }
+
+    #[test]
+    fn redact_root_any_separator_userinfo_and_key_forms() {
+        for root in [
+            // Userinfo joined by any separator, with scheme.
+            "nfs://user;SECRETVALUE@host/path",
+            "nfs://user|SECRETVALUE@host",
+            "nfs://user,SECRETVALUE@host",
+            "nfs://user=SECRETVALUE@host",
+            "nfs://user+SECRETVALUE@host",
+            "nfs://user%3aSECRETVALUE@host",
+            "nfs://user\u{ff1a}SECRETVALUE@host",
+            // Incomplete userinfo: no `@` (or past the head).
+            "nfs://user;SECRETVALUE/path",
+            "nfs://user|SECRETVALUE",
+            "nfs://user,SECRETVALUE/with/slashes",
+            "nfs://password|SECRETVALUE",
+            // No scheme, with and without `@`.
+            "user;SECRETVALUE@host",
+            "user|SECRETVALUE@host",
+            "user,SECRETVALUE@host",
+            "user SECRETVALUE@host",
+            "nfs:user;SECRETVALUE@host",
+            "//user;SECRETVALUE@host",
+            "user;SECRETVALUE",
+            "user|SECRETVALUE/path",
+            // Secret-key forms in host/path, any separator.
+            "https://host/password|SECRETVALUE",
+            "https://host/password/SECRETVALUE",
+            "https://host/password:SECRETVALUE",
+            "https://host;token:SECRETVALUE",
+            "https://host/path;api_key|SECRETVALUE",
+            "https://host/password%3dSECRETVALUE",
+            "host/password|SECRETVALUE",
+            "host;token,SECRETVALUE",
+            "password|SECRETVALUE",
+            "token:SECRETVALUE",
+            // Secret parked in the scheme / label itself.
+            "password|SECRETVALUE://host",
+            "password-SECRETVALUE://host",
+            "token_SECRETVALUE://host",
+            "https://token-SECRETVALUE;tail",
+            // Device-path segment userinfo shape.
+            "/dev/user;SECRETVALUE@host",
+        ] {
+            let out = redact_root(root);
+            assert!(!out.contains("SECRETVALUE"), "{root} -> {out}");
+            let mut s = boot_status_from_cmdline("boot=live");
+            s.root = Some(root.to_string());
+            for rendered in [s.render_text(), s.render_json(), format!("{s:?}")] {
+                assert!(!rendered.contains("SECRETVALUE"), "{root} -> {rendered}");
+            }
+        }
+        // Ordinary roots render unchanged.
+        for root in [
+            "UUID=1234-ABCD",
+            "LABEL=Crabby",
+            "/dev/sda2",
+            "/dev/disk/by-label/a@b",
+            "10.0.0.1:/srv/root",
+            "nfs:10.0.0.1:/srv/root",
+            "https://host/path",
+            "https://[::1]:8080/path",
+        ] {
+            assert_eq!(redact_root(root), root, "{root}");
+        }
+        // Bounded: a huge root renders capped, secret-free.
+        let huge = format!("nfs://user;SECRETVALUE{}", "x".repeat(1_000_000));
+        let out = redact_root(&huge);
+        assert!(out.chars().count() <= 128 + 16, "{out}");
+        assert!(!out.contains("SECRETVALUE"), "{out}");
     }
 }
