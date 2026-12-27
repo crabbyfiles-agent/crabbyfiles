@@ -40,7 +40,8 @@
 //! claim). No telemetry; exclusion matching is local string
 //! matching over labels the caller already holds.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 pub const MAX_ROOTS: usize = 256;
 pub const MAX_LABEL_CHARS: usize = 512;
@@ -295,10 +296,13 @@ fn folded_components(s: &str) -> Vec<FoldedComponent> {
 
 /// A label folded once, so checking it against every
 /// exclusion pattern (and every root-context prefix)
-/// does not refold it per pattern.
+/// does not refold it per pattern. Components are
+/// `Arc`-shared so a child label reuses its parent's
+/// folded components instead of refolding (or copying)
+/// every ancestor for every entry in a tree.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PreparedExclusionLabel {
-    parts: Vec<FoldedComponent>,
+    parts: Vec<Arc<FoldedComponent>>,
 }
 
 impl PreparedExclusionLabel {
@@ -307,13 +311,66 @@ impl PreparedExclusionLabel {
             parts: if label.is_empty() {
                 Vec::new()
             } else {
-                folded_components(label)
+                folded_components(label).into_iter().map(Arc::new).collect()
             },
         }
     }
 
+    /// Label for `name` under this label, folding only
+    /// `name`. Exactly `new(&format!("{parent}/{name}"))`
+    /// for the parent spelling this label was folded
+    /// from: components fold independently, redundant
+    /// separators and `.` components drop on both paths,
+    /// and a backslash inside `name` splits the same way
+    /// it does in the joined spelling.
+    pub fn child(&self, name: &str) -> Self {
+        let mut parts = self.parts.clone();
+        parts.extend(folded_components(name).into_iter().map(Arc::new));
+        Self { parts }
+    }
+
     fn part_refs(&self) -> Vec<&[char]> {
-        self.parts.iter().map(Vec::as_slice).collect()
+        self.parts.iter().map(|p| p.as_slice()).collect()
+    }
+}
+
+/// Most parent labels one flat pass (manifest diff /
+/// query over up to 200k entries) caches. Past the cap
+/// labels still fold correctly, just without caching,
+/// so a hostile manifest cannot grow the cache without
+/// bound; parents deeper than the component cap are
+/// never cached for the same reason.
+const MAX_CACHED_LABEL_PARENTS: usize = 8_192;
+const MAX_CACHED_LABEL_PARENT_PARTS: usize = 64;
+
+/// Folds flat relative-path labels for one pass,
+/// caching each distinct parent directory's folded
+/// label so entries sharing a parent (the common case
+/// in a sorted manifest) fold only their own final
+/// component instead of refolding every ancestor per
+/// entry. Results are exactly
+/// [`PreparedExclusionLabel::new`] per label.
+#[derive(Debug, Default)]
+pub struct ExclusionLabelFolder {
+    parents: HashMap<Box<str>, PreparedExclusionLabel>,
+}
+
+impl ExclusionLabelFolder {
+    pub fn label(&mut self, rel: &str) -> PreparedExclusionLabel {
+        let Some((parent, name)) = rel.rsplit_once('/') else {
+            return PreparedExclusionLabel::new(rel);
+        };
+        if let Some(parent_label) = self.parents.get(parent) {
+            return parent_label.child(name);
+        }
+        let parent_label = PreparedExclusionLabel::new(parent);
+        let label = parent_label.child(name);
+        if self.parents.len() < MAX_CACHED_LABEL_PARENTS
+            && parent_label.parts.len() <= MAX_CACHED_LABEL_PARENT_PARTS
+        {
+            self.parents.insert(parent.into(), parent_label);
+        }
+        label
     }
 }
 
@@ -505,8 +562,8 @@ impl PreparedExclusions {
             return false;
         }
         let mut parts: Vec<&[char]> = Vec::with_capacity(prefix.parts.len() + label.parts.len());
-        parts.extend(prefix.parts.iter().map(Vec::as_slice));
-        parts.extend(label.parts.iter().map(Vec::as_slice));
+        parts.extend(prefix.parts.iter().map(|p| p.as_slice()));
+        parts.extend(label.parts.iter().map(|p| p.as_slice()));
         self.exclusion_index(&parts).is_some()
     }
 }
@@ -1569,5 +1626,104 @@ mod chief1011_prepared_exclusion_tests {
                 "prefix {prefix:?} rel {rel:?}"
             );
         }
+    }
+
+    #[test]
+    fn child_label_equals_joined_label() {
+        // Incremental folding (tree walks) must produce
+        // exactly the label the joined spelling folds to,
+        // including unicode folds, redundant separators,
+        // dot components, and backslashes inside a name.
+        for (parent, name) in [
+            ("", "notes.txt"),
+            ("docs", "STRASSE.txt"),
+            ("straße", "id"),
+            ("ΟΔΟΣ", "file"),
+            ("Äpfel", "Kuchen"),
+            ("a//b/", "c"),
+            ("a/./b", "c"),
+            (".", "c"),
+            ("a", "."),
+            ("a", ""),
+            ("", ""),
+            ("a", "b\\c"),
+            ("a\\b", "c"),
+            ("private", "server.KEY"),
+            ("x", ".."),
+            ("..", "x"),
+        ] {
+            assert_eq!(
+                PreparedExclusionLabel::new(parent).child(name),
+                PreparedExclusionLabel::new(&format!("{parent}/{name}")),
+                "parent {parent:?} name {name:?}"
+            );
+        }
+        // Deep incremental chain equals one-shot fold.
+        let mut label = PreparedExclusionLabel::default();
+        for part in ["Home", "STRASSE", "ΟΔΟΣ", ".SSH", "id_rsa"] {
+            label = label.child(part);
+        }
+        assert_eq!(
+            label,
+            PreparedExclusionLabel::new("Home/STRASSE/ΟΔΟΣ/.SSH/id_rsa")
+        );
+    }
+
+    #[test]
+    fn label_folder_equals_one_shot_across_pass() {
+        // Flat-pass parent caching (diff/query) must
+        // agree with one-shot folding and matching on
+        // every label, in sorted-manifest order with
+        // shared, nested, and revisited parents, and
+        // past the cache cap.
+        let patterns: Vec<String> = vec![
+            ".ssh".into(),
+            "*.key".into(),
+            "private/*.pem".into(),
+            "straße/**".into(),
+        ];
+        let prepared = PreparedExclusions::new(&patterns);
+        let mut labels: Vec<String> = [
+            "a.txt",
+            "docs/a.txt",
+            "docs/b.txt",
+            "docs/sub/c.txt",
+            "docs/z.txt",
+            "private/cert.pem",
+            "private/notes.txt",
+            "repo/.SSH/config",
+            "STRASSE/id",
+            "x/server.key",
+            "x/server.key.bak",
+            "",
+            ".",
+            "a//b",
+            "a/./b",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // More distinct parents than the cache cap:
+        // uncached labels must still fold exactly.
+        for i in 0..(MAX_CACHED_LABEL_PARENTS + 16) {
+            labels.push(format!("dir{i}/file.txt"));
+        }
+        // A parent deeper than the cached-parts cap.
+        labels.push(format!("{}/leaf.txt", vec!["d"; 80].join("/")));
+        let mut folder = ExclusionLabelFolder::default();
+        for label in &labels {
+            let folded = folder.label(label);
+            assert_eq!(
+                folded,
+                PreparedExclusionLabel::new(label),
+                "label {label:?}"
+            );
+            assert_eq!(
+                prepared.matches_label(&folded),
+                exclusion_for(&patterns, label).is_some(),
+                "label {label:?}"
+            );
+        }
+        assert!(folder.parents.len() <= MAX_CACHED_LABEL_PARENTS);
     }
 }

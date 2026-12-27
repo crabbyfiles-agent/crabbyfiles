@@ -60,8 +60,8 @@ use std::time::Duration;
 use crabby_core::watch::{native_backend, WatchBackend, WatchEvent, WatchKind, Watcher};
 
 use crate::index_maintenance::{
-    plan_index_maintenance, MaintenanceConditions, MaintenancePlan, MaintenancePolicy,
-    PreparedExclusionLabel, PreparedExclusions, RootAction, RootKind, RootState,
+    plan_index_maintenance, ExclusionLabelFolder, MaintenanceConditions, MaintenancePlan,
+    MaintenancePolicy, PreparedExclusionLabel, PreparedExclusions, RootAction, RootKind, RootState,
 };
 
 pub const MANIFEST_VERSION: u32 = 1;
@@ -431,19 +431,24 @@ fn scan_root_with_pending_cap(
         }
     };
     // Stack entries: (open path under the resolved root,
-    // relative path, depth, identity captured at listing).
+    // relative path, depth, identity captured at listing,
+    // folded label of the relative path). Carrying the
+    // folded parent label means each entry folds only
+    // its own name, not every ancestor again.
     let mut stack: Vec<(
         PathBuf,
         String,
         usize,
         Option<crate::store_paths::FsIdentity>,
+        PreparedExclusionLabel,
     )> = vec![(
         root_dir.path().to_path_buf(),
         String::new(),
         0,
         root_dir.identity(),
+        PreparedExclusionLabel::default(),
     )];
-    while let Some((dir_path, rel, depth, identity)) = stack.pop() {
+    while let Some((dir_path, rel, depth, identity, rel_label)) = stack.pop() {
         // Breadth bound: millions of empty dirs must not keep
         // the walk (and stack) growing past the entry cap.
         if report.dirs_visited >= 50_000 {
@@ -509,7 +514,12 @@ fn scan_root_with_pending_cap(
                 report.symlinks_skipped += 1;
                 continue;
             }
-            if excluded_in_context(exclusions, &prefixes, &child_rel) {
+            let child_label = if exclusions.is_empty() {
+                PreparedExclusionLabel::default()
+            } else {
+                rel_label.child(name)
+            };
+            if excluded_in_context_label(exclusions, &prefixes, &child_label) {
                 report.excluded_skipped += 1;
                 continue;
             }
@@ -541,6 +551,7 @@ fn scan_root_with_pending_cap(
                     child_rel,
                     depth + 1,
                     fs_identity(&meta),
+                    child_label,
                 ));
             } else if meta.is_file() {
                 if child_rel.chars().count() > MAX_REL_PATH_CHARS {
@@ -644,8 +655,14 @@ fn diff_manifest_in_context(
             }
         }
     };
+    // Sorted manifest keys share parents in runs; the
+    // folder caches each distinct parent's folded label
+    // so only the final component folds per entry.
+    let mut label_folder = ExclusionLabelFolder::default();
     for rel in manifest.entries.keys() {
-        if excluded_in_context(exclusions, prefixes, rel) {
+        if !exclusions.is_empty()
+            && excluded_in_context_label(exclusions, prefixes, &label_folder.label(rel))
+        {
             diff.now_excluded.push(rel.clone());
         } else if !scanned.contains_key(rel.as_str()) && !absence_unproven(rel) {
             // A truncated or errored scan cannot prove
@@ -723,14 +740,25 @@ fn excluded_in_context(
     if exclusions.is_empty() {
         return false;
     }
-    // The entry label folds once, however many patterns
-    // and root-context prefixes it is checked against;
-    // the patterns were folded once by the caller.
-    let rel = PreparedExclusionLabel::new(rel);
-    exclusions.matches_label(&rel)
-        || prefixes
-            .iter()
-            .any(|prefix| exclusions.matches_prefixed(prefix, &rel))
+    excluded_in_context_label(exclusions, prefixes, &PreparedExclusionLabel::new(rel))
+}
+
+/// [`excluded_in_context`] for a label the caller
+/// already folded (incrementally from its parent in a
+/// tree walk, or via [`ExclusionLabelFolder`] in a flat
+/// pass): no component refolds here, however many
+/// patterns and root-context prefixes it is checked
+/// against.
+fn excluded_in_context_label(
+    exclusions: &PreparedExclusions,
+    prefixes: &[PreparedExclusionLabel],
+    rel: &PreparedExclusionLabel,
+) -> bool {
+    !exclusions.is_empty()
+        && (exclusions.matches_label(rel)
+            || prefixes
+                .iter()
+                .any(|prefix| exclusions.matches_prefixed(prefix, rel)))
 }
 
 /// True when the root itself is covered by an exclusion
@@ -1409,13 +1437,24 @@ pub fn query_manifests(
     // Exclusion patterns fold once for the whole query,
     // not once per entry (and per root-context prefix).
     let exclusions = PreparedExclusions::new(exclusion_patterns);
+    // Manifest entries are sorted by relative path, so
+    // parents repeat in runs across the whole query;
+    // cache each distinct parent's folded label and fold
+    // only the final component per entry.
+    let mut label_folder = ExclusionLabelFolder::default();
     for root in roots {
         if root_is_excluded_prepared(&root.label, &root.root, &exclusions) {
             continue;
         }
         let prefixes = root_context_prefixes(&root.label, &root.root, &exclusions);
         for e in root.manifest.entries.values() {
-            if excluded_in_context(&exclusions, &prefixes, &e.rel_path) {
+            if !exclusions.is_empty()
+                && excluded_in_context_label(
+                    &exclusions,
+                    &prefixes,
+                    &label_folder.label(&e.rel_path),
+                )
+            {
                 continue;
             }
             let path_l = e.rel_path.to_lowercase();
@@ -1552,18 +1591,22 @@ fn root_signature_excluding(
     // (deterministic subset) and the scheduled stale
     // rescan is the backstop.
     const MAX_PENDING_SIGNATURE_DIRS: usize = 1024;
+    // Stack also carries each directory's folded label,
+    // so a child folds only its own name (see scan).
     let mut stack: Vec<(
         PathBuf,
         String,
         usize,
         Option<crate::store_paths::FsIdentity>,
+        PreparedExclusionLabel,
     )> = vec![(
         root_dir.path().to_path_buf(),
         String::new(),
         0,
         root_dir.identity(),
+        PreparedExclusionLabel::default(),
     )];
-    while let Some((dir_path, rel, depth, identity)) = stack.pop() {
+    while let Some((dir_path, rel, depth, identity, rel_label)) = stack.pop() {
         if out.len() >= MAX_SIGNATURE_DIRS {
             break;
         }
@@ -1601,6 +1644,11 @@ fn root_signature_excluding(
                 break;
             }
             let name = name_os.to_string_lossy().into_owned();
+            let child_label = if exclusions.is_empty() {
+                PreparedExclusionLabel::default()
+            } else {
+                rel_label.child(&name)
+            };
             let child_rel = if rel.is_empty() {
                 name
             } else {
@@ -1609,7 +1657,7 @@ fn root_signature_excluding(
             // Excluded subtrees are not even polled: their
             // names/mtimes stay out of the signature and
             // writes there do not dirty the host.
-            if excluded_in_context(exclusions, &prefixes, &child_rel) {
+            if excluded_in_context_label(exclusions, &prefixes, &child_label) {
                 continue;
             }
             stack.push((
@@ -1617,6 +1665,7 @@ fn root_signature_excluding(
                 child_rel,
                 depth + 1,
                 fs_identity(&meta),
+                child_label,
             ));
         }
     }
@@ -1684,20 +1733,24 @@ fn collect_watch_dirs_labeled(
     // entries are capped by the budget itself: more
     // pending dirs than watches available is truncation,
     // reported as partial coverage by the caller.
+    // Stack also carries each directory's folded label,
+    // so a child folds only its own name (see scan).
     let mut stack: Vec<(
         PathBuf,
         PathBuf,
         String,
         usize,
         Option<crate::store_paths::FsIdentity>,
+        PreparedExclusionLabel,
     )> = vec![(
         root.to_path_buf(),
         root_dir.path().to_path_buf(),
         String::new(),
         0,
         root_dir.identity(),
+        PreparedExclusionLabel::default(),
     )];
-    while let Some((display, open_path, rel, depth, identity)) = stack.pop() {
+    while let Some((display, open_path, rel, depth, identity, rel_label)) = stack.pop() {
         if out.len() >= budget {
             truncated = true;
             break;
@@ -1738,12 +1791,17 @@ fn collect_watch_dirs_labeled(
                 continue;
             }
             let name = name_os.to_string_lossy().into_owned();
+            let child_label = if exclusions.is_empty() {
+                PreparedExclusionLabel::default()
+            } else {
+                rel_label.child(&name)
+            };
             let child_rel = if rel.is_empty() {
                 name
             } else {
                 format!("{rel}/{name}")
             };
-            if excluded_in_context(exclusions, &prefixes, &child_rel) {
+            if excluded_in_context_label(exclusions, &prefixes, &child_label) {
                 continue;
             }
             if depth >= WATCH_DEPTH {
@@ -1763,6 +1821,7 @@ fn collect_watch_dirs_labeled(
                 child_rel,
                 depth + 1,
                 fs_identity(&meta),
+                child_label,
             ));
         }
     }
