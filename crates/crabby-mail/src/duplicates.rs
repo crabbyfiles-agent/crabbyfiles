@@ -116,12 +116,18 @@ fn member(m: &Message) -> DuplicateMember {
         subject: m.subject_display().to_string(),
         from: m.from.email.to_ascii_lowercase(),
         date_unix: m.date_unix,
-        size_bytes: m.body_text.len()
-            + m.body_html.as_ref().map(|h| h.len()).unwrap_or(0)
-            + m.attachments
-                .iter()
-                .map(|a| a.size_bytes as usize)
-                .sum::<usize>(),
+        // Attachment size_bytes is unvalidated metadata
+        // (imported/hostile); saturate instead of
+        // panicking in debug or wrapping in release,
+        // and clamp per-item so 32-bit usize cannot
+        // truncate a huge declared size to a small one.
+        size_bytes: m
+            .body_text
+            .len()
+            .saturating_add(m.body_html.as_ref().map(|h| h.len()).unwrap_or(0))
+            .saturating_add(m.attachments.iter().fold(0usize, |acc, a| {
+                acc.saturating_add(usize::try_from(a.size_bytes).unwrap_or(usize::MAX))
+            })),
         unread: m.is_unread(),
         flagged: m.flags.flagged,
         has_attachment: m.has_attachment(),
@@ -326,7 +332,15 @@ impl DuplicateReviewState {
     pub fn cycle_keep(&mut self, group: usize) {
         if let Some(g) = self.report.groups.get(group) {
             if !g.members.is_empty() {
-                self.keep_choices[group] = (self.keep_choices[group] + 1) % g.members.len();
+                // keep_choices is pub: it may be shorter
+                // than groups or hold usize::MAX. Grow to
+                // fit and wrap via modulo before adding,
+                // so neither indexing nor +1 can panic.
+                if self.keep_choices.len() <= group {
+                    self.keep_choices.resize(group + 1, 0);
+                }
+                let cur = self.keep_choices[group] % g.members.len();
+                self.keep_choices[group] = (cur + 1) % g.members.len();
                 self.confirm_apply = false;
             }
         }
@@ -419,6 +433,44 @@ mod tests {
             msg("2", None, "Reminder", "renew now", i64::MAX),
         ];
         assert_eq!(detect_duplicates(&messages).groups.len(), 0);
+    }
+
+    #[test]
+    fn extreme_attachment_sizes_saturate_not_wrap() {
+        // Two metadata-only attachments declaring
+        // u64::MAX bytes: member size must saturate,
+        // never panic (debug) or wrap to a small size
+        // that would skew the keep recommendation.
+        let att = |name: &str| crate::Attachment {
+            filename: name.into(),
+            content_type: "application/octet-stream".into(),
+            size_bytes: u64::MAX,
+            data: Vec::new(),
+            mime_section: None,
+            transfer_encoding: None,
+        };
+        let mut a = msg("1", Some("<a@x>"), "Invoice", "pay", 100);
+        a.attachments = vec![att("a.bin"), att("b.bin")];
+        let b = msg("2", Some("<a@x>"), "Invoice", "pay", 200);
+        let report = detect_duplicates(&[a, b]);
+        assert_eq!(report.groups.len(), 1);
+        let huge = &report.groups[0].members[0];
+        assert_eq!(huge.size_bytes, usize::MAX);
+    }
+
+    #[test]
+    fn cycle_keep_tolerates_extreme_and_short_choices() {
+        let messages = vec![
+            msg("1", Some("<a@x>"), "Invoice", "pay", 100),
+            msg("2", Some("<a@x>"), "Invoice", "pay", 200),
+        ];
+        let mut state = DuplicateReviewState::new(detect_duplicates(&messages));
+        state.keep_choices = vec![usize::MAX];
+        state.cycle_keep(0);
+        assert_eq!(state.keep_choices[0], (usize::MAX % 2 + 1) % 2);
+        state.keep_choices = Vec::new();
+        state.cycle_keep(0);
+        assert_eq!(state.keep_choices, vec![1]);
     }
 
     #[test]
