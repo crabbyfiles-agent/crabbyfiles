@@ -225,11 +225,14 @@ impl JobHealthEntry {
     /// staleness term then uses the recorded ages only.
     pub fn score(&self, today_day: u64) -> u64 {
         let mut score: i64 = 100;
-        let total = self.successes_30d + self.failures_30d;
+        // u128: pub fields can hold unvalidated hostile counts
+        // (validate() caps at 10_000, but score()/line() do not
+        // require it); u64 add/mul overflowed and panicked.
+        let total = self.successes_30d as u128 + self.failures_30d as u128;
         if total == 0 {
             score -= 25;
         } else {
-            score -= (self.failures_30d * 40 / total) as i64;
+            score -= (self.failures_30d as u128 * 40 / total) as i64;
         }
         if self.last_failure_day > self.last_success_day && self.last_failure_day > 0 {
             score -= 20;
@@ -862,5 +865,30 @@ mod proof23_tests {
         assert!(book.apply_record("outcome:a: success:11").is_err());
         assert!(book.apply_record("outcome:a:success: 11").is_err());
         assert!(JobHealthEntry::parse_spec("a|10|0|1|0|1|1|50").is_ok());
+    }
+
+    #[test]
+    fn score_survives_hostile_unvalidated_counts() {
+        // Pub fields can be constructed directly without
+        // validate(); score()/line() must not overflow-panic
+        // (debug) or wrap (release) on implausible counts.
+        let entry = JobHealthEntry {
+            job: "hostile".into(),
+            last_success_day: 10,
+            last_failure_day: 10,
+            successes_30d: u64::MAX,
+            failures_30d: u64::MAX,
+            verify_age_days: 0,
+            drill_age_days: 0,
+            target_free_pct: 100,
+        };
+        // Equal ok/fail: failure penalty is exactly 20.
+        assert_eq!(entry.score(0), 80);
+        assert!(entry.line().contains("score 80"));
+        let all_fail = JobHealthEntry {
+            successes_30d: 0,
+            ..entry.clone()
+        };
+        assert_eq!(all_fail.score(0), 60);
     }
 }
