@@ -15734,8 +15734,12 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             // Show the merged remote catalog, not just offers.
             let merged = merge_remote_catalog(&builtin_catalog(), manifest, "Remote catalog");
-            for app in &merged.apps {
-                if manifest.entry(&app.id).is_some() {
+            // Batch lookup instead of rescanning the
+            // manifest per merged catalog app.
+            let merged_ids: Vec<&str> = merged.apps.iter().map(|app| app.id.as_str()).collect();
+            let manifest_hits = manifest.entries_for(&merged_ids);
+            for (app, manifest_hit) in merged.apps.iter().zip(manifest_hits.iter()) {
+                if manifest_hit.is_some() {
                     println!(
                         "catalog: {} {} ({})",
                         app.id,

@@ -302,8 +302,15 @@ pub fn resolve_install(
     installed: &[(String, Version)],
 ) -> ResolutionPlan {
     let mut plan = ResolutionPlan::default();
-    let blocker = |plan: &mut ResolutionPlan, msg: String| {
-        if !plan.blockers.contains(&msg) {
+    // Blocker dedup by hash set, not a rescan of every
+    // blocker already named per new blocker (a dense
+    // conflict graph names O(apps * deps) blockers).
+    // First-seen order and exact-message identity are
+    // unchanged.
+    let mut blocker_set: HashSet<String> = HashSet::new();
+    let mut blocker = |plan: &mut ResolutionPlan, msg: String| {
+        if !blocker_set.contains(&msg) {
+            blocker_set.insert(msg.clone());
             plan.blockers.push(msg);
         }
     };
@@ -394,16 +401,13 @@ pub fn resolve_install(
     // plan_optional) are inconsistent facts, not last-wins: a
     // satisfying duplicate must not mask a too-old record.
     {
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for (id, _) in installed {
-            let lower = id.to_ascii_lowercase();
-            if seen.contains(&lower) {
+            if !seen.insert(id.to_ascii_lowercase()) {
                 blocker(
                     &mut plan,
                     format!("duplicate installed record for {id}; refusing to guess"),
                 );
-            } else {
-                seen.push(lower);
             }
         }
     }
@@ -420,48 +424,67 @@ pub fn resolve_install(
         }
     }
 
-    // Closure + strictest minimum per app, expanding until stable
-    // (a later dependent can raise an earlier app's minimum).
-    let mut required_min: HashMap<String, Option<Version>> = HashMap::new();
+    // Closure + strictest minimum per app. One worklist
+    // pass, each app expanded exactly once when first
+    // reached: a dependency's minimum contribution is
+    // static per declarer, so raising an app's own
+    // minimum later cannot change what its dependencies
+    // require. (The old expand-until-stable loop cloned
+    // every closure key and rescanned every reached app
+    // per round -- quadratic on a long chain, where each
+    // round reaches one more app.) Keys are borrowed
+    // from `requested`/`relations`; the closure set and
+    // strictest minimum per app are exactly as before.
+    // The cap check keeps its old meaning: a closure
+    // over MAX_RESOLVE_APPS refuses with that blocker
+    // (plus any duplicate/malformed blockers already
+    // named), and nothing else is evaluated.
+    let mut required_min: HashMap<&str, Option<Version>> = HashMap::new();
+    let mut worklist: Vec<&str> = Vec::new();
     for root in &roots {
-        required_min.entry(root.to_string()).or_insert(None);
+        if !required_min.contains_key(root) {
+            required_min.insert(root, None);
+            worklist.push(root);
+        }
     }
-    loop {
-        let mut changed = false;
-        let snapshot: Vec<String> = required_min.keys().cloned().collect();
-        if snapshot.len() > MAX_RESOLVE_APPS {
+    let mut frontier = 0;
+    while frontier < worklist.len() {
+        if required_min.len() > MAX_RESOLVE_APPS {
             blocker(
                 &mut plan,
                 format!("dependency closure exceeds {MAX_RESOLVE_APPS} apps"),
             );
             return plan;
         }
-        for app in &snapshot {
-            if let Some(rel) = rel_map.get(app.as_str()) {
-                for dep in &rel.depends_on {
-                    if dep.app_id == *app || !id_ok(&dep.app_id) {
-                        continue;
+        let app = worklist[frontier];
+        frontier += 1;
+        if let Some(rel) = rel_map.get(app) {
+            for dep in &rel.depends_on {
+                if dep.app_id == app || !id_ok(&dep.app_id) {
+                    continue;
+                }
+                match required_min.get_mut(dep.app_id.as_str()) {
+                    None => {
+                        required_min.insert(dep.app_id.as_str(), dep.min_version.clone());
+                        worklist.push(dep.app_id.as_str());
                     }
-                    match required_min.get_mut(&dep.app_id) {
-                        None => {
-                            required_min.insert(dep.app_id.clone(), dep.min_version.clone());
-                            changed = true;
-                        }
-                        Some(slot) => {
-                            if let Some(min) = &dep.min_version {
-                                if slot.as_ref().is_none_or(|cur| min > cur) {
-                                    *slot = Some(min.clone());
-                                    changed = true;
-                                }
+                    Some(slot) => {
+                        if let Some(min) = &dep.min_version {
+                            if slot.as_ref().is_none_or(|cur| min > cur) {
+                                *slot = Some(min.clone());
                             }
                         }
                     }
                 }
             }
         }
-        if !changed {
-            break;
-        }
+    }
+    if required_min.len() > MAX_RESOLVE_APPS {
+        blocker(
+            &mut plan,
+            format!("dependency closure exceeds {MAX_RESOLVE_APPS} apps"),
+        );
+        return plan;
     }
 
     for (app_id, structural, msg) in pending_validation {
@@ -477,12 +500,12 @@ pub fn resolve_install(
     // like the reverse declaration, even when the installed app
     // has no offered entry to carry the declaration.
     for app in required_min.keys() {
-        if let Some(rel) = rel_map.get(app.as_str()) {
+        if let Some(rel) = rel_map.get(app) {
             for conflict in &rel.conflicts_with {
-                if conflict == app {
+                if conflict.as_str() == *app {
                     continue;
                 }
-                if required_min.contains_key(conflict) {
+                if required_min.contains_key(conflict.as_str()) {
                     blocker(
                         &mut plan,
                         format!("{app} conflicts with {conflict}, both in this plan"),
@@ -503,7 +526,7 @@ pub fn resolve_install(
             continue;
         }
         for conflict in &rel.conflicts_with {
-            if required_min.contains_key(conflict) {
+            if required_min.contains_key(conflict.as_str()) {
                 blocker(
                     &mut plan,
                     format!(
@@ -520,18 +543,30 @@ pub fn resolve_install(
         Visiting,
         Done,
     }
+    // Borrowed ids throughout: marks/stack/order hold
+    // `&str` into `requested`/`relations` instead of a
+    // fresh String per visited app, blocker dedup is a
+    // hash set (not a rescan per depth blocker), and
+    // the one-cycle rule is a flag (not a prefix scan
+    // of every blocker per back edge). Visit order,
+    // cycle spelling, and blocker order are unchanged;
+    // the stack is depth-capped, so its position scan
+    // for the cycle start stays bounded by that cap.
     fn visit<'a>(
         app: &'a str,
         depth: usize,
         rel_map: &HashMap<&str, &'a AppRelations>,
-        marks: &mut HashMap<String, Mark>,
-        stack: &mut Vec<String>,
-        order: &mut Vec<String>,
+        marks: &mut HashMap<&'a str, Mark>,
+        stack: &mut Vec<&'a str>,
+        order: &mut Vec<&'a str>,
         blockers: &mut Vec<String>,
+        blocker_set: &mut HashSet<String>,
+        cycle_named: &mut bool,
     ) {
         if depth > MAX_RESOLVE_DEPTH {
             let msg = format!("dependency chain deeper than {MAX_RESOLVE_DEPTH} at {app}");
-            if !blockers.contains(&msg) {
+            if !blocker_set.contains(&msg) {
+                blocker_set.insert(msg.clone());
                 blockers.push(msg);
             }
             return;
@@ -543,9 +578,10 @@ pub fn resolve_install(
                 // every back edge would make blocker output
                 // quadratic in a dense cyclic graph (#823
                 // bounded-output/termination discipline).
-                if !blockers.iter().any(|b| b.starts_with("dependency cycle:")) {
-                    let start = stack.iter().position(|s| s == app).unwrap_or(0);
-                    let mut cycle: Vec<&str> = stack[start..].iter().map(String::as_str).collect();
+                if !*cycle_named {
+                    *cycle_named = true;
+                    let start = stack.iter().position(|s| *s == app).unwrap_or(0);
+                    let mut cycle: Vec<&str> = stack[start..].to_vec();
                     cycle.push(app);
                     blockers.push(format!("dependency cycle: {}", cycle.join(" -> ")));
                 }
@@ -553,8 +589,8 @@ pub fn resolve_install(
             }
             None => {}
         }
-        marks.insert(app.to_string(), Mark::Visiting);
-        stack.push(app.to_string());
+        marks.insert(app, Mark::Visiting);
+        stack.push(app);
         if let Some(rel) = rel_map.get(app) {
             for dep in &rel.depends_on {
                 if dep.app_id != app && id_ok(&dep.app_id) {
@@ -566,19 +602,23 @@ pub fn resolve_install(
                         stack,
                         order,
                         blockers,
+                        blocker_set,
+                        cycle_named,
                     );
                 }
             }
         }
         stack.pop();
-        marks.insert(app.to_string(), Mark::Done);
-        order.push(app.to_string());
+        marks.insert(app, Mark::Done);
+        order.push(app);
     }
 
-    let mut marks: HashMap<String, Mark> = HashMap::new();
-    let mut stack: Vec<String> = Vec::new();
-    let mut order: Vec<String> = Vec::new();
+    let mut marks: HashMap<&str, Mark> = HashMap::new();
+    let mut stack: Vec<&str> = Vec::new();
+    let mut order: Vec<&str> = Vec::new();
     let mut dfs_blockers: Vec<String> = Vec::new();
+    let mut dfs_blocker_set: HashSet<String> = HashSet::new();
+    let mut cycle_named = false;
     for root in &roots {
         visit(
             root,
@@ -588,6 +628,8 @@ pub fn resolve_install(
             &mut stack,
             &mut order,
             &mut dfs_blockers,
+            &mut dfs_blocker_set,
+            &mut cycle_named,
         );
     }
     for msg in dfs_blockers {
@@ -597,9 +639,9 @@ pub fn resolve_install(
     // Evaluate each app in order against offered/installed/minimum.
     for app in &order {
         let min = required_min.get(app).cloned().flatten();
-        let installed_v = installed_map.get(app.as_str()).copied();
-        let offered_e = offered_map.get(app.as_str()).copied();
-        let is_requested = requested_set.contains(app.as_str());
+        let installed_v = installed_map.get(app).copied();
+        let offered_e = offered_map.get(app).copied();
+        let is_requested = requested_set.contains(app);
 
         // A dependency already satisfied by the installed build
         // downloads nothing, so a revoked *offered* build does
@@ -626,7 +668,7 @@ pub fn resolve_install(
             // A dependency already present at a good version is
             // not force-updated just because a newer build exists.
             plan.ordered.push(ResolvedApp {
-                app_id: app.clone(),
+                app_id: app.to_string(),
                 version: installed_v.expect("satisfied implies installed").clone(),
                 action: ResolveAction::AlreadySatisfied,
                 download_bytes: 0,
@@ -711,7 +753,7 @@ pub fn resolve_install(
                     );
                 } else {
                     plan.ordered.push(ResolvedApp {
-                        app_id: app.clone(),
+                        app_id: app.to_string(),
                         version: inst.clone(),
                         action: ResolveAction::AlreadySatisfied,
                         download_bytes: 0,
@@ -726,7 +768,7 @@ pub fn resolve_install(
         plan.total_download_bytes = plan.total_download_bytes.saturating_add(req.download_bytes);
         plan.total_peak_bytes = plan.total_peak_bytes.saturating_add(req.peak_bytes);
         plan.ordered.push(ResolvedApp {
-            app_id: app.clone(),
+            app_id: app.to_string(),
             version: entry.version.clone(),
             action: if installed_v.is_some() {
                 ResolveAction::Update
@@ -839,6 +881,21 @@ pub fn resolve_install_full(
         })
         .collect();
     let requested_set: HashSet<&str> = requested.iter().map(String::as_str).collect();
+    // First-match indexes over the immutable inputs,
+    // built once instead of rescanned per seed app /
+    // per edge / per round below (`relations` and
+    // `installed` are uncapped at this layer; the batch
+    // resolver caps its own copies later). First-match
+    // is exactly what the old `iter().find` calls
+    // returned for duplicate rows.
+    let mut relations_first: HashMap<&str, &AppRelations> = HashMap::new();
+    for row in relations {
+        relations_first.entry(row.app_id.as_str()).or_insert(row);
+    }
+    let mut installed_first: HashMap<&str, &Version> = HashMap::new();
+    for (id, version) in installed {
+        installed_first.entry(id.as_str()).or_insert(version);
+    }
     // Recommended/optional apps dropped because their own
     // requirements could not be met; excluded from later
     // rounds so the rest of the plan can proceed without them.
@@ -848,11 +905,25 @@ pub fn resolve_install_full(
     // Each round drops at most one droppable app, so the loop
     // is bounded by the number of included apps.
     for _round in 0..=MAX_RESOLVE_APPS {
-        let live_ranged: Vec<RangedRelation> = ranged
+        // Borrowed live edges: cloning every surviving
+        // relation (three strings each) per drop round
+        // was O(rounds * ranged) allocation.
+        let live_ranged: Vec<&RangedRelation> = ranged
             .iter()
             .filter(|r| !excluded.contains(&r.app_id) && !excluded.contains(&r.dependency))
-            .cloned()
             .collect();
+        // Required live edges grouped by declarer, in
+        // live order, for the seed walk and cycle check
+        // (both otherwise filtered all live edges per app).
+        let mut required_by_app: HashMap<&str, Vec<&RangedRelation>> = HashMap::new();
+        for edge in &live_ranged {
+            if edge.kind == RelationKind::Required {
+                required_by_app
+                    .entry(edge.app_id.as_str())
+                    .or_default()
+                    .push(edge);
+            }
+        }
         // Seed the optional planner with the whole required
         // closure (#823): plain dependencies and required
         // ranged targets of requested apps, transitively.
@@ -863,29 +934,38 @@ pub fn resolve_install_full(
         // (app plain-depends on lib, lib range-requires app)
         // invisible to both planners. Seed apps are required
         // by construction, which is the kind they record.
-        let mut seed: Vec<String> = Vec::new();
+        // Borrowed seed ids with hash membership: the
+        // old walk cloned the frontier app, rescanned
+        // `relations` and all live edges per seed app,
+        // and linearly probed `seed` per dependency.
+        // Seed order (requested first, then plain deps
+        // and required ranged targets in declaration
+        // order, breadth-first) is unchanged, as is the
+        // cap: expansion stops once the seed passes
+        // MAX_RESOLVE_APPS, mid-row included.
+        let mut seed: Vec<&str> = Vec::new();
+        let mut seed_set: HashSet<&str> = HashSet::new();
         for id in requested {
-            if !seed.contains(id) {
-                seed.push(id.clone());
+            if seed_set.insert(id.as_str()) {
+                seed.push(id.as_str());
             }
         }
         let mut frontier = 0;
         while frontier < seed.len() && seed.len() <= MAX_RESOLVE_APPS {
-            let app = seed[frontier].clone();
+            let app = seed[frontier];
             frontier += 1;
-            if let Some(row) = relations.iter().find(|r| r.app_id == app) {
+            if let Some(row) = relations_first.get(app) {
                 for dep in &row.depends_on {
-                    if !seed.contains(&dep.app_id) {
-                        seed.push(dep.app_id.clone());
+                    if seed_set.insert(dep.app_id.as_str()) {
+                        seed.push(dep.app_id.as_str());
                     }
                 }
             }
-            for edge in live_ranged
-                .iter()
-                .filter(|e| e.app_id == app && e.kind == RelationKind::Required)
-            {
-                if !seed.contains(&edge.dependency) {
-                    seed.push(edge.dependency.clone());
+            if let Some(edges) = required_by_app.get(app) {
+                for edge in edges {
+                    if seed_set.insert(edge.dependency.as_str()) {
+                        seed.push(edge.dependency.as_str());
+                    }
                 }
             }
         }
@@ -900,6 +980,16 @@ pub fn resolve_install_full(
         // so ordering/conflicts/peak bytes come from the one
         // batch resolver instead of a second implementation.
         let mut merged = relations.to_vec();
+        // First row per app id (the row the old
+        // `iter_mut().find` picked for duplicate rows),
+        // plus lazily built per-row dependency sets, so
+        // synthetic-edge insertion is not a rescan of
+        // every merged row and dependency per edge.
+        let mut merged_first: HashMap<String, usize> = HashMap::new();
+        for (i, row) in merged.iter().enumerate() {
+            merged_first.entry(row.app_id.clone()).or_insert(i);
+        }
+        let mut merged_deps: HashMap<usize, HashSet<String>> = HashMap::new();
         for edge in &live_ranged {
             let taken = match edge.kind {
                 RelationKind::Required => true,
@@ -912,19 +1002,27 @@ pub fn resolve_install_full(
             {
                 continue;
             }
-            let row = match merged.iter_mut().find(|r| r.app_id == edge.app_id) {
-                Some(row) => row,
+            let row_idx = match merged_first.get(edge.app_id.as_str()) {
+                Some(&i) => i,
                 None => {
+                    merged_first.insert(edge.app_id.clone(), merged.len());
                     merged.push(AppRelations {
                         app_id: edge.app_id.clone(),
                         depends_on: Vec::new(),
                         conflicts_with: Vec::new(),
                     });
-                    merged.last_mut().expect("just pushed")
+                    merged.len() - 1
                 }
             };
-            if !row.depends_on.iter().any(|d| d.app_id == edge.dependency) {
-                row.depends_on.push(Dependency {
+            let known = merged_deps.entry(row_idx).or_insert_with(|| {
+                merged[row_idx]
+                    .depends_on
+                    .iter()
+                    .map(|d| d.app_id.clone())
+                    .collect()
+            });
+            if known.insert(edge.dependency.clone()) {
+                merged[row_idx].depends_on.push(Dependency {
                     app_id: edge.dependency.clone(),
                     min_version: None,
                 });
@@ -936,6 +1034,7 @@ pub fn resolve_install_full(
         // minimums), so such targets are forced like requests
         // (which also makes a would-be downgrade block).
         let mut forced: Vec<String> = requested.to_vec();
+        let mut forced_set: HashSet<&str> = requested.iter().map(String::as_str).collect();
         for edge in &live_ranged {
             let taken = match edge.kind {
                 RelationKind::Required => true,
@@ -945,9 +1044,9 @@ pub fn resolve_install_full(
             if !taken || !included.contains_key(edge.dependency.as_str()) {
                 continue;
             }
-            if let Some((_, have)) = installed.iter().find(|(id, _)| id == &edge.dependency) {
+            if let Some(have) = installed_first.get(edge.dependency.as_str()) {
                 if VersionRange::parse(&edge.range).is_some_and(|r| !r.matches(have))
-                    && !forced.contains(&edge.dependency)
+                    && forced_set.insert(edge.dependency.as_str())
                 {
                     forced.push(edge.dependency.clone());
                 }
@@ -1022,6 +1121,23 @@ pub fn resolve_install_full(
         // app's own requirement drop that app instead of
         // blocking the whole plan.
         let mut blockers: Vec<String> = Vec::new();
+        // Required edges from a droppable parent, in live
+        // order: the per-blocker parent search below
+        // otherwise retested kind/kind/requested for
+        // every live edge per blocker. The substring
+        // test itself is the semantics (a blocker naming
+        // the dependency anywhere), so it stays.
+        let droppable_edges: Vec<&RangedRelation> = live_ranged
+            .iter()
+            .copied()
+            .filter(|edge| {
+                edge.kind == RelationKind::Required
+                    && included
+                        .get(edge.app_id.as_str())
+                        .is_some_and(|k| *k != RelationKind::Required)
+                    && !requested_set.contains(edge.app_id.as_str())
+            })
+            .collect();
         for blocker in &optional.blockers {
             // A required app conflicting with an earlier
             // recommended/optional inclusion drops the soft
@@ -1029,24 +1145,29 @@ pub fn resolve_install_full(
             // visited in; the soft app never blocks the
             // required set it merely accompanied.
             if droppable_parent.is_none() && blocker.contains(" conflicts with ") {
+                // Allocation-free spelling of the old
+                // `starts_with(format!("{app} conflicts
+                // with "))` / `ends_with(format!("
+                // conflicts with {app}"))` tests, which
+                // formatted two strings per included app
+                // per blocker.
                 if let Some(app) = optional.included.iter().find(|app| {
                     app.kind != RelationKind::Required
                         && !requested_set.contains(app.app_id.as_str())
-                        && (blocker.starts_with(&format!("{} conflicts with ", app.app_id))
-                            || blocker.ends_with(&format!(" conflicts with {}", app.app_id)))
+                        && (blocker
+                            .strip_prefix(app.app_id.as_str())
+                            .is_some_and(|rest| rest.starts_with(" conflicts with "))
+                            || blocker
+                                .strip_suffix(app.app_id.as_str())
+                                .is_some_and(|rest| rest.ends_with(" conflicts with ")))
                 }) {
                     droppable_parent = Some((app.app_id.clone(), app.kind, blocker.clone()));
                     continue;
                 }
             }
-            let parent = live_ranged.iter().find(|edge| {
-                edge.kind == RelationKind::Required
-                    && included
-                        .get(edge.app_id.as_str())
-                        .is_some_and(|k| *k != RelationKind::Required)
-                    && !requested_set.contains(edge.app_id.as_str())
-                    && blocker.contains(&edge.dependency)
-            });
+            let parent = droppable_edges
+                .iter()
+                .find(|edge| blocker.contains(&edge.dependency));
             match parent {
                 Some(edge) if droppable_parent.is_none() => {
                     droppable_parent = Some((
@@ -1068,7 +1189,7 @@ pub fn resolve_install_full(
                     continue;
                 }
                 let mut names: Vec<&str> = vec![app.app_id.as_str()];
-                if let Some(row) = relations.iter().find(|r| r.app_id == app.app_id) {
+                if let Some(row) = relations_first.get(app.app_id.as_str()) {
                     names.extend(row.depends_on.iter().map(|d| d.app_id.as_str()));
                     names.extend(row.conflicts_with.iter().map(String::as_str));
                 }
@@ -1091,8 +1212,12 @@ pub fn resolve_install_full(
             continue;
         }
 
+        // Hash-set dedup instead of rescanning plan
+        // blockers per appended blocker; first-seen
+        // order unchanged.
+        let mut plan_blocker_set: HashSet<String> = plan.blockers.iter().cloned().collect();
         for blocker in blockers.into_iter().chain(range_blockers) {
-            if !plan.blockers.contains(&blocker) {
+            if plan_blocker_set.insert(blocker.clone()) {
                 plan.blockers.push(blocker);
             }
         }
@@ -1107,18 +1232,30 @@ pub fn resolve_install_full(
         // clashing pair once, from declared relations and
         // from signed offered-entry conflicts alike.
         {
-            let seed_set: HashSet<&str> = seed.iter().map(String::as_str).collect();
-            let installed_set: HashSet<&str> =
-                installed.iter().map(|(id, _)| id.as_str()).collect();
+            // `seed_set` is the seed walk's own set; the
+            // installed set is the first-match index's keys.
+            let installed_set: HashSet<&str> = installed_first.keys().copied().collect();
+            // Declared pairs deduplicated in first-seen
+            // order: a repeated ordered pair can only
+            // re-derive the same message, which the
+            // already-named scan below would refuse
+            // again -- after rescanning every blocker.
             let mut declared: Vec<(&str, &str)> = Vec::new();
+            let mut declared_seen: HashSet<(&str, &str)> = HashSet::new();
             for row in relations {
                 for conflict in &row.conflicts_with {
-                    declared.push((row.app_id.as_str(), conflict.as_str()));
+                    let pair = (row.app_id.as_str(), conflict.as_str());
+                    if declared_seen.insert(pair) {
+                        declared.push(pair);
+                    }
                 }
             }
             for entry in offered {
                 for conflict in &entry.conflicts_with {
-                    declared.push((entry.app_id.as_str(), conflict.as_str()));
+                    let pair = (entry.app_id.as_str(), conflict.as_str());
+                    if declared_seen.insert(pair) {
+                        declared.push(pair);
+                    }
                 }
             }
             for (a, b) in declared {
@@ -1143,7 +1280,7 @@ pub fn resolve_install_full(
                         && existing.contains(a)
                         && existing.contains(b)
                 });
-                if !already_named && !plan.blockers.contains(&msg) {
+                if !already_named && plan_blocker_set.insert(msg.clone()) {
                     plan.blockers.push(msg);
                 }
             }
@@ -1157,24 +1294,35 @@ pub fn resolve_install_full(
         // named. Iterative DFS: the closure can be far deeper
         // than a recursive walk should go.
         if !plan.blockers.iter().any(|b| b.contains("cycle")) {
-            let seed_set: HashSet<&str> = seed.iter().map(String::as_str).collect();
-            let children = |app: &str| -> Vec<String> {
-                let mut out: Vec<String> = Vec::new();
-                if let Some(row) = relations.iter().find(|r| r.app_id == app) {
+            // Borrowed ids and the indexes already built
+            // this round: children come from the
+            // first-match relations row and the grouped
+            // required edges (old code rescanned all
+            // relations and live edges per node, cloned
+            // every child id, and linearly probed the
+            // child list and DFS path). Child order
+            // (plain deps, then required ranged targets,
+            // declaration order, deduplicated) and the
+            // first cycle found are unchanged.
+            let children = |app: &str| -> Vec<&str> {
+                let mut out: Vec<&str> = Vec::new();
+                let mut seen: HashSet<&str> = HashSet::new();
+                if let Some(row) = relations_first.get(app) {
                     for dep in &row.depends_on {
-                        if seed_set.contains(dep.app_id.as_str()) && !out.contains(&dep.app_id) {
-                            out.push(dep.app_id.clone());
+                        if seed_set.contains(dep.app_id.as_str())
+                            && seen.insert(dep.app_id.as_str())
+                        {
+                            out.push(dep.app_id.as_str());
                         }
                     }
                 }
-                for edge in live_ranged
-                    .iter()
-                    .filter(|e| e.app_id == app && e.kind == RelationKind::Required)
-                {
-                    if seed_set.contains(edge.dependency.as_str())
-                        && !out.contains(&edge.dependency)
-                    {
-                        out.push(edge.dependency.clone());
+                if let Some(edges) = required_by_app.get(app) {
+                    for edge in edges {
+                        if seed_set.contains(edge.dependency.as_str())
+                            && seen.insert(edge.dependency.as_str())
+                        {
+                            out.push(edge.dependency.as_str());
+                        }
                     }
                 }
                 out
@@ -1184,38 +1332,41 @@ pub fn resolve_install_full(
                 Visiting,
                 Done,
             }
-            let mut marks: HashMap<String, Mark> = HashMap::new();
-            let mut cycle: Option<Vec<String>> = None;
+            let mut marks: HashMap<&str, Mark> = HashMap::new();
+            let mut cycle: Option<Vec<&str>> = None;
             'roots: for root in &seed {
                 if marks.contains_key(root) {
                     continue;
                 }
-                let mut path: Vec<String> = vec![root.clone()];
-                let mut stack: Vec<(String, Vec<String>, usize)> =
-                    vec![(root.clone(), children(root), 0)];
-                marks.insert(root.clone(), Mark::Visiting);
+                let mut path: Vec<&str> = vec![root];
+                let mut path_at: HashMap<&str, usize> = HashMap::new();
+                path_at.insert(root, 0);
+                let mut stack: Vec<(&str, Vec<&str>, usize)> = vec![(root, children(root), 0)];
+                marks.insert(root, Mark::Visiting);
                 while let Some((app, kids, idx)) = stack.last_mut() {
                     if *idx >= kids.len() {
-                        marks.insert(app.clone(), Mark::Done);
+                        marks.insert(app, Mark::Done);
+                        path_at.remove(app);
                         stack.pop();
                         path.pop();
                         continue;
                     }
-                    let child = kids[*idx].clone();
+                    let child = kids[*idx];
                     *idx += 1;
-                    match marks.get(&child) {
+                    match marks.get(child) {
                         Some(Mark::Done) => {}
                         Some(Mark::Visiting) => {
-                            let start = path.iter().position(|p| p == &child).unwrap_or(0);
+                            let start = path_at.get(child).copied().unwrap_or(0);
                             let mut found = path[start..].to_vec();
                             found.push(child);
                             cycle = Some(found);
                             break 'roots;
                         }
                         None => {
-                            marks.insert(child.clone(), Mark::Visiting);
-                            path.push(child.clone());
-                            let grandkids = children(&child);
+                            marks.insert(child, Mark::Visiting);
+                            path_at.insert(child, path.len());
+                            path.push(child);
+                            let grandkids = children(child);
                             stack.push((child, grandkids, 0));
                         }
                     }
@@ -3193,5 +3344,280 @@ mod tests {
         assert_eq!(blockers.len(), 2_000);
         assert!(blockers[0].contains("missing00000"));
         assert!(blockers[1_999].contains("missing01999"));
+    }
+
+    #[test]
+    fn chief1241_closure_worklist_large_tree_and_strictest_minimum() {
+        // Binary tree of 1,023 apps (depth 10, inside the
+        // DFS depth cap): the old expand-until-stable
+        // closure rescanned/cloned the whole reached set
+        // per round. Every dependency must still order
+        // before its dependent, exactly once.
+        let n = 1023usize;
+        let relations: Vec<AppRelations> = (0..n)
+            .map(|i| {
+                let deps: Vec<Dependency> = [2 * i + 1, 2 * i + 2]
+                    .into_iter()
+                    .filter(|c| *c < n)
+                    .map(|c| Dependency {
+                        app_id: format!("app{c}"),
+                        min_version: None,
+                    })
+                    .collect();
+                AppRelations {
+                    app_id: format!("app{i}"),
+                    depends_on: deps,
+                    conflicts_with: Vec::new(),
+                }
+            })
+            .collect();
+        let offered: Vec<ManifestEntry> = (0..n)
+            .map(|i| entry(&format!("app{i}"), "1.0.0", 1))
+            .collect();
+        let plan = resolve_install(&["app0".into()], &relations, &offered, &[]);
+        assert!(plan.can_proceed(), "{:?}", plan.blockers);
+        assert_eq!(plan.ordered.len(), n);
+        let at: std::collections::HashMap<&str, usize> = plan
+            .ordered
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.app_id.as_str(), i))
+            .collect();
+        for row in &relations {
+            for dep in &row.depends_on {
+                assert!(at[dep.app_id.as_str()] < at[row.app_id.as_str()]);
+            }
+        }
+
+        // Strictest minimum wins even when the stricter
+        // declarer is reached after the app itself: lib
+        // is first reached via `a` at >=1.0.0, then `b`
+        // raises it to >=3.0.0, and offered 2.0.0 blocks.
+        let relations = vec![
+            rel("app", &[("a", None), ("b", None)], &[]),
+            rel("a", &[("lib", Some("1.0.0"))], &[]),
+            rel("b", &[("lib", Some("3.0.0"))], &[]),
+        ];
+        let offered = vec![
+            entry("app", "1.0.0", 1),
+            entry("a", "1.0.0", 1),
+            entry("b", "1.0.0", 1),
+            entry("lib", "2.0.0", 1),
+        ];
+        let plan = resolve_install(&["app".into()], &relations, &offered, &[]);
+        assert!(
+            plan.blockers
+                .iter()
+                .any(|b| b.contains("lib offered v2.0.0 is below the required minimum 3.0.0")),
+            "{:?}",
+            plan.blockers
+        );
+        // Closure over the cap still refuses by name:
+        // root plus 64 groups of 64 leaves each.
+        let mut relations = vec![AppRelations {
+            app_id: "root".into(),
+            depends_on: (0..64)
+                .map(|g| Dependency {
+                    app_id: format!("group{g}"),
+                    min_version: None,
+                })
+                .collect(),
+            conflicts_with: Vec::new(),
+        }];
+        for g in 0..64 {
+            relations.push(AppRelations {
+                app_id: format!("group{g}"),
+                depends_on: (0..64)
+                    .map(|leaf| Dependency {
+                        app_id: format!("leaf{g}-{leaf}"),
+                        min_version: None,
+                    })
+                    .collect(),
+                conflicts_with: Vec::new(),
+            });
+        }
+        let plan = resolve_install(&["root".into()], &relations, &[], &[]);
+        assert_eq!(
+            plan.blockers,
+            vec![format!(
+                "dependency closure exceeds {MAX_RESOLVE_APPS} apps"
+            )]
+        );
+    }
+
+    #[test]
+    fn chief1241_blocker_dedup_duplicates_and_dense_conflicts() {
+        // Duplicate installed records, case-insensitively:
+        // one blocker per duplicate occurrence spelling,
+        // exact duplicates of the message folded.
+        let installed = vec![
+            ("Lib".into(), v("1.0.0")),
+            ("lib".into(), v("1.0.0")),
+            ("lib".into(), v("2.0.0")),
+            ("LIB".into(), v("3.0.0")),
+        ];
+        let plan = resolve_install(
+            &["app".into()],
+            &[],
+            &[entry("app", "1.0.0", 1)],
+            &installed,
+        );
+        let dups: Vec<&String> = plan
+            .blockers
+            .iter()
+            .filter(|b| b.contains("duplicate installed record"))
+            .collect();
+        assert_eq!(dups.len(), 2, "{:?}", plan.blockers);
+        assert!(dups[0].contains("for lib;"), "{dups:?}");
+        assert!(dups[1].contains("for LIB;"), "{dups:?}");
+
+        // Dense conflicts: every pair declared both ways
+        // and repeated; each unordered pair is named
+        // once per direction spelling the planner
+        // derives, with no exact duplicate blockers.
+        let names: Vec<String> = (0..30).map(|i| format!("app{i}")).collect();
+        let relations: Vec<AppRelations> = names
+            .iter()
+            .map(|name| AppRelations {
+                app_id: name.clone(),
+                depends_on: Vec::new(),
+                conflicts_with: names
+                    .iter()
+                    .filter(|other| *other != name)
+                    .flat_map(|other| [other.clone(), other.clone()])
+                    .collect(),
+            })
+            .collect();
+        let offered: Vec<ManifestEntry> = names.iter().map(|n| entry(n, "1.0.0", 1)).collect();
+        let plan = resolve_install(&names, &relations, &offered, &[]);
+        let unique: std::collections::HashSet<&String> = plan.blockers.iter().collect();
+        assert_eq!(unique.len(), plan.blockers.len(), "duplicate blockers");
+        // 30*29 directed declarations, each named once.
+        assert_eq!(plan.blockers.len(), 30 * 29, "{:?}", &plan.blockers[..3]);
+    }
+
+    #[test]
+    fn chief1241_full_duplicate_edges_conflict_dedup_and_mixed_cycle() {
+        // Duplicate required ranged edges fold to one
+        // synthetic plain dependency.
+        let relations = vec![rel("app", &[("lib", None)], &[])];
+        let offered = vec![
+            entry("app", "1.0.0", 10),
+            entry("lib", "1.0.0", 5),
+            entry("tool", "1.0.0", 5),
+        ];
+        let rels = vec![
+            ranged("app", "tool", RelationKind::Required, "^1.0.0"),
+            ranged("app", "tool", RelationKind::Required, "^1.0.0"),
+        ];
+        let full = resolve_install_full(
+            &["app".into()],
+            &relations,
+            &rels,
+            &offered,
+            &[],
+            &OptionalPolicy::new(),
+        );
+        assert!(full.can_proceed(), "{:?}", full.plan.blockers);
+        let ids: Vec<&str> = full
+            .plan
+            .ordered
+            .iter()
+            .map(|a| a.app_id.as_str())
+            .collect();
+        assert!(ids.contains(&"lib") && ids.contains(&"tool"), "{ids:?}");
+        assert_eq!(ids.iter().filter(|id| **id == "tool").count(), 1, "{ids:?}");
+
+        // A conflict pair declared repeatedly (relations
+        // + offered entry) is named once.
+        let relations = vec![rel("app", &[("lib", None)], &["old", "old"])];
+        let mut app_entry = entry("app", "1.0.0", 10);
+        app_entry.conflicts_with = vec!["old".into(), "old".into()];
+        let offered = vec![app_entry, entry("lib", "1.0.0", 5)];
+        let installed = vec![("old".into(), v("1.0.0"))];
+        let full = resolve_install_full(
+            &["app".into()],
+            &relations,
+            &[],
+            &offered,
+            &installed,
+            &OptionalPolicy::new(),
+        );
+        // Each planner's wording appears exactly once
+        // despite four declarations of the pair.
+        for wording in ["app conflicts with installed old", "app conflicts with old"] {
+            let named = full
+                .plan
+                .blockers
+                .iter()
+                .filter(|b| b.starts_with(wording))
+                .count();
+            assert_eq!(named, 1, "{wording}: {:?}", full.plan.blockers);
+        }
+
+        // Mixed plain+ranged cycle is named exactly once
+        // with the borrowed-id DFS spelling.
+        let relations = vec![rel("app", &[("lib", None)], &[])];
+        let rels = vec![ranged("lib", "app", RelationKind::Required, "^1.0.0")];
+        let offered = vec![entry("app", "1.0.0", 1), entry("lib", "1.0.0", 1)];
+        let full = resolve_install_full(
+            &["app".into()],
+            &relations,
+            &rels,
+            &offered,
+            &[],
+            &OptionalPolicy::new(),
+        );
+        let cycles: Vec<&String> = full
+            .plan
+            .blockers
+            .iter()
+            .filter(|b| b.contains("dependency cycle:"))
+            .collect();
+        assert_eq!(cycles.len(), 1, "{:?}", full.plan.blockers);
+        assert!(
+            cycles[0].contains("app") && cycles[0].contains("lib"),
+            "{cycles:?}"
+        );
+
+        // Large required closure through ranged edges:
+        // root -> 64 groups (ranged) -> 8 leaves each
+        // (plain), all offered, dependencies first.
+        let mut relations = Vec::new();
+        let mut rels = Vec::new();
+        let mut offered = vec![entry("root", "1.0.0", 1)];
+        for g in 0..64 {
+            rels.push(ranged(
+                "root",
+                &format!("group{g}"),
+                RelationKind::Required,
+                "^1.0.0",
+            ));
+            offered.push(entry(&format!("group{g}"), "1.0.0", 1));
+            relations.push(AppRelations {
+                app_id: format!("group{g}"),
+                depends_on: (0..8)
+                    .map(|leaf| Dependency {
+                        app_id: format!("leaf{g}-{leaf}"),
+                        min_version: None,
+                    })
+                    .collect(),
+                conflicts_with: Vec::new(),
+            });
+            for leaf in 0..8 {
+                offered.push(entry(&format!("leaf{g}-{leaf}"), "1.0.0", 1));
+            }
+        }
+        let full = resolve_install_full(
+            &["root".into()],
+            &relations,
+            &rels,
+            &offered,
+            &[],
+            &OptionalPolicy::new(),
+        );
+        assert!(full.can_proceed(), "{:?}", full.plan.blockers);
+        assert_eq!(full.plan.ordered.len(), 1 + 64 + 64 * 8);
+        assert_eq!(full.plan.ordered.last().unwrap().app_id, "root");
     }
 }

@@ -4758,17 +4758,35 @@ impl AgentApi {
             ));
         }
         let mut total_bytes = 0u64;
-        for app in &full.plan.ordered {
+        // Batch lookups: per-app `Catalog::get` /
+        // `Manifest::entry` rescanned both lists per
+        // planned app. Precomputed in plan order; the
+        // refusal checks below still fire in the same
+        // per-app order.
+        let planned_ids: Vec<&str> = full
+            .plan
+            .ordered
+            .iter()
+            .map(|app| app.app_id.as_str())
+            .collect();
+        let catalog_hits = self.catalog.get_many(&planned_ids);
+        let manifest_hits = manifest.entries_for(&planned_ids);
+        for (app, (catalog_hit, manifest_hit)) in full
+            .plan
+            .ordered
+            .iter()
+            .zip(catalog_hits.iter().zip(manifest_hits.iter()))
+        {
             if app.action == crate::ResolveAction::AlreadySatisfied {
                 continue;
             }
-            if self.catalog.get(&app.app_id).is_none() {
+            if catalog_hit.is_none() {
                 return Err(refuse(
                     self,
                     format!("refused: {:?} is not in the catalog", app.app_id),
                 ));
             }
-            let Some(entry) = manifest.entry(&app.app_id) else {
+            let Some(entry) = manifest_hit else {
                 return Err(refuse(
                     self,
                     format!("refused: no manifest entry for {:?}", app.app_id),
@@ -5010,8 +5028,10 @@ impl AgentApi {
                 format!("refused: {}", plan.blockers.join("; ")),
             ));
         }
-        for app in &plan.ordered {
-            if self.catalog.get(&app.app_id).is_none() {
+        let planned_ids: Vec<&str> = plan.ordered.iter().map(|app| app.app_id.as_str()).collect();
+        let catalog_hits = self.catalog.get_many(&planned_ids);
+        for (app, catalog_hit) in plan.ordered.iter().zip(catalog_hits.iter()) {
+            if catalog_hit.is_none() {
                 return Err(refuse(
                     self,
                     format!("refused: {:?} is not in the catalog", app.app_id),
