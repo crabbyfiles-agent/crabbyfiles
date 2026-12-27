@@ -21,6 +21,23 @@ version (currently 0.2.0, pre-release).
   per-character wildcard folding, pinned by equivalence
   tests against the old expressions and a 100,000-entry
   listing test.
+### Chief 1141 cycle 2026-12-27: Store update check linearithmic
+- `check_updates` no longer rescans caller-sized inputs
+  quadratically: the `seen` Vec was linearly probed (with
+  a fresh lowercase allocation) twice per installed row,
+  offers were rescanned per row, and `Manifest::entry`
+  rescanned every manifest entry per row. Borrowed
+  indices sorted by ASCII-folded app id now group
+  installed rows and binary-search the manifest, making
+  the check O((n + m) log (n + m)) with no per-row
+  allocation. Semantics are unchanged: ASCII
+  case-insensitive identity, first-row spelling/version,
+  disagreeing duplicates and case-variant-duplicated
+  manifest entries yield no offer, yanked offers are
+  never offered, and offers stay sorted by app id,
+  pinned by equivalence tests against the naive
+  reference algorithm and a 20,000-row / 5,000-entry
+  scale test.
 ### Chief 1111 cycle 2026-12-27: Browser history/downloads indexes
 
 - Residual from the bookmark indexing work (#2021/#2033):
