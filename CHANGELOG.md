@@ -50,6 +50,122 @@ version (currently 0.2.0, pre-release).
   empty nonce/hash CSP values, de-collision numbering,
   omnibox completion case). No new dependencies.
 
+### Chief 1611 cycle 2026-12-27 lane 4: Launcher/QuickSettings/Notifications -- quadratic scans, repeated folds, unbounded-input guards
+
+- Launcher: search folds/splits each app once (word lists,
+  acronym, category labels, pinned set hoisted out of the
+  per-token loop; tiers skip when they cannot raise the
+  score; tiebreak folded once, not per comparison);
+  `recent`/`frequent`/`suggested`/`pinned_apps` resolve ids
+  through a first-match index instead of a linear `get` per
+  row; name sorts decorate with the folded key;
+  `categories_present` is a single pass. Discovery dedup
+  (desktop id, Start Menu id, parser key sets, desktop-list
+  tokens) uses sets -- the desktop scan previously rebuilt
+  the candidate id (slugify + format) for every entry
+  already discovered, per file. Prefs apply/serialize/
+  deserialize and agent sanitize maintain membership sets
+  instead of rescanning pins/usage/groups; group-name folds
+  are hoisted; `escape` is one pass; acronym/slugify count
+  incrementally; length guards scan at most cap+1 chars.
+- Launcher launch validation: wrapper scan is memoised by
+  (argv offset, depth) -- a crafted argv of nothing but
+  wrapper names re-scanned every suffix at every depth
+  (exponential in the depth cap); flag/operand/secret/env/
+  shell/interpreter probes compare ASCII case-insensitively
+  in place instead of lowercasing every argument (and
+  formatting `name=` per probe). Refusal decisions are
+  unchanged, including glued/case forms (`fish -C`, `awk -F`).
+- QuickSettings: tray menu and D-Bus property dedup are
+  indexed with tombstones (input is unbounded before the
+  cap; position scan + `remove(i)` per entry was
+  quadratic), poison/identical-duplicate rules and order
+  unchanged; tray sync restores pins in one pass and checks
+  the selected key in place instead of two display sorts
+  plus a formatted key per item; store duplicate-key check
+  is a set and lines stream instead of collecting every
+  slice; rfkill/pactl channel dedup is set-based, hard-line
+  check is one pass, pactl percent padding is verified
+  without formatting.
+- Notifications: digest cap enforcement computes an evict
+  set in linear passes (selection pinned against the old
+  remove-in-loop algorithm by a reference test), digest
+  merge/summarize are id/app indexed; batch expiry
+  partitions items and drops digest ids in one pass;
+  inbox search ASCII path is KMP (window rescan was
+  field x query on near-match text); agent restore caches
+  permission verdicts per app and folds digest needles
+  once; ClearAll/ClearHistory dialog counts use an id set
+  in one pass; assorted dedup sets (D-Bus action keys,
+  persisted actions) and single-fold permission indexing.
+- Semantics preserved throughout; new `lane4_tests` pin
+  search tiers/tiebreaks, wrapper/secret decisions, digest
+  cap selection against a reference implementation, tray
+  poison order/pin restore, and near-match search. No new
+  dependencies.
+
+### Chief 1611 cycle 2026-12-27 lane 2: Calendar+Notes fold/index residuals
+
+- Calendar search no longer allocates a lowercased copy of
+  every haystack field per event/entry: a prepared
+  `LowercaseNeedle` (new `textfold` module) streams ASCII
+  haystacks through a KMP automaton and falls back to the
+  exact allocating expression for non-ASCII haystacks
+  (Unicode lowercasing is context-sensitive: final sigma),
+  so results are bit-identical. Agent event/journal search,
+  journal search (needle folded once, not per entry), the
+  Leap-33 event filter (needles prepared once per search)
+  and the agent filter re-check all use it; agent event
+  search also indexes calendar names by id and computes
+  `next_occurrence` once per hit instead of per sort
+  comparison. Journal/task sorts use cached keys (lowercased
+  summary built once, not twice per comparison), journal
+  category counts hash-index by folded category (first
+  spelling wins), the writing streak binary-searches its
+  sorted days, and journal excerpts stream at most cap+1
+  chars instead of materialising a whole description.
+- Calendar quadratic dedupe/merge paths are indexed: ICS
+  import categories (256 cap), attendees and partstats
+  (5,000 caps), exported VTIMEZONE emission, `attendees_of`
+  partstat lookup + dedupe, iTIP reply distinct/seen sets,
+  scheduling duplicate attendees, CalDAV schedule user
+  addresses, and export filename collision checks.
+  `build_event` indexes props in one pass instead of
+  rescanning per singleton name and per `get`; RRULE UNTIL
+  checks are one alloc-free pass. Graph fetch merge indexes
+  store positions by id and retires tombstones in one
+  retain (duplicate tombstones still count once); graph
+  write-queue enqueue coalescing is one scan per verb with
+  unchanged precedence. Agent task/journal
+  ambiguity+index is one pass. Length caps across agent,
+  presence, scheduling, Leap-31 and transition planner stop
+  at cap+1 chars instead of counting hostile input whole.
+- Notes: tag counts hash-count by borrowed tag; title sort
+  lowercases each title once (index-decorated); agent export
+  counts each body once, bounded by the remaining budget,
+  instead of counting oversized bodies whole twice; audit
+  detail cap is bounded. Dedup tokenising tracks its char
+  count instead of recounting per character, fingerprints
+  stream without a refs Vec, and exact-group splitting
+  verifies equality only within a secondary-hash bucket.
+  ENEX embed renames, import hashes and export media are
+  first-wins hash indexes (no per-span link clone).
+  `notebook:` field filters stream the folded-name
+  comparison and compare ids without allocating, per note.
+  Editor vertical movement walks newline-to-newline instead
+  of collecting every line per arrow press (clamping and
+  column semantics pinned against a reference model);
+  single-char insert checks are bounded. Tag/notebook
+  normalisation, markdown excerpt collapse and slugify no
+  longer collect/recount per character; tag-merge
+  suggestions reuse separator-stripped forms and test the
+  plural rule by suffix. Markdown link-destination cap is
+  bounded.
+- Semantics pinned by new `calendar7_hardening` /
+  `notes7_hardening` integration tests plus unit
+  equivalence tests (final sigma, first-wins dedupe,
+  duplicate tombstones, move-vertical reference model).
+
 ### Chief 1441 cycle 2026-12-27: Explorer/core perf bundle -- batch-rename grouping, shared search match cache, allocation-free organize/archive scans
 
 - `rename::plan_batch_rename` is no longer quadratic in the

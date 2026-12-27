@@ -24,6 +24,8 @@
 //! canonical serializer: parse -> serialize -> parse is stable
 //! and serialize is idempotent on its own output.
 
+use crate::textfold::char_count_exceeds;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Span {
     pub text: String,
@@ -231,7 +233,7 @@ fn decode_scheme_entities(src: &str) -> String {
 /// embedded tab/newline, HTML entities in the scheme) are
 /// seen through before the decision.
 pub fn is_safe_link_target(href: &str) -> bool {
-    if href.chars().count() > MAX_LINK_DEST_CHARS {
+    if char_count_exceeds(href, MAX_LINK_DEST_CHARS) {
         return false;
     }
     if href
@@ -1593,8 +1595,17 @@ pub fn excerpt(src: &str, max_chars: usize) -> String {
         .map(|b| b.plain_text())
         .find(|t| !t.trim().is_empty())
         .unwrap_or_default();
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.chars().count() <= max_chars {
+    // Stream the whitespace-collapse instead of collecting a
+    // Vec of words, and stop counting at the cap.
+    let mut collapsed = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+    let text = collapsed;
+    if !char_count_exceeds(&text, max_chars) {
         return text;
     }
     let cut: String = text.chars().take(max_chars.saturating_sub(1)).collect();

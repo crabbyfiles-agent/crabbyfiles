@@ -64,7 +64,7 @@ pub fn clean_app_id(id: &str) -> Option<String> {
         && id != "."
         && id != ".."
         && !id.starts_with('-')
-        && id.chars().count() <= MAX_ID_CHARS
+        && id.chars().take(MAX_ID_CHARS + 1).count() <= MAX_ID_CHARS
         && !id.chars().any(|c| {
             c.is_whitespace()
                 || c.is_control()
@@ -98,29 +98,36 @@ fn canon_i64(s: &str) -> Option<i64> {
 
 fn cleaned_layout(layout: &StartLayout) -> StartLayout {
     let mut out = StartLayout::new();
-    let mut seen_ids: Vec<String> = Vec::new();
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // ASCII-folded group names: eq_ignore_ascii_case
+    // membership without rescanning accepted groups.
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     for group in layout.groups.iter().take(crate::start::MAX_PIN_GROUPS * 4) {
         if out.groups.len() >= crate::start::MAX_PIN_GROUPS {
             break;
         }
         let name = group.name.trim_matches(' ');
         if name.is_empty()
-            || name.chars().count() > crate::start::MAX_GROUP_NAME_CHARS
+            || name
+                .chars()
+                .take(crate::start::MAX_GROUP_NAME_CHARS + 1)
+                .count()
+                > crate::start::MAX_GROUP_NAME_CHARS
             || name.chars().any(|c| {
                 c.is_control() || (c.is_whitespace() && c != ' ') || crate::is_format_spoof(c)
             })
-            || out.groups.iter().any(|g| g.name.eq_ignore_ascii_case(name))
+            || seen_names.contains(&name.to_ascii_lowercase())
         {
             continue;
         }
+        seen_names.insert(name.to_ascii_lowercase());
         let mut app_ids = Vec::new();
         for id in group.app_ids.iter().take(MAX_PIN_SCAN) {
             if seen_ids.len() >= MAX_PINS {
                 break;
             }
             if let Some(id) = clean_app_id(id) {
-                if !seen_ids.contains(&id) {
-                    seen_ids.push(id.clone());
+                if seen_ids.insert(id.clone()) {
                     app_ids.push(id);
                 }
             }
@@ -252,12 +259,20 @@ impl LauncherPrefs {
         // not resurrect the default pins on load. Duplicate
         // rows collapse, unresolved ids are skipped (they stay
         // in the prefs value for a future reinstall).
+        // Known-id set once: per-row `reg.get` plus the
+        // pinned-membership scan were rows x apps / rows^2.
+        let known: std::collections::HashSet<&str> =
+            reg.apps.iter().map(|a| a.id.as_str()).collect();
         let mut pinned: Vec<String> = Vec::new();
+        let mut pinned_seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for id in self.pinned.iter().take(MAX_PIN_SCAN) {
             if pinned.len() >= MAX_PINS {
                 break;
             }
-            if clean_app_id(id).is_some() && reg.get(id).is_some() && !pinned.contains(id) {
+            if clean_app_id(id).is_some()
+                && known.contains(id.as_str())
+                && pinned_seen.insert(id.as_str())
+            {
                 pinned.push(id.clone());
             }
         }
@@ -271,7 +286,7 @@ impl LauncherPrefs {
             // duplicate must not inflate a launch count.
             if clean_app_id(id).is_some()
                 && valid_usage(*u)
-                && reg.get(id).is_some()
+                && known.contains(id.as_str())
                 && !reg.usage.contains_key(id)
             {
                 reg.usage.insert(id.clone(), *u);
@@ -282,30 +297,28 @@ impl LauncherPrefs {
     pub fn serialize(&self) -> String {
         let mut out = String::from("crabby-launcher 1\n");
         out.push_str(&format!("style {}\n", self.style.slug()));
-        let mut written_pins: Vec<String> = Vec::new();
+        let mut written_pins: std::collections::HashSet<String> = std::collections::HashSet::new();
         for id in self.pinned.iter().take(MAX_PIN_SCAN) {
             if written_pins.len() >= MAX_PINS {
                 break;
             }
             if let Some(id) = clean_app_id(id) {
-                if !written_pins.contains(&id) {
+                if written_pins.insert(id.clone()) {
                     out.push_str(&format!("pin {id}\n"));
-                    written_pins.push(id);
                 }
             }
         }
-        let mut written_usage: Vec<String> = Vec::new();
+        let mut written_usage: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (id, u) in self.usage.iter().take(MAX_USAGE_SCAN) {
             if written_usage.len() >= MAX_USAGE_ROWS {
                 break;
             }
             if let Some(id) = clean_app_id(id).filter(|_| valid_usage(*u)) {
-                if !written_usage.contains(&id) {
+                if written_usage.insert(id.clone()) {
                     out.push_str(&format!(
                         "usage {id} {} {}\n",
                         u.launches, u.last_launched_unix
                     ));
-                    written_usage.push(id);
                 }
             }
         }
@@ -334,6 +347,14 @@ impl LauncherPrefs {
         }
         let mut prefs = LauncherPrefs::default();
         let mut saw_style = false;
+        // Membership sets maintained alongside the vecs:
+        // per-record rescans of pins/usage/group ids were
+        // quadratic in the store size. A set gains an entry
+        // exactly when the corresponding vec does.
+        let mut pin_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut usage_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut group_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut group_names: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut line_count = 0usize;
         let mut segments = text.split('\n').peekable();
         while let Some(raw) = segments.next() {
@@ -364,31 +385,25 @@ impl LauncherPrefs {
             }
             if raw.starts_with("group\t") {
                 if let Some(mut group) = StartLayout::parse_line(raw) {
-                    let existing: Vec<String> = prefs
-                        .layout
-                        .groups
-                        .iter()
-                        .flat_map(|g| g.app_ids.clone())
-                        .collect();
                     let mut kept: Vec<String> = Vec::new();
+                    let mut kept_seen: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
                     for id in &group.app_ids {
-                        if existing.len() + kept.len() >= MAX_PINS {
+                        if group_ids.len() + kept.len() >= MAX_PINS {
                             break;
                         }
                         if let Some(id) = clean_app_id(id) {
-                            if !existing.contains(&id) && !kept.contains(&id) {
+                            if !group_ids.contains(&id) && kept_seen.insert(id.clone()) {
                                 kept.push(id);
                             }
                         }
                     }
                     group.app_ids = kept;
                     if prefs.layout.groups.len() < crate::start::MAX_PIN_GROUPS
-                        && !prefs
-                            .layout
-                            .groups
-                            .iter()
-                            .any(|g| g.name.eq_ignore_ascii_case(&group.name))
+                        && !group_names.contains(&group.name.to_ascii_lowercase())
                     {
+                        group_names.insert(group.name.to_ascii_lowercase());
+                        group_ids.extend(group.app_ids.iter().cloned());
                         prefs.layout.groups.push(group);
                     }
                 }
@@ -438,7 +453,7 @@ impl LauncherPrefs {
                 }
                 "pin" if field_count == 2 => {
                     if let Some(id) = clean_app_id(parts[1]) {
-                        if prefs.pinned.len() < MAX_PINS && !prefs.pinned.iter().any(|p| p == &id) {
+                        if prefs.pinned.len() < MAX_PINS && pin_seen.insert(id.clone()) {
                             prefs.pinned.push(id);
                         }
                     }
@@ -459,7 +474,7 @@ impl LauncherPrefs {
                         // out-of-range stamp is dropped.
                         if valid_usage(usage)
                             && prefs.usage.len() < MAX_USAGE_ROWS
-                            && !prefs.usage.iter().any(|(u, _)| u == &id)
+                            && usage_seen.insert(id.clone())
                         {
                             prefs.usage.push((id, usage));
                         }

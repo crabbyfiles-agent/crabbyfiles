@@ -1328,32 +1328,50 @@ impl GraphWriteQueue {
                 title,
                 body_json,
             } => {
-                if self.writes.iter().any(|w| {
-                    matches!(w, GraphPendingWrite::Delete { graph_event_id: id, .. } if id == graph_event_id)
-                }) {
+                // One scan collecting the first match of each
+                // kind (was three full queue scans per enqueue);
+                // precedence below is unchanged: delete wins,
+                // then pending-create, then pending-update.
+                let mut has_delete = false;
+                let mut create_at = None;
+                let mut update_at = None;
+                for (i, w) in self.writes.iter().enumerate() {
+                    match w {
+                        GraphPendingWrite::Delete {
+                            graph_event_id: id, ..
+                        } if id == graph_event_id => has_delete = true,
+                        GraphPendingWrite::Create {
+                            local_event_id: id, ..
+                        } if id == local_event_id && create_at.is_none() => {
+                            create_at = Some(i)
+                        }
+                        GraphPendingWrite::Update {
+                            graph_event_id: id, ..
+                        } if id == graph_event_id && update_at.is_none() => {
+                            update_at = Some(i)
+                        }
+                        _ => {}
+                    }
+                }
+                if has_delete {
                     return GraphEnqueueOutcome::IgnoredDeleted;
                 }
                 // Editing a not-yet-created event just updates
                 // the pending create body.
-                for existing in &mut self.writes {
+                if let Some(i) = create_at {
                     if let GraphPendingWrite::Create {
-                        local_event_id: id,
                         title: t,
                         body_json: b,
                         ..
-                    } = existing
+                    } = &mut self.writes[i]
                     {
-                        if id == local_event_id {
-                            *t = title.clone();
-                            *b = body_json.clone();
-                            return GraphEnqueueOutcome::Coalesced;
-                        }
+                        *t = title.clone();
+                        *b = body_json.clone();
                     }
+                    return GraphEnqueueOutcome::Coalesced;
                 }
-                if let Some(existing) = self.writes.iter_mut().find(|w| {
-                    matches!(w, GraphPendingWrite::Update { graph_event_id: id, .. } if id == graph_event_id)
-                }) {
-                    *existing = write;
+                if let Some(i) = update_at {
+                    self.writes[i] = write;
                     return GraphEnqueueOutcome::Coalesced;
                 }
             }
@@ -1362,9 +1380,22 @@ impl GraphWriteQueue {
                 graph_event_id,
                 ..
             } => {
-                let had_create = self.writes.iter().any(|w| {
-                    matches!(w, GraphPendingWrite::Create { local_event_id: id, .. } if id == local_event_id)
-                });
+                // The retain below never removes Delete entries,
+                // so both flags can be read in one pre-scan
+                // (was scan + retain + rescan).
+                let mut had_create = false;
+                let mut had_delete = false;
+                for w in &self.writes {
+                    match w {
+                        GraphPendingWrite::Create {
+                            local_event_id: id, ..
+                        } if id == local_event_id => had_create = true,
+                        GraphPendingWrite::Delete {
+                            graph_event_id: id, ..
+                        } if id == graph_event_id => had_delete = true,
+                        _ => {}
+                    }
+                }
                 self.writes.retain(|w| {
                     !matches!(w, GraphPendingWrite::Create { local_event_id: id, .. } if id == local_event_id)
                         && !matches!(w, GraphPendingWrite::Update { graph_event_id: id, .. } if id == graph_event_id)
@@ -1372,9 +1403,7 @@ impl GraphWriteQueue {
                 if had_create {
                     return GraphEnqueueOutcome::CancelledCreate;
                 }
-                if self.writes.iter().any(|w| {
-                    matches!(w, GraphPendingWrite::Delete { graph_event_id: id, .. } if id == graph_event_id)
-                }) {
+                if had_delete {
                     return GraphEnqueueOutcome::Coalesced;
                 }
             }
@@ -1646,29 +1675,55 @@ pub fn merge_graph_fetch(store: &mut CalendarStore, fetch: GraphFetch) -> GraphM
         warnings: fetch.warnings,
         ..Default::default()
     };
+    // Index store positions by id (first wins, as the linear
+    // find did) instead of rescanning every stored event per
+    // fetched event; tombstones likewise retire in one retain
+    // instead of one full retain per removed id. Both were
+    // quadratic on a large mailbox/calendar sync.
+    let mut position_by_id: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for (i, event) in store.events.iter().enumerate() {
+        position_by_id.entry(event.id.clone()).or_insert(i);
+    }
     for event in fetch.events {
-        match store.events.iter_mut().find(|e| e.id == event.id) {
-            Some(existing) => {
-                if *existing == event {
+        match position_by_id.get(&event.id).copied() {
+            Some(i) => {
+                if store.events[i] == event {
                     report.unchanged += 1;
                 } else {
-                    *existing = event;
+                    store.events[i] = event;
                     report.updated += 1;
                 }
             }
             None => {
+                let id = event.id.clone();
+                let before = store.events.len();
                 store.add_event(event);
+                // add_event refuses empty ids without storing;
+                // only index when a row actually landed.
+                if store.events.len() > before {
+                    position_by_id.insert(id, before);
+                }
                 report.added += 1;
             }
         }
     }
-    for graph_id in &fetch.removed_graph_ids {
-        let local_id = format!("graph:{graph_id}");
-        let before = store.events.len();
-        store.events.retain(|e| e.id != local_id);
-        if store.events.len() < before {
-            report.removed += 1;
-        }
+    if !fetch.removed_graph_ids.is_empty() {
+        let removed_ids: std::collections::HashSet<String> = fetch
+            .removed_graph_ids
+            .iter()
+            .map(|graph_id| format!("graph:{graph_id}"))
+            .collect();
+        // `removed` counted distinct tombstone ids that were
+        // present (a duplicate tombstone counted once).
+        let present: std::collections::HashSet<&str> = store
+            .events
+            .iter()
+            .map(|e| e.id.as_str())
+            .filter(|id| removed_ids.contains(*id))
+            .collect();
+        report.removed += present.len();
+        store.events.retain(|e| !removed_ids.contains(&e.id));
     }
     report
 }

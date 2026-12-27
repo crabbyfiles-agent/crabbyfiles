@@ -39,6 +39,7 @@ use crate::model::{
     ReminderFreq, ReminderRepeat, ReminderState, RevisionDiff, Store, TagChangeReport, View,
 };
 use crate::search::SearchIndex;
+use crate::textfold::char_count_exceeds;
 
 /// Cap on rows returned by one read, so a single call cannot
 /// dump the whole library.
@@ -139,7 +140,7 @@ impl AgentApi {
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
-        let detail = if detail.chars().count() > MAX_AUDIT_DETAIL_CHARS {
+        let detail = if char_count_exceeds(&detail, MAX_AUDIT_DETAIL_CHARS) {
             let mut cut: String = detail.chars().take(MAX_AUDIT_DETAIL_CHARS).collect();
             cut.push_str("...[truncated]");
             cut
@@ -431,13 +432,22 @@ impl AgentApi {
             if notebook_id.is_some_and(|id| note.notebook_id != Some(id)) {
                 continue;
             }
-            if notes.len() >= MAX_EXPORT_NOTES
-                || chars + note.body.chars().count() > MAX_EXPORT_CHARS
-            {
+            if notes.len() >= MAX_EXPORT_NOTES {
                 truncated = true;
                 break;
             }
-            chars += note.body.chars().count();
+            // Count body chars once, bounded by the remaining
+            // budget: a hostile oversized body is rejected
+            // after budget+1 chars instead of being counted
+            // whole (twice, as before). When the count fits it
+            // is exact, so totals/truncation are unchanged.
+            let remaining = MAX_EXPORT_CHARS - chars;
+            let body_chars = note.body.chars().take(remaining + 1).count();
+            if body_chars > remaining {
+                truncated = true;
+                break;
+            }
+            chars += body_chars;
             notes.push(note.clone());
         }
         self.log(

@@ -32,6 +32,7 @@ use crate::jscalendar::{parse_json, JVal};
 use crate::model::{CalendarStore, Event, Frequency, RecurrenceRule, Reminder};
 use crate::presence::OutOfOffice;
 use crate::tasks::WorkingHours;
+use crate::textfold::char_count_exceeds;
 
 pub const MAX_CATEGORIES: usize = 64;
 pub const MAX_CALENDAR_SETS: usize = 32;
@@ -147,7 +148,7 @@ impl Category {
         if self.id.trim().is_empty() || self.id.len() > 64 {
             problems.push("category id is empty or too long".into());
         }
-        if self.name.trim().is_empty() || self.name.chars().count() > 64 {
+        if self.name.trim().is_empty() || char_count_exceeds(&self.name, 64) {
             problems.push("category name is empty or too long".into());
         }
         if normalize_color(&self.color_hex).is_none() {
@@ -1144,7 +1145,7 @@ pub struct ContactDate {
 impl ContactDate {
     pub fn validate(&self) -> Vec<String> {
         let mut problems = Vec::new();
-        if self.name.trim().is_empty() || self.name.chars().count() > 120 {
+        if self.name.trim().is_empty() || char_count_exceeds(&self.name, 120) {
             problems.push("contact name is empty or too long".into());
         }
         // Feb 29 is allowed (observed Feb 28 in common years).

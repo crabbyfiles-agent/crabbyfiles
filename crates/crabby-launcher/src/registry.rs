@@ -651,6 +651,16 @@ impl Registry {
         self.apps.iter().find(|a| a.id == id)
     }
 
+    /// First-entry-per-id index for bulk lookups; resolution
+    /// matches [`Registry::get`] exactly (first match wins).
+    fn by_id_index(&self) -> std::collections::HashMap<&str, &AppEntry> {
+        let mut by_id = std::collections::HashMap::with_capacity(self.apps.len());
+        for a in &self.apps {
+            by_id.entry(a.id.as_str()).or_insert(a);
+        }
+        by_id
+    }
+
     /// Add discovered entries, skipping ids already present and
     /// name duplicates of suite apps (a discovered "CrabbyFiles"
     /// desktop file should not shadow the suite entry). Returns
@@ -667,9 +677,17 @@ impl Registry {
                 .to_lowercase()
         }
         fn text_bad(s: &str, cap: usize) -> bool {
-            s.chars().count() > cap
-                || s.chars()
-                    .any(|c| c.is_control() || crate::is_format_spoof(c))
+            // One bounded pass: counting the whole field and
+            // then rescanning it for spoof characters made a
+            // megabyte field cost two full walks per entry.
+            let mut n = 0usize;
+            for c in s.chars() {
+                n += 1;
+                if n > cap || c.is_control() || crate::is_format_spoof(c) {
+                    return true;
+                }
+            }
+            false
         }
         // Precomputed sets: duplicate/shadow checks stay linear
         // in the corpus size instead of quadratic.
@@ -772,11 +790,19 @@ impl Registry {
 
     /// Pinned entries in pin order (stale ids skipped).
     pub fn pinned_apps(&self) -> Vec<&AppEntry> {
+        // Index once (first entry per id wins, exactly like
+        // `get`'s linear find): pin-by-pin `get` was
+        // pins x apps string compares per derived rebuild.
+        let mut by_id: std::collections::HashMap<&str, &AppEntry> =
+            std::collections::HashMap::with_capacity(self.apps.len());
+        for a in &self.apps {
+            by_id.entry(a.id.as_str()).or_insert(a);
+        }
         let mut seen = std::collections::HashSet::new();
         self.pinned
             .iter()
             .filter(|id| seen.insert(id.as_str()))
-            .filter_map(|id| self.get(id))
+            .filter_map(|id| by_id.get(id.as_str()).copied())
             .collect()
     }
 
@@ -795,11 +821,12 @@ impl Registry {
 
     /// Most recently launched first (ties: more launches, then name).
     pub fn recent(&self, limit: usize) -> Vec<&AppEntry> {
+        let by_id = self.by_id_index();
         let mut rows: Vec<(&AppEntry, Usage)> = self
             .usage
             .iter()
             .filter(|(_, u)| u.launches > 0 && u.last_launched_unix > 0)
-            .filter_map(|(id, u)| self.get(id).map(|a| (a, *u)))
+            .filter_map(|(id, u)| by_id.get(id.as_str()).map(|a| (*a, *u)))
             .collect();
         rows.sort_by(|a, b| {
             b.1.last_launched_unix
@@ -812,11 +839,12 @@ impl Registry {
 
     /// Most frequently launched first (ties: more recent, then name).
     pub fn frequent(&self, limit: usize) -> Vec<&AppEntry> {
+        let by_id = self.by_id_index();
         let mut rows: Vec<(&AppEntry, Usage)> = self
             .usage
             .iter()
             .filter(|(_, u)| u.launches > 0)
-            .filter_map(|(id, u)| self.get(id).map(|a| (a, *u)))
+            .filter_map(|(id, u)| by_id.get(id.as_str()).map(|a| (*a, *u)))
             .collect();
         rows.sort_by(|a, b| {
             b.1.launches
@@ -833,19 +861,28 @@ impl Registry {
     /// picks surface. Pinned apps are excluded (they already have
     /// their own section); never-launched apps are not suggested.
     pub fn suggested(&self, limit: usize, now_unix: i64) -> Vec<&AppEntry> {
-        let mut rows: Vec<(f64, &AppEntry)> = self
+        let by_id = self.by_id_index();
+        let pinned: std::collections::HashSet<&str> =
+            self.pinned.iter().map(String::as_str).collect();
+        // Fold each name once for the tiebreak instead of
+        // re-lowercasing both names on every comparison.
+        let mut rows: Vec<(f64, String, &AppEntry)> = self
             .usage
             .iter()
-            .filter(|(id, u)| u.launches > 0 && !self.is_pinned(id))
-            .filter_map(|(id, u)| self.get(id).map(|a| (frecency_score(u, now_unix), a)))
-            .filter(|(score, _)| *score > 0.0)
+            .filter(|(id, u)| u.launches > 0 && !pinned.contains(id.as_str()))
+            .filter_map(|(id, u)| {
+                by_id
+                    .get(id.as_str())
+                    .map(|a| (frecency_score(u, now_unix), a.name.to_lowercase(), *a))
+            })
+            .filter(|(score, _, _)| *score > 0.0)
             .collect();
         rows.sort_by(|a, b| {
             b.0.partial_cmp(&a.0)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
+                .then_with(|| a.1.cmp(&b.1))
         });
-        rows.into_iter().take(limit).map(|(_, a)| a).collect()
+        rows.into_iter().take(limit).map(|(_, _, a)| a).collect()
     }
 
     /// Move a pinned app by `delta` slots (negative = earlier),
@@ -896,35 +933,42 @@ impl Registry {
 
     /// All apps in one category, alphabetical.
     pub fn by_category(&self, category: Category) -> Vec<&AppEntry> {
-        let mut rows: Vec<&AppEntry> = self
+        let mut rows: Vec<(String, &AppEntry)> = self
             .apps
             .iter()
             .filter(|a| a.category == category)
+            .map(|a| (a.name.to_lowercase(), a))
             .collect();
-        rows.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        rows
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows.into_iter().map(|(_, a)| a).collect()
     }
 
     /// Categories that currently have at least one app, in
     /// canonical order, with counts.
     pub fn categories_present(&self) -> Vec<(Category, usize)> {
+        // Single pass over the apps (was one full rescan per
+        // category). `Category::ALL` is declared in enum
+        // discriminant order, so `as usize` slots line up.
+        let mut counts = [0usize; Category::ALL.len()];
+        for a in &self.apps {
+            counts[a.category as usize] += 1;
+        }
         Category::ALL
             .into_iter()
-            .map(|c| (c, self.apps.iter().filter(|a| a.category == c).count()))
+            .zip(counts)
             .filter(|(_, n)| *n > 0)
             .collect()
     }
 
     /// All apps alphabetical (the "All apps" list).
     pub fn all_sorted(&self) -> Vec<&AppEntry> {
-        let mut rows: Vec<&AppEntry> = self.apps.iter().collect();
-        rows.sort_by(|a, b| {
-            a.name
-                .to_lowercase()
-                .cmp(&b.name.to_lowercase())
-                .then(a.id.cmp(&b.id))
-        });
-        rows
+        let mut rows: Vec<(String, &AppEntry)> = self
+            .apps
+            .iter()
+            .map(|a| (a.name.to_lowercase(), a))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+        rows.into_iter().map(|(_, a)| a).collect()
     }
 
     /// Ranked search over name, description, keywords, category
@@ -956,26 +1000,39 @@ impl Registry {
         // Bounded query: an overlong token can match nothing
         // real, and AND semantics must not silently drop it
         // (that would widen the result set). Refuse the query.
-        if query.chars().count() > 512 {
+        // Length guards scan at most cap+1 chars: a megabyte
+        // query must not be walked whole before refusal.
+        if query.chars().take(513).count() > 512 {
             return Vec::new();
         }
-        let mut tokens: Vec<String> = Vec::new();
+        // (folded token, long enough for the acronym tier)
+        let mut tokens: Vec<(String, bool)> = Vec::new();
         for t in query.split_whitespace().take(32) {
-            if t.chars().count() > 64 {
+            if t.chars().take(65).count() > 64 {
                 return Vec::new();
             }
             let t = t.to_lowercase();
-            if !tokens.contains(&t) {
-                tokens.push(t);
+            if !tokens.iter().any(|(seen, _)| *seen == t) {
+                let acronym_ok = t.chars().take(2).count() >= 2;
+                tokens.push((t, acronym_ok));
             }
         }
         // Field text examined per app is capped, so an entry
         // built directly with megabyte fields cannot make every
-        // keystroke search allocate/copy without bound.
+        // keystroke search allocate/copy without bound. Slice
+        // the bounded prefix first, then fold once (str fold,
+        // not per-char, so final-sigma handling is unchanged).
         fn lower_capped(s: &str, cap: usize) -> String {
-            s.chars().take(cap).collect::<String>().to_lowercase()
+            let end = s.char_indices().nth(cap).map(|(i, _)| i).unwrap_or(s.len());
+            s[..end].to_lowercase()
         }
-        let mut scored: Vec<(i32, &AppEntry)> = Vec::new();
+        // Per-search constants folded once, not per app:
+        // category labels and the pinned set.
+        let cat_labels: [String; Category::ALL.len()] =
+            Category::ALL.map(|c| c.label().to_lowercase());
+        let pinned: std::collections::HashSet<&str> =
+            self.pinned.iter().map(String::as_str).collect();
+        let mut scored: Vec<(i32, String, &AppEntry)> = Vec::new();
         for app in &self.apps {
             if let Some(c) = category {
                 if app.category != c {
@@ -983,59 +1040,70 @@ impl Registry {
                 }
             }
             if tokens.is_empty() {
-                scored.push((0, app));
+                scored.push((0, app.name.to_lowercase(), app));
                 continue;
             }
             let name = lower_capped(&app.name, MAX_ENTRY_NAME_CHARS);
             let desc = lower_capped(&app.description, MAX_ENTRY_TEXT_CHARS);
             let keys = lower_capped(&app.keywords, MAX_ENTRY_TEXT_CHARS);
-            let cat = app.category.label().to_lowercase();
+            let cat = &cat_labels[app.category as usize];
             let prog = lower_capped(app.program().unwrap_or(""), 512);
+            // Word lists and the acronym are per-app constants:
+            // split/fold once here instead of once per token
+            // (the acronym path also re-collected the capped
+            // name for every token).
+            let name_words: Vec<&str> = name.split_whitespace().collect();
+            let key_words: Vec<&str> = keys.split_whitespace().collect();
+            let mut app_acronym: Option<String> = None;
             let mut score = 0i32;
             let mut matched_all = true;
-            for tok in &tokens {
+            for (tok, acronym_ok) in &tokens {
                 // Best applicable tier wins: an acronym match
                 // (55) must not be masked by a weaker keyword
-                // substring hit (25) on the same app.
+                // substring hit (25) on the same app. Tiers are
+                // checked best-first, so a tier at or below the
+                // current best cannot raise it and is skipped.
                 let mut s = 0i32;
                 if name == *tok {
-                    s = s.max(100);
+                    s = 100;
                 }
-                if name.starts_with(tok.as_str()) {
-                    s = s.max(80);
+                if s < 80 && name.starts_with(tok.as_str()) {
+                    s = 80;
                 }
-                if name.split_whitespace().any(|w| w.starts_with(tok.as_str())) {
-                    s = s.max(60);
+                if s < 60 && name_words.iter().any(|w| w.starts_with(tok.as_str())) {
+                    s = 60;
                 }
-                if acronym(
-                    &app.name
-                        .chars()
-                        .take(MAX_ENTRY_NAME_CHARS)
-                        .collect::<String>(),
-                )
-                .starts_with(tok.as_str())
-                    && tok.chars().count() >= 2
-                {
-                    s = s.max(55);
+                if s < 55 && *acronym_ok {
+                    let acro = app_acronym.get_or_insert_with(|| {
+                        acronym(
+                            &app.name
+                                .chars()
+                                .take(MAX_ENTRY_NAME_CHARS)
+                                .collect::<String>(),
+                        )
+                    });
+                    if acro.starts_with(tok.as_str()) {
+                        s = 55;
+                    }
                 }
-                if name.contains(tok.as_str()) {
-                    s = s.max(45);
+                if s < 45 && name.contains(tok.as_str()) {
+                    s = 45;
                 }
-                if keys.split_whitespace().any(|w| w.starts_with(tok.as_str())) {
-                    s = s.max(35);
+                if s < 35 && key_words.iter().any(|w| w.starts_with(tok.as_str())) {
+                    s = 35;
                 }
-                if keys.contains(tok.as_str()) || prog.contains(tok.as_str()) {
-                    s = s.max(25);
+                if s < 25 && (keys.contains(tok.as_str()) || prog.contains(tok.as_str())) {
+                    s = 25;
                 }
-                if desc.contains(tok.as_str()) || cat.contains(tok.as_str()) {
-                    s = s.max(15);
+                if s < 15 && (desc.contains(tok.as_str()) || cat.contains(tok.as_str())) {
+                    s = 15;
                 }
                 if s == 0 {
                     if let Some(f) = fuzzy_subsequence_score(tok, &name) {
                         // Fuzzy fallback tier: capped below every
                         // real text tier above (min 15).
                         s = (f / 4).clamp(2, 12);
-                    } else if name.split_whitespace().any(|w| within_one_edit(tok, w)) {
+                    } else if name_words.iter().any(|w| within_one_edit(tok, w)) {
                         s = 10;
                     }
                 }
@@ -1047,7 +1115,7 @@ impl Registry {
             }
             if matched_all {
                 // Pinned and frequently used apps float up slightly.
-                if self.is_pinned(&app.id) {
+                if pinned.contains(app.id.as_str()) {
                     score += 5;
                 }
                 if let Some(u) = self.usage.get(&app.id) {
@@ -1055,15 +1123,17 @@ impl Registry {
                     // app over near-ties; ancient heavy use fades.
                     score += frecency_boost(u, now_unix);
                 }
-                scored.push((score, app));
+                scored.push((score, app.name.to_lowercase(), app));
             }
         }
+        // Tiebreak folds each matched name once instead of
+        // re-lowercasing both names on every comparison.
         scored.sort_by(|a, b| {
             b.0.cmp(&a.0)
-                .then(a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
-                .then(a.1.id.cmp(&b.1.id))
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.id.cmp(&b.2.id))
         });
-        scored.into_iter().map(|(_, a)| a).collect()
+        scored.into_iter().map(|(_, _, a)| a).collect()
     }
 }
 
@@ -1071,20 +1141,25 @@ impl Registry {
 /// becomes `"libreoffice-writer"`).
 pub fn slugify(name: &str) -> String {
     let mut out = String::new();
+    let mut out_chars = 0usize;
     let mut last_dash = true; // suppress leading dash
                               // Bounded scan/output: ids are store fields, not essays.
     for c in name.chars().take(512) {
-        if out.chars().count() >= 64 {
+        if out_chars >= 64 {
             break;
         }
         // Invisible fillers (Hangul/braille) are alphanumeric
         // by Unicode category; retaining them would mint an id
         // that displays as a different app.
         if c.is_alphanumeric() && !crate::is_format_spoof(c) {
-            out.extend(c.to_lowercase());
+            for lc in c.to_lowercase() {
+                out.push(lc);
+                out_chars += 1;
+            }
             last_dash = false;
         } else if !last_dash {
             out.push('-');
+            out_chars += 1;
             last_dash = true;
         }
     }
@@ -1582,5 +1657,76 @@ mod depth_tests {
         assert_eq!(reg.prune_usage(2_000, 86_400), 3);
         assert!(reg.usage.is_empty());
         assert!(slugify(&"word ".repeat(100)).chars().count() <= 64);
+    }
+}
+
+#[cfg(test)]
+mod lane4_tests {
+    use super::*;
+
+    fn mk(id: &str, name: &str, category: Category) -> AppEntry {
+        AppEntry {
+            id: id.into(),
+            name: name.into(),
+            description: String::new(),
+            category,
+            keywords: String::new(),
+            argv: vec!["tool".into()],
+            working_dir: None,
+            icon: IconGlyph::Generic,
+            icon_name: String::new(),
+            source: AppSource::DesktopFile,
+            terminal: false,
+            launchable: true,
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn lane4_search_tiers_and_tiebreaks_unchanged() {
+        let mut reg = Registry::default();
+        reg.apps = vec![
+            mk("desktop:tm", "Task Manager", Category::System),
+            mk("desktop:tea", "Tea Maker", Category::Other),
+            mk("desktop:beta", "beta", Category::Other),
+            mk("desktop:alpha", "Alpha", Category::Other),
+            mk("desktop:alpha2", "alpha", Category::Other),
+        ];
+        // Acronym tier: "tm" matches Task Manager (and Tea
+        // Maker); both score 55, name fold breaks the tie.
+        let hits: Vec<&str> = reg
+            .search_at("tm", None, 1_800_000_000)
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect();
+        assert_eq!(hits, ["desktop:tm", "desktop:tea"]);
+        // Multi-token AND with per-token tiers.
+        let hits: Vec<&str> = reg
+            .search_at("task man", None, 1_800_000_000)
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect();
+        assert_eq!(hits, ["desktop:tm"]);
+        // Empty query: alphabetical, id tiebreak on equal fold.
+        let hits: Vec<&str> = reg
+            .search_at("", None, 1_800_000_000)
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect();
+        assert_eq!(
+            hits,
+            [
+                "desktop:alpha",
+                "desktop:alpha2",
+                "desktop:beta",
+                "desktop:tm",
+                "desktop:tea"
+            ]
+        );
+        assert_eq!(
+            reg.categories_present(),
+            [(Category::System, 1), (Category::Other, 4)]
+        );
+        assert_eq!(slugify(&"word ".repeat(100)).chars().count(), 64);
     }
 }

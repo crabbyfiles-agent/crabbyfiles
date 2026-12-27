@@ -503,7 +503,10 @@ impl BannerQueue {
     fn show(&mut self, mut banner: Banner, now: i64) {
         banner.shown_at = now;
         banner.expires_at = self.expiry(banner.urgency, now);
-        self.record_show(&banner.app_id.clone(), now);
+        // Take/restore instead of cloning the app id.
+        let app_id = std::mem::take(&mut banner.app_id);
+        self.record_show(&app_id, now);
+        banner.app_id = app_id;
         self.visible.push(banner);
     }
 
