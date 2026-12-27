@@ -222,11 +222,19 @@ fn disp_capped(redacted: &str) -> String {
 /// capped so a hostile mount list cannot mint an unbounded
 /// display string.
 fn mounts_display(mounts: &[String]) -> String {
-    let mut out: Vec<String> = mounts.iter().take(64).map(|m| disp(m)).collect();
+    // Redact the joined string once: per-piece redaction let a
+    // bare-key mount (`/mnt/password=`) and a credential mount
+    // assemble into a secret shape after the join.
+    let mut joined = mounts
+        .iter()
+        .take(64)
+        .map(|m| m.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
     if mounts.len() > 64 {
-        out.push(format!("\u{2026} and {} more", mounts.len() - 64));
+        joined.push_str(&format!(", \u{2026} and {} more", mounts.len() - 64));
     }
-    out.join(", ")
+    disp_capped(&redact_display_text(&joined, 4096))
 }
 
 /// Saturating byte sum: hostile partition/usage sizes must not
@@ -1729,7 +1737,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         type_token(21.0),
         tk.ink,
     );
-    let health_line = if let Some(d) = attention {
+    let health_line = disp(&if let Some(d) = attention {
         app.lf(
             "health_attention",
             &[
@@ -1741,7 +1749,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         app.lf("health_signals", &[("n", &with_signals.to_string())])
     } else {
         app.l("health_unknown_line").to_string()
-    };
+    });
     text.draw(
         p,
         &text.fit(
@@ -2622,12 +2630,12 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let max_rows = (((area.height() - 64.0) / 20.0).floor() as usize).clamp(4, 16);
     for (i, v) in vols.iter().take(max_rows).enumerate() {
         let y = area.y() + 42.0 + i as f32 * 20.0;
-        let label = format!(
+        // Redact after joining: bare-key + credential pieces
+        // assemble across the join (see `mounts_display`).
+        let label = disp(&format!(
             "{}  ({}, {})",
-            disp(&v.mount_point),
-            disp(&v.source),
-            disp(&v.filesystem)
-        );
+            v.mount_point, v.source, v.filesystem
+        ));
         text.draw(
             p,
             &text.fit(&label, type_token(13.0), area.width() * 0.55),
@@ -2717,7 +2725,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     p.rounded_rect(pill, radius_token(26.0), tk.chrome);
     p.border(pill, radius_token(26.0), stroke::HAIRLINE, tk.border);
-    let detail = match (app.disk(), app.partition()) {
+    let detail = disp(&match (app.disk(), app.partition()) {
         (Some(d), Some(part)) => format!(
             "{} {} {}  ·  {}  ·  {}{}  ·  {}{}",
             disp(&part.display_name()),
@@ -2761,7 +2769,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             disp(&d.health.label())
         ),
         _ => app.l("no_disk_selected").into(),
-    };
+    });
     text.draw(
         p,
         &text.fit(&detail, type_token(13.0), f.width()),
@@ -3815,14 +3823,19 @@ fn main() {
             }
         };
         for e in entries {
+            // Redact the joined line once (bare-key + credential
+            // pieces assemble across fields).
             println!(
-                "{} {} {} {} dump={} pass={}",
-                disp(&e.spec),
-                disp(&e.mount_point),
-                disp(&e.fs_type),
-                disp_capped(&redact_mount_options_text(&e.options.join(","), 1024)),
-                e.dump,
-                e.pass
+                "{}",
+                disp(&format!(
+                    "{} {} {} {} dump={} pass={}",
+                    e.spec,
+                    e.mount_point,
+                    e.fs_type,
+                    redact_mount_options_text(&e.options.join(","), 1024),
+                    e.dump,
+                    e.pass
+                ))
             );
         }
         return;
@@ -3845,14 +3858,17 @@ fn main() {
                 }
                 for p in &t.partitions {
                     println!(
-                        "#{} {} {} LBA {}..{} ({} sectors){}",
-                        p.index,
-                        disp(&p.type_name),
-                        disp(&p.name),
-                        p.first_lba,
-                        p.last_lba,
-                        p.sectors(),
-                        if p.bootable { " bootable" } else { "" }
+                        "{}",
+                        disp(&format!(
+                            "#{} {} {} LBA {}..{} ({} sectors){}",
+                            p.index,
+                            p.type_name,
+                            p.name,
+                            p.first_lba,
+                            p.last_lba,
+                            p.sectors(),
+                            if p.bootable { " bootable" } else { "" }
+                        ))
                     );
                 }
             }
@@ -4644,6 +4660,16 @@ mod audit_disk_depth2_tests {
             vol_cache: std::cell::RefCell::new(None),
             cap_cache: std::cell::Cell::new(None),
         }
+    }
+
+    #[test]
+    fn mounts_display_redacts_cross_field_assembly() {
+        let out = mounts_display(&["/mnt/password=".into(), "hunter2secret".into()]);
+        assert!(!out.contains("hunter"), "{out}");
+        assert_eq!(
+            mounts_display(&["/mnt/data".into(), "/mnt/backup".into()]),
+            "/mnt/data, /mnt/backup"
+        );
     }
 
     #[test]

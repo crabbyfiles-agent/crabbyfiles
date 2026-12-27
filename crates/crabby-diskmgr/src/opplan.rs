@@ -195,7 +195,27 @@ pub fn alignment_sectors(sector_size: u64, alignment_bytes: u64) -> u64 {
 /// leaked the prefix of a secret straddling the cap into the
 /// plan message.
 fn display_clean(s: &str) -> String {
-    crate::sanitize_untrusted(&crate::redact_display_text(s, 64), 64)
+    display_clean_wide(s, 64)
+}
+
+/// [`display_clean`] with a wider cap, for a joined label /
+/// summary: redacting the joined text once (rather than each
+/// piece alone) is what catches a bare secret key in one piece
+/// whose credential-shaped value sits in the next piece
+/// (`#1 password (hunter2secret)`), while innocent joined
+/// labels (`#1 EFI System (Microsoft Basic Data)`) survive.
+/// Redaction still runs on a scan window past the cap before
+/// sanitising/capping, so no straddling secret prefix leaks.
+fn display_clean_wide(s: &str, cap_chars: usize) -> String {
+    crate::sanitize_untrusted(&crate::redact_display_text(s, cap_chars), cap_chars)
+}
+
+/// First `cap_chars` chars, bounding a raw piece before it is
+/// joined into a label that [`display_clean_wide`] then
+/// redacts as a whole: a hostile megabyte-long name/type must
+/// not mint a megabyte-long joined string first.
+fn bounded_prefix(s: &str, cap_chars: usize) -> String {
+    s.chars().take(cap_chars).collect()
 }
 
 // ---------- layout analysis ----------
@@ -250,15 +270,26 @@ impl Default for LayoutOptions {
 
 /// A range claimed by the table structure itself (protective MBR,
 /// GPT headers/entry arrays, the MBR sector), never allocatable.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ReservedRegion {
     pub label: String,
     pub range: SectorRange,
 }
 
+/// Manual Debug: derived Debug would print a hand-built label
+/// verbatim, secret shapes included.
+impl std::fmt::Debug for ReservedRegion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReservedRegion")
+            .field("label", &crate::debug_redacted(&self.label))
+            .field("range", &self.range)
+            .finish()
+    }
+}
+
 /// A partition's claimed range, plus its intersection with the
 /// usable range (`None` when it lies entirely outside it).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct UsedRange {
     pub index: u32,
     pub type_name: String,
@@ -268,6 +299,23 @@ pub struct UsedRange {
     pub range: SectorRange,
     pub clipped_range: Option<SectorRange>,
     pub bootable: bool,
+}
+
+/// Manual Debug: derived Debug would print hand-built
+/// type/name strings verbatim, secret shapes included.
+impl std::fmt::Debug for UsedRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UsedRange")
+            .field("index", &self.index)
+            .field("type_name", &crate::debug_redacted(&self.type_name))
+            .field("raw_type", &crate::debug_redacted(&self.raw_type))
+            .field("attributes", &self.attributes)
+            .field("name", &crate::debug_redacted(&self.name))
+            .field("range", &self.range)
+            .field("clipped_range", &self.clipped_range)
+            .field("bootable", &self.bootable)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -354,12 +402,25 @@ pub enum OutOfBoundsKind {
     NoUsableRange,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OutOfBounds {
     pub index: u32,
     pub range: SectorRange,
     pub kind: OutOfBoundsKind,
     pub message: String,
+}
+
+/// Manual Debug: derived Debug would print a hand-built
+/// message verbatim, secret shapes included.
+impl std::fmt::Debug for OutOfBounds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutOfBounds")
+            .field("index", &self.index)
+            .field("range", &self.range)
+            .field("kind", &self.kind)
+            .field("message", &crate::debug_redacted(&self.message))
+            .finish()
+    }
 }
 
 /// A partition whose start is not on the alignment boundary.
@@ -375,7 +436,7 @@ pub struct AlignmentIssue {
 }
 
 /// Structural limits of the table kind, evaluated for this disk.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TableLimits {
     /// `None` when the kind has no fixed slot count we can state.
     pub max_partitions: Option<u32>,
@@ -385,6 +446,21 @@ pub struct TableLimits {
     pub max_addressable_sectors: Option<u64>,
     pub disk_exceeds_limit: bool,
     pub notes: Vec<String>,
+}
+
+/// Manual Debug: derived Debug would print hand-built notes
+/// verbatim, secret shapes included.
+impl std::fmt::Debug for TableLimits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TableLimits")
+            .field("max_partitions", &self.max_partitions)
+            .field("partition_count", &self.partition_count)
+            .field("slots_remaining", &self.slots_remaining)
+            .field("max_addressable_sectors", &self.max_addressable_sectors)
+            .field("disk_exceeds_limit", &self.disk_exceeds_limit)
+            .field("notes", &crate::debug_redacted_list(&self.notes))
+            .finish()
+    }
 }
 
 /// How scattered the free space is.
@@ -416,7 +492,7 @@ impl Fragmentation {
 }
 
 /// Full layout picture for one table on one disk geometry.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LayoutAnalysis {
     pub table_kind: TableKind,
     pub sector_size: u64,
@@ -453,6 +529,43 @@ pub struct LayoutAnalysis {
     pub fragmentation: Fragmentation,
     pub limits: TableLimits,
     pub warnings: Vec<String>,
+}
+
+/// Manual Debug: derived Debug would print hand-built warning
+/// strings (and, through the nested ranges, partition
+/// names/types) verbatim, secret shapes included. Nested
+/// values keep their own (redacting) Debug.
+impl std::fmt::Debug for LayoutAnalysis {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LayoutAnalysis")
+            .field("table_kind", &self.table_kind)
+            .field("sector_size", &self.sector_size)
+            .field("geometry_valid", &self.geometry_valid)
+            .field("disk_size_bytes", &self.disk_size_bytes)
+            .field("disk_sectors", &self.disk_sectors)
+            .field("alignment_sectors", &self.alignment_sectors)
+            .field("usable", &self.usable)
+            .field("reserved", &self.reserved)
+            .field("used", &self.used)
+            .field("invalid", &self.invalid)
+            .field("gaps", &self.gaps)
+            .field("overlaps", &self.overlaps)
+            .field("overlap_count", &self.overlap_count)
+            .field("overlaps_truncated", &self.overlaps_truncated)
+            .field("out_of_bounds", &self.out_of_bounds)
+            .field("alignment_issues", &self.alignment_issues)
+            .field("partition_sectors", &self.partition_sectors)
+            .field(
+                "used_within_usable_sectors",
+                &self.used_within_usable_sectors,
+            )
+            .field("free_sectors", &self.free_sectors)
+            .field("largest_gap", &self.largest_gap)
+            .field("fragmentation", &self.fragmentation)
+            .field("limits", &self.limits)
+            .field("warnings", &crate::debug_redacted_list(&self.warnings))
+            .finish()
+    }
 }
 
 impl LayoutAnalysis {
@@ -894,12 +1007,16 @@ pub fn analyze_layout_with_options(
             warnings.push(format!("duplicate partition index #{}", p.index));
         }
         let range = SectorRange::new(p.first_lba, p.last_lba);
+        // Store display-clean copies, not the raw table
+        // strings: a hand-built/hostile type or name carrying
+        // a secret shape (or a megabyte of text) must not ride
+        // into the analysis, its Debug, or preview labels.
         let entry = UsedRange {
             index: p.index,
-            type_name: p.type_name.clone(),
-            raw_type: p.raw_type.clone(),
+            type_name: display_clean(&p.type_name),
+            raw_type: display_clean(&p.raw_type),
             attributes: p.attributes,
-            name: p.name.clone(),
+            name: display_clean(&p.name),
             range,
             clipped_range: usable.and_then(|u| range.intersection(&u)),
             bootable: p.bootable,
@@ -1139,10 +1256,21 @@ pub struct PartitionFlags {
 
 /// One blocker or warning. `code` is stable for programmatic use;
 /// `message` is the human explanation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PlanIssue {
     pub code: &'static str,
     pub message: String,
+}
+
+/// Manual Debug: derived Debug would print a hand-built
+/// code/message verbatim, secret shapes included.
+impl std::fmt::Debug for PlanIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlanIssue")
+            .field("code", &crate::debug_redacted(self.code))
+            .field("message", &crate::debug_redacted(&self.message))
+            .finish()
+    }
 }
 
 impl PlanIssue {
@@ -1200,7 +1328,7 @@ impl PlanStepKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PlanStep {
     /// 1-based position in the plan.
     pub order: u32,
@@ -1208,6 +1336,20 @@ pub struct PlanStep {
     pub description: String,
     pub destructive: bool,
     pub requires_confirmation: bool,
+}
+
+/// Manual Debug: derived Debug would print a hand-built
+/// description verbatim, secret shapes included.
+impl std::fmt::Debug for PlanStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlanStep")
+            .field("order", &self.order)
+            .field("kind", &self.kind)
+            .field("description", &crate::debug_redacted(&self.description))
+            .field("destructive", &self.destructive)
+            .field("requires_confirmation", &self.requires_confirmation)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1218,7 +1360,7 @@ pub enum PreviewKind {
     Free,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PreviewRange {
     /// Partition index; `None` for free space or a not-yet-numbered
     /// new partition.
@@ -1226,6 +1368,19 @@ pub struct PreviewRange {
     pub label: String,
     pub range: SectorRange,
     pub kind: PreviewKind,
+}
+
+/// Manual Debug: derived Debug would print a hand-built label
+/// verbatim, secret shapes included.
+impl std::fmt::Debug for PreviewRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreviewRange")
+            .field("index", &self.index)
+            .field("label", &crate::debug_redacted(&self.label))
+            .field("range", &self.range)
+            .field("kind", &self.kind)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1315,21 +1470,38 @@ impl OperationPlan {
                 }
             )
         } else {
-            // Cap the joined messages: a corrupt table can carry
-            // thousands of blockers, and a "one-line summary" must
-            // not mint an unbounded string for logs/UI.
-            let shown: Vec<&str> = self
+            // Cap and redact the joined messages: a corrupt
+            // table can carry thousands of blockers (and a
+            // hand-built message can carry a secret shape, or
+            // a bare key whose value starts the next message),
+            // and a "one-line summary" must not mint an
+            // unbounded or secret-bearing string for logs/UI.
+            // Join a bounded scan window first, then redact
+            // the joined text once at summary length:
+            // `redact_display_text` scans past its cap but
+            // does not cap its result, so `display_clean_wide`
+            // sanitises/caps the redacted result at 1024.
+            let mut joined = String::new();
+            for (i, b) in self.blockers.iter().take(8).enumerate() {
+                if i > 0 {
+                    joined.push_str("; ");
+                }
+                let remaining = 8192usize.saturating_sub(joined.chars().count());
+                if remaining == 0 {
+                    break;
+                }
+                joined.extend(b.message.chars().take(remaining));
+            }
+            let shown = display_clean_wide(&joined, 1024);
+            let extra = self
                 .blockers
-                .iter()
-                .take(8)
-                .map(|b| b.message.as_str())
-                .collect();
-            let extra = self.blockers.len().saturating_sub(shown.len());
+                .len()
+                .saturating_sub(8.min(self.blockers.len()));
             format!(
                 "{} plan: blocked by {} issue(s): {}{}",
                 self.kind.label(),
                 self.blockers.len(),
-                shown.join("; "),
+                shown,
                 if extra > 0 {
                     format!("; +{extra} more")
                 } else {
@@ -1347,8 +1519,16 @@ impl OperationPlan {
 impl std::fmt::Debug for OperationPlan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         fn redacted(fp: &str) -> String {
-            let prefix: String = fp.chars().take(4).collect();
-            format!("{prefix}…({} chars)", fp.chars().count())
+            // Only a canonical fingerprint (16 hex chars, the
+            // shape `table_fingerprint` mints) may show a
+            // prefix: capping first and redacting after would
+            // leak the head of a hand-built secret-shaped
+            // "fingerprint" (`password=hunter...`).
+            if fp.len() == 16 && fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+                format!("{}…(16 chars)", &fp[..4])
+            } else {
+                "***".to_string()
+            }
         }
         f.debug_struct("OperationPlan")
             .field("kind", &self.kind)
@@ -1836,16 +2016,18 @@ fn preview_existing(analysis: &LayoutAnalysis) -> Vec<PreviewRange> {
         .iter()
         .map(|u| PreviewRange {
             index: Some(u.index),
-            label: if u.name.is_empty() {
-                format!("#{} {}", u.index, display_clean(&u.type_name))
-            } else {
-                format!(
-                    "#{} {} ({})",
-                    u.index,
-                    display_clean(&u.name),
-                    display_clean(&u.type_name)
-                )
-            },
+            // Redact the joined label once, not each piece
+            // alone: a bare secret key as the name with a
+            // credential-shaped type (or vice versa) is only
+            // recognisable across the join.
+            label: display_clean_wide(
+                &if u.name.is_empty() {
+                    format!("#{} {}", u.index, u.type_name)
+                } else {
+                    format!("#{} {} ({})", u.index, u.name, u.type_name)
+                },
+                256,
+            ),
             range: u.range,
             kind: PreviewKind::Existing,
         })
@@ -2659,7 +2841,7 @@ fn type_issues(
 
 // ---------- create ----------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CreateRequest {
     /// The chosen free gap (or a sub-range of one), as reported by
     /// `LayoutAnalysis::gaps`. The new partition is placed at the
@@ -2675,6 +2857,23 @@ pub struct CreateRequest {
     /// Align start and size to the layout alignment (1 MiB default).
     pub align: bool,
     pub disk_read_only: bool,
+}
+
+/// Manual Debug: derived Debug would print hand-built
+/// type/name/filesystem strings verbatim, secret shapes
+/// included.
+impl std::fmt::Debug for CreateRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateRequest")
+            .field("gap", &self.gap)
+            .field("size_bytes", &self.size_bytes)
+            .field("type_name", &crate::debug_redacted(&self.type_name))
+            .field("name", &crate::debug_redacted(&self.name))
+            .field("filesystem", &crate::debug_redacted_opt(&self.filesystem))
+            .field("align", &self.align)
+            .field("disk_read_only", &self.disk_read_only)
+            .finish()
+    }
 }
 
 impl CreateRequest {
@@ -3033,14 +3232,22 @@ pub fn plan_create_with_options(
     if let Some(range) = resulting {
         after.push(PreviewRange {
             index: new_index,
-            label: format!(
-                "new {} partition{}",
-                canonical_display,
-                if request.name.is_empty() {
-                    String::new()
-                } else {
-                    format!(" {:?}", display_clean(&request.name))
-                }
+            // Redact the joined label once (raw pieces,
+            // bounded before joining), not each piece alone:
+            // a bare secret key in the type with a
+            // credential-shaped name (or vice versa) is only
+            // recognisable across the join.
+            label: display_clean_wide(
+                &format!(
+                    "new {} partition{}",
+                    bounded_prefix(&canonical_type, 512),
+                    if request.name.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {:?}", bounded_prefix(&request.name, 512))
+                    }
+                ),
+                256,
             ),
             range,
             kind: PreviewKind::New,
@@ -3866,7 +4073,7 @@ impl MatchStatus {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CrossCheckEntry {
     /// Table index / live partition number, when either exists.
     pub index: Option<u32>,
@@ -3881,7 +4088,24 @@ pub struct CrossCheckEntry {
     pub messages: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Manual Debug: derived Debug would print a hand-built live
+/// name / messages verbatim, secret shapes included.
+impl std::fmt::Debug for CrossCheckEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CrossCheckEntry")
+            .field("index", &self.index)
+            .field("status", &self.status)
+            .field("table_range", &self.table_range)
+            .field("table_size_bytes", &self.table_size_bytes)
+            .field("live_name", &crate::debug_redacted_opt(&self.live_name))
+            .field("live_size_bytes", &self.live_size_bytes)
+            .field("live_first_lba", &self.live_first_lba)
+            .field("messages", &crate::debug_redacted_list(&self.messages))
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct CrossCheckReport {
     pub entries: Vec<CrossCheckEntry>,
     pub matched: usize,
@@ -3890,6 +4114,24 @@ pub struct CrossCheckReport {
     pub missing_live: usize,
     pub missing_in_table: usize,
     pub warnings: Vec<String>,
+}
+
+/// Manual Debug: derived Debug would print hand-built warning
+/// strings (and, through the entries, live names/messages)
+/// verbatim, secret shapes included. Entries keep their own
+/// (redacting) Debug.
+impl std::fmt::Debug for CrossCheckReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CrossCheckReport")
+            .field("entries", &self.entries)
+            .field("matched", &self.matched)
+            .field("start_unknown", &self.start_unknown)
+            .field("mismatched", &self.mismatched)
+            .field("missing_live", &self.missing_live)
+            .field("missing_in_table", &self.missing_in_table)
+            .field("warnings", &crate::debug_redacted_list(&self.warnings))
+            .finish()
+    }
 }
 
 impl CrossCheckReport {
@@ -4209,7 +4451,7 @@ pub fn cross_check_table_vs_disk(
                     status,
                     table_range: Some(range),
                     table_size_bytes: table_size,
-                    live_name: Some(p.name.clone()),
+                    live_name: Some(display_clean(&p.name)),
                     live_size_bytes: Some(p.size_bytes),
                     live_first_lba,
                     messages,
@@ -4226,7 +4468,7 @@ pub fn cross_check_table_vs_disk(
                 status: MatchStatus::UnnumberedLive,
                 table_range: None,
                 table_size_bytes: None,
-                live_name: Some(p.name.clone()),
+                live_name: Some(display_clean(&p.name)),
                 live_size_bytes: Some(p.size_bytes),
                 live_first_lba: None,
                 messages: vec![format!(
@@ -4239,7 +4481,7 @@ pub fn cross_check_table_vs_disk(
                 status: MatchStatus::DuplicateLive,
                 table_range: None,
                 table_size_bytes: None,
-                live_name: Some(p.name.clone()),
+                live_name: Some(display_clean(&p.name)),
                 live_size_bytes: Some(p.size_bytes),
                 live_first_lba: None,
                 messages: vec![format!(
@@ -4253,7 +4495,7 @@ pub fn cross_check_table_vs_disk(
                     status: MatchStatus::MissingInTable,
                     table_range: None,
                     table_size_bytes: None,
-                    live_name: Some(p.name.clone()),
+                    live_name: Some(display_clean(&p.name)),
                     live_size_bytes: Some(p.size_bytes),
                     // A start off the LBA boundary has no LBA;
                     // flooring it would invent a position.

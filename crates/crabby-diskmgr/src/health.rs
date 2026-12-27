@@ -29,10 +29,24 @@ impl HealthVerdict {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HealthAssessment {
     pub verdict: HealthVerdict,
     pub reasons: Vec<String>,
+}
+
+// Manual Debug impls (here and below): derived Debug would print
+// hand-built reasons/names/warnings/notes verbatim, leaking
+// secret-shaped fields into logs. Field names/order match the
+// derives; only string fields are redacted, nested manual
+// Debugs compose.
+impl std::fmt::Debug for HealthAssessment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HealthAssessment")
+            .field("verdict", &self.verdict)
+            .field("reasons", &crate::debug_redacted_list(&self.reasons))
+            .finish()
+    }
 }
 
 fn assess(reasons: Vec<(HealthVerdict, String)>, ok_reason: &str) -> HealthAssessment {
@@ -453,7 +467,7 @@ impl NvmeHealth {
 
 // ---------- ATA SMART attribute table (512 bytes) ----------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SmartAttribute {
     pub id: u8,
     pub name: &'static str,
@@ -464,8 +478,22 @@ pub struct SmartAttribute {
     pub threshold: Option<u8>,
     pub raw: u64,
 }
+impl std::fmt::Debug for SmartAttribute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmartAttribute")
+            .field("id", &self.id)
+            .field("name", &crate::debug_redacted(self.name))
+            .field("pre_failure", &self.pre_failure)
+            .field("online", &self.online)
+            .field("value", &self.value)
+            .field("worst", &self.worst)
+            .field("threshold", &self.threshold)
+            .field("raw", &self.raw)
+            .finish()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AtaSmart {
     pub attributes: Vec<SmartAttribute>,
     pub checksum_ok: bool,
@@ -480,6 +508,18 @@ pub struct AtaSmart {
     /// Structural problems (duplicate ids, bad threshold table)
     /// that keep the assessment from ever reading as a clean OK.
     pub warnings: Vec<String>,
+}
+impl std::fmt::Debug for AtaSmart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AtaSmart")
+            .field("attributes", &self.attributes)
+            .field("checksum_ok", &self.checksum_ok)
+            .field("revision", &self.revision)
+            .field("self_test_status", &self.self_test_status)
+            .field("offline_status", &self.offline_status)
+            .field("warnings", &crate::debug_redacted_list(&self.warnings))
+            .finish()
+    }
 }
 
 pub fn smart_attribute_name(id: u8) -> &'static str {
@@ -695,6 +735,18 @@ pub fn parse_ata_smart(data: &[u8], thresholds: Option<&[u8]>) -> Result<AtaSmar
     })
 }
 
+/// Warnings and attribute names are hand-buildable strings;
+/// formatting them into assessment reasons verbatim would leak
+/// secret-shaped or control/format-bearing text. Sanitise a
+/// scan window, redact it, then cap (equivalent to
+/// `sanitize_untrusted(&redact_display_text(s, 512), 512)`, but
+/// sanitising first also rejoins a format-spliced secret key
+/// before redaction instead of after it). Innocent parser
+/// reasons and attribute names survive unchanged.
+fn clean_reason_text(s: &str) -> String {
+    crate::clean_stored_text(s, 512)
+}
+
 impl AtaSmart {
     pub fn attribute(&self, id: u8) -> Option<&SmartAttribute> {
         self.attributes.iter().find(|a| a.id == id)
@@ -703,7 +755,7 @@ impl AtaSmart {
         if self.attributes.is_empty() {
             let mut reasons =
                 vec!["no SMART attributes in this table; health is unknown, not OK".to_string()];
-            reasons.extend(self.warnings.iter().cloned());
+            reasons.extend(self.warnings.iter().map(|w| clean_reason_text(w)));
             return HealthAssessment {
                 verdict: HealthVerdict::Unknown,
                 reasons,
@@ -714,7 +766,7 @@ impl AtaSmart {
         // attributes (the parser caps both); assessment output
         // must stay bounded and say so rather than flood.
         for w in self.warnings.iter().take(64) {
-            reasons.push((HealthVerdict::Warning, w.clone()));
+            reasons.push((HealthVerdict::Warning, clean_reason_text(w)));
         }
         if self.warnings.len() > 64 {
             reasons.push((
@@ -805,6 +857,7 @@ impl AtaSmart {
             )),
         }
         for a in self.attributes.iter().take(30) {
+            let name = clean_reason_text(a.name);
             // A pre-failure attribute with no usable threshold
             // (table absent, entry missing, threshold 0, or a
             // corrupt table whose thresholds were ignored) cannot
@@ -816,7 +869,7 @@ impl AtaSmart {
                     HealthVerdict::Warning,
                     format!(
                         "pre-failure attribute {} ({}) has no usable threshold; it cannot be checked against its failure threshold",
-                        a.id, a.name
+                        a.id, name
                     ),
                 ));
             }
@@ -826,7 +879,7 @@ impl AtaSmart {
                         HealthVerdict::Warning,
                         format!(
                             "attribute {} ({}) worst {} previously crossed threshold {} (now {})",
-                            a.id, a.name, a.worst, t, a.value
+                            a.id, name, a.worst, t, a.value
                         ),
                     ));
                 }
@@ -839,7 +892,7 @@ impl AtaSmart {
                         },
                         format!(
                             "attribute {} ({}) value {} at/below threshold {}",
-                            a.id, a.name, a.value, t
+                            a.id, name, a.value, t
                         ),
                     ));
                 }
@@ -895,12 +948,13 @@ impl AtaSmart {
         // supplied and another attribute supplied the evidence
         // for OK.
         for a in self.attributes.iter().take(30) {
+            let name = clean_reason_text(a.name);
             if matches!(a.id, 170 | 180 | 231 | 232 | 233 | 245 | 251) && a.value <= 10 {
                 reasons.push((
                     HealthVerdict::Warning,
                     format!(
                         "attribute {} ({}) remaining-life value is down to {}",
-                        a.id, a.name, a.value
+                        a.id, name, a.value
                     ),
                 ));
             }
@@ -980,7 +1034,7 @@ pub enum GptRecovery {
     NotGpt,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GptAssessment {
     pub recovery: GptRecovery,
     pub primary: Option<PartitionTable>,
@@ -989,6 +1043,19 @@ pub struct GptAssessment {
     pub hybrid_mbr: bool,
     pub sector_size: usize,
     pub notes: Vec<String>,
+}
+impl std::fmt::Debug for GptAssessment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GptAssessment")
+            .field("recovery", &self.recovery)
+            .field("primary", &self.primary)
+            .field("backup_header_ok", &self.backup_header_ok)
+            .field("backup_entries_crc_ok", &self.backup_entries_crc_ok)
+            .field("hybrid_mbr", &self.hybrid_mbr)
+            .field("sector_size", &self.sector_size)
+            .field("notes", &crate::debug_redacted_list(&self.notes))
+            .finish()
+    }
 }
 
 fn crc32(data: &[u8]) -> u32 {

@@ -264,6 +264,29 @@ pub(crate) fn clean_block_source(source: &str) -> bool {
     }
 }
 
+/// Fold a fullwidth ASCII spelling (`ｐａｓｓｗｏｒｄ`, `＝`, `：`,
+/// `；`, `／`) to its ASCII form for detection: a fullwidth key
+/// or separator buried between key and value must not evade
+/// redaction merely because it is not the ASCII byte.
+fn fold_fullwidth(c: char) -> char {
+    match c {
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+        '\u{3000}' => ' ',
+        _ => c,
+    }
+}
+
+/// A separator buried between a key and its value that the
+/// `=`/`:`/whitespace grammar does not see: brackets, fullwidth
+/// punctuation, or a format-spoof character spliced in as the
+/// separator (`password(hunter)`, `password＝hunter`,
+/// `password\u{200b}hunter`).
+fn buried_separator(c: char) -> bool {
+    matches!(c, '(' | '[' | '{' | '<' | '"' | '\'')
+        || is_format_spoof(c)
+        || (('\u{ff01}'..='\u{ff5e}').contains(&c) && !fold_fullwidth(c).is_ascii_alphanumeric())
+}
+
 /// Option keys whose values are credential material. Broad on
 /// purpose: mount options are retained in public structs/Debug
 /// and printed by CLI modes, so a missed key leaks a secret.
@@ -272,7 +295,7 @@ pub(crate) fn secret_option_key(key: &str) -> bool {
     // `p%2561ssword`) must not evade: decode repeatedly, then drop
     // format/control/space/quote characters a writer could splice
     // into the key (`pass\u{200b}word`) before matching.
-    let mut decoded = key.to_string();
+    let mut decoded: String = key.chars().map(fold_fullwidth).collect();
     for _ in 0..3 {
         let raw = decoded.as_bytes();
         let mut next = String::with_capacity(decoded.len());
@@ -369,6 +392,7 @@ fn bare_secret_key(token: &str) -> bool {
         })
         .trim_start_matches('-')
         .chars()
+        .map(fold_fullwidth)
         .filter(|c| !c.is_control() && !is_format_spoof(*c))
         .collect();
     matches!(
@@ -444,12 +468,68 @@ fn redact_kv_token(token: &str) -> Option<String> {
 /// `password%253Dsecret`) must not evade key detection.
 fn redact_encoded_kv(token: &str) -> Option<String> {
     let lower = token.to_ascii_lowercase();
-    for enc in ["%253d", "%253a", "%3d", "%3a"] {
+    for enc in [
+        "%253d", "%253a", "%2520", "%2509", "%3d", "%3a", "%20", "%09", "%0a", "%0d",
+    ] {
         if let Some(i) = lower.find(enc) {
             let k = &token[..i];
             if secret_segment(k) {
                 return Some(format!("{k}***"));
             }
+        }
+    }
+    None
+}
+
+/// Redact a value introduced by a buried separator: a bracket,
+/// fullwidth punctuation, or a format-spoof character between
+/// key and value (`password(hunter)`, `note[hunter]`,
+/// `password＝hunter`, `password\u{200b}hunter`). A secret key
+/// redacts whatever follows; an innocent key redacts only a
+/// credential-shaped value, so `label(Photos)` survives.
+/// Inspection is bounded: only separators in the first 256
+/// chars are considered, and the value shape is judged on its
+/// head, so a hostile token cannot make this quadratic.
+fn redact_buried_separator(token: &str) -> Option<String> {
+    for (i, c) in token.char_indices() {
+        if i > 256 {
+            break;
+        }
+        if i == 0 || !buried_separator(c) {
+            continue;
+        }
+        let prefix = &token[..i];
+        let value = &token[i + c.len_utf8()..];
+        if value.is_empty() {
+            continue;
+        }
+        let core = value.trim_matches(|ch| {
+            matches!(
+                ch,
+                ')' | ']' | '}' | '>' | '"' | '\'' | ',' | ';' | '.' | ':' | '='
+            )
+        });
+        if core.is_empty() || core.contains("***") {
+            continue;
+        }
+        // A format-spoof character is also ordinary spoof
+        // padding in innocent labels (`a\u{202e}b...`): it is a
+        // separator only after a secret key, unlike brackets
+        // and fullwidth punctuation.
+        if secret_segment(prefix) || (!is_format_spoof(c) && credential_shaped_head(core)) {
+            let closer = match c {
+                '(' => ")",
+                '[' => "]",
+                '{' => "}",
+                '<' => ">",
+                _ => "",
+            };
+            let closer = if !closer.is_empty() && value.ends_with(closer) {
+                closer
+            } else {
+                ""
+            };
+            return Some(format!("{prefix}{c}***{closer}"));
         }
     }
     None
@@ -632,10 +712,15 @@ fn resumption_token(token: &str) -> bool {
         || innocent_path_token(token)
 }
 
-/// Quote state after scanning a token. Apostrophes between
-/// letters (`don't`) are not delimiters; escaped quotes do
-/// not open or close.
-fn quote_state_after(token: &str, mut open: Option<char>) -> Option<char> {
+/// Quote state (open quote, nesting depth) after scanning a
+/// token. Apostrophes between letters (`don't`) are not
+/// delimiters; escaped quotes do not open or close. A
+/// value-opening quote after `=`/`:`/bracket nests instead of
+/// closing an outer quote: parity alone saw
+/// `"a password="SECRETone SECRETtwo" b"` as closed at the
+/// value quote and leaked the continuation fragment.
+fn quote_state_after(token: &str, open: (Option<char>, usize)) -> (Option<char>, usize) {
+    let (mut open, mut depth) = open;
     let chars: Vec<(usize, char)> = token.char_indices().collect();
     for (idx, (i, c)) in chars.iter().enumerate() {
         if !matches!(c, '"' | '\'') {
@@ -650,13 +735,28 @@ fn quote_state_after(token: &str, mut open: Option<char>) -> Option<char> {
         if prev_alnum && next_alnum {
             continue;
         }
+        let value_opening = idx > 0
+            && matches!(
+                chars[idx - 1].1,
+                '=' | ':' | '(' | '[' | '{' | ',' | ';' | '<'
+            )
+            && next_alnum;
         match open {
-            None => open = Some(*c),
-            Some(q) if q == *c => open = None,
+            None => {
+                open = Some(*c);
+                depth = 1;
+            }
+            Some(q) if q == *c && value_opening => depth += 1,
+            Some(q) if q == *c => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    open = None;
+                }
+            }
             Some(_) => {}
         }
     }
-    open
+    (open, depth)
 }
 
 /// Redact one whitespace fragment of a secret value, keeping a
@@ -727,6 +827,7 @@ fn bare_key_word(token: &str) -> String {
         })
         .trim_start_matches('-')
         .chars()
+        .map(fold_fullwidth)
         .filter(|c| !c.is_control() && !is_format_spoof(*c))
         .collect::<String>()
         .to_ascii_lowercase()
@@ -773,7 +874,7 @@ pub(crate) fn redact_secret_tokens(text: &str) -> String {
     // token or the closing quote. Redacting only the first
     // fragment leaked every continuation.
     let mut in_secret_tail = false;
-    let mut open_quote: Option<char> = None;
+    let mut open_quote: (Option<char>, usize) = (None, 0);
     let mut prev_authorization = false;
     let mut prev_plain_word = false;
     let mut rest = text;
@@ -791,9 +892,9 @@ pub(crate) fn redact_secret_tokens(text: &str) -> String {
         let quote_after = quote_state_after(token, quote_before);
         // The quote that opened the secret closes in this
         // token (and does not immediately reopen).
-        let quote_closes = quote_before.is_some() && quote_after.is_none();
-        let quote_closed_within = quote_before.is_none()
-            && quote_after.is_none()
+        let quote_closes = quote_before.0.is_some() && quote_after.0.is_none();
+        let quote_closed_within = quote_before.0.is_none()
+            && quote_after.0.is_none()
             && (token.matches('"').count() >= 2 || token.matches('\'').count() >= 2);
         let separator_only = !token.is_empty()
             && token.chars().all(|c| {
@@ -803,16 +904,16 @@ pub(crate) fn redact_secret_tokens(text: &str) -> String {
                 )
             });
         if in_secret_tail && !redact_next {
-            if quote_before.is_none() && resumption_token(token) {
+            if quote_before.0.is_none() && resumption_token(token) {
                 in_secret_tail = false;
                 // Fall through: the resumption token renders
                 // normally below.
-            } else if separator_only && quote_before.is_none() {
+            } else if separator_only && quote_before.0.is_none() {
                 out.push_str(token);
                 open_quote = quote_after;
                 prev_plain_word = false;
                 continue;
-            } else if quote_before.is_none()
+            } else if quote_before.0.is_none()
                 && (bare_secret_key(token)
                     || redact_kv_token(token).is_some()
                     || redact_encoded_kv(token).is_some())
@@ -824,8 +925,14 @@ pub(crate) fn redact_secret_tokens(text: &str) -> String {
                 in_secret_tail = false;
             } else {
                 out.push_str(&redact_fragment_token(token));
-                if quote_closes || (quote_before.is_none() && fragment_terminates_at_host(token)) {
+                if quote_closes || (quote_before.0.is_none() && fragment_terminates_at_host(token))
+                {
                     in_secret_tail = false;
+                    // A credential-shaped fragment right after
+                    // the closing quote is a continuation split
+                    // by quote parity, not prose (`retry`
+                    // survives, `hunter2more` does not).
+                    redact_next_credential = quote_closes;
                 }
                 open_quote = quote_after;
                 prev_plain_word = false;
@@ -917,9 +1024,27 @@ pub(crate) fn redact_secret_tokens(text: &str) -> String {
         // token, and any other secret kv / userinfo / path shape.
         let trimmed =
             token.trim_end_matches(|c| matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}'));
-        let empty_secret_value = trimmed.ends_with(['=', ':'])
-            && redact_kv_token(&trimmed[..trimmed.len() - 1]).is_none()
-            && redact_kv_token(trimmed).is_some();
+        // `password=` / `password:` / `password/` / `password＝`
+        // with the value in the next whitespace token: any
+        // separator (ASCII, fullwidth, or format-spoof) after a
+        // secret key arms the next token, not just `=`/`:`.
+        let empty_secret_value = {
+            let mut chars = trimmed.char_indices().rev();
+            match chars.next() {
+                Some((i, sep))
+                    if matches!(
+                        sep,
+                        '=' | ':' | '/' | ';' | '|' | '#' | '?' | '&' | '\\' | ',' | '+'
+                    ) || buried_separator(sep) =>
+                {
+                    let key = &trimmed[..i];
+                    secret_segment(key)
+                        && redact_kv_token(key).is_none()
+                        && redact_buried_separator(key).is_none()
+                }
+                _ => false,
+            }
+        };
         // Unclosed authority whose `@` sits in a later
         // whitespace fragment (`https://hun SECRETtwo@host`):
         // the authority fragment is userinfo, however plain it
@@ -933,7 +1058,15 @@ pub(crate) fn redact_secret_tokens(text: &str) -> String {
         let token_redacted = if let Some(cut) = unclosed_authority_at {
             format!("{}***", &token[..cut])
         } else {
-            redact_mount_source(token)
+            let source = redact_mount_source(token);
+            if source.contains("***") {
+                source
+            } else {
+                // Buried separator (`password(hunter)`,
+                // `password＝hunter`, `password\u{200b}hunter`)
+                // the mount-source grammar does not see.
+                redact_buried_separator(token).unwrap_or(source)
+            }
         };
         // Comma fragments are mount-option shaped: a bare key
         // fragment (`password,SECRET,rw`) or a secret tail
@@ -962,11 +1095,20 @@ pub(crate) fn redact_secret_tokens(text: &str) -> String {
             && !quote_closes
             && !quote_closed_within
             && redacted_core.ends_with("***");
+        if !in_secret_tail
+            && (quote_closes || quote_closed_within)
+            && redacted_core.ends_with("***")
+        {
+            // Credential-shaped continuation after the closing
+            // quote (see tail branch); plain prose survives.
+            redact_next_credential = true;
+        }
         // Generic spaced userinfo: `alice: SECRET`,
         // `alice= SECRET`, `label: Photos` (credential check
         // on the next token decides).
         if !redact_next
-            && trimmed.ends_with([':', '=', ';', '|', '+', '#', '?', '&', '\\'])
+            && (trimmed.ends_with([':', '=', ';', '|', '+', '#', '?', '&', '\\', '/', ','])
+                || trimmed.chars().last().is_some_and(buried_separator))
             && !time_or_date_token(token)
         {
             redact_next_credential = true;
@@ -1114,7 +1256,7 @@ fn scan_window<'a>(s: &'a str, cap_chars: usize, scan_chars: usize) -> std::borr
             matches!(
                 c,
                 ':' | '=' | '%' | ';' | '?' | '&' | '#' | '/' | ',' | '@' | '\\' | '|' | '+'
-            )
+            ) || buried_separator(c)
         });
     if secret_context_token(prev) || (separator_only && secret_context_token(&prev2[prev2_start..]))
     {
@@ -1135,7 +1277,8 @@ fn scan_window<'a>(s: &'a str, cap_chars: usize, scan_chars: usize) -> std::borr
         if !matches!(
             c,
             ':' | '=' | '%' | '/' | ',' | ';' | '?' | '&' | '#' | '@' | '\\' | '|' | '+'
-        ) {
+        ) && !buried_separator(c)
+        {
             continue;
         }
         let segment = &token[segment_start..i];
@@ -1165,7 +1308,9 @@ fn scan_window<'a>(s: &'a str, cap_chars: usize, scan_chars: usize) -> std::borr
             '=' | '/' | ',' | '?' | '&' | '#' | '@' | '+' => secret_seg || credential_value,
             ';' | '|' | '\\' => secret_seg || credential_value || plain_segment,
             '%' => secret_seg || percent_encoded_separator(&token[i..]),
-            _ => false,
+            // Buried separator (`password(SECRET...`,
+            // `password＝SECRET...`, format-spoof separator).
+            _ => secret_seg || credential_value,
         };
         if introduces {
             return cut(token_start + i + c.len_utf8());
@@ -1173,7 +1318,8 @@ fn scan_window<'a>(s: &'a str, cap_chars: usize, scan_chars: usize) -> std::borr
         if matches!(
             c,
             '=' | '/' | ',' | ';' | '?' | '&' | '#' | '@' | '\\' | '|' | '+'
-        ) {
+        ) || buried_separator(c)
+        {
             segment_start = i + c.len_utf8();
         }
     }
@@ -1249,14 +1395,20 @@ fn secret_context_token(token: &str) -> bool {
         || token.ends_with([
             ':', '=', '%', ';', '?', '&', '#', '/', ',', '@', '\\', '|', '+',
         ])
+        || token.chars().last().is_some_and(buried_separator)
     {
         return true;
     }
-    if redact_mount_source(token).contains("***") {
+    if redact_mount_source(token).contains("***") || redact_buried_separator(token).is_some() {
         return true;
     }
     token
-        .split(['/', ',', ';', '?', '&', '#', '@', '\\', '|', '+'])
+        .split(|c| {
+            matches!(
+                c,
+                '/' | ',' | ';' | '?' | '&' | '#' | '@' | '\\' | '|' | '+'
+            ) || buried_separator(c)
+        })
         .any(secret_segment)
 }
 
@@ -1264,43 +1416,65 @@ fn secret_context_token(token: &str) -> bool {
 /// secret-bearing context, if any. Everything after such a
 /// quote is possible secret continuation.
 fn unclosed_secret_quote(window: &str) -> Option<usize> {
-    for quote in ['"', '\''] {
-        let mut count = 0usize;
-        let mut last = None;
-        let mut backslashes = 0usize;
-        for (i, c) in window.char_indices() {
-            if c == '\\' {
-                backslashes += 1;
-                continue;
-            }
-            // Backslash-escaped quotes do not open/close.
-            if c == quote && backslashes % 2 == 0 {
-                count += 1;
-                last = Some(i);
-            }
-            backslashes = 0;
-        }
-        if count % 2 == 0 {
+    // Single-pass quote state, not per-quote parity counting:
+    // parity flipped on an apostrophe (`don't password='SECRET`
+    // counted two single quotes and saw no unclosed quote) and
+    // on a nested other quote (`password="don't SECRET`).
+    // Apostrophes between letters are not delimiters, escaped
+    // quotes do not open/close, and the other quote inside an
+    // open quote is literal.
+    let chars: Vec<(usize, char)> = window.char_indices().collect();
+    // Stack of open quotes; the innermost is the cut point.
+    let mut open: Vec<(usize, char)> = Vec::new();
+    let mut backslashes = 0usize;
+    for (idx, (i, c)) in chars.iter().enumerate() {
+        if *c == '\\' {
+            backslashes += 1;
             continue;
         }
-        let q = last?;
-        // Context before the quote: its token, or the token
-        // before a quote that starts a token (`password:
-        // "SECRET...`). Context after it: the first token
-        // inside the quote (`"password: SECRET...`).
-        let before = window[..q].trim_end();
-        let ctx_start = before
-            .rfind(char::is_whitespace)
-            .map(|i| i + before[i..].chars().next().unwrap().len_utf8())
-            .unwrap_or(0);
-        let inside = &window[q + quote.len_utf8()..];
-        let inside_token = &inside[..inside.find(char::is_whitespace).unwrap_or(inside.len())];
-        if secret_context_token(&before[ctx_start..])
-            || secret_context_token(inside_token)
-            || before.ends_with([':', '='])
-        {
-            return Some(q + quote.len_utf8());
+        if matches!(c, '"' | '\'') && backslashes % 2 == 0 {
+            let prev_alnum = idx > 0 && chars[idx - 1].1.is_alphanumeric();
+            let next_alnum = chars.get(idx + 1).is_some_and(|(_, n)| n.is_alphanumeric());
+            if !(prev_alnum && next_alnum) {
+                // Value-opening quote nests (see
+                // `quote_state_after`): parity alone closed
+                // the outer quote at `password="`.
+                let value_opening = idx > 0
+                    && matches!(
+                        chars[idx - 1].1,
+                        '=' | ':' | '(' | '[' | '{' | ',' | ';' | '<'
+                    )
+                    && next_alnum;
+                match open.last() {
+                    None => open.push((*i, *c)),
+                    Some((_, q)) if *q == *c && value_opening => open.push((*i, *c)),
+                    Some((_, q)) if *q == *c => {
+                        open.pop();
+                    }
+                    Some(_) => {}
+                }
+            }
         }
+        backslashes = 0;
+    }
+    let (q, quote) = *open.last()?;
+    // Context before the quote: its token, or the token
+    // before a quote that starts a token (`password:
+    // "SECRET...`). Context after it: the first token
+    // inside the quote (`"password: SECRET...`).
+    let before = window[..q].trim_end();
+    let ctx_start = before
+        .rfind(char::is_whitespace)
+        .map(|i| i + before[i..].chars().next().unwrap().len_utf8())
+        .unwrap_or(0);
+    let inside = &window[q + quote.len_utf8()..];
+    let inside_token = &inside[..inside.find(char::is_whitespace).unwrap_or(inside.len())];
+    if secret_context_token(&before[ctx_start..])
+        || secret_context_token(inside_token)
+        || before.ends_with([':', '='])
+        || before.chars().last().is_some_and(buried_separator)
+    {
+        return Some(q + quote.len_utf8());
     }
     None
 }
@@ -1524,10 +1698,44 @@ pub(crate) fn redact_mount_options(s: &str) -> String {
                 out.push("***".to_string());
                 continue;
             }
+            // Whitespace around the comma separator itself
+            // (`password , SECRET`, `alice , SECRET`,
+            // `rw,password\t,\tSECRET`): a bare key fragment
+            // with trailing whitespace still arms the next
+            // fragment, and a credential-shaped fragment with
+            // leading whitespace is still a bare credential.
+            let trimmed = t.trim();
+            if bare_secret_key(trimmed) {
+                out.push(format!("{t}=***"));
+                in_secret_tail = true;
+                continue;
+            }
+            if !trimmed.contains(char::is_whitespace)
+                && strict_credential_fragment(trimmed)
+                && !trimmed.contains(['=', ':', ';', '/', '@', '?', '&', '#', '|', '+', '\\'])
+            {
+                out.push("***".to_string());
+                in_secret_tail = true;
+                continue;
+            }
             let redacted = redact_secret_tokens(t);
             in_secret_tail = redacted
                 .trim_end_matches(|c| matches!(c, '.' | ';' | ')' | ']' | '}' | '"' | '\''))
-                .ends_with("***");
+                .ends_with("***")
+                // Fragment ends with a separator after a secret
+                // key (`password / ,SECRET`): the value is the
+                // next comma fragment.
+                || trimmed
+                    .char_indices()
+                    .rev()
+                    .next()
+                    .is_some_and(|(i, sep)| {
+                        (matches!(
+                            sep,
+                            '=' | ':' | '/' | ';' | '|' | '#' | '?' | '&' | '\\' | '+'
+                        ) || buried_separator(sep))
+                            && secret_segment(&trimmed[..i])
+                    });
             out.push(redacted);
             continue;
         }
@@ -1560,6 +1768,11 @@ pub(crate) fn redact_mount_options(s: &str) -> String {
         // key or with a non-colon separator (`alice;SECRET`,
         // `alice=SECRET`, `password://SECRET`).
         let source_redacted = redact_mount_source(t);
+        let source_redacted = if source_redacted.contains("***") {
+            source_redacted
+        } else {
+            redact_buried_separator(t).unwrap_or(source_redacted)
+        };
         if source_redacted != t && source_redacted.contains("***") {
             in_secret_tail = source_redacted
                 .trim_end_matches(|c| matches!(c, '.' | ';' | ')' | ']' | '}' | '"' | '\''))
@@ -1906,7 +2119,10 @@ fn generic_sep_credential(seg: &str) -> Option<(usize, bool)> {
 /// `%` to keep up to.
 fn encoded_credential_cut(seg: &str) -> Option<usize> {
     let lower = seg.to_ascii_lowercase();
-    for enc in ["%253a", "%253d", "%253b", "%3a", "%3d", "%3b"] {
+    for enc in [
+        "%253a", "%253d", "%253b", "%2520", "%2509", "%3a", "%3d", "%3b", "%20", "%09", "%0a",
+        "%0d",
+    ] {
         if let Some(i) = lower.find(enc) {
             if i > 0 && credential_shaped_head(&seg[i + enc.len()..]) {
                 return Some(i);
@@ -1940,6 +2156,14 @@ pub(crate) fn redact_path_secrets(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     let mut suppress_until_at = false;
     let mut tail_credential = false;
+    // A bare secret-key segment (`/mnt/password/SECRET`): the
+    // slash is the separator, so the next segment is its value,
+    // like a bare comma key fragment. Strong keys
+    // (`password`/`token`/...) redact whatever follows; weak
+    // keys that are also ordinary directory names (`user`,
+    // `key`, `account`) redact only a credential-shaped next
+    // segment, so `/run/media/user/USB` survives.
+    let mut secret_key_segment: Option<bool> = None;
     for (idx, seg) in segments.iter().enumerate() {
         if suppress_until_at {
             if let Some(at) = seg.rfind('@') {
@@ -1954,6 +2178,15 @@ pub(crate) fn redact_path_secrets(path: &str) -> String {
         }
         if seg.is_empty() {
             continue;
+        }
+        if let Some(strong) = secret_key_segment.take() {
+            if strong || credential_shaped_head(seg) || strict_credential_fragment(seg) {
+                out.push_str("***");
+                tail_credential = true;
+                suppress_until_at = later_at_suffix[idx + 1];
+                continue;
+            }
+            // Weak key, innocent next segment: fall through.
         }
         if known_safe_option(seg) {
             out.push_str(seg);
@@ -2003,6 +2236,12 @@ pub(crate) fn redact_path_secrets(path: &str) -> String {
             suppress_until_at = later_at && tail_credential;
             continue;
         }
+        if let Some(redacted) = redact_buried_separator(seg) {
+            out.push_str(&redacted);
+            tail_credential = true;
+            suppress_until_at = later_at;
+            continue;
+        }
         if let Some((keep, is_colon)) = generic_sep_credential(seg) {
             if is_colon {
                 out.push_str("***");
@@ -2021,6 +2260,45 @@ pub(crate) fn redact_path_secrets(path: &str) -> String {
         }
         out.push_str(seg);
         tail_credential = false;
+        secret_key_segment =
+            if bare_secret_key(seg) || (secret_option_key(seg) && seg.contains(['_', '-', '.'])) {
+                Some(
+                    matches!(
+                        bare_key_word(seg).as_str(),
+                        "password"
+                            | "passwd"
+                            | "passphrase"
+                            | "pass"
+                            | "pwd"
+                            | "secret"
+                            | "token"
+                            | "credential"
+                            | "credentials"
+                            | "api_key"
+                            | "apikey"
+                            | "access_key"
+                            | "private_key"
+                            | "bearer"
+                            | "basic"
+                            | "digest"
+                            | "negotiate"
+                            | "ntlm"
+                            | "authorization"
+                            | "cookie"
+                            | "signature"
+                            | "jwt"
+                            | "otp"
+                            | "pin"
+                            | "bindpw"
+                            | "oauth"
+                            | "psk"
+                            | "seed"
+                            | "mnemonic"
+                    ) || seg.contains(['_', '-', '.']),
+                )
+            } else {
+                None
+            };
     }
     out
 }
@@ -11340,5 +11618,80 @@ mod redact_before_cap_tests {
         );
         assert!(!display_safe(&text).contains("hunter"));
         assert!(!json_redacted(&text).contains("hunter"));
+    }
+
+    #[test]
+    fn quote_parity_whitespace_and_buried_separator_variants() {
+        // Buried separator between key and value: slash,
+        // brackets, fullwidth punctuation, format-spoof splice.
+        for text in [
+            format!("password/{SECRET}"),
+            format!("token/{SECRET}"),
+            format!("/mnt/password/{SECRET}"),
+            format!("password({SECRET})"),
+            format!("password[{SECRET}]"),
+            format!("password{{{SECRET}}}"),
+            format!("password<{SECRET}>"),
+            format!("note({SECRET})"),
+            format!("note[{SECRET}]"),
+            format!("password\u{ff1d}{SECRET}"),
+            format!("password\u{ff1a}{SECRET}"),
+            format!("password\u{ff1b}{SECRET}"),
+            format!("password\u{ff0f}{SECRET}"),
+            format!("password\u{200b}{SECRET}"),
+            format!("password\u{feff}{SECRET}"),
+            format!("password\u{2060}{SECRET}"),
+            format!("password({SECRET}one {SECRET}two)"),
+            format!("password/ {SECRET}"),
+            format!("password\u{ff1d} {SECRET}"),
+            format!("password%20{SECRET}"),
+            format!("password%09{SECRET}"),
+            format!("\"password\"{SECRET}"),
+        ] {
+            let out = redact_display_text(&text, 1024);
+            assert!(!out.contains("hunter"), "{text:?} -> {out:?}");
+            let out = redact_mount_options_text(&text, 1024);
+            assert!(!out.contains("hunter"), "options {text:?} -> {out:?}");
+        }
+        // Whitespace around the comma separator in options.
+        for text in [
+            format!("password , {SECRET}"),
+            format!("alice , {SECRET}"),
+            format!("rw, password , {SECRET},uid=1000"),
+            format!("rw,password\t,\t{SECRET},uid=1000"),
+        ] {
+            let out = redact_mount_options_text(&text, 1024);
+            assert!(!out.contains("hunter"), "options {text:?} -> {out:?}");
+        }
+        // Quote parity: nested value-opening quote, apostrophe
+        // flipping parity, credential continuation after the
+        // closing quote. Plain prose after a quoted secret and
+        // innocent bracket/fullwidth labels survive.
+        for text in [
+            format!("\"a password=\"{SECRET}one {SECRET}two\" b\""),
+            format!("password=\"{SECRET}one\" {SECRET}two"),
+            format!("password=\"{SECRET}one {SECRET}two\" {SECRET}three"),
+            format!(
+                "don't password='{SECRET}one {SECRET}two {}",
+                SECRET.repeat(1000)
+            ),
+            format!("password=\"don't {SECRET}one {}", SECRET.repeat(1000)),
+            format!("\"a password=\"{SECRET}one {}", SECRET.repeat(1000)),
+        ] {
+            let out = redact_display_text(&text, 1024);
+            assert!(!out.contains("hunter"), "{text:?} -> {out:?}");
+            assert!(!display_safe(&text).contains("hunter"), "{text:?}");
+        }
+        let out = redact_display_text(&format!("password=\"{SECRET}one\" retry"), 1024);
+        assert!(!out.contains("hunter") && out.contains("retry"), "{out}");
+        for innocent in [
+            "label(Photos)",
+            "note[Photos]",
+            "/run/media/user/USB",
+            "don't panic",
+            "label\u{ff1d}Photos",
+        ] {
+            assert_eq!(redact_display_text(innocent, 1024), innocent, "{innocent}");
+        }
     }
 }
