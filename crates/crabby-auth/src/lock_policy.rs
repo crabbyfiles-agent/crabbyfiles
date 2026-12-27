@@ -109,11 +109,7 @@ impl Default for EnforcedLockPolicy {
 /// `-1`/`+0`/`00` are not writer output; clamping `-1` to 0
 /// would turn a corrupt idle row into idle-lock disabled.
 fn parse_canonical_u64(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_u64_option(s)
 }
 
 /// Canonical signed decimal (dynamic-lock RSSI): optional `-`
