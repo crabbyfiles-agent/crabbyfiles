@@ -6,6 +6,58 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1241 cycle 2026-12-27: Store resolver/catalog residuals -- worklist closure, indexed batch lookups, reverse conflict index
+
+- `deps::resolve_install` closure is one borrowed-key
+  worklist pass (each app expanded once when first
+  reached; a stricter minimum arriving later still
+  raises the recorded minimum) instead of the
+  expand-until-stable loop that cloned every closure
+  key and rescanned every reached app per round.
+  Blocker dedup and duplicate-installed detection are
+  hash sets, and the topological DFS holds borrowed
+  ids with O(1) blocker/cycle dedup. Closure set,
+  strictest minimums, cap refusal, order, and blocker
+  spellings are unchanged.
+- `deps::resolve_install_full` builds first-match
+  relations/installed indexes once, borrows live ranged
+  edges per drop round instead of cloning them, groups
+  required edges by declarer for the seed walk and
+  cycle check, indexes synthetic-edge insertion and
+  forced-app membership, deduplicates declared
+  conflict pairs and appended blockers by hash set,
+  and walks the mixed cycle check over borrowed ids.
+  `version_range::plan_optional` accepts borrowed
+  requested/relation spellings (owned callers
+  unchanged), deduplicates offered/installed records
+  by hash set, answers the symmetric-conflict gate
+  from a reverse conflict index instead of rescanning
+  included/visiting/installed apps per visit, sorts
+  edges by borrowed keys, and drops over-budget apps
+  with a running total and one final retain.
+- `Catalog::get_many` and `Manifest::entries_for`
+  batch lookups (input order, duplicates, first-match
+  and case-variant-ambiguity semantics exactly as the
+  single lookups; small batches keep the scan, larger
+  ones build an index once), now used by the agent
+  batch install/uninstall preflights, update-plan
+  downgrade guard and channel-switch report, and the
+  CLI merged-catalog listing, which previously
+  rescanned the catalog/manifest per app. Single
+  `Catalog::get`, `ManifestEntry::revocation`, and
+  `delta_for` stay linear by design: the lists are
+  public/unsorted and validation caps
+  revoked/deltas at 64 per app, so per-lookup
+  indexing would cost more than the bounded scan;
+  first-match/first-usable-match semantics are pinned
+  by tests.
+- Manifest validation duplicate checks (delta sources,
+  revoked versions, depends/conflicts/range targets)
+  use borrowed/folded-once hash and B-tree sets
+  instead of linear Vec scans with repeated
+  lowercasing and version clones per entry; error
+  order and messages are unchanged.
+
 ### Chief 1211 cycle 2026-12-27: Explorer filter/grouping residuals -- sigma allocation, O(1) membership and bucketing
 
 - Residuals from the filter fold-once pass (#2054), all in
