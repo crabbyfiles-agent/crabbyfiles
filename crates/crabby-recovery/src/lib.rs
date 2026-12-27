@@ -682,21 +682,7 @@ pub fn now_unix() -> i64 {
 /// able to inject terminal escape sequences or fake lines into
 /// a report a human or agent reads.
 pub(crate) fn is_format_char(c: char) -> bool {
-    // Canonical extended identity-format set (proof161 parity
-    // with firewall/agent helpers): Mongolian separators,
-    // Egyptian format controls, noncharacters and specials
-    // spoof an identity here exactly as they do there.
-    (c as u32 & 0xffff) >= 0xfffe
-        || matches!(c,
-        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
-        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
-        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{fff0}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
-        | '\u{1d173}'..='\u{1d17a}' | '\u{13430}'..='\u{1343f}'
-        | '\u{fdd0}'..='\u{fdef}'
-        | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+    foundation::text::is_format_char(c)
 }
 
 pub fn sanitize_text(s: &str) -> String {
