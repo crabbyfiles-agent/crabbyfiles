@@ -268,11 +268,13 @@ fn parse_desktop_list(v: &str) -> Option<Vec<String>> {
     if tokens
         .iter()
         .any(|t| t.is_empty() || t.chars().any(|c| c.is_whitespace() || c.is_control()))
-        || tokens
-            .iter()
-            .enumerate()
-            .any(|(i, t)| tokens[..i].contains(t))
     {
+        return None;
+    }
+    // Duplicate check via a set: the prefix rescan was
+    // quadratic in the token count of a crafted list.
+    let mut seen_tokens = std::collections::HashSet::with_capacity(tokens.len());
+    if tokens.iter().any(|t| !seen_tokens.insert(*t)) {
         return None;
     }
     Some(tokens.into_iter().map(str::to_string).collect())
@@ -330,7 +332,7 @@ fn parse_desktop_entry_in(
     // matches no desktop and must not degrade into unrestricted.
     let (mut only_show_in, mut not_show_in): (Option<Vec<String>>, Vec<String>) =
         (None, Vec::new());
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut seen_entry_group = false;
     for raw in text.lines() {
         let line = raw.trim_matches([' ', '\t']);
@@ -376,10 +378,9 @@ fn parse_desktop_entry_in(
         // case-variant of a known key makes the file
         // ambiguous between parsers: poison whole (proof170),
         // never first-wins.
-        if seen.iter().any(|s| s == k) {
+        if !seen.insert(k.to_string()) {
             return None;
         }
-        seen.push(k.to_string());
         const KNOWN: &[&str] = &[
             "Name",
             "Exec",
@@ -659,7 +660,13 @@ pub fn desktop_app_dirs() -> Vec<PathBuf> {
 /// directories are not followed, reads are bounded, and the
 /// result is capped.
 pub fn discover_desktop_in_dirs(dirs: &[PathBuf]) -> Vec<AppEntry> {
-    fn scan(dir: &Path, prefix: &str, budget: &mut usize, out: &mut Vec<AppEntry>) {
+    fn scan(
+        dir: &Path,
+        prefix: &str,
+        budget: &mut usize,
+        out: &mut Vec<AppEntry>,
+        seen_ids: &mut std::collections::HashSet<String>,
+    ) {
         if *budget == 0 || out.len() >= MAX_DISCOVERED_ENTRIES {
             return;
         }
@@ -701,14 +708,17 @@ pub fn discover_desktop_in_dirs(dirs: &[PathBuf]) -> Vec<AppEntry> {
                 } else {
                     format!("{prefix}-{stem}")
                 };
-                if out
-                    .iter()
-                    .any(|a| a.id == format!("desktop:{}", slugify(&id_stem)))
-                {
+                // Candidate id computed once and checked
+                // against the seen set: the old scan rebuilt
+                // (slugify + format) it for every entry
+                // already discovered, per file.
+                let candidate = format!("desktop:{}", slugify(&id_stem));
+                if seen_ids.contains(&candidate) {
                     continue;
                 }
                 if let Some(text) = read_bounded_text(&p) {
                     if let Some(app) = parse_desktop_entry(&text, &id_stem) {
+                        seen_ids.insert(app.id.clone());
                         out.push(app);
                     }
                 }
@@ -716,9 +726,10 @@ pub fn discover_desktop_in_dirs(dirs: &[PathBuf]) -> Vec<AppEntry> {
         }
     }
     let mut out: Vec<AppEntry> = Vec::new();
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut budget = MAX_SCAN_ENTRIES;
     for dir in dirs.iter().take(MAX_SCAN_DIRS) {
-        scan(dir, "", &mut budget, &mut out);
+        scan(dir, "", &mut budget, &mut out, &mut seen_ids);
         if budget == 0 {
             break;
         }
@@ -743,14 +754,14 @@ pub fn discover_desktop_in_dirs(dirs: &[PathBuf]) -> Vec<AppEntry> {
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                scan(&sub, &prefix, &mut budget, &mut out);
+                scan(&sub, &prefix, &mut budget, &mut out, &mut seen_ids);
                 if budget == 0 {
                     break;
                 }
             }
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_cached_key(|a| a.name.to_lowercase());
     out
 }
 
@@ -820,7 +831,9 @@ pub fn parse_url_shortcut(text: &str, name: &str) -> Option<AppEntry> {
     }
     let mut url = String::new();
     let mut seen_url = false;
-    let mut seen_keys: Vec<String> = Vec::new();
+    // ASCII-folded keys: membership here is exactly the old
+    // eq_ignore_ascii_case scan, without the quadratic walk.
+    let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut in_shortcut = false;
     let mut seen_shortcut = false;
     for line in text.lines() {
@@ -859,12 +872,12 @@ pub fn parse_url_shortcut(text: &str, name: &str) -> Option<AppEntry> {
         if k.is_empty()
             || k.len() > 128
             || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-            || seen_keys.iter().any(|s| s.eq_ignore_ascii_case(k))
+            || seen_keys.contains(&k.to_ascii_lowercase())
             || !field_within_caps(v, MAX_FIELD_CHARS)
         {
             return None;
         }
-        seen_keys.push(k.to_string());
+        seen_keys.insert(k.to_ascii_lowercase());
         {
             if k.eq_ignore_ascii_case("URL") {
                 // Duplicate or case-variant URL key poisons
@@ -1101,7 +1114,7 @@ pub fn parse_shortcut_fixture(text: &str) -> Option<AppEntry> {
     if has_unicode_whitespace(text) || !text_within_caps(text) {
         return None;
     }
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for line in text.lines() {
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -1132,10 +1145,9 @@ pub fn parse_shortcut_fixture(text: &str) -> Option<AppEntry> {
         }
         // Unknown keys are tracked too: a duplicate unknown key
         // is the same ambiguity as a duplicate known one.
-        if seen.iter().any(|s| s == k) {
+        if !seen.insert(k.to_string()) {
             return None;
         }
-        seen.push(k.to_string());
         if matches!(k, "Name" | "Comment" | "Folder") && !field_within_caps(v, MAX_FIELD_CHARS) {
             return None;
         }
@@ -1791,7 +1803,14 @@ fn lnk_entry_from_disk(path: &Path, name: &str, folder: &str) -> AppEntry {
 /// placeholders). The immediate subfolder name is used as the
 /// category hint.
 pub fn discover_start_menu_in_dirs(dirs: &[PathBuf]) -> Vec<AppEntry> {
-    fn walk(dir: &Path, folder: &str, depth: usize, budget: &mut usize, out: &mut Vec<AppEntry>) {
+    fn walk(
+        dir: &Path,
+        folder: &str,
+        depth: usize,
+        budget: &mut usize,
+        out: &mut Vec<AppEntry>,
+        seen_ids: &mut std::collections::HashSet<String>,
+    ) {
         if depth > 4 || *budget == 0 {
             return;
         }
@@ -1819,7 +1838,7 @@ pub fn discover_start_menu_in_dirs(dirs: &[PathBuf]) -> Vec<AppEntry> {
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                walk(&p, &sub, depth + 1, budget, out);
+                walk(&p, &sub, depth + 1, budget, out, seen_ids);
                 continue;
             }
             let stem = p
@@ -1840,21 +1859,22 @@ pub fn discover_start_menu_in_dirs(dirs: &[PathBuf]) -> Vec<AppEntry> {
                 _ => None,
             };
             if let Some(e) = entry {
-                if !out.iter().any(|a| a.id == e.id) {
+                if seen_ids.insert(e.id.clone()) {
                     out.push(e);
                 }
             }
         }
     }
     let mut out = Vec::new();
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut budget = MAX_SCAN_ENTRIES;
     for dir in dirs.iter().take(MAX_SCAN_DIRS) {
-        walk(dir, "", 0, &mut budget, &mut out);
+        walk(dir, "", 0, &mut budget, &mut out, &mut seen_ids);
         if budget == 0 {
             break;
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_cached_key(|a| a.name.to_lowercase());
     out
 }
 

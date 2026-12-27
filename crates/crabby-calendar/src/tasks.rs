@@ -451,7 +451,9 @@ impl Task {
 /// Sorted copy of task references for display.
 pub fn sorted_tasks<'a>(tasks: &'a [Task], now: DateTime) -> Vec<&'a Task> {
     let mut out: Vec<&Task> = tasks.iter().collect();
-    out.sort_by(|a, b| a.sort_key(now).cmp(&b.sort_key(now)));
+    // Cached key: sort_key allocates the lowercased summary,
+    // so build it once per task, not twice per comparison.
+    out.sort_by_cached_key(|t| t.sort_key(now));
     out
 }
 

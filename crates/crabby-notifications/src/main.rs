@@ -3229,18 +3229,18 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
             app.hits.push(close_r, "dialog-close");
         }
         Dialog::ClearAll(ids) => {
-            let critical = app
-                .center
-                .items()
-                .iter()
-                .filter(|n| ids.contains(&n.id) && n.urgency == Urgency::Critical)
-                .count();
-            let total = app
-                .center
-                .items()
-                .iter()
-                .filter(|n| ids.contains(&n.id))
-                .count();
+            // Id set + one pass: the vec membership scan per
+            // item (twice) was items x ids per dialog frame.
+            let id_set: std::collections::HashSet<u64> = ids.iter().copied().collect();
+            let (mut critical, mut total) = (0usize, 0usize);
+            for n in app.center.items() {
+                if id_set.contains(&n.id) {
+                    total += 1;
+                    if n.urgency == Urgency::Critical {
+                        critical += 1;
+                    }
+                }
+            }
             confirm_dialog(
                 app,
                 text,
@@ -3261,11 +3261,12 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
             );
         }
         Dialog::ClearHistory(ids) => {
+            let id_set: std::collections::HashSet<u64> = ids.iter().copied().collect();
             let total = app
                 .center
                 .history()
                 .iter()
-                .filter(|h| ids.contains(&h.id))
+                .filter(|h| id_set.contains(&h.id))
                 .count();
             confirm_dialog(
                 app,

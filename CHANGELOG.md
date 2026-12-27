@@ -77,6 +77,161 @@ plus the existing suite.
   position scans, serialization streams, and layout
   parsing stops once every column is present so a
   hostile sidecar tail cannot force unbounded scanning.
+### Chief 1611 cycle 2026-12-27 lane 4: Launcher/QuickSettings/Notifications -- quadratic scans, repeated folds, unbounded-input guards
+
+- Launcher: search folds/splits each app once (word lists,
+  acronym, category labels, pinned set hoisted out of the
+  per-token loop; tiers skip when they cannot raise the
+  score; tiebreak folded once, not per comparison);
+  `recent`/`frequent`/`suggested`/`pinned_apps` resolve ids
+  through a first-match index instead of a linear `get` per
+  row; name sorts decorate with the folded key;
+  `categories_present` is a single pass. Discovery dedup
+  (desktop id, Start Menu id, parser key sets, desktop-list
+  tokens) uses sets -- the desktop scan previously rebuilt
+  the candidate id (slugify + format) for every entry
+  already discovered, per file. Prefs apply/serialize/
+  deserialize and agent sanitize maintain membership sets
+  instead of rescanning pins/usage/groups; group-name folds
+  are hoisted; `escape` is one pass; acronym/slugify count
+  incrementally; length guards scan at most cap+1 chars.
+- Launcher launch validation: wrapper scan is memoised by
+  (argv offset, depth) -- a crafted argv of nothing but
+  wrapper names re-scanned every suffix at every depth
+  (exponential in the depth cap); flag/operand/secret/env/
+  shell/interpreter probes compare ASCII case-insensitively
+  in place instead of lowercasing every argument (and
+  formatting `name=` per probe). Refusal decisions are
+  unchanged, including glued/case forms (`fish -C`, `awk -F`).
+- QuickSettings: tray menu and D-Bus property dedup are
+  indexed with tombstones (input is unbounded before the
+  cap; position scan + `remove(i)` per entry was
+  quadratic), poison/identical-duplicate rules and order
+  unchanged; tray sync restores pins in one pass and checks
+  the selected key in place instead of two display sorts
+  plus a formatted key per item; store duplicate-key check
+  is a set and lines stream instead of collecting every
+  slice; rfkill/pactl channel dedup is set-based, hard-line
+  check is one pass, pactl percent padding is verified
+  without formatting.
+- Notifications: digest cap enforcement computes an evict
+  set in linear passes (selection pinned against the old
+  remove-in-loop algorithm by a reference test), digest
+  merge/summarize are id/app indexed; batch expiry
+  partitions items and drops digest ids in one pass;
+  inbox search ASCII path is KMP (window rescan was
+  field x query on near-match text); agent restore caches
+  permission verdicts per app and folds digest needles
+  once; ClearAll/ClearHistory dialog counts use an id set
+  in one pass; assorted dedup sets (D-Bus action keys,
+  persisted actions) and single-fold permission indexing.
+- Semantics preserved throughout; new `lane4_tests` pin
+  search tiers/tiebreaks, wrapper/secret decisions, digest
+  cap selection against a reference implementation, tray
+  poison order/pin restore, and near-match search. No new
+  dependencies.
+
+### Chief 1611 cycle 2026-12-27 lane 2: Calendar+Notes fold/index residuals
+
+- Calendar search no longer allocates a lowercased copy of
+  every haystack field per event/entry: a prepared
+  `LowercaseNeedle` (new `textfold` module) streams ASCII
+  haystacks through a KMP automaton and falls back to the
+  exact allocating expression for non-ASCII haystacks
+  (Unicode lowercasing is context-sensitive: final sigma),
+  so results are bit-identical. Agent event/journal search,
+  journal search (needle folded once, not per entry), the
+  Leap-33 event filter (needles prepared once per search)
+  and the agent filter re-check all use it; agent event
+  search also indexes calendar names by id and computes
+  `next_occurrence` once per hit instead of per sort
+  comparison. Journal/task sorts use cached keys (lowercased
+  summary built once, not twice per comparison), journal
+  category counts hash-index by folded category (first
+  spelling wins), the writing streak binary-searches its
+  sorted days, and journal excerpts stream at most cap+1
+  chars instead of materialising a whole description.
+- Calendar quadratic dedupe/merge paths are indexed: ICS
+  import categories (256 cap), attendees and partstats
+  (5,000 caps), exported VTIMEZONE emission, `attendees_of`
+  partstat lookup + dedupe, iTIP reply distinct/seen sets,
+  scheduling duplicate attendees, CalDAV schedule user
+  addresses, and export filename collision checks.
+  `build_event` indexes props in one pass instead of
+  rescanning per singleton name and per `get`; RRULE UNTIL
+  checks are one alloc-free pass. Graph fetch merge indexes
+  store positions by id and retires tombstones in one
+  retain (duplicate tombstones still count once); graph
+  write-queue enqueue coalescing is one scan per verb with
+  unchanged precedence. Agent task/journal
+  ambiguity+index is one pass. Length caps across agent,
+  presence, scheduling, Leap-31 and transition planner stop
+  at cap+1 chars instead of counting hostile input whole.
+- Notes: tag counts hash-count by borrowed tag; title sort
+  lowercases each title once (index-decorated); agent export
+  counts each body once, bounded by the remaining budget,
+  instead of counting oversized bodies whole twice; audit
+  detail cap is bounded. Dedup tokenising tracks its char
+  count instead of recounting per character, fingerprints
+  stream without a refs Vec, and exact-group splitting
+  verifies equality only within a secondary-hash bucket.
+  ENEX embed renames, import hashes and export media are
+  first-wins hash indexes (no per-span link clone).
+  `notebook:` field filters stream the folded-name
+  comparison and compare ids without allocating, per note.
+  Editor vertical movement walks newline-to-newline instead
+  of collecting every line per arrow press (clamping and
+  column semantics pinned against a reference model);
+  single-char insert checks are bounded. Tag/notebook
+  normalisation, markdown excerpt collapse and slugify no
+  longer collect/recount per character; tag-merge
+  suggestions reuse separator-stripped forms and test the
+  plural rule by suffix. Markdown link-destination cap is
+  bounded.
+- Semantics pinned by new `calendar7_hardening` /
+  `notes7_hardening` integration tests plus unit
+  equivalence tests (final sigma, first-wins dedupe,
+  duplicate tombstones, move-vertical reference model).
+
+### Chief 1441 cycle 2026-12-27: Explorer/core perf bundle -- batch-rename grouping, shared search match cache, allocation-free organize/archive scans
+
+- `rename::plan_batch_rename` is no longer quadratic in the
+  batch and linear-in-folder per row: equivalence keys are
+  computed once per name, rows are grouped by parent with
+  target/source/moving-source key-count maps (duplicate =
+  count >= 2 in the parent group), and each distinct parent
+  directory is scanned once into a key-to-names map instead
+  of once per row. A 10k-row batch in a 100k-file folder
+  previously cost on the order of 10^9 equivalence-key
+  computations. Conflict semantics unchanged: duplicate
+  targets/sources, existing non-moving occupants,
+  chain/swap moving sources, case-only self-renames, and
+  the unreadable-parent existence-probe fallback.
+  `analyze_batch_rename` likewise precomputes keys and
+  counts instead of an O(n^2) pairwise scan recomputing
+  both keys per comparison.
+- `search::Query` matching shares one lazy per-entry cache
+  across all terms (and `!`/`|` recursion): the lowercased
+  name and formatted modified date are computed at most
+  once per entry, and filter-only queries (`ext:`/`size:`/
+  `kind:`) no longer lowercase every name in a 100k-entry
+  index at all. Path terms skip the backslash-replace
+  allocation when no backslash is present.
+- New `entry::lower_cow`: exactly `to_lowercase()`, borrowed
+  when the text is already its own lowercase form.
+  `organize_plan` rule matching uses it for name/needle/
+  prefix/suffix (and skips name lowering entirely when no
+  name condition is set), and compares extensions
+  allocation-free instead of normalizing per candidate;
+  `archive_browse` search uses it for name/full-path.
+- `archive_browse` child sorting lowercases each child name
+  once instead of twice per comparison (a flat 100k-entry
+  archive previously allocated millions of strings to
+  sort); stable order and tie-breaking unchanged.
+- Pinned by new `chief1441*` tests in rename, search,
+  organize_plan, and archive_browse, including a 2000-row
+  batch in a 4000-file folder and non-ASCII extension
+  non-folding. No new dependencies; CI untouched (off).
 
 ### Chief 1441 cycle 2026-12-27 lane 2: Search residuals -- bounded length guards, fold-free validators, indexed unit lookup
 
@@ -140,6 +295,7 @@ plus the existing suite.
   and path-component counting splits each word once.
   New `chief1441*` tests pin every changed path against
   reference implementations of the old algorithms.
+
 ### Chief 1441 cycle 2026-12-27: Mail threading/MIME residuals -- deep-chain depth cap linear, encoded-word and QP scans bounded, base64 streaming
 
 - `threading::plan_threads` depth cap is one index-order
@@ -184,6 +340,7 @@ plus the existing suite.
   once per message, merging by that key exactly as before
   (a `|` in a subject/sender that formats two tuples to
   one key still merges them, in input order).
+
 ### Chief 1441 cycle 2026-12-27: Store sidecar-book hardening -- decode byte caps, linear validate/findings/merge scans
 
 - Every sidecar-book `decode()` now refuses oversized
@@ -232,6 +389,7 @@ plus the existing suite.
   decode refusals, case-fold duplicate semantics,
   findings grouping/order and merge dedup. No new
   dependencies; `deps.rs`/`version_range.rs` untouched.
+
 ### Chief 1441 cycle 2026-12-27: Browser per-frame/per-keystroke quadratics and unbounded candidate scans
 
 - `anim_clock`: a tick no longer scans retained animations
@@ -287,6 +445,7 @@ plus the existing suite.
   `anim_clock` still scans (removal shifts indices),
   `strip` select-range position lookups, and the
   engine/js hot paths were out of this bundle's scope.
+
 ### Chief 1341 cycle 2026-12-27: Explorer grouping/filter residuals -- sigma neighbours probed once and cached, grouped-grid hit fast paths
 
 - Residuals from the 1241 pass, all in
@@ -659,6 +818,7 @@ plus the existing suite.
   sort as before. Ordering, unvisited-URL, and
   invalid-URL answers are unchanged, pinned by a
   10,000-visit monotonic case and an out-of-order case.
+
 ### Chief 1211 cycle 2026-12-27: Mail phrase search linear in matching docs
 
 - Mail search-index phrase clauses no longer rescan every
@@ -693,6 +853,7 @@ plus the existing suite.
   sorting instead of fully sorting every hit/prefix
   match (total-order comparators, so the selected set
   and order are exactly the sorted prefix).
+
 ### Chief 1211 cycle 2026-12-27: Search tokenises and folds once per query
 
 - Residual from the providers/explain folding audit:
@@ -718,6 +879,7 @@ plus the existing suite.
   precedence are unchanged, pinned by exact-score,
   phrase/negation, engine-vs-`score_item` equivalence,
   and a 20,000-candidate multi-token test.
+
 ### Chief 1211 cycle 2026-12-27: Store catalog/deps/addons/facets scans indexed
 
 - Residuals from the Store update-check indexing:
@@ -822,6 +984,7 @@ plus the existing suite.
   unchanged, pinned by window-edge and top-N tie tests
   plus delete/cap referrer chains with serialize
   round-trips.
+
 ### Chief 1141 cycle 2026-12-27: Search exclusion labels share ancestors; providers/explain fold once
 - `PreparedExclusionLabel::child` no longer clones the
   ancestor component `Vec` for every entry: a child is
@@ -850,6 +1013,7 @@ plus the existing suite.
   sensitive-shape semantics are unchanged, pinned by
   equivalence tests against the previous spellings
   including sigma/ß/İ cases.
+
 ### Chief 1141 cycle 2026-12-27: Explorer filter folds pattern once
 
 - `EntryFilter::apply` lowercased (and allocated) both the
@@ -865,6 +1029,7 @@ plus the existing suite.
   per-character wildcard folding, pinned by equivalence
   tests against the old expressions and a 100,000-entry
   listing test.
+
 ### Chief 1141 cycle 2026-12-27: Store update check linearithmic
 - `check_updates` no longer rescans caller-sized inputs
   quadratically: the `seen` Vec was linearly probed (with
@@ -882,6 +1047,7 @@ plus the existing suite.
   pinned by equivalence tests against the naive
   reference algorithm and a 20,000-row / 5,000-entry
   scale test.
+
 ### Chief 1111 cycle 2026-12-27: Browser history/downloads indexes
 
 - Residual from the bookmark indexing work (#2021/#2033):
@@ -903,6 +1069,7 @@ plus the existing suite.
   counts, eviction/prune choices, and persistence format
   are unchanged, pinned by churn/equivalence tests
   against a naive model and serialize round-trips.
+
 ### Chief 1111 cycle 2026-12-27: Search query path folds without per-entry allocation
 - Manifest query no longer lowercases (and allocates)
   every entry's relative path: ASCII paths match
@@ -920,6 +1087,7 @@ plus the existing suite.
   equivalence tests against the whole-path
   `to_lowercase()` reference and joined-label
   exclusion matching across the stack/heap boundary.
+
 ### Chief 1111 cycle 2026-12-27: Store bundle quote owned-list linearithmic
 - `Bundle::quote` no longer rescans the whole caller-sized
   `owned` list (agent/CLI csv, previously uncapped) for
@@ -930,6 +1098,7 @@ plus the existing suite.
   error precedence (earliest invalid-or-duplicated index
   decides, validation winning a tie), pinned by precedence
   tests and a 50,000-entry owned-list test.
+
 ### Chief 1111 cycle 2026-12-27: Backup catalog-consistency scan accounting
 - Residual from the bounded snapshot/partial scans
   (#2018/#2032): `catalog_consistency` walked
@@ -982,6 +1151,7 @@ plus the existing suite.
   literal suffixed names are taken as-is), pinned by
   equivalence tests against the one-shot probing path and
   a 50,000 same-name allocation test.
+
 ### Chief 1041 cycle 2026-12-27: Backup partial-snapshot scan bound
 
 - `list_partial_snapshots` (and the partial report/discard
@@ -1021,6 +1191,7 @@ plus the existing suite.
   semantics are unchanged, pinned by a model-based churn
   test, at-cap order/export tests, and duplicate-key
   fallback tests.
+
 ### Chief 1011 cycle 2026-12-27: Search exclusion patterns fold once
 
 - Index scan, manifest diff, query, signature polling,
@@ -1035,6 +1206,7 @@ plus the existing suite.
   over-long-pattern collapse, first-match order),
   pinned by equivalence tests against the one-shot
   `exclusion_for` path.
+
 ### Chief 1011 cycle 2026-12-27: Browser bookmark lookups indexed
 
 - `Bookmarks` now keeps URL/id hash indexes in sync with its
@@ -1044,6 +1216,7 @@ plus the existing suite.
   (quadratic at the 10k bookmark cap). Dedup-in-place,
   ordering, first-match, cap, and refusal semantics are
   unchanged and pinned by new tests, including at the cap.
+
 ### Chief 1011 cycle 2026-12-27: Backup snapshot listing scan bound
 
 - `list_snapshots` now examines at most
@@ -1076,6 +1249,7 @@ plus the existing suite.
   `list_snapshots` likewise retains at most
   `MAX_LISTED_SNAPSHOTS` directory names while scanning
   instead of collecting every entry before truncating.
+
 ### Chief 0941 cycle 2026-12-27: Calendar planner quadratic lookups + mail multibyte truncation
 
 - The availability, conflict-planner, and transition-planner
@@ -1170,6 +1344,7 @@ plus the existing suite.
   every C0/DEL control in eleven positions, and
   oversized/deep-nesting bounds (64Ki-char scan,
   32-label group cap).
+
 ### Chief 2111 cycle 2026-12-26: BMP parser truncation/mutation tests
 
 - Standalone BMP/DIB decoding in `crates/core`
@@ -1184,6 +1359,7 @@ plus the existing suite.
   now refused by name ("DIB bitfield mask is not
   contiguous"), and the channel scaler uses u64 math so
   it cannot wrap. (#10, #1039)
+
 ### Docs audit 2026-12-26 (chief)
 
 - Refreshed the agent-ready seed pool in
@@ -2031,6 +2207,7 @@ plus the existing suite.
   (theme, accent). Bounded `CRABBY_SHELL_RENDER_SIZE` QA.
   Headless screenshot proof only; real Windows/macOS retest
   owed.
+
 ### Settings UI overhaul 2026-12-26: unified Crabby design
 
 - Floating navy command pill (small crab mark, coral theme
@@ -2130,6 +2307,7 @@ plus the existing suite.
   cached per theme; active pill is AA for any accent.
   Geometry/hit-testing unchanged. Headless screenshot proof
   only; real Windows/macOS retest owed.
+
 ### Chief cycle 2026-12-26 01:41 EST: recurrence floor, pill/hit-test, Office hardening
 
 - Calendar: occurrences_between now threads a range floor into
@@ -2241,6 +2419,7 @@ plus the existing suite.
   and error text for oversized criterion values with a
   streaming fingerprint instead of copying, sorting,
   retaining, and echoing hostile megabyte strings.
+
 ### Browser flagship pass 2026-12-25
 
 - Browser: Boa 0.22.0 pure-Rust ECMAScript engine integrated
@@ -2580,6 +2759,7 @@ plus the existing suite.
   `contents: read`; only the "Attach to release" steps
   escalate to `contents: write` (least-privilege pin in
   test-packaging.py; reason in the workflow header).
+
 ### Chief cycle 2026-12-25 13:41 EST: correctness fixes
 
 - Core: a `..` after a missing path component
@@ -2622,6 +2802,7 @@ plus the existing suite.
   a hand-edited state file holding that contradiction
   are all refused instead of claiming always-on
   protection with nothing to keep up.
+
 ### Chief cycle 2026-12-25 13:11 EST: correctness fixes
 
 - Core: Windows-normalized parent and UNC paths in a
@@ -2757,6 +2938,7 @@ plus the existing suite.
   restores the default sliders, and the row plus the
   Explorer `appearance.density` mirror render the effective
   preset from the sliders.
+
 ### Preview: WAV/RIFF header truncation + mutation tests (#1039)
 
 - Cover the RIFF/WAVE chunk walker in `preview::wav_metadata`: every
@@ -3040,6 +3222,7 @@ plus the existing suite.
   ancestor matching, anchoring, wildcards, character classes,
   dotfiles, Unicode, and malformed patterns
   ([#917](https://github.com/crabbyfiles/crabbyfiles/issues/917)).
+
 ### Paint: flood-fill geometry verification (2026-12-23)
 
 - Add deterministic canvas tests for enclosed regions, boundary-colour
@@ -3070,6 +3253,7 @@ plus the existing suite.
   anonymous/no-expiry warnings; bus catalog wiring owed).
   Honest limits: protocol layer only, no GUI surface, no
   BURL submission use, no real-server proof yet.
+
 ### Office: Math & Trig completion — SUBTOTAL/AGGREGATE/MUNIT + 16 scalar names (2026-12-23)
 
 - AI-assisted, Roshan-directed (chief lane 4). The last
@@ -3090,6 +3274,7 @@ plus the existing suite.
   refs cannot exclude hidden/nested cells (values-only
   snapshots), Excel/LibreOffice recalculation unverified,
   no GUI function-picker entry.
+
 ### Notes: narrow-window responsive editor header (2026-12-23)
 - **Editor toolbar/chips no longer crowd or overlap below
   ~1152px** (AI-assisted, Roshan-directed; chief lane 5).
@@ -3109,6 +3294,7 @@ plus the existing suite.
   720x480/1024x768/1152x800/1280x820 plus headless
   Light/Dark/Glass renders at 1024x768 inspected; real-host
   resize-drag proof still owed (TESTING_BACKLOG).
+
 ### Files: ID3v2.2 + unsynchronisation/extended-header/footer (2026-12-23)
 - **ID3v2.2, unsynchronised, extended-header, and footer
   tags are readable/writable in Properties** (AI-assisted,
@@ -3124,6 +3310,7 @@ plus the existing suite.
   v2.3 equivalent (CRM) refuse rewrites by name; synthetic
   fixtures + seeded mutations only, no real-world corpus
   or Windows/Finder proof yet.
+
 ### Browser: extension notifications backing model (2026-12-23)
 
 - **`chrome.notifications` now has a backing model**
@@ -3141,6 +3328,7 @@ plus the existing suite.
   only; OS notification-center rendering and shell
   click/button/close feeds remain owed, and no extension
   code executes.
+
 ### Mail: Gmail X-GM-EXT-1, WITHIN, and IMAP ID (2026-12-23)
 
 - **Gmail labels/IDs/raw search, RFC 5032 age keys, and
@@ -3156,6 +3344,7 @@ plus the existing suite.
   as folders, no label surface yet, ID not sent
   automatically on connect); mock-server tests only, no
   real-Gmail proof yet.
+
 ### Browser: chrome.webNavigation backing model (2026-12-23)
 
 - **`chrome.webNavigation` now has a backing model**
@@ -3181,6 +3370,7 @@ plus the existing suite.
   generated document IDs are `doc-<n>` not UUIDs,
   credential-bearing and `javascript:`/`data:` navigation
   URLs refuse by name, and no extension code executes.
+
 ### Mail: IMAP MULTISEARCH multimailbox search (2026-12-23)
 - **RFC 7377 `ESEARCH IN (...)` at the protocol layer**
   (AI-assisted, Roshan-directed; chief lane 3): search many
@@ -3199,6 +3389,7 @@ plus the existing suite.
   protocol layer only (sync/GUI still search the selected
   folder; no cross-folder search surface yet) and no
   real-server proof yet; mock-server + unit tests offline.
+
 ### Browser: chrome.downloads extension API (2026-12-23)
 
 - **Full `chrome.downloads` family** (AI-assisted,
@@ -3246,6 +3437,7 @@ plus the existing suite.
   CELL filename/INFO directory empty and origin $A:$A$1
   (no saved-path/startup/scroll state in the model),
   Excel/LibreOffice recalculation unverified.
+
 ### Files: Ogg Vorbis / Opus comment editing (2026-12-23)
 - **Ogg Vorbis and Opus tags are writable in Properties**
   (AI-assisted, Roshan-directed; chief lane 1). Core
@@ -3262,6 +3454,7 @@ plus the existing suite.
   multiplexed/chained/sequence-gap/bad-CRC/truncated streams
   refuse rewrites (reads stay lenient); synthetic fixtures
   only, no encoder corpus or Windows/Finder proof yet.
+
 ### Search: canonical default saved-searches + clipboard stores (2026-12-23)
 
 - **Saved searches and clipboard now work on a plain launch**
@@ -3321,6 +3514,7 @@ plus the existing suite.
   before writing, corrupt EXIF still allows Comment-via-COM;
   synthetic fixtures only, no camera corpus or
   Windows/Finder proof yet.
+
 ### Browser: extension bookmarks backing model (2026-12-22)
 - **`chrome.bookmarks` now has a backing model**
   (AI-assisted, Roshan-directed; chief lane 2), closing
@@ -3345,6 +3539,7 @@ plus the existing suite.
   sync transport, `javascript:` bookmarklets refuse
   (library click-to-run rule), and no extension code
   executes yet.
+
 ### Mail: IMAP PARTIAL paged search/fetch + FUZZY relevancy search (2026-12-22)
 - **RFC 9394 PARTIAL and RFC 6203 FUZZY protocol surface**
   (AI-assisted, Roshan-directed; chief lane 3), closing
@@ -3369,6 +3564,7 @@ plus the existing suite.
   plain `UID SEARCH` + local sort/thread, fuzzy matching
   is server-defined and never approximated locally, no
   real-server proof; mock-server tests only.
+
 ### Office/Sheets: probability-distribution family (2026-12-22)
 - **The entire Excel distribution family is now evaluated**
   (AI-assisted, Roshan-directed; chief lane 4, 23:11 EST
@@ -3396,6 +3592,7 @@ plus the existing suite.
   Honest limits: `HYPGEOM.DIST` cumulative refuses past
   a bounded term count, Excel/LibreOffice recalculation
   unverified, no GUI function-picker entry.
+
 ### Notifications: sound engine plays the recorded decision (2026-12-22)
 - **Notification sound is real** (AI-assisted, Roshan-directed;
   chief lane 5), closing the documented "no sound engine yet"
@@ -3424,6 +3621,7 @@ plus the existing suite.
   to the player undecoded, no volume/device selection yet,
   and real Windows/macOS/PipeWire-desktop playback proof is
   still owed (docs/TESTING_BACKLOG.md).
+
 ### Files: Trash byte-exact non-UTF-8 names + local DeletionDate (2026-12-23)
 - **Trash no longer mangles non-UTF-8 names, and
   `DeletionDate` is local time** (AI-assisted,
@@ -3445,6 +3643,7 @@ plus the existing suite.
   stay lossy and its timezone bias is current-rules only;
   GNOME/KDE and real-zone/DST proof still owed
   (TESTING_BACKLOG); VM tests only.
+
 ### Browser: chrome.history backing model (2026-12-23)
 - **`chrome.history` now has a backing model**
   the documented history-namespace gap in
@@ -3466,6 +3665,7 @@ plus the existing suite.
   navigation recording into the store, shell
   seeding/persistence adoption, executing extension code,
   and real-Windows Browser TLS proof remain owed.
+
 ### Mail: SMTP submission options end to end (2026-12-23)
 - **Compose/outbox half of DSN + REQUIRETLS + FUTURERELEASE
   + DELIVERBY + MT-PRIORITY** (AI-assisted, Roshan-directed;
@@ -3488,6 +3688,7 @@ plus the existing suite.
   chip screenshots (Light/Dark/Glass) owed,
   ENVID/HOLDUNTIL/DELIVERBY-trace have no dedicated GUI
   field (they persist and send when set on the draft).
+
 ### Backup: job hook execution (2026-12-23)
 - **Leap-40 hooks now execute** (AI-assisted,
   Roshan-directed; chief lane 4): recorded pre/post/
@@ -3504,6 +3705,7 @@ plus the existing suite.
   failure). Honest limits: the daemon does not yet run
   hooks automatically around a backup, no GUI run
   surface, Windows/macOS execution proof owed.
+
 ### Search: saved searches end to end (2026-12-23)
 - **Saved searches are reachable from the product**
   (AI-assisted, Roshan-directed; chief lane 5), closing the
@@ -3536,6 +3738,7 @@ plus the existing suite.
   stamp-checking not a watcher, no lock file against
   concurrent writers, suite agent bus does not expose the
   verbs yet, VM/unit + headless-render proof only.
+
 ### Files: folder custom icons decoded and rendered (2026-12-23)
 - **desktop.ini / .directory icons now render** (AI-assisted,
   Roshan-directed; chief lane 1), closing the documented
@@ -3557,6 +3760,7 @@ plus the existing suite.
   extracted/resolved, absolute-path icons deliberately stay
   badge-only, VM tests only, no real-Windows/Dolphin proof
   yet (TESTING_BACKLOG).
+
 ### Office: Bessel + bitwise engineering functions (2026-12-23)
 - **Engineering category completed** (AI-assisted,
   Roshan-directed; chief lane 4): `BESSELI`/`BESSELJ`/
@@ -3576,6 +3780,7 @@ plus the existing suite.
   back on import. Honest limits: Excel/LibreOffice
   recalculation of edge semantics unverified (testing
   backlog); no GUI function-picker entry.
+
 ### Browser: chrome.tabs + chrome.windows + chrome.tabGroups backing model (2026-12-23)
 - **Full tabs/windows extension API family** (AI-assisted,
   Roshan-directed; chief lane 2), previously catalogued
@@ -3601,6 +3806,7 @@ plus the existing suite.
   pixels, `detectLanguage`, MV2 script/CSS injection, and
   executing extension code remain owed; real-Windows
   Browser proof still owed.
+
 ### Mail: IMAP4rev2 session, atomic REPLACE draft save, message limits (2026-12-23)
 - **RFC 9051 IMAP4rev2 + RFC 8508 REPLACE + RFC 9738
   MESSAGELIMIT/SAVELIMIT** (AI-assisted, Roshan-directed;
@@ -3626,10 +3832,12 @@ plus the existing suite.
   verb `mail.plan_imap_session` (stateless, sensitive).
   Honest limits: mock-server tests only, no real-server
   proof yet; real-Windows Mail launch retest still owed.
+
 ### Files: natural file-name sorting verification (#918)
 - Added a deterministic 88-name corpus for path completion that checks
   exact order, comparator laws, and repeatability with digit runs up to
   4,097 digits. Added coverage for the Files listing's raw-name tie-break.
+
 ### Browser: omnibox URL and search classification
 - Add a 97-case offline address-bar corpus for web and file URLs,
   internal pages, data pages, searches, and invalid input (#911).
@@ -3637,6 +3845,7 @@ plus the existing suite.
   embedded URL markers in their surrounding query or phrase, and
   handle malformed authorities, ports, and incomplete schemes
   consistently.
+
 ### Calculator: verify unit conversions (2026-12-23)
 - Added definition and round-trip checks for all 37 conversion categories
   (#920). Corrected the pressure factors for psi and conventional inHg and
@@ -3645,6 +3854,7 @@ plus the existing suite.
   directly, and small Kelvin and Rankine values retain their precision.
   Conversions between fuel-economy units now avoid an intermediate
   reciprocal that could overflow.
+
 ### Docs: offline Markdown link and anchor checker (2026-12-23)
 - Add a standard-library Python checker for broken local documentation links
   and heading anchors (including duplicate slugs), plus deterministic
@@ -3654,6 +3864,7 @@ plus the existing suite.
   continue checking inline links inside footnote text. Regression covers
   plain text, valid and broken inline links, and ordinary references.
   Follow-up to #950 via @mitaliudani; ChatGPT/Codex (AI:R/W/X).
+
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —
@@ -3676,6 +3887,7 @@ plus the existing suite.
   layer only — sync/GUI still IDLE+poll, no
   NOTIFY-driven resync or GUI surface yet, no
   real-server proof; mock-stream tests only.
+
 ### Notifications: per-app sound settings + recorded sound decision (2026-12-22)
 - **Apps can be silenced individually, and every post records
   whether it was allowed to make sound** (AI-assisted,
@@ -3695,6 +3907,7 @@ plus the existing suite.
   merge conflicts resolve to sound off. Honest limit: there
   is still no sound engine, nothing is played, and the D-Bus
   `sound` capability is not advertised.
+
 ### Browser: extension context-menu + command model (2026-12-22)
 - **`chrome.contextMenus` / `chrome.commands` now have a
   backing model** (AI-assisted, Roshan-directed; chief
@@ -3723,6 +3936,7 @@ plus the existing suite.
   model only -- no native menu drawn, no key listener
   installed, no extension code executes; real-Windows
   Browser/TLS proof remains owed.
+
 ### Search: Settings catalog parity — all 59 core pages (2026-12-22)
 - **Crabby Search now finds every Shell Settings page**
   (AI-assisted, Roshan-directed; chief lane 5). The settings
@@ -3744,6 +3958,7 @@ plus the existing suite.
   crate owns it (count/bundle/backend census test-pinned);
   stored/sibling/locked pages are labelled as such, never
   upgraded.
+
 ### Files: checksum create excludes sibling manifests (2026-12-22)
 - **Creating a checksum manifest no longer hashes sibling
   manifests** (AI-assisted, Roshan-directed; chief lane 1):
@@ -3759,6 +3974,7 @@ plus the existing suite.
   Explorer counts them in the existing skipped status; agent
   `files.checksum_create` reports them under
   `skipped_by_tag` as `checksum-manifest`. VM tests only.
+
 ### Browser: extension cookies backing model (2026-12-22)
 - **`chrome.cookies` now dispatches into a real backing
   model** (AI-assisted, Roshan-directed; chief lane 2),
@@ -3786,6 +4002,7 @@ plus the existing suite.
   onChanged firing, executing extension code, and
   real-Windows Browser/TLS proof remain owed and are not
   claimed.
+
 ### Mail: Sieve extensions family (2026-12-22)
 - **Sieve `index`/relational/variables/subaddress/duplicate/
   editheader/ihave/mailbox/special-use/mime/foreverypart/
@@ -3805,6 +4022,7 @@ plus the existing suite.
   never guessed. Honest limits: local preview only, no real
   ManageSieve server proof, server storage/execution and GUI
   surface unchanged.
+
 ### Backup: partial-snapshot + catalog-consistency surfaces (2026-12-22)
 - **Interrupted backups are now visible and discardable from
   real surfaces** (AI-assisted, Roshan-directed; chief lane
@@ -3823,6 +4041,7 @@ plus the existing suite.
   unsound catalog / refused discards. Honest limits: GUI
   dialog and bus registration still owed; no real
   Windows/macOS proof.
+
 ### Task Manager: Windows registry Run/RunOnce + StartupApproved (2026-12-22)
 - **The Startup tab now reads the Windows registry Run and
   RunOnce keys** (AI-assisted, Roshan-directed; chief lane 5),
@@ -3866,6 +4085,7 @@ plus the existing suite.
   list again). Honest limits: VM tests only, no
   real-removable-volume proof; pre-existing `~/.crabby-trash`
   items are not migrated.
+
 ### Files: name audit flags non-UTF-8 names (2026-12-22)
 - **The filename portability audit now flags names that are
   not valid UTF-8** (AI-assisted, Roshan-directed; chief lane
@@ -3887,6 +4107,7 @@ plus the existing suite.
   only, Windows unpaired-surrogate names use a documented
   lossy fallback, folder-compare still skips non-UTF-8 names
   as partial scans.
+
 ### Browser: extension API dispatch core (2026-12-22)
 - **The `chrome.*`/`browser.*` API surface now has a
   dispatch core** (AI-assisted, Roshan-directed; chief
@@ -3931,6 +4152,7 @@ plus the existing suite.
   need backing models, `i18n.getMessage` needs the locale
   catalog loaded, and real-Windows Browser proof (incl.
   TLS ROOT-store retest) remains owed by Roshan.
+
 ### Browser: extension action/popup/options/side-panel UI model (2026-12-22)
 - **Extensions now have a toolbar-UI state model**
   (AI-assisted, Roshan-directed; chief lane 2), closing the
@@ -3961,6 +4183,7 @@ plus the existing suite.
   badge background are labeled subset choices, and manifest
   `default_icon` sizes remain lost in the manifest model.
   Real-Windows Browser/TLS proof remains owed by Roshan.
+
 ### Mail: Sieve date extension (2026-12-22)
 - **RFC 5260 `date`/`currentdate` Sieve tests** (AI-assisted,
   Roshan-directed; chief lane 3), closing the recognised-but-
@@ -3979,6 +4202,7 @@ plus the existing suite.
   no real ManageSieve server proof, no local-timezone
   database, non-`Date` date headers unmodelled in preview,
   Mail real-Windows launch retest still owed.
+
 ### Mail: IMAP shared folders — NAMESPACE, ACL, METADATA (2026-12-22)
 - **Shared-folder protocol surface landed** (AI-assisted,
   Roshan-directed; chief lane 3), closing the zero-code gap
@@ -4002,6 +4226,7 @@ plus the existing suite.
   through the existing LIST path, SETMETADATA values must
   be quoted-string-safe text, and real Cyrus/Dovecot proof
   is owed (see `docs/TESTING_BACKLOG.md`).
+
 ### Office: Sheets odd-coupon bonds + AMORDEGRC (2026-12-22)
 - **ODDFPRICE/ODDFYIELD/ODDLPRICE/ODDLYIELD and AMORDEGRC
   are real evaluated functions** (AI-assisted,
@@ -4024,6 +4249,7 @@ plus the existing suite.
   month-end corners and AMORDEGRC salvage interaction in
   the final periods unverified (testing backlog); no GUI
   function-picker entry.
+
 ### Office: Sheets securities/bond financial family (2026-12-22)
 - **DAYS360/YEARFRAC, COUP*, ACCRINT, PRICE/YIELD/DURATION,
   DISC/TBILL* and AMORLINC are real evaluated functions**
@@ -4042,6 +4268,7 @@ plus the existing suite.
   Honest limits: odd-coupon ODDF*/ODDL* and AMORDEGRC still
   absent; Excel/LibreOffice recalculation of edge semantics
   unverified (testing backlog); no GUI function-picker entry.
+
 ### Notes: reminders fire while closed (2026-12-22)
 - **Headless reminder daemon** (AI-assisted, Roshan-directed;
   chief lane 5), closing the documented "reminders do not
@@ -4066,6 +4293,7 @@ plus the existing suite.
   Crabby Notifications center (not an OS-native toast),
   reminder times remain UTC, no GUI daemon surface, VM tests
   only.
+
 ### Notifications: headless digest daemon (2026-12-22)
 - **Digest summaries now deliver while the GUI is closed**
   (AI-assisted, Roshan-directed; chief lane 5), closing the
@@ -4083,6 +4311,7 @@ plus the existing suite.
   Honest limits: nothing installs/supervises the daemon,
   delivery is into the Crabby store not an OS toast, no
   real-session proof yet.
+
 ### Files: folder compare/sync non-UTF-8 names (2026-12-22)
 - **Compare/sync now handles non-UTF-8 names byte-exactly**
   (AI-assisted, Roshan-directed; chief lane 1), closing the
@@ -4129,6 +4358,7 @@ plus the existing suite.
   Honest limits: flow/decision model only -- no GUI prompt
   or management page is drawn, cleanup steps are named for
   the shell to execute, and no extension code runs.
+
 ### Mail: IMAP ESEARCH/ESORT/SEARCHRES/SORT/THREAD (2026-12-22)
 - **Server-side search aggregates, sorting, threading, and
   saved results** (AI-assisted, Roshan-directed; chief lane 3):
@@ -4147,6 +4377,7 @@ plus the existing suite.
   still use plain `UID SEARCH` and local sort/thread, no
   PARTIAL (RFC 9394) / FUZZY (RFC 6203), no real-server
   proof yet.
+
 ### Backup: recovery-kit split shares (2026-12-22)
 - **Threshold split-share generation is real** (AI-assisted,
   Roshan-directed; chief lane 4), closing the Leap-34
@@ -4183,6 +4414,7 @@ plus the existing suite.
   runs and nothing is silently scheduled. Honest limits:
   GUI/agent-bus surfaces remain open, offline VM tests
   only, no real Windows/macOS proof.
+
 ### Notes: graphical reminder date picker (2026-12-22)
 - **The Remind panel now has a calendar** (AI-assisted,
   Roshan-directed; chief lane 5), closing the documented
@@ -4202,6 +4434,7 @@ plus the existing suite.
   English month/weekday chrome like the existing custom-time
   row, no daemon claim (reminders still do not fire while
   Notes is closed), VM/headless proof only.
+
 ### Browser: Reporting API client model (2026-12-22)
 - **CSP/COOP/COEP/NEL reporting now has a client core**
   (AI-assisted, Roshan-directed; chief lane 2), closing the
@@ -4225,6 +4458,7 @@ plus the existing suite.
   limits: the model decides and plans -- nothing is
   transmitted yet, and enqueueing at engine violation
   sites plus fetch-layer delivery remain owed.
+
 ### Mail: IMAP BINARY/CATENATE/MULTIAPPEND/APPENDLIMIT/UNSELECT/SAVEDATE/PREVIEW/OBJECTID/STATUS=SIZE (2026-12-22)
 - **The IMAP message-access/append extension family landed**
   (AI-assisted, Roshan-directed; chief lane 3) as
@@ -4244,6 +4478,7 @@ plus the existing suite.
   layer only (sync/GUI still use `BODY.PEEK` re-fetch and
   single APPEND), no URLAUTH minting, no real-server proof
   yet.
+
 ### Backup: retention pinning enforced (2026-12-22)
 - **Pinned snapshots are never pruned** (AI-assisted,
   Roshan-directed; chief lane 4 NEXT-2), closing the
@@ -4263,6 +4498,7 @@ plus the existing suite.
   retention policy (no new deletion path), recorded
   points naming no real snapshot pin nothing, no GUI
   pin/unpin surface, offline VM tests only.
+
 ### Task Manager: macOS LaunchDaemons in Startup tab (2026-12-22)
 - **LaunchDaemons are now listed beside LaunchAgents**
   (AI-assisted, Roshan-directed; chief lane 5), closing the
@@ -4277,9 +4513,11 @@ plus the existing suite.
   with the administrator/boot-time reason (files never
   edited). Login Items still honestly not shown; real-Mac
   proof owed in `docs/TESTING_BACKLOG.md`.
+
 ### Files: German translation review
 - Improve German wording, grammar, and terminology across the file manager
   and its dialogs (#856).
+
 ### Files: PDF Album/Track/Composer via XMP Dynamic Media (2026-12-22)
 - **PDF Properties now reads/edits/strips Album, Track, and
   Composer** (AI-assisted, Roshan-directed; chief lane 1),
@@ -4337,6 +4575,7 @@ plus the existing suite.
   `files.compare_folders` count surface it. Honest limits: VM
   tests only, no real APFS/NTFS proof; neither key is the real
   NTFS upcase / APFS fold table.
+
 ### Browser: multi-variant Vary cache + Age synthesis (2026-12-22)
 - **The HTTP cache now stores several variants per URI**
   (AI-assisted, Roshan-directed; chief lane 2), closing the
@@ -4371,6 +4610,7 @@ plus the existing suite.
   still synchronous, and real-Windows proof of the network
   path (incl. the TLS root-store fix) remains owed -- not
   claimed.
+
 ### Mail: POP3 account kind, setup GUI, seen-uidl persistence (2026-12-22)
 - **POP3/SMTP is now a selectable account type** (AI-assisted,
   Roshan-directed; chief lane 3), completing the POP3 client
@@ -4388,6 +4628,7 @@ plus the existing suite.
   drains SMTP (no server Sent/Drafts for POP3; sent mail
   stays local). Honest limits: mock-stream tests offline;
   real-server proof and setup-dialog screenshots owed.
+
 ### Office: GROUPBY / PIVOTBY / PERCENTOF evaluated functions (2026-12-22)
 - **Sheets grouping formulas now evaluate and spill**
   (AI-assisted, Roshan-directed; chief lane 4). `GROUPBY`
@@ -4412,6 +4653,7 @@ plus the existing suite.
   Excel/LibreOffice recalculation of the spellings and
   multi-aggregation header layout is unverified (testing
   backlog); no GUI function-picker entry.
+
 ### Notifications: digest delivery, per-app opt-out, agent/CLI verbs (2026-12-22)
 - **The silenced-notification digest now reaches the user**
   (AI-assisted, Roshan-directed; chief lane 5), closing the
@@ -4444,6 +4686,7 @@ plus the existing suite.
   explicit flush), suite agent-bus wiring of the new facade
   verbs still owed, shell scheduled-digest planner not
   unified, VM/unit proof only.
+
 ### Files: per-volume Trash browser (2026-12-22)
 - **Trash browser now lists every volume's trash, not just
   home** (AI-assisted, Roshan-directed; chief lane 1),
@@ -4465,6 +4708,7 @@ plus the existing suite.
   delete paths still target home/fallback trash, Windows/
   macOS keep the OS bin, no real removable-volume proof yet
   (VM seeded/hostile tests only).
+
 ### Browser: compiled declarativeNetRequest rule index (2026-12-22)
 - **DNR evaluation no longer scans every rule**
   (AI-assisted, Roshan-directed; chief lane 2), closing the
@@ -4494,6 +4738,7 @@ plus the existing suite.
   with no discriminating positive constraint remain
   always-checked by design; VM tests only, real-Windows
   Browser proof still owed (not claimed).
+
 ### Mail+Calendar: SHA-512-256 Digest authentication (2026-12-22)
 - **RFC 7616 `SHA-512-256` and `SHA-512-256-sess` Digest**
   (AI-assisted, Roshan-directed; chief lane 3), closing the
@@ -4516,6 +4761,7 @@ plus the existing suite.
   no real-server Digest proof yet (RFC 7616 section 3.9
   shapes + independently computed vectors + mock-stream
   tests only).
+
 ### Office: Sheets LET/LAMBDA family (2026-12-22)
 - **Sheets gains `LET`/`LAMBDA`/`MAP`/`REDUCE`/`SCAN`/
   `BYROW`/`BYCOL`/`MAKEARRAY`/`ISOMITTED` as real evaluated
@@ -4549,6 +4795,7 @@ plus the existing suite.
   recalculation of the spellings and edge semantics is
   unverified (testing backlog); no GUI function-picker
   entry, no real-hardware proof.
+
 ### Notes: window size + list scroll persistence (2026-12-22)
 - **Notes reopens at the size and list position it closed
   with** (AI-assisted, Roshan-directed; chief lane 5), closing
@@ -4570,6 +4817,7 @@ plus the existing suite.
   explicit/restored size. Honest limit: window *position* is
   still not persisted -- the platform `WindowConfig` has no
   position API (backlogged); demo mode still saves nothing.
+
 ### Browser: per-extension storage isolation (2026-12-22)
 - **Extensions get isolated `chrome.storage` areas**
   (AI-assisted, Roshan-directed; chief lane 2). New
@@ -4601,6 +4849,7 @@ plus the existing suite.
   transport), item size counts UTF-8 bytes where Chrome
   counts UTF-16 code units (conservative for non-ASCII),
   and the sync write-rate budget resets on restart.
+
 ### Backup: encrypted-export (.crabenc) CLI + agent inspect (2026-12-22)
 - **The v2 envelope format is reachable by users**
   (AI-assisted, Roshan-directed; chief lane 4, Leap-49). It was
@@ -4622,6 +4871,7 @@ plus the existing suite.
   bus registration owed, metadata readable without a
   credential (authenticated on open), PBKDF2 not memory-hard,
   no real Windows/macOS proof yet.
+
 ### Search: overlay query-understanding chips (2026-12-22)
 - **The explain/query-recovery layers now render in the
   overlay** (AI-assisted, Roshan-directed; chief lane 5),
@@ -4644,6 +4894,7 @@ plus the existing suite.
   bounds when capped, chip cache refreshes on query/filter/
   count change, and real-host keyboard/mouse proof is owed
   (TESTING_BACKLOG).
+
 ### Browser: extension update-check model (2026-12-22)
 - **Extensions with an `update_url` now have an update-check
   model** (AI-assisted, Roshan-directed; chief lane 2). New
@@ -4679,6 +4930,7 @@ plus the existing suite.
   constants are labeled subset choices, not Chrome-exact.
   Real-Windows Browser proof (including the TLS ROOT-store
   retest) remains owed and is not claimed.
+
 ### Disk Management: GUI chrome localisation en/fr/de/es (2026-12-22)
 - **The persisted `--locale` now drives the GUI** (AI-assisted,
   Roshan-directed; chief lane 5), closing the documented
@@ -4699,6 +4951,7 @@ plus the existing suite.
   locale and destructive actions stay disabled. CLI
   `--once`/`--json`, agent verbs and most library denial
   reasons stay English (documented in the crate README).
+
 ### Files: checksum create algorithm choice (2026-12-22)
 - **Creating a checksum manifest now offers every algorithm,
   not just SHA-256** (AI-assisted, Roshan-directed; chief
@@ -4720,6 +4973,7 @@ plus the existing suite.
   new catalog verb). Honest limits: VM tests only, no
   real-download/`b2sum`-producer corpus or live-UI proof yet,
   and sibling manifests are hashed like any other file.
+
 ### Mail: local Sieve vacation GUI + host trigger (2026-12-22)
 - **Non-JMAP accounts get a real vacation reply** (AI-assisted,
   Roshan-directed; chief lane 3), closing the GUI surface
@@ -4742,6 +4996,7 @@ plus the existing suite.
   failures named. Honest limits: no background daemon (the
   trigger runs when the app syncs), dialog screenshots
   Light/Dark/Glass and real-server vacation proof still owed.
+
 ### Store: live per-app storage measurement + safe clear-cache/logs executor (2026-12-22)
 - **Leap-34 storage is now measured live and clearable**
   (AI-assisted, Roshan-directed; chief lane 4), closing
@@ -4771,6 +5026,7 @@ plus the existing suite.
   Honest limits: only the canonical store-home roots
   are measured/cleared (apps writing elsewhere are not
   seen), and no real Windows/macOS proof yet.
+
 ### Files: folder customization GUI wiring (2026-12-22)
 - **Explorer now shows and edits `desktop.ini` / `.directory`
   folder customization** (AI-assisted, Roshan-directed; chief
@@ -4796,6 +5052,7 @@ plus the existing suite.
   Windows hidden/system attributes and the folder read-only
   bit are still not set on non-Windows hosts; no
   real-Windows/Dolphin proof yet (VM tests only).
+
 ### Browser: content-script injection planner (2026-12-22)
 - **Content scripts now have an injection planner**
   `crates/crabby-browser/src/content_script_injection.rs`
@@ -4819,6 +5076,7 @@ plus the existing suite.
   script executes until an extension runtime hosts it, and
   identical file injections from two entries of one
   extension dedup per document (labelled subset choice).
+
 ### Files: archive-as-folder search (2026-12-22)
 - **Ctrl+F searches the whole archive** while browsing it as a
   virtual folder (AI-assisted, Roshan-directed; chief lane 1),
@@ -4836,6 +5094,7 @@ plus the existing suite.
   headless scene. Honest limits: name/path search only (no
   content search inside entries), VM tests only, no
   Light/Dark/Glass or real-hardware proof yet.
+
 ### Browser: extension background-host lifecycle model (2026-12-22)
 - **Extension background contexts now have a hosting
   lifecycle** (AI-assisted, Roshan-directed; chief lane 2).
@@ -4868,6 +5127,7 @@ plus the existing suite.
   are labelled subset policy, not Chrome guarantees; no
   `chrome.*` API surface, options/popup/action UI, or
   real-Windows proof claimed.
+
 ### Mail: remaining single-byte charsets (2026-12-22)
 - **No registered single-byte MIME charset falls back to
   lossy UTF-8 any more** (AI-assisted, Roshan-directed;
@@ -4882,6 +5142,7 @@ plus the existing suite.
   (they differ at 0x80..=0xA0). Honest limits: decode-only,
   ISO-8859-8 visual order decoded as written, no
   real-provider mailbox proof yet.
+
 ### Shell/Quick Settings: SNI tray IconPixmap decoding (2026-12-22)
 - **Tray icons render their real pixmaps** (AI-assisted,
   "IconPixmap decoding is not done" gap. `IconPixmap`,
@@ -4902,6 +5163,7 @@ plus the existing suite.
   ToolTip pixmap not rendered, straight-alpha assumed,
   XEmbed out of scope, no live-bus/real-app proof yet (VM
   tests + demo renders).
+
 ### Mail: SMTP submission extensions (2026-12-22)
 - **REQUIRETLS, FUTURERELEASE, DELIVERBY and MT-PRIORITY**
   (AI-assisted, Roshan-directed; chief lane 3).
@@ -4916,6 +5178,7 @@ plus the existing suite.
   `SmtpReceipt`, mock-server tested. Honest limits:
   protocol-layer only (no compose UI/outbox persistence, as
   with DSN), no real-provider proof yet.
+
 ### Office: Sheets engineering base-conversion + CONVERT family (2026-12-22)
 - **Sheets gains `BIN2DEC`/`BIN2HEX`/`BIN2OCT`,
   `DEC2BIN`/`DEC2HEX`/`DEC2OCT`, `HEX2BIN`/`HEX2DEC`/
@@ -5004,6 +5267,7 @@ plus the existing suite.
   live fetch path (see `crates/crabby-browser/GAPS.md`). VM
   tests only; the Browser TLS ROOT-store fix still awaits
   Roshan's real-Windows retest.
+
 ### Mail: JIS X 0213 charsets (2026-12-22)
 - **JIS X 0213 mail decodes in all three of its forms**
   (AI-assisted, Roshan-directed; chief lane 3), closing the
@@ -5026,6 +5290,7 @@ plus the existing suite.
   than reinterpreted as JIS X 0212, no real-provider
   Japanese mailbox corpus proof yet, Mail real-Windows
   launch retest still owed.
+
 ### Office: Sheets COMPLEX/IM* complex-number family (2026-12-22)
 - **Excel's complex-number functions are real evaluated
   functions** (AI-assisted, Roshan-directed; chief lane 4),
@@ -5045,6 +5310,7 @@ plus the existing suite.
   at 15 significant digits, Excel/LibreOffice recalculation
   unverified (testing backlog), no GUI function-picker
   entry yet.
+
 ### Office: Sheets REGEXTEST/REGEXEXTRACT/REGEXREPLACE (2026-12-22)
 - **Excel's regex functions are real evaluated functions**
   (AI-assisted, Roshan-directed; chief lane 4), previously
@@ -5070,6 +5336,7 @@ plus the existing suite.
   groups parse as plain groups, possessive quantifiers as
   greedy; Excel/LibreOffice recalculation unverified (testing
   backlog); no GUI function-picker entry yet.
+
 ### Search: clipboard store refresh (2026-12-22)
 - **Clipboard results stay current without restarting the
   overlay** (AI-assisted, Roshan-directed; chief lane 5),
@@ -5104,6 +5371,7 @@ plus the existing suite.
   fixing #821, AI:W disclosed): M3U/PLS/XSPF Unicode round-trip
   corpus, 10,000-entry cap exact count, truncation sweep, and
   hostile/traversal policy tests; tests only, no source change.
+
 ### Files: PDF info-dictionary editing (2026-12-22)
 - **PDF Title/Author/Subject/Keywords/Year are editable in
   Properties** (AI-assisted, Roshan-directed; chief lane 1),
@@ -5159,6 +5427,7 @@ plus the existing suite.
   checks, or `_metadata/` verified-contents checking (see
   `crates/crabby-browser/GAPS.md`). VM tests only; the Browser
   TLS ROOT-store fix still awaits Roshan's real-Windows retest.
+
 ### Mail: ISO-2022-CN(-EXT) charset decoding (2026-12-22)
 - **Chinese ISO-2022 mail no longer renders as replacement
   soup** (AI-assisted, Roshan-directed; chief lane 3).
@@ -5215,6 +5484,7 @@ plus the existing suite.
   `.xlsx` `_xlfn.` and `.ods` `COM.MICROSOFT.*` spellings.
 - Honest limits: Excel/LibreOffice recalculation of the new
   spellings unverified; no GUI function-picker entry added.
+
 ### Notifications: DST-aware timezone clock (2026-12-22)
 - **Quiet hours and focus schedules now follow real DST
   transitions** (AI-assisted, Roshan-directed; chief lane 5).
@@ -5265,6 +5535,7 @@ plus the existing suite.
   page + total counts, clamped never wrapping).
 - Honest limits: window size/position and list scroll are not
   persisted; VM tests only, no real-hardware proof.
+
 ### Backup: cross-job catalog search (2026-12-22)
 - **Catalog search now spans jobs** (AI-assisted, Roshan-directed).
   Leap-47 refresh only counted one job's manifests and its `jobs`
@@ -5283,6 +5554,7 @@ plus the existing suite.
   agent facade verb `catalog_search_all`. Honest limits:
   manifests only (no file bytes read, nothing restored); bus
   registration and a GUI cross-job surface remain open.
+
 ### Mail: multi-byte charset decoding (2026-12-22)
 - **Japanese, Chinese, and Korean mail is readable.**
   `crates/crabby-mail/src/charset_mb.rs` (AI-assisted,
@@ -5300,6 +5572,7 @@ plus the existing suite.
   no ISO-2022-CN or JIS X 0213 ISO-2022 states, CP932
   user-defined gaiji decode to private-use scalars, and no
   real-provider CJK mailbox or real-Windows proof yet.
+
 ### Browser: HTTP cache directives depth (2026-12-22)
 - **RFC 5861 stale windows, request directives and fetch()
   cache modes are real** (AI-assisted, Roshan-directed):
@@ -5322,6 +5595,7 @@ plus the existing suite.
   tail (v1 entries still load). Honest limits: no async
   background revalidation, no multi-variant `Vary`, no `Age`
   synthesis on hits, no real-Windows proof (retest owed).
+
 ### Mail: multi-byte charset decoding (2026-12-22)
 - **Japanese, Chinese, and Korean mail is readable.**
   `crates/crabby-mail/src/charset_mb.rs` (AI-assisted,
@@ -5339,6 +5613,7 @@ plus the existing suite.
   no ISO-2022-CN or JIS X 0213 ISO-2022 states, CP932
   user-defined gaiji decode to private-use scalars, and no
   real-provider CJK mailbox or real-Windows proof yet.
+
 ### Backup: cross-job catalog search (2026-12-22)
 - **Catalog search now spans jobs** (AI-assisted, Roshan-directed).
   Leap-47 refresh only counted one job's manifests and its `jobs`
@@ -5357,6 +5632,7 @@ plus the existing suite.
   agent facade verb `catalog_search_all`. Honest limits:
   manifests only (no file bytes read, nothing restored); bus
   registration and a GUI cross-job surface remain open.
+
 ### Notes: persisted UI preferences + full Organize paging (2026-12-22)
 - **Sort order and panel state are no longer session-only**
   (AI-assisted, Roshan-directed; chief lane 5). Theme, sort,
@@ -5379,6 +5655,7 @@ plus the existing suite.
   page + total counts, clamped never wrapping).
 - Honest limits: window size/position and list scroll are not
   persisted; VM tests only, no real-hardware proof.
+
 ### Calculator: stats-overflow error names fields, bus code invalid_input (2026-12-22)
 - **Integrator verdict on a pre-existing main failure**
   (AI-assisted, Roshan-directed): the calculator facade's
@@ -5457,6 +5734,7 @@ plus the existing suite.
   refresh and partitioned `document.cookie` in cross-site iframes
   remain owed; VM tests only, no real-Windows proof (Browser TLS
   retest still owed from the Dec 21 Windows P0).
+
 ### Mail: quoted-string local parts and domain literals (2026-12-22)
 - **New `crates/crabby-mail/src/mailbox.rs`** (AI-assisted,
   Roshan-directed): one RFC 5321/5322 addr-spec parser and
@@ -5488,6 +5766,7 @@ plus the existing suite.
   to list-safe characters; no real-server or real-Windows
   proof (Mail retest still owed). Offline unit + hostile
   corpus tests only.
+
 ### Backup: transfer-window enforcement (2026-12-22)
 - **The recorded bandwidth/window policy is now enforced,
   not just assessed** (AI-assisted, Roshan-directed; chief
@@ -5514,6 +5793,7 @@ plus the existing suite.
   file ingests to completion before the next wait; OS
   metered/battery detection and real-target timing proof
   remain in TESTING_BACKLOG. VM tests only.
+
 ### Search: explain + query-recovery wired into the agent facade (2026-12-22)
 - **New `search.explain_query` verb** (AI-assisted,
   Roshan-directed; catalog 1292 -> 1293, pins/docs updated,
@@ -5537,6 +5817,7 @@ plus the existing suite.
   still not rendered (no UI surface changed, no screenshot
   claim); suggestions remain edit-distance over visible
   titles, not synonyms. VM tests only.
+
 ### Files: folder customization interop — desktop.ini + .directory (2026-12-22)
 - **CrabbyFiles can finally read folder customization.** Explorer
   `desktop.ini` and KDE `.directory` files were ignored entirely
@@ -5571,6 +5852,7 @@ plus the existing suite.
   wiring (listing display names/icons, Properties > Customize)
   is still owed. VM tests only, no real-Windows proof.
   AI-assisted (Muse) under Roshan's direction.
+
 ### Files: name audit catches normalization collisions (2026-12-22)
 - **NFC/NFD sibling pairs no longer audit clean.** The filename
   portability audit only compared siblings under Windows
@@ -5597,6 +5879,7 @@ plus the existing suite.
   still Windows-only, so a compare/sync pair differing only by
   normalization is not yet flagged there. VM tests only, no
   real APFS/NTFS proof.
+
 ### Browser: cross-origin isolation + embedding policies (2026-12-22)
 - **COOP/COEP/CORP, Permissions-Policy, X-Frame-Options**
   (AI-assisted, Roshan-directed) in
@@ -5627,6 +5910,7 @@ plus the existing suite.
   (none exists), CORP/COEP block use after download
   (synchronous fetch), offline tests only -- no
   real-Windows/TLS hardware proof claimed.
+
 ### Mail: POP3 client (2026-12-22)
 - **New `crates/crabby-mail/src/pop3.rs`** (AI-assisted,
   Roshan-directed): Crabby had no POP3 client (autodiscovery
@@ -5643,6 +5927,7 @@ plus the existing suite.
   wording updated honestly. Limits: mock-stream tests only;
   POP3 account kind, setup GUI wiring, seen-uidl
   persistence, and real-server proof owed.
+
 ### Backup: interrupted-backup resume (2026-12-22)
 - **A crashed/killed backup is continued, not restarted**
   (AI-assisted, Roshan-directed). Every run journals a
@@ -5662,6 +5947,7 @@ plus the existing suite.
   the scan still hashes every source (resume saves the ingest
   re-read); GUI/agent-bus resume surfaces and real
   power-loss/Windows/macOS proof owed.
+
 ### Task Manager: binary LaunchAgents + .lnk startup targets (2026-12-22)
 - **Binary (`bplist00`) LaunchAgents are read and toggled** (AI-assisted,
   Roshan-directed; Chief lane 5). They were counted as skipped, so an
@@ -5713,6 +5999,7 @@ plus the existing suite.
   row's file entry is reachable via extraction selection, not
   separately openable; equivalence is canonical fold, not NTFS
   upcase tables. VM tests only, no real-Windows proof.
+
 ### Browser: declarativeNetRequest static-ruleset model (2026-12-22)
 - **New `crates/crabby-browser/src/declarative_net.rs`** (AI-assisted,
   Roshan-directed), building on the extension manifest model: the
@@ -5742,6 +6029,7 @@ plus the existing suite.
   (no compiled index), labeled caps (30,000 rules, 16 MiB file,
   filter/URL match lengths). Evaluating a ruleset blocks or rewrites
   nothing by itself. See `crates/crabby-browser/GAPS.md`.
+
 ### Mail+Calendar: CardDAV Digest authentication (2026-12-22)
 - **CardDAV can now sign in to Digest-only servers.**
   `crates/crabby-mail/src/dav_digest.rs` adds bounded RFC 7235
@@ -5767,6 +6055,7 @@ plus the existing suite.
   pinned to the configured origin), MD5 only where the server
   mandates it, no OAuth flow, and no real-server proof yet —
   RFC 7616 worked example plus mock-stream tests only.
+
 ### Office: XLSX/ODS formula spellings — AVG alias, MODE.MULT/UNICHAR/UNICODE (2026-12-22, Chief lane 4)
 - **#771 audit note:** Backup restore-fidelity tree-diff
   already landed 2026-12-21 (test
@@ -5796,6 +6085,7 @@ plus the existing suite.
   `COM.MICROSOFT.MODE.MULT` is unverified headless, as with
   the rest of the 2010 family; no real Excel/Word proof.
   AI-assisted (Muse) under Roshan's direction.
+
 ### Notifications: silenced-notification digest queue (2026-12-22)
 - **What DND silenced now gets summarized.** Notifications
   delivered silently (focus / do-not-disturb / quiet hours /
@@ -5869,6 +6159,7 @@ plus the existing suite.
   Non-UTF-8 file names are still lossy in `.trashinfo`
   (percent-encoding is over the lossy string), and
   `DeletionDate` is UTC rather than local time.
+
 ### Browser: extension manifest model (2026-12-22)
 - **Web-extension `manifest.json` parsing/validation landed**
   (`crates/crabby-browser/src/extensions.rs`): strict bounded
@@ -5890,6 +6181,7 @@ plus the existing suite.
   counted, never hidden). Honest limit: parse/validate layer
   only -- no extension runtime, install/unpack, content-script
   injection, or `chrome.*` API yet.
+
 ### Mail: Sieve no-silent-drops depth (#820, 2026-12-22)
 - **Vacation tags retained**: RFC 5230 `:from`/`:handle`/
   `:addresses`/`:mime` were parsed and silently dropped; they
@@ -5937,6 +6229,7 @@ plus the existing suite.
   relations only in the model (recommended/optional covered
   by hand cases), no install/download/signing changes,
   `version_range.rs` semantics unchanged.
+
 ### Search: query diagnostics + zero-result recovery (2026-12-22, Chief lane 5)
 - **Empty results now say why.** New `crabby-search`
   `query_recovery` module validates a query against the
@@ -5990,6 +6283,7 @@ plus the existing suite.
   undo falls back to manual restore from the named stash;
   per-file conflict prompts inside a merge are still not
   offered (top-level prompt only, as Explorer).
+
 ### Backup: retention vs brute-force model, failed/incomplete, zoned buckets (2026-12-22, #851)
 - **Failed/incomplete snapshots no longer displace usable
   ones**: `SnapshotMeta` gains `complete`; a snapshot that did
@@ -6020,6 +6314,7 @@ plus the existing suite.
   retention-integrity discard path, not listed snapshots),
   and no host surface passes a zone yet — zoned planning is
   library-level until a caller wires the user's zone.
+
 ### Browser: WebSocket protocol model (RFC 6455 client)
 - **New `crates/crabby-browser/src/websocket.rs`**: the
   WebSocket surface was entirely absent (no framing,
@@ -6050,6 +6345,7 @@ plus the existing suite.
   boundaries, hostile framing corpus, handshake validation,
   state-machine flows, deterministic roundtrip/mutation
   corpus.
+
 ### Calendar VTIMEZONE/JSCalendar depth: DST series, hostile TZIDs, named conversion losses (#827)
 - Weekly series across spring-forward, UTC-form EXDATE, RDATE,
   gap/overlap event wall times, and floating/all-day EXDATE
@@ -6075,6 +6371,7 @@ plus the existing suite.
   all-day event with a non-one-day duration no longer
   re-imports as exactly one day; showWithoutTime with a
   non-midnight start is kept as written and loss-named.
+
 ### Tasks: startup-entry parsing — hostile entries + dedupe (#853)
 - **Commands are parsed for display, never executed**: new
   pure `parse_xdg_exec_command` (quoted/escaped program and
@@ -6116,12 +6413,14 @@ plus the existing suite.
   spellings, Unicode and length boundaries, empty names and case
   collisions. All 512 seeded inputs now pass audit, including
   long extensions whose fallback stem must fit the component budget.
+
 ### Terminal: document shipped shortcuts (2026-12-20, #776)
 - **Terminal README keybindings audited against code**: document
   the default bindings and override format, including
   fresh-shell reopen/duplicate behavior, active-tab find and
   secondary-pane closing. State the Windows punctuation-event
   limitation and the X11 bookmark-key layout verification gap.
+
 ### Files: folder-compare renames + duplicate byte-confirmation (2026-12-21)
 - Folder compare now reports probable rename/move candidates:
   one-sided files with equal size and SHA-256 pair up
@@ -6164,6 +6463,7 @@ plus the existing suite.
   of punycoding; pathname-only string pattern without a
   base and IPv6 literals in constructor strings are still
   accepted where the spec throws.
+
 ### Mail: sync reconciliation depth (2026-12-21)
 - UIDVALIDITY change now strips stale sync labels from copies
   filed into other local folders too (pending offline moves),
@@ -6189,6 +6489,7 @@ plus the existing suite.
   detected by Message-ID on header-FETCH cycles and the old
   copy replaced. Mock-server tests only; real-server interop
   still owed (see `crates/crabby-mail/GAPS.md`).
+
 ### Office: text/date formula corpus and fixes (2026-12-21)
 - Issue #848 corpus: 120+ pinned cases across
   LEFT/RIGHT/MID/LEN/UPPER/LOWER/PROPER/TRIM/SUBSTITUTE/
@@ -6212,6 +6513,7 @@ plus the existing suite.
   serial 60; TEXT gains weekday/month names, minute-before-
   seconds, A/P, elapsed [h]/[m]/[s], scientific notation,
   trailing-comma scaling, conditional sections and General.
+
 ### Notes: Markdown round-trip + hostile link/escaping (2026-12-21)
 - Canonical `blocks_to_markdown` serializer for the notes
   Markdown subset: parse -> serialize -> parse is stable and
@@ -6234,6 +6536,7 @@ plus the existing suite.
   README/manifest checker to reject duplicate or renamed
   app-table rows with specific errors. Thanks to
   Affan0786isOP (PR #857, LLM-only contribution as disclosed).
+
 ### Explorer search: query language, ranking, index freshness depth (2026-12-21)
 - Negation now applies to every term kind (`!ext:pdf`, `!*.tmp`,
   `!content:x`, `!(a|b)`; `!a|b` negates one alternative), quoted
@@ -6258,6 +6561,7 @@ plus the existing suite.
   renamed-away entries) plus `remove_path`/`remove_subtree`; a
   pruned incremental `FileIndex::update` now honours a changed
   junk-dir exclusion instead of resurrecting skipped subtrees.
+
 ### Browser: CSS selector/cascade depth (2026-12-21)
 - Cascade layers are real: `@layer` named/anonymous/nested/
   dotted layers and order statements order the cascade before
@@ -6293,6 +6597,7 @@ plus the existing suite.
   registry), `revert-layer` still approximates as `inherit`,
   and layers declared inside a false `@supports` do not
   register their order.
+
 ### Mail: local filter/rules engine depth (2026-12-21)
 - Case-insensitive matching is Unicode case folding (`ß`/`ss`,
   final sigma, ligatures) across contains/is/starts/ends/glob
@@ -6357,6 +6662,7 @@ plus the existing suite.
   previous-version usability is marker self-consistency
   (unsigned), the same bar as the library audit.
   AI-assisted (Muse, chief lane 4).
+
 ### Shell: window/taskbar model depth, hostile snapshots (2026-12-21)
 - Window grouping: app ids canonicalize like pin ids across
   taskbar groups, Alt-Tab ByApp tiles and the pinned/running
@@ -6390,6 +6696,7 @@ plus the existing suite.
   bounded scan, first occurrence fixes order, and prune
   canonicalizes installed ids. AI-assisted (Muse, chief
   lane 5). Real compositor/hardware proof still owed.
+
 ### Explorer: session/tab restore + navigation history depth (2026-12-21)
 - One shared history model (core `history_navigate`/
   `history_step`) for live tabs and restore: branch truncation
@@ -6422,6 +6729,7 @@ plus the existing suite.
   multi-window session save is last-writer-wins, and
   real-Windows restore proof is still owed. AI-assisted
   (Muse, chief lane 1).
+
 ### Browser: redirect chains, cookie jar, HTTP cache depth (2026-12-21)
 - Redirects: hop cap 5 -> 20 (fetch spec; SSO chains), method
   rewriting per spec (303 non-HEAD -> GET, 301/302 only POST ->
@@ -6453,6 +6761,7 @@ plus the existing suite.
   revalidate/stale-if-error or fetch() cache modes, no
   schemeful same-site or Lax POST grace, real-Windows network
   proof still owed. AI-assisted (Muse, chief lane 2).
+
 ### Calendar: recurrence/timezone hostile depth (2026-12-21)
 - `RECURRENCE-ID;RANGE=THISANDFUTURE` is implemented end to end
   (previously imported as a single-occurrence override with a
@@ -6488,6 +6797,7 @@ plus the existing suite.
   over DTSTART's month instead of the whole year (ordinal
   `BYDAY=53MO` produced nothing after DTSTART). AI-assisted
   (Muse, chief lane 3).
+
 ### Backup: encrypted snapshot envelopes v2 (2026-12-21)
 - New `.crabenc` v2 envelope format (`crates/crabby-backup/src/envelope.rs`):
   random per-envelope data key wrapped into a password slot
@@ -6540,6 +6850,7 @@ plus the existing suite.
   line-order independent. AI-assisted (Muse, chief lane 5).
   Honest limits: model-level only — real Windows per-monitor-v2
   and Wayland fractional-scale hardware proof still owed.
+
 ### Explorer file operations: conflict/progress semantics depth (2026-12-21)
 - Folder-into-folder copy is a merge under Fail/Skip/Overwrite
   (policy decides conflicting files inside; Rename keeps both
@@ -6561,6 +6872,7 @@ plus the existing suite.
 - Honest limits: conflict prompts are still per top-level item
   (no per-file prompt inside a merge yet); real Windows/macOS
   hardware proof for link/hardlink paths is still owed.
+
 ### Browser: HTML form semantics depth (2026-12-21)
 - Constraint validation aligned to spec: WHATWG email grammar
   (no domain dot required), HTML floating-point grammar for
@@ -6585,6 +6897,7 @@ plus the existing suite.
   inputs not labelable) on every control. `dir=auto` inherits
   direction rather than resolving content bidi (documented).
   AI-assisted (Muse, chief lane 2).
+
 ### Mail: MIME/message-format hostile corpus (2026-12-21)
 - New corpus (`crates/crabby-mail/tests/mime_hostile_corpus.rs`,
   15 tests) over RFC 5322/2045-2049 parsing+generation round
@@ -6619,6 +6932,7 @@ plus the existing suite.
   still fall back to lossy UTF-8; quoted local parts and
   domain-literal addresses are still refused; duplicate
   singleton headers (two `From:`) still read first-wins.
+
 ### Backup retention/scheduling + restore-point integrity (2026-12-21)
 - Retention planners agree on "newest": future-dated snapshots no
   longer displace daily/weekly/monthly tier winners or consume
@@ -6659,6 +6973,7 @@ plus the existing suite.
   agent surfaces for partial/catalog reports are not wired yet,
   and real Windows/macOS restore/retention proof is still owed.
   AI-assisted (Muse).
+
 ### Task Manager: canonical process-tree model (2026-12-21)
 - One model (`proctree`) now decides what a flat snapshot means
   as a tree for every consumer — tree view, subtree/rollup
@@ -6726,6 +7041,7 @@ plus the existing suite.
   has not yet cached in `ROOT` (it downloads some on demand
   during its own chain building) is not enumerated until cached.
   Real-Windows verification still owed.
+
 ### Mail: blank white window on launch fixed (2026-12-21)
 - Crabby Mail's event loop gated painting on background changes
   only (sync/poll results, pending sends). On a fresh launch --
@@ -6740,6 +7056,7 @@ plus the existing suite.
   size. Regression tests pin the fresh-launch paint decision and
   assert the first-frame scene is non-blank in Light/Dark/Glass.
   Real-Windows retest of a rebuilt standalone is still owed.
+
 ### UI library quality pass: neutral OS design system (2026-12-21)
 - **Palette**: suite chrome moves from navy/cream/orange-everywhere
   to neutral WinUI/Explorer layering (Light: #f3f3f3 mica chrome,
@@ -6771,6 +7088,7 @@ plus the existing suite.
   flat control material instead of square fills. Notes' forked
   chrome (hardcoded white-on-navy title/sidebar/status) migrated
   to the shared tokens; nav selection is soft tint + accent bar.
+
 ### Browser: DOM event-dispatch ordering depth
 - WHATWG DOM dispatch vectors (AI-assisted, Muse Spark):
   capture from the global node through ancestors, target
@@ -6825,6 +7143,7 @@ plus the existing suite.
   clones mode/credentials/cache/redirect/referrer/keepalive/
   integrity/signal; URLSearchParams/FormData bodies set their
   Content-Type on Request/Response as fetch already did.
+
 ### Settings schema versioning + Notes causal merge (Chief lane 5)
 - Settings: `meta.schema_version` (current 1) gates
   `settings.toml`. Pre-versioning (v0) files migrate in place:
@@ -6877,6 +7196,7 @@ plus the existing suite.
   naive no-overwrite model, 40 random permutations through
   execute + journal undo + redo with content checks, hostile
   journal truncation/byte-flip decode failing closed.
+
 ### Office + Store: round-trip hostile depth, sealed own formats (chief lane 4)
 - Office own formats are now sealed v2 (`CRABDOC 2`,
   `CRABSHEET 2`, `CRABWORKBOOK 2`, `CRABDECK 2`): an
@@ -6930,6 +7250,7 @@ plus the existing suite.
   reported as skipped, cap counts only new files, partial hash
   refuses changed files, wasted-byte and cleanup reclaim sums
   saturate.
+
 ### Browser: URLPattern spec vectors + semantics fixes (#828)
 - 50+ WHATWG URLPattern spec vectors (string patterns, init
   dictionaries, base-URL inheritance, getters, invalid
@@ -6952,6 +7273,7 @@ plus the existing suite.
 - Known gaps: no IDNA/punycode; pathname-only string
   pattern without a base and IPv6 literals in constructor
   strings are accepted where the spec throws.
+
 ### Calendar VTIMEZONE/JSCalendar corpus + Mail Sieve sweep (#827, #820)
 - Calendar: 18-zone VTIMEZONE round-trip corpus (southern
   hemisphere, half/quarter-hour, seconds-precision LMT,
@@ -6976,6 +7298,7 @@ plus the existing suite.
   AST/action shapes, every-prefix truncation + seeded mutation
   sweep, and nesting/string/script bombs plus unsupported
   extension commands/tests/tags failing explicitly.
+
 ### Store resolver vs brute-force model (#823) + Backup restore-fidelity diff (#771)
 - **Store:** 400 seeded generated catalogs (cycles, diamonds,
   conflicts, prerelease-only satisfiers, revoked offers) now
@@ -7002,6 +7325,7 @@ plus the existing suite.
   mtime, empty dirs, hard-link inode sharing, anchored /
   dir-only / negated excludes) on Linux. No fidelity gap
   found; symlink mtimes remain the documented unrecorded limit.
+
 ### Search quick answers vs reference values (#822) + Task Manager units
 - 65 unit-conversion reference cases (NIST SP 811 exact factors,
   IEC decimal-vs-binary data units, temperature offsets pinned)
@@ -7448,6 +7772,7 @@ plus the existing suite.
   monitor detected is named too. An empty mode list (probe
   learned nothing) keeps the previous validated-attempt
   behavior. No new agent verbs; catalog stays 739.
+
 ### Swoop agent fold-in: catalog recount 739 (2026-12-18)
 - **Thirteen swoop verbs wired into the agent bus**, none
   faked: `notes.set_recurring_reminder` (exact undo incl.
@@ -8251,6 +8576,7 @@ plus the existing suite.
   (+12 Leap-39 verbs, sensitive reads, confirmation-gated
   writes with approver plans naming exact targets).
   Gallery 2283 -> 2298 exact.
+
 ### Backup + Office + Store Leap-38 (2026-12-19)
 - **Office bibliography / citations manager**: recorded
   sources (book/article/web/report/chapter, authors, title,
@@ -8658,6 +8984,7 @@ plus the existing suite.
   A cheap magic sniff keeps the synchronous not-an-archive
   fallback (handler policy) exact. Single-entry / solid-7z
   decode limits are stated in the dialog.
+
 ### Guest serve status freshness stamp (2026-12-18)
 - **Serve status snapshots are stamped, and stale live
   snapshots no longer read as up**: `guest-agent serve
@@ -8682,6 +9009,7 @@ plus the existing suite.
   "not proven gone" (a reused pid reads live), and no
   guest attachment is proven. Fixture/socket CLI evidence
   only; live QEMU guest and shell/UI consumer still owed.
+
 ### Installer recovery hardening follow-ups (2026-12-18)
 - **Journal parent pin + serial-first recovery match**
   (Remy cross-review follow-ups on #655/#657): preparing
@@ -10702,6 +11030,7 @@ plus the existing suite.
   `listening`/`serving` state — anything else exits 1.
   Fixture/socket evidence only; a live QEMU guest and a
   shell/UI consumer are still owed.
+
 ### Canonical install-journal placement (2026-12-18)
 - **The recovery journal has a canonical home**:
   `journal_placement` discovery is explicit flag, then
@@ -10741,6 +11070,7 @@ plus the existing suite.
   silently ignored. Resume execution remains gate-refused;
   fixture evidence only, real-hardware/QEMU recovery proof
   still owed.
+
 ### Backup + Office + Store Leap-26 (2026-12-18)
 - **Office Sheets**: implicit intersection (`@` + legacy
   scalar context), broadcast `#N/A` padding, omitted `,,`
@@ -10790,6 +11120,7 @@ plus the existing suite.
   input dir is a drop-in opt-in). Fixture evidence only;
   live-session proof against real `/dev/input` activity
   still owed.
+
 ### Snapshot subvolume conversion (2026-12-18)
 - **`/.snapshots` is created/converted as a btrfs
   subvolume**: `crabby-snapshot-setup --apply` now creates
@@ -10818,6 +11149,7 @@ plus the existing suite.
   `btrfs` in `validate-distro.sh`); a first real snapper run
   and real snapshot/rollback proof on an installed system
   remain owed.
+
 ### Installer recovery surface (2026-12-18)
 - **Interrupted installs are surfaced in the wizard**: new
   `recovery_surface` module probes an install journal
@@ -10833,6 +11165,7 @@ plus the existing suite.
   gate-refused. Read-only `--recovery-notice PATH` prints
   the same notice (exit 1 only for a corrupt journal).
   Light/Dark/Glass Welcome renders added (gallery 2139).
+
 ### Settings host-executor GUI wiring (2026-12-18)
 - The eight shell-next8 host-executor surfaces (Input,
   Accessibility, Time & Language, Multitasking, Privacy,
@@ -10885,6 +11218,7 @@ plus the existing suite.
   prints the snapshot (last-reported state, not proof of
   life). Fixture/socket evidence only; no live QEMU guest
   or shell consumer verified.
+
 ### Mail/Calendar Leap-22: Graph delta sync, GUI writes, JSCalendar surface (2026-12-18)
 - **Microsoft Graph delta sync**: first round reads
   `calendarView/delta` and persists the `@odata.deltaLink`
@@ -10917,6 +11251,7 @@ plus the existing suite.
   Mock/scripted-transport proof only; live Microsoft
   account and real-desktop proof owed in
   `docs/TESTING_BACKLOG.md`.
+
 ### Explorer archive worker + details columns (2026-12-18)
 - **Archive compress/extract run on a worker thread** behind a
   modal progress dialog (bytes/percent/elapsed/ETA, Esc/Cancel
@@ -11019,6 +11354,7 @@ plus the existing suite.
   previews; real greeter/session-lock enforcement and
   live-session proof owed. Gallery drift repaired in-branch
   (calendar CalDAV-auth trio indexed, 2124 to 2127 exact).
+
 ### Interrupted-install recovery journal (2026-12-18)
 - **Journal + recovery classifier + read-only status CLI**:
   new `install_journal` module records an install run's
@@ -11055,6 +11391,7 @@ plus the existing suite.
   zone is discovered. Synthetic TZif fixture evidence
   (spring-forward flips the family bedtime decision);
   live proof against real system tzdata owed.
+
 ### Hyprland window-control apply (2026-12-18)
 - **Guest focus/close on Hyprland feeds, title-matched**:
   feed ids are folded 64-bit addresses, so new
@@ -11070,6 +11407,7 @@ plus the existing suite.
   title counted unapplied, never guessed). Fixture
   fake-hyprctl/fake-agent evidence; live Hyprland guest
   proof owed.
+
 ### Managed VM guest-agent channel (2026-12-18)
 - **`vm guest` registry bridge**: `crabby-compat vm guest
   <registry.txt> <name> plan|status|serve [--execute]
@@ -11120,6 +11458,7 @@ plus the existing suite.
   carries sanitised codes only. Fixture evidence;
   real-hardware serial proof remains gate 5, destructive
   execution still refused.
+
 ### Session-services packaged unit + activity producer (2026-12-18)
 - **Packaged systemd user unit**
   (`packaging/linux/systemd/crabby-session-services.service`)
@@ -11184,6 +11523,7 @@ plus the existing suite.
   committed and regenerate byte-identically; no manifest
   drift found. Store/website consumption still owed — no
   consumer exists yet, nothing submitted or signed.
+
 ### Leap-14 planners + agent catalog wiring (2026-12-18)
 - **Explorer transfer-queue planner**: dry-run copy plan
   for a folder tree into a destination (batch conflict
@@ -11557,6 +11897,7 @@ plus the existing suite.
   confirmation-gated, queue behind its own opt-in,
   send/permanent-delete/sync unavailable even under `*`
   (`mail_registry` test). Catalog stays 392.
+
 ### Backup Leap-1 finalization (2026-12-17)
 - **Manifest**: hand-written long description, expanded
   keywords/honest limits, generated listing/website JSON
@@ -11616,6 +11957,7 @@ plus the existing suite.
   added; About version line now reads the crate version (was
   stale 0.1.3). Not standalone-released; engine/JS remain an
   own slice, not Chrome/Firefox parity.
+
 ### Tasks / export hardening (2026-12-17)
 - **Startup scans bounded**: XDG/LaunchAgent/Windows folder
   scans cap entries per folder (1024) and items examined,
@@ -11719,6 +12061,7 @@ plus the existing suite.
   depth/overnight4 trios removed, import/library/scale
   trios recaptured. Limits: no network sync protocol, sync
   folder not encrypted by the app, screen-reader proof owed.
+
 ### Media Leap-1 finalization (2026-12-17)
 - **Media**: PCE channel_configuration 0 wired into ADTS +
   MP4/M4A format reporting and mono/stereo synthesis
@@ -11790,6 +12133,7 @@ plus the existing suite.
   model (GUI chrome wiring owed), agent `diskmgr.health`/
   `diskmgr.fstab` read-only verbs (catalog 362 to 364).
   Destructive actions remain disabled and never execute.
+
 ### PDF Leap-1 finalization (2026-12-17)
 - Inline embedded-filespec resolution, cross-run
   glyph-weighted search rectangles, en/fr/de/es chrome
@@ -11804,13 +12148,13 @@ plus the existing suite.
   confirmed, long copy hand-written in the crate README,
   honest Windows/macOS/i18n limits recorded.
 
-
 - Read-only GPT/MBR/hybrid partition-table parser with CRC32
   verification (`--table`), `/etc/fstab` model (`--fstab`),
   persisted theme/locale/selected-disk prefs, En/Fr/De/Es label
   model (GUI chrome wiring owed), agent `diskmgr.health`/
   `diskmgr.fstab` read-only verbs (catalog 362 to 364).
   Destructive actions remain disabled and never execute.
+
 ### Notifications bundle (2026-12-17)
 - **Notifications**: posting API for suite apps (`Poster`,
   `post_to_store`, CLI `--post` with 60s coalescing), GUI /
@@ -11852,6 +12196,7 @@ plus the existing suite.
   synchronous fetch, JS/CSS subsets, no service-worker
   wiring or WOFF2, partial i18n, no screen-reader or
   real-hardware proof yet.
+
 ### Task Manager whole-app run (2026-12-17)
 - **Task Manager**: Windows Startup-folder backend (user
   entries toggle via a `Disabled` subfolder, common entries
@@ -11865,6 +12210,7 @@ plus the existing suite.
   tab/action labels from the POSIX locale. Gallery +9 PNGs
   (details/locale-fr/startup-windows trios), processes-tab
   shots recaptured for the new Details/Export buttons.
+
 ### Store whole-app run (chief, 2026-12-17)
 - **Store**: local catalog completed to all 19 core suite apps
   plus Shell/Widgets (no stale Planned labels), scrolling
@@ -11884,6 +12230,7 @@ plus the existing suite.
   single-operation gate with truthful cancel; CLI expiry/
   channel gates and bounded release tooling. No production
   signing key/server exists yet; nothing here invents one.
+
 ### Backup whole-app run (chief, 2026-12-17)
 - **Crabby Backup**: in-window job editor (create/edit/
   enable-disable, two-step delete removing config only,
@@ -11900,9 +12247,6 @@ plus the existing suite.
   network/signed manifests. End gate: 107 lib + 14 bin tests
   passed, crabby-agent check passed, editor/progress
   Light/Dark/Glass trios added (gallery 1675 to 1687).
-
-
-
 
 ### Calendar whole-app run (chief, 2026-12-17)
 - **Calendar**: RECURRENCE-ID override components now link to
@@ -11928,6 +12272,7 @@ plus the existing suite.
   not edited), real CalDAV/Google/Apple/Outlook interop and
   real Windows/Mac proof still owed (see
   docs/TESTING_BACKLOG.md).
+
 ### Firewall whole-vertical bundle (2026-12-17)
 - **Firewall**: partial en/fr/de/es chrome i18n (`--locale`), theme/profile/
   locale prefs persistence, audit-log text persistence, SHA-256
@@ -11938,6 +12283,7 @@ plus the existing suite.
   `set_rule_enabled` verbs, unavailable/new-rule/delete/locale
   screenshot states. No fake enforcement: mutations remain sealed,
   confirmation-gated plans; real Windows/Mac proof still owed.
+
 ### Security Center bundle (2026-12-17)
 - **Backup signal**: new Backup category aggregated from the
   Crabby Backup jobs file (none = not verified, empty/disabled/
@@ -11981,6 +12327,7 @@ plus the existing suite.
   `services.health`/`services.export` (CSV); preferences
   persistence; en/fr/de/es labels; Tab focus ring over actions;
   dependencies/no-matches/failed/offline screenshot states.
+
 ### Remy whole-app integration landing (2026-12-17)
 - **Terminal** (PR #212): theme persisted in the session file
   with a Settings theme control; Unix spawn rebuilt on
@@ -12048,6 +12395,7 @@ plus the existing suite.
   Mock/local fixtures only; real-server, real-account,
   screen-reader and native-speaker proof still owed
   (docs/TESTING_BACKLOG.md).
+
 ### Office whole-app run (chief, 2026-12-17)
 - **Office completed as one app run**: multi-tab Save now
   writes the whole workbook (`.crabworkbook`, reopenable;
@@ -12060,6 +12408,7 @@ plus the existing suite.
   catalog with English fallback. Honest limits in
   `crates/crabby-office/GAPS.md`; owed real-hardware/screen-
   reader checks in `docs/TESTING_BACKLOG.md`.
+
 ### Image Viewer whole-app run (2026-12-17)
 - **Image Viewer**: QOI + TGA own decoders (QOI lossless export
   joins PNG/JPEG/PPM/BMP; SVG/QOI/TGA join the gallery scan),
@@ -12255,6 +12604,7 @@ plus the existing suite.
   chief-side), index recounted refs == disk. No new
   dependencies, no telemetry, no real-Windows/Mac/
   screen-reader claim.
+
 ### Fixed (PDF hybrid corrupt-pointer honesty, worker)
 - **PDF**: corrupt hybrid `/XRefStm` pointers (negative,
   non-integer, name, indirect reference, fractional,
@@ -13023,6 +13373,7 @@ plus the existing suite.
   added; `packaging/aur/check-aur.py` static drift guard wired
   into packaging tests + Packaging workflow. Honest limit: no
   makepkg/namcap on VM/CI; clean-chroot run on real Arch owed.
+
 ### Added (SILK excitation decoding stage, 2026-12-17)
 - **Media**: `silk` now decodes the first SILK frame's
   excitation (RFC 6716 §4.2.7.8) after the LCG seed:

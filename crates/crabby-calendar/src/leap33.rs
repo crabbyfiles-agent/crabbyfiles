@@ -25,6 +25,7 @@ use crate::jscalendar::{parse_json, JVal};
 use crate::leap32::{ResourceBook, SharingBook};
 use crate::model::{CalendarStore, Event, EventStatus};
 use crate::sharing::SharePermission;
+use crate::textfold::AsciiLowercaseNeedle;
 
 pub const MAX_ATTACHMENTS_PER_EVENT: usize = 32;
 pub const MAX_INLINE_ATTACHMENT_BYTES: usize = 256 * 1024;
@@ -515,53 +516,24 @@ impl EventFilter {
             && !self.only_busy
     }
     pub fn matches(&self, event: &Event) -> bool {
-        if !self.include_cancelled && event.status == EventStatus::Cancelled {
-            return false;
-        }
-        if self.only_busy && !event.busy {
-            return false;
-        }
-        let contains = |hay: &str, needle: &str| {
-            needle.trim().is_empty()
-                || hay
-                    .to_ascii_lowercase()
-                    .contains(&needle.trim().to_ascii_lowercase())
+        self.prepare().matches(event)
+    }
+
+    /// Fold each needle once so a whole-store search does not
+    /// re-trim/re-fold needles (and allocate a lowercased
+    /// copy of every haystack field) per event.
+    fn prepare(&self) -> PreparedEventFilter<'_> {
+        let needle = |raw: &str| {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| AsciiLowercaseNeedle::new(&trimmed.to_ascii_lowercase()))
         };
-        if !self.text.trim().is_empty()
-            && !contains(&event.title, &self.text)
-            && !contains(&event.description, &self.text)
-            && !contains(&event.location, &self.text)
-            && !contains(&event.organizer, &self.text)
-        {
-            return false;
+        PreparedEventFilter {
+            filter: self,
+            text: needle(&self.text),
+            attendee: needle(&self.attendee),
+            location: needle(&self.location),
+            category: needle(&self.category),
         }
-        if !self.attendee.trim().is_empty()
-            && !event.attendees.iter().any(|a| contains(a, &self.attendee))
-        {
-            return false;
-        }
-        if !contains(&event.location, &self.location) {
-            return false;
-        }
-        if !self.category.trim().is_empty()
-            && !event.categories.iter().any(|c| contains(c, &self.category))
-        {
-            return false;
-        }
-        if !self.calendar_id.trim().is_empty() && event.calendar_id != self.calendar_id {
-            return false;
-        }
-        if let Some(from) = self.from {
-            if event.end.date < from {
-                return false;
-            }
-        }
-        if let Some(to) = self.to {
-            if event.start.date > to {
-                return false;
-            }
-        }
-        true
     }
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
@@ -594,12 +566,78 @@ impl EventFilter {
     }
 }
 
+/// [`EventFilter`] with needles pre-folded (see
+/// `EventFilter::prepare`); matching semantics are identical
+/// to the per-event `matches` expression it replaces.
+struct PreparedEventFilter<'a> {
+    filter: &'a EventFilter,
+    text: Option<AsciiLowercaseNeedle>,
+    attendee: Option<AsciiLowercaseNeedle>,
+    location: Option<AsciiLowercaseNeedle>,
+    category: Option<AsciiLowercaseNeedle>,
+}
+
+impl PreparedEventFilter<'_> {
+    fn matches(&self, event: &Event) -> bool {
+        let filter = self.filter;
+        if !filter.include_cancelled && event.status == EventStatus::Cancelled {
+            return false;
+        }
+        if filter.only_busy && !event.busy {
+            return false;
+        }
+        if let Some(text) = &self.text {
+            if !text.matches(&event.title)
+                && !text.matches(&event.description)
+                && !text.matches(&event.location)
+                && !text.matches(&event.organizer)
+            {
+                return false;
+            }
+        }
+        if let Some(attendee) = &self.attendee {
+            if !event.attendees.iter().any(|a| attendee.matches(a)) {
+                return false;
+            }
+        }
+        if let Some(location) = &self.location {
+            if !location.matches(&event.location) {
+                return false;
+            }
+        }
+        if let Some(category) = &self.category {
+            if !event.categories.iter().any(|c| category.matches(c)) {
+                return false;
+            }
+        }
+        if !filter.calendar_id.trim().is_empty() && event.calendar_id != filter.calendar_id {
+            return false;
+        }
+        if let Some(from) = filter.from {
+            if event.end.date < from {
+                return false;
+            }
+        }
+        if let Some(to) = filter.to {
+            if event.start.date > to {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 pub fn search_events_filtered<'a>(
     store: &'a CalendarStore,
     filter: &EventFilter,
     limit: usize,
 ) -> Vec<&'a Event> {
-    let mut rows: Vec<&Event> = store.events.iter().filter(|e| filter.matches(e)).collect();
+    let prepared = filter.prepare();
+    let mut rows: Vec<&Event> = store
+        .events
+        .iter()
+        .filter(|e| prepared.matches(e))
+        .collect();
     rows.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.title.cmp(&b.title)));
     rows.truncate(limit.max(1));
     rows

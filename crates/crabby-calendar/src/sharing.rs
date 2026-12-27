@@ -331,23 +331,31 @@ fn split_unquoted(text: &str, sep: char) -> Vec<&str> {
 /// PARTSTAT yet, and this says so rather than inventing
 /// replies). Dedupes case-insensitively, caps the list.
 pub fn attendees_of(event: &Event) -> Vec<Attendee> {
+    // Indexed lookups: the previous form rescanned the
+    // partstat list per attendee and rescanned the output
+    // (re-normalising both addresses per comparison) for
+    // dedupe -- quadratic at the 5,000-attendee cap.
+    let mut partstat_by_addr: std::collections::HashMap<String, &str> =
+        std::collections::HashMap::new();
+    for (addr, partstat) in &event.attendee_partstats {
+        partstat_by_addr
+            .entry(addr.to_ascii_lowercase())
+            .or_insert(partstat.as_str());
+    }
     let mut out: Vec<Attendee> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for raw in &event.attendees {
         if out.len() >= MAX_ATTENDEES {
             break;
         }
         let mut attendee = Attendee::new(raw.clone());
         // Leap-15: durable RSVP state stored on the event.
-        if let Some((_, partstat)) = event
-            .attendee_partstats
-            .iter()
-            .find(|(a, _)| a.eq_ignore_ascii_case(raw))
-        {
+        if let Some(partstat) = partstat_by_addr.get(&raw.to_ascii_lowercase()) {
             if let Some(parsed) = PartStat::from_ics(partstat) {
                 attendee.partstat = parsed;
             }
         }
-        if !out.iter().any(|a: &Attendee| a.is(&attendee.address)) {
+        if seen.insert(normalize_address(&attendee.address)) {
             out.push(attendee);
         }
     }

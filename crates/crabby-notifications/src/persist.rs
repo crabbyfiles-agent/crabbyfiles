@@ -778,14 +778,16 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                 // Duplicate rows merge restrictively (AND every
                 // grant): first-row-wins let row order silently
                 // unblock an app.
-                if let Some(&idx) = permission_index.get(&app_id.to_lowercase()) {
+                // Fold once for both probe and insert.
+                let folded = app_id.to_lowercase();
+                if let Some(&idx) = permission_index.get(&folded) {
                     let existing = &mut permissions[idx];
                     existing.allowed &= allowed;
                     existing.banners &= banners;
                     existing.allow_in_focus &= allow_in_focus;
                     existing.keep_history &= keep_history;
                 } else {
-                    permission_index.insert(app_id.to_lowercase(), permissions.len());
+                    permission_index.insert(folded, permissions.len());
                     permissions.push(AppPermission {
                         app_id,
                         app_name,
@@ -812,6 +814,8 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     } else {
                         let pairs = pairs.unwrap();
                         let mut out: Vec<NotificationAction> = Vec::new();
+                        let mut seen_action_ids: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
                         let mut valid = true;
                         for pair in pairs {
                             let parsed = split_once_escaped(pair, '=').and_then(|(id, label)| {
@@ -821,7 +825,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                                     .then(|| NotificationAction::new(id, label))
                             });
                             match parsed {
-                                Some(a) if !out.iter().any(|x| x.id == a.id) => out.push(a),
+                                Some(a) if seen_action_ids.insert(a.id.clone()) => out.push(a),
                                 _ => {
                                     valid = false;
                                     break;

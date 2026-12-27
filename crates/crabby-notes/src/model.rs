@@ -535,13 +535,18 @@ pub fn diff_bodies(old: &str, new: &str) -> RevisionDiff {
 /// Normalise a user-typed tag: trim, strip `#`, lowercase, collapse
 /// inner whitespace to `-`. Empty result means "not a tag".
 pub fn normalize_tag(raw: &str) -> String {
-    raw.trim()
-        .trim_start_matches('#')
-        .trim()
-        .to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join("-")
+    // Stream the whitespace-join instead of collecting a Vec
+    // of parts; the whole-string lowercase stays (Unicode
+    // lowercasing is context-sensitive, e.g. final sigma).
+    let lowered = raw.trim().trim_start_matches('#').trim().to_lowercase();
+    let mut out = String::with_capacity(lowered.len());
+    for part in lowered.split_whitespace() {
+        if !out.is_empty() {
+            out.push('-');
+        }
+        out.push_str(part);
+    }
+    out
 }
 
 /// Which slice of the store the note list shows.
@@ -1291,15 +1296,19 @@ impl Store {
     /// trashed notes are excluded, so a tag carried only by such
     /// notes does not appear at all.
     pub fn tag_counts(&self) -> Vec<(String, usize)> {
-        let mut counts: Vec<(String, usize)> = Vec::new();
+        // Hash-count by borrowed tag instead of a linear scan
+        // per tag occurrence (quadratic in distinct tags);
+        // the final sort makes output order identical.
+        let mut by_tag: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for note in self.notes.iter().filter(|n| !n.trashed && !n.archived) {
             for tag in &note.tags {
-                match counts.iter_mut().find(|(t, _)| t == tag) {
-                    Some((_, c)) => *c += 1,
-                    None => counts.push((tag.clone(), 1)),
-                }
+                *by_tag.entry(tag.as_str()).or_default() += 1;
             }
         }
+        let mut counts: Vec<(String, usize)> = by_tag
+            .into_iter()
+            .map(|(t, c)| (t.to_string(), c))
+            .collect();
         counts.sort();
         counts
     }
@@ -1801,22 +1810,29 @@ impl Store {
             });
             return out;
         }
-        out.sort_by(|a, b| {
+        // TitleAsc lowercases each title once (index-decorated)
+        // instead of twice per sort comparison.
+        let lowered: Vec<String> = if order == SortOrder::TitleAsc {
+            out.iter()
+                .map(|n| n.display_title().to_lowercase())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut indexed: Vec<(usize, &Note)> = out.into_iter().enumerate().collect();
+        indexed.sort_by(|(ia, a), (ib, b)| {
             b.pinned
                 .cmp(&a.pinned)
                 .then(match order {
                     SortOrder::UpdatedDesc => b.updated_at.cmp(&a.updated_at),
                     SortOrder::CreatedDesc => b.created_at.cmp(&a.created_at),
-                    SortOrder::TitleAsc => a
-                        .display_title()
-                        .to_lowercase()
-                        .cmp(&b.display_title().to_lowercase()),
+                    SortOrder::TitleAsc => lowered[*ia].cmp(&lowered[*ib]),
                     SortOrder::WordsDesc => words[&b.id].cmp(&words[&a.id]),
                 })
                 .then(a.display_title().cmp(b.display_title()))
                 .then(a.id.cmp(&b.id))
         });
-        out
+        indexed.into_iter().map(|(_, n)| n).collect()
     }
 
     pub fn count(&self, view: &View) -> usize {

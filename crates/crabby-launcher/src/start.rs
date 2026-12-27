@@ -43,7 +43,7 @@ fn valid_group_name(name: &str) -> Result<&str, String> {
     if name.is_empty() {
         return Err("group name is empty".into());
     }
-    if name.chars().count() > MAX_GROUP_NAME_CHARS {
+    if name.chars().take(MAX_GROUP_NAME_CHARS + 1).count() > MAX_GROUP_NAME_CHARS {
         return Err(format!(
             "group name is longer than {MAX_GROUP_NAME_CHARS} characters"
         ));
@@ -78,11 +78,9 @@ impl StartLayout {
         if self.groups.len() >= MAX_PIN_GROUPS {
             return Err(format!("at most {MAX_PIN_GROUPS} pin groups"));
         }
-        if self
-            .groups
-            .iter()
-            .any(|g| g.name.to_lowercase() == name.to_lowercase())
-        {
+        // Fold the candidate once, not once per group.
+        let folded = name.to_lowercase();
+        if self.groups.iter().any(|g| g.name.to_lowercase() == folded) {
             return Err(format!("a group named {name:?} already exists"));
         }
         self.groups.push(PinGroup {
@@ -101,11 +99,12 @@ impl StartLayout {
         // Same validation as create: a rename must not smuggle
         // in a name persistence would silently drop.
         let name = valid_group_name(name)?;
+        let folded = name.to_lowercase();
         if self
             .groups
             .iter()
             .enumerate()
-            .any(|(i, g)| i != index && g.name.to_lowercase() == name.to_lowercase())
+            .any(|(i, g)| i != index && g.name.to_lowercase() == folded)
         {
             return Err(format!("a group named {name:?} already exists"));
         }
@@ -245,7 +244,7 @@ impl StartLayout {
     }
 
     pub fn parse_line(line: &str) -> Option<PinGroup> {
-        if line.chars().count() > 8_192 {
+        if line.chars().take(8_193).count() > 8_192 {
             return None;
         }
         let mut parts = line.split('\t');
@@ -266,12 +265,13 @@ impl StartLayout {
             Vec::new()
         } else {
             let mut v: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             for id in ids.split(',') {
                 if v.len() >= MAX_GROUP_APPS {
                     return None; // more ids than the writer emits
                 }
                 let id = crate::persist::clean_app_id(id)?;
-                if v.contains(&id) {
+                if !seen.insert(id.clone()) {
                     return None; // duplicate id: not a line we wrote
                 }
                 v.push(id);
@@ -283,11 +283,23 @@ impl StartLayout {
 }
 
 fn escape(s: &str) -> String {
-    s.replace('%', "%25")
-        .replace('\t', "%09")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
-        .replace(',', "%2C")
+    // One pass, one allocation (was five replace passes,
+    // each rescanning and reallocating the whole string).
+    // Output is byte-identical: '%' is escaped in the same
+    // pass that introduces the other escapes, so introduced
+    // '%' characters are never re-escaped.
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '\t' => out.push_str("%09"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            ',' => out.push_str("%2C"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Strict inverse of `escape`: only the five uppercase escapes
@@ -427,7 +439,7 @@ pub fn recommended(
     for f in recent_files.iter().take(4_096) {
         if f.path.trim().is_empty()
             || f.path.trim() != f.path
-            || f.path.chars().count() > 4_096
+            || f.path.chars().take(4_097).count() > 4_096
             || f.path.contains("://")
             || f.path.ends_with(['/', '\\'])
             || f.opened_unix <= 0
@@ -462,8 +474,16 @@ pub fn recommended(
     });
     // Duplicates need not be adjacent after sorting (same file
     // opened at different times); keep the newest of each.
-    let mut seen = std::collections::HashSet::new();
-    out.retain(|item| seen.insert((item.kind, item.id.clone())));
+    // Keep-mask first so dedup borrows ids instead of
+    // cloning every one into the seen set.
+    let keep: Vec<bool> = {
+        let mut seen = std::collections::HashSet::new();
+        out.iter()
+            .map(|item| seen.insert((item.kind, item.id.as_str())))
+            .collect()
+    };
+    let mut keep = keep.into_iter();
+    out.retain(|_| keep.next().unwrap_or(false));
     out.truncate(limit);
     out
 }
@@ -475,6 +495,7 @@ pub fn recommended(
 /// under '#', which sorts first.
 pub fn letter_index(names: &[&str]) -> Vec<(char, usize)> {
     let mut out: Vec<(char, usize)> = Vec::new();
+    let mut seen: std::collections::HashSet<char> = std::collections::HashSet::new();
     for (i, name) in names.iter().enumerate() {
         let key = name
             .trim_start()
@@ -485,7 +506,7 @@ pub fn letter_index(names: &[&str]) -> Vec<(char, usize)> {
             .filter(|c| c.is_alphabetic() && !crate::is_format_spoof(*c))
             .and_then(|c| c.to_uppercase().next())
             .unwrap_or('#');
-        if !out.iter().any(|(k, _)| *k == key) {
+        if seen.insert(key) {
             out.push((key, i));
         }
     }

@@ -54,6 +54,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::datetime::DateTime;
 use crate::model::{CalendarStore, EventStatus};
+use crate::textfold::char_count_exceeds;
 
 /// Most events one plan considers; extras are counted truncated.
 pub const MAX_TRANSITION_EVENTS: usize = 10_000;
@@ -467,7 +468,7 @@ pub fn validate_transition_config(config: &TransitionConfig) -> Vec<TransitionDi
                 ),
             ));
         }
-        if route.mode.chars().count() > MAX_TRAVEL_MODE_CHARS {
+        if char_count_exceeds(&route.mode, MAX_TRAVEL_MODE_CHARS) {
             out.push(TransitionDiagnostic::new(
                 TransitionSeverity::Warning,
                 "override_mode_too_long",

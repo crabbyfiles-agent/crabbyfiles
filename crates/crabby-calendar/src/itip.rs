@@ -758,12 +758,9 @@ fn apply_one(
             // with PARTSTATs is one attendee answering for
             // everyone; refuse it whole rather than recording
             // answers nobody gave.
-            let mut distinct: Vec<String> = Vec::new();
+            let mut distinct: std::collections::HashSet<String> = std::collections::HashSet::new();
             for (addr, _) in &incoming.attendee_partstats {
-                let norm = normalize_addr(addr);
-                if !distinct.contains(&norm) {
-                    distinct.push(norm);
-                }
+                distinct.insert(normalize_addr(addr));
             }
             if distinct.len() > 1 {
                 return outcome(
@@ -2821,7 +2818,7 @@ pub fn build_invite_handoffs(
     let subject = format!("Invitation: {}", subject_title(&event.title));
     let summary = format!("Invitation to {}.", event.title.trim());
     let mut out = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for attendee in &event.attendees {
         let to = normalize_addr(attendee);
         if !valid_reply_addr(&to) {
@@ -2834,11 +2831,10 @@ pub fn build_invite_handoffs(
             notes.push(format!("Skipped {to}: that is the organizer."));
             continue;
         }
-        if seen.contains(&to) {
+        if !seen.insert(to.clone()) {
             notes.push(format!("Skipped duplicate attendee {to}."));
             continue;
         }
-        seen.push(to.clone());
         let plan = ReplyTransportPlan {
             state: ReplyTransportState::Blocked,
             method: Some(ItipMethod::Request),
