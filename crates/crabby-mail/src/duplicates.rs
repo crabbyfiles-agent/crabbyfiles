@@ -245,7 +245,10 @@ pub fn detect_duplicates(messages: &[Message]) -> DuplicateReport {
         // sender is in the key; also require dates within a
         // year so a yearly identical reminder is not flagged.
         let dates: Vec<i64> = idxs.iter().map(|&i| messages[i].date_unix).collect();
-        let span = dates.iter().max().unwrap() - dates.iter().min().unwrap();
+        // i128: hostile/imported dates at i64 extremes must
+        // not overflow the span into a false near-duplicate.
+        let span =
+            i128::from(*dates.iter().max().unwrap()) - i128::from(*dates.iter().min().unwrap());
         if span > 366 * 86_400 {
             continue;
         }
@@ -402,6 +405,18 @@ mod tests {
         let messages = vec![
             msg("1", None, "Reminder", "renew now", 0),
             msg("2", None, "Reminder", "renew now", 400 * 86_400),
+        ];
+        assert_eq!(detect_duplicates(&messages).groups.len(), 0);
+    }
+
+    #[test]
+    fn extreme_dates_do_not_overflow_span() {
+        // Hostile/imported dates at i64 extremes: the
+        // near-duplicate span check must not panic/wrap
+        // into grouping mail millennia apart.
+        let messages = vec![
+            msg("1", None, "Reminder", "renew now", i64::MIN),
+            msg("2", None, "Reminder", "renew now", i64::MAX),
         ];
         assert_eq!(detect_duplicates(&messages).groups.len(), 0);
     }

@@ -6,6 +6,16 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0011 cycle 2026-12-27: Mail extreme-date/range overflow hardening
+
+- Duplicate detection's near-duplicate date-span check
+  now uses i128, so messages dated at i64 extremes no
+  longer panic/wrap into a false near-duplicate group.
+  ESEARCH `PartialResult::count`/`all_count` tolerate
+  reversed or huge pub ranges (saturate/refuse), and
+  expansion reserves fallibly. Regression tests cover
+  both.
+
 ### Chief 0011 cycle 2026-12-27: Store display-math overflow hardening
 
 - Store ratings histogram (`total`/`avg100`/`line`) and
