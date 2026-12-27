@@ -878,7 +878,7 @@ pub fn execute_clear_cache(
                     return Err(format!(
                         "refusing to continue: {} became a symlink during clearing ({} removed so far)",
                         entry.path.display(),
-                        human_bytes(report.total_bytes + cleared.bytes_removed)
+                        human_bytes(report.total_bytes.saturating_add(cleared.bytes_removed))
                     ));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -886,7 +886,7 @@ pub fn execute_clear_cache(
                     return Err(format!(
                         "cannot inspect {} during clearing: {e} ({} removed so far)",
                         entry.path.display(),
-                        human_bytes(report.total_bytes + cleared.bytes_removed)
+                        human_bytes(report.total_bytes.saturating_add(cleared.bytes_removed))
                     ));
                 }
             }
@@ -901,19 +901,19 @@ pub fn execute_clear_cache(
                         cleared.dirs_removed += 1;
                     } else {
                         cleared.files_removed += 1;
-                        cleared.bytes_removed += entry.bytes;
+                        cleared.bytes_removed = cleared.bytes_removed.saturating_add(entry.bytes);
                     }
                 }
                 Err(e) => {
                     return Err(format!(
                         "failed removing {}: {e} ({} removed so far; cache/logs only)",
                         entry.path.display(),
-                        human_bytes(report.total_bytes + cleared.bytes_removed)
+                        human_bytes(report.total_bytes.saturating_add(cleared.bytes_removed))
                     ));
                 }
             }
         }
-        report.total_bytes += cleared.bytes_removed;
+        report.total_bytes = report.total_bytes.saturating_add(cleared.bytes_removed);
         report.cleared.push(cleared);
     }
     Ok(report)

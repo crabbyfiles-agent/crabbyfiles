@@ -145,9 +145,13 @@ pub fn safe_file_name(raw: &str) -> String {
 }
 
 /// `name.png` -> `name.png`, `name (2).png`, `name (3).png`, ...
-/// against the set of names already taken in the folder.
-pub fn dedupe_file_name(name: &str, taken: &[String]) -> String {
-    if !taken.iter().any(|t| t == name) {
+/// against the set of names already taken in the folder. A set,
+/// not a slice: ENEX import checks every resource (up to
+/// 10,000 notes x 256) against every name already in the
+/// attachment folder, and a linear scan per candidate made
+/// that quadratic in the folder size.
+pub fn dedupe_file_name(name: &str, taken: &HashSet<String>) -> String {
+    if !taken.contains(name) {
         return name.to_string();
     }
     let (stem, ext) = match name.rsplit_once('.') {
@@ -156,7 +160,7 @@ pub fn dedupe_file_name(name: &str, taken: &[String]) -> String {
     };
     for n in 2.. {
         let candidate = format!("{stem} ({n}){ext}");
-        if !taken.iter().any(|t| t == &candidate) {
+        if !taken.contains(&candidate) {
             return candidate;
         }
     }
@@ -313,7 +317,11 @@ pub fn audit(store: &Store) -> AttachmentReport {
             .collect();
         for att in &note.attachments {
             report.total_attachments += 1;
-            report.total_bytes += att.size_bytes;
+            // Saturating: `size_bytes` is a recorded figure a
+            // caller can set past any real file (public
+            // `add_attachment` takes it verbatim), so two huge
+            // records must saturate the total, not overflow.
+            report.total_bytes = report.total_bytes.saturating_add(att.size_bytes);
             match &att.sha256_hex {
                 Some(hash) => by_hash
                     .entry(hash.to_ascii_lowercase())
@@ -333,7 +341,11 @@ pub fn audit(store: &Store) -> AttachmentReport {
     }
     for group in by_hash.values() {
         if group.len() > 1 {
-            report.duplicate_bytes += group[1..].iter().map(|(_, size)| size).sum::<u64>();
+            report.duplicate_bytes = group[1..]
+                .iter()
+                .fold(report.duplicate_bytes, |acc, (_, size)| {
+                    acc.saturating_add(*size)
+                });
             report
                 .duplicate_groups
                 .push(group.iter().map(|(id, _)| *id).collect());
@@ -348,7 +360,7 @@ pub fn storage_by_notebook(store: &Store) -> Vec<(Option<Id>, u64, usize)> {
     for note in &store.notes {
         let entry = map.entry(note.notebook_id).or_default();
         for att in &note.attachments {
-            entry.0 += att.size_bytes;
+            entry.0 = entry.0.saturating_add(att.size_bytes);
             entry.1 += 1;
         }
     }
@@ -363,7 +375,9 @@ pub fn storage_by_notebook(store: &Store) -> Vec<(Option<Id>, u64, usize)> {
 pub fn quota_exceeded(store: &Store, quota_bytes: Option<u64>, incoming_bytes: u64) -> bool {
     match quota_bytes {
         None => false,
-        Some(quota) => audit(store).total_bytes + incoming_bytes > quota,
+        // Subtract form: a saturating-add compare would call
+        // total=u64::MAX + 1 "within" a u64::MAX quota.
+        Some(quota) => incoming_bytes > quota.saturating_sub(audit(store).total_bytes),
     }
 }
 
@@ -422,10 +436,13 @@ mod tests {
         assert!(long.len() <= 200 && long.ends_with(".png"), "{long}");
         let wide = safe_file_name(&format!("{}.png", "\u{e9}".repeat(200)));
         assert!(wide.len() <= 200 && wide.ends_with(".png"), "{wide}");
-        let taken = vec!["a.png".to_string(), "a (2).png".to_string()];
+        let taken: HashSet<String> = ["a.png".to_string(), "a (2).png".to_string()].into();
         assert_eq!(dedupe_file_name("a.png", &taken), "a (3).png");
         assert_eq!(dedupe_file_name("b.png", &taken), "b.png");
-        assert_eq!(dedupe_file_name("README", &["README".into()]), "README (2)");
+        assert_eq!(
+            dedupe_file_name("README", &["README".to_string()].into()),
+            "README (2)"
+        );
     }
 
     #[test]
@@ -499,6 +516,32 @@ mod tests {
             embed_markdown(&chart),
             "![chart.png](attachments/chart.png)"
         );
+    }
+
+    #[test]
+    fn huge_recorded_sizes_saturate_instead_of_overflowing() {
+        // `add_attachment` records `size_bytes` verbatim, so a
+        // caller (or a hand-edited store that bypassed the
+        // persist caps) can hold figures whose sum overflows
+        // u64. Totals must saturate, never panic or wrap.
+        let mut s = Store::new();
+        let n = s.create_note("T", "", None, 100);
+        let hash = sha256_hex(b"same");
+        s.add_attachment(
+            n,
+            "a.bin",
+            u64::MAX,
+            Some(hash.clone()),
+            "attachments/a.bin",
+            100,
+        );
+        s.add_attachment(n, "b.bin", u64::MAX, Some(hash), "attachments/b.bin", 100);
+        let report = audit(&s);
+        assert_eq!(report.total_bytes, u64::MAX);
+        assert_eq!(report.duplicate_bytes, u64::MAX);
+        assert_eq!(storage_by_notebook(&s)[0].1, u64::MAX);
+        assert!(quota_exceeded(&s, Some(u64::MAX), 1));
+        assert_eq!(s.stats().attachment_bytes, u64::MAX);
     }
 
     #[test]

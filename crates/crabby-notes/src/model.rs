@@ -1760,9 +1760,14 @@ impl Store {
             stats.checklist_done += done;
             stats.checklist_total += total;
             stats.attachments += note.attachments.len();
-            stats.attachment_bytes = stats
-                .attachment_bytes
-                .saturating_add(note.attachments.iter().map(|a| a.size_bytes).sum::<u64>());
+            // Fold saturating per attachment: summing first
+            // would overflow before the outer saturating_add.
+            stats.attachment_bytes = note
+                .attachments
+                .iter()
+                .fold(stats.attachment_bytes, |acc, a| {
+                    acc.saturating_add(a.size_bytes)
+                });
         }
         stats
     }
