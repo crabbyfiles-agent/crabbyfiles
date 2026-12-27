@@ -247,15 +247,7 @@ fn unesc(s: &str) -> Option<String> {
 /// Canonical decimal: optional `-`, digits, no `+`, no leading zeros,
 /// no `-0`. `serialize_views` only ever writes this form.
 fn canonical_i64(s: &str) -> Option<i64> {
-    let digits = s.strip_prefix('-').unwrap_or(s);
-    if digits.is_empty()
-        || !digits.bytes().all(|b| b.is_ascii_digit())
-        || (digits.len() > 1 && digits.starts_with('0'))
-        || s == "-0"
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_i64_option(s)
 }
 
 /// Serialize validated views. Fallible: more than MAX_VIEWS,
