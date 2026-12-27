@@ -947,19 +947,34 @@ impl ExtensionHistory {
             return Ok(Vec::new());
         };
         let item = &self.items[self.position_of_seq(seq)];
+        let view = |v: &Visit| VisitItem {
+            id: item.id.to_string(),
+            visit_id: v.visit_id.to_string(),
+            visit_time_ms: Some(v.visit_time_ms),
+            referring_visit_id: v.referring_visit_id.to_string(),
+            transition: v.transition,
+            is_local: true,
+        };
+        // Visits are appended in recording order, so the
+        // stored list is normally already oldest-first and
+        // a linear sortedness check replaces the old
+        // collect-then-sort (an extra Vec plus
+        // O(v log v) on every call, up to 100,000 visits
+        // on one URL). A backwards clock or a hand-ordered
+        // profile can still leave the list unsorted; only
+        // then pay for the sort, with the same stable
+        // (time, visit ID) ordering as before.
+        if item
+            .visits
+            .is_sorted_by_key(|v| (v.visit_time_ms, v.visit_id))
+        {
+            let mut out = Vec::with_capacity(item.visits.len());
+            out.extend(item.visits.iter().map(view));
+            return Ok(out);
+        }
         let mut visits: Vec<&Visit> = item.visits.iter().collect();
         visits.sort_by_key(|v| (v.visit_time_ms, v.visit_id));
-        Ok(visits
-            .into_iter()
-            .map(|v| VisitItem {
-                id: item.id.to_string(),
-                visit_id: v.visit_id.to_string(),
-                visit_time_ms: Some(v.visit_time_ms),
-                referring_visit_id: v.referring_visit_id.to_string(),
-                transition: v.transition,
-                is_local: true,
-            })
-            .collect())
+        Ok(visits.into_iter().map(view).collect())
     }
 
     /// `history.deleteUrl`. Deleting a URL that is not in
@@ -2179,5 +2194,51 @@ mod tests {
             hits.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
             vec!["1", "5", "4", "3", "2"]
         );
+    }
+
+    #[test]
+    fn chief1211_get_visits_sorted_fast_path_and_unsorted_fallback() {
+        // Monotonic recording (the normal case, large N):
+        // visits come back oldest-first, visit IDs in
+        // recording order, equal times tied by visit ID.
+        let mut h = ExtensionHistory::new();
+        for i in 0..10_000u64 {
+            h.add_url("https://example.com/hot", T0 + i / 2).unwrap();
+        }
+        let visits = h.get_visits("https://example.com/hot").unwrap();
+        assert_eq!(visits.len(), 10_000);
+        for (i, v) in visits.iter().enumerate() {
+            assert_eq!(v.visit_id, (i + 1).to_string());
+            assert_eq!(v.visit_time_ms, Some(T0 + i as u64 / 2));
+        }
+
+        // A backwards clock leaves the stored list
+        // unsorted; get_visits must still return the
+        // (time, visit ID) ordering, not recording order.
+        let mut h = ExtensionHistory::new();
+        h.add_url("https://example.com/a", T0 + 3_000).unwrap();
+        h.add_url("https://example.com/a", T0 + 1_000).unwrap();
+        h.add_url("https://example.com/a", T0 + 1_000).unwrap();
+        h.add_url("https://example.com/a", T0 + 2_000).unwrap();
+        let visits = h.get_visits("https://example.com/a").unwrap();
+        assert_eq!(
+            visits
+                .iter()
+                .map(|v| (v.visit_time_ms, v.visit_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (Some(T0 + 1_000), "2"),
+                (Some(T0 + 1_000), "3"),
+                (Some(T0 + 2_000), "4"),
+                (Some(T0 + 3_000), "1"),
+            ]
+        );
+        // Unvisited and invalid URLs keep their old
+        // answers on both paths.
+        assert!(h
+            .get_visits("https://unvisited.example/")
+            .unwrap()
+            .is_empty());
+        assert!(h.get_visits("javascript:alert(1)").is_err());
     }
 }

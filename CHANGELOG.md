@@ -6,6 +6,44 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1211 cycle 2026-12-27: Browser library bulk scans stop allocating per row; active badge and getVisits short-circuit
+
+- `matches_tokens` (history/bookmark/download/reading-list
+  and extension-history search) lowercased and allocated
+  every field of every row up front -- title + URL per
+  row, every snapshot paragraph per reading-list row --
+  even when the first field settled the query. Fields
+  are now visited once with a matched-token mask, the
+  scan stops when every token has matched, ASCII fields
+  are searched case-insensitively in place (linear
+  `contains` for lowercase fields and long tokens, so no
+  quadratic window scan on crafted repeats), and only a
+  reached non-ASCII field pays for exact Unicode
+  lowering (final-sigma, ß, İ, Kelvin-sign cases pinned
+  against the old spelling, plus the >32-token fallback).
+- Bulk helpers in the same module: `clean_display_text`
+  is one pass/one allocation (was collect, trim, collect,
+  copy) on the restore/import per-row path, `folders()`
+  dedupes on borrowed names and clones only unique
+  folders (was a clone per bookmark at the 10,000 cap),
+  and bookmark export writes escaped fields straight
+  into the output (`html_escape` is a single pass; the
+  chained `replace` spelling scanned/allocated five
+  times per field, plus a `format!` temp per row).
+- The toolbar downloads badge asked `active_count() > 0`
+  every frame, scanning all 1,000 rows at the cap; it
+  now uses `Downloads::has_active`, which stops at the
+  first active row (newest-first, so normally the first
+  few). `active_count` itself is unchanged and exact.
+- `history.getVisits` collected and sorted every visit
+  on each call (up to 100,000 on one URL) although
+  visits are appended in recording order: a linear
+  sortedness check now takes the direct path, and only
+  an unsorted stored list (backwards clock, hand-ordered
+  profile) pays for the same stable (time, visit ID)
+  sort as before. Ordering, unvisited-URL, and
+  invalid-URL answers are unchanged, pinned by a
+  10,000-visit monotonic case and an out-of-order case.
 ### Chief 1211 cycle 2026-12-27: Mail phrase search linear in matching docs
 
 - Mail search-index phrase clauses no longer rescan every
