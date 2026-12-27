@@ -572,4 +572,76 @@ mod tests {
         assert_eq!(levenshtein("abc", "abc"), 0);
         assert!(levenshtein("abc", "xyz") >= 3);
     }
+
+    #[test]
+    fn tag_merge_suggestions_large_tag_set() {
+        // Regression seed: tag_merge_suggestions compared every
+        // pair of distinct tags (allocating both separator norms
+        // per pair and running full Levenshtein DP), so a vault
+        // with a few thousand distinct tags paid millions of
+        // pair checks. Planted near-duplicates must still be
+        // found among 3_000 unrelated same-length tags.
+        let mut store = demo_store(0);
+        let template = store.notes[0].clone();
+        store.notes.clear();
+        for i in 0..3_000usize {
+            let mut note = template.clone();
+            note.id = (i + 1) as Id;
+            note.title = format!("Note {i}");
+            note.body = "x".into();
+            note.tags = vec![format!(
+                "tag{:010x}",
+                (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            )];
+            note.archived = false;
+            note.trashed = false;
+            store.notes.push(note);
+        }
+        for (id, tag) in [(9_001, "project"), (9_002, "projects"), (9_003, "proj-ect")] {
+            let mut note = template.clone();
+            note.id = id;
+            note.title = format!("Planted {id}");
+            note.body = "x".into();
+            note.tags = vec![tag.into()];
+            note.archived = false;
+            note.trashed = false;
+            store.notes.push(note);
+        }
+        let suggestions = tag_merge_suggestions(&store);
+        assert!(suggestions.iter().any(|s| {
+            (s.from_tag == "projects" && s.to_tag == "project")
+                || (s.from_tag == "project" && s.to_tag == "projects")
+        }));
+        assert!(suggestions.iter().any(|s| {
+            (s.from_tag == "proj-ect" && s.to_tag == "project")
+                || (s.from_tag == "project" && s.to_tag == "proj-ect")
+        }));
+    }
+
+    #[test]
+    fn note_health_large_orphan_vault() {
+        // Regression seed: note_health checked
+        // `orphans.contains(&note.id)` (linear Vec scan) for
+        // every live note, quadratic in vault size when most
+        // notes are orphans.
+        let mut store = demo_store(0);
+        let template = store.notes[0].clone();
+        store.notes.clear();
+        let n = 30_000usize;
+        for i in 0..n {
+            let mut note = template.clone();
+            note.id = (i + 1) as Id;
+            note.title = format!("Note {i}");
+            note.body = "x".into();
+            note.tags = vec!["t".into()];
+            note.archived = false;
+            note.trashed = false;
+            note.updated_at = 0;
+            store.notes.push(note);
+        }
+        let health = note_health(&store, 0);
+        assert_eq!(health.live_notes, n);
+        assert_eq!(health.orphan_notes, n);
+        assert_eq!(health.rows.len(), MAX_HEALTH_ROWS);
+    }
 }
