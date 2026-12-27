@@ -264,6 +264,19 @@ pub struct ExtensionHistory {
     /// the cap) on each recorded navigation that named a
     /// referrer.
     visit_ids: HashSet<u64>,
+    /// Reverse referring-visit index: visit ID -> the
+    /// visits that name it as referrer, as (item sequence,
+    /// referring visit ID). `deserialize` refuses a state
+    /// whose referring ID names a missing visit, so every
+    /// mutator that removes visits must clear the referring
+    /// ID of survivors that pointed at them; without this
+    /// index that meant scanning every visit on each point
+    /// deletion. Maintained by `record_visit` /
+    /// `push_item`, rebuilt by `rebuild_index` (which also
+    /// renumbers the sequences stored here), cleared by
+    /// `delete_all`, and pruned by `detach_removed_visits`
+    /// on the deletion paths.
+    referrers: HashMap<u64, Vec<(u64, u64)>>,
     /// Total stored visits, maintained incrementally:
     /// summing per-item visit counts made `visit_count`
     /// and the cap check in `enforce_caps` linear per
@@ -301,6 +314,7 @@ impl ExtensionHistory {
             removed_seqs: Vec::new(),
             next_seq: 0,
             visit_ids: HashSet::new(),
+            referrers: HashMap::new(),
             total_visits: 0,
         }
     }
@@ -323,6 +337,7 @@ impl ExtensionHistory {
         self.url_index.clear();
         self.removed_seqs.clear();
         self.visit_ids.clear();
+        self.referrers.clear();
         self.total_visits = 0;
         for (index, item) in self.items.iter().enumerate() {
             self.url_index
@@ -330,6 +345,14 @@ impl ExtensionHistory {
                 .or_insert(index as u64);
             self.visit_ids
                 .extend(item.visits.iter().map(|v| v.visit_id));
+            for visit in &item.visits {
+                if visit.referring_visit_id != 0 {
+                    self.referrers
+                        .entry(visit.referring_visit_id)
+                        .or_default()
+                        .push((index as u64, visit.visit_id));
+                }
+            }
             self.total_visits += item.visits.len();
         }
         self.next_seq = self.items.len() as u64;
@@ -387,6 +410,69 @@ impl ExtensionHistory {
         removed
     }
 
+    /// Maintain the referring-visit invariant for visits
+    /// about to be removed, given as (visit ID, item
+    /// sequence, referring visit ID) while those sequences
+    /// still name live items. Surviving visits that named
+    /// a removed visit as referrer have the ID cleared to
+    /// 0 (the visit itself stays; only the dangling edge
+    /// goes), grouped by item so each touched item is
+    /// scanned once and untouched items not at all. The
+    /// removed visits' own outgoing edges are pruned from
+    /// the reverse index so a later deletion of their
+    /// referrer does not chase visits that no longer
+    /// exist. Duplicated entries are harmless.
+    fn detach_removed_visits(&mut self, removed: &[(u64, u64, u64)]) {
+        if removed.is_empty() {
+            return;
+        }
+        let removed_ids: HashSet<u64> = removed.iter().map(|&(id, _, _)| id).collect();
+        // Clear surviving referrers of removed visits.
+        let mut clear_by_seq: HashMap<u64, HashSet<u64>> = HashMap::new();
+        for &(visit_id, _, _) in removed {
+            if let Some(children) = self.referrers.remove(&visit_id) {
+                for (seq, child_id) in children {
+                    if !removed_ids.contains(&child_id) {
+                        clear_by_seq.entry(seq).or_default().insert(child_id);
+                    }
+                }
+            }
+        }
+        for (seq, child_ids) in clear_by_seq {
+            let position = self.position_of_seq(seq);
+            for visit in &mut self.items[position].visits {
+                if child_ids.contains(&visit.visit_id) {
+                    debug_assert!(removed_ids.contains(&visit.referring_visit_id));
+                    visit.referring_visit_id = 0;
+                }
+            }
+        }
+        // Prune removed visits from their referrer's entry
+        // when that referrer survives (when it is removed
+        // too, its whole entry went above).
+        let mut prune_by_parent: HashMap<u64, HashSet<u64>> = HashMap::new();
+        for &(visit_id, _, referring) in removed {
+            if referring != 0 && !removed_ids.contains(&referring) {
+                prune_by_parent
+                    .entry(referring)
+                    .or_default()
+                    .insert(visit_id);
+            }
+        }
+        for (parent, child_ids) in prune_by_parent {
+            let emptied = match self.referrers.get_mut(&parent) {
+                Some(children) => {
+                    children.retain(|&(_, child_id)| !child_ids.contains(&child_id));
+                    children.is_empty()
+                }
+                None => false,
+            };
+            if emptied {
+                self.referrers.remove(&parent);
+            }
+        }
+    }
+
     /// Append a new item, assigning its sequence.
     fn push_item(&mut self, item: Item) {
         let seq = self.next_seq;
@@ -394,6 +480,14 @@ impl ExtensionHistory {
         self.url_index.insert(item.url.clone(), seq);
         self.visit_ids
             .extend(item.visits.iter().map(|v| v.visit_id));
+        for visit in &item.visits {
+            if visit.referring_visit_id != 0 {
+                self.referrers
+                    .entry(visit.referring_visit_id)
+                    .or_default()
+                    .push((seq, visit.visit_id));
+            }
+        }
         self.total_visits += item.visits.len();
         self.items.push(item);
     }
@@ -455,14 +549,15 @@ impl ExtensionHistory {
             .next_visit_id
             .checked_add(1)
             .ok_or_else(|| "history visit IDs exhausted".to_string())?;
-        let pos = match self.url_index.get(&url) {
-            Some(&seq) => self.position_of_seq(seq),
+        let (pos, seq) = match self.url_index.get(&url) {
+            Some(&seq) => (self.position_of_seq(seq), seq),
             None => {
                 let id = self.next_item_id;
                 self.next_item_id = self
                     .next_item_id
                     .checked_add(1)
                     .ok_or_else(|| "history item IDs exhausted".to_string())?;
+                let seq = self.next_seq;
                 self.push_item(Item {
                     id,
                     url: url.clone(),
@@ -472,7 +567,7 @@ impl ExtensionHistory {
                     visits: Vec::new(),
                     last_visit_time_ms: None,
                 });
-                self.items.len() - 1
+                (self.items.len() - 1, seq)
             }
         };
         self.visit_ids.insert(visit.visit_id);
@@ -491,7 +586,13 @@ impl ExtensionHistory {
         });
         item.visits.push(visit.clone());
         let view = item.view();
-        let visit_view = VisitItem {
+        if referring != 0 {
+            self.referrers
+                .entry(referring)
+                .or_default()
+                .push((seq, visit.visit_id));
+        }
+        let mut visit_view = VisitItem {
             id: view.id.clone(),
             visit_id: visit.visit_id.to_string(),
             visit_time_ms: Some(visit.visit_time_ms),
@@ -500,6 +601,13 @@ impl ExtensionHistory {
             is_local: true,
         };
         let evicted = self.enforce_caps();
+        // Cap enforcement may have evicted or pruned the
+        // referrer this visit named (clearing the stored
+        // edge); the reported visit must not name a visit
+        // that no longer exists either.
+        if referring != 0 && !self.visit_ids.contains(&referring) {
+            visit_view.referring_visit_id = "0".to_string();
+        }
         Ok(Some(RecordOutcome {
             item: view,
             visit: visit_view,
@@ -664,6 +772,33 @@ impl ExtensionHistory {
             }
         }
 
+        // Clear referring IDs that name visits this pass
+        // removes (evicted items' visits and pruned
+        // visits), while sequences still name live items:
+        // a surviving visit must never point at a missing
+        // visit, or the persisted state would refuse to
+        // load. Only evicted/pruned items are scanned for
+        // the removed set, which the sweep below scans
+        // anyway.
+        let mut removed_visits: Vec<(u64, u64, u64)> = Vec::new();
+        for (pos, item) in self.items.iter().enumerate() {
+            if evict[pos] {
+                removed_visits.extend(
+                    item.visits
+                        .iter()
+                        .map(|v| (v.visit_id, seqs[pos], v.referring_visit_id)),
+                );
+            } else if pruned_per_item[pos] > 0 {
+                removed_visits.extend(
+                    item.visits
+                        .iter()
+                        .filter(|v| pruned_ids.contains(&v.visit_id))
+                        .map(|v| (v.visit_id, seqs[pos], v.referring_visit_id)),
+                );
+            }
+        }
+        self.detach_removed_visits(&removed_visits);
+
         // Apply in one sweep: drop evicted items, drop
         // pruned visits from the rest, decrement counts
         // exactly as the one-at-a-time loop did
@@ -756,22 +891,50 @@ impl ExtensionHistory {
                 "maxResults is past the {MAX_HISTORY_SEARCH_RESULTS} subset cap"
             ));
         }
+        if query.max_results == 0 {
+            return Ok(Vec::new());
+        }
         let tokens = query_tokens(&query.text);
+        // The cached last-visit time settles the window
+        // check for most items: it is the maximum visit
+        // time, so before the window no visit is inside,
+        // and inside the window that visit itself is.
+        // Only an item whose last visit is after the
+        // window end can straddle it, and only those scan
+        // their visits (previously every item scanned
+        // every visit, up to 100,000 on one URL).
         let mut hits: Vec<&Item> = self
             .items
             .iter()
             .filter(|item| {
-                item.visits.iter().any(|v| {
-                    v.visit_time_ms >= query.start_time_ms && v.visit_time_ms <= query.end_time_ms
-                }) && matches_tokens([item.title.as_str(), item.url.as_str()], &tokens)
+                let Some(last) = item.last_visit_time_ms else {
+                    return false;
+                };
+                if last < query.start_time_ms {
+                    return false;
+                }
+                matches_tokens([item.title.as_str(), item.url.as_str()], &tokens)
+                    && (last <= query.end_time_ms
+                        || item.visits.iter().any(|v| {
+                            v.visit_time_ms >= query.start_time_ms
+                                && v.visit_time_ms <= query.end_time_ms
+                        }))
             })
             .collect();
-        hits.sort_by(|a, b| {
+        // Most recent first, ties by higher item ID (a
+        // total order, IDs being unique). Select the top
+        // `max_results` before sorting so a small cap
+        // does not pay a full sort of every hit.
+        let by_recency = |a: &&Item, b: &&Item| {
             b.last_visit_time_ms
                 .cmp(&a.last_visit_time_ms)
                 .then(b.id.cmp(&a.id))
-        });
-        hits.truncate(query.max_results);
+        };
+        if hits.len() > query.max_results {
+            hits.select_nth_unstable_by(query.max_results - 1, by_recency);
+            hits.truncate(query.max_results);
+        }
+        hits.sort_by(by_recency);
         Ok(hits.into_iter().map(|i| i.view()).collect())
     }
 
@@ -806,6 +969,16 @@ impl ExtensionHistory {
         let Some(&seq) = self.url_index.get(&url) else {
             return Ok(None);
         };
+        // Survivors that named one of this item's visits
+        // as referrer get the ID cleared, via the reverse
+        // index, before the item (and its sequence) goes.
+        let position = self.position_of_seq(seq);
+        let removed: Vec<(u64, u64, u64)> = self.items[position]
+            .visits
+            .iter()
+            .map(|v| (v.visit_id, seq, v.referring_visit_id))
+            .collect();
+        self.detach_removed_visits(&removed);
         let item = self.remove_at_seq(seq);
         Ok(Some(HistoryRemoved {
             all_history: false,
@@ -822,6 +995,18 @@ impl ExtensionHistory {
         if start_time_ms > end_time_ms {
             return Err("startTime is after endTime".into());
         }
+        // Visits inside the window, collected first (the
+        // same O(visits) class as the sweep below) so the
+        // sweep can clear referring IDs naming them: a
+        // surviving visit must never point at a removed
+        // one, whichever item held it.
+        let removed_ids: HashSet<u64> = self
+            .items
+            .iter()
+            .flat_map(|item| item.visits.iter())
+            .filter(|v| v.visit_time_ms >= start_time_ms && v.visit_time_ms <= end_time_ms)
+            .map(|v| v.visit_id)
+            .collect();
         let mut visits_removed = 0usize;
         let mut urls = Vec::new();
         let mut kept = Vec::with_capacity(self.items.len());
@@ -835,6 +1020,11 @@ impl ExtensionHistory {
                 }
                 !inside
             });
+            for visit in &mut item.visits {
+                if removed_ids.contains(&visit.referring_visit_id) {
+                    visit.referring_visit_id = 0;
+                }
+            }
             let gone = before - item.visits.len();
             visits_removed += gone;
             if item.visits.is_empty() && gone > 0 {
@@ -883,6 +1073,7 @@ impl ExtensionHistory {
         self.removed_seqs.clear();
         self.next_seq = 0;
         self.visit_ids.clear();
+        self.referrers.clear();
         self.total_visits = 0;
         HistoryRemoved {
             all_history: true,
@@ -1140,6 +1331,7 @@ impl ExtensionHistory {
             removed_seqs: Vec::new(),
             next_seq: 0,
             visit_ids: HashSet::new(),
+            referrers: HashMap::new(),
             total_visits: 0,
         };
         history.rebuild_index();
@@ -1483,10 +1675,10 @@ mod tests {
         // index fell out of sync.
         let mut h = ExtensionHistory::new();
         // Referrers chain within one URL only, and the
-        // range deletion below takes the newest visits:
-        // deleting a visit another visit refers to leaves
-        // a dangling referring ID that deserialize refuses
-        // (pre-existing semantics, not this index work).
+        // range deletion below takes the newest visits.
+        // Deleting a visit another visit refers to clears
+        // the survivor's referring ID (the invariant the
+        // round trip below relies on).
         let mut last_visit: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         for i in 0..120u64 {
@@ -1720,5 +1912,272 @@ mod tests {
         assert_eq!(evicted.urls, vec!["https://example.com/j0".to_string()]);
         assert!(h.get_visits("https://example.com/j0").unwrap().is_empty());
         assert_eq!(h.get_visits("https://example.com/j1").unwrap().len(), 1);
+    }
+
+    fn round_trip(h: &ExtensionHistory) {
+        // The invariant every deletion path must keep:
+        // serialize/deserialize (which refuses dangling
+        // referring IDs whole) accepts the state and
+        // reproduces it exactly.
+        let loaded = ExtensionHistory::deserialize(&h.serialize()).unwrap();
+        assert_eq!(&loaded, h);
+        assert_eq!(loaded.serialize(), h.serialize());
+    }
+
+    #[test]
+    fn chief1141_delete_url_clears_dangling_referrers() {
+        // Chain A <- B <- C across three items.
+        let mut h = ExtensionHistory::new();
+        let a = h.add_url("https://a.example/", T0).unwrap();
+        let b = h
+            .record_visit(
+                "https://b.example/",
+                "B",
+                TransitionType::Link,
+                Some(&a.visit.visit_id),
+                false,
+                T0 + 1_000,
+            )
+            .unwrap()
+            .unwrap();
+        let c = h
+            .record_visit(
+                "https://c.example/",
+                "C",
+                TransitionType::Link,
+                Some(&b.visit.visit_id),
+                false,
+                T0 + 2_000,
+            )
+            .unwrap()
+            .unwrap();
+        // Deleting A clears B's referring ID; C still
+        // names B, which survives.
+        h.delete_url("https://a.example/").unwrap();
+        let b_visits = h.get_visits("https://b.example/").unwrap();
+        assert_eq!(b_visits[0].referring_visit_id, "0");
+        let c_visits = h.get_visits("https://c.example/").unwrap();
+        assert_eq!(c_visits[0].referring_visit_id, b.visit.visit_id);
+        round_trip(&h);
+        // Deleting B then clears C's.
+        h.delete_url("https://b.example/").unwrap();
+        let c_visits = h.get_visits("https://c.example/").unwrap();
+        assert_eq!(c_visits[0].visit_id, c.visit.visit_id);
+        assert_eq!(c_visits[0].referring_visit_id, "0");
+        round_trip(&h);
+    }
+
+    #[test]
+    fn chief1141_delete_range_clears_dangling_referrers() {
+        // Cross-item: B refers to A; the range takes only
+        // A's visit, so A leaves and B's edge clears.
+        let mut h = ExtensionHistory::new();
+        let a = h.add_url("https://a.example/", T0).unwrap();
+        h.record_visit(
+            "https://b.example/",
+            "B",
+            TransitionType::Link,
+            Some(&a.visit.visit_id),
+            false,
+            T0 + 10_000,
+        )
+        .unwrap();
+        let out = h.delete_range(T0, T0).unwrap();
+        assert_eq!(out.visits_removed, 1);
+        assert_eq!(out.removed.unwrap().urls, vec!["https://a.example/"]);
+        let b_visits = h.get_visits("https://b.example/").unwrap();
+        assert_eq!(b_visits[0].referring_visit_id, "0");
+        round_trip(&h);
+
+        // Same-item partial: x1 <- x2 <- x3 on one URL;
+        // the range takes only x2, x3's edge clears and
+        // x1 is untouched.
+        let mut h = ExtensionHistory::new();
+        let x1 = h.add_url("https://x.example/", T0).unwrap();
+        let x2 = h
+            .record_visit(
+                "https://x.example/",
+                "X",
+                TransitionType::Link,
+                Some(&x1.visit.visit_id),
+                false,
+                T0 + 1_000,
+            )
+            .unwrap()
+            .unwrap();
+        h.record_visit(
+            "https://x.example/",
+            "X",
+            TransitionType::Link,
+            Some(&x2.visit.visit_id),
+            false,
+            T0 + 2_000,
+        )
+        .unwrap();
+        let out = h.delete_range(T0 + 1_000, T0 + 1_000).unwrap();
+        assert_eq!(out.visits_removed, 1);
+        assert!(out.removed.is_none());
+        let visits = h.get_visits("https://x.example/").unwrap();
+        assert_eq!(visits.len(), 2);
+        assert_eq!(visits[0].visit_id, x1.visit.visit_id);
+        assert_eq!(visits[1].referring_visit_id, "0");
+        round_trip(&h);
+    }
+
+    #[test]
+    fn chief1141_cap_pruning_clears_referrers_and_outcome() {
+        // At the visit cap: item A holds one visit, item B
+        // the rest. B's oldest visit (id 2) is named as
+        // referrer by B's next visit (id 3). One more
+        // recorded visit to B, also naming id 2, prunes
+        // id 2 (oldest prunable); both edges clear and the
+        // reported outcome names no missing visit.
+        let b_visits = MAX_HISTORY_VISITS - 1;
+        let mut text = String::from("# crabby-extension-history v1\n");
+        text.push_str(&format!("next\t3\t{}\n", MAX_HISTORY_VISITS + 1));
+        text.push_str("item\t1\t1\t0\thttps://a.example/\tA\n");
+        text.push_str(&format!("item\t2\t{b_visits}\t0\thttps://b.example/\tB\n"));
+        text.push_str(&format!("visit\t1\t1\t{T0}\t0\tlink\n"));
+        for id in 2..=MAX_HISTORY_VISITS as u64 {
+            let referring = if id == 3 { 2 } else { 0 };
+            text.push_str(&format!("visit\t{id}\t2\t{}\t{referring}\tlink\n", T0 + id));
+        }
+        let mut h = ExtensionHistory::deserialize(&text).unwrap();
+        assert_eq!(h.visit_count(), MAX_HISTORY_VISITS);
+        let outcome = h
+            .record_visit(
+                "https://b.example/",
+                "B",
+                TransitionType::Link,
+                Some("2"),
+                false,
+                T0 + 200_000,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(outcome.evicted.is_none());
+        assert_eq!(outcome.visit.referring_visit_id, "0");
+        assert_eq!(h.visit_count(), MAX_HISTORY_VISITS);
+        let visits = h.get_visits("https://b.example/").unwrap();
+        assert_eq!(visits[0].visit_id, "3");
+        assert_eq!(visits[0].referring_visit_id, "0");
+        round_trip(&h);
+    }
+
+    #[test]
+    fn chief1141_item_cap_eviction_clears_referrers_and_outcome() {
+        // At the item cap, item 2's visit names item 1's
+        // (the least-recently-visited). Recording a new
+        // item naming that same visit evicts item 1; the
+        // survivor's edge and the outcome both clear.
+        let mut text = String::from("# crabby-extension-history v1\n");
+        text.push_str(&format!(
+            "next\t{}\t{}\n",
+            MAX_HISTORY_ITEMS + 1,
+            MAX_HISTORY_ITEMS + 1
+        ));
+        for i in 0..MAX_HISTORY_ITEMS {
+            text.push_str(&format!(
+                "item\t{}\t1\t0\thttps://example.com/j{i}\tJ{i}\n",
+                i + 1
+            ));
+        }
+        for i in 0..MAX_HISTORY_ITEMS {
+            let referring = if i == 1 { 1 } else { 0 };
+            text.push_str(&format!(
+                "visit\t{}\t{}\t{}\t{referring}\tlink\n",
+                i + 1,
+                i + 1,
+                T0 + i as u64
+            ));
+        }
+        let mut h = ExtensionHistory::deserialize(&text).unwrap();
+        let outcome = h
+            .record_visit(
+                "https://example.com/new",
+                "New",
+                TransitionType::Link,
+                Some("1"),
+                false,
+                T0 + 999_999,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            outcome.evicted.expect("eviction reported").urls,
+            vec!["https://example.com/j0".to_string()]
+        );
+        assert_eq!(outcome.visit.referring_visit_id, "0");
+        let j1 = h.get_visits("https://example.com/j1").unwrap();
+        assert_eq!(j1[0].referring_visit_id, "0");
+        round_trip(&h);
+    }
+
+    #[test]
+    fn chief1141_search_window_edges_and_top_n_ties() {
+        let mut h = ExtensionHistory::new();
+        // Straddling item: visits before and after the
+        // window below, none inside it.
+        h.add_url("https://straddle.example/", T0).unwrap();
+        h.add_url("https://straddle.example/", T0 + 10_000).unwrap();
+        h.add_url("https://inside.example/", T0 + 5_500).unwrap();
+        h.add_url("https://before.example/", T0 + 1_000).unwrap();
+
+        let mut windowed = query("");
+        windowed.start_time_ms = T0 + 5_000;
+        windowed.end_time_ms = T0 + 6_000;
+        let hits = h.search(&windowed).unwrap();
+        assert_eq!(hits.len(), 1, "straddling item has no visit inside");
+        assert_eq!(hits[0].url, "https://inside.example/");
+
+        // Window covering only the straddler's early visit
+        // (last visit after the window end) still hits.
+        windowed.start_time_ms = T0;
+        windowed.end_time_ms = T0;
+        let hits = h.search(&windowed).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://straddle.example/");
+
+        // Inclusive edges: last visit exactly at start and
+        // exactly at end both count; last before start
+        // does not.
+        windowed.start_time_ms = T0 + 5_500;
+        windowed.end_time_ms = T0 + 5_500;
+        let hits = h.search(&windowed).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://inside.example/");
+        windowed.start_time_ms = T0 + 1_001;
+        windowed.end_time_ms = T0 + 4_999;
+        assert!(h.search(&windowed).unwrap().is_empty());
+
+        // Top-N selection keeps the ordering exact: ties
+        // on last-visit time break by higher item ID, and
+        // a newer low-ID item outranks older high-ID ones.
+        let mut h = ExtensionHistory::new();
+        for i in 0..5 {
+            h.add_url(&format!("https://tie.example/{i}"), T0).unwrap();
+        }
+        let mut capped = query("");
+        capped.max_results = 2;
+        let hits = h.search(&capped).unwrap();
+        assert_eq!(
+            hits.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
+            vec!["5", "4"]
+        );
+        h.add_url("https://tie.example/0", T0 + 1_000).unwrap();
+        capped.max_results = 3;
+        let hits = h.search(&capped).unwrap();
+        assert_eq!(
+            hits.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
+            vec!["1", "5", "4"]
+        );
+        // Cap above the hit count returns everything,
+        // still ordered.
+        capped.max_results = 100;
+        let hits = h.search(&capped).unwrap();
+        assert_eq!(
+            hits.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
+            vec!["1", "5", "4", "3", "2"]
+        );
     }
 }

@@ -6,6 +6,38 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1141 cycle 2026-12-27: Browser extension-history dangling referrers fixed, search bounded
+
+- Bug: persisted extension history refuses to load whole
+  if a visit's referring visit ID names a missing visit,
+  but `deleteUrl`, `deleteRange`, and cap enforcement
+  (item eviction and oldest-visit pruning, reachable from
+  recording and library seeding) could each remove a
+  visit another surviving visit referred to -- producing
+  exactly that unloadable state. The store now keeps a
+  reverse referring-visit index (visit ID to referring
+  visits, grouped by item sequence) maintained on record,
+  rebuilt with the other indexes, and cleared on
+  `deleteAll`; every removal path clears the referring
+  ID of survivors that pointed at a removed visit (the
+  visit itself stays) and prunes the removed visits' own
+  edges, and a recorded visit whose referrer cap
+  enforcement removed in the same call reports
+  `referringVisitId: "0"`. `deserialize` stays strict:
+  the invariant is maintained in memory, not relaxed on
+  load. Point deletion touches only items holding a
+  referrer of a removed visit, not every visit.
+- `history.search` no longer scans every visit of every
+  item for the time-window check: the cached last-visit
+  time settles it unless the item straddles the window
+  end (last visit after it), and only then are its
+  visits scanned. Results are selected to the
+  `maxResults` top set before sorting instead of fully
+  sorting every hit. Window inclusivity and ordering
+  (most recent first, ties by higher item ID) are
+  unchanged, pinned by window-edge and top-N tie tests
+  plus delete/cap referrer chains with serialize
+  round-trips.
 ### Chief 1141 cycle 2026-12-27: Search exclusion labels share ancestors; providers/explain fold once
 - `PreparedExclusionLabel::child` no longer clones the
   ancestor component `Vec` for every entry: a child is
