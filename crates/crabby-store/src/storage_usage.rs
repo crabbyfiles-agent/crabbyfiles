@@ -290,6 +290,14 @@ impl StorageUsage {
     }
 
     pub fn decode(text: &str) -> Result<StorageUsage, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_USAGE_BYTES {
+            return Err("storage-usage file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-storage-usage v1") {
             return Err("storage-usage file has an unknown header".into());
@@ -1197,5 +1205,18 @@ mod tests {
         assert!(execute_clear_cache(&home, Some("com.crabbyfiles.notes"), true).is_err());
         assert!(deep.join("f.bin").exists(), "refusal deletes nothing");
         let _ = fs::remove_dir_all(&home);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        let over = "x".repeat(MAX_USAGE_BYTES + 1);
+        assert_eq!(
+            StorageUsage::decode(&over).unwrap_err(),
+            "storage-usage file is too large"
+        );
+        let at = "x".repeat(MAX_USAGE_BYTES);
+        assert_ne!(
+            StorageUsage::decode(&at).unwrap_err(),
+            "storage-usage file is too large"
+        );
     }
 }

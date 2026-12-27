@@ -521,6 +521,14 @@ impl SandboxGrantsBook {
     }
 
     pub fn decode(text: &str) -> Result<SandboxGrantsBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_SANDBOX_GRANTS_BYTES {
+            return Err("sandbox grants file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-sandbox-grants v1") {
             return Err("sandbox grants file has an unknown header".into());
@@ -760,5 +768,18 @@ mod tests {
             assert!(save_sandbox_grants(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        let over = "x".repeat(MAX_SANDBOX_GRANTS_BYTES + 1);
+        assert_eq!(
+            SandboxGrantsBook::decode(&over).unwrap_err(),
+            "sandbox grants file is too large"
+        );
+        let at = "x".repeat(MAX_SANDBOX_GRANTS_BYTES);
+        assert_ne!(
+            SandboxGrantsBook::decode(&at).unwrap_err(),
+            "sandbox grants file is too large"
+        );
     }
 }

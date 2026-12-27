@@ -1371,8 +1371,19 @@ pub fn plan_optional(
     // Every range an included app was wanted under, so a later
     // required range can re-resolve against all of them (#823)
     // instead of only the range that happened to pin it first.
+    // Entries are deduplicated by (kind, raw range text) --
+    // the first want's reason is the one kept -- and
+    // `wanted_seen` indexes that dedup per app and kind
+    // (slot order: required, recommended, optional) so a
+    // repeat want is a hash probe instead of a linear scan
+    // of every range recorded for the app. With up to
+    // MAX_OPTIONAL_RELATIONS relations all wanting one app
+    // under distinct ranges, the scan was quadratic in the
+    // relations naming that app. The Vec stays: its order
+    // is the order soft-range misses are reported in.
     let mut wanted_ranges: BTreeMap<String, Vec<(RelationKind, VersionRange, String)>> =
         BTreeMap::new();
+    let mut wanted_seen: HashMap<String, [HashSet<String>; 3]> = HashMap::new();
 
     fn visit(
         want: Want,
@@ -1391,8 +1402,14 @@ pub fn plan_optional(
         visiting_set: &mut HashSet<String>,
         conflict_declarers: &HashMap<&str, Vec<&str>>,
         wanted_ranges: &mut BTreeMap<String, Vec<(RelationKind, VersionRange, String)>>,
+        wanted_seen: &mut HashMap<String, [HashSet<String>; 3]>,
         plan: &mut OptionalPlan,
     ) {
+        let kind_slot = match want.kind {
+            RelationKind::Required => 0,
+            RelationKind::Recommended => 1,
+            RelationKind::Optional => 2,
+        };
         if included.contains_key(&want.app) {
             if want.explicit {
                 // Already in for a relation; the explicit
@@ -1403,12 +1420,27 @@ pub fn plan_optional(
                 }
                 return;
             }
-            let ranges = wanted_ranges.entry(want.app.clone()).or_default();
-            if !ranges
-                .iter()
-                .any(|(kind, range, _)| *kind == want.kind && range.raw() == want.range.raw())
-            {
-                ranges.push((want.kind, want.range.clone(), want.reason.clone()));
+            // Indexed dedup (see `wanted_seen`): a repeat
+            // (kind, raw range) want records nothing, so the
+            // first want's reason stands.
+            let is_new = match wanted_seen.get_mut(&want.app) {
+                Some(slots) => {
+                    !slots[kind_slot].contains(want.range.raw())
+                        && slots[kind_slot].insert(want.range.raw().to_string())
+                }
+                None => {
+                    let mut slots: [HashSet<String>; 3] = Default::default();
+                    slots[kind_slot].insert(want.range.raw().to_string());
+                    wanted_seen.insert(want.app.clone(), slots);
+                    true
+                }
+            };
+            if is_new {
+                wanted_ranges.entry(want.app.clone()).or_default().push((
+                    want.kind,
+                    want.range.clone(),
+                    want.reason.clone(),
+                ));
             }
             let existing = included.get_mut(&want.app).expect("checked above");
             // Already in: strengthen the recorded kind. A
@@ -1667,12 +1699,19 @@ pub fn plan_optional(
                 visiting_set,
                 conflict_declarers,
                 wanted_ranges,
+                wanted_seen,
                 plan,
             );
         }
         visiting.pop();
         visiting_set.remove(&want.app);
         if !want.explicit {
+            // The pinning want is recorded unconditionally
+            // (as before) and also seeds the dedup index, so
+            // a later identical want is recognised as the
+            // repeat it is.
+            wanted_seen.entry(want.app.clone()).or_default()[kind_slot]
+                .insert(want.range.raw().to_string());
             wanted_ranges.entry(want.app.clone()).or_default().push((
                 want.kind,
                 want.range.clone(),
@@ -1715,6 +1754,7 @@ pub fn plan_optional(
             &mut visiting_set,
             &conflict_declarers,
             &mut wanted_ranges,
+            &mut wanted_seen,
             &mut plan,
         );
     }
@@ -2943,6 +2983,172 @@ mod chief1241_tests {
                 .any(|b| b == "required apps alone download 100 bytes, over the 50 byte budget"),
             "{:?}",
             plan.blockers
+        );
+    }
+}
+
+#[cfg(test)]
+mod chief1341_tests {
+    use super::*;
+
+    fn v(s: &str) -> Version {
+        Version::parse(s).unwrap()
+    }
+    fn offer(app: &str, version: &str, bytes: u64) -> OfferedApp {
+        OfferedApp {
+            app_id: app.into(),
+            version: v(version),
+            size_bytes: bytes,
+            revoked: false,
+            revoked_versions: vec![],
+            security_floor: None,
+            conflicts_with: vec![],
+        }
+    }
+    fn rel(app: &str, dep: &str, kind: RelationKind, range: &str) -> RangedRelation {
+        RangedRelation {
+            app_id: app.into(),
+            dependency: dep.into(),
+            kind,
+            range: range.into(),
+        }
+    }
+
+    #[test]
+    fn chief1341_wanted_ranges_dedup_keeps_first_reason_at_scale() {
+        // softparent pins lib at the installed 1.0.0 under
+        // ^1.0.0; 400 further parents repeat that exact
+        // want, and 50 repeat the required ^2.0.0 want that
+        // later moves lib to the offered 2.0.0. The soft
+        // ranges the move misses are reported once per
+        // distinct (kind, raw range) -- the pinning want
+        // included, so the index must be seeded by it --
+        // with the first want's reason, in recorded order.
+        // The same raw range under a different kind is a
+        // distinct entry.
+        let mut offered = vec![
+            offer("softparent", "1.0.0", 10),
+            offer("hardparent", "1.0.0", 10),
+            offer("lib", "2.0.0", 10),
+        ];
+        let mut relations = vec![
+            rel("softparent", "lib", RelationKind::Recommended, "^1.0.0"),
+            rel("softparent", "lib", RelationKind::Recommended, "<1.5.0"),
+            rel("softparent", "lib", RelationKind::Optional, "^1.0.0"),
+            rel("hardparent", "lib", RelationKind::Required, "^2.0.0"),
+        ];
+        let mut requested = vec!["softparent".to_string()];
+        for i in 0..400 {
+            let parent = format!("dup{i:03}");
+            offered.push(offer(&parent, "1.0.0", 1));
+            relations.push(rel(&parent, "lib", RelationKind::Recommended, "^1.0.0"));
+            requested.push(parent);
+        }
+        requested.push("hardparent".into());
+        for i in 0..50 {
+            let parent = format!("harddup{i:02}");
+            offered.push(offer(&parent, "1.0.0", 1));
+            relations.push(rel(&parent, "lib", RelationKind::Required, "^2.0.0"));
+            requested.push(parent);
+        }
+        let mut policy = OptionalPolicy::new();
+        policy.opt_in.insert("lib".into());
+        let plan = plan_optional(
+            &requested,
+            &relations,
+            &offered,
+            &[("lib".into(), v("1.0.0"))],
+            &policy,
+        );
+        assert!(plan.can_proceed(), "{:?}", plan.blockers);
+        let lib = plan.included.iter().find(|a| a.app_id == "lib").unwrap();
+        assert_eq!(lib.version, v("2.0.0"));
+        assert_eq!(lib.action, InclusionAction::Update);
+        let missed: Vec<&SkippedApp> = plan.skipped.iter().filter(|s| s.app_id == "lib").collect();
+        assert_eq!(missed.len(), 3, "{:?}", plan.skipped);
+        assert_eq!(missed[0].kind, RelationKind::Recommended);
+        assert!(
+            missed[0]
+                .reason
+                .contains("recommended lib of softparent (^1.0.0) not met"),
+            "{}",
+            missed[0].reason
+        );
+        assert_eq!(missed[1].kind, RelationKind::Recommended);
+        assert!(
+            missed[1].reason.contains("(<1.5.0) not met"),
+            "{}",
+            missed[1].reason
+        );
+        assert_eq!(missed[2].kind, RelationKind::Optional);
+        assert!(
+            missed[2]
+                .reason
+                .contains("optional lib of softparent (^1.0.0) not met"),
+            "{}",
+            missed[2].reason
+        );
+        assert!(
+            !plan.skipped.iter().any(|s| s.reason.contains("dup")),
+            "a repeat want's reason must never replace the first: {:?}",
+            plan.skipped
+        );
+    }
+
+    #[test]
+    fn chief1341_wanted_ranges_distinct_ranges_all_recorded_in_order() {
+        // 300 parents each want lib under a distinct soft
+        // range; none is a repeat, so the move to 2.0.0
+        // reports every one, in the order recorded.
+        let mut offered = vec![
+            offer("softparent", "1.0.0", 10),
+            offer("hardparent", "1.0.0", 10),
+            offer("lib", "2.0.0", 10),
+        ];
+        let mut relations = vec![
+            rel("softparent", "lib", RelationKind::Recommended, "^1.0.0"),
+            rel("hardparent", "lib", RelationKind::Required, "^2.0.0"),
+        ];
+        let mut requested = vec!["softparent".to_string()];
+        for i in 1..=300 {
+            let parent = format!("parent{i:03}");
+            offered.push(offer(&parent, "1.0.0", 1));
+            relations.push(rel(
+                &parent,
+                "lib",
+                RelationKind::Recommended,
+                &format!(">=1.0.0 <1.{i}.0"),
+            ));
+            requested.push(parent);
+        }
+        requested.push("hardparent".into());
+        let plan = plan_optional(
+            &requested,
+            &relations,
+            &offered,
+            &[("lib".into(), v("1.0.0"))],
+            &OptionalPolicy::new(),
+        );
+        assert!(plan.can_proceed(), "{:?}", plan.blockers);
+        let missed: Vec<&SkippedApp> = plan.skipped.iter().filter(|s| s.app_id == "lib").collect();
+        // The pinning ^1.0.0 plus the 300 distinct ranges.
+        assert_eq!(missed.len(), 301, "{:?}", plan.skipped);
+        assert!(
+            missed[0].reason.contains("of softparent"),
+            "{}",
+            missed[0].reason
+        );
+        assert!(
+            missed[1].reason.contains("of parent001 (>=1.0.0 <1.1.0)"),
+            "{}",
+            missed[1].reason
+        );
+        assert!(
+            missed[300]
+                .reason
+                .contains("of parent300 (>=1.0.0 <1.300.0)"),
+            "{}",
+            missed[300].reason
         );
     }
 }

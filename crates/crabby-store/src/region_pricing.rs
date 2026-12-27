@@ -197,12 +197,10 @@ impl RegionPricingBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} prices; refusing"));
         }
-        for (i, entry) in self.entries.iter().enumerate() {
+        let mut seen: std::collections::HashSet<(String, &str)> = std::collections::HashSet::new();
+        for entry in &self.entries {
             entry.validate()?;
-            if self.entries[..i]
-                .iter()
-                .any(|e| e.app_id.eq_ignore_ascii_case(&entry.app_id) && e.region == entry.region)
-            {
+            if !seen.insert((entry.app_id.to_ascii_lowercase(), entry.region.as_str())) {
                 return Err(format!(
                     "region price {:?} in {} is recorded twice; refusing",
                     entry.app_id, entry.region
@@ -335,10 +333,19 @@ impl RegionPricingBook {
         if self.entries.is_empty() {
             lines.push("empty: no region prices recorded".into());
         }
-        let mut apps: Vec<&str> = Vec::new();
+        // Group by folded app id once (first-seen spelling
+        // and order kept) instead of a dedup rescan plus a
+        // full filter rescan per app; output is unchanged.
+        let mut apps: Vec<(&str, Vec<&RegionPrice>)> = Vec::new();
+        let mut app_index: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
         for entry in &self.entries {
-            if !apps.iter().any(|a| a.eq_ignore_ascii_case(&entry.app_id)) {
-                apps.push(&entry.app_id);
+            match app_index.get(&entry.app_id.to_ascii_lowercase()) {
+                Some(&i) => apps[i].1.push(entry),
+                None => {
+                    app_index.insert(entry.app_id.to_ascii_lowercase(), apps.len());
+                    apps.push((&entry.app_id, vec![entry]));
+                }
             }
             if !entry.available && entry.price_cents > 0 {
                 lines.push(format!(
@@ -355,12 +362,7 @@ impl RegionPricingBook {
                 ));
             }
         }
-        for app in apps {
-            let mine: Vec<&RegionPrice> = self
-                .entries
-                .iter()
-                .filter(|e| e.app_id.eq_ignore_ascii_case(app))
-                .collect();
+        for (app, mine) in apps {
             if mine.len() < 2 {
                 lines.push(format!(
                     "thin-coverage: {app:?} is priced in only {} region(s)",
@@ -468,6 +470,14 @@ impl RegionPricingBook {
         out
     }
     pub fn decode(text: &str) -> Result<RegionPricingBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("region-pricing file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-region-pricing v1") {
             return Err("region-pricing file has an unknown header".into());
@@ -680,5 +690,43 @@ mod tests {
             assert!(save_region_pricing(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        let over = "x".repeat(MAX_BYTES + 1);
+        assert_eq!(
+            RegionPricingBook::decode(&over).unwrap_err(),
+            "region-pricing file is too large"
+        );
+        let at = "x".repeat(MAX_BYTES);
+        assert_ne!(
+            RegionPricingBook::decode(&at).unwrap_err(),
+            "region-pricing file is too large"
+        );
+    }
+    #[test]
+    fn chief1441_findings_grouping_and_duplicate() {
+        // Demo findings keep first-seen app order/spelling:
+        // starforge (3 regions, tax-mixed, variance) before
+        // notes (thin coverage).
+        let book = RegionPricingBook::demo();
+        let f = book.findings();
+        let pos = |needle: &str| f.iter().position(|l| l.contains(needle)).unwrap();
+        assert!(
+            pos("tax-mixed: \"com.example.starforge\"")
+                < pos("thin-coverage: \"com.example.notes\"")
+        );
+        // Case-variant app + same region is a duplicate;
+        // same app in a new region is not.
+        let mut book = RegionPricingBook::demo();
+        let mut dup = book.entries[0].clone();
+        dup.app_id = dup.app_id.to_ascii_uppercase();
+        book.entries.push(dup);
+        assert!(book.validate().unwrap_err().contains("is recorded twice"));
+        let mut book = RegionPricingBook::demo();
+        let mut other = book.entries[0].clone();
+        other.region = "FR".into();
+        book.entries.push(other);
+        book.validate().unwrap();
     }
 }

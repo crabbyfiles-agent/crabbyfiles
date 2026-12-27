@@ -46,7 +46,12 @@ pub fn percent_encode_query(q: &str) -> String {
                 out.push(b as char)
             }
             b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
         }
     }
     out
@@ -93,27 +98,33 @@ pub fn normalize_url(raw: &str) -> String {
         }
     }
     let base = base.strip_suffix('/').unwrap_or(base);
-    // Lowercase scheme+host, keep path case.
-    let normalized_base = match base.split_once("://") {
+    // Lowercase scheme+host, keep path case. Built in one
+    // buffer: the format!/to_ascii_lowercase version
+    // allocated three Strings per result URL.
+    let mut out = String::with_capacity(base.len() + query.map_or(0, |q| q.len() + 1));
+    match base.split_once("://") {
         Some((scheme, rest)) => {
             let (host, path) = match rest.find('/') {
                 Some(i) => (&rest[..i], &rest[i..]),
                 None => (rest, ""),
             };
-            format!(
-                "{}://{}{}",
-                scheme.to_ascii_lowercase(),
-                host.to_ascii_lowercase(),
-                path
-            )
+            out.extend(scheme.chars().map(|c| c.to_ascii_lowercase()));
+            out.push_str("://");
+            out.extend(host.chars().map(|c| c.to_ascii_lowercase()));
+            out.push_str(path);
         }
-        None => base.to_string(),
-    };
-    if kept.is_empty() {
-        normalized_base
-    } else {
-        format!("{}?{}", normalized_base, kept.join("&"))
+        None => out.push_str(base),
     }
+    if !kept.is_empty() {
+        out.push('?');
+        for (i, pair) in kept.iter().enumerate() {
+            if i > 0 {
+                out.push('&');
+            }
+            out.push_str(pair);
+        }
+    }
+    out
 }
 
 pub fn host_of(url: &str) -> String {
@@ -134,15 +145,22 @@ pub struct UserRules {
 
 impl UserRules {
     fn blocked(&self, host: &str) -> bool {
-        self.blocked_hosts
-            .iter()
-            .any(|b| host == b || host.ends_with(&format!(".{b}")))
+        self.blocked_hosts.iter().any(|b| host_matches(host, b))
     }
     fn boosted(&self, host: &str) -> bool {
-        self.boosted_hosts
-            .iter()
-            .any(|b| host == b || host.ends_with(&format!(".{b}")))
+        self.boosted_hosts.iter().any(|b| host_matches(host, b))
     }
+}
+
+/// Exact host or a subdomain of it, without formatting
+/// `.{rule}` per comparison (the old check allocated a
+/// String per rule per result). Byte-identical predicate,
+/// including the empty-rule corner (`host` ending in `.`).
+fn host_matches(host: &str, rule: &str) -> bool {
+    host == rule
+        || (host.len() > rule.len()
+            && host.ends_with(rule)
+            && host.as_bytes()[host.len() - rule.len() - 1] == b'.')
 }
 
 /// Merge results from multiple engines: dedupe by normalized URL
@@ -155,7 +173,7 @@ pub fn merge_results(
     limit: usize,
 ) -> Vec<SearchResult> {
     use std::collections::BTreeMap;
-    let mut by_url: BTreeMap<String, (SearchResult, f64, Vec<String>)> = BTreeMap::new();
+    let mut by_url: BTreeMap<String, (SearchResult, f64, Vec<String>, String)> = BTreeMap::new();
     for results in per_engine {
         for r in results {
             let norm = normalize_url(&r.url);
@@ -168,7 +186,7 @@ pub fn merge_results(
             }
             let score = 1.0 / (60.0 + r.rank as f64);
             match by_url.get_mut(&norm) {
-                Some((existing, total, sources)) => {
+                Some((existing, total, sources, _)) => {
                     *total += score;
                     if !sources.contains(&r.source_engine) {
                         sources.push(r.source_engine.clone());
@@ -186,22 +204,21 @@ pub fn merge_results(
                 None => {
                     let mut kept = r.clone();
                     kept.url = norm.clone();
-                    by_url.insert(norm, (kept, score, vec![r.source_engine.clone()]));
+                    by_url.insert(norm, (kept, score, vec![r.source_engine.clone()], host));
                 }
             }
         }
     }
     let mut merged: Vec<(SearchResult, f64)> = by_url
         .into_values()
-        .map(|(mut r, score, sources)| {
+        .map(|(mut r, score, sources, host)| {
             if sources.len() > 1 {
                 r.source_engine = sources.join("+");
             }
-            let boost = if rules.boosted(&host_of(&r.url)) {
-                0.01
-            } else {
-                0.0
-            };
+            // Host computed once at insert (same normalized
+            // URL, so the same host) instead of re-derived
+            // and re-lowercased per merged result.
+            let boost = if rules.boosted(&host) { 0.01 } else { 0.0 };
             (r, score + boost)
         })
         .collect();
@@ -215,12 +232,25 @@ pub fn merge_results(
 }
 
 fn decode_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ")
+    // Sequential passes, in the original order (so
+    // `&amp;lt;` still decodes to `<`), but a pass whose
+    // needle is absent is skipped instead of allocating a
+    // fresh copy of the string. `contains` is the same scan
+    // `replace` would do, minus the allocation.
+    let mut out = s.to_string();
+    for (needle, replacement) in [
+        ("&amp;", "&"),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&nbsp;", " "),
+    ] {
+        if out.contains(needle) {
+            out = out.replace(needle, replacement);
+        }
+    }
+    out
 }
 
 fn strip_tags(s: &str) -> String {
@@ -234,28 +264,54 @@ fn strip_tags(s: &str) -> String {
             _ => {}
         }
     }
-    decode_entities(&out)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    // Whitespace collapse in place of collect+join (same
+    // split_whitespace tokenization, one output buffer).
+    let decoded = decode_entities(&out);
+    let mut collapsed = String::with_capacity(decoded.len());
+    for token in decoded.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(token);
+    }
+    collapsed
 }
 
 /// Generic result extraction: anchors with absolute http(s) hrefs and
 /// non-empty text, skipping engine-internal/navigation links.
+/// First ASCII case-insensitive occurrence of `needle` in
+/// `haystack[from..]`, as an absolute byte index. Needles
+/// are ASCII and UTF-8 continuation bytes are never ASCII,
+/// so matches always land on char boundaries -- the same
+/// positions searching a lowercased copy would report,
+/// without copying (and lowercasing) the whole page first.
+fn find_ascii_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
+    let (hay, needle) = (haystack.as_bytes(), needle.as_bytes());
+    if needle.is_empty() || from > hay.len() || hay.len() - from < needle.len() {
+        return None;
+    }
+    hay[from..]
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle))
+        .map(|rel| from + rel)
+}
+
 pub fn extract_results(html: &str, engine_name: &str, engine_host: &str) -> Vec<SearchResult> {
-    let lower = html.to_ascii_lowercase();
     let mut out = Vec::new();
     let mut pos = 0usize;
-    while let Some(rel) = lower[pos..].find("<a ") {
-        let start = pos + rel;
-        let Some(tag_end_rel) = lower[start..].find('>') else {
+    // Absolute index of the next `</a>` at or after the last
+    // search point. `pos` only moves forward, so a cached
+    // close at or after `pos` is still the first one; this
+    // keeps nested/unclosed anchors (hostile result pages)
+    // from rescanning the same tail per anchor.
+    let mut close_cache: Option<usize> = None;
+    while let Some(start) = find_ascii_ci(html, "<a ", pos) {
+        let Some(tag_end) = html[start..].find('>').map(|rel| start + rel) else {
             break;
         };
-        let tag_end = start + tag_end_rel;
         let tag = &html[start..tag_end];
-        let tag_lower = &lower[start..tag_end];
         pos = tag_end + 1;
-        let Some(href_rel) = tag_lower.find("href=\"") else {
+        let Some(href_rel) = find_ascii_ci(tag, "href=\"", 0) else {
             continue;
         };
         let href_start = href_rel + 6;
@@ -269,10 +325,17 @@ pub fn extract_results(html: &str, engine_name: &str, engine_host: &str) -> Vec<
         if host_of(&href) == engine_host {
             continue;
         }
-        let Some(close_rel) = lower[pos..].find("</a>") else {
+        let close = match close_cache {
+            Some(cached) if cached >= pos => Some(cached),
+            _ => {
+                close_cache = find_ascii_ci(html, "</a>", pos);
+                close_cache
+            }
+        };
+        let Some(close) = close else {
             break;
         };
-        let title = strip_tags(&html[pos..pos + close_rel]);
+        let title = strip_tags(&html[pos..close]);
         if title.chars().count() < 3 {
             continue;
         }
@@ -361,5 +424,34 @@ mod tests {
         for s in ["", "<a", "<a href=\"", "<a href=\"https://x", "<<<<>>>>"] {
             let _ = extract_results(s, "X", "x.example");
         }
+    }
+
+    #[test]
+    fn chief1441_hostile_extract_and_normalize_edges() {
+        // Uppercase tags/hrefs, nested unclosed anchors, and
+        // entity double-decode order all keep old semantics.
+        let html = "<A HREF=\"https://EXAMPLE.com/a\">Big Title</A>\
+                    <a href=\"https://b.example/\">outer <a href=\"https://c.example/\">inner text</a> tail";
+        let got = extract_results(html, "X", "x.example");
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!(got[0].url, "https://EXAMPLE.com/a");
+        assert_eq!(strip_tags("a &amp;lt; b"), "a < b");
+        assert_eq!(strip_tags("  a \n\t b  "), "a b");
+        assert_eq!(decode_entities("plain"), "plain");
+        // Blocked/boosted subdomain predicate, incl. empty rule.
+        let rules = UserRules {
+            blocked_hosts: vec!["example.com".into(), String::new()],
+            boosted_hosts: vec!["good.example".into()],
+        };
+        assert!(rules.blocked("example.com"));
+        assert!(rules.blocked("sub.example.com"));
+        assert!(!rules.blocked("notexample.com"));
+        assert!(rules.blocked("trailing."));
+        assert!(rules.boosted("www.good.example"));
+        assert_eq!(
+            normalize_url("HTTP://User@EXAMPLE.com:8080/Path/?b=2&utm_x=1&a=1"),
+            "http://user@example.com:8080/Path?b=2&a=1"
+        );
+        assert_eq!(percent_encode_query("a+b\u{1f600}"), "a%2Bb%F0%9F%98%80");
     }
 }
