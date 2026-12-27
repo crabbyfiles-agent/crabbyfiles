@@ -240,12 +240,14 @@ pub fn parse_schedule_discovery(
     discovery.inbox_url = resolve(&mut discovery, "schedule-inbox-URL");
     discovery.outbox_url = resolve(&mut discovery, "schedule-outbox-URL");
     discovery.default_calendar_url = resolve(&mut discovery, "schedule-default-calendar-URL");
+    let mut seen_addresses: std::collections::HashSet<String> =
+        discovery.user_addresses.iter().cloned().collect();
     for chunk in element_chunks(xml, "calendar-user-address-set") {
         for href in element_texts(&chunk, "href") {
             let href = href.trim().to_string();
             if !href.is_empty()
                 && discovery.user_addresses.len() < MAX_SCHEDULE_RECIPIENTS
-                && !discovery.user_addresses.contains(&href)
+                && seen_addresses.insert(href.clone())
             {
                 discovery.user_addresses.push(href);
             }

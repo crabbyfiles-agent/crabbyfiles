@@ -45,35 +45,43 @@ pub const DEFAULT_THRESHOLD_MILLI: u32 = 700;
 pub fn normalize_tokens(text: &str) -> (Vec<String>, bool) {
     let mut tokens: Vec<String> = Vec::new();
     let mut cur = String::new();
+    // Tracked char count: recounting `cur` per input char
+    // made tokenising O(cap x body).
+    let mut cur_chars = 0usize;
     let mut truncated = false;
-    let flush = |cur: &mut String, tokens: &mut Vec<String>| -> bool {
+    let flush = |cur: &mut String, cur_chars: &mut usize, tokens: &mut Vec<String>| -> bool {
         if cur.is_empty() {
             return false;
         }
         if tokens.len() >= MAX_TOKENS_PER_NOTE {
             cur.clear();
+            *cur_chars = 0;
             return true;
         }
         tokens.push(std::mem::take(cur));
+        *cur_chars = 0;
         false
     };
     for ch in text.chars() {
         if ch.is_alphanumeric() {
-            if cur.chars().count() < MAX_TOKEN_CHARS {
-                cur.extend(ch.to_lowercase());
+            if cur_chars < MAX_TOKEN_CHARS {
+                for lower in ch.to_lowercase() {
+                    cur.push(lower);
+                    cur_chars += 1;
+                }
             }
-        } else if flush(&mut cur, &mut tokens) {
+        } else if flush(&mut cur, &mut cur_chars, &mut tokens) {
             truncated = true;
             break;
         }
     }
-    if !truncated && flush(&mut cur, &mut tokens) {
+    if !truncated && flush(&mut cur, &mut cur_chars, &mut tokens) {
         truncated = true;
     }
     (tokens, truncated)
 }
 
-fn fnv1a(parts: &[&str]) -> u64 {
+fn fnv1a<'a>(parts: impl IntoIterator<Item = &'a str>) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for part in parts {
         for &b in part.as_bytes() {
@@ -91,12 +99,11 @@ fn shingles(tokens: &[String]) -> HashSet<u64> {
         return HashSet::new();
     }
     if tokens.len() < SHINGLE_WORDS {
-        let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
-        return HashSet::from([fnv1a(&refs)]);
+        return HashSet::from([fnv1a(tokens.iter().map(String::as_str))]);
     }
     tokens
         .windows(SHINGLE_WORDS)
-        .map(|w| fnv1a(&[&w[0], &w[1], &w[2]]))
+        .map(|w| fnv1a([w[0].as_str(), w[1].as_str(), w[2].as_str()]))
         .collect()
 }
 
@@ -181,19 +188,43 @@ pub fn find_duplicates(store: &Store, threshold_milli: u32) -> Result<DedupRepor
     // split buckets by real token equality.
     let mut buckets: BTreeMap<(u64, usize), Vec<usize>> = BTreeMap::new();
     for (i, (_, tokens, _)) in scanned.iter().enumerate() {
-        let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
         buckets
-            .entry((fnv1a(&refs), tokens.len()))
+            .entry((fnv1a(tokens.iter().map(String::as_str)), tokens.len()))
             .or_default()
             .push(i);
     }
     let mut exact_links: Vec<(usize, usize)> = Vec::new();
     for idxs in buckets.values().filter(|v| v.len() > 1) {
+        // Split by token equality via a secondary hash index:
+        // comparing against every existing group leader was
+        // quadratic when many distinct notes collided into
+        // one fingerprint bucket. Group creation order (first
+        // appearance) and exact-equality verification are
+        // unchanged; only same-secondary-hash groups compare.
         let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut by_secondary: HashMap<u64, Vec<usize>> = HashMap::new();
         for &i in idxs {
-            match groups.iter_mut().find(|g| scanned[g[0]].1 == scanned[i].1) {
-                Some(g) => g.push(i),
-                None => groups.push(vec![i]),
+            let secondary = {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                scanned[i].1.hash(&mut hasher);
+                hasher.finish()
+            };
+            let found = by_secondary.get(&secondary).and_then(|candidates| {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|&g| scanned[groups[g][0]].1 == scanned[i].1)
+            });
+            match found {
+                Some(g) => groups[g].push(i),
+                None => {
+                    by_secondary
+                        .entry(secondary)
+                        .or_default()
+                        .push(groups.len());
+                    groups.push(vec![i]);
+                }
             }
         }
         for g in groups.into_iter().filter(|g| g.len() > 1) {

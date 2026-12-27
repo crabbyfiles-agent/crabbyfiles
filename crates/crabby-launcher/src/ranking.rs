@@ -172,9 +172,10 @@ pub fn fuzzy_subsequence_score(token: &str, text: &str) -> Option<i32> {
 /// (see [`MAX_ACRONYM_SCAN_CHARS`] / [`MAX_ACRONYM_CHARS`]).
 pub fn acronym(name: &str) -> String {
     let mut out = String::new();
+    let mut out_chars = 0usize;
     let mut at_word_start = true;
     for c in name.chars().take(MAX_ACRONYM_SCAN_CHARS) {
-        if out.chars().count() >= MAX_ACRONYM_CHARS {
+        if out_chars >= MAX_ACRONYM_CHARS {
             break;
         }
         if !c.is_alphanumeric() || crate::is_format_spoof(c) {
@@ -189,6 +190,7 @@ pub fn acronym(name: &str) -> String {
                 if let Some(lower) = c.to_lowercase().next() {
                     if !is_spoof_or_control(lower) {
                         out.push(lower);
+                        out_chars += 1;
                     }
                 }
                 at_word_start = false;

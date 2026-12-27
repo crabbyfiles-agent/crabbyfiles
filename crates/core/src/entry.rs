@@ -1,6 +1,7 @@
 //! Directory enumeration, entry metadata, sorting, standard places,
 //! and folder-size calculation.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fs;
 use std::io;
@@ -252,6 +253,24 @@ impl SortKey {
             "extension" | "ext" => Some(SortKey::Extension),
             _ => None,
         }
+    }
+}
+
+/// `text.to_lowercase()` without allocating when `text` is
+/// already its own lowercase form (the common case for file
+/// names in hot search/organize/archive scans over large
+/// folders). Exact: borrowed only when every char's lowercase
+/// mapping is itself, so the result always equals
+/// `text.to_lowercase()`.
+pub(crate) fn lower_cow(text: &str) -> Cow<'_, str> {
+    let already_lower = text.chars().all(|c| {
+        let mut lower = c.to_lowercase();
+        lower.next() == Some(c) && lower.next().is_none()
+    });
+    if already_lower {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.to_lowercase())
     }
 }
 

@@ -44,7 +44,7 @@
 //! used for integrity or security (attachment integrity is
 //! SHA-256, see [`crate::attachments`]).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -1547,6 +1547,14 @@ fn rewrite_attachment_embeds(body: &str, renames: &[(String, String)]) -> String
     if renames.is_empty() {
         return body.to_string();
     }
+    // First rename wins (as the linear find did); indexed so
+    // a body full of embeds x many renames is not quadratic.
+    let mut rename_by_old: HashMap<&str, &str> = HashMap::new();
+    for (old, final_name) in renames {
+        rename_by_old
+            .entry(old.as_str())
+            .or_insert(final_name.as_str());
+    }
     let mut out = String::with_capacity(body.len());
     let mut rest = body;
     loop {
@@ -1570,8 +1578,8 @@ fn rewrite_attachment_embeds(body: &str, renames: &[(String, String)]) -> String
             break;
         };
         let name = &tail[..end];
-        match renames.iter().find(|(old, _)| old == name) {
-            Some((_, final_name)) => {
+        match rename_by_old.get(name) {
+            Some(final_name) => {
                 out.push_str(&rest[..idx]);
                 out.push_str("](");
                 out.push_str(&markdown_destination(&format!("attachments/{final_name}")));
@@ -1689,12 +1697,18 @@ pub fn import_enex_to_dir(
         // import_into registers metadata; stamp the integrity
         // hash and true MIME from the bytes we just wrote.
         if let Some(stored) = store.notes.iter_mut().find(|n| n.id == id) {
+            // First hash wins (as the linear find did), indexed
+            // so attachments x hashes is not quadratic.
+            let mut hash_by_rel: HashMap<&str, (&str, &str)> = HashMap::new();
+            for (rel, sha, mime) in &hashes {
+                hash_by_rel
+                    .entry(rel.as_str())
+                    .or_insert((sha.as_str(), mime.as_str()));
+            }
             for att in &mut stored.attachments {
-                if let Some((_, sha, mime)) =
-                    hashes.iter().find(|(rel, _, _)| rel == &att.relative_path)
-                {
-                    att.sha256_hex = Some(sha.clone());
-                    att.mime = mime.clone();
+                if let Some((sha, mime)) = hash_by_rel.get(att.relative_path.as_str()) {
+                    att.sha256_hex = Some((*sha).to_string());
+                    att.mime = (*mime).to_string();
                 }
             }
             if let Some(created) = note.created_at {
@@ -1740,16 +1754,15 @@ fn xml_escape(text: &str, out: &mut String) {
 fn spans_to_enml(
     spans: &[Span],
     note: &Note,
-    media: &[(String, String, String)],
+    media: &HashMap<&str, (&str, &str)>,
     out: &mut String,
 ) {
     for span in spans {
         if span.image {
             // Attachment image -> en-media by MD5 identity.
-            if let Some((_, hash, mime)) = media
-                .iter()
-                .find(|(rel, _, _)| rel == &span.link.clone().unwrap_or_default())
-            {
+            // (Indexed by the caller; the previous form also
+            // cloned the link string for every image span.)
+            if let Some((hash, mime)) = media.get(span.link.as_deref().unwrap_or_default()) {
                 let mut mime_e = String::new();
                 xml_escape(mime, &mut mime_e);
                 out.push_str(&format!("<en-media type=\"{mime_e}\" hash=\"{hash}\"/>"));
@@ -1771,7 +1784,7 @@ fn spans_to_enml(
             inner = format!("<s>{inner}</s>");
         }
         if let Some(link) = &span.link {
-            if let Some((_, hash, mime)) = media.iter().find(|(rel, _, _)| rel == link) {
+            if let Some((hash, mime)) = media.get(link.as_str()) {
                 let mut mime_e = String::new();
                 xml_escape(mime, &mut mime_e);
                 out.push_str(&format!("<en-media type=\"{mime_e}\" hash=\"{hash}\"/>"));
@@ -1789,6 +1802,15 @@ fn spans_to_enml(
 }
 
 fn markdown_to_enml(note: &Note, media: &[(String, String, String)]) -> String {
+    // First media entry wins (as the linear find did),
+    // indexed once for every span in the note.
+    let mut media_by_rel: HashMap<&str, (&str, &str)> = HashMap::new();
+    for (rel, hash, mime) in media {
+        media_by_rel
+            .entry(rel.as_str())
+            .or_insert((hash.as_str(), mime.as_str()));
+    }
+    let media = &media_by_rel;
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE en-note SYSTEM \"http://xml.evernote.com/pub/enml2.dtd\">\n<en-note>",
     );
@@ -1860,7 +1882,7 @@ fn markdown_to_enml(note: &Note, media: &[(String, String, String)]) -> String {
                 out.push_str("</table>");
             }
             Block::Image { alt, src, .. } => {
-                if let Some((_, hash, mime)) = media.iter().find(|(rel, _, _)| rel == &src) {
+                if let Some((hash, mime)) = media.get(src.as_str()) {
                     let mut mime_e = String::new();
                     xml_escape(mime, &mut mime_e);
                     out.push_str(&format!(
