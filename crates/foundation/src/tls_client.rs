@@ -43,7 +43,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 // ------------------------------------------------------------------ errors
 
@@ -1209,10 +1209,7 @@ fn read_record(tcp: &mut TcpStream) -> Result<Option<(u8, Vec<u8>, [u8; 5])>> {
 }
 
 fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    crate::time::now_unix()
 }
 
 fn is_ip_literal(host: &str) -> bool {
