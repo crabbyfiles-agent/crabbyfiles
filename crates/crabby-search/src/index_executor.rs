@@ -177,7 +177,15 @@ impl Manifest {
         // a foreign/future/malformed header are not an index
         // this build can claim to have read.
         let header_ok = match lines.next() {
-            Some(header) => {
+            // Length first, like entry lines below: a writer
+            // header is the magic, schema `1`, a non-negative
+            // i64 timestamp, and a label capped at 512 chars
+            // (<= 4 bytes each), so anything past this bound
+            // is foreign and must not be split-scanned for
+            // tabs or digit-scanned whole by `canonical_*`
+            // (an unbounded digit field would otherwise be
+            // walked end to end before rejection).
+            Some(header) if header.len() <= 512 * 4 + 128 => {
                 let parts: Vec<&str> = header.splitn(5, '\t').collect();
                 match parts.as_slice() {
                     ["crabby-index-manifest", schema, built, label]
@@ -209,6 +217,7 @@ impl Manifest {
                     _ => false,
                 }
             }
+            Some(_) => false,
             None => return m,
         };
         if !header_ok {
@@ -2989,6 +2998,28 @@ mod proof65_tests {
         ));
         assert_eq!(m.entries.len(), 1);
         assert_eq!(m.root_label, padded);
+        // The header line itself is length-capped before
+        // split/digit scans: unbounded schema/built digit
+        // fields are foreign, same outcome as a big label.
+        for hostile in [
+            format!("crabby-index-manifest\t{}\t9\thome", "1".repeat(1_000_000)),
+            format!("crabby-index-manifest\t1\t{}\thome", "9".repeat(1_000_000)),
+        ] {
+            let m = Manifest::from_text(&format!("{hostile}\n1\t2\tok.txt\n"));
+            assert!(m.entries.is_empty());
+            assert!(m.incomplete);
+            assert_eq!(m.skipped_lines, 2);
+        }
+        // A max-size writer-valid header still loads: label
+        // of 512 four-byte chars and an i64::MAX timestamp.
+        let wide_label = "\u{20000}".repeat(512);
+        let m = Manifest::from_text(&format!(
+            "crabby-index-manifest\t1\t{}\t{wide_label}\n1\t2\tok.txt\n",
+            i64::MAX
+        ));
+        assert_eq!(m.entries.len(), 1);
+        assert_eq!(m.root_label, wide_label);
+        assert_eq!(m.built_at_unix, i64::MAX);
         // An oversized entry line is skipped evidence; the
         // valid line after it still loads.
         let tabs = "\t".repeat(100_000);
