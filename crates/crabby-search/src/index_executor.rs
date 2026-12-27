@@ -184,12 +184,19 @@ impl Manifest {
                         if crate::model::canonical_u64(schema)
                             == Some(u64::from(MANIFEST_VERSION))
                             && crate::model::canonical_i64(built).is_some_and(|t| t >= 0)
-                            && !label.trim().is_empty()
-                            // The writer caps the stored label
-                            // at 512 chars (`stored_label`); a
-                            // longer one is foreign, not
-                            // retained whole.
+                            // Bound before trim: the writer caps
+                            // the stored label at 512 chars
+                            // (`stored_label`), so a longer label
+                            // is foreign and must be rejected
+                            // after scanning at most 513 chars --
+                            // never trim-scanned whole first (a
+                            // multi-MB whitespace label would
+                            // otherwise be walked end to end
+                            // before the bound ever ran). The
+                            // trim/control scans below then only
+                            // ever see <= 512 chars.
                             && label.chars().take(513).count() <= 512
+                            && !label.trim().is_empty()
                             && !label
                                 .chars()
                                 .any(|c| c.is_control() || crate::model::is_format_char(c)) =>
@@ -2961,6 +2968,27 @@ mod proof65_tests {
         assert!(m.entries.is_empty());
         assert!(m.incomplete);
         assert!(m.root_label.len() <= 512);
+        // A huge whitespace (or whitespace-padded) label is
+        // rejected by the 513-char bound before any trim scan
+        // can walk it whole; same foreign-header outcome.
+        for hostile in [" ".repeat(1_000_000), format!("{}x", " ".repeat(1_000_000))] {
+            let m = Manifest::from_text(&format!(
+                "crabby-index-manifest\t1\t9\t{hostile}\n1\t2\tok.txt\n"
+            ));
+            assert!(m.entries.is_empty());
+            assert!(m.incomplete);
+            assert!(m.root_label.len() <= 512);
+        }
+        // A whitespace-padded label totalling exactly 512
+        // chars is writer-valid (`stored_label` preserves
+        // padding) and still loads byte-exact.
+        let padded = format!("{}x{}", " ".repeat(255), " ".repeat(256));
+        assert_eq!(padded.chars().count(), 512);
+        let m = Manifest::from_text(&format!(
+            "crabby-index-manifest\t1\t9\t{padded}\n1\t2\tok.txt\n"
+        ));
+        assert_eq!(m.entries.len(), 1);
+        assert_eq!(m.root_label, padded);
         // An oversized entry line is skipped evidence; the
         // valid line after it still loads.
         let tabs = "\t".repeat(100_000);
