@@ -595,6 +595,14 @@ pub fn clean_line(s: &str, max: usize) -> String {
         .to_string()
 }
 
+/// Advance `pos` past JSON whitespace (space, tab, LF, CR).
+pub fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r') {
+        pos += 1;
+    }
+    pos
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -603,7 +611,7 @@ mod tests {
         escape_field, escape_pipe_comma_field, escape_pipe_field, fold_line, hex_encode,
         is_format_char, one_of_field, parse_bool, parse_canonical_u64_field,
         parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
-        unescape_field, unhex, utf8_len, valid_record_text, valid_record_text_short,
+        skip_ws, unescape_field, unhex, utf8_len, valid_record_text, valid_record_text_short,
         valid_store_text, valid_store_text_short, yes_no_field,
     };
 
@@ -1020,5 +1028,16 @@ mod tests {
         assert_eq!(clean_line("  ab", 3), "a");
         assert_eq!(clean_line("", 64), "");
         assert_eq!(clean_line("abc", 0), "");
+    }
+
+    #[test]
+    fn skip_ws_advances_past_json_whitespace_only() {
+        assert_eq!(skip_ws(b" \t\n\rx", 0), 4);
+        assert_eq!(skip_ws(b"ab", 0), 0);
+        assert_eq!(skip_ws(b"a  b", 1), 3);
+        assert_eq!(skip_ws(b"   ", 0), 3);
+        assert_eq!(skip_ws(b"", 0), 0);
+        // Other control bytes are not whitespace here.
+        assert_eq!(skip_ws(b"\x0b\x0c x", 0), 0);
     }
 }

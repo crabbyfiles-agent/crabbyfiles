@@ -10,6 +10,7 @@
 //! applied to the stem after pattern expansion. This is intentionally
 //! "regex-lite": no regex engine, predictable behavior.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::entry::format_date_utc;
@@ -255,6 +256,18 @@ pub fn plan_batch_rename(paths: &[PathBuf], spec: &RenameSpec) -> Vec<RenamePlan
     // Names compare by canonical equivalence (case-folded and
     // normalization-folded), so a batch planned on Linux cannot
     // collide on Windows/macOS volumes.
+    //
+    // Chief1441: this used to be quadratic in the batch and
+    // worse in the folder — per row it rebuilt the moving-source
+    // list, re-scanned the whole parent directory computing an
+    // equivalence key per entry, and compared against every
+    // other row computing both keys per pair. A 10k-row batch
+    // in a 100k-file folder was ~10^9 key computations. Now:
+    // each name's key is computed once, rows are grouped by
+    // parent with key-count maps (a duplicate target/source is
+    // a count >= 2 in its parent group), and each distinct
+    // parent directory is scanned once into a key -> names map.
+    // Conflict semantics are unchanged (see per-check comments).
     let key = |name: &str| crate::unicode_norm::equivalence_key(name);
     let old_names: Vec<String> = plans
         .iter()
@@ -265,71 +278,102 @@ pub fn plan_batch_rename(paths: &[PathBuf], spec: &RenameSpec) -> Vec<RenamePlan
                 .unwrap_or_default()
         })
         .collect();
-    for i in 0..plans.len() {
-        let old_name = &old_names[i];
-        let parent = plans[i].from.parent().map(|p| p.to_path_buf());
-        let target_key = key(&plans[i].new_name);
-        // A target that is another row's source is a chain/swap,
+    let target_keys: Vec<String> = plans.iter().map(|p| key(&p.new_name)).collect();
+    let old_keys: Vec<String> = old_names.iter().map(|n| key(n)).collect();
+    let mut groups: HashMap<Option<PathBuf>, Vec<usize>> = HashMap::new();
+    for (i, plan) in plans.iter().enumerate() {
+        groups
+            .entry(plan.from.parent().map(|p| p.to_path_buf()))
+            .or_default()
+            .push(i);
+    }
+    let mut conflicts = vec![false; plans.len()];
+    for (parent, rows) in &groups {
+        let mut target_counts: HashMap<&str, usize> = HashMap::new();
+        let mut old_counts: HashMap<&str, usize> = HashMap::new();
+        // Moving rows (new name differs from old) in this parent:
+        // a target that is another row's source is a chain/swap,
         // not a collision, while that row actually moves away.
         // (If that row is itself blocked, the batch is blocked
-        // anyway: execution is all-or-nothing.)
-        let moving_sources: Vec<&str> = plans
-            .iter()
-            .enumerate()
-            .filter(|(j, other)| {
-                *j != i
-                    && other.from.parent() == plans[i].from.parent()
-                    && other.new_name != old_names[*j]
-            })
-            .map(|(j, _)| old_names[j].as_str())
-            .collect();
-        let mut conflict = match parent.as_deref().and_then(|p| std::fs::read_dir(p).ok()) {
-            // Scan the parent instead of `target.exists()`: on a
-            // case-insensitive filesystem a case-only rename
-            // (B.txt -> b.txt) makes the target "exist" because
-            // it is the source itself, while on Linux a distinct
-            // b.txt beside B.txt is a real collision. An entry
-            // conflicts only when it is equivalent to the target
-            // and is neither the source entry itself nor a
-            // moving row's source.
-            Some(entries) => entries.flatten().any(|entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                name != *old_name
-                    && !moving_sources.contains(&name.as_str())
-                    && key(&name) == target_key
-            }),
-            // Parent unreadable: fall back to an existence probe,
-            // exempting an equivalent-spelling rename of the
-            // source itself and chain/swap targets.
-            None => {
-                let target = parent
-                    .as_deref()
-                    .map(|p| p.join(&plans[i].new_name))
-                    .unwrap_or_else(|| PathBuf::from(&plans[i].new_name));
-                target.exists()
-                    && target_key != key(old_name)
-                    && !moving_sources.iter().any(|n| key(n) == target_key)
-            }
-        };
-        for (j, other) in plans.iter().enumerate() {
-            if i != j
-                && other.from.parent() == plans[i].from.parent()
-                && key(&other.new_name) == target_key
-            {
-                conflict = true;
-            }
-            // Same source twice (or equivalent spellings of it,
-            // which cannot coexist on an insensitive volume):
-            // execution rejects it, so the preview must not
-            // call either row ready.
-            if i != j
-                && other.from.parent() == plans[i].from.parent()
-                && key(&old_names[j]) == key(old_name)
-            {
-                conflict = true;
+        // anyway: execution is all-or-nothing.) Counts include
+        // the row itself; checks below subtract self.
+        let mut moving_names: HashMap<&str, usize> = HashMap::new();
+        let mut moving_keys: HashMap<&str, usize> = HashMap::new();
+        for &i in rows {
+            *target_counts.entry(target_keys[i].as_str()).or_default() += 1;
+            *old_counts.entry(old_keys[i].as_str()).or_default() += 1;
+            if plans[i].new_name != old_names[i] {
+                *moving_names.entry(old_names[i].as_str()).or_default() += 1;
+                *moving_keys.entry(old_keys[i].as_str()).or_default() += 1;
             }
         }
-        plans[i].conflict = conflict;
+        // Within-batch duplicates: another row in the same parent
+        // with the same target key, or the same source key (same
+        // source twice / equivalent spellings of it, which cannot
+        // coexist on an insensitive volume — execution rejects
+        // it, so the preview must not call either row ready).
+        for &i in rows {
+            conflicts[i] = target_counts[target_keys[i].as_str()] >= 2
+                || old_counts[old_keys[i].as_str()] >= 2;
+        }
+        if rows.iter().all(|&i| conflicts[i]) {
+            continue;
+        }
+        // Existing-file check. Scan the parent instead of
+        // `target.exists()`: on a case-insensitive filesystem a
+        // case-only rename (B.txt -> b.txt) makes the target
+        // "exist" because it is the source itself, while on
+        // Linux a distinct b.txt beside B.txt is a real
+        // collision. An entry conflicts only when it is
+        // equivalent to the target and is neither the source
+        // entry itself nor a moving row's source. The directory
+        // is listed once per distinct parent (a snapshot for
+        // the whole plan) instead of once per row.
+        let dir_by_key: Option<HashMap<String, Vec<String>>> = parent
+            .as_deref()
+            .and_then(|p| std::fs::read_dir(p).ok())
+            .map(|entries| {
+                let mut by_key: HashMap<String, Vec<String>> = HashMap::new();
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    by_key.entry(key(&name)).or_default().push(name);
+                }
+                by_key
+            });
+        for &i in rows {
+            if conflicts[i] {
+                continue;
+            }
+            let self_moving = plans[i].new_name != old_names[i];
+            conflicts[i] = match &dir_by_key {
+                Some(by_key) => by_key.get(target_keys[i].as_str()).is_some_and(|names| {
+                    names.iter().any(|name| {
+                        name != &old_names[i]
+                            && moving_names.get(name.as_str()).copied().unwrap_or(0)
+                                <= usize::from(self_moving && name == &old_names[i])
+                    })
+                }),
+                // Parent unreadable: fall back to an existence
+                // probe, exempting an equivalent-spelling rename
+                // of the source itself and chain/swap targets.
+                None => {
+                    let target = parent
+                        .as_deref()
+                        .map(|p| p.join(&plans[i].new_name))
+                        .unwrap_or_else(|| PathBuf::from(&plans[i].new_name));
+                    target.exists()
+                        && target_keys[i] != old_keys[i]
+                        && moving_keys
+                            .get(target_keys[i].as_str())
+                            .copied()
+                            .unwrap_or(0)
+                            <= usize::from(self_moving && old_keys[i] == target_keys[i])
+                }
+            };
+        }
+    }
+    for (plan, conflict) in plans.iter_mut().zip(conflicts) {
+        plan.conflict = conflict;
     }
     plans
 }
@@ -629,6 +673,15 @@ pub fn analyze_batch_rename(
             crate::unicode_norm::equivalence_key(&plan.new_name)
         )
     };
+    // Chief1441: keys once + counts, not an O(n^2) pairwise scan
+    // recomputing both keys (parent lossy string + equivalence
+    // key) per comparison. Another row shares this row's key
+    // exactly when its count is >= 2.
+    let keys: Vec<String> = plans.iter().map(|plan| key(plan)).collect();
+    let mut key_counts: HashMap<&str, usize> = HashMap::new();
+    for k in &keys {
+        *key_counts.entry(k.as_str()).or_default() += 1;
+    }
     let mut summary = RenameSummary::default();
     let previews: Vec<RenamePreview> = plans
         .iter()
@@ -643,11 +696,7 @@ pub fn analyze_batch_rename(
                 RenameStatus::Invalid(why)
             } else if plan.new_name == old_name {
                 RenameStatus::Unchanged
-            } else if plans
-                .iter()
-                .enumerate()
-                .any(|(j, other)| j != i && key(other) == key(plan))
-            {
+            } else if key_counts[keys[i].as_str()] >= 2 {
                 RenameStatus::ConflictInBatch
             } else if plan.conflict {
                 RenameStatus::ConflictExisting
@@ -1053,5 +1102,69 @@ mod chief1741_tests {
             plan_batch_rename(std::slice::from_ref(&a), &spec)[0].conflict,
             "NFC target vs existing NFD not flagged"
         );
+    }
+
+    #[test]
+    fn chief1441_grouped_conflict_semantics() {
+        let dir = TempDir::new("chief1441-rename");
+        // Duplicate target in one parent: both rows conflict,
+        // and analyze reports ConflictInBatch for both.
+        let a = dir.write("a.txt", b"1");
+        let b = dir.write("b.txt", b"2");
+        let spec = RenameSpec {
+            pattern: "same.txt".into(),
+            ..Default::default()
+        };
+        let plans = plan_batch_rename(&[a.clone(), b.clone()], &spec);
+        assert!(plans.iter().all(|p| p.conflict), "{plans:?}");
+        let (previews, summary) = analyze_batch_rename(&[a.clone(), b.clone()], &spec);
+        assert_eq!(summary.conflicts, 2);
+        assert!(previews
+            .iter()
+            .all(|p| p.status == RenameStatus::ConflictInBatch));
+        // Same target in different parents: no conflict.
+        let c = dir.write("sub1/c.txt", b"3");
+        let d = dir.write("sub2/d.txt", b"4");
+        let plans = plan_batch_rename(&[c, d], &spec);
+        assert!(plans.iter().all(|p| !p.conflict), "{plans:?}");
+        // Same source twice: both conflict even with distinct
+        // sequence targets.
+        let spec = RenameSpec {
+            pattern: "n{n}.txt".into(),
+            ..Default::default()
+        };
+        let plans = plan_batch_rename(&[a.clone(), a.clone()], &spec);
+        assert!(plans.iter().all(|p| p.conflict), "{plans:?}");
+        // Existing non-moving occupant conflicts only its row;
+        // the other row's free target stays ready.
+        let _taken = dir.write("n1.txt", b"t");
+        let plans = plan_batch_rename(&[a.clone(), b.clone()], &spec);
+        assert!(plans[0].conflict, "{plans:?}");
+        assert!(!plans[1].conflict, "{plans:?}");
+        // Case-only rename onto itself is not a conflict, but a
+        // distinct case-variant occupant is.
+        let upper = dir.write("case/B.txt", b"u");
+        let spec = RenameSpec {
+            case: RenameCase::Lower,
+            ..Default::default()
+        };
+        assert!(!plan_batch_rename(std::slice::from_ref(&upper), &spec)[0].conflict);
+        let _lower = dir.write("case/b.txt", b"l");
+        assert!(plan_batch_rename(std::slice::from_ref(&upper), &spec)[0].conflict);
+        // Large batch in a populated folder: every row ready.
+        let big = TempDir::new("chief1441-rename-big");
+        let mut paths = Vec::new();
+        for i in 0..2000 {
+            paths.push(big.write(&format!("old{i}.txt"), b"x"));
+            let _ = big.write(&format!("other{i}.txt"), b"y");
+        }
+        let spec = RenameSpec {
+            pattern: "new{n}.txt".into(),
+            ..Default::default()
+        };
+        let plans = plan_batch_rename(&paths, &spec);
+        assert!(plans.iter().all(|p| !p.conflict));
+        let (_previews, summary) = analyze_batch_rename(&paths, &spec);
+        assert_eq!(summary.ready, 2000);
     }
 }
