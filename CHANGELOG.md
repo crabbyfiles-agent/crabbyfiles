@@ -21,6 +21,25 @@ version (currently 0.2.0, pre-release).
   `list_snapshots` likewise retains at most
   `MAX_LISTED_SNAPSHOTS` directory names while scanning
   instead of collecting every entry before truncating.
+### Chief 0941 cycle 2026-12-27: Calendar planner quadratic lookups + mail multibyte truncation
+
+- The availability, conflict-planner, and transition-planner
+  store adapters now index series busy flags in a hash map
+  instead of rescanning every series per occurrence
+  (quadratic on a full 10k-occurrence store; first series
+  still wins on a duplicate id). The same defect class is
+  fixed inside the planners: free-block cutting and
+  day-loads advance over merged busy spans, tentative
+  overlap and resolution candidate/sliver checks
+  binary-search merged spans, and conflict-cluster overlap
+  totals are accumulated in one pass over materialised
+  pairs instead of rescanning all pairs per cluster.
+  Behaviour-preserving; regression tests pin duplicate-id
+  handling, 2,000-series busy flags, and 200-cluster totals.
+- Mail: ARC verification's malformed-header preview and the
+  JMAP vacation summary now truncate on a char boundary, so
+  a multibyte character straddling the byte cut no longer
+  panics on hostile/server-supplied text.
 
 ### Chief 0641 cycle 2026-12-27: Backup restore preflight quadratic
 
