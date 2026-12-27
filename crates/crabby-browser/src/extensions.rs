@@ -27,6 +27,8 @@
 //! may not escape the extension root, and every size/count is
 //! capped. Caps are subset limits, not spec behaviour.
 
+use std::collections::BTreeSet;
+
 use crate::url::{parse_absolute, ParsedUrl};
 
 /// Largest manifest accepted. Real manifests are a few KiB;
@@ -204,6 +206,10 @@ impl<'a> JsonParser<'a> {
     fn object(&mut self, depth: usize, path: &str) -> Result<Json, String> {
         self.pos += 1; // {
         let mut pairs: Vec<(String, Json)> = Vec::new();
+        // Seen keys indexed, so duplicate detection is a set
+        // lookup per key instead of a scan of every prior key
+        // (quadratic on a hostile many-key object).
+        let mut seen: BTreeSet<String> = BTreeSet::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -225,7 +231,7 @@ impl<'a> JsonParser<'a> {
             }
             let child = format!("{path}.{key}");
             let value = self.value(depth + 1, &child)?;
-            if pairs.iter().any(|(k, _)| *k == key) {
+            if seen.contains(&key) {
                 self.diagnostics.push(Diagnostic {
                     severity: Severity::Error,
                     path: child,
@@ -236,6 +242,7 @@ impl<'a> JsonParser<'a> {
                     ),
                 });
             } else {
+                seen.insert(key.clone());
                 pairs.push((key, value));
             }
             self.skip_ws();
@@ -346,10 +353,21 @@ impl<'a> JsonParser<'a> {
                 0x00..=0x1F => return Err(self.err("unescaped control character in string")),
                 _ => {
                     // Copy one UTF-8 scalar; the input is &str, so
-                    // sequences are already valid.
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                    // sequences are already valid. Decode only
+                    // that scalar's bytes: validating the whole
+                    // remaining input per char made a near-cap
+                    // string in a large manifest/ruleset
+                    // quadratic in input size.
+                    let width = match byte {
+                        0x00..=0x7f => 1,
+                        0xc0..=0xdf => 2,
+                        0xe0..=0xef => 3,
+                        _ => 4,
+                    };
+                    let end = (self.pos + width).min(self.bytes.len());
+                    let text = std::str::from_utf8(&self.bytes[self.pos..end])
                         .map_err(|_| self.err("invalid UTF-8"))?;
-                    let ch = rest
+                    let ch = text
                         .chars()
                         .next()
                         .ok_or_else(|| self.err("unterminated string"))?;
@@ -2760,5 +2778,52 @@ mod tests {
         assert!(!report.is_valid());
         assert!(report.manifest.unwrap().permissions.len() <= MAX_PERMISSIONS);
         assert!(report.diagnostics.len() <= MAX_DIAGNOSTICS + 1);
+    }
+
+    #[test]
+    fn chief0541_long_strings_and_many_keys_stay_linear() {
+        // Regression: string() revalidated the whole remaining
+        // input with from_utf8 for every char, and duplicate-key
+        // detection scanned every prior key, so a hostile
+        // near-cap manifest/ruleset was quadratic in input size.
+        // Eight near-cap strings (~480 KiB total) plus a
+        // 4,000-key object must parse in one linear pass, keep
+        // multi-byte chars intact, and keep first-value-wins
+        // duplicate semantics.
+        let long = format!("\u{e9}{}", "a".repeat(60_000));
+        let mut json = String::from("{");
+        for i in 0..8 {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!("\"s{i}\":\"{long}\""));
+        }
+        json.push('}');
+        let (value, diagnostics) = parse_json(&json).expect("long strings parse");
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let obj = value.as_obj().expect("object");
+        assert_eq!(obj.len(), 8);
+        assert!(obj[0].1.as_str().unwrap().starts_with('\u{e9}'));
+        assert_eq!(obj[0].1.as_str().unwrap().chars().count(), 60_001);
+
+        let mut json = String::from("{");
+        for i in 0..4_000 {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!("\"k{i}\":{i}"));
+        }
+        json.push_str(",\"k0\":999}");
+        let (value, diagnostics) = parse_json(&json).expect("many keys parse");
+        let obj = value.as_obj().expect("object");
+        assert_eq!(obj.len(), 4_000);
+        // First value wins; the duplicate is an error diagnostic.
+        assert_eq!(obj[0].1, Json::Num("0".into()));
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.contains("duplicate key")),
+            "{diagnostics:?}"
+        );
     }
 }
