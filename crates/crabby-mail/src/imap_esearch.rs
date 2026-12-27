@@ -198,7 +198,12 @@ pub struct PartialResult {
 impl PartialResult {
     /// Messages in this page, from the ranges unexpanded.
     pub fn count(&self) -> u64 {
-        self.results.iter().map(|(lo, hi)| hi - lo + 1).sum()
+        // Pub ranges may be reversed/huge (wire parsing
+        // normalises and caps): reversed counts as empty,
+        // the total saturates instead of panicking/wrapping.
+        self.results.iter().fold(0u64, |acc, (lo, hi)| {
+            acc.saturating_add(hi.checked_sub(*lo).map_or(0, |span| span.saturating_add(1)))
+        })
     }
     /// Expand the page in wire order, refusing (`None`)
     /// rather than truncating past `cap`.
@@ -206,7 +211,8 @@ impl PartialResult {
         if self.count() > cap as u64 {
             return None;
         }
-        let mut out = Vec::with_capacity(self.count() as usize);
+        let mut out = Vec::new();
+        out.try_reserve(self.count() as usize).ok()?;
         for (lo, hi) in &self.results {
             out.extend(*lo..=*hi);
         }
@@ -349,7 +355,9 @@ impl EsearchResult {
         }
         let mut total: u64 = 0;
         for (lo, hi) in &self.all {
-            total = total.checked_add(hi - lo + 1)?;
+            // Reversed pub range: refuse (None), never underflow.
+            let span = hi.checked_sub(*lo)?.checked_add(1)?;
+            total = total.checked_add(span)?;
         }
         Some(total)
     }
@@ -361,7 +369,8 @@ impl EsearchResult {
         if total > cap as u64 {
             return None;
         }
-        let mut out = Vec::with_capacity(total as usize);
+        let mut out = Vec::new();
+        out.try_reserve(total as usize).ok()?;
         for (lo, hi) in &self.all {
             out.extend(*lo..=*hi);
         }
@@ -1068,6 +1077,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(save.wire().unwrap(), "RETURN (SAVE)");
+    }
+
+    #[test]
+    fn unvalidated_pub_ranges_do_not_overflow() {
+        // Wire parsing normalises/caps ranges, but the pub
+        // fields can hold reversed/huge pairs; counting and
+        // expanding must refuse/saturate, never panic.
+        let page = PartialResult {
+            range: PartialRange::first_page(10).unwrap(),
+            results: vec![(5, 2), (0, u64::MAX)],
+            nil: false,
+        };
+        assert_eq!(page.count(), u64::MAX);
+        assert!(page.expand(10).is_none());
+        let reversed = EsearchResult {
+            all: vec![(5, 2)],
+            ..Default::default()
+        };
+        assert_eq!(reversed.all_count(), None);
+        assert!(reversed.expand_all(10).is_none());
     }
 
     #[test]
