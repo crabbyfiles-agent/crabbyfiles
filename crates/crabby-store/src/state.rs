@@ -25,7 +25,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::channels::{Channel, UpdatePolicy, VersionHistory};
+use crate::channels::{Channel, UpdatePolicy, VersionHistory, MAX_HISTORY_RECORDS};
 use crate::Version;
 
 pub const STATE_FILE: &str = "store-state.txt";
@@ -518,12 +518,24 @@ impl StoreState {
                 if history_total > MAX_STATE_HISTORY_TOTAL {
                     return Err(bad("too much history"));
                 }
-                state
-                    .history
-                    .entry(id.to_string())
-                    .or_default()
-                    .entries
-                    .extend(parsed.entries);
+                // Per-app bound, checked before extending:
+                // decoding one line at a time must not bypass
+                // VersionHistory's own cap or its duplicate-
+                // version refusal (two records for one version
+                // would make the rollback target ambiguous).
+                let existing = state.history.entry(id.to_string()).or_default();
+                if existing.entries.len() + parsed.entries.len() > MAX_HISTORY_RECORDS {
+                    return Err(bad("too much history for one app"));
+                }
+                if parsed.entries.iter().any(|record| {
+                    existing
+                        .entries
+                        .iter()
+                        .any(|prior| prior.version == record.version)
+                }) {
+                    return Err(bad("duplicate history version for one app"));
+                }
+                existing.entries.extend(parsed.entries);
             } else if let Some(v) = line.strip_prefix("pinned: ") {
                 let (id, version) =
                     parse_id_version(v).ok_or_else(|| bad("pinned needs id|version"))?;
@@ -1574,6 +1586,28 @@ mod tests {
             "crabby-store-state v1\nchannel: stable\nhistory: com.example.app|1.0.0|100|1\nhistory: com.example.app|1.0.1|200|0\n"
         )
         .is_ok());
+    }
+
+    #[test]
+    fn decode_refuses_duplicate_or_overlong_per_app_history() {
+        // VersionHistory::decode refuses duplicate versions
+        // and over 64 records; decoding state one history
+        // line at a time must not bypass either bound.
+        assert!(StoreState::decode(
+            "crabby-store-state v1\nchannel: stable\nhistory: com.example.app|1.0.0|100|1\nhistory: com.example.app|1.0.0|200|0\n"
+        )
+        .is_err());
+        let mut text = String::from("crabby-store-state v1\nchannel: stable\n");
+        for i in 0..65 {
+            text.push_str(&format!("history: com.example.app|1.0.{i}|100|1\n"));
+        }
+        assert!(StoreState::decode(&text).is_err());
+        // Exactly 64 distinct records is the writer's cap.
+        let mut text = String::from("crabby-store-state v1\nchannel: stable\n");
+        for i in 0..64 {
+            text.push_str(&format!("history: com.example.app|1.0.{i}|100|1\n"));
+        }
+        assert!(StoreState::decode(&text).is_ok());
     }
 
     #[test]
