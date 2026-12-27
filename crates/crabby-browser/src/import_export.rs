@@ -623,6 +623,11 @@ impl<'a> JsonParser<'a> {
             Some(b'{') => {
                 self.pos += 1;
                 let mut fields = Vec::new();
+                // Key -> index into `fields`, so duplicate
+                // detection is a map lookup per key instead of
+                // a scan of every prior key (quadratic on a
+                // hostile many-key object within the node cap).
+                let mut seen: BTreeMap<String, usize> = BTreeMap::new();
                 self.ws();
                 if self.bytes.get(self.pos) == Some(&b'}') {
                     self.pos += 1;
@@ -642,11 +647,12 @@ impl<'a> JsonParser<'a> {
                     // a hostile file could show one URL and
                     // plant another): refuse the whole file.
                     // Same-value duplicates are harmless.
-                    if let Some((_, prior)) = fields.iter().find(|(k, _)| *k == key) {
-                        if *prior != value {
+                    if let Some(&index) = seen.get(&key) {
+                        if fields[index].1 != value {
                             return Err("duplicate JSON key with differing values".into());
                         }
                     } else {
+                        seen.insert(key.clone(), fields.len());
                         fields.push((key, value));
                     }
                     self.ws();
@@ -817,10 +823,20 @@ impl<'a> JsonParser<'a> {
                 0x00..=0x1f => return Err("raw control character in JSON string".into()),
                 _ => {
                     // Copy one UTF-8 char (input is &str, so the
-                    // bytes are already valid UTF-8).
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                    // bytes are already valid UTF-8). Decode
+                    // only that char's bytes: validating the
+                    // whole remaining input per char made a
+                    // long string quadratic in file size.
+                    let width = match byte {
+                        0x00..=0x7f => 1,
+                        0xc0..=0xdf => 2,
+                        0xe0..=0xef => 3,
+                        _ => 4,
+                    };
+                    let end = (self.pos + width).min(self.bytes.len());
+                    let text = std::str::from_utf8(&self.bytes[self.pos..end])
                         .map_err(|_| "invalid UTF-8".to_string())?;
-                    let c = rest.chars().next().ok_or("unterminated JSON string")?;
+                    let c = text.chars().next().ok_or("unterminated JSON string")?;
                     out.push(c);
                     self.pos += c.len_utf8();
                 }
@@ -3238,5 +3254,69 @@ mod tests {
             .find(|i| i.action == ImportAction::Update)
             .expect("folder fill updates");
         assert_eq!(update.existing_id, Some(first_id));
+    }
+
+    #[test]
+    fn chief0511_long_json_string_stays_linear() {
+        // Regression: the string reader revalidated the whole
+        // remaining input for every char (quadratic in file
+        // size). A 200k-char title must parse as one linear
+        // pass and still truncate to the title cap, keeping
+        // the leading multi-byte char intact.
+        let (bookmarks, history) = empty();
+        let json = format!(
+            "[{{\"url\":\"https://e.example/\",\"title\":\"\u{e9}{}\"}}]",
+            "a".repeat(200_000)
+        );
+        let plan = plan_import(
+            &json,
+            None,
+            &bookmarks,
+            &history,
+            &ImportPolicy::default(),
+            NOW,
+        );
+        assert_eq!(plan.report.add_bookmarks, 1, "{:?}", plan.report);
+        assert!(plan.items[0].title.starts_with('\u{e9}'));
+        assert!(plan.items[0].title.chars().count() <= MAX_TITLE_CHARS);
+    }
+
+    #[test]
+    fn chief0511_many_json_keys_stay_linear_and_dedupe() {
+        // Regression: duplicate-key detection scanned every
+        // prior key for each new key (quadratic; ~3.1e10
+        // comparisons at the 250k node cap). 60k distinct keys
+        // must parse in one indexed pass, a same-value
+        // duplicate stays harmless, and a differing duplicate
+        // after them still refuses the whole file.
+        let (bookmarks, history) = empty();
+        let mut json = String::from("{");
+        for i in 0..60_000 {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!("\"k{i}\":0"));
+        }
+        let same = format!("{json},\"k0\":0}}");
+        let plan = plan_import(
+            &same,
+            None,
+            &bookmarks,
+            &history,
+            &ImportPolicy::default(),
+            NOW,
+        );
+        assert!(plan.report.parse_error.is_none(), "{:?}", plan.report);
+        let differing = format!("{json},\"k0\":1}}");
+        let plan = plan_import(
+            &differing,
+            None,
+            &bookmarks,
+            &history,
+            &ImportPolicy::default(),
+            NOW,
+        );
+        assert!(plan.report.parse_error.is_some(), "{:?}", plan.report);
+        assert!(plan.items.is_empty());
     }
 }
