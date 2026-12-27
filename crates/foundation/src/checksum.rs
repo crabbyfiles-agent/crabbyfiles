@@ -30,9 +30,21 @@ pub fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
+/// Append one PNG chunk (`len | kind | data | crc32(kind+data)`,
+/// big-endian) to `out`.
+pub fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_data = Vec::with_capacity(4 + data.len());
+    crc_data.extend_from_slice(kind);
+    crc_data.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{adler32, crc32};
+    use super::{adler32, crc32, png_chunk};
 
     #[test]
     fn known_vectors() {
@@ -41,5 +53,20 @@ mod tests {
         assert_eq!(crc32(b"The quick brown fox jumps over the lazy dog"), 0x414f_a339);
         assert_eq!(adler32(b""), 1);
         assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
+    }
+
+    #[test]
+    fn png_chunk_appends_len_kind_data_crc() {
+        let mut out = vec![0x89];
+        png_chunk(&mut out, b"IEND", b"");
+        assert_eq!(
+            out,
+            vec![0x89, 0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82]
+        );
+        let mut out = Vec::new();
+        png_chunk(&mut out, b"tEXt", b"abc");
+        assert_eq!(&out[..4], &3u32.to_be_bytes());
+        assert_eq!(&out[4..11], b"tEXtabc");
+        assert_eq!(&out[11..], &crc32(b"tEXtabc").to_be_bytes());
     }
 }
