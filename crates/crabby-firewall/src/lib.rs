@@ -508,14 +508,20 @@ impl Rule {
         }
         let hay = format!(
             "{} {} {} {} {} {} {} {}",
-            self.name.chars().take(512).collect::<String>(),
+            bundle::redact_before_cap(&self.name, 512)
+                .chars()
+                .take(512)
+                .collect::<String>(),
             self.action.label(),
             self.direction.label(),
             self.protocol.label(),
             // Not target_label(): it clones an unbounded app
             // path whole before the 512-char cap applies.
             match &self.app {
-                Some(app) => app.chars().take(512).collect::<String>(),
+                Some(app) => bundle::redact_before_cap(app, 512)
+                    .chars()
+                    .take(512)
+                    .collect::<String>(),
                 None => match self.ports {
                     Some((a, b)) if a == b => {
                         format!("port {a}/{}", self.protocol.label())
@@ -524,7 +530,12 @@ impl Rule {
                     None => self
                         .remote
                         .as_deref()
-                        .map(|r| r.chars().take(512).collect::<String>())
+                        .map(|r| {
+                            bundle::redact_before_cap(r, 512)
+                                .chars()
+                                .take(512)
+                                .collect::<String>()
+                        })
                         .unwrap_or_else(|| "any".to_string()),
                 },
             },
@@ -532,7 +543,10 @@ impl Rule {
             self.backend.label(),
             // Cap the raw haystack: parser-max rules x 16 KiB raw
             // lines must not be rescanned whole per query/frame.
-            self.raw.chars().take(512).collect::<String>()
+            bundle::redact_before_cap(&self.raw, 512)
+                .chars()
+                .take(512)
+                .collect::<String>()
         )
         .to_ascii_lowercase();
         q.split_whitespace().take(32).all(|term| hay.contains(term))
@@ -750,11 +764,12 @@ fn finish_warnings(snap: &mut Snapshot, suppressed: usize) {
 /// Rule names come from backend comments/profile names: cap them so
 /// one hostile line cannot mint a 16 KiB name cloned through the UI.
 fn cap_name(name: String) -> String {
-    if name.chars().count() > 256 {
-        name.chars().take(256).collect()
-    } else {
-        name
-    }
+    // Redact before cap: a cap-straddling secret in a rule
+    // name must not leave its prefix as the stored identity.
+    bundle::redact_before_cap(&name, 256)
+        .chars()
+        .take(256)
+        .collect()
 }
 
 fn oversized_snapshot(backend: Backend, what: &str) -> Snapshot {
@@ -1317,8 +1332,10 @@ struct NftChain {
     policy: Option<Action>,
     policy_unknown: bool,
     rule_start: usize,
+    rule_end: usize,
     has_block: bool,
     has_jump_or_return: bool,
+    unrepresented: bool,
 }
 
 /// Retain a finished nft chain, bounded by [`MAX_PARSE_CHAINS`].
@@ -1326,12 +1343,13 @@ struct NftChain {
 /// its policy must not silently vanish from the verdict.
 fn push_nft_chain(
     chains: &mut Vec<NftChain>,
-    done: NftChain,
+    mut done: NftChain,
     snap: &mut Snapshot,
     suppressed: &mut usize,
     partial: &mut bool,
     capped: &mut bool,
 ) {
+    done.rule_end = snap.rules.len();
     if chains.len() >= MAX_PARSE_CHAINS {
         *partial = true;
         if !*capped {
@@ -1370,6 +1388,22 @@ fn push_nft_chain(
 /// `ip protocol 6 accept`) read as anywhere/any-port coverage.
 /// Unknown token => unrepresented + partial, never enabled.
 fn nft_unknown_scope(words: &[&str]) -> bool {
+    // Duplicate/contradictory scope headers: `icmp tcp`,
+    // `ip ip6`, `tcp tcp`, `counter counter` are not the
+    // single-protocol rule the model presents.
+    let count = |w: &str| words.iter().filter(|x| **x == w).count();
+    if [
+        "tcp", "udp", "icmp", "icmpv6", "ip", "ip6", "counter", "log", "reject",
+    ]
+    .iter()
+    .any(|w| count(w) > 1)
+    {
+        return true;
+    }
+    let proto_headers = count("tcp") + count("udp") + count("icmp") + count("icmpv6");
+    if proto_headers > 1 || (count("ip") > 0 && count("ip6") > 0) {
+        return true;
+    }
     let mut i = 0;
     while i < words.len() {
         let w = words[i];
@@ -1399,8 +1433,14 @@ fn nft_unknown_scope(words: &[&str]) -> bool {
                 }
             }
             "counter" => {
-                // `counter packets N bytes N` or bare `counter`.
+                // `counter packets N bytes N` or bare `counter`;
+                // values must exist and be numeric, never a
+                // verdict word consumed unchecked.
                 while matches!(words.get(i), Some(&"packets" | &"bytes")) {
+                    match words.get(i + 1) {
+                        Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => {}
+                        _ => return true,
+                    }
                     i += 2;
                 }
             }
@@ -1434,10 +1474,35 @@ fn nft_unknown_scope(words: &[&str]) -> bool {
                 }
             }
             "log" => {
-                while matches!(
-                    words.get(i),
-                    Some(&"prefix" | &"level" | &"group" | &"snaplen" | &"queue-threshold")
-                ) {
+                while let Some(key) = words.get(i).copied() {
+                    if !matches!(
+                        key,
+                        "prefix" | "level" | "group" | "snaplen" | "queue-threshold"
+                    ) {
+                        break;
+                    }
+                    let Some(value) = words.get(i + 1).copied() else {
+                        return true;
+                    };
+                    let ok = match key {
+                        "prefix" => value.starts_with('"'),
+                        "level" => matches!(
+                            value,
+                            "emerg"
+                                | "alert"
+                                | "crit"
+                                | "err"
+                                | "warn"
+                                | "notice"
+                                | "info"
+                                | "debug"
+                                | "audit"
+                        ),
+                        _ => !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
+                    };
+                    if !ok {
+                        return true;
+                    }
                     i += 2;
                 }
             }
@@ -1459,7 +1524,11 @@ fn nft_unknown_scope(words: &[&str]) -> bool {
                 }
             }
             "#" => {
-                if words.get(i) == Some(&"handle") {
+                if words.get(i) == Some(&"handle")
+                    && words
+                        .get(i + 1)
+                        .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                {
                     i += 2;
                 } else {
                     return true;
@@ -1470,6 +1539,25 @@ fn nft_unknown_scope(words: &[&str]) -> bool {
             // are not modelled grammar.
             "ct" | "meta" | "vmap" => return false,
             _ => return true,
+        }
+    }
+    // Verdict position: match scope after the terminal
+    // verdict (`accept tcp dport 22`) is not the scope the
+    // model reads; only trailing counter/log/comment/handle
+    // statements may follow a verdict.
+    if let Some(pos) = words
+        .iter()
+        .position(|w| matches!(*w, "accept" | "drop" | "reject"))
+    {
+        let after = &words[pos + 1..];
+        let mut i = 0;
+        while i < after.len() {
+            match after[i] {
+                "counter" | "log" => i += 1,
+                "comment" => break,
+                "#" => i += 3,
+                _ => return true,
+            }
         }
     }
     false
@@ -1632,8 +1720,10 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
                     policy: None,
                     policy_unknown: false,
                     rule_start: snap.rules.len(),
+                    rule_end: snap.rules.len(),
                     has_block: false,
                     has_jump_or_return: false,
+                    unrepresented: false,
                 });
             } else if line == "}" {
                 if let Some(done) = current.take() {
@@ -1697,6 +1787,38 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
         };
         if line.starts_with("type ") && line.contains("hook") {
             let words: Vec<&str> = line.split_whitespace().collect();
+            // Whitelist grammar: `type filter hook <hook>
+            // priority <int>; [policy <action>;]`. A nat/route
+            // chain, a device-scoped hook, or trailing junk is
+            // not a filter base chain the model represents.
+            let type_ok = words.get(1) == Some(&"filter")
+                && words.get(2) == Some(&"hook")
+                && words.get(4) == Some(&"priority")
+                && words
+                    .get(5)
+                    .is_some_and(|v| v.trim_end_matches(';').parse::<i64>().is_ok())
+                && (words.len() == 6
+                    || (words.len() == 8
+                        && words.get(6) == Some(&"policy")
+                        && matches!(
+                            words.get(7).map(|v| v.trim_end_matches(';')),
+                            Some("drop" | "accept")
+                        )));
+            if !type_ok {
+                partial = true;
+                chain.policy_unknown = true;
+                chain.unrepresented = true;
+                chain.has_block = false;
+                for r in &mut snap.rules[chain.rule_start..] {
+                    r.enabled = false;
+                }
+                warn(
+                    &mut snap,
+                    &mut suppressed,
+                    "nft: chain type/hook line is not a represented filter base chain; rules shown disabled, ruleset is partial"
+                        .into(),
+                );
+            }
             let hook = words
                 .iter()
                 .position(|w| *w == "hook")
@@ -1731,6 +1853,22 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
                 );
             }
             if chain.hook.is_none() {
+                if snap.rules.len() > chain.rule_start {
+                    // Rules listed before the hook were checked
+                    // under a provisional direction; the hook
+                    // landing late cannot revalidate them.
+                    partial = true;
+                    chain.unrepresented = true;
+                    for r in &mut snap.rules[chain.rule_start..] {
+                        r.enabled = false;
+                    }
+                    warn(
+                        &mut snap,
+                        &mut suppressed,
+                        "nft: chain type/hook line after rules; prior rules shown disabled, ruleset is partial"
+                            .into(),
+                    );
+                }
                 chain.hook = hook;
             }
             if policy_present && policy.is_none() {
@@ -1770,8 +1908,23 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
         // substring: `iifname "comment" tcp dport 22 accept
         // comment "web"` kept its verdict only if the quoted
         // word does not cut the line.
+        let mut comment_tail_bad = false;
         let line = match quoted_key_pos(line, "comment") {
             Some(pos) => {
+                // After `comment` only a quoted string and an
+                // optional `# handle N` may follow; trailing
+                // verdicts/garbage are foreign grammar.
+                let tail: Vec<&str> = split_quoted(&line[pos..]);
+                comment_tail_bad = !matches!(
+                    tail.as_slice(),
+                    ["comment", quoted] if quoted.starts_with('"')
+                ) && !matches!(
+                    tail.as_slice(),
+                    ["comment", quoted, "#", "handle", n]
+                        if quoted.starts_with('"')
+                            && !n.is_empty()
+                            && n.bytes().all(|b| b.is_ascii_digit())
+                );
                 bare = line[..pos].trim_end().to_string();
                 bare.as_str()
             }
@@ -1865,23 +2018,39 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
         // Interface/owner/state scope is not modelled: an
         // `iifname "lo" drop` is not an anywhere Block and
         // must not count as filtering coverage.
-        let scoped = words.iter().any(|w| {
-            matches!(
-                *w,
-                "iifname"
-                    | "oifname"
-                    | "iif"
-                    | "oif"
-                    | "iifgroup"
-                    | "oifgroup"
-                    | "ct"
-                    | "meta"
-                    | "skuid"
-                    | "skgid"
-                    | "vmap"
-                    | "queue"
-            )
-        });
+        // Family qualifier narrower than the chain family
+        // (`ip saddr ...` in an inet chain, icmp in inet)
+        // scopes the rule to one family the model calls All.
+        let family_scoped = chain.unrepresented
+            || !matches!(chain.family.as_str(), "ip" | "ip6" | "inet")
+            || (chain.family == "inet"
+                && words
+                    .iter()
+                    .any(|w| matches!(*w, "ip" | "ip6" | "icmp" | "icmpv6")))
+            || (chain.family == "ip" && words.contains(&"ip6"))
+            || (chain.family == "ip6" && words.contains(&"ip"));
+        let scoped = family_scoped
+            || words.iter().any(|w| {
+                matches!(
+                    *w,
+                    "iifname"
+                        | "oifname"
+                        | "iif"
+                        | "oif"
+                        | "iifgroup"
+                        | "oifgroup"
+                        | "ct"
+                        | "meta"
+                        | "skuid"
+                        | "skgid"
+                        | "vmap"
+                        | "queue"
+                        | "jump"
+                        | "goto"
+                        | "return"
+                        | "continue"
+                )
+            });
         if scoped {
             // Representation-partial (warning + disabled), not
             // verdict-partial: a drop policy covering both
@@ -1923,11 +2092,15 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
             }
             continue;
         }
-        let protocol = if words.contains(&"tcp") {
+        let proto_words = match words.iter().position(|w| *w == "reject") {
+            Some(pos) => &words[..pos],
+            None => &words[..],
+        };
+        let protocol = if proto_words.contains(&"tcp") {
             Protocol::Tcp
-        } else if words.contains(&"udp") {
+        } else if proto_words.contains(&"udp") {
             Protocol::Udp
-        } else if words.iter().any(|w| w.starts_with("icmp")) {
+        } else if proto_words.iter().any(|w| w.starts_with("icmp")) {
             Protocol::Icmp
         } else {
             Protocol::Any
@@ -1996,7 +2169,7 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
         let dup_scope = ["saddr", "daddr", "sport", "dport"]
             .iter()
             .any(|k| words.iter().filter(|w| *w == k).count() > 1);
-        let unknown_scope = nft_unknown_scope(&words);
+        let unknown_scope = comment_tail_bad || nft_unknown_scope(&words);
         if unknown_scope || dup_scope {
             partial = true;
             warn(
@@ -2209,17 +2382,11 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
     }
     // Custom-chain rules filter nothing until jumped to and
     // their direction is unknown: never enabled.
-    {
-        let mut starts: Vec<(usize, bool)> = chains
-            .iter()
-            .map(|c| (c.rule_start, c.hook.is_none()))
-            .collect();
-        starts.sort();
-        for (i, (start, custom)) in starts.iter().enumerate() {
-            if *custom {
-                let end = starts.get(i + 1).map(|s| s.0).unwrap_or(snap.rules.len());
-                let end = end.min(snap.rules.len());
-                for r in &mut snap.rules[*start..end] {
+    for c in &chains {
+        if c.hook.is_none() || c.unrepresented {
+            let end = c.rule_end.min(snap.rules.len());
+            if c.rule_start <= end {
+                for r in &mut snap.rules[c.rule_start..end] {
                     r.enabled = false;
                 }
             }
@@ -3166,6 +3333,78 @@ fn pf_unknown_scope(words: &[&str]) -> bool {
             _ => return true,
         }
     }
+    // Positional grammar: `port` before `to` is a source
+    // port, `to` before `from` is foreign order, a label
+    // value must be quoted, a quoted token only follows
+    // `label`, and proto spelling is exact lowercase.
+    let pos = |w: &str| words.iter().position(|x| *x == w);
+    if let (Some(port), Some(to)) = (pos("port"), pos("to")) {
+        if port < to {
+            return true;
+        }
+    }
+    if pos("port").is_some() && pos("to").is_none() && pos("from").is_some() {
+        return true;
+    }
+    if let (Some(from), Some(to)) = (pos("from"), pos("to")) {
+        if to < from {
+            return true;
+        }
+    }
+    if words.iter().filter(|w| **w == "label").count() > 1 {
+        return true;
+    }
+    for (i, w) in words.iter().enumerate() {
+        if *w == "label" {
+            match words.get(i + 1) {
+                Some(v) if v.starts_with('"') => {}
+                _ => return true,
+            }
+        }
+        if w.starts_with('"') && (i == 0 || words[i - 1] != "label") {
+            return true;
+        }
+        if *w == "proto" {
+            match words.get(i + 1).copied() {
+                Some("tcp" | "udp" | "icmp" | "icmp6") => {}
+                _ => return true,
+            }
+        }
+    }
+    if words.contains(&"keep") && words.contains(&"no") {
+        return true;
+    }
+    // Contradictory/duplicate represented modifiers:
+    // `pass drop`, `pass return`, `block keep state`,
+    // duplicated keep/state/no/all/drop/return, and `all`
+    // beside a narrower scope are foreign grammar, not a
+    // represented rule.
+    let count = |w: &str| words.iter().filter(|x| **x == w).count();
+    if ["keep", "state", "no", "all", "drop", "return"]
+        .iter()
+        .any(|w| count(w) > 1)
+    {
+        return true;
+    }
+    if words.first() == Some(&"pass") && (words.contains(&"drop") || words.contains(&"return")) {
+        return true;
+    }
+    if words.first() == Some(&"block") && words.contains(&"keep") {
+        return true;
+    }
+    if words.contains(&"no") && !words.contains(&"state") {
+        return true;
+    }
+    if words.contains(&"keep") && !words.contains(&"state") {
+        return true;
+    }
+    if words.contains(&"all")
+        && words
+            .iter()
+            .any(|w| matches!(*w, "proto" | "port" | "from" | "to"))
+    {
+        return true;
+    }
     false
 }
 
@@ -3495,6 +3734,12 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
         "Service",
         "Security",
         "Edge traversal",
+        // Allowed but unmodelled: conflicting duplicates are
+        // still spoofing (a second Rule source must not hide
+        // behind the first).
+        "Grouping",
+        "Description",
+        "Rule source",
     ] {
         let values = get_all(key);
         if values.iter().any(|v| v != &values[0]) {
@@ -5333,13 +5578,18 @@ pub fn plan_set_enabled(backend: Backend, enabled: bool) -> Result<PlannedComman
 /// (backend, enabled, profile, default policies, detail,
 /// warnings, and every rule's identity/scope/raw line),
 /// length-prefixed so field
-/// boundaries cannot be shifted. Bounded: past the parse caps
-/// only counts and the capped prefix are hashed, and agent
-/// mutations refuse such snapshots outright.
+/// boundaries cannot be shifted. Streamed over every warning
+/// and rule; agent mutations still refuse capped snapshots.
 pub fn snapshot_fingerprint(snap: &Snapshot) -> String {
-    let mut c = String::from("crabby-firewall-snapshot-v2");
+    // Streamed, not built as one String: every warning and
+    // rule is hashed (a prefix-only hash let warning/rule
+    // 65+/16385+ change under a confirmed basis), with no
+    // allocation proportional to a constructed snapshot.
+    let mut hasher = foundation::crypto::Sha256::new();
+    hasher.update(b"crabby-firewall-snapshot-v2");
     let mut push = |f: &str| {
-        c.push_str(&format!("|{}:{}", f.len(), f));
+        hasher.update(format!("|{}:", f.len()).as_bytes());
+        hasher.update(f.as_bytes());
     };
     push(snap.status.backend.label());
     // Every verdict/policy field: a destructive plan confirmed
@@ -5359,10 +5609,10 @@ pub fn snapshot_fingerprint(snap: &Snapshot) -> String {
     push(&snap.status.detail);
     push(&format!("{}", snap.status.privileged));
     push(&snap.warnings.len().to_string());
-    for w in snap.warnings.iter().take(MAX_PARSE_WARNINGS + 1) {
+    for w in &snap.warnings {
         push(w);
     }
-    for r in snap.rules.iter().take(MAX_PARSE_RULES) {
+    for r in &snap.rules {
         push(&r.id);
         push(&r.name);
         push(&format!(
@@ -5388,7 +5638,8 @@ pub fn snapshot_fingerprint(snap: &Snapshot) -> String {
         push(r.remote.as_deref().unwrap_or(""));
         push(&r.raw);
     }
-    foundation::crypto::sha256(c.as_bytes())
+    hasher
+        .finalize()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
@@ -5426,6 +5677,25 @@ pub fn execute_plan_with_token(plan: &PlannedCommand, token: &str) -> Result<Str
         return Err("Confirmation token does not match this exact command; re-confirm".into());
     }
     execute_plan(plan, true)
+}
+
+/// Execute with basis enforcement: a destructive plan must
+/// carry the snapshot fingerprint it was confirmed against,
+/// and a fresh snapshot must still match it. An empty basis
+/// (direct planners) or a changed ruleset refuses instead of
+/// executing against state the user never saw.
+pub fn execute_plan_with_basis(
+    plan: &PlannedCommand,
+    token: &str,
+    fresh: &Snapshot,
+) -> Result<String, String> {
+    if plan.destructive && (plan.basis.is_empty() || snapshot_fingerprint(fresh) != plan.basis) {
+        return Err(
+            "Snapshot changed since confirmation (or plan has no basis); refresh and re-confirm"
+                .into(),
+        );
+    }
+    execute_plan_with_token(plan, token)
 }
 
 /// Plan enabling/disabling one existing rule where the backend has a
@@ -6227,8 +6497,23 @@ impl AgentSession {
             .fold(0usize, usize::saturating_add);
         // Warnings are display-only and truncated with a marker
         // downstream; rules/identity are what mutation checks scan.
-        if snap.rules.len() > MAX_PARSE_RULES || identity_bytes > 8 * 1024 * 1024 {
+        if snap.rules.len() >= MAX_PARSE_RULES || identity_bytes > 8 * 1024 * 1024 {
             let e = "snapshot exceeds the parse caps; refresh before changing rules".to_string();
+            self.log(action, "-", "denied", &e);
+            return Err(e);
+        }
+        // Partial netsh evidence (refused/cap-excess records,
+        // unread rules, partial profile dump) must not basis a
+        // mutation: netsh delete/set act by name, so a hidden
+        // same-name record would be hit unseen.
+        if snap.status.backend == Backend::WindowsDefender
+            && snap
+                .warnings
+                .iter()
+                .any(|w| w.contains("(partial)") || w.contains("is partial"))
+        {
+            let e = "netsh evidence is partial (refused/unread records or profile dump); refresh before changing rules"
+                .to_string();
             self.log(action, "-", "denied", &e);
             return Err(e);
         }
@@ -6322,6 +6607,25 @@ impl AgentSession {
                 return Err(e);
             }
         };
+        // netsh delete/set act on EVERY rule with the name:
+        // a same-name sibling (case variants included) makes
+        // the selected id the wrong unit of action.
+        if rule.backend == Backend::WindowsDefender
+            && snap
+                .rules
+                .iter()
+                .filter(|r| r.name.eq_ignore_ascii_case(&rule.name))
+                .count()
+                > 1
+        {
+            let shown = sanitize_untrusted(rule_id, 64);
+            let e = format!(
+                "rule name {:?} matches multiple netsh rules; name-scoped change refused, resolve duplicates first",
+                sanitize_untrusted(&rule.name, 64)
+            );
+            self.log(action, &shown, "denied", &e);
+            return Err(e);
+        }
         if rule.backend != snap.status.backend {
             let e = format!(
                 "rule {:?} belongs to {} but the snapshot backend is {}; refresh first",
@@ -6793,9 +7097,14 @@ pub const AUDIT_FIELD_CAP: usize = 512;
 /// strings (device names, audit fields, partition names, ...).
 #[allow(dead_code)]
 pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
+    // Redact before cap at the root: every caller is a
+    // display/error/audit sink, and cap-first callers leaked
+    // the prefix of a cap-straddling secret.
+    let redacted = bundle::redact_before_cap(text, max_chars);
     // Scan budget: a flood of filtered characters must not be
     // scanned whole before the output cap is reached.
-    text.chars()
+    redacted
+        .chars()
         .take(max_chars.saturating_mul(4).saturating_add(64))
         .filter(|c| !c.is_control() && !is_identity_format_char(*c))
         .take(max_chars)
@@ -10574,6 +10883,133 @@ mod remy_mustfix_tests {
     }
 
     #[test]
+    fn pf_nft_whitelist_residuals_disabled_partial() {
+        // pf contradictory/duplicate represented modifiers.
+        for line in [
+            "pass drop in proto tcp from any to any port 22",
+            "pass return in proto tcp from any to any port 22",
+            "block keep state in proto tcp from any to any port 22",
+            "pass in proto tcp from any to any port 22 keep keep state",
+            "pass in all proto tcp from any to any port 22",
+            "pass in proto tcp from any port 22 to any",
+            "pass label in proto tcp from any to any port 22",
+            "pass in proto TCP from any to any port 22",
+            "pass in proto tcp from any to any port 22 keep state no state",
+        ] {
+            let snap = parse_pf_rules(&format!("{line}\n"));
+            assert_eq!(snap.rules.len(), 1, "{line}");
+            assert!(!snap.rules[0].enabled, "{line} stayed enabled");
+            assert!(partial(&snap), "{line}: {:?}", snap.warnings);
+        }
+        // nft jump/goto/return/continue beside a terminal
+        // verdict, verdict-before-scope, family qualifier,
+        // and a non-filter chain type.
+        for rule in [
+            "jump other accept",
+            "goto other drop",
+            "return accept",
+            "continue drop",
+            "accept tcp dport 22",
+            "ip saddr 10.0.0.0/8 tcp dport 22 accept",
+            "tcp dport 22 jump ssh_chain drop",
+            "tcp dport 22 log prefix drop",
+            "tcp dport 22 counter packets drop",
+            "tcp dport 22 drop comment \"web\" accept garbage",
+            "icmp tcp dport 22 drop",
+            "tcp tcp dport 22 drop",
+        ] {
+            let snap = parse_nft_ruleset(&format!(
+                "table inet filter {{\n chain input {{\n  type filter hook input priority 0; policy drop;\n  {rule}\n }}\n}}\n"
+            ));
+            assert!(
+                snap.rules.iter().all(|r| !r.enabled),
+                "{rule}: {:?}",
+                snap.rules
+            );
+            assert!(partial(&snap), "{rule}: {:?}", snap.warnings);
+        }
+        let snap = parse_nft_ruleset(
+            "table inet nat {\n chain input {\n  type nat hook input priority 0; policy drop;\n  tcp dport 22 accept\n }\n}\n",
+        );
+        assert!(snap.rules.iter().all(|r| !r.enabled), "{:?}", snap.rules);
+        assert!(partial(&snap), "{:?}", snap.warnings);
+    }
+
+    #[test]
+    fn netsh_partial_evidence_fingerprint_and_gates() {
+        let profiles = "Domain Profile Settings:\nState ON\nFirewall Policy BlockInbound,AllowOutbound\nLocalFirewallRules Enable\nRemoteManagement Enable\nPrivate Profile Settings:\nState ON\nFirewall Policy BlockInbound,AllowOutbound\nLocalFirewallRules Enable\nPublic Profile Settings:\nState ON\nFirewall Policy BlockInbound,AllowOutbound\nLocalFirewallRules Enable\nOk.\n";
+        let record = |name: &str, iface: &str| {
+            format!(
+                "Rule Name: {name}\nEnabled: Yes\nDirection: In\nProfiles: Public\nAction: Allow\nLocalIP: Any\nRemoteIP: Any\nProtocol: TCP\nLocalPort: 80\nRemotePort: Any\nProgram: Any\nInterfaceTypes: {iface}\nService: Any\nSecurity: NotRequired\nEdge traversal: No\n"
+            )
+        };
+        let sep = "----------------------------------------------------------------------\n";
+        // Refused same-name record vs refused other-name:
+        // evidence digest distinguishes the basis, and the
+        // partial gate refuses name-scoped mutation.
+        let a = snapshot_from_netsh(
+            profiles,
+            Some(&format!(
+                "{}{sep}{}Ok.\n",
+                record("Web", "Any"),
+                record("Web", "Wireless")
+            )),
+        );
+        let b = snapshot_from_netsh(
+            profiles,
+            Some(&format!(
+                "{}{sep}{}Ok.\n",
+                record("Web", "Any"),
+                record("Other", "Wireless")
+            )),
+        );
+        assert_ne!(snapshot_fingerprint(&a), snapshot_fingerprint(&b));
+        assert!(partial(&a), "{:?}", a.warnings);
+        let mut w = AgentSession::new(
+            "w",
+            [
+                Permission::Read,
+                Permission::DeleteRule,
+                Permission::ToggleFirewall,
+            ],
+        );
+        let id = a.rules[0].id.clone();
+        assert!(w.request_delete(&a, &id, true).is_err());
+        assert!(w.request_set_rule_enabled(&a, &id, false, true).is_err());
+        // Ignored profile field flip distinguishes basis.
+        let c = snapshot_from_netsh(
+            &profiles.replace("RemoteManagement Enable", "RemoteManagement Disable"),
+            Some("No rules match the specified criteria.\nOk.\n"),
+        );
+        let d = snapshot_from_netsh(
+            profiles,
+            Some("No rules match the specified criteria.\nOk.\n"),
+        );
+        assert_ne!(snapshot_fingerprint(&c), snapshot_fingerprint(&d));
+        // Unread rules are not zero rules.
+        let e = snapshot_from_netsh(profiles, None);
+        assert_ne!(snapshot_fingerprint(&e), snapshot_fingerprint(&d));
+        assert!(partial(&e), "{:?}", e.warnings);
+        // Same-name siblings: name-scoped change refused.
+        let dup = snapshot_from_netsh(
+            profiles,
+            Some(&format!(
+                "{}{sep}{}Ok.\n",
+                record("Web", "Any"),
+                record("WEB", "Any")
+            )),
+        );
+        assert_eq!(dup.rules.len(), 2, "{:?}", dup.rules);
+        let id = dup.rules[0].id.clone();
+        assert!(w.request_delete(&dup, &id, true).is_err());
+        // Basis enforcement: empty-basis destructive plan and
+        // changed snapshot both refuse at execution.
+        let plan = plan_delete(&dup.rules[0]).unwrap();
+        let token = confirmation_token(&plan);
+        assert!(execute_plan_with_basis(&plan, &token, &dup).is_err());
+    }
+
+    #[test]
     fn ufw_openssh_is_possible_scope_not_any_port() {
         let snap = parse_ufw_status(
             "Status: active\nDefault: deny (incoming), allow (outgoing), disabled (routed)\n[ 1] OpenSSH ALLOW IN Anywhere\n[ 2] 22/tcp DENY IN Anywhere\n",
@@ -10627,7 +11063,7 @@ mod remy_mustfix_tests {
     #[test]
     fn forward_remote_is_possible_scope_not_ignored() {
         let nft = parse_nft_ruleset(
-            "table inet filter {\n chain forward {\n  type filter hook forward priority 0; policy drop;\n  ip saddr 10.0.0.0/8 tcp dport 22 accept\n  tcp dport 22 drop\n }\n}\n",
+            "table ip filter {\n chain forward {\n  type filter hook forward priority 0; policy drop;\n  ip saddr 10.0.0.0/8 tcp dport 22 accept\n  tcp dport 22 drop\n }\n}\n",
         );
         assert_eq!(nft.rules.len(), 2, "{:?}", nft.rules);
         assert!(partial(&nft), "{:?}", nft.warnings);

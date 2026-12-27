@@ -535,7 +535,7 @@ enum Dialog {
         /// A hash, not a concatenated copy of every rule: the
         /// old String fingerprint allocated proportional to the
         /// whole ruleset (raw lines included) on open + confirm.
-        fingerprint: u64,
+        fingerprint: String,
         /// When the confirmation was opened; it expires after
         /// CONFIRM_TTL so a stale dialog cannot be confirmed
         /// against a firewall state that has since changed.
@@ -904,53 +904,11 @@ impl App {
             }
         }
     }
-    fn snapshot_fingerprint(snap: &Snapshot) -> u64 {
-        // Length-prefixed hashing of every security-relevant
-        // field: crafted separators in ids/names cannot shift
-        // field boundaries, and name/profile/protocol/number/
-        // handle/raw/warnings/defaults changes cancel a stale
-        // confirmation. Hashed incrementally — no allocation
-        // proportional to the ruleset.
-        use std::hash::{Hash as _, Hasher as _};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        fn push(h: &mut std::collections::hash_map::DefaultHasher, v: &str) {
-            h.write_usize(v.len());
-            h.write(v.as_bytes());
-        }
-        push(&mut h, &format!("{:?}", snap.status.backend));
-        snap.status.enabled.hash(&mut h);
-        snap.status.available.hash(&mut h);
-        push(&mut h, &format!("{:?}", snap.status.profile));
-        push(&mut h, &format!("{:?}", snap.status.default_inbound));
-        push(&mut h, &format!("{:?}", snap.status.default_outbound));
-        push(&mut h, &snap.status.detail);
-        snap.status.privileged.hash(&mut h);
-        h.write_usize(snap.warnings.len());
-        for w in &snap.warnings {
-            push(&mut h, w);
-        }
-        h.write_usize(snap.rules.len());
-        for r in &snap.rules {
-            push(&mut h, &r.id);
-            push(&mut h, &r.name);
-            push(&mut h, &format!("{:?}", r.action));
-            push(&mut h, &format!("{:?}", r.direction));
-            push(&mut h, &format!("{:?}", r.protocol));
-            r.ports.hash(&mut h);
-            // Option discriminant first: None and Some("")
-            // must not fingerprint identically.
-            r.app.is_some().hash(&mut h);
-            push(&mut h, r.app.as_deref().unwrap_or(""));
-            r.remote.is_some().hash(&mut h);
-            push(&mut h, r.remote.as_deref().unwrap_or(""));
-            push(&mut h, &format!("{:?}", r.profile));
-            push(&mut h, &format!("{:?}", r.backend));
-            r.handle.hash(&mut h);
-            r.number.hash(&mut h);
-            r.enabled.hash(&mut h);
-            push(&mut h, &r.raw);
-        }
-        h.finish()
+    fn snapshot_fingerprint(snap: &Snapshot) -> String {
+        // One fingerprint system: the lib SHA-256 basis the
+        // agent path uses, not a second u64 hash that can be
+        // fixed in one path and missed in the other.
+        crabby_firewall::snapshot_fingerprint(snap)
     }
     fn open_confirm(&mut self, title: String, plan: PlannedCommand) {
         // Blind confirmation refusal: if summary/command/
@@ -1013,6 +971,21 @@ impl App {
         }
         if !self.snap.status.available {
             return Some("No backend available: fix detection first (see status above)".into());
+        }
+        // Partial netsh evidence must not basis a mutation:
+        // delete/set act by name and a refused same-name
+        // record would be hit unseen.
+        if self.snap.status.backend == Backend::WindowsDefender
+            && self
+                .snap
+                .warnings
+                .iter()
+                .any(|w| w.contains("(partial)") || w.contains("is partial"))
+        {
+            return Some(
+                "netsh evidence is partial (refused/unread records or profile dump); changes are disabled until a complete read"
+                    .into(),
+            );
         }
         if self.snap.status.backend == Backend::None || !self.snap.status.backend.drivable_here() {
             return Some(format!(
@@ -1106,6 +1079,21 @@ impl App {
         if self.snap.rules.iter().filter(|r| r.id == rule.id).count() > 1 {
             self.status =
                 "Selected rule id is duplicated in this snapshot; refresh before deleting".into();
+            return;
+        }
+        // netsh delete acts on every rule with this name.
+        if rule.backend == Backend::WindowsDefender
+            && self
+                .snap
+                .rules
+                .iter()
+                .filter(|r| r.name.eq_ignore_ascii_case(&rule.name))
+                .count()
+                > 1
+        {
+            self.status =
+                "Multiple netsh rules share this name; delete would hit all of them, resolve duplicates first"
+                    .into();
             return;
         }
         if !self.visible().iter().any(|r| r.id == rule.id) {
@@ -4552,7 +4540,7 @@ fn main() {
                         title: "Delete this rule?".into(),
                         plan,
                         preview_only: true,
-                        fingerprint: 0,
+                        fingerprint: String::new(),
                         created: Instant::now(),
                     });
                 }
@@ -5452,7 +5440,7 @@ mod firewall_ui_tests {
             title: "Delete this rule?".into(),
             plan,
             preview_only: true,
-            fingerprint: 0,
+            fingerprint: String::new(),
             created: Instant::now(),
         });
         let text = test_text();
