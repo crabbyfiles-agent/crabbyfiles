@@ -25,6 +25,27 @@ version (currently 0.2.0, pre-release).
   every C0/DEL control in eleven positions, and
   oversized/deep-nesting bounds (64Ki-char scan,
   32-label group cap).
+### Chief 2111 cycle 2026-12-26: BMP parser truncation/mutation tests
+
+- Standalone BMP/DIB decoding in `crates/core`
+  (`folder_icon`) now has every-prefix truncation tests
+  (each proper prefix of 32/24/8-bpp and BI_BITFIELDS
+  fixtures refused cleanly) and header-byte mutation
+  tests (each header/palette/mask byte flipped to
+  0x00/0xFF, never a panic, caps and pixel-count
+  invariants hold). Found and fixed: a non-contiguous
+  `BI_BITFIELDS` channel mask (e.g. `0x80000001`) was
+  silently wrapped/clamped into a garbage color; it is
+  now refused by name ("DIB bitfield mask is not
+  contiguous"), and the channel scaler uses u64 math so
+  it cannot wrap. (#10, #1039)
+### Docs audit 2026-12-26 (chief)
+
+- Refreshed the agent-ready seed pool in
+  `docs/GOOD_FIRST_ISSUES.md` to the live open issues, updated
+  the `docs/TRACKER.md` header/audit entry, and split the README
+  Status measurement dates (catalog 1,295 unchanged; screenshots
+  3,210 recounted 2026-12-26).
 
 ### Chief 2041 cycle 2026-12-26: SFTP buffered alignment, Files overflow menu, FTP folder streaming
 
