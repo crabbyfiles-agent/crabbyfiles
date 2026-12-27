@@ -7382,9 +7382,11 @@ fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         Action::ClearOpen,
     );
     let total = app.history.len();
-    let filtered: Vec<(String, String, u32, u64)> = app
-        .history
-        .search(&app.manager_query.clone())
+    // Windowed: total match count for the header, string
+    // clones only for the at most 12 rows painted below
+    // (max_rows clamps to 12), not every match per frame.
+    let (filtered_len, window) = app.history.search_window(&app.manager_query, 0, 12);
+    let filtered: Vec<(String, String, u32, u64)> = window
         .iter()
         .map(|e| {
             (
@@ -7402,7 +7404,7 @@ fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         col,
         y,
         &app.tr("search_history_hint"),
-        filtered.len(),
+        filtered_len,
         total,
     );
     if filtered.is_empty() {
@@ -7490,9 +7492,8 @@ fn draw_bookmarks_page(app: &mut App, text: &Text, p: &mut Painter, content: Rec
     let title = app.tr("bookmarks");
     let mut y = page_title(app, text, p, col, &title, &app.tr("bookmarks_note"));
     let total = app.bookmarks.len();
-    let filtered: Vec<(u64, String, String, String)> = app
-        .bookmarks
-        .search(&app.manager_query.clone())
+    let (filtered_len, window) = app.bookmarks.search_window(&app.manager_query, 0, 12);
+    let filtered: Vec<(u64, String, String, String)> = window
         .iter()
         .map(|b| (b.id, b.title.clone(), b.url.clone(), b.folder.clone()))
         .collect();
@@ -7503,7 +7504,7 @@ fn draw_bookmarks_page(app: &mut App, text: &Text, p: &mut Painter, content: Rec
         col,
         y,
         &app.tr("search_bookmarks_hint"),
-        filtered.len(),
+        filtered_len,
         total,
     );
     if filtered.is_empty() {
@@ -7643,6 +7644,14 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
     let unread = app.reading_list.unread_count();
     // One composed query: search + tag chip + unread toggle +
     // sort order (backend, Leap-15).
+    let (filtered_len, window) = app.reading_list.search_filtered_sorted_window(
+        &app.manager_query,
+        app.reading_tag.as_deref(),
+        app.reading_unread_only,
+        app.reading_sort,
+        0,
+        12,
+    );
     let filtered: Vec<(
         u64,
         String,
@@ -7653,14 +7662,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
         Thumbnail,
         Option<usize>,
         Option<render::Image>,
-    )> = app
-        .reading_list
-        .search_filtered_sorted(
-            &app.manager_query.clone(),
-            app.reading_tag.as_deref(),
-            app.reading_unread_only,
-            app.reading_sort,
-        )
+    )> = window
         .iter()
         .map(|i| {
             (
@@ -7683,7 +7685,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
         col,
         y,
         &app.tr("search_reading_hint"),
-        filtered.len(),
+        filtered_len,
         total,
     );
     // Filter bar: sort cycle, unread-only toggle, tag chips
@@ -7944,6 +7946,7 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         Action::ClearFinishedDownloads,
     );
     let total = app.downloads.len();
+    let (filtered_len, window) = app.downloads.search_window(&app.manager_query, 0, 9);
     let filtered: Vec<(
         u64,
         String,
@@ -7952,9 +7955,7 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         Option<f32>,
         String,
         Option<String>,
-    )> = app
-        .downloads
-        .search(&app.manager_query.clone())
+    )> = window
         .iter()
         .map(|d| {
             (
@@ -7975,7 +7976,7 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         col,
         y,
         &app.tr("search_downloads_hint"),
-        filtered.len(),
+        filtered_len,
         total,
     );
     if filtered.is_empty() {
@@ -8512,9 +8513,9 @@ fn draw_permissions(app: &mut App, text: &Text, p: &mut Painter, content: Rect) 
     }
     y += 34.0;
     let total = app.site_permissions.len();
-    let rows = app
-        .site_permissions
-        .site_rows(&app.manager_query.clone(), now_secs());
+    let (rows_len, rows) =
+        app.site_permissions
+            .site_rows_window(&app.manager_query, now_secs(), 0, 8, true);
     y = manager_search(
         app,
         text,
@@ -8522,7 +8523,7 @@ fn draw_permissions(app: &mut App, text: &Text, p: &mut Painter, content: Rect) 
         col,
         y,
         &app.tr("search_permissions_hint"),
-        rows.len(),
+        rows_len,
         total,
     );
     if rows.is_empty() {
