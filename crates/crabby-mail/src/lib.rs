@@ -597,6 +597,80 @@ fn encoded_word_len(chars: &[char]) -> Option<usize> {
     payload_ok.then_some(j + 2)
 }
 
+/// Unfold RFC 5322 folding whitespace in an address field
+/// value: a CRLF (or bare CR/LF, the spellings the header
+/// layer splits on) immediately followed by space/tab is
+/// folding whitespace and reads as one space, exactly as
+/// `parse_headers` rejoins a folded line, so a value that
+/// reaches the address parser still folded -- pasted
+/// compose input, a caller that did not unfold -- keeps
+/// every entry instead of dropping everything after the
+/// fold. A CR/LF *not* followed by space/tab is a header
+/// boundary, never field data: it is replaced by a NUL,
+/// which every phrase, group-label, and mailbox reading
+/// already refuses, so the entry carrying it is dropped
+/// whole and text after it can never be reinterpreted as
+/// more of this field (`maya@example.com,\r\nBcc:
+/// evil@example.com` must not extract the injected
+/// address as a group member). The same poison applies
+/// to a folding sequence escaped by a backslash inside a
+/// quoted-string or comment: a quoted-pair is backslash
+/// plus VCHAR/WSP, never a line break. Inside a comment
+/// the NUL is caught by the comment readers
+/// (`strip_address_comments`, the list scanner), which
+/// refuse a comment carrying any raw control but tab.
+fn unfold_address_folding(raw: &str) -> String {
+    if !raw.contains(['\r', '\n']) {
+        return raw.to_string();
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut in_quotes = false;
+    let mut comment_depth = 0i32;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\r' || ch == '\n' {
+            // One line break: CRLF counts once.
+            i += if ch == '\r' && chars.get(i + 1) == Some(&'\n') {
+                2
+            } else {
+                1
+            };
+            if !escaped && matches!(chars.get(i), Some(' ') | Some('\t')) {
+                out.push(' ');
+            } else {
+                out.push('\0');
+            }
+            escaped = false;
+            continue;
+        }
+        i += 1;
+        out.push(ch);
+        if comment_depth > 0 {
+            match ch {
+                '\\' if !escaped => escaped = true,
+                '(' if !escaped => comment_depth += 1,
+                ')' if !escaped => comment_depth -= 1,
+                _ => escaped = false,
+            }
+            if ch != '\\' {
+                escaped = false;
+            }
+        } else if escaped {
+            escaped = false;
+        } else if ch == '\\' && in_quotes {
+            escaped = true;
+        } else if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && ch == '(' {
+            comment_depth = 1;
+        }
+    }
+    out
+}
+
 /// Strip RFC 5322 comments (CFWS) outside quoted strings,
 /// replacing each with one space so tokens never join across a
 /// comment. `None` on an unterminated comment/quote: the tail
@@ -623,6 +697,14 @@ fn strip_address_comments(raw: &str) -> Option<String> {
             }
         }
         if comment_depth > 0 {
+            // Comment text is ctext: printable ASCII plus
+            // folding space/tab. A raw control (including
+            // the NUL `unfold_address_folding` leaves for a
+            // bare line break inside the comment) is not
+            // comment data another reader would agree on.
+            if ch.is_control() && ch != '\t' {
+                return None;
+            }
             match ch {
                 '\\' if !escaped => escaped = true,
                 '(' if !escaped => comment_depth += 1,
@@ -704,10 +786,14 @@ fn strip_address_comments(raw: &str) -> Option<String> {
 /// the control to a space would read
 /// `"Maya\r\nBcc: evil@example.com" <maya@example.com>`
 /// as one named mailbox where other readers see a
-/// header boundary. Tab stays phrase whitespace. A
-/// group label is stricter still, as before: no control
-/// characters at all, and brackets must balance (a stray
-/// `]` or an unclosed tag is not a label). A quoted word
+/// header boundary. Tab stays phrase whitespace, in a
+/// group label as in a display name: it is folding
+/// whitespace, so a label folded with a tab continuation
+/// (`Team\r\n\tOps:`) reads as the same label as the
+/// space-folded spelling once unfolded. A group label
+/// is stricter still in one way, as before: brackets
+/// must balance (a stray `]` or an unclosed tag is not
+/// a label). A quoted word
 /// must be a whole word:
 /// material glued to its closing quote is not a phrase
 /// another reader would agree on.
@@ -721,14 +807,10 @@ fn strip_address_comments(raw: &str) -> Option<String> {
 /// quoted-string, so the caller decodes atom words only
 /// and a quoted `"=?UTF-8?Q?Maya?="` stays literal.
 fn parse_display_phrase(raw: &str, group_label: bool) -> Option<Vec<(String, bool)>> {
-    // Raw controls are not phrase syntax (see above): a
-    // display name refuses every control but tab, which
-    // is phrase whitespace; a group label keeps its
-    // stricter refusal of tab as well.
-    if raw
-        .chars()
-        .any(|c| c.is_control() && (group_label || c != '\t'))
-    {
+    // Raw controls are not phrase syntax (see above):
+    // every control but tab, which is phrase whitespace
+    // in a group label as in a display name.
+    if raw.chars().any(|c| c.is_control() && c != '\t') {
         return None;
     }
     let chars: Vec<char> = raw.chars().collect();
@@ -942,6 +1024,11 @@ impl Address {
     /// Parse `Display Name <user@example.com>`, `"Quoted, Name"
     /// <user@example.com>` or a bare `user@example.com`.
     pub fn parse(raw: &str) -> Option<Address> {
+        // Folding whitespace unfolds; a bare line break is
+        // a header boundary and poisons the entry (see
+        // `unfold_address_folding`).
+        let unfolded = unfold_address_folding(raw);
+        let raw = unfolded.as_str();
         // Comments are CFWS: `alice@example.com (Alice)` and
         // `Alice (the boss) <alice@example.com>` are one
         // mailbox. A comment after the closing '>' stays
@@ -1229,6 +1316,13 @@ pub fn is_valid_email(email: &str) -> bool {
 
 /// Split an address list on commas that are not inside quotes or
 /// angle brackets, then parse each entry (invalid ones are skipped).
+/// Folding whitespace (CRLF/CR/LF followed by space/tab) unfolds
+/// to a space wherever it appears; a bare line break is a header
+/// boundary and refuses its entry whole, so injected header text
+/// after it is never read as more of this field. A raw control
+/// other than tab anywhere in an entry -- display name, quoted
+/// string, comment, group label, or mailbox -- likewise refuses
+/// that entry; neighbours survive.
 /// Groups (`Team: a@x, b@y;`) may nest; the label is discarded and
 /// members are flattened. An unterminated `<` or domain literal
 /// (`@[...`) drops that entry and resyncs at the next
@@ -1259,7 +1353,12 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
 fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
     // Bound the scan itself: a header value is already capped,
     // but this is also called on typed compose input.
-    let raw: String = raw.chars().take(64 * 1024).collect();
+    // Folding whitespace unfolds and a bare line break
+    // poisons its entry, as in `Address::parse` (see
+    // `unfold_address_folding`); resync tails below are
+    // substrings of this unfolded text, so the recursive
+    // calls re-unfolding them is a no-op.
+    let raw: String = unfold_address_folding(&raw.chars().take(64 * 1024).collect::<String>());
     let mut parts: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
@@ -1335,6 +1434,14 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
     // comment-close arm) instead of the CFWS reading a
     // whitespace-separated comment now gets.
     let mut comment_after_at = false;
+    // The open comment carries a raw control other than
+    // tab (including the NUL left for a bare line break
+    // inside it): comment text is ctext, so the entry is
+    // refused whole when the comment closes, exactly as
+    // `strip_address_comments` refuses it on the
+    // single-address path. Neighbours still split and
+    // parse as usual.
+    let mut comment_poisoned = false;
     let mut escaped = false;
     // Inside an RFC 5322 group (`Team: a@x, b@y;`): the label
     // before ':' is not an address, ';' closes the group. A
@@ -2227,6 +2334,9 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
             // across it into a mailbox no other reader agrees
             // on (`maya@exam(comment)ple.com` is not
             // `maya@example.com`).
+            if ch.is_control() && ch != '\t' {
+                comment_poisoned = true;
+            }
             match ch {
                 '\\' if !escaped => escaped = true,
                 '(' if !escaped => comment_depth += 1,
@@ -2250,7 +2360,10 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                         // parse as usual. (The single-address
                         // path checks the raw spelling for
                         // the same glue.)
-                        if comment_after_at || chars.get(idx) == Some(&'@') {
+                        if comment_after_at || comment_poisoned || chars.get(idx) == Some(&'@') {
+                            // The ':' marker refuses the entry
+                            // (see above); a poisoned comment
+                            // earns the same marker.
                             cur.push(':');
                         } else {
                             // The space seals the token before
@@ -2268,6 +2381,7 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                             cur.push(' ');
                         }
                         comment_after_at = false;
+                        comment_poisoned = false;
                         // Closed: its separators were data.
                         resync = None;
                     }
@@ -2501,8 +2615,14 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                 // Once one colon in this entry was data, the
                 // rest are too (see `group_label_dead`), so
                 // the phrase scan runs at most once per entry.
-                let plausible =
-                    !group_label_dead && parse_display_phrase(cur.trim(), true).is_some();
+                // Space/tab trim only: a Unicode trim would
+                // also strip VT/FF/NEL and other whitespace
+                // controls off the label's edge and read
+                // `\u{b}Bcc:` as a clean group label, where
+                // the phrase check refuses controls in a
+                // label anywhere, edge included.
+                let plausible = !group_label_dead
+                    && parse_display_phrase(cur.trim_matches([' ', '\t']), true).is_some();
                 if plausible {
                     cur.clear();
                     angle_closed = false;
@@ -16975,5 +17095,336 @@ mod address_list_corpus_912_tests {
             assert_eq!(parsed.body_text, "hello", "header {header:?}");
             assert!(parsed.attachments.is_empty(), "header {header:?}");
         }
+    }
+
+    /// Issue #912 follow-up: folding whitespace and bare
+    /// line breaks in an address list. The header layer
+    /// unfolds a folded `To:` before the list parser sees
+    /// it, but the list parser is also called on typed /
+    /// pasted compose input and by callers that did not
+    /// unfold, and there a proper fold (CRLF/CR/LF plus
+    /// space/tab) dropped every entry after it -- a whole
+    /// folded group read as no recipients at all. Worse,
+    /// a *bare* line break after a comma was read as
+    /// ordinary entry text, so `maya@example.com,\r\nBcc:
+    /// evil@example.com` extracted the injected address
+    /// as a group member: the header-injection shape the
+    /// corpus already refuses without the comma, one
+    /// spelling over. Folding now unfolds to a space
+    /// wherever it appears (entry separator, display
+    /// name atom or quoted-string, group label or
+    /// member, comment, angle-addr CFWS, quoted local
+    /// part), a bare break refuses its entry whole and
+    /// extracts nothing after it as part of this field,
+    /// and an escaped folding sequence (a quoted-pair is
+    /// backslash plus VCHAR/WSP, never a line break)
+    /// refuses likewise. Neighbours of a refused entry
+    /// survive.
+    #[test]
+    fn issue912_folding_unfolds_bare_line_break_refuses() {
+        let cases: &[(&str, &[&str])] = &[
+            // Proper folds: CRLF, LF, and CR spellings,
+            // space and tab continuations, fold before or
+            // after the separator.
+            (
+                "maya@example.com,\r\n sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "maya@example.com,\n\tsam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "maya@example.com,\r sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "maya@example.com ,\r\n sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "maya@example.com; \r\n sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            ("\r\n maya@example.com", &["maya@example.com"]),
+            ("maya@example.com\r\n ", &["maya@example.com"]),
+            // Folded display names, group labels and
+            // members, comments, angle CFWS, quoted
+            // local parts.
+            (
+                "Maya\r\n Chen <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "\"Chen,\r\n Maya\" <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            ("Team:\r\n a@x.com,\r\n b@y.com;", &["a@x.com", "b@y.com"]),
+            ("Team\r\n Ops: a@x.com;", &["a@x.com"]),
+            ("Team\r\n\tOps: a@x.com;", &["a@x.com"]),
+            (
+                "Team: a@x.com;\r\n sam@example.com",
+                &["a@x.com", "sam@example.com"],
+            ),
+            (
+                "(note\r\n more) maya@example.com, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "Maya <maya@\r\n example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "Maya <\r\n maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "\"a\r\n b\"@example.com, sam@example.com",
+                &["\"a  b\"@example.com", "sam@example.com"],
+            ),
+            (
+                "maya@[127.0.0.1],\r\n sam@example.com",
+                &["maya@[127.0.0.1]", "sam@example.com"],
+            ),
+            // Bare line breaks: a header boundary, never
+            // field data. The injected address after one
+            // is not extracted in any spelling, and a
+            // blank line ends the field the same way.
+            (
+                "maya@example.com,\r\nBcc: evil@x.com",
+                &["maya@example.com"],
+            ),
+            ("maya@example.com,\nBcc: evil@x.com", &["maya@example.com"]),
+            ("maya@example.com,\rBcc: evil@x.com", &["maya@example.com"]),
+            (
+                "maya@example.com,\r\n\r\n sam@example.com",
+                &["maya@example.com"],
+            ),
+            (
+                "maya@example.com,\n\n sam@example.com",
+                &["maya@example.com"],
+            ),
+            ("maya@example.com\r\nBcc: evil@x.com", &[]),
+            ("maya@example.com\r\n", &[]),
+            ("Maya <maya@example.com>\r\n", &[]),
+            ("Team: a@x.com\r\n;, sam@example.com", &["sam@example.com"]),
+            (
+                "(note\nmore) maya@example.com, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // An escaped fold is not a quoted-pair.
+            (
+                "\"Maya\\\r\n Chen\" <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "(note\\\r\n more) maya@example.com, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // A bare break after the final separator
+            // drops only the empty tail entry.
+            ("maya@example.com,\r\n", &["maya@example.com"]),
+        ];
+        assert!(cases.len() >= 30, "corpus shrank: {}", cases.len());
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+        // Folded names read as the unfolded name.
+        let list = parse_address_list(
+            "Maya\r\n Chen <maya@example.com>, \"Chen,\r\n Maya\" <chen@example.com>",
+        );
+        assert_eq!(list[0].name.as_deref(), Some("Maya Chen"));
+        assert_eq!(list[1].name.as_deref(), Some("Chen, Maya"));
+        // Single-address path agrees in both directions.
+        let folded =
+            Address::parse("Maya\r\n Chen <maya@example.com>").expect("folded display name parses");
+        assert_eq!(folded.name.as_deref(), Some("Maya Chen"));
+        assert_eq!(
+            Address::parse("maya@\r\n example.com")
+                .expect("folded CFWS beside @ parses")
+                .email,
+            "maya@example.com"
+        );
+        assert!(Address::parse("maya@example.com\r\nBcc: evil@x.com").is_none());
+        assert!(Address::parse("\"Maya\\\r\n Chen\" <maya@example.com>").is_none());
+        // The folded-header pipeline still reads whole:
+        // parse_headers unfolds, the list parser agrees.
+        let parsed = parse_mime_message(
+            "From: a@example.com\r\nTo: maya@example.com,\r\n sam@example.com\r\n\
+             Subject: hi\r\n\r\nbody",
+        );
+        assert_eq!(
+            parsed
+                .to
+                .iter()
+                .map(|a| a.email.as_str())
+                .collect::<Vec<_>>(),
+            ["maya@example.com", "sam@example.com"]
+        );
+    }
+
+    /// Issue #912 follow-up: every raw control character
+    /// (C0 except tab, plus DEL) in every position an
+    /// address list offers -- display-name atom,
+    /// quoted-string, comment, group label and its edge,
+    /// before/inside/after a mailbox -- refuses that
+    /// entry cleanly, never panics, and never reaches a
+    /// stored name or email; the neighbour survives.
+    /// Comment text was the gap: a control inside a
+    /// comment was silently dropped with the comment and
+    /// the entry parsed, where the single-address path
+    /// and every other position already refused. A
+    /// whitespace control (VT/FF/NEL) at a group label's
+    /// edge likewise read as a clean label through a
+    /// Unicode trim. Tab stays legitimate phrase /
+    /// comment whitespace everywhere.
+    #[test]
+    fn issue912_control_chars_refuse_every_position() {
+        let controls: Vec<char> = (0u8..=0x1f)
+            .map(char::from)
+            .chain(std::iter::once('\u{7f}'))
+            .filter(|c| *c != '\t')
+            .collect();
+        for c in controls {
+            let refused: Vec<String> = [
+                format!("Maya{c}Chen <maya@example.com>, sam@example.com"),
+                format!("\"Maya{c}Chen\" <maya@example.com>, sam@example.com"),
+                format!("(note{c}) maya@example.com, sam@example.com"),
+                format!("maya@example.com (note{c}), sam@example.com"),
+                format!("Maya (note{c}) <maya@example.com>, sam@example.com"),
+                format!("Te{c}am: maya@example.com, sam@example.com;"),
+                format!("{c}Bcc: evil@x.com, sam@example.com"),
+                format!("{c}maya@example.com, sam@example.com"),
+                format!("maya{c}@example.com, sam@example.com"),
+                format!("maya@exam{c}ple.com, sam@example.com"),
+                format!("maya@example.com{c}, sam@example.com"),
+            ]
+            .into_iter()
+            .collect();
+            for raw in &refused {
+                let parsed = parse_address_list(raw);
+                assert_eq!(
+                    parsed.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(),
+                    ["sam@example.com"],
+                    "control {c:?} in {raw:?}"
+                );
+                assert!(
+                    parsed.iter().all(|a| !a.email.contains(c)
+                        && a.name.as_deref().is_none_or(|n| !n.contains(c))),
+                    "control {c:?} stored from {raw:?}"
+                );
+            }
+            // Single-address path agrees for the comment
+            // and name positions.
+            assert!(
+                Address::parse(&format!("(note{c}) maya@example.com")).is_none(),
+                "control {c:?} in comment"
+            );
+            assert!(
+                Address::parse(&format!("Maya{c}Chen <maya@example.com>")).is_none(),
+                "control {c:?} in display name"
+            );
+        }
+        // Tab pins: phrase whitespace, quoted-string
+        // whitespace, comment whitespace, group-label
+        // whitespace.
+        for (raw, expected) in [
+            (
+                "Maya\tChen <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"][..],
+            ),
+            (
+                "(note\tmore) maya@example.com, sam@example.com",
+                &["maya@example.com", "sam@example.com"][..],
+            ),
+            ("Team\tOps: a@x.com;", &["a@x.com"][..]),
+        ] {
+            assert_eq!(emails(raw), expected, "input {raw:?}");
+        }
+    }
+
+    /// Issue #912 follow-up: oversized and deeply nested
+    /// shapes refuse or truncate cleanly at the
+    /// documented bounds, never panic or hang, and a
+    /// completed neighbour is never swallowed by the
+    /// oversized tail. The scan bound is 64Ki chars and
+    /// the field cap is `MAX_ADDRESSES_PER_FIELD`;
+    /// group nesting is capped at 32 labels (deeper
+    /// labels are data, so the member is refused and
+    /// the neighbour after the group survives), and a
+    /// display name is stored sanitized to the existing
+    /// 200-non-space-char cap.
+    #[test]
+    fn issue912_oversized_and_deep_nesting_refuse_cleanly() {
+        // A neighbour before an oversized hostile tail
+        // survives; nothing is extracted from past the
+        // scan bound.
+        let tail = format!("maya@example.com, {}", "x".repeat(200_000));
+        assert_eq!(emails(&tail), ["maya@example.com"]);
+        let buried = format!("{}, sam@example.com", "x".repeat(200_000));
+        assert!(emails(&buried).is_empty());
+        // Oversized quoted name / comment / group label
+        // inside the bound still parse whole; the stored
+        // name is capped and carries no control.
+        let long_quoted = format!(
+            "\"{}\" <maya@example.com>, sam@example.com",
+            "Chen, ".repeat(2_000)
+        );
+        let parsed = parse_address_list(&long_quoted);
+        assert_eq!(
+            parsed.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(),
+            ["maya@example.com", "sam@example.com"]
+        );
+        let name = parsed[0].name.as_deref().expect("long quoted name stored");
+        assert!(name.chars().filter(|c| *c != ' ').count() <= 200);
+        assert!(!name.chars().any(|c| c.is_control()));
+        let long_comment = format!(
+            "({}) maya@example.com, sam@example.com",
+            "note, ".repeat(2_000)
+        );
+        assert_eq!(
+            emails(&long_comment),
+            ["maya@example.com", "sam@example.com"]
+        );
+        // An address inside deep comment nesting is
+        // comment text, never extracted; the neighbour
+        // after the closed comment survives. Past the
+        // scan bound the neighbour is past the bound
+        // too, so the field reads empty rather than
+        // fabricating either address.
+        let deep = format!(
+            "{}maya@example.com{}, sam@example.com",
+            "(".repeat(1_000),
+            ")".repeat(1_000)
+        );
+        assert_eq!(emails(&deep), ["sam@example.com"]);
+        let too_deep = format!(
+            "{}maya@example.com{}, sam@example.com",
+            "(".repeat(40_000),
+            ")".repeat(40_000)
+        );
+        assert!(emails(&too_deep).is_empty());
+        // Group nesting: 32 labels parse, deeper labels
+        // are data and the member refuses cleanly.
+        for depth in [1usize, 16, 32] {
+            let raw = format!(
+                "{}a@x.com{}, b@y.com",
+                "G: ".repeat(depth),
+                ";".repeat(depth)
+            );
+            assert_eq!(emails(&raw), ["a@x.com", "b@y.com"], "depth {depth}");
+        }
+        for depth in [33usize, 500] {
+            let raw = format!(
+                "{}a@x.com{}, b@y.com",
+                "G: ".repeat(depth),
+                ";".repeat(depth)
+            );
+            assert_eq!(emails(&raw), ["b@y.com"], "depth {depth}");
+        }
+        // A field of nothing but separators, controls,
+        // and folds is empty, not a hang.
+        assert!(emails(&",;\r\n ".repeat(10_000)).is_empty());
+        assert!(emails(&"\u{0},".repeat(10_000)).is_empty());
     }
 }
