@@ -6625,7 +6625,7 @@ fn draw_command_bar(
         Action::DownloadsPage,
         |p, c, col| icon_download(p, c, 9.0, col),
     );
-    if app.downloads.active_count() > 0 {
+    if app.downloads.has_active() {
         p.circle(
             Point::new(downloads.right() - 6.0, downloads.y() + 6.0),
             5.0,
