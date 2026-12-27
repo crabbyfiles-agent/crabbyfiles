@@ -92,7 +92,9 @@ impl EditorBuffer {
         if s.is_empty() {
             return;
         }
-        let single = s.chars().count() == 1 && s != "\n";
+        // Bounded: a huge paste must not be counted whole to
+        // learn it is not a single character.
+        let single = s.chars().take(2).count() == 1 && s != "\n";
         self.snapshot(single);
         self.text.insert_str(self.cursor, s);
         self.cursor += s.len();
@@ -210,20 +212,53 @@ impl EditorBuffer {
     /// Move up/down one line, keeping the char column where the
     /// target line is long enough.
     pub fn move_vertical(&mut self, delta: i32) {
-        let col = self.cursor_column();
-        let lines: Vec<&str> = self.text.split('\n').collect();
-        // i64 so an extreme delta clamps instead of overflowing.
-        let cur = self.cursor_line() as i64;
-        let target = (cur + i64::from(delta)).clamp(0, lines.len() as i64 - 1) as usize;
-        if target == cur as usize {
+        // Walk newline-to-newline from the cursor's line
+        // instead of collecting every line of the buffer
+        // (and recounting lines/column from the top) on each
+        // arrow-key press. Extreme deltas clamp at the
+        // first/last line exactly as before; the walk stops
+        // there, so i32::MAX costs no more than the buffer.
+        if delta == 0 {
             return;
         }
-        let mut byte = 0usize;
-        for line in &lines[..target] {
-            byte += line.len() + 1;
+        let line_start = self.line_start();
+        let col = self.text[line_start..self.cursor].chars().count();
+        let mut target_start = line_start;
+        if delta > 0 {
+            for _ in 0..delta {
+                match self.text[target_start..].find('\n') {
+                    Some(offset) => target_start += offset + 1,
+                    None => break, // clamp on the last line
+                }
+            }
+        } else {
+            for _ in 0..delta.unsigned_abs() {
+                if target_start == 0 {
+                    break; // clamp on the first line
+                }
+                // Start of the previous line: the newline
+                // before this line's start, then the one
+                // before that.
+                let prev_end = target_start - 1;
+                target_start = self.text[..prev_end]
+                    .rfind('\n')
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+            }
         }
-        let take: usize = lines[target].chars().take(col).map(|c| c.len_utf8()).sum();
-        self.cursor = byte + take;
+        if target_start == line_start {
+            return;
+        }
+        let target_end = self.text[target_start..]
+            .find('\n')
+            .map(|offset| target_start + offset)
+            .unwrap_or(self.text.len());
+        let take: usize = self.text[target_start..target_end]
+            .chars()
+            .take(col)
+            .map(|c| c.len_utf8())
+            .sum();
+        self.cursor = target_start + take;
         self.coalescing = false;
     }
 
