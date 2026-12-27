@@ -75,8 +75,20 @@ fn is_sensitive_file_name(name: &str) -> bool {
             | "id_ed25519"
             | "id_ecdsa"
             | "id_dsa"
+            | ".netrc"
+            | ".git-credentials"
+            | ".npmrc"
+            | ".pypirc"
+            | ".dockercfg"
     ) || lower.starts_with("id_rsa.")
         || lower.starts_with("id_ed25519.")
+        || lower.starts_with("id_ecdsa.")
+        || lower.starts_with("id_dsa.")
+        // Key material by extension: replacing a `.pem`/`.key`
+        // with prefs grammar destroys it just as surely.
+        || [".pem", ".key", ".p12", ".pfx", ".kdbx", ".keytab"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
 }
 
 /// Where greeter prefs live by default:
@@ -107,7 +119,6 @@ pub fn default_path_from(
         let Some(text) = p.to_str() else {
             return false;
         };
-        let text = text.to_string();
         if text.is_empty() || text.len() > 1024 {
             return false;
         }
@@ -321,14 +332,22 @@ fn read_bounded(path: &Path) -> Result<String, PrefsLoadStatus> {
     // Read cap+1 bytes so oversize is proven, not truncated
     // into a parseable prefix: anything larger than the cap
     // is corrupt or forged and loads as defaults whole.
-    let mut buf = Vec::new();
-    file.take(MAX_PREFS_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| PrefsLoadStatus::IoError(e.kind()))?;
+    // Pre-sized so growth reallocations never free an
+    // unwiped copy of the prefs text.
+    let mut buf = Vec::with_capacity((MAX_PREFS_BYTES + 1) as usize);
+    if let Err(e) = file.take(MAX_PREFS_BYTES + 1).read_to_end(&mut buf) {
+        crate::model::wipe_bytes(&mut buf);
+        return Err(PrefsLoadStatus::IoError(e.kind()));
+    }
     if buf.len() as u64 > MAX_PREFS_BYTES {
+        crate::model::wipe_bytes(&mut buf);
         return Err(PrefsLoadStatus::Oversize);
     }
-    String::from_utf8(buf).map_err(|_| PrefsLoadStatus::InvalidUtf8)
+    String::from_utf8(buf).map_err(|e| {
+        let mut bytes = e.into_bytes();
+        crate::model::wipe_bytes(&mut bytes);
+        PrefsLoadStatus::InvalidUtf8
+    })
 }
 
 /// Every existing component of `parent` must be a plain
@@ -467,7 +486,9 @@ fn temp_suffix() -> String {
         let mut bytes = [0u8; 16];
         if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
             if f.read_exact(&mut bytes).is_ok() {
-                return bytes.iter().map(|b| format!("{b:02x}")).collect();
+                let suffix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                crate::model::wipe_bytes(&mut bytes);
+                return suffix;
             }
         }
     }
@@ -554,7 +575,25 @@ fn validate_prefs_path(path: &Path) -> bool {
     // components() normalises interior CurDir away; judge the
     // raw spelling so `/home/alice/./prefs` is refused too.
     if let Some(raw) = path.to_str() {
-        if raw.split('/').any(|seg| seg == "." || seg == "..") {
+        // Writer shape only: no `//` (POSIX implementation-
+        // defined / UNC spelling), empty interior segments,
+        // or a trailing separator naming a directory.
+        if raw.starts_with("//")
+            || raw.ends_with('/')
+            || raw
+                .split('/')
+                .skip(1)
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return false;
+        }
+        #[cfg(windows)]
+        if raw.ends_with('\\')
+            || raw
+                .split('\\')
+                .skip(1)
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
             return false;
         }
     }
@@ -577,6 +616,27 @@ fn validate_prefs_path(path: &Path) -> bool {
                     || is_sensitive_component(part)
                 {
                     return false;
+                }
+                #[cfg(windows)]
+                {
+                    // ADS `:` spellings, trailing dot/space
+                    // aliases and reserved device names name
+                    // a different file than spelled.
+                    let stem = part
+                        .split('.')
+                        .next()
+                        .unwrap_or("")
+                        .trim_end_matches(['.', ' '])
+                        .to_ascii_uppercase();
+                    if part.contains(':')
+                        || part.trim_end_matches(['.', ' ']) != part
+                        || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+                        || (stem.len() == 4
+                            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                            && stem.as_bytes()[3].is_ascii_digit())
+                    {
+                        return false;
+                    }
                 }
             }
             // Prefix (Windows drive) is the root spelling;
@@ -938,6 +998,8 @@ fn clean_value(raw: &str) -> Option<String> {
             .chars()
             .any(|c| c.is_whitespace() || c == '/' || c == '\\')
     {
+        let mut value = value;
+        crate::model::wipe_string(&mut value);
         None
     } else {
         Some(value)
@@ -972,17 +1034,45 @@ impl std::fmt::Debug for GreeterPrefs {
     }
 }
 
+/// Remembered identity text wipes on drop, like the model
+/// readout rows: a replaced/dropped prefs value (fields are
+/// public, a secret can be assigned by mistake) must not sit
+/// in freed heap. `Clone` still duplicates while alive.
+impl Drop for GreeterPrefs {
+    fn drop(&mut self) {
+        for field in [
+            &mut self.last_user,
+            &mut self.last_session,
+            &mut self.locale_code,
+            &mut self.keyboard_code,
+        ] {
+            if let Some(value) = field {
+                crate::model::wipe_string(value);
+            }
+        }
+    }
+}
+
+/// Single-pass escape: a `replace` chain frees unwiped
+/// intermediate copies of the value.
 fn esc(s: &str) -> String {
-    s.replace('%', "%25")
-        .replace('\t', "%09")
-        .replace('\n', "%0A")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '\t' => out.push_str("%09"),
+            '\n' => out.push_str("%0A"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 /// Strict inverse of [`esc`]: only `%25`/`%09`/`%0A` decode.
 /// `%2F`, lowercase `%0a`, `%zz`, or a stray `%` is not a
 /// value this writer produced; preserving/decoding it would
 /// remember a user/session identity nobody signed in with.
 fn unesc(s: &str) -> Option<String> {
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
         if c == '%' {
@@ -990,7 +1080,10 @@ fn unesc(s: &str) -> Option<String> {
                 (Some('2'), Some('5')) => out.push('%'),
                 (Some('0'), Some('9')) => out.push('\t'),
                 (Some('0'), Some('A')) => out.push('\n'),
-                _ => return None,
+                _ => {
+                    crate::model::wipe_string(&mut out);
+                    return None;
+                }
             }
         } else {
             out.push(c);
@@ -1046,11 +1139,19 @@ impl GreeterPrefs {
             ("locale", locale),
             ("keyboard", keyboard),
         ] {
-            if let Some(v) = value
-                .filter(|v| v.len() <= MAX_VALUE_CHARS * 4)
-                .and_then(|v| clean_value(&esc(v)))
-            {
-                out.push_str(&format!("{key}\t{}\n", esc(&v)));
+            if let Some(v) = value.filter(|v| v.len() <= MAX_VALUE_CHARS * 4) {
+                let mut escaped = esc(v);
+                let cleaned = clean_value(&escaped);
+                crate::model::wipe_string(&mut escaped);
+                if let Some(mut v) = cleaned {
+                    let mut row_value = esc(&v);
+                    out.push_str(key);
+                    out.push('\t');
+                    out.push_str(&row_value);
+                    out.push('\n');
+                    crate::model::wipe_string(&mut row_value);
+                    crate::model::wipe_string(&mut v);
+                }
             }
         }
         out.push_str(&format!(
@@ -1115,8 +1216,20 @@ impl GreeterPrefs {
                 return None;
             }
             next = pos + 1;
-            let Some(value) = clean_value(raw).filter(|v| esc(v) == raw) else {
-                return None;
+            // Manual filter: `Option::filter` would drop a
+            // non-canonical value unwiped.
+            let mut value = match clean_value(raw) {
+                Some(mut value) => {
+                    let mut escaped = esc(&value);
+                    let exact = escaped == raw;
+                    crate::model::wipe_string(&mut escaped);
+                    if !exact {
+                        crate::model::wipe_string(&mut value);
+                        return None;
+                    }
+                    value
+                }
+                None => return None,
             };
             match key {
                 // Remembered values must pass the discovery
@@ -1135,7 +1248,10 @@ impl GreeterPrefs {
                 "keyboard" if KEYBOARDS.iter().any(|k| k.code == value) => {
                     prefs.keyboard_code = Some(value)
                 }
-                _ => return None,
+                _ => {
+                    crate::model::wipe_string(&mut value);
+                    return None;
+                }
             }
         }
         let a11y: Vec<&str> = lines[lines.len() - 1].split('\t').collect();
@@ -1165,7 +1281,10 @@ impl GreeterPrefs {
                 "prefs path is not a trusted absolute prefs path",
             ));
         }
-        save_atomic(path, &self.serialize())
+        let mut text = self.serialize();
+        let result = save_atomic(path, &text);
+        crate::model::wipe_string(&mut text);
+        result
     }
 
     pub fn load_from(path: &Path) -> GreeterPrefs {
@@ -1203,7 +1322,7 @@ impl GreeterPrefs {
                 return (GreeterPrefs::default(), PrefsLoadStatus::IoError(e.kind()));
             }
         }
-        let text = match read_bounded(path) {
+        let mut text = match read_bounded(path) {
             Ok(text) => text,
             Err(status) => return (GreeterPrefs::default(), status),
         };
@@ -1212,9 +1331,12 @@ impl GreeterPrefs {
         // where the spelled path says, however clean they
         // parse.
         if check_parent_components(parent).is_err() || verify_final_dir(parent).is_err() {
+            crate::model::wipe_string(&mut text);
             return (GreeterPrefs::default(), PrefsLoadStatus::UntrustedParent);
         }
-        match Self::deserialize_checked(&text) {
+        let parsed = Self::deserialize_checked(&text);
+        crate::model::wipe_string(&mut text);
+        match parsed {
             Some(prefs) => (prefs, PrefsLoadStatus::Loaded),
             None => (GreeterPrefs::default(), PrefsLoadStatus::InvalidFormat),
         }
@@ -1338,10 +1460,33 @@ impl GreeterPrefs {
         {
             return;
         }
-        let (Some(user), Some(session)) = (clean_value(&esc(user)), clean_value(&esc(session)))
-        else {
-            return;
+        let mut escaped_user = esc(user);
+        let mut escaped_session = esc(session);
+        let cleaned = (clean_value(&escaped_user), clean_value(&escaped_session));
+        crate::model::wipe_string(&mut escaped_user);
+        crate::model::wipe_string(&mut escaped_session);
+        let (user, session) = match cleaned {
+            (Some(user), Some(session)) => (user, session),
+            (mut user, mut session) => {
+                if let Some(value) = &mut user {
+                    crate::model::wipe_string(value);
+                }
+                if let Some(value) = &mut session {
+                    crate::model::wipe_string(value);
+                }
+                return;
+            }
         };
+        for field in [
+            &mut self.last_user,
+            &mut self.last_session,
+            &mut self.locale_code,
+            &mut self.keyboard_code,
+        ] {
+            if let Some(old) = field {
+                crate::model::wipe_string(old);
+            }
+        }
         self.last_user = Some(user);
         self.last_session = Some(session);
         self.locale_code = Some(picker.locale().code.to_string());
@@ -1357,7 +1502,9 @@ mod tests {
         let mut prefs = GreeterPrefs {
             last_user: Some("alice".into()),
             last_session: Some("old".into()),
-            ..GreeterPrefs::default()
+            locale_code: None,
+            keyboard_code: None,
+            accessibility: AccessibilitySettings::default(),
         };
         let before = prefs.clone();
         prefs.record_sign_in("bad\u{202e}", "new-session", LocalePicker::default());
@@ -1622,7 +1769,10 @@ mod hostile_tests {
         let path = dir.join("prefs.txt");
         let prefs = GreeterPrefs {
             last_user: Some("mallory".into()),
-            ..Default::default()
+            last_session: None,
+            locale_code: None,
+            keyboard_code: None,
+            accessibility: AccessibilitySettings::default(),
         };
         prefs.save_to(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
@@ -1721,7 +1871,10 @@ mod proof70_tests {
             let path = dir.join("prefs.txt");
             let prefs = GreeterPrefs {
                 last_user: Some("mallory".into()),
-                ..Default::default()
+                last_session: None,
+                locale_code: None,
+                keyboard_code: None,
+                accessibility: AccessibilitySettings::default(),
             };
             prefs.save_to(&path).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
@@ -2464,5 +2617,57 @@ mod login_depth_tests {
             0o700
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod login_depth2_tests {
+    use super::*;
+
+    #[test]
+    fn depth2_path_shape_and_key_material_refused() {
+        let prefs = GreeterPrefs::default();
+        for bad in [
+            "//home/alice/crabby/login-prefs.txt",
+            "/home/alice/crabby//login-prefs.txt",
+            "/home/alice/crabby/login-prefs.txt/",
+            "/home/alice/.netrc",
+            "/home/alice/.git-credentials",
+            "/home/alice/private.pem",
+            "/home/alice/server.key",
+            "/home/alice/vault.kdbx",
+            "/home/alice/id_ecdsa.pub",
+        ] {
+            assert!(prefs.save_to(Path::new(bad)).is_err(), "{bad}");
+            assert_eq!(
+                GreeterPrefs::load_from_with_status(Path::new(bad)).1,
+                PrefsLoadStatus::UntrustedParent,
+                "{bad}"
+            );
+        }
+        // Ordinary prefs names still validate (load: missing
+        // parent is a first run, not a refusal).
+        assert_eq!(
+            GreeterPrefs::load_from_with_status(Path::new(
+                "/nonexistent-crabby-depth2/crabby/login-prefs.txt"
+            ))
+            .1,
+            PrefsLoadStatus::Missing
+        );
+    }
+
+    #[test]
+    fn depth2_esc_unesc_and_record_replace_round_trip() {
+        assert_eq!(esc("a%b\tc\nd"), "a%25b%09c%0Ad");
+        assert_eq!(unesc("a%25b%09c%0Ad").as_deref(), Some("a%b\tc\nd"));
+        assert_eq!(unesc("a%2Fb"), None);
+        let mut prefs = GreeterPrefs::default();
+        prefs.record_sign_in("alice", "gnome", LocalePicker::default());
+        assert_eq!(prefs.last_user.as_deref(), Some("alice"));
+        prefs.record_sign_in("bob", "kde", LocalePicker::default());
+        assert_eq!(prefs.last_user.as_deref(), Some("bob"));
+        assert_eq!(prefs.last_session.as_deref(), Some("kde"));
+        let back = GreeterPrefs::deserialize(&prefs.serialize());
+        assert_eq!(back, prefs);
     }
 }
