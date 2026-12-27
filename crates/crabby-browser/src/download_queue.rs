@@ -651,7 +651,10 @@ pub fn allocate_bandwidth(weights: &[u64], cap_bps: u64, min_share_bps: u64) -> 
         return vec![0; n];
     }
     let weights: Vec<u64> = weights.iter().map(|w| (*w).max(1)).collect();
-    let total_weight: u64 = weights.iter().sum();
+    // u128: weights are unvalidated, and the exact total keeps
+    // shares proportional even at u64::MAX (saturating would
+    // skew the split).
+    let total_weight: u128 = weights.iter().map(|w| u128::from(*w)).sum();
     let mut shares = vec![0u64; n];
     let mut remaining = cap_bps;
     let min_total = min_share_bps.saturating_mul(n as u64);
@@ -666,7 +669,7 @@ pub fn allocate_bandwidth(weights: &[u64], cap_bps: u64, min_share_bps: u64) -> 
     // (ties by index) so the total is exact.
     let mut handed_out: u64 = 0;
     for (i, weight) in weights.iter().enumerate() {
-        let extra = (remaining as u128 * u128::from(*weight) / u128::from(total_weight)) as u64;
+        let extra = (remaining as u128 * u128::from(*weight) / total_weight) as u64;
         shares[i] += extra;
         handed_out += extra;
     }
@@ -1338,6 +1341,18 @@ mod tests {
         assert_eq!(allocate_bandwidth(&[], 100, 10), Vec::<u64>::new());
         assert_eq!(allocate_bandwidth(&[1, 2], 0, 10), vec![0, 0]);
         assert_eq!(allocate_bandwidth(&[0, 0], 100, 0).iter().sum::<u64>(), 100);
+    }
+
+    #[test]
+    fn bandwidth_extreme_weights_split_exactly() {
+        // Weights are an unvalidated pub slice: two u64::MAX
+        // weights must split the cap evenly, not panic summing
+        // the total weight.
+        assert_eq!(
+            allocate_bandwidth(&[u64::MAX, u64::MAX], 100, 0),
+            vec![50, 50]
+        );
+        assert_eq!(allocate_bandwidth(&[u64::MAX, 1], 100, 0), vec![100, 0]);
     }
 
     #[test]
