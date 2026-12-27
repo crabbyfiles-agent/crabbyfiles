@@ -58,12 +58,7 @@ fn clean(s: &str, max: usize) -> String {
 }
 
 fn clean_line(s: &str, max: usize) -> String {
-    s.chars()
-        .filter(|c| !c.is_control())
-        .take(max)
-        .collect::<String>()
-        .trim()
-        .to_string()
+    foundation::text::clean_line(s, max)
 }
 
 // ------------------------------------------------------------ base64

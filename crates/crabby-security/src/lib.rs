@@ -1205,12 +1205,7 @@ pub fn hostname() -> String {
 /// binary in it) trusted.
 #[cfg(unix)]
 fn effective_uid() -> u32 {
-    extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: geteuid is a plain libc getter with no
-    // preconditions and cannot fail.
-    unsafe { geteuid() }
+    foundation::fs::effective_uid()
 }
 
 /// A PATH directory or tool binary is trusted only when owned
