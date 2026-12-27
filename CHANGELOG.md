@@ -6,6 +6,39 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1841 cycle 2026-12-26: streaming downloads + 7z writer
+
+- HTTP responses stream: new core
+  `HttpClient::request_streaming` returns status/headers
+  plus a capped `HttpBodyReader` (Content-Length, chunked
+  with validated trailers, and connection-close framing;
+  hostile framing refused by name, cap enforced while
+  reading, request bodies never replayed on redirect).
+  Store artifact and delta downloads now stream through
+  it (`fetch_streaming`, same per-hop secure-URL redirect
+  validation) into the staging/delta temps with per-chunk
+  progress and cancel — no artifact-sized body is buffered
+  on the network path anymore.
+- Network downloads stream to disk: single-file, open,
+  and folder downloads write a temp file in the
+  destination folder and publish without overwriting
+  (cancel/failure/cap leaves no partial). SMB reads in
+  64 KiB offset chunks; WebDAV/HTTP use bounded Range
+  requests with a capped whole-body fallback for servers
+  without range support. Honest limit: FTP/SFTP still
+  buffer one capped file in core (no bounded offset-read
+  primitive yet) and slice-write it; no real-server proof
+  yet, mock servers only.
+- 7z archives stream out: new core `SevenZipStreamWriter`
+  writes entries from readers/paths in 64 KiB chunks
+  (Copy/stored folder, incremental CRCs, unsafe/duplicate
+  names and declared-size mismatches refused by name,
+  mid-entry errors poison the writer), byte-identical to
+  the buffered writer for the same entries. Honest limit:
+  no compression in the streaming path yet (the LZMA
+  encoder is whole-slice), and the sink must be seekable
+  because the 7z signature header is patched at finish.
+
 ### Chief 1811 cycle 2026-12-26: streaming network upload + store delta reader
 
 - Network upload streams on every writable protocol: new

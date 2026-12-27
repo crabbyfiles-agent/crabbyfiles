@@ -335,14 +335,14 @@ pub use remote::{
     check_remote_updates_gated_report_with_digest, check_remote_updates_gated_with_digest,
     discard_staged, download_and_stage, download_delta_and_stage, download_delta_and_stage_reader,
     fetch_bytes, fetch_bytes_conditional, fetch_remote_manifest, fetch_remote_signed_manifest,
-    gate_fetched_manifest, gate_fetched_manifest_with_digest, install_staged, load_cached_manifest,
-    load_cached_validators, parse_pubkey_hex, parse_retry_after, pending_staged, plan_download,
-    redact_url_for_display, remote_config_from_env, require_secure_url, resolve_remote_config,
-    resolve_remote_config_with_mirrors, save_cached_manifest, save_cached_validators,
-    stage_artifact_bytes, stage_artifact_reader, uninstall_artifact, CachedManifest, DownloadPlan,
-    FetchOutcome, GatedCheckReport, InstalledArtifact, RemoteConfig, RemoteError, StagedInstall,
-    Validators, ENV_MANIFEST_MIRRORS, MAX_MANIFEST_MIRRORS, STORE_MANIFEST_MIRRORS,
-    STORE_MANIFEST_URL, STORE_PUBLIC_KEY,
+    fetch_streaming, gate_fetched_manifest, gate_fetched_manifest_with_digest, install_staged,
+    load_cached_manifest, load_cached_validators, parse_pubkey_hex, parse_retry_after,
+    pending_staged, plan_download, redact_url_for_display, remote_config_from_env,
+    require_secure_url, resolve_remote_config, resolve_remote_config_with_mirrors,
+    save_cached_manifest, save_cached_validators, stage_artifact_bytes, stage_artifact_reader,
+    uninstall_artifact, CachedManifest, DownloadPlan, FetchOutcome, GatedCheckReport,
+    InstalledArtifact, RemoteConfig, RemoteError, StagedInstall, Validators, ENV_MANIFEST_MIRRORS,
+    MAX_MANIFEST_MIRRORS, STORE_MANIFEST_MIRRORS, STORE_MANIFEST_URL, STORE_PUBLIC_KEY,
 };
 
 // ------------------------------------------------------------------ version

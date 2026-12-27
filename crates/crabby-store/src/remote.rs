@@ -59,7 +59,7 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
-use crabby_core::net::{HttpClient, Url};
+use crabby_core::net::{HttpBodyReader, HttpClient, Url};
 
 use crate::channels::Channel;
 use crate::preflight::{check_space_for, SpaceRequirement, SpaceVerdict};
@@ -527,10 +527,10 @@ fn is_retryable_status(status: u16) -> bool {
 /// with [`require_secure_url`] *before* it is requested,
 /// bodies are capped at `max_bytes`, and only 2xx is
 /// success. The cap is pushed into the client so it is
-/// enforced while reading, not after buffering; the body is
-/// still whole in memory (no streaming response yet), so
-/// callers report progress as start/complete for network
-/// downloads rather than inventing intermediate numbers.
+/// enforced while reading, not after buffering. The body
+/// is whole in memory by design here (manifest-sized
+/// payloads); artifact-sized downloads use
+/// [`fetch_streaming`] and report per-chunk progress.
 pub fn fetch_bytes(client: &HttpClient, url: &str, max_bytes: u64) -> Result<Vec<u8>> {
     match fetch_bytes_conditional(client, url, max_bytes, &Validators::default())? {
         FetchOutcome::Body { bytes, .. } => Ok(bytes),
@@ -540,6 +540,67 @@ pub fn fetch_bytes(client: &HttpClient, url: &str, max_bytes: u64) -> Result<Vec
             Err(RemoteError::Network("HTTP 304 without validators".into()))
         }
     }
+}
+
+/// Streaming GET: like [`fetch_bytes`] (manual redirects,
+/// each hop validated with [`require_secure_url`] before it
+/// is requested, only 2xx is success, transient statuses
+/// are [`RemoteError::Retryable`]) but the body is returned
+/// as a capped reader instead of buffered whole. The cap is
+/// pushed into the client and enforced while streaming:
+/// reading past `max_bytes` errors rather than truncating,
+/// and the caller must read to EOF for framing (chunked
+/// trailers, truncation) to be validated. Redirect bodies
+/// are dropped unread; the connection simply closes.
+pub fn fetch_streaming(client: &HttpClient, url: &str, max_bytes: u64) -> Result<HttpBodyReader> {
+    let mut current = require_secure_url(url)?;
+    let original = current.clone();
+    let mut hop_client = client.clone();
+    hop_client.follow_redirects = false;
+    hop_client.max_body_bytes = hop_client.max_body_bytes.min(max_bytes);
+    for _ in 0..=MAX_REDIRECTS {
+        let response = hop_client
+            .request_streaming("GET", &url_to_string(&current), &[], None, max_bytes)
+            .map_err(|e| RemoteError::Network(e.to_string()))?;
+        if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+            let Some(location) = response.header("Location") else {
+                return Err(RemoteError::Network(format!(
+                    "HTTP {} redirect without Location",
+                    response.status
+                )));
+            };
+            let location = location.to_string();
+            let next = current
+                .resolve(&location)
+                .map_err(|e| RemoteError::Invalid(format!("bad redirect: {e}")))?;
+            // Same downgrade guard as fetch_bytes_conditional:
+            // the next hop is validated before it is fetched.
+            current = validate_redirect(&original, &current, &next)?;
+            continue;
+        }
+        if response.status == 304 {
+            return Err(RemoteError::Network(format!(
+                "HTTP 304 from {} without validators sent",
+                redact_url_for_display(&url_to_string(&current))
+            )));
+        }
+        if is_retryable_status(response.status) {
+            return Err(RemoteError::Retryable {
+                status: response.status,
+                retry_after_secs: parse_retry_after(response.header("Retry-After")),
+            });
+        }
+        if !response.is_success() {
+            return Err(RemoteError::Network(format!(
+                "HTTP {} {} for {}",
+                response.status,
+                response.reason,
+                redact_url_for_display(&url_to_string(&current))
+            )));
+        }
+        return Ok(response.body);
+    }
+    invalid("too many redirects")
 }
 
 /// Conditional GET (Leap-18): sends `If-None-Match` /
@@ -1457,20 +1518,17 @@ pub fn download_and_stage(
         stage_root,
         SpaceRequirement::for_entry(entry, None).peak_bytes,
     )?;
-    let mut prog = DownloadProgress::new(entry.size_bytes);
+    let prog = DownloadProgress::new(entry.size_bytes);
     if !progress(prog) {
         return Err(RemoteError::Cancelled);
     }
     if entry.url.contains("://") {
-        // Network bodies are still whole in memory: the HTTP
-        // client has no streaming response body yet (labeled
-        // residual). Local files stream end to end below.
-        let body = fetch_bytes(client, &entry.url, entry.size_bytes)?;
-        prog.advance_to(body.len() as u64);
-        if !progress(prog) {
-            return Err(RemoteError::Cancelled);
-        }
-        stage_artifact_bytes(entry, &body, stage_root, &entry.url)
+        // Network bodies stream through the capped HTTP
+        // reader straight into the staging temp (incremental
+        // hash, per-chunk progress/cancel), same as local
+        // files below; nothing artifact-sized is buffered.
+        let mut body = fetch_streaming(client, &entry.url, entry.size_bytes)?;
+        stage_artifact_reader(entry, &mut body, stage_root, &entry.url, progress)
     } else {
         let base = base_dir.ok_or_else(|| {
             RemoteError::Invalid(format!(
@@ -1719,13 +1777,12 @@ fn stream_delta_into_temp(
 /// streams from its file, and both the delta and the
 /// reconstruction live in owner-only `create_new` temp files
 /// under `stage_root`, removed on every path, success
-/// included. Honest residual: a network delta body is still
-/// buffered whole by [`fetch_bytes`] — the HTTP client has
-/// no streaming response body yet — and only then streamed
-/// into the delta temp with the same incremental hash and
-/// exact-size enforcement. `progress` tracks the delta
-/// download (per chunk for local files, start/complete for
-/// network), is checked once more for cancellation before
+/// included. A network delta body streams through the
+/// capped HTTP reader ([`fetch_streaming`]) into the delta
+/// temp with the same incremental hash and exact-size
+/// enforcement. `progress` tracks the delta download per
+/// chunk (local and network alike), is checked once more
+/// for cancellation before
 /// the bounded local reconstruction, and then tracks the
 /// staging copy (over the artifact size) inside
 /// [`stage_artifact_reader`].
@@ -1802,24 +1859,14 @@ pub fn download_delta_and_stage_reader<B: Read + Seek>(
                 stream_delta_into_temp(file, &mut delta_temp, delta_entry, true, progress)?;
             }
             None => {
-                // Network bodies are still whole in memory:
-                // the HTTP client has no streaming response
-                // body yet (labeled residual above). The cap
-                // is the signed delta size, pushed into the
-                // client; the buffered body is then streamed
-                // into the temp with the same verification.
-                let body = fetch_bytes(client, &delta_entry.url, delta_entry.size_bytes)?;
-                prog.advance_to(body.len() as u64);
-                if !progress(prog) {
-                    return Err(RemoteError::Cancelled);
-                }
-                stream_delta_into_temp(
-                    &mut io::Cursor::new(body.as_slice()),
-                    &mut delta_temp,
-                    delta_entry,
-                    false,
-                    progress,
-                )?;
+                // The network delta body streams through the
+                // capped HTTP reader into the temp with the
+                // same incremental hash, exact signed-size
+                // enforcement, and per-chunk progress/cancel
+                // as a local delta file. The cap is the signed
+                // delta size, pushed into the client.
+                let mut body = fetch_streaming(client, &delta_entry.url, delta_entry.size_bytes)?;
+                stream_delta_into_temp(&mut body, &mut delta_temp, delta_entry, true, progress)?;
             }
         }
         // Cancellation check before the bounded local
@@ -3166,6 +3213,66 @@ mod tests {
             assert_eq!(progress_calls, 0);
         }
         assert!(fx.hits.lock().unwrap().is_empty(), "nothing was fetched");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1841_network_artifact_and_delta_stream() {
+        // Artifact larger than the 64 KiB staging chunk so
+        // progress must fire per chunk, not start/complete.
+        let artifact: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let base = b"installed-artifact-v1".to_vec();
+        let target: Vec<u8> = (0..150_000u32).map(|i| ((i * 7) % 253) as u8).collect();
+        let delta = delta::create_delta(&base, &target);
+        let fx = fixture(4);
+        fx.routes.lock().unwrap().extend([
+            ("/redir".into(), 302, Vec::new(), Some("/a.bin".into())),
+            ("/a.bin".into(), 200, artifact.clone(), None),
+            ("/update.crabdlt".into(), 200, delta.clone(), None),
+            ("/big.bin".into(), 200, vec![9u8; 4096], None),
+        ]);
+        let client = HttpClient::default();
+        let dir = temp_dir("chief1841-stream");
+
+        // Full artifact through a redirect, streamed.
+        let entry = entry_for(format!("{}/redir", fx.base), &artifact);
+        let mut calls = 0usize;
+        let staged = download_and_stage(&client, &entry, &dir.join("stage"), None, &mut |prog| {
+            calls += 1;
+            assert!(prog.downloaded <= prog.total);
+            true
+        })
+        .unwrap();
+        assert_eq!(fs::read(&staged.staged_path).unwrap(), artifact);
+        assert!(calls > 2, "per-chunk progress, got {calls} calls");
+
+        // Delta body streamed into its temp, then applied.
+        let entry = entry_for(format!("{}/full.bin", fx.base), &target);
+        let delta_entry = DeltaEntry {
+            from_version: Version::parse("0.1.3").unwrap(),
+            from_sha256_hex: hex_encode(&foundation::crypto::sha256(&base)),
+            size_bytes: delta.len() as u64,
+            sha256_hex: hex_encode(&foundation::crypto::sha256(&delta)),
+            url: format!("{}/update.crabdlt", fx.base),
+        };
+        let staged = download_delta_and_stage(
+            &client,
+            &entry,
+            &delta_entry,
+            &base,
+            &dir.join("stage2"),
+            None,
+            &mut |_| true,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&staged.staged_path).unwrap(), target);
+
+        // Cap is enforced while streaming: declared length
+        // over the cap refuses before any body is delivered.
+        let err = fetch_streaming(&client, &format!("{}/big.bin", fx.base), 1024)
+            .err()
+            .expect("over-cap stream refused");
+        assert!(err.to_string().contains("cap"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 

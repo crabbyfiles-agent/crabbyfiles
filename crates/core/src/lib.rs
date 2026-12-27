@@ -79,7 +79,7 @@
 //!   metadata, md5sums verification, tar payload in any codec
 //!   this crate decodes; maintainer scripts listed, never run,
 //!   `_gpg*` signatures reported, not verified)
-//! - [`sevenzip`]: 7z reader (copy/LZMA/LZMA2/deflate/bzip2/delta coders) + writer (solid Copy/Deflate/LZMA)
+//! - [`sevenzip`]: 7z reader (copy/LZMA/LZMA2/deflate/bzip2/delta coders) + writers (buffered solid Copy/Deflate/LZMA, streaming Copy)
 //! - [`rar`]: RAR5 + RAR4 reader (RAR5 stored + compressed and
 //!   RAR4 stored + unpack-version-29 compressed entries
 //!   readable, incl. split volume sets and AES encrypted
@@ -411,7 +411,7 @@ pub use sevenzip::{
     extract_7z, extract_7z_with_password, extract_7z_with_password_with_report,
     extract_7z_with_report, is_7z, list_7z, list_7z_with_password, read_7z_entry,
     read_7z_entry_index_with_password, read_7z_entry_with_password, SevenZipCoder, SevenZipEntry,
-    SevenZipWriter,
+    SevenZipStreamWriter, SevenZipWriter,
 };
 pub use sha256::{sha256_hex, Sha256};
 pub use speedtest::{
