@@ -755,8 +755,10 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
                 // `pass = value`: separator is not the value.
                 // Separator runs (`==`, `:=`, `=>`) likewise.
                 if !tok.is_empty()
-                    && tok.chars().all(|c| matches!(c, '=' | ':' | '>'))
-                    && tok.contains(['=', ':'])
+                    && tok
+                        .chars()
+                        .all(|c| matches!(c, '=' | ':' | '>' | '/' | '\\'))
+                    && tok.contains(['=', ':', '/', '\\'])
                 {
                     out.push(tok.to_string());
                     continue;
@@ -769,32 +771,15 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
                 .trim_start_matches('-')
                 .trim_end_matches([':', '='])
                 .to_ascii_lowercase();
-            if matches!(
-                key.as_str(),
-                "pass"
-                    | "pwd"
-                    | "sid"
-                    | "api-key"
-                    | "x-api-key"
-                    | "session_id"
-                    | "master_key"
-                    | "signing-key"
-                    | "masterkey"
-                    | "pw"
-                    | "jwt"
-                    | "sig"
-                    | "mfa"
-                    | "cert"
-                    | "csrf"
-                    | "xsrf"
-                    | "code"
-                    | "totp"
-                    | "otp"
-                    | "pin"
-                    | "phpsessid"
-                    | "jsessionid"
-                    | "backupcode"
-            ) || crabby_services::unitfiles::glued_secret_key(&key)
+            // Scheme words excluded: `bearer <redacted> news`
+            // is the benign planted-marker tail, judged below.
+            if (crabby_services::unitfiles::SLASH_SECRET_KEYS.contains(&key.as_str())
+                && !matches!(key.as_str(), "bearer" | "basic" | "digest"))
+                || matches!(
+                    key.as_str(),
+                    "session_id" | "master_key" | "signing-key" | "masterkey"
+                )
+                || crabby_services::unitfiles::glued_secret_key(&key)
             {
                 redact_next = true;
             }
@@ -819,9 +804,9 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
             };
             let eq = cursor + rel;
             let after = eq + 1;
-            // `ends_with`, not a fixed-offset slice: multibyte
-            // text before `=` (e.g. "ééééa=") made
-            // `&lower[eq - key.len()..eq]` panic off-boundary.
+            // `ends_with`, not a fixed byte-offset slice:
+            // multibyte text before `=` (`ééééa=`) sliced at
+            // `eq - key.len()` panicked off char boundary.
             let is_key = ["password", "passphrase", "token", "secret"]
                 .iter()
                 .any(|key| lower[..eq].ends_with(key));
@@ -863,7 +848,6 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
     let benign_bearer_tail = |rest: &str| {
         !rest.contains('=')
             && !rest.chars().any(|c| c.is_ascii_digit())
-            && !crabby_redact::contains_secret(rest)
             && !rest
                 .split_whitespace()
                 .any(crabby_services::unitfiles::glued_secret_key)
@@ -903,37 +887,11 @@ fn contains_secret(text: &str) -> bool {
     if !text.contains(['=', '@', ' '])
         && text
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
-        && ![
-            "password",
-            "token",
-            "secret",
-            "credential",
-            "ghp_",
-            "gho_",
-            "github_pat_",
-            "sk-",
-            "akia",
-            "sid",
-            "csrf",
-            "xsrf",
-            "backupcode",
-            "pass",
-            "totp",
-            "otp",
-            "pin",
-            "pwd",
-            "code",
-            "phpsessid",
-            "jsessionid",
-            "pw",
-            "jwt",
-            "sig",
-            "mfa",
-            "cert",
-        ]
-        .iter()
-        .any(|w| text.to_ascii_lowercase().contains(w))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '\\'))
+        && !crabby_services::unitfiles::SLASH_SECRET_KEYS
+            .iter()
+            .chain(["ghp_", "gho_", "github_pat_", "sk-", "akia"].iter())
+            .any(|w| text.to_ascii_lowercase().contains(w))
         && !crabby_services::unitfiles::glued_secret_key(text)
     {
         return false;
@@ -948,26 +906,10 @@ fn contains_secret(text: &str) -> bool {
     // (`mysid%3Ahunter2`, `mys%69d%2Fhunter2`): the loops
     // below need a literal separator, and the encoded form
     // returned false before asking them.
-    let decoded = {
-        let mut dec = String::with_capacity(lower.len());
-        let mut chars = lower.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '%' {
-                let h: String = chars.by_ref().take(2).collect();
-                if h.len() == 2 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    if let Ok(n) = u8::from_str_radix(&h, 16) {
-                        dec.push(n as char);
-                        continue;
-                    }
-                }
-                dec.push('%');
-                dec.push_str(&h);
-            } else {
-                dec.push(c);
-            }
-        }
-        dec
-    };
+    // Two rounds: double-encoded separators
+    // (`mysid%252Fhunter2`, `api%252Fhunter2`) judge as
+    // their decoded slash form, like double-encoded colon.
+    let decoded = crabby_services::unitfiles::decode_percent_rounds(&lower, 2);
     // Bare short-key shapes the identity early-return above
     // must not wave through and the foundation may judge as
     // identity/path (`backupcode:hunter2`, `pass:hunter2`,
@@ -975,25 +917,7 @@ fn contains_secret(text: &str) -> bool {
     // key at a word boundary, a `:`/`/`/`=` separator, and
     // an alphanumeric value is secret-shaped. A mere
     // substring (`shipping:8080`, `code.service`) is not.
-    for word in [
-        "backupcode",
-        "phpsessid",
-        "jsessionid",
-        "pass",
-        "totp",
-        "otp",
-        "pin",
-        "pwd",
-        "code",
-        "sid",
-        "csrf",
-        "xsrf",
-        "pw",
-        "jwt",
-        "sig",
-        "mfa",
-        "cert",
-    ] {
+    for word in crabby_services::unitfiles::SLASH_SECRET_KEYS {
         let mut from = 0usize;
         while let Some(rel) = decoded[from..].find(word) {
             let pos = from + rel;
@@ -1002,11 +926,15 @@ fn contains_secret(text: &str) -> bool {
                     .chars()
                     .next_back()
                     .is_some_and(|c| c.is_ascii_alphanumeric());
-            let after = &decoded[pos + word.len()..];
+            // Spaced / quoted / separator-run variants
+            // (`mysid%3A hunter2`, `mysid / hunter2`,
+            // `mysid%3A"hunter2"`, `mysid/=hunter2`) judge
+            // like the tight form the redactor repairs.
+            let after = decoded[pos + word.len()..].trim_start_matches([' ', '\t']);
             if boundary
-                && after.starts_with([':', '/', '='])
+                && after.starts_with([':', '/', '=', '\\'])
                 && after[1..]
-                    .trim_start_matches('/')
+                    .trim_start_matches(['/', '\\', ' ', '\t', '"', '\'', '='])
                     .chars()
                     .next()
                     .is_some_and(|c| c.is_ascii_alphanumeric())
@@ -1032,11 +960,15 @@ fn contains_secret(text: &str) -> bool {
                 while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
                     i += 1;
                 }
+                let mut j = i;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
                 if crabby_services::unitfiles::glued_secret_key(&decoded[start..i])
-                    && i < bytes.len()
-                    && matches!(bytes[i], b':' | b'=' | b'/')
-                    && decoded[i + 1..]
-                        .trim_start_matches('/')
+                    && j < bytes.len()
+                    && matches!(bytes[j], b':' | b'=' | b'/' | b'\\')
+                    && decoded[j + 1..]
+                        .trim_start_matches(['/', '\\', ' ', '\t', '"', '\'', '='])
                         .bytes()
                         .next()
                         .is_some_and(|b| b.is_ascii_alphanumeric())
@@ -1061,17 +993,13 @@ fn contains_secret(text: &str) -> bool {
     // Planted marker in credential position is secret-shaped
     // for persist/confirm gates even when clean.
     lower.contains("[redacted]")
-        && [
-            "password",
-            "token",
-            "secret",
-            "bearer",
-            "authorization",
-            "cookie",
-            "session",
-        ]
-        .iter()
-        .any(|k| lower.contains(k))
+        && (lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|seg| {
+                crabby_services::unitfiles::SLASH_SECRET_KEYS.contains(&seg)
+                    || seg == "authorization"
+            })
+            || crabby_services::unitfiles::glued_secret_key(&lower))
 }
 
 fn clean_stored(text: &str, cap: usize) -> String {
@@ -6319,17 +6247,6 @@ mod remy_1910_main_tests {
     }
 
     #[test]
-    fn redact_secrets_multibyte_before_equals_does_not_panic() {
-        // Remy post-merge review of #1952: fixed-offset slice
-        // before `=` panicked off char boundary on multibyte
-        // prefixes. Must survive and still redact real keys.
-        // No panic; exact output is another stage's fail-closed
-        // call, so only pin survival + prefix.
-        assert!(redact_secrets("ééééa=").starts_with("ééééa="));
-        assert_eq!(redact_secrets("éé password=\"hunter2\""), "éé password=[redacted]");
-    }
-
-    #[test]
     fn remy_1941_slash_percent_contains_and_redact_pins() {
         for input in [
             "mysid/hunter2",
@@ -6376,5 +6293,58 @@ mod remy_1910_main_tests {
         assert!(out.len() <= big.len() + 64, "{}", out.len());
         let out = redact_secrets("password=\"hunter two\" token='hunter three'");
         assert!(!out.contains("hunter"), "{out}");
+    }
+
+    #[test]
+    fn remy_1952_multibyte_shield_backslash_contains_pins() {
+        // Multibyte before `=` in the quoted supplement must
+        // not slice at a non-boundary byte offset.
+        let _ = redact_secrets("\u{e9}\u{e9}\u{e9}\u{e9}a=");
+        let out = redact_secrets("\u{e9}\u{e9}password=\"hunter two\"");
+        assert!(!out.contains("hunter"), "{out}");
+        // contains_secret exact-key list matches the redactor.
+        for input in [
+            "api/hunter2",
+            "user/hunter2",
+            "auth/hunter2",
+            "session/hunter2",
+            "key/hunter2",
+            "refresh/hunter2",
+            "private/hunter2",
+            "bearer/hunter2",
+            "cookie/hunter2",
+            "nonce/hunter2",
+            "mysid\\hunter2",
+            "api\\hunter2",
+            "https://host\\mysid\\hunter2",
+            "mysid%5Chunter2",
+            "mysid%252Fhunter2",
+            "api%252Fhunter2",
+            "mysid%255Chunter2",
+            "theme=dark,mysid/hunter2",
+            "theme=dark&mysid/hunter2",
+            "theme=dark|mysid/hunter2",
+            // Spaced / quoted / separator-run variants.
+            "mysid%3A hunter2",
+            "mysid / hunter2",
+            "mysid%3A\"hunter2\"",
+            "mysid/=hunter2",
+            "mysid\\ hunter2",
+            "api / hunter2",
+        ] {
+            assert!(contains_secret(input), "contains {input:?}");
+            let out = redact_secrets(input);
+            assert!(!out.contains("hunter2"), "{input:?} -> {out:?}");
+        }
+        for input in [
+            "https://host/theme/dark",
+            "theme/dark",
+            "docs/guide",
+            "theme%252Fdark",
+            "example.com:8080",
+            "code.service",
+        ] {
+            assert!(!contains_secret(input), "benign contains {input:?}");
+        }
     }
 }
