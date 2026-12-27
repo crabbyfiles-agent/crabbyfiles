@@ -1064,32 +1064,7 @@ fn utc_stamp(dt: DateTime) -> String {
 }
 
 fn fold_line(line: &str, out: &mut String) {
-    // RFC 5545 folding at 75 octets, UTF-8 boundary safe (same
-    // rule as the sharing/ICS writers).
-    let mut rest = line;
-    let mut first = true;
-    loop {
-        let budget = if first { 75 } else { 74 };
-        if rest.len() <= budget {
-            if !first {
-                out.push(' ');
-            }
-            out.push_str(rest);
-            out.push_str("\r\n");
-            return;
-        }
-        let mut cut = budget;
-        while !rest.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        if !first {
-            out.push(' ');
-        }
-        out.push_str(&rest[..cut]);
-        out.push_str("\r\n");
-        rest = &rest[cut..];
-        first = false;
-    }
+    foundation::text::fold_line(line, out)
 }
 
 fn escape_text(value: &str) -> String {
