@@ -766,6 +766,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "crabby-redact"
+version = "0.2.0"
+
+[[package]]
 name = "crabby-search"
 version = "0.2.0"
 dependencies = [
