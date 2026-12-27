@@ -37,12 +37,7 @@ pub const RISKY_EXTENSIONS: &[&str] = &[
 pub const DISGUISE_INNER: &[&str] = &["pdf", "doc", "docx", "xls", "xlsx", "jpg", "png", "txt"];
 
 fn clean(s: &str, max: usize) -> String {
-    s.chars()
-        .filter(|c| !c.is_control())
-        .take(max)
-        .collect::<String>()
-        .trim()
-        .to_string()
+    foundation::text::clean_line(s, max)
 }
 
 fn folder_kind(store: &MailStore, msg: &Message) -> Option<FolderKind> {

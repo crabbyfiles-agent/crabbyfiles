@@ -34,12 +34,7 @@ pub const MAX_ESCALATIONS: usize = 4096;
 pub const MAX_LEAP33_JSON_BYTES: usize = 512 * 1024;
 
 fn clean(s: &str, max: usize) -> String {
-    s.chars()
-        .filter(|c| !c.is_control())
-        .take(max)
-        .collect::<String>()
-        .trim()
-        .to_string()
+    foundation::text::clean_line(s, max)
 }
 
 fn q(s: &str) -> String {

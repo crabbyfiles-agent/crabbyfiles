@@ -4224,11 +4224,7 @@ fn current_uid() -> u32 {
     // both are spoofable/mismatched under setuid or a
     // redirected HOME and would pass foreign-owned
     // render destinations.
-    extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: geteuid takes no arguments and cannot fail.
-    unsafe { geteuid() }
+    foundation::fs::effective_uid()
 }
 
 fn check_render_destination(path: &std::path::Path) -> Result<bool, String> {

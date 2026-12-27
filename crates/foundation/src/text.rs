@@ -585,16 +585,26 @@ pub fn utf8_len(first: u8) -> usize {
     }
 }
 
+/// Strip control characters, cap at `max` chars, and trim.
+pub fn clean_line(s: &str, max: usize) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .take(max)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         bounded_field, canonical_i32_option, canonical_i64_option, canonical_u32_option,
-        canonical_u64_len20_option, canonical_u64_option, canonical_usize_option, escape_field,
-        escape_pipe_comma_field, escape_pipe_field, fold_line, hex_encode, is_format_char,
-        one_of_field, parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
-        parse_trimmed_canonical_u64_field, parse_u64_field, unescape_field, unhex, utf8_len,
-        valid_record_text, valid_record_text_short, valid_store_text, valid_store_text_short,
-        yes_no_field,
+        canonical_u64_len20_option, canonical_u64_option, canonical_usize_option, clean_line,
+        escape_field, escape_pipe_comma_field, escape_pipe_field, fold_line, hex_encode,
+        is_format_char, one_of_field, parse_bool, parse_canonical_u64_field,
+        parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
+        unescape_field, unhex, utf8_len, valid_record_text, valid_record_text_short,
+        valid_store_text, valid_store_text_short, yes_no_field,
     };
 
     #[test]
@@ -1000,5 +1010,15 @@ mod tests {
         assert_eq!(utf8_len(0xff), 4);
         // Continuation/invalid leads fall through to 4, as in the copies.
         assert_eq!(utf8_len(0x80), 4);
+    }
+
+    #[test]
+    fn clean_line_strips_controls_caps_and_trims() {
+        assert_eq!(clean_line("  a\tb\nc\u{7}  ", 64), "abc");
+        assert_eq!(clean_line("abcdef", 3), "abc");
+        // Cap counts chars after control filtering, before trim.
+        assert_eq!(clean_line("  ab", 3), "a");
+        assert_eq!(clean_line("", 64), "");
+        assert_eq!(clean_line("abc", 0), "");
     }
 }

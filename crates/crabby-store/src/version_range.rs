@@ -45,7 +45,7 @@
 //! stripping or weakening it breaks the signature, exactly
 //! like the Leap-8 `depends:`/`conflicts:` lines.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::{Manifest, ManifestEntry, Version};
 
@@ -1197,10 +1197,15 @@ impl OptionalPlan {
 }
 
 /// Plan requested apps plus their ranged relations. See the
-/// module docs for the inclusion discipline.
+/// module docs for the inclusion discipline. `requested`
+/// and `relations` are generic over borrowed spellings
+/// (`&[String]`/`&[RangedRelation]` as before, or
+/// `&[&str]`/`&[&RangedRelation]` for callers holding
+/// borrowed rows) so a caller filtering a relation set
+/// per round need not clone every surviving relation.
 pub fn plan_optional(
-    requested: &[String],
-    relations: &[RangedRelation],
+    requested: &[impl AsRef<str>],
+    relations: &[impl std::borrow::Borrow<RangedRelation>],
     offered: &[OfferedApp],
     installed: &[(String, Version)],
     policy: &OptionalPolicy,
@@ -1216,30 +1221,35 @@ pub fn plan_optional(
     // Duplicate offered/installed records (case-insensitively)
     // are inconsistent facts, not last-wins: a revoked offer
     // followed by a clean duplicate must not resolve clean.
+    // Hash-set membership, ids folded once as visited:
+    // neither slice is capped here, and the old shape
+    // collected every folded id up front and linearly
+    // rescanned the seen list per row. Blocker order
+    // (offered rows, then installed rows; one per
+    // duplicate occurrence, folded spelling) is unchanged.
     for (label, ids) in [
         (
             "offered",
             offered
                 .iter()
-                .map(|o| o.app_id.to_ascii_lowercase())
+                .map(|o| o.app_id.as_str())
                 .collect::<Vec<_>>(),
         ),
         (
             "installed",
             installed
                 .iter()
-                .map(|(id, _)| id.to_ascii_lowercase())
+                .map(|(id, _)| id.as_str())
                 .collect::<Vec<_>>(),
         ),
     ] {
-        let mut seen: Vec<&String> = Vec::new();
-        for id in &ids {
-            if seen.contains(&id) {
+        let mut seen: HashSet<String> = HashSet::new();
+        for id in ids {
+            let folded = id.to_ascii_lowercase();
+            if !seen.insert(folded.clone()) {
                 plan.blockers.push(format!(
-                    "duplicate {label} record for {id}; refusing to guess"
+                    "duplicate {label} record for {folded}; refusing to guess"
                 ));
-            } else {
-                seen.push(id);
             }
         }
     }
@@ -1252,10 +1262,25 @@ pub fn plan_optional(
         installed.iter().map(|(id, v)| (id.as_str(), v)).collect();
     let mut relations_by_app: BTreeMap<&str, Vec<&RangedRelation>> = BTreeMap::new();
     for relation in relations {
+        let relation = relation.borrow();
         relations_by_app
             .entry(relation.app_id.as_str())
             .or_default()
             .push(relation);
+    }
+    // Reverse conflict index: target -> offered apps
+    // declaring a conflict with it, in offered order.
+    // The conflict gate in `visit` otherwise rescanned
+    // every included/visiting/installed app (and each
+    // one's conflict list) for every app visited.
+    let mut conflict_declarers: HashMap<&str, Vec<&str>> = HashMap::new();
+    for offer in offered {
+        for target in &offer.conflicts_with {
+            conflict_declarers
+                .entry(target.as_str())
+                .or_default()
+                .push(offer.app_id.as_str());
+        }
     }
 
     // Resolve one app against a range: Ok((version, action,
@@ -1363,6 +1388,8 @@ pub fn plan_optional(
         included: &mut BTreeMap<String, IncludedApp>,
         order: &mut Vec<String>,
         visiting: &mut Vec<String>,
+        visiting_set: &mut HashSet<String>,
+        conflict_declarers: &HashMap<&str, Vec<&str>>,
         wanted_ranges: &mut BTreeMap<String, Vec<(RelationKind, VersionRange, String)>>,
         plan: &mut OptionalPlan,
     ) {
@@ -1452,7 +1479,7 @@ pub fn plan_optional(
             }
             return;
         }
-        if visiting.contains(&want.app) {
+        if visiting_set.contains(&want.app) {
             let cycle = format!("dependency cycle through {}", want.app);
             match want.kind {
                 RelationKind::Required => plan.blockers.push(cycle),
@@ -1509,24 +1536,45 @@ pub fn plan_optional(
         // visiting, or installed app that declares a conflict
         // with this one blocks/skips it too, whatever the
         // request order. Self-conflict is a conflict.
-        for other in included
-            .keys()
-            .map(String::as_str)
-            .chain(visiting.iter().map(String::as_str))
-            .chain(installed_map.keys().copied())
-        {
-            if offered_map
-                .get(other)
-                .is_some_and(|o| o.conflicts_with.iter().any(|c| c == &want.app))
-                && !conflicts.iter().any(|c| c == other)
-            {
-                conflicts.push(other.to_string());
+        // Candidates come from the reverse index instead of
+        // rescanning every included/visiting/installed app;
+        // they are appended in the old scan's category
+        // order (included by id, visiting in stack order,
+        // then installed by id -- the old installed scan
+        // walked a hash map, so its order was not stable)
+        // and deduplicated against the declared list by
+        // hash set, so the first matching conflict named
+        // below is the same one, installed-order aside.
+        if let Some(declarers) = conflict_declarers.get(want.app.as_str()) {
+            let mut named: HashSet<&str> = conflicts.iter().map(String::as_str).collect();
+            let mut symmetric: Vec<(u8, usize, &str)> = Vec::new();
+            for &other in declarers {
+                if named.contains(other) {
+                    continue;
+                }
+                if included.contains_key(other) {
+                    symmetric.push((0, 0, other));
+                } else if visiting_set.contains(other) {
+                    let at = visiting.iter().position(|v| v == other).unwrap_or(0);
+                    symmetric.push((1, at, other));
+                } else if installed_map.contains_key(other) {
+                    symmetric.push((2, 0, other));
+                } else {
+                    continue;
+                }
+                named.insert(other);
             }
+            symmetric.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(b.2))
+            });
+            conflicts.extend(symmetric.into_iter().map(|(_, _, other)| other.to_string()));
         }
         for other in &conflicts {
             if other == &want.app
                 || included.contains_key(other)
-                || visiting.contains(other)
+                || visiting_set.contains(other)
                 || installed_map.contains_key(other.as_str())
             {
                 let reason = format!("{} conflicts with {other}", want.app);
@@ -1542,12 +1590,20 @@ pub fn plan_optional(
             }
         }
         visiting.push(want.app.clone());
+        visiting_set.insert(want.app.clone());
         // Expand relations, strongest first for determinism.
         let mut edges: Vec<&RangedRelation> = relations_by_app
             .get(want.app.as_str())
             .cloned()
             .unwrap_or_default();
-        edges.sort_by_key(|e| (e.kind, e.dependency.clone()));
+        // Borrowed-key sort: `sort_by_key` cloned every
+        // dependency id to build its keys. Stable, same
+        // (kind, dependency) order.
+        edges.sort_by(|a, b| {
+            a.kind
+                .cmp(&b.kind)
+                .then_with(|| a.dependency.cmp(&b.dependency))
+        });
         for edge in edges {
             let take = match edge.kind {
                 RelationKind::Required => true,
@@ -1608,11 +1664,14 @@ pub fn plan_optional(
                 included,
                 order,
                 visiting,
+                visiting_set,
+                conflict_declarers,
                 wanted_ranges,
                 plan,
             );
         }
         visiting.pop();
+        visiting_set.remove(&want.app);
         if !want.explicit {
             wanted_ranges.entry(want.app.clone()).or_default().push((
                 want.kind,
@@ -1634,10 +1693,12 @@ pub fn plan_optional(
         order.push(want.app);
     }
 
+    let mut visiting_set: HashSet<String> = HashSet::new();
     for app in requested {
+        let app = app.as_ref();
         visit(
             Want {
-                app: app.clone(),
+                app: app.to_string(),
                 kind: RelationKind::Required,
                 reason: format!("requested {app}"),
                 range: VersionRange::any(),
@@ -1651,6 +1712,8 @@ pub fn plan_optional(
             &mut included,
             &mut order,
             &mut visiting,
+            &mut visiting_set,
+            &conflict_declarers,
             &mut wanted_ranges,
             &mut plan,
         );
@@ -1660,13 +1723,18 @@ pub fn plan_optional(
     // Required apps are never dropped; if they alone exceed
     // the budget that is a blocker with the numbers.
     if let Some(budget) = policy.max_download_bytes {
-        let total = |included: &BTreeMap<String, IncludedApp>| -> u64 {
-            included
-                .values()
-                .fold(0u64, |a, x| a.saturating_add(x.download_bytes))
-        };
+        // Running total and one final `retain`: refolding
+        // every included app and rescanning `order` per
+        // dropped victim was quadratic in included apps.
+        // Victim choice (largest, then largest id, per
+        // kind in optional-then-recommended order) and
+        // skipped order are unchanged.
+        let mut total: u64 = included
+            .values()
+            .fold(0u64, |a, x| a.saturating_add(x.download_bytes));
+        let mut dropped_ids: HashSet<String> = HashSet::new();
         for kind in [RelationKind::Optional, RelationKind::Recommended] {
-            while total(&included) > budget {
+            while total > budget {
                 let victim = included
                     .values()
                     .filter(|a| a.kind == kind && a.download_bytes > 0)
@@ -1678,7 +1746,8 @@ pub fn plan_optional(
                     .map(|a| a.app_id.clone());
                 let Some(victim) = victim else { break };
                 let dropped = included.remove(&victim).unwrap();
-                order.retain(|id| id != &victim);
+                total = total.saturating_sub(dropped.download_bytes);
+                dropped_ids.insert(victim.clone());
                 plan.skipped.push(SkippedApp {
                     app_id: victim,
                     kind,
@@ -1689,10 +1758,12 @@ pub fn plan_optional(
                 });
             }
         }
-        if total(&included) > budget {
+        if !dropped_ids.is_empty() {
+            order.retain(|id| !dropped_ids.contains(id));
+        }
+        if total > budget {
             plan.blockers.push(format!(
-                "required apps alone download {} bytes, over the {budget} byte budget",
-                total(&included)
+                "required apps alone download {total} bytes, over the {budget} byte budget"
             ));
         }
     }
@@ -1830,8 +1901,8 @@ mod tests {
         revoked.revoked = true;
         let offered = vec![revoked, offer("editor", "2.0.0", 100)];
         let plan = plan_optional(
-            &["editor".into()],
-            &[],
+            &["editor"],
+            &[] as &[RangedRelation],
             &offered,
             &[],
             &OptionalPolicy::new(),
@@ -1845,8 +1916,8 @@ mod tests {
         // Conflicting duplicate installed records likewise.
         let offered = vec![offer("editor", "2.0.0", 100)];
         let plan = plan_optional(
-            &["editor".into()],
-            &[],
+            &["editor"],
+            &[] as &[RangedRelation],
             &offered,
             &[("editor".into(), v("1.0.0")), ("editor".into(), v("3.0.0"))],
             &OptionalPolicy::new(),
@@ -1855,8 +1926,8 @@ mod tests {
         // Case-variant duplicates are the same app.
         let offered = vec![offer("editor", "2.0.0", 100), offer("EDITOR", "2.0.0", 100)];
         let plan = plan_optional(
-            &["editor".into()],
-            &[],
+            &["editor"],
+            &[] as &[RangedRelation],
             &offered,
             &[],
             &OptionalPolicy::new(),
@@ -1882,7 +1953,7 @@ mod tests {
         for requested in [["a", "b"], ["b", "a"]] {
             let plan = plan_optional(
                 &requested.map(String::from),
-                &[],
+                &[] as &[RangedRelation],
                 &offered,
                 &[],
                 &OptionalPolicy::new(),
@@ -1891,7 +1962,13 @@ mod tests {
         }
         let mut selfish = offer("a", "1.0.0", 10);
         selfish.conflicts_with = vec!["a".into()];
-        let plan = plan_optional(&["a".into()], &[], &[selfish], &[], &OptionalPolicy::new());
+        let plan = plan_optional(
+            &["a"],
+            &[] as &[RangedRelation],
+            &[selfish],
+            &[],
+            &OptionalPolicy::new(),
+        );
         assert!(!plan.can_proceed(), "{}", plan.summary());
     }
 
@@ -1911,7 +1988,7 @@ mod tests {
         // linter is out of range: recommended skips with a
         // reason; themes not opted in: skipped.
         let plan = plan_optional(
-            &["editor".into()],
+            &["editor"],
             &relations,
             &offered,
             &[],
@@ -1925,21 +2002,15 @@ mod tests {
         // Opting in pulls themes.
         let mut policy = OptionalPolicy::new();
         policy.opt_in.insert("themes".into());
-        let plan = plan_optional(&["editor".into()], &relations, &offered, &[], &policy);
+        let plan = plan_optional(&["editor"], &relations, &offered, &[], &policy);
         assert!(plan.included.iter().any(|a| a.app_id == "themes"));
         // Required out of range blocks.
         let bad = vec![rel("editor", "linter", RelationKind::Required, ">=1.0.0")];
-        let plan = plan_optional(
-            &["editor".into()],
-            &bad,
-            &offered,
-            &[],
-            &OptionalPolicy::new(),
-        );
+        let plan = plan_optional(&["editor"], &bad, &offered, &[], &OptionalPolicy::new());
         assert!(!plan.blockers.is_empty());
         // Installed in range satisfies without download.
         let plan = plan_optional(
-            &["editor".into()],
+            &["editor"],
             &relations[..1],
             &offered,
             &[("spell".into(), v("1.2.0"))],
@@ -1964,7 +2035,7 @@ mod tests {
         let mut policy = OptionalPolicy::new();
         policy.opt_in.insert("opt".into());
         policy.max_download_bytes = Some(150);
-        let plan = plan_optional(&["app".into()], &relations, &offered, &[], &policy);
+        let plan = plan_optional(&["app"], &relations, &offered, &[], &policy);
         assert!(plan.can_proceed(), "{}", plan.summary());
         assert!(plan.total_download_bytes <= 150);
         assert!(plan.included.iter().any(|a| a.app_id == "app"));
@@ -1974,7 +2045,7 @@ mod tests {
             .any(|s| s.reason.contains("download budget")));
         // Required alone over budget blocks.
         policy.max_download_bytes = Some(50);
-        let plan = plan_optional(&["app".into()], &relations, &offered, &[], &policy);
+        let plan = plan_optional(&["app"], &relations, &offered, &[], &policy);
         assert!(!plan.blockers.is_empty());
     }
 
@@ -1985,26 +2056,14 @@ mod tests {
             rel("a", "b", RelationKind::Required, "*"),
             rel("b", "a", RelationKind::Required, "*"),
         ];
-        let plan = plan_optional(
-            &["a".into()],
-            &relations,
-            &offered,
-            &[],
-            &OptionalPolicy::new(),
-        );
+        let plan = plan_optional(&["a"], &relations, &offered, &[], &OptionalPolicy::new());
         assert!(plan.blockers.iter().any(|b| b.contains("cycle")));
         // Recommended conflict skips instead of blocking.
         let mut conflicting = offer("c", "1.0.0", 1);
         conflicting.conflicts_with = vec!["a".into()];
         let offered = vec![offer("a", "1.0.0", 1), conflicting];
         let relations = vec![rel("a", "c", RelationKind::Recommended, "*")];
-        let plan = plan_optional(
-            &["a".into()],
-            &relations,
-            &offered,
-            &[],
-            &OptionalPolicy::new(),
-        );
+        let plan = plan_optional(&["a"], &relations, &offered, &[], &OptionalPolicy::new());
         assert!(plan.can_proceed(), "{}", plan.summary());
         assert!(plan.skipped.iter().any(|s| s.reason.contains("conflicts")));
     }
@@ -2702,5 +2761,188 @@ mod edge_corpus {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod chief1241_tests {
+    use super::*;
+
+    fn v(s: &str) -> Version {
+        Version::parse(s).unwrap()
+    }
+    fn offer(app: &str, bytes: u64) -> OfferedApp {
+        OfferedApp {
+            app_id: app.into(),
+            version: v("1.0.0"),
+            size_bytes: bytes,
+            revoked: false,
+            revoked_versions: vec![],
+            security_floor: None,
+            conflicts_with: vec![],
+        }
+    }
+    fn rel(app: &str, dep: &str, kind: RelationKind) -> RangedRelation {
+        RangedRelation {
+            app_id: app.into(),
+            dependency: dep.into(),
+            kind,
+            range: "^1.0.0".into(),
+        }
+    }
+
+    #[test]
+    fn chief1241_duplicate_records_order_and_borrowed_spellings() {
+        // Duplicate blockers: offered rows first, then
+        // installed rows, one per duplicate occurrence,
+        // folded spelling -- at scale.
+        let mut offered: Vec<OfferedApp> =
+            (0..500).map(|i| offer(&format!("app{i:03}"), 1)).collect();
+        offered.push(offer("APP000", 1));
+        offered.push(offer("app000", 1));
+        offered.push(offer("App001", 1));
+        let installed = vec![
+            ("Lib".to_string(), v("1.0.0")),
+            ("lib".to_string(), v("1.0.0")),
+            ("LIB".to_string(), v("2.0.0")),
+        ];
+        let plan = plan_optional(
+            &["app002".to_string()],
+            &[] as &[RangedRelation],
+            &offered,
+            &installed,
+            &OptionalPolicy::new(),
+        );
+        assert_eq!(
+            plan.blockers,
+            vec![
+                "duplicate offered record for app000; refusing to guess",
+                "duplicate offered record for app000; refusing to guess",
+                "duplicate offered record for app001; refusing to guess",
+                "duplicate installed record for lib; refusing to guess",
+                "duplicate installed record for lib; refusing to guess",
+            ]
+        );
+
+        // Borrowed spellings plan identically to owned.
+        let offered = vec![offer("app", 10), offer("lib", 5)];
+        let relations = vec![rel("app", "lib", RelationKind::Required)];
+        let owned = plan_optional(
+            &["app".to_string()],
+            &relations,
+            &offered,
+            &[],
+            &OptionalPolicy::new(),
+        );
+        let borrowed_refs: Vec<&RangedRelation> = relations.iter().collect();
+        let borrowed = plan_optional(
+            &["app"],
+            &borrowed_refs,
+            &offered,
+            &[],
+            &OptionalPolicy::new(),
+        );
+        assert_eq!(owned, borrowed);
+        assert!(owned.can_proceed(), "{:?}", owned.blockers);
+    }
+
+    #[test]
+    fn chief1241_symmetric_conflict_named_from_reverse_index() {
+        // `lib` declares a conflict with `app`; `app`
+        // declares nothing. Requesting both must name
+        // the symmetric conflict whichever is visited
+        // second, and an installed declarer blocks too.
+        let mut lib = offer("lib", 5);
+        lib.conflicts_with = vec!["app".into()];
+        let offered = vec![offer("app", 10), lib];
+        for requested in [["app", "lib"], ["lib", "app"]] {
+            let plan = plan_optional(
+                &requested,
+                &[] as &[RangedRelation],
+                &offered,
+                &[],
+                &OptionalPolicy::new(),
+            );
+            assert!(
+                plan.blockers.iter().any(|b| b.contains("conflicts with")),
+                "{requested:?}: {:?}",
+                plan.blockers
+            );
+        }
+        // Installed declarer: lib installed, app requested.
+        let plan = plan_optional(
+            &["app"],
+            &[] as &[RangedRelation],
+            &offered,
+            &[("lib".to_string(), v("1.0.0"))],
+            &OptionalPolicy::new(),
+        );
+        assert!(
+            plan.blockers.iter().any(|b| b == "app conflicts with lib"),
+            "{:?}",
+            plan.blockers
+        );
+        // Recommended inclusion conflicting with an
+        // installed declarer is skipped, not blocking.
+        let relations = vec![rel("app", "tool", RelationKind::Recommended)];
+        let mut lib = offer("lib", 5);
+        lib.conflicts_with = vec!["tool".into()];
+        let offered = vec![offer("app", 10), offer("tool", 5), lib];
+        let plan = plan_optional(
+            &["app"],
+            &relations,
+            &offered,
+            &[("lib".to_string(), v("1.0.0"))],
+            &OptionalPolicy::new(),
+        );
+        assert!(plan.can_proceed(), "{:?}", plan.blockers);
+        assert!(
+            plan.skipped
+                .iter()
+                .any(|s| s.app_id == "tool" && s.reason.contains("conflicts with lib")),
+            "{:?}",
+            plan.skipped
+        );
+    }
+
+    #[test]
+    fn chief1241_budget_drops_largest_first_at_scale() {
+        // 200 recommended apps of distinct sizes plus a
+        // required root: budget keeps the smallest ones,
+        // drops are named largest-first, order of the
+        // survivors is the inclusion order.
+        let mut offered = vec![offer("root", 100)];
+        let mut relations = Vec::new();
+        for i in 0..200u64 {
+            offered.push(offer(&format!("rec{i:03}"), i + 1));
+            relations.push(rel(
+                "root",
+                &format!("rec{i:03}"),
+                RelationKind::Recommended,
+            ));
+        }
+        let mut policy = OptionalPolicy::new();
+        // Root 100 + rec000..rec009 (1..=10 = 55) fits.
+        policy.max_download_bytes = Some(155);
+        let plan = plan_optional(&["root"], &relations, &offered, &[], &policy);
+        assert!(plan.can_proceed(), "{:?}", plan.blockers);
+        assert_eq!(plan.total_download_bytes, 155);
+        let kept: Vec<&str> = plan.included.iter().map(|a| a.app_id.as_str()).collect();
+        assert_eq!(kept.len(), 11, "{kept:?}");
+        assert_eq!(kept.last(), Some(&"root"));
+        // First drop named is the largest recommended.
+        assert_eq!(plan.skipped[0].app_id, "rec199");
+        assert_eq!(plan.skipped.len(), 190);
+        // Required alone over budget still blocks with
+        // the exact total.
+        policy.max_download_bytes = Some(50);
+        let plan = plan_optional(&["root"], &relations, &offered, &[], &policy);
+        assert!(
+            plan.blockers
+                .iter()
+                .any(|b| b == "required apps alone download 100 bytes, over the 50 byte budget"),
+            "{:?}",
+            plan.blockers
+        );
     }
 }

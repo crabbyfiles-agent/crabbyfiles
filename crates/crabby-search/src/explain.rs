@@ -380,6 +380,12 @@ pub fn suggest_corrections(raw_query: &str, candidate_titles: &[&str]) -> Vec<Su
         }
     }
     let mut out: Vec<Suggestion> = Vec::new();
+    // Rebuild inputs are query-constant: tokenising the
+    // explanation and re-deriving the scope prefix inside
+    // the per-correction loop repeated both up to three
+    // times per term. Computed lazily on first correction
+    // so a query with nothing to suggest pays neither.
+    let mut rebuild: Option<(Vec<QueryToken>, &'static str)> = None;
     let mut seen_terms: std::collections::HashSet<String> = std::collections::HashSet::new();
     for term in explanation.terms.iter().take(32) {
         // One ASCII fold per term serves both dedup and
@@ -440,29 +446,33 @@ pub fn suggest_corrections(raw_query: &str, candidate_titles: &[&str]) -> Vec<Su
             // (`ext:pdf`), phrases and negated phrases all
             // survive — dropping an operator silently widened
             // the corrected search.
-            // An escaped scope (`\app:notes reprot`) must keep
-            // its backslash, or re-running the correction
-            // would scope the search the user escaped from.
-            let trimmed = raw_query.trim_start();
-            let escaped_scope = explanation.scope.is_none()
-                && trimmed
-                    .strip_prefix('\\')
-                    .is_some_and(|rest| parse_query(rest).scope.is_some());
-            let prefix = if escaped_scope {
-                "\\"
-            } else {
-                match explanation.scope {
-                    // Calculator scope keeps its `=` marker:
-                    // dropping it silently un-scopes the
-                    // corrected query into a plain search.
-                    Some(cat) => cat.prefix(),
-                    None => "",
-                }
-            };
+            let (rebuild_tokens, prefix) = rebuild.get_or_insert_with(|| {
+                // An escaped scope (`\app:notes reprot`) must
+                // keep its backslash, or re-running the
+                // correction would scope the search the user
+                // escaped from.
+                let trimmed = raw_query.trim_start();
+                let escaped_scope = explanation.scope.is_none()
+                    && trimmed
+                        .strip_prefix('\\')
+                        .is_some_and(|rest| parse_query(rest).scope.is_some());
+                let prefix = if escaped_scope {
+                    "\\"
+                } else {
+                    match explanation.scope {
+                        // Calculator scope keeps its `=` marker:
+                        // dropping it silently un-scopes the
+                        // corrected query into a plain search.
+                        Some(cat) => cat.prefix(),
+                        None => "",
+                    }
+                };
+                (tokenize_query(&explanation.text), prefix)
+            });
             let quote = |text: &str| -> String {
                 format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
             };
-            let parts: Vec<String> = tokenize_query(&explanation.text)
+            let parts: Vec<String> = rebuild_tokens
                 .iter()
                 .map(|tok| {
                     let body = if tok.phrase {
@@ -830,5 +840,37 @@ mod chief1141_prefold_tests {
         let s = suggest_corrections("reprot", &refs);
         assert_eq!(s.len(), 1, "{s:?}");
         assert_eq!(s[0].correction, "report");
+    }
+}
+
+#[cfg(test)]
+mod chief1241_lane2_tests {
+    use super::*;
+
+    #[test]
+    fn multi_term_corrections_rebuild_from_shared_tokens() {
+        // Two mistyped terms in one scoped query: each
+        // correction rebuilds from the same hoisted token
+        // list/prefix, preserving scope, operator, phrase,
+        // and the other term verbatim.
+        let titles = ["Quarterly report.pdf", "Terminal settings"];
+        let s = suggest_corrections("file:reprot terminl ext:pdf \"q3 final\"", &titles);
+        let queries: Vec<&str> = s.iter().map(|x| x.query.as_str()).collect();
+        assert!(
+            queries.contains(&"file:report terminl ext:pdf \"q3 final\""),
+            "{queries:?}"
+        );
+        assert!(
+            queries.contains(&"file:reprot Terminal ext:pdf \"q3 final\""),
+            "{queries:?}"
+        );
+        // Escaped scope prefix is shared the same way.
+        let s = suggest_corrections("\\app:notes reprot terminl", &titles);
+        let queries: Vec<&str> = s.iter().map(|x| x.query.as_str()).collect();
+        assert!(
+            queries.iter().all(|q| q.starts_with("\\app:notes ")),
+            "{queries:?}"
+        );
+        assert_eq!(queries.len(), 2, "{queries:?}");
     }
 }

@@ -1063,7 +1063,16 @@ const CLIPBOARD_PREVIEW_MAX_LINES: usize = 20;
 const CLIPBOARD_PREVIEW_MAX_CHARS: usize = 2000;
 
 fn clipboard_preview_body(text: &str) -> String {
-    let mut body = String::new();
+    // Bounded while building: a single 256 KiB line used
+    // to be cloned whole into the preview, counted
+    // char-by-char, then re-collected at the cap -- and
+    // the count itself rescanned the growing body per
+    // line. Track the char length incrementally and copy
+    // at most the chars that can survive the cap; the
+    // result (including exactly-at-cap and separator
+    // edges) is byte-identical.
+    let mut body = String::with_capacity(text.len().min(CLIPBOARD_PREVIEW_MAX_CHARS * 4));
+    let mut body_chars = 0usize;
     let mut truncated = false;
     for (i, line) in text.lines().enumerate() {
         if i >= CLIPBOARD_PREVIEW_MAX_LINES {
@@ -1071,14 +1080,34 @@ fn clipboard_preview_body(text: &str) -> String {
             break;
         }
         if i > 0 {
+            if body_chars >= CLIPBOARD_PREVIEW_MAX_CHARS {
+                // The separator alone crosses the cap; the
+                // old code truncated it (and the line) away.
+                truncated = true;
+                break;
+            }
             body.push('\n');
+            body_chars += 1;
         }
-        body.push_str(line);
-        if body.chars().count() > CLIPBOARD_PREVIEW_MAX_CHARS {
-            body = body.chars().take(CLIPBOARD_PREVIEW_MAX_CHARS).collect();
+        let allowance = CLIPBOARD_PREVIEW_MAX_CHARS - body_chars;
+        // Byte end of the first `allowance` chars, and
+        // whether the line has any char past them.
+        let mut end = line.len();
+        let mut line_chars = 0usize;
+        for (byte, _) in line.char_indices() {
+            if line_chars == allowance {
+                end = byte;
+                break;
+            }
+            line_chars += 1;
+        }
+        if end < line.len() {
+            body.push_str(&line[..end]);
             truncated = true;
             break;
         }
+        body.push_str(line);
+        body_chars += line_chars;
     }
     if truncated {
         body.push_str("\n… (preview truncated; Enter copies the full entry)");
@@ -1202,6 +1231,14 @@ impl Provider for ClipboardProvider {
                 .is_ascii()
         });
         let mut folded_prefix = String::new();
+        // Probe subtitle/keywords are statics from a closed
+        // set (7 kinds x pinned), folded once per query
+        // here and shared by every entry: scoring used to
+        // re-fold the same subtitle and keyword strings
+        // for each of up to MAX_CLIPBOARD_SNAPSHOT entries
+        // on every keystroke. Slots fill lazily, so kinds
+        // absent from the snapshot never fold at all.
+        let mut probe_statics = ClipboardProbeStatics::default();
         let mut out = Vec::new();
         for entry in &state.entries {
             if out.len() >= 100 {
@@ -1249,13 +1286,14 @@ impl Provider for ClipboardProvider {
             // non-matching entry is wasted work and copies
             // entry text into items that are then dropped.
             // Subtitle and keywords are the probe item's,
-            // as statics: the kind set is closed, so no
-            // per-entry format/lowercase allocation.
-            let probe_keywords = ["copy", "paste", clipboard_kind_keyword(entry.kind)];
-            let mut fields = crate::model::PreparedFields::new(
+            // as statics folded once per query (above): the
+            // kind set is closed, so no per-entry format,
+            // lowercase, or fold allocation.
+            let (probe_subtitle, probe_keywords) = probe_statics.get(entry.kind, entry.pinned);
+            let mut fields = crate::model::PreparedFields::with_prepared_statics(
                 &entry.title,
-                clipboard_probe_subtitle(entry.kind, entry.pinned),
-                &probe_keywords,
+                probe_subtitle,
+                probe_keywords,
             );
             let title_match = crate::model::score_fields_prepared(
                 &query_tokens,
@@ -1276,6 +1314,49 @@ impl Provider for ClipboardProvider {
             }
         }
         out
+    }
+}
+
+/// Folded probe statics for one clipboard query: one
+/// subtitle per (kind, pinned) and one keyword triple
+/// per kind, each folded on first use and then shared
+/// by every entry of that kind. Exactly the fields the
+/// per-entry `PreparedFields::new` folded, so scoring
+/// (weights, field order, keyword cap, highlights) is
+/// unchanged; only the repeated folding is gone.
+#[derive(Default)]
+struct ClipboardProbeStatics {
+    subtitles: [Option<crate::model::PreparedField>; 14],
+    keywords: [Option<[crate::model::PreparedField; 3]>; 7],
+}
+
+impl ClipboardProbeStatics {
+    fn get(
+        &mut self,
+        kind: crabby_clipboard::EntryKind,
+        pinned: bool,
+    ) -> (&crate::model::PreparedField, &[crate::model::PreparedField]) {
+        let kind_idx = crabby_clipboard::EntryKind::ALL
+            .iter()
+            .position(|k| *k == kind)
+            .unwrap_or(0);
+        let subtitle_idx = kind_idx * 2 + usize::from(pinned);
+        if self.subtitles[subtitle_idx].is_none() {
+            self.subtitles[subtitle_idx] = Some(crate::model::PreparedField::new(
+                clipboard_probe_subtitle(kind, pinned),
+            ));
+        }
+        if self.keywords[kind_idx].is_none() {
+            self.keywords[kind_idx] = Some([
+                crate::model::PreparedField::new("copy"),
+                crate::model::PreparedField::new("paste"),
+                crate::model::PreparedField::new(clipboard_kind_keyword(kind)),
+            ]);
+        }
+        (
+            self.subtitles[subtitle_idx].as_ref().unwrap(),
+            self.keywords[kind_idx].as_ref().unwrap(),
+        )
     }
 }
 
@@ -3096,5 +3177,162 @@ mod chief1141_lowercase_audit_tests {
         // the kind keyword finds both text entries.
         let hits = provider.items("text");
         assert_eq!(hits.len(), 2, "{hits:?}");
+    }
+}
+
+#[cfg(test)]
+mod chief1241_lane2_tests {
+    use super::*;
+
+    /// The pre-bounded preview (clone whole line, recount,
+    /// re-collect at cap) as reference.
+    fn reference_preview(text: &str) -> String {
+        let mut body = String::new();
+        let mut truncated = false;
+        for (i, line) in text.lines().enumerate() {
+            if i >= CLIPBOARD_PREVIEW_MAX_LINES {
+                truncated = true;
+                break;
+            }
+            if i > 0 {
+                body.push('\n');
+            }
+            body.push_str(line);
+            if body.chars().count() > CLIPBOARD_PREVIEW_MAX_CHARS {
+                body = body.chars().take(CLIPBOARD_PREVIEW_MAX_CHARS).collect();
+                truncated = true;
+                break;
+            }
+        }
+        if truncated {
+            body.push_str("\n… (preview truncated; Enter copies the full entry)");
+        }
+        body
+    }
+
+    #[test]
+    fn bounded_preview_equals_reference_across_corpus() {
+        let mut corpus: Vec<String> = vec![
+            String::new(),
+            "one line".into(),
+            "a\nb\nc".into(),
+            "trailing\n".into(),
+            "\n\n\n".into(),
+            "x".repeat(CLIPBOARD_PREVIEW_MAX_CHARS),
+            "x".repeat(CLIPBOARD_PREVIEW_MAX_CHARS + 1),
+            // One huge line: never cloned whole any more.
+            "y".repeat(262_144),
+            // Multibyte at the cap boundary.
+            "é".repeat(CLIPBOARD_PREVIEW_MAX_CHARS + 10),
+            format!("{}\nsecond", "z".repeat(CLIPBOARD_PREVIEW_MAX_CHARS)),
+            format!("{}\n", "z".repeat(CLIPBOARD_PREVIEW_MAX_CHARS - 1)),
+            format!("{}\n\nthird", "z".repeat(CLIPBOARD_PREVIEW_MAX_CHARS)),
+            // Exactly the line cap, and one past it.
+            (0..CLIPBOARD_PREVIEW_MAX_LINES)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            (0..CLIPBOARD_PREVIEW_MAX_LINES + 1)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            // Many long lines crossing the char cap mid-line.
+            (0..30)
+                .map(|i| format!("line {i} {}", "x".repeat(100)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            // CRLF: lines() strips \r; preserved.
+            "alpha\r\nbeta\r\ngamma".into(),
+        ];
+        corpus.push("word ".repeat(50_000));
+        for text in &corpus {
+            assert_eq!(
+                clipboard_preview_body(text),
+                reference_preview(text),
+                "text {:.60?}",
+                text
+            );
+        }
+    }
+
+    #[test]
+    fn probe_statics_fold_once_and_score_like_per_entry_fields() {
+        // Every kind/pinned combo: the shared folded
+        // statics score identically to folding the probe
+        // subtitle/keywords fresh per entry.
+        let mut statics = ClipboardProbeStatics::default();
+        for kind in crabby_clipboard::EntryKind::ALL {
+            for pinned in [false, true] {
+                let (subtitle, keywords) = statics.get(kind, pinned);
+                for query in [
+                    "clipboard",
+                    "copy paste",
+                    "enter copies",
+                    "\"enter copies\"",
+                    "pinned",
+                    "clipboard -pinned",
+                    "-copy",
+                    "zzzz",
+                ] {
+                    let tokens = crate::model::prepare_tokens(&crate::model::tokenize_query(query));
+                    let mut borrowed = crate::model::PreparedFields::with_prepared_statics(
+                        "some entry title",
+                        subtitle,
+                        keywords,
+                    );
+                    let probe_keywords = ["copy", "paste", clipboard_kind_keyword(kind)];
+                    let mut lazy = crate::model::PreparedFields::new(
+                        "some entry title",
+                        clipboard_probe_subtitle(kind, pinned),
+                        &probe_keywords,
+                    );
+                    assert_eq!(
+                        crate::model::score_fields_prepared(
+                            &tokens,
+                            Category::Clipboard,
+                            &mut borrowed
+                        ),
+                        crate::model::score_fields_prepared(
+                            &tokens,
+                            Category::Clipboard,
+                            &mut lazy
+                        ),
+                        "{kind:?} pinned={pinned} query {query:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clipboard_large_snapshot_static_queries_unchanged() {
+        // 1,000 entries (snapshot cap): kind-keyword and
+        // pinned-subtitle queries still match through the
+        // shared statics, capped and ordered as before.
+        let entry = |id: u64, text: String, pinned: bool| crabby_clipboard::Entry {
+            id,
+            kind: crabby_clipboard::classify(&text),
+            text,
+            pinned,
+            created_unix: 1_797_372_330,
+            source: crabby_clipboard::Source::Captured,
+            sensitive: false,
+            copy_count: 0,
+        };
+        let mut history = crabby_clipboard::History::default();
+        history.entries = (1..=1_000u64)
+            .map(|i| entry(i, format!("unique entry number {i}"), i % 10 == 0))
+            .collect();
+        let provider = ClipboardProvider::from_history(history, 1_797_372_330);
+        let hits = provider.items("text");
+        assert_eq!(hits.len(), 100);
+        assert_eq!(hits[0].id, "clipboard:1");
+        // "pinned" appears only in pinned probe subtitles.
+        let hits = provider.items("pinned");
+        assert_eq!(hits.len(), 100);
+        assert!(hits.iter().all(|h| h.subtitle.contains("Pinned")));
+        // Body matching still answers multi-token queries
+        // over the whole snapshot, capped as before.
+        assert_eq!(provider.items("unique entry").len(), 100);
     }
 }
