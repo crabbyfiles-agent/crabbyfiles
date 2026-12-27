@@ -656,6 +656,85 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
             }
         })
     };
+    // Slash / percent-encoded separators (`mysid/hunter2`,
+    // `mysid%3Ahunter2`, `mysid%2Fhunter2`) carry key + value
+    // with no literal `=`/`:` for the foundation to judge, so
+    // the key segment itself is judged here: glued compounds
+    // plus exact credential keys. Exact match only -- a path
+    // segment like `password-reset` or `code-review` is prose,
+    // not a key, and must not eat the following segment.
+    let slash_secret_key = |k: &str| {
+        if glued_secret_key(k) {
+            return true;
+        }
+        let lower = k
+            .trim_start_matches('-')
+            .trim_end_matches([':', '='])
+            .to_ascii_lowercase();
+        // Percent-encoded key letters judge decoded, as in
+        // `glued_secret_key` (`s%69d` is `sid`).
+        let mut dec = String::with_capacity(lower.len());
+        let mut chars = lower.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '%' {
+                let h: String = chars.by_ref().take(2).collect();
+                if h.len() == 2 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if let Ok(n) = u8::from_str_radix(&h, 16) {
+                        dec.push(n as char);
+                        continue;
+                    }
+                }
+                dec.push('%');
+                dec.push_str(&h);
+            } else {
+                dec.push(c);
+            }
+        }
+        matches!(
+            dec.as_str(),
+            "password"
+                | "passwd"
+                | "passphrase"
+                | "passcode"
+                | "token"
+                | "secret"
+                | "credential"
+                | "auth"
+                | "cookie"
+                | "session"
+                | "api"
+                | "api-key"
+                | "x-api-key"
+                | "key"
+                | "pin"
+                | "otp"
+                | "psk"
+                | "private"
+                | "nonce"
+                | "opaque"
+                | "bearer"
+                | "digest"
+                | "signature"
+                | "cert"
+                | "jwt"
+                | "pwd"
+                | "user"
+                | "sid"
+                | "csrf"
+                | "xsrf"
+                | "code"
+                | "pass"
+                | "pw"
+                | "sig"
+                | "mfa"
+                | "refresh"
+                | "pincode"
+                | "totp"
+                | "phpsessid"
+                | "jsessionid"
+                | "backupcode"
+        )
+    };
     let benign = |tok: &str| -> bool {
         let core = tok.trim_matches(|c: char| {
             matches!(
@@ -744,8 +823,12 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
             return false;
         }
         // Percent-encoded assignments, including a second one
-        // behind a comma/semicolon separator.
-        if core.to_ascii_lowercase().contains("%3d") {
+        // behind a comma/semicolon separator, and the colon /
+        // slash separator forms (`mysid%3Ahunter2`,
+        // `mysid%2Fhunter2`): `%3D` was judged, `%3A` staged
+        // verbatim to a foundation with no glued suffix rule.
+        let core_lower = core.to_ascii_lowercase();
+        if core_lower.contains("%3d") || core_lower.contains("%3a") || core_lower.contains("%2f") {
             let mut dec = String::new();
             let mut chars = core.chars().peekable();
             while let Some(c) = chars.next() {
@@ -763,12 +846,26 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                     dec.push(c);
                 }
             }
-            for seg in dec.split([',', ';', '&']) {
-                if let Some((k, _)) = seg.split_once('=') {
-                    let key = k.rsplit(['?', '/']).next().unwrap_or(k);
-                    if secret_word(key) || glued_secret_key(key) {
+            // Judge the decoded form segment by segment:
+            // assignment/colon keys inside a segment, and
+            // slash-joined key + value segment pairs (the
+            // decoded `%2F` form). Benign encoded neighbours
+            // (`a%3Ab`, `theme%2Fdark`) judge clean.
+            let segs: Vec<&str> = dec.split(['/', '?', '#', '&', ';', ',']).collect();
+            for (idx, seg) in segs.iter().enumerate() {
+                if let Some(pos) = seg.find(['=', ':']) {
+                    let key = &seg[..pos];
+                    if secret_word(key) || slash_secret_key(key) {
                         return false;
                     }
+                }
+                if slash_secret_key(seg)
+                    && segs[idx + 1..]
+                        .iter()
+                        .find(|next| !next.is_empty())
+                        .is_some_and(|next| next.chars().any(|c| c.is_ascii_alphanumeric()))
+                {
+                    return false;
                 }
             }
             if crabby_redact::contains_secret(&dec) {
@@ -793,6 +890,23 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                     if secret_word(k) || glued_secret_key(k) {
                         return false;
                     }
+                }
+            }
+            // Slash-joined key + value in the path/fragment
+            // (`https://host/mysid/hunter2`): assignment-only
+            // judgement placeholder-protected the whole URL
+            // verbatim. Judge segment pairs past the
+            // authority; benign paths (`/theme/dark`) survive.
+            let rest = after.find(['/', '?', '#']).map_or("", |pos| &after[pos..]);
+            let segs: Vec<&str> = rest.split(['/', '?', '#', '&', ';', ',']).collect();
+            for (idx, seg) in segs.iter().enumerate() {
+                if slash_secret_key(seg)
+                    && segs[idx + 1..]
+                        .iter()
+                        .find(|next| !next.is_empty())
+                        .is_some_and(|next| next.chars().any(|c| c.is_ascii_alphanumeric()))
+                {
+                    return false;
                 }
             }
             return true;
@@ -859,10 +973,21 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
         }
-        if core.to_ascii_lowercase().contains("%3d") {
-            let key = core.split("%3").next().unwrap_or("");
-            if !secret_word(key) && !glued_secret_key(key) {
-                return true;
+        {
+            let lower = core.to_ascii_lowercase();
+            if let Some(pos) = ["%3d", "%3a", "%2f"]
+                .iter()
+                .filter_map(|sep| lower.find(sep))
+                .min()
+            {
+                let key = &core[..pos];
+                let key = key
+                    .rsplit(['?', '/', '#', '&', ';', ','])
+                    .next()
+                    .unwrap_or(key);
+                if !secret_word(key) && !slash_secret_key(key) {
+                    return true;
+                }
             }
         }
         if core.ends_with(".service")
@@ -1052,9 +1177,12 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                 folded
             };
             // Glued-compound assignment (`mysid=`, `dbpass=`,
-            // `appcode=`, query/percent/colon forms): the
-            // foundation does not know these keys, so repair
-            // the value here. Only the glued segment is
+            // `appcode=`, query/percent/colon forms) and the
+            // slash / percent-separator forms (`mysid/hunter2`,
+            // `mysid%3Ahunter2`, `mysid%2Fhunter2`, exact keys
+            // included there): the foundation does not know
+            // these keys, so repair the value here. Only the
+            // glued segment is
             // placeholder-protected; surrounding segments
             // stay staged for the foundation to judge, so a
             // second credential in the same token cannot
@@ -1071,25 +1199,30 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                 // O(N^2) in token length).
                 let bytes = folded.as_bytes();
                 while scan < folded.len() {
-                    let mut best: Option<(usize, usize)> = None;
+                    // (position, length, kind): literal `=`/`:`/`/`,
+                    // or percent separator kind `d`/`a`/`f` for
+                    // `%3D`/`%3A`/`%2F`.
+                    let mut best: Option<(usize, usize, u8)> = None;
                     let mut i = scan;
                     while i < bytes.len() {
                         match bytes[i] {
-                            b'=' | b':' => {
-                                best = Some((i, 1));
+                            b'=' | b':' | b'/' => {
+                                best = Some((i, 1, bytes[i]));
                                 break;
                             }
                             b'%' if i + 2 < bytes.len()
-                                && bytes[i + 1] == b'3'
-                                && matches!(bytes[i + 2], b'd' | b'D') =>
+                                && ((bytes[i + 1] == b'3'
+                                    && matches!(bytes[i + 2], b'd' | b'D' | b'a' | b'A'))
+                                    || (bytes[i + 1] == b'2'
+                                        && matches!(bytes[i + 2], b'f' | b'F'))) =>
                             {
-                                best = Some((i, 3));
+                                best = Some((i, 3, bytes[i + 2].to_ascii_lowercase()));
                                 break;
                             }
                             _ => i += 1,
                         }
                     }
-                    let Some((sep_pos, sep_len)) = best else {
+                    let Some((sep_pos, sep_len, sep_kind)) = best else {
                         break;
                     };
                     let prefix = &folded[plain_start..sep_pos];
@@ -1118,7 +1251,16 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                         })
                         .next()
                         .unwrap_or(trimmed);
-                    if !glued_secret_key(key_seg) {
+                    // Literal `=`/`:`: glued only, the foundation
+                    // knows exact keys there. Slash / percent
+                    // separators: exact keys too, nothing else
+                    // judges them.
+                    let key_secret = if matches!(sep_kind, b'=' | b':') {
+                        glued_secret_key(key_seg)
+                    } else {
+                        slash_secret_key(key_seg)
+                    };
+                    if !key_secret {
                         scan = sep_pos + sep_len;
                         continue;
                     }
@@ -1136,12 +1278,55 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                         after
                             .find(|c: char| {
                                 matches!(c, ',' | ';' | '&' | '|' | ')' | ']' | '}' | '"' | '\'')
-                                    || (sep_len == 1
-                                        && folded[sep_pos..].starts_with(':')
-                                        && matches!(c, '@' | '/'))
+                                    || (matches!(sep_kind, b':' | b'a')
+                                        && matches!(c, '@' | '/' | '?' | '#'))
+                                    || (matches!(sep_kind, b'/' | b'f')
+                                        && matches!(c, '/' | '?' | '#'))
                             })
                             .unwrap_or(after.len())
                     };
+                    // Empty segments behind the separator
+                    // (`mysid//hunter2`, `mysid%2F%2Fhunter2`)
+                    // must not strand the value past the repair.
+                    let mut value_len = value_len;
+                    if value_len == 0 && matches!(sep_kind, b'/' | b'f' | b':' | b'a') {
+                        let mut total = 0usize;
+                        let mut r = after;
+                        loop {
+                            if let Some(stripped) = r.strip_prefix('/') {
+                                total += 1;
+                                r = stripped;
+                            } else if r.len() >= 3
+                                && r.as_bytes()[0] == b'%'
+                                && r.as_bytes()[1] == b'2'
+                                && matches!(r.as_bytes()[2], b'f' | b'F')
+                            {
+                                total += 3;
+                                r = &r[3..];
+                            } else {
+                                break;
+                            }
+                        }
+                        value_len = total
+                            + r.find(|c: char| {
+                                matches!(
+                                    c,
+                                    ',' | ';'
+                                        | '&'
+                                        | '|'
+                                        | ')'
+                                        | ']'
+                                        | '}'
+                                        | '"'
+                                        | '\''
+                                        | '/'
+                                        | '?'
+                                        | '#'
+                                        | '@'
+                                )
+                            })
+                            .unwrap_or(r.len());
+                    }
                     let repaired_seg =
                         format!("{}[redacted]", &folded[seg_start..sep_pos + sep_len]);
                     pieces.push_str(&protect(&repaired_seg, &mut protected));
@@ -5535,5 +5720,54 @@ mod remy_1910_unitfiles_tests {
         assert!(out.contains("theme=dark"), "{out}");
         let out = redact_exec("/bin/x example.com:8080");
         assert!(out.contains("example.com:8080"), "{out}");
+    }
+
+    #[test]
+    fn remy_1941_glued_slash_percent_separator_pins() {
+        for exec in [
+            // Glued slash form: URL path and bare.
+            "/bin/x https://host/mysid/hunter2",
+            "/bin/x mysid/hunter2",
+            "/bin/x dbpass/hunter2",
+            "/bin/x appcode/hunter2",
+            "/bin/x mypw/hunter2",
+            "/bin/x https://host/mysid//hunter2",
+            "/bin/x mysid//hunter2",
+            // Percent-encoded colon separator, encoded key
+            // letters, and query form.
+            "/bin/x mysid%3Ahunter2",
+            "/bin/x mys%69d%3Ahunter2",
+            "/bin/x https://host/x?mysid%3Ahunter2",
+            "/bin/x dbpass%3ahunter2",
+            // Percent-encoded slash separator.
+            "/bin/x mysid%2Fhunter2",
+            "/bin/x mys%69d%2Fhunter2",
+            "/bin/x https://host/x?mysid%2Fhunter2",
+            "/bin/x mysid%2F%2Fhunter2",
+            // Exact short keys on slash / percent forms.
+            "/bin/x sid/hunter2",
+            "/bin/x sid%3Ahunter2",
+            "/bin/x backupcode/hunter2",
+        ] {
+            let out = redact_exec(exec);
+            assert!(!out.contains("hunter2"), "{exec:?} -> {out:?}");
+        }
+        // Benign path / encoded neighbours survive.
+        for (exec, keep) in [
+            ("/bin/x https://host/theme/dark", "theme/dark"),
+            (
+                "/bin/x https://host/path?theme=dark#section=main",
+                "theme=dark",
+            ),
+            ("/bin/x theme/dark", "theme/dark"),
+            ("/bin/x theme%2Fdark", "theme%2Fdark"),
+            ("/bin/x theme%3Adark", "theme%3Adark"),
+            ("/bin/x https://host/a%3Ab/@me?x%3Dy", "a%3Ab"),
+            ("/bin/x https://host/docs/guide", "docs/guide"),
+            ("/bin/x example.com:8080", "example.com:8080"),
+        ] {
+            let out = redact_exec(exec);
+            assert!(out.contains(keep), "{exec:?} -> {out:?}");
+        }
     }
 }

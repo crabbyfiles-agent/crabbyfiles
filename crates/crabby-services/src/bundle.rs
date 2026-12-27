@@ -922,8 +922,12 @@ fn marker_context_hits(
             continue;
         };
         let prefix = &tok[..marker_at];
-        let assignment_value =
-            prefix.contains(['=', ':']) && prefix.chars().any(|c| c.is_ascii_alphabetic());
+        let assignment_value = (prefix.contains(['=', ':'])
+            || ((prefix.contains('/')
+                || prefix.to_ascii_lowercase().contains("%3a")
+                || prefix.to_ascii_lowercase().contains("%2f"))
+                && crate::unitfiles::glued_secret_key(prefix)))
+            && prefix.chars().any(|c| c.is_ascii_alphabetic());
         let attached_p = prefix.len() >= 2
             && prefix.len() <= 4
             && prefix.starts_with('-')
@@ -1335,7 +1339,17 @@ fn verify_candidate_planted(candidate: &str, _original: &ProbeReasons, planted: 
         for (idx, tok) in toks.iter().enumerate() {
             if tok.contains(REDACTED_MARKER) {
                 let prev_cred = last_non_marker.is_some_and(cred_prev);
-                trigger = if prev_cred || tok.contains(['=', ':']) {
+                // Slash / percent separator before the marker
+                // (`mysid/[redacted] hunter2`,
+                // `mysid%3A[redacted] hunter2`) is credential
+                // position too; a benign path prefix
+                // (`theme/[redacted] news`) is not.
+                let prefix = tok.split(REDACTED_MARKER).next().unwrap_or("");
+                let slash_cred = (prefix.contains('/')
+                    || prefix.to_ascii_lowercase().contains("%3a")
+                    || prefix.to_ascii_lowercase().contains("%2f"))
+                    && crate::unitfiles::glued_secret_key(prefix);
+                trigger = if prev_cred || tok.contains(['=', ':']) || slash_cred {
                     Some(prev_cred)
                 } else {
                     None
@@ -2912,6 +2926,33 @@ mod remy_1910_bundle_tests {
             let out = redact_retained(shape);
             assert!(!out.contains("hunter2"), "retained {shape:?} -> {out:?}");
         }
+        assert_eq!(
+            redact_display_text("the [redacted] file", 512),
+            "the [redacted] file"
+        );
+    }
+
+    #[test]
+    fn remy_1941_slash_percent_display_pins() {
+        for shape in [
+            "https://host/mysid/hunter2",
+            "mysid/hunter2",
+            "mysid%3Ahunter2",
+            "mys%69d%3Ahunter2",
+            "https://host/x?mysid%3Ahunter2",
+            "mysid%2Fhunter2",
+            "mysid/[redacted] hunter2",
+            "mysid%3A[redacted] hunter2",
+        ] {
+            let out = redact_display_text(shape, 512);
+            assert!(!out.contains("hunter2"), "{shape:?} -> {out:?}");
+            let out = redact_retained(shape);
+            assert!(!out.contains("hunter2"), "retained {shape:?} -> {out:?}");
+        }
+        assert_eq!(
+            redact_display_text("https://host/theme/dark", 512),
+            "https://host/theme/dark"
+        );
         assert_eq!(
             redact_display_text("the [redacted] file", 512),
             "the [redacted] file"

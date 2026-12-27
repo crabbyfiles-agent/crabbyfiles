@@ -803,27 +803,35 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
         staged = out.join(" ");
     }
     // Quoted multiword credential values: every occurrence,
-    // either quote kind, redact whole span.
+    // either quote kind, redact whole span. Single forward
+    // pass over `=` positions, checking the key suffix
+    // behind each: re-searching all four keys from the
+    // cursor each iteration rescanned to end-of-window for
+    // absent keys (repeated unclosed `password="a ` was
+    // quadratic in the bounded window).
     {
         let mut out = String::with_capacity(staged.len());
         let lower = staged.to_ascii_lowercase();
         let mut cursor = 0usize;
         while cursor < staged.len() {
-            let hit = ["password=", "passphrase=", "token=", "secret="]
+            let Some(rel) = lower[cursor..].find('=') else {
+                break;
+            };
+            let eq = cursor + rel;
+            let after = eq + 1;
+            let is_key = ["password", "passphrase", "token", "secret"]
                 .iter()
-                .filter_map(|key| {
-                    lower[cursor..]
-                        .find(key)
-                        .map(|rel| (cursor + rel, key.len()))
-                })
-                .min();
-            let Some((pos, key_len)) = hit else { break };
-            let after = pos + key_len;
+                .any(|key| eq >= key.len() && &lower[eq - key.len()..eq] == *key);
+            if !is_key {
+                out.push_str(&staged[cursor..after]);
+                cursor = after;
+                continue;
+            }
             let quote = staged[after..]
                 .chars()
                 .next()
                 .filter(|c| matches!(c, '"' | '\''));
-            match quote.and_then(|q| staged[after + 1..].find(q).map(|end| end)) {
+            match quote.and_then(|q| staged[after + 1..].find(q)) {
                 Some(end) => {
                     out.push_str(&staged[cursor..after]);
                     out.push_str("[redacted]");
@@ -839,46 +847,35 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
         staged = out;
     }
     // A planted bearer marker is not itself a credential,
-    // but the rest is still judged: benign prose tail only
-    // returns verbatim; anything credential-shaped is
-    // normalised to the bracket marker for the shared pass
-    // and the spelling restored after. Never early-return
-    // the whole staged string unchecked.
-    // Bearer prose is not a credential, but only with a
-    // benign tail: credential-shaped rest is judged below.
-    if staged.to_ascii_lowercase().starts_with("bearer of ") {
-        let rest = &staged["bearer of ".len()..];
-        if !rest.contains('=')
+    // and bearer prose is not either -- but only with a
+    // benign tail: the rest is still judged, and anything
+    // credential-shaped is normalised to the bracket
+    // marker for the shared pass and the spelling restored
+    // after. Never early-return the whole staged string
+    // unchecked. One benign-tail judgement for both forms:
+    // no `=`, no digit, no foundation secret, no glued
+    // key token (`mysid hunter` in the tail), and no local
+    // contains-secret shape (slash / percent forms now
+    // included there).
+    let benign_bearer_tail = |rest: &str| {
+        !rest.contains('=')
             && !rest.chars().any(|c| c.is_ascii_digit())
             && !crabby_redact::contains_secret(rest)
             && !rest
                 .split_whitespace()
                 .any(crabby_services::unitfiles::glued_secret_key)
             && !contains_secret(rest)
-        {
-            return (staged, more);
-        }
+    };
+    if staged.to_ascii_lowercase().starts_with("bearer of ")
+        && benign_bearer_tail(&staged["bearer of ".len()..])
+    {
+        return (staged, more);
     }
     let bearer_marker = staged
         .to_ascii_lowercase()
         .starts_with("bearer <redacted> ");
     if bearer_marker {
-        // Benign prose tail only: no credential grammar in
-        // the rest, keep verbatim. Anything credential-
-        // shaped goes through the shared pass below.
-        let rest = &staged["bearer <redacted> ".len()..];
-        // Glued key + value in the tail (`mysid hunter`)
-        // is credential grammar the foundation does not
-        // know; judge tail tokens with the shared glued
-        // rule, not only the foundation verdict.
-        if !rest.contains('=')
-            && !rest.chars().any(|c| c.is_ascii_digit())
-            && !crabby_redact::contains_secret(rest)
-            && !rest
-                .split_whitespace()
-                .any(crabby_services::unitfiles::glued_secret_key)
-            && !contains_secret(rest)
-        {
+        if benign_bearer_tail(&staged["bearer <redacted> ".len()..]) {
             return (staged, more);
         }
         staged = format!("bearer [redacted]{}", &staged["bearer <redacted>".len()..]);
@@ -944,6 +941,30 @@ fn contains_secret(text: &str) -> bool {
         return true;
     }
     let lower = text.to_ascii_lowercase();
+    // Percent-encoded separators / key letters judge decoded
+    // (`mysid%3Ahunter2`, `mys%69d%2Fhunter2`): the loops
+    // below need a literal separator, and the encoded form
+    // returned false before asking them.
+    let decoded = {
+        let mut dec = String::with_capacity(lower.len());
+        let mut chars = lower.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '%' {
+                let h: String = chars.by_ref().take(2).collect();
+                if h.len() == 2 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if let Ok(n) = u8::from_str_radix(&h, 16) {
+                        dec.push(n as char);
+                        continue;
+                    }
+                }
+                dec.push('%');
+                dec.push_str(&h);
+            } else {
+                dec.push(c);
+            }
+        }
+        dec
+    };
     // Bare short-key shapes the identity early-return above
     // must not wave through and the foundation may judge as
     // identity/path (`backupcode:hunter2`, `pass:hunter2`,
@@ -971,17 +992,18 @@ fn contains_secret(text: &str) -> bool {
         "cert",
     ] {
         let mut from = 0usize;
-        while let Some(rel) = lower[from..].find(word) {
+        while let Some(rel) = decoded[from..].find(word) {
             let pos = from + rel;
             let boundary = pos == 0
-                || !lower[..pos]
+                || !decoded[..pos]
                     .chars()
                     .next_back()
                     .is_some_and(|c| c.is_ascii_alphanumeric());
-            let after = &lower[pos + word.len()..];
+            let after = &decoded[pos + word.len()..];
             if boundary
                 && after.starts_with([':', '/', '='])
                 && after[1..]
+                    .trim_start_matches('/')
                     .chars()
                     .next()
                     .is_some_and(|c| c.is_ascii_alphanumeric())
@@ -991,13 +1013,15 @@ fn contains_secret(text: &str) -> bool {
             from = pos + word.len();
         }
     }
-    // Glued compounds (`mysid:hunter2`, `mypw=hunter2`):
-    // an alphanumeric segment the shared glued rule calls a
-    // credential key, a `:`/`=` separator, and an
-    // alphanumeric value is secret-shaped even though no
-    // denylisted word sits at a word boundary.
+    // Glued compounds (`mysid:hunter2`, `mypw=hunter2`,
+    // `mysid/hunter2`): an alphanumeric segment the shared
+    // glued rule calls a credential key, a `:`/`=`/`/`
+    // separator, and an alphanumeric value is secret-shaped
+    // even though no denylisted word sits at a word
+    // boundary. The slash form was asymmetric with the
+    // pinned exact `backupcode/hunter2` above.
     {
-        let bytes = lower.as_bytes();
+        let bytes = decoded.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
             if bytes[i].is_ascii_alphanumeric() {
@@ -1005,10 +1029,14 @@ fn contains_secret(text: &str) -> bool {
                 while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
                     i += 1;
                 }
-                if crabby_services::unitfiles::glued_secret_key(&lower[start..i])
+                if crabby_services::unitfiles::glued_secret_key(&decoded[start..i])
                     && i < bytes.len()
-                    && matches!(bytes[i], b':' | b'=')
-                    && bytes.get(i + 1).is_some_and(|b| b.is_ascii_alphanumeric())
+                    && matches!(bytes[i], b':' | b'=' | b'/')
+                    && decoded[i + 1..]
+                        .trim_start_matches('/')
+                        .bytes()
+                        .next()
+                        .is_some_and(|b| b.is_ascii_alphanumeric())
                 {
                     return true;
                 }
@@ -6285,5 +6313,54 @@ mod remy_1910_main_tests {
         assert!(!out.contains("hunter"), "{marker:?} -> {out:?}");
         let benign = ["bearer <", "redacted> news"].concat();
         assert_eq!(redact_secrets(&benign), benign);
+    }
+
+    #[test]
+    fn remy_1941_slash_percent_contains_and_redact_pins() {
+        for input in [
+            "mysid/hunter2",
+            "dbpass/hunter2",
+            "appcode/hunter2",
+            "mypw/hunter2",
+            "mysid//hunter2",
+            "https://host/mysid/hunter2",
+            "mysid%3Ahunter2",
+            "mys%69d%3Ahunter2",
+            "https://host/x?mysid%3Ahunter2",
+            "mysid%2Fhunter2",
+            "mys%69d%2Fhunter2",
+            "sid%3Ahunter2",
+            "sid/hunter2",
+        ] {
+            assert!(contains_secret(input), "{input}");
+            let out = redact_secrets(input);
+            assert!(!out.contains("hunter2"), "{input:?} -> {out:?}");
+        }
+        for input in [
+            "https://host/theme/dark",
+            "theme/dark",
+            "theme%2Fdark",
+            "theme%3Adark",
+            "example.com:8080",
+            "shipping:8080",
+            "code.service",
+        ] {
+            assert!(!contains_secret(input), "{input}");
+        }
+        let out = redact_secrets("https://host/theme/dark");
+        assert!(out.contains("theme/dark"), "{out}");
+        // Bearer tail slash form is judged, benign tail kept.
+        let marker = ["bearer <", "redacted> mysid/hunter"].concat();
+        let out = redact_secrets(&marker);
+        assert!(!out.contains("hunter"), "{marker:?} -> {out:?}");
+        let benign = ["bearer <", "redacted> news"].concat();
+        assert_eq!(redact_secrets(&benign), benign);
+        // Quoted supplement stays linear on repeated unclosed
+        // values and still redacts closed spans.
+        let big = "password=\"a ".repeat(2000);
+        let out = redact_secrets(&big);
+        assert!(out.len() <= big.len() + 64, "{}", out.len());
+        let out = redact_secrets("password=\"hunter two\" token='hunter three'");
+        assert!(!out.contains("hunter"), "{out}");
     }
 }
