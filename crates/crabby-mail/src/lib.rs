@@ -3012,11 +3012,21 @@ impl JmapVacation {
         } else {
             "vacation reply off".to_string()
         }];
+        // Dates arrive from the server: truncate to the date
+        // part on a char boundary so a multibyte char
+        // straddling byte 10 cannot panic the summary.
+        let date_part: fn(&str) -> &str = |value| {
+            let mut cut = value.len().min(10);
+            while !value.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            &value[..cut]
+        };
         if let Some(from) = &self.from_date {
-            parts.push(format!("from {}", &from[..from.len().min(10)]));
+            parts.push(format!("from {}", date_part(from)));
         }
         if let Some(to) = &self.to_date {
-            parts.push(format!("until {}", &to[..to.len().min(10)]));
+            parts.push(format!("until {}", date_part(to)));
         }
         if let Some(subject) = &self.subject {
             if !subject.is_empty() {
@@ -12044,6 +12054,20 @@ mod tests {
         assert_eq!(back.accounts[0].auth_method, AuthMethod::Password);
         assert!(back.folder_sync.is_empty());
         assert!(back.pending_appends.is_empty());
+    }
+
+    #[test]
+    fn vacation_summary_multibyte_dates_never_panic() {
+        let vacation = JmapVacation {
+            enabled: true,
+            // 9 ASCII bytes + a 2-byte char straddling byte 10.
+            from_date: Some("2026-12-2éT00:00:00Z".into()),
+            to_date: Some("2027-01-05T00:00:00Z".into()),
+            ..Default::default()
+        };
+        let summary = vacation.summary();
+        assert!(summary.contains("from 2026-12-2"), "{summary}");
+        assert!(summary.contains("until 2027-01-05"), "{summary}");
     }
 
     #[test]

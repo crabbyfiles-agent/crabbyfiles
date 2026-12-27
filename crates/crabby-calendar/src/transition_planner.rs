@@ -208,12 +208,23 @@ pub fn transition_events_from_store(
     if to <= from || from.seconds_until(to) > 366 * 86_400 {
         return Vec::new();
     }
+    // Index series busy flags once instead of a per-occurrence
+    // linear scan of `store.events` (quadratic on a full
+    // store). First series wins on a duplicate id, matching
+    // the old `iter().find(...)`.
+    let mut busy_by_id: HashMap<&str, bool> = HashMap::with_capacity(store.events.len());
+    for series in &store.events {
+        busy_by_id.entry(series.id.as_str()).or_insert(series.busy);
+    }
     store
         .occurrences_between(from, to)
         .into_iter()
         .take(MAX_TRANSITION_EVENTS)
         .map(|occ| {
-            let series = store.events.iter().find(|e| e.id == occ.event_id);
+            let busy = busy_by_id
+                .get(occ.event_id.as_str())
+                .copied()
+                .unwrap_or(true);
             TransitionEvent {
                 event_id: occ.event_id,
                 calendar_id: occ.calendar_id,
@@ -222,7 +233,7 @@ pub fn transition_events_from_store(
                 start: occ.start,
                 end: occ.end,
                 all_day: occ.all_day,
-                busy: series.map(|e| e.busy).unwrap_or(true),
+                busy,
                 status: occ.status,
                 prep_minutes: None,
             }
@@ -1429,5 +1440,12 @@ mod tests {
         assert_eq!(plan.report.skipped_transparent, 1);
         assert_eq!(plan.report.legs, 0);
         assert!(transition_events_from_store(&store, dt(22, 0, 0), dt(21, 0, 0)).is_empty());
+        // Duplicate series id: the first series wins, as the
+        // old linear `find` returned it.
+        let mut dup = Event::new("a", "work", "Duplicate", dt(21, 12, 0), dt(21, 13, 0));
+        dup.busy = false;
+        store.events.push(dup);
+        let events = transition_events_from_store(&store, dt(21, 0, 0), dt(22, 0, 0));
+        assert!(events.iter().filter(|e| e.event_id == "a").all(|e| e.busy));
     }
 }
