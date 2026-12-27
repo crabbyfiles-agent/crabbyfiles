@@ -967,7 +967,11 @@ pub struct SharedStoreMigrationReport {
 
 impl SharedStoreMigrationReport {
     pub fn summary(&self) -> String {
-        let retired: u64 = self.jobs.iter().map(|j| j.retired_bytes).sum();
+        // Saturating: pub retired_bytes are unvalidated.
+        let retired: u64 = self
+            .jobs
+            .iter()
+            .fold(0u64, |acc, j| acc.saturating_add(j.retired_bytes));
         format!(
             "shared store {}: {} union chunks ({} bytes), {} copied, {} already present, {} job(s) repointed, {} per-job bytes retired, saving {} bytes when retirement completes",
             self.shared_store.display(),
@@ -1671,6 +1675,18 @@ pub fn execute_shared_store_gc(
 mod tests {
     use super::*;
     use crate::{FileEntry, SnapshotManifest};
+
+    #[test]
+    fn migration_summary_saturates_retired_bytes() {
+        let report = SharedStoreMigrationReport {
+            jobs: vec![
+                SharedStoreJobReport { retired_bytes: u64::MAX, ..Default::default() },
+                SharedStoreJobReport { retired_bytes: 1, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        assert!(report.summary().contains(&u64::MAX.to_string()));
+    }
 
     fn chunk(byte: u8, len: u32) -> ChunkRef {
         ChunkRef {

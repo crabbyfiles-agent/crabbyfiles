@@ -472,7 +472,11 @@ impl RestoreRemapPlan {
     }
 
     pub fn total_bytes(&self) -> u64 {
-        self.files.iter().map(|f| f.bytes).sum()
+        // Saturating: pub declared sizes are unvalidated and
+        // can sum past u64; clamp like SnapshotManifest.
+        self.files
+            .iter()
+            .fold(0u64, |acc, f| acc.saturating_add(f.bytes))
     }
 
     /// Exact alternate-location plan: every mapped target,
@@ -902,6 +906,22 @@ pub fn save_restore_remap(dir: &Path, book: &RestoreRemapBook) -> Result<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn total_bytes_saturates_on_extreme_file_sizes() {
+        // Pub fields unvalidated: declared sizes can sum past
+        // u64; total is display/estimate and must clamp.
+        let plan = RestoreRemapPlan {
+            name: "x".into(),
+            snapshot: "s".into(),
+            rules: vec![],
+            files: vec![
+                RestoreFile { path: "/a".into(), bytes: u64::MAX },
+                RestoreFile { path: "/b".into(), bytes: 1 },
+            ],
+        };
+        assert_eq!(plan.total_bytes(), u64::MAX);
+    }
 
     #[test]
     #[cfg(unix)]
