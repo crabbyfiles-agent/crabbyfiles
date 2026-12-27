@@ -52,12 +52,7 @@ fn sanitize_error(error: &str) -> String {
 /// caller-controlled environment.
 #[cfg(unix)]
 fn effective_uid() -> u32 {
-    extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: geteuid is a plain libc getter with no
-    // preconditions and cannot fail.
-    unsafe { geteuid() }
+    foundation::fs::effective_uid()
 }
 
 /// Root or the effective user: the only owners whose files and
