@@ -369,13 +369,14 @@ impl SyncReport {
             self.unchanged,
             format!(
                 "{}{}{}",
-                if self.tasks_uploaded
-                    + self.tasks_downloaded
-                    + self.tasks_deleted
-                    + self.journal_uploaded
-                    + self.journal_downloaded
-                    + self.journal_deleted
-                    > 0
+                // Nonzero-any, not a sum: pub counts are
+                // unvalidated and adding extremes overflows.
+                if self.tasks_uploaded != 0
+                    || self.tasks_downloaded != 0
+                    || self.tasks_deleted != 0
+                    || self.journal_uploaded != 0
+                    || self.journal_downloaded != 0
+                    || self.journal_deleted != 0
                 {
                     format!(
                         "; tasks +{}/-{}/del {}, journal +{}/-{}/del {}",
@@ -2286,6 +2287,18 @@ mod tests {
     use std::cell::RefCell;
 
     const NOW: i64 = 1_797_422_400;
+
+    #[test]
+    fn summary_tolerates_extreme_component_counts() {
+        // Pub fields are unvalidated: summary must not overflow
+        // adding component counts (debug panic / release wrap).
+        let report = SyncReport {
+            tasks_uploaded: usize::MAX,
+            tasks_downloaded: 1,
+            ..SyncReport::default()
+        };
+        assert!(report.summary().contains("tasks +"));
+    }
 
     fn store_with_event() -> CalendarStore {
         let mut store = CalendarStore::new();
