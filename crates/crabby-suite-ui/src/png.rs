@@ -16,12 +16,7 @@ pub fn crc32(data: &[u8]) -> u32 {
 
 /// Adler-32 (RFC 1950, zlib trailer): shared, see [`crc32`].
 pub fn adler32(data: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for &x in data {
-        a = (a + x as u32) % 65521;
-        b = (b + a) % 65521;
-    }
-    (b << 16) | a
+    foundation::checksum::adler32(data)
 }
 
 /// Append one PNG chunk (`len | kind | data | crc32(kind|data)`,
