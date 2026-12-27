@@ -54,6 +54,127 @@ version (currently 0.2.0, pre-release).
   decode refusals, case-fold duplicate semantics,
   findings grouping/order and merge dedup. No new
   dependencies; `deps.rs`/`version_range.rs` untouched.
+### Chief 1441 cycle 2026-12-27: Browser per-frame/per-keystroke quadratics and unbounded candidate scans
+
+- `anim_clock`: a tick no longer scans retained animations
+  and snapshots linearly per walked element (quadratic at
+  the 20k-snapshot cap). First-match path indexes are built
+  once per tick and extended as entries are pushed; the
+  previous snapshot is borrowed for the transition diff
+  instead of cloned per element; seen-animation membership
+  borrows the path slice instead of cloning it into a tuple
+  key; `adopt_web_animations` dedups by pointer set instead
+  of rescanning adopted animations per offer, every tick.
+- `dom_arena`: descendant walks read child lists in place
+  (no per-node clone, no whole-tree vector for first-match
+  lookups); `get_element_by_id` and `query_selector` stop
+  at the first match in the same order
+  `query_selector_all` produces; selector dedup is hash
+  based with first-occurrence order, so broad selectors
+  are no longer quadratic in their result size.
+- `strip`: tab-payload membership goes through a small
+  `IdSet` (in-place scan up to 16 ids, hash set past that)
+  across drag/drop/keyboard/selection/tear-off paths;
+  group settle computes the remaining-member range in one
+  prefix pass instead of rescanning the strip per member;
+  group join/leave loops use a first-index map instead of
+  a strip scan per payload tab; `begin_multi` dedup and
+  selection prune are hash based; torn-URL validation is
+  one bounded pass with a prefix test instead of
+  count + rescan + whole-URL lowercase.
+- `favicon`: candidate discovery is an iterative preorder
+  walk (hostile DOM depth no longer recurses), keeps only
+  each URL's best score, and prunes past 512 distinct URLs
+  to the best 64 -- provably invisible to the final top-8
+  -- instead of collecting and sorting unbounded icon
+  links; scheme test reads prefix bytes, no whole-URL
+  lowercase.
+- `local_search`: result extraction finds anchors/closes
+  ASCII case-insensitively in place instead of lowercasing
+  the whole page, and caches the next `</a>` so nested or
+  unclosed anchors cannot rescan the tail per anchor;
+  entity decoding skips absent-needle passes (sequential
+  order, so double-decode semantics unchanged); host
+  block/boost tests stop formatting `.{rule}` per
+  comparison; URL normalization builds one buffer; merged
+  results reuse the host computed at insert; percent
+  encoding writes hex digits directly.
+- `css_anim`: keyframe `properties()` dedups by hash set
+  (first-seen order kept); the keyframe `!important` test
+  checks tail bytes case-insensitively instead of
+  lowercasing every declaration value.
+- Semantics preserved throughout, pinned by new
+  `chief1441*` tests in each touched module. Residuals
+  noted for later cycles: transition position lookup in
+  `anim_clock` still scans (removal shifts indices),
+  `strip` select-range position lookups, and the
+  engine/js hot paths were out of this bundle's scope.
+### Chief 1341 cycle 2026-12-27: Explorer grouping/filter residuals -- sigma neighbours probed once and cached, grouped-grid hit fast paths
+
+- Residuals from the 1241 pass, all in
+  `crates/core/src/grouping.rs`, semantics preserved exactly:
+- Sigma neighbours outside the static classification table no
+  longer force an allocating whole-name `to_lowercase()`
+  reference fold per candidate. The neighbour is classified
+  once by folding a tiny probe context (`"{c}Σ1A{c}Σ"`) with
+  std's own final-sigma rule -- the reference semantics
+  themselves -- and cached in the per-listing scratch (bounded
+  at 512 distinct neighbours; past the cap it is probed
+  exactly but not cached). Repeated candidates sharing a
+  modifier letter, titlecase digraph, Hebrew/Thai mark, kana,
+  or any other unlisted neighbour now fold in the reused
+  buffer like every other sigma candidate. The allocating
+  reference fold remains only as a fallback for a neighbour
+  even the probe cannot read (in practice only `Σ`/`σ`/`ς`
+  themselves, which the static table already classifies).
+  Pinned against the whole-string reference across the
+  neighbour battery in every sigma position, cache reuse and
+  cap, and 100k candidates carrying an unlisted neighbour.
+- `grouped_grid_hit` without precomputed tops: the general
+  case stays O(groups) -- that is a lower bound, since every
+  earlier segment's remainder modulo `cols` moves the band
+  tops, so repeated hit-testing should use
+  `grouped_grid_hit_with_tops` -- but the cases with a direct
+  formula are now sublinear: single-column grids and
+  nothing-visible grids binary-search direct-formula band
+  tops, and a point past an O(1) upper bound on total height
+  (clicks below the last group) returns `None` without
+  scanning. The remaining linear scan avoids the `div_ceil`
+  division for empty/single-row groups, with its cumulative
+  arithmetic order unchanged. All paths pinned against the
+  linear scan across layouts (collapsed groups, rows before
+  the first band, bands past the visible end, zero/negative
+  band height, NaN/infinite points) and at 100k rows /
+  5k groups.
+
+### Chief 1341 cycle 2026-12-27: Mail search index -- suggest range scan, removal run drain, negated clauses as exclusions
+
+- All in `crates/crabby-mail/src/search_index.rs`, semantics
+  preserved exactly (scores bit-identical, same ordering):
+- `suggest` no longer scans the whole vocabulary per
+  keystroke or builds a doc-id hash set per matching term:
+  postings are key-ordered (`BTreeMap`), so prefix matches
+  are one contiguous range, and a term's distinct-doc count
+  is its number of contiguous same-doc posting runs.
+- `remove_message` drains the doc's one contiguous posting
+  run per term instead of `retain`-scanning (and
+  string-comparing) the entire posting list of every
+  contributed term, tail included.
+- Negated clauses no longer materialize a candidate map of
+  the whole complement (every indexed doc cloned, each with
+  an empty field set) to intersect with the positives:
+  positives intersect first (smaller side iterated) and
+  negated clauses contribute a borrowed exclusion id set.
+  Only-negated groups still yield the zero-score complement,
+  built in one pass. Term-clause scoring also accumulates
+  under borrowed ids, cloning each doc id once instead of
+  once per posting.
+- Pinning tests: suggest range boundaries and distinct-doc
+  counting across fields/replacements/removals, removal of
+  first/middle/last runs with survivors' hits unchanged,
+  negated term/field/filter/phrase equivalence in either
+  clause position plus only-negated and OR-group cases,
+  and exact capped sets over a 20,000-doc corpus.
 
 ### Chief 1341 cycle 2026-12-27: Search residuals -- packed PreparedField, clipboard titles folded once per snapshot, federation invalid verdicts decided once
 
