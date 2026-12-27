@@ -369,6 +369,53 @@ fn placeholder_at(norm: &[Norm], i: usize) -> Option<usize> {
         .max()
 }
 
+/// Delimiters a planted marker may hide behind before its
+/// tail: structured joins, wrappers, quotes, symbol joins
+/// (`[redacted]~SECRET`, `[redacted]$SECRET`) and newlines
+/// (`[redacted]\nSECRET`). One shared set for every marker
+/// walk (bare, unquoted-value and quoted-value) so the
+/// walks cannot drift apart — each drift was a laundering
+/// leak. Benign prose behind these delimiters still
+/// survives: the tail must be credential-shaped (or, in
+/// credential position on the same line, secret-ish).
+fn is_marker_tail_delimiter(ch: char) -> bool {
+    matches!(
+        ch,
+        '/' | ':'
+            | '='
+            | ','
+            | ';'
+            | '|'
+            | '#'
+            | '+'
+            | '&'
+            | '?'
+            | '\\'
+            | '.'
+            | '-'
+            | '_'
+            | '('
+            | '['
+            | '{'
+            | '<'
+            | ')'
+            | ']'
+            | '}'
+            | '>'
+            | '"'
+            | '\''
+            | '`'
+            | '~'
+            | '@'
+            | '%'
+            | '!'
+            | '*'
+            | '$'
+            | '^'
+            | '\n'
+    )
+}
+
 /// Does a credential-shaped tail follow a placeholder at
 /// `after` — glued, structured (`[redacted]/tail`,
 /// `token=[redacted],tail`) or spaced (`[redacted] tail`)?
@@ -399,35 +446,7 @@ fn marker_tail_is_secret(norm: &[Norm], after: usize) -> bool {
     // `token=[redacted]-SECRET`, `[redacted](SECRET)`.
     loop {
         let mut advanced = false;
-        while pos < norm.len()
-            && matches!(
-                norm[pos].ch,
-                '/' | ':'
-                    | '='
-                    | ','
-                    | ';'
-                    | '|'
-                    | '#'
-                    | '+'
-                    | '&'
-                    | '?'
-                    | '\\'
-                    | '.'
-                    | '-'
-                    | '_'
-                    | '('
-                    | '['
-                    | '{'
-                    | '<'
-                    | ')'
-                    | ']'
-                    | '}'
-                    | '>'
-                    | '"'
-                    | '\''
-                    | '`'
-            )
-        {
+        while pos < norm.len() && is_marker_tail_delimiter(norm[pos].ch) {
             pos += 1;
             advanced = true;
         }
@@ -481,35 +500,7 @@ fn marker_tail_end(norm: &[Norm], after: usize) -> usize {
     let mut pos = after;
     loop {
         let mut advanced = false;
-        while pos < norm.len()
-            && matches!(
-                norm[pos].ch,
-                '/' | ':'
-                    | '='
-                    | ','
-                    | ';'
-                    | '|'
-                    | '#'
-                    | '+'
-                    | '&'
-                    | '?'
-                    | '\\'
-                    | ')'
-                    | ']'
-                    | '}'
-                    | '>'
-                    | '('
-                    | '['
-                    | '{'
-                    | '<'
-                    | '.'
-                    | '-'
-                    | '_'
-                    | '"'
-                    | '\''
-                    | '`'
-            )
-        {
+        while pos < norm.len() && is_marker_tail_delimiter(norm[pos].ch) {
             pos += 1;
             advanced = true;
         }
@@ -1182,7 +1173,15 @@ fn match_secret(text: &str, norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize
 /// bounded host scan. Returns a span starting at the local
 /// part, which may precede the current scan index.
 fn match_email_at(norm: &[Norm], at: usize) -> Option<(usize, usize, usize)> {
+    // A decoded separator glued to the real `@`
+    // (`alice%40@example.com` normalises to
+    // `alice@@example.com`) is part of the address, not a
+    // boundary that strands the local part: skip the `@`
+    // run before judging the local part.
     let mut start = at;
+    while start > 0 && norm[start - 1].ch == '@' {
+        start -= 1;
+    }
     while start > 0
         && at - start < 1024
         && (norm[start - 1].ch.is_alphanumeric()
@@ -1194,7 +1193,11 @@ fn match_email_at(norm: &[Norm], at: usize) -> Option<(usize, usize, usize)> {
     // still an address: fail closed on the bounded span
     // rather than bailing on its (unseen) first character.
     let over_bound = at - start >= 1024 && start > 0 && norm[start - 1].ch.is_alphanumeric();
-    if start == at || norm[at - 1].ch == '.' || (norm[start].ch == '.' && !over_bound) {
+    if start == at
+        || norm[at - 1].ch == '.'
+        || (norm[start].ch == '.' && !over_bound)
+        || !norm[start..at].iter().any(|n| n.ch.is_alphanumeric())
+    {
         return None;
     }
     let mut end = at + 1;
@@ -2363,33 +2366,7 @@ fn parse_key_value(
         let mut marker_flood = false;
         loop {
             let mut advanced = false;
-            while next < norm.len()
-                && matches!(
-                    norm[next].ch,
-                    ',' | ';'
-                        | '|'
-                        | '/'
-                        | ':'
-                        | '='
-                        | '#'
-                        | '+'
-                        | '&'
-                        | '.'
-                        | '-'
-                        | '_'
-                        | '('
-                        | '['
-                        | '{'
-                        | '<'
-                        | ')'
-                        | ']'
-                        | '}'
-                        | '>'
-                        | '"'
-                        | '\''
-                        | '`'
-                )
-            {
+            while next < norm.len() && is_marker_tail_delimiter(norm[next].ch) {
                 next += 1;
                 advanced = true;
             }
@@ -2419,6 +2396,12 @@ fn parse_key_value(
                 break;
             }
         }
+        // A tail on a later line is consumed only when it is
+        // itself credential-shaped/secret-ish: the class-kind
+        // letters-only rule is same-line credential position,
+        // so `password=[redacted]\nWeekly` keeps the next
+        // line's prose while `...\nhunter2secret` consumes.
+        let crossed_newline = norm[after..next].iter().any(|n| n.ch == '\n');
         let structured_tail = next > after
             && next < norm.len()
             && norm[next].ch.is_alphanumeric()
@@ -2431,10 +2414,11 @@ fn parse_key_value(
                 && peek_word(norm, next)
                     .map(|(_, _, word)| !is_stopword(&word) && !is_stopword_digit_word(&word))
                     .unwrap_or(true)
-                && (matches!(
-                    class.kind,
-                    KeyKind::Header | KeyKind::Digest | KeyKind::Password
-                ) || secret_ish_value(norm, next, class.kind)
+                && ((!crossed_newline
+                    && (matches!(
+                        class.kind,
+                        KeyKind::Header | KeyKind::Digest | KeyKind::Password
+                    ) || secret_ish_value(norm, next, class.kind)))
                     || credential_shaped_token(norm, next)));
         if !consume {
             return Some((pos, after, after));
@@ -2557,33 +2541,7 @@ fn parse_key_value(
             let mut marker_flood = false;
             loop {
                 let mut advanced = false;
-                while after < norm.len()
-                    && matches!(
-                        norm[after].ch,
-                        ',' | ';'
-                            | '|'
-                            | '/'
-                            | ':'
-                            | '='
-                            | '#'
-                            | '+'
-                            | '&'
-                            | '.'
-                            | '-'
-                            | '_'
-                            | '('
-                            | '['
-                            | '{'
-                            | '<'
-                            | ')'
-                            | ']'
-                            | '}'
-                            | '>'
-                            | '"'
-                            | '\''
-                            | '`'
-                    )
-                {
+                while after < norm.len() && is_marker_tail_delimiter(norm[after].ch) {
                     after += 1;
                     advanced = true;
                 }
@@ -2606,6 +2564,10 @@ fn parse_key_value(
                     break;
                 }
             }
+            // Same-line parity only for the class-kind
+            // letters-only rule (see the unquoted branch):
+            // a later line's prose is not a tail.
+            let crossed_newline = norm[next..after].iter().any(|n| n.ch == '\n');
             // Parity with the unquoted placeholder branch:
             // a letters-only secret-ish tail behind a quoted
             // marker (`token="***" hunterletters`) consumes
@@ -2617,10 +2579,11 @@ fn parse_key_value(
                     && peek_word(norm, after)
                         .map(|(_, _, word)| !is_stopword(&word) && !is_stopword_digit_word(&word))
                         .unwrap_or(false)
-                    && (matches!(
-                        class.kind,
-                        KeyKind::Header | KeyKind::Digest | KeyKind::Password
-                    ) || secret_ish_value(norm, after, class.kind)
+                    && ((!crossed_newline
+                        && (matches!(
+                            class.kind,
+                            KeyKind::Header | KeyKind::Digest | KeyKind::Password
+                        ) || secret_ish_value(norm, after, class.kind)))
                         || credential_shaped_token(norm, after)))
             {
                 let mut tail = after;
@@ -3033,7 +2996,33 @@ fn match_token_shape(text: &str, norm: &[Norm], i: usize) -> Option<(usize, usiz
         {
             real_end -= 1;
         }
-        return Some((i, real_end.max(core_end), real_end.max(core_end)));
+        // An email judged from a short final local segment
+        // (`<300 letters>+tag@example.com` token-matches at
+        // `tag`, before the `@` lookback ever runs) must
+        // still consume the whole local part: extend back
+        // over glued local-part characters, bounded like
+        // the `@` lookback.
+        let mut start = i;
+        if core.contains('@') {
+            while start > 0
+                && i - start < 1024
+                && (norm[start - 1].ch.is_alphanumeric()
+                    || matches!(norm[start - 1].ch, '.' | '_' | '%' | '+' | '-'))
+            {
+                start -= 1;
+            }
+            // Only extend across a separator into a real
+            // local prefix; a plain word boundary keeps the
+            // judged span.
+            if start == i
+                || !norm[start..i]
+                    .iter()
+                    .any(|n| matches!(n.ch, '.' | '_' | '%' | '+' | '-'))
+            {
+                start = i;
+            }
+        }
+        return Some((start, real_end.max(core_end), real_end.max(core_end)));
     }
     None
 }
@@ -4299,6 +4288,63 @@ mod tests {
         assert!(start.elapsed() < std::time::Duration::from_secs(10));
         assert!(!is_clean_label(&"a".repeat(1_000_000)));
         assert!(is_clean_label("ordinary label"));
+    }
+
+    /// Round 4 (chief probe of the round-3 surface): symbol
+    /// joins and newlines behind a planted marker were not
+    /// in the delimiter sets, so `[redacted]~SECRET` and
+    /// `[redacted]\nSECRET` leaked; a decoded `@` glued to
+    /// the real one (`alice%40@example.com`) and a long
+    /// local part judged from its short final segment
+    /// (`<300 letters>+tag@example.com`) stranded the
+    /// account name. Benign prose behind the same joins
+    /// and on the next line survives.
+    #[test]
+    fn marker_symbol_newline_and_email_local_round4() {
+        let m = "[redacted]";
+        let mut cases: Vec<String> = ["~", "@", "%", "!", "*", "$", "^"]
+            .iter()
+            .map(|d| format!("{m}{d}{SECRET}"))
+            .collect();
+        cases.extend([
+            format!("token={m}~{SECRET}"),
+            format!("token=\"{m}\"${SECRET}"),
+            format!("{m}\n{SECRET}"),
+            format!("{m}\r\n{SECRET}"),
+            format!("{m}  \n  {SECRET}"),
+            format!("token={m}\n{SECRET}"),
+            format!("token=\"{m}\"\n{SECRET}"),
+            format!("password=\"{m}\"\n{SECRET}"),
+            "alice%40@example.com".to_string(),
+            "alice&#64;@example.com".to_string(),
+            "alice@@example.com".to_string(),
+            format!("{}+tag@example.com", "a".repeat(300)),
+            format!("{}-tag@example.com", "a".repeat(300)),
+            format!("{}_tag@example.com", "a".repeat(300)),
+        ]);
+        for case in &cases {
+            let out = redact(case);
+            assert!(!out.contains(SECRET), "leaked: {case:?} -> {out:?}");
+            assert!(
+                !out.contains("example.com") && !out.contains(&"a".repeat(100)),
+                "email local leaked: {case:?} -> {out:?}"
+            );
+            assert!(contains_secret(case), "contains_secret missed: {case:?}");
+        }
+        for case in [
+            "[redacted]\nWeekly report",
+            "[redacted]\nentry123456",
+            "[redacted]! Great job",
+            "[redacted]$100 total",
+            "[redacted]@home today",
+            "[redacted]% done",
+            "[redacted]*note* here",
+            "password=[redacted]\nWeekly",
+            "password=\"[redacted]\"\nWeekly",
+        ] {
+            assert_eq!(redact(case), case, "over-redacted: {case:?}");
+            assert!(!contains_secret(case), "false positive: {case:?}");
+        }
     }
 
     #[test]
