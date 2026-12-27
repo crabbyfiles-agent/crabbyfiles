@@ -15,7 +15,7 @@
 
 use crate::markdown::{parse_markdown, Block};
 use crate::model::{Attachment, Id, Store};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// Lowercase hex SHA-256 of `bytes` (foundation's audited
 /// implementation; no new dependency).
@@ -212,13 +212,20 @@ pub fn embed_markdown(att: &Attachment) -> String {
 /// images and links whose target looks like an attachment path).
 pub fn referenced_paths(body: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    // Membership via a set, not a scan of `out`: a hostile or
+    // imported body (well under the 16 MiB cap) can carry tens
+    // of thousands of distinct embeds, and scanning every
+    // collected path per new one made this — and `audit`, which
+    // calls it per note on the Library panel — quadratic.
+    // `out` keeps first-occurrence order.
+    let mut seen: HashSet<String> = HashSet::new();
     let mut push = |src: &str| {
         let src = src.trim();
         if (src.starts_with("attachments/") || !src.contains("://"))
             && !src.starts_with("note:")
             && !src.starts_with('#')
             && !src.is_empty()
-            && !out.iter().any(|p| p == src)
+            && seen.insert(src.to_string())
         {
             out.push(src.to_string());
         }
@@ -295,6 +302,15 @@ pub fn audit(store: &Store) -> AttachmentReport {
     let mut by_hash: BTreeMap<String, Vec<(Id, u64)>> = BTreeMap::new();
     for note in &store.notes {
         let referenced = referenced_paths(&note.body);
+        // Set lookups both ways: scanning `referenced` per
+        // attachment (and attachments per reference) is
+        // O(refs x attachments) on a hostile body.
+        let referenced_set: HashSet<&str> = referenced.iter().map(String::as_str).collect();
+        let attachment_paths: HashSet<&str> = note
+            .attachments
+            .iter()
+            .map(|a| a.relative_path.as_str())
+            .collect();
         for att in &note.attachments {
             report.total_attachments += 1;
             report.total_bytes += att.size_bytes;
@@ -305,12 +321,12 @@ pub fn audit(store: &Store) -> AttachmentReport {
                     .push((att.id, att.size_bytes)),
                 None => report.unverifiable.push(att.id),
             }
-            if !referenced.iter().any(|p| p == &att.relative_path) {
+            if !referenced_set.contains(att.relative_path.as_str()) {
                 report.orphans.push(att.id);
             }
         }
         for path in referenced {
-            if !note.attachments.iter().any(|a| a.relative_path == path) {
+            if !attachment_paths.contains(path.as_str()) {
                 report.missing_references.push((note.id, path));
             }
         }
@@ -482,6 +498,34 @@ mod tests {
         assert_eq!(
             embed_markdown(&chart),
             "![chart.png](attachments/chart.png)"
+        );
+    }
+
+    #[test]
+    fn referenced_paths_many_distinct_refs_stays_linear() {
+        // A hostile/imported body well under the 16 MiB body cap
+        // can carry tens of thousands of distinct attachment
+        // embeds. Deduping each new path by scanning every path
+        // already collected made this quadratic (and `audit`,
+        // which calls this per note, runs on the Library panel),
+        // so a ~2.5 MB body hung the audit. First-occurrence
+        // order and dedup must be preserved.
+        const N: usize = 80_000;
+        let mut body = String::new();
+        for i in 0..N {
+            body.push_str(&format!("![x](attachments/a{i}.png)\n\n"));
+        }
+        // Duplicates of the first/last refs add nothing.
+        body.push_str("![x](attachments/a0.png)\n\n![x](attachments/a79999.png)\n");
+        let paths = referenced_paths(&body);
+        assert_eq!(paths.len(), N);
+        assert_eq!(
+            paths.first().map(String::as_str),
+            Some("attachments/a0.png")
+        );
+        assert_eq!(
+            paths.last().map(String::as_str),
+            Some("attachments/a79999.png")
         );
     }
 }
