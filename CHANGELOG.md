@@ -6,6 +6,18 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1111 cycle 2026-12-27: Store bundle quote owned-list linearithmic
+
+- `Bundle::quote` no longer rescans the whole caller-sized
+  `owned` list (agent/CLI csv, previously uncapped) for
+  every entry to detect duplicates, nor linearly probes it
+  per bundle item: one borrowed-key map makes the quote
+  O(n log n) with no clones. Semantics are unchanged,
+  including exact/case-sensitive duplicate matching and
+  error precedence (earliest invalid-or-duplicated index
+  decides, validation winning a tie), pinned by precedence
+  tests and a 50,000-entry owned-list test.
+
 ### Chief 1041 cycle 2026-12-27: Search entry labels fold once
 
 - Residual from the fold-once exclusion work: every
