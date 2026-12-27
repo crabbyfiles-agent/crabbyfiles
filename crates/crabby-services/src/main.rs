@@ -819,9 +819,12 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
             };
             let eq = cursor + rel;
             let after = eq + 1;
+            // `ends_with`, not a fixed-offset slice: multibyte
+            // text before `=` (e.g. "ééééa=") made
+            // `&lower[eq - key.len()..eq]` panic off-boundary.
             let is_key = ["password", "passphrase", "token", "secret"]
                 .iter()
-                .any(|key| eq >= key.len() && &lower[eq - key.len()..eq] == *key);
+                .any(|key| lower[..eq].ends_with(key));
             if !is_key {
                 out.push_str(&staged[cursor..after]);
                 cursor = after;
@@ -6313,6 +6316,17 @@ mod remy_1910_main_tests {
         assert!(!out.contains("hunter"), "{marker:?} -> {out:?}");
         let benign = ["bearer <", "redacted> news"].concat();
         assert_eq!(redact_secrets(&benign), benign);
+    }
+
+    #[test]
+    fn redact_secrets_multibyte_before_equals_does_not_panic() {
+        // Remy post-merge review of #1952: fixed-offset slice
+        // before `=` panicked off char boundary on multibyte
+        // prefixes. Must survive and still redact real keys.
+        // No panic; exact output is another stage's fail-closed
+        // call, so only pin survival + prefix.
+        assert!(redact_secrets("ééééa=").starts_with("ééééa="));
+        assert_eq!(redact_secrets("éé password=\"hunter2\""), "éé password=[redacted]");
     }
 
     #[test]
