@@ -127,10 +127,7 @@ fn inum(t: &str, w: &str) -> Result<i64, String> {
         .map_err(|_| format!("{w} wants a whole number, got {t:?}"))
 }
 fn esc(t: &str) -> String {
-    t.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(t)
 }
 fn unesc(t: &str) -> Result<String, String> {
     // Only the escapes `esc` emits, in canonical uppercase:
