@@ -1038,20 +1038,44 @@ pub fn list_zip(data: &[u8]) -> Result<Vec<ZipEntry>> {
     // ZIP64: saturated classic fields are resolved through the
     // locator + ZIP64 end-of-central-directory record that sit
     // immediately before the classic EOCD.
+    let mut zip64_record_offset: Option<u64> = None;
     if total == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
         if eocd < 20 || &data[eocd - 20..eocd - 16] != b"PK\x06\x07" {
             return Err(ArchiveError::Invalid("zip64 locator not found"));
         }
         let locator = eocd - 20;
+        // Classic disk fields may themselves be saturated
+        // (0xFFFF) when the real values live in the ZIP64
+        // record; any other non-zero value is multi-disk.
+        if (disk != 0 && disk != 0xFFFF) || (cd_disk != 0 && cd_disk != 0xFFFF) {
+            return Err(ArchiveError::Unsupported("multi-disk zip"));
+        }
         if u32le(data, locator + 4)? != 0 || u32le(data, locator + 16)? != 1 {
             return Err(ArchiveError::Unsupported("multi-disk zip"));
         }
-        let record = usize::try_from(u64le(data, locator + 8)?)
+        let record_offset = u64le(data, locator + 8)?;
+        let record = usize::try_from(record_offset)
             .map_err(|_| ArchiveError::Invalid("zip64 record offset"))?;
-        if data.get(record..record + 4) != Some(b"PK\x06\x06") {
+        if data.get(record..record.saturating_add(4)) != Some(b"PK\x06\x06") {
             return Err(ArchiveError::Invalid("zip64 record not found"));
         }
+        // The record's size field counts the bytes after its
+        // first 12; the fixed part needs 44 more, and the whole
+        // record must end at or before the locator, so fields
+        // are never read out of the locator/EOCD bytes.
+        let record_size = u64le(data, record + 4)?;
+        let record_end = 12u64
+            .checked_add(record_size)
+            .and_then(|span| record_offset.checked_add(span));
+        if record_size < 44 || record_end.is_none_or(|end| end > locator as u64) {
+            return Err(ArchiveError::Invalid("zip64 record truncated"));
+        }
         if u32le(data, record + 16)? != 0 || u32le(data, record + 20)? != 0 {
+            return Err(ArchiveError::Unsupported("multi-disk zip"));
+        }
+        // Entries on this disk vs total: unequal counts mean
+        // the central directory continues on another disk.
+        if u64le(data, record + 24)? != u64le(data, record + 32)? {
             return Err(ArchiveError::Unsupported("multi-disk zip"));
         }
         if total == 0xFFFF {
@@ -1063,19 +1087,38 @@ pub fn list_zip(data: &[u8]) -> Result<Vec<ZipEntry>> {
         if cd_offset == 0xFFFF_FFFF {
             cd_offset = u64le(data, record + 48)?;
         }
+        zip64_record_offset = Some(record_offset);
     } else if disk != 0 || cd_disk != 0 {
         return Err(ArchiveError::Unsupported("multi-disk zip"));
+    }
+    // The central directory must end before the ZIP64 record
+    // (or the classic EOCD); a gap is allowed (digital
+    // signature / extensible data sectors live there).
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .ok_or(ArchiveError::Invalid("central directory past end"))?;
+    if cd_end > zip64_record_offset.unwrap_or(eocd as u64) {
+        return Err(ArchiveError::Invalid("central directory past end"));
+    }
+    // Every central entry occupies at least its 46-byte fixed
+    // part inside the declared directory, so a count beyond
+    // that is hostile; refusing it here also bounds the
+    // allocation below by the input size instead of trusting
+    // a declared count.
+    if total > cd_size / 46 {
+        return Err(ArchiveError::Invalid("entry count"));
     }
     let total = usize::try_from(total).map_err(|_| ArchiveError::Invalid("entry count"))?;
     let cd_offset =
         usize::try_from(cd_offset).map_err(|_| ArchiveError::Invalid("directory offset"))?;
-    if cd_offset.checked_add(usize::try_from(cd_size).unwrap_or(usize::MAX)) > Some(data.len()) {
-        return Err(ArchiveError::Invalid("central directory past end"));
-    }
+    let cd_end =
+        usize::try_from(cd_end).map_err(|_| ArchiveError::Invalid("central directory past end"))?;
     let mut entries = Vec::with_capacity(total);
     let mut pos = cd_offset;
     for _ in 0..total {
-        if data.get(pos..pos + 4) != Some(b"PK\x01\x02") {
+        if pos.checked_add(46).is_none_or(|end| end > cd_end)
+            || data.get(pos..pos + 4) != Some(b"PK\x01\x02")
+        {
             return Err(ArchiveError::Invalid("bad central directory signature"));
         }
         let flags = u16le(data, pos + 8)?;
@@ -1135,7 +1178,11 @@ pub fn list_zip(data: &[u8]) -> Result<Vec<ZipEntry>> {
             external_attrs,
             modified_unix,
         });
-        pos += 46 + name_len + extra_len + comment_len;
+        let entry_end = pos + 46 + name_len + extra_len + comment_len;
+        if entry_end > cd_end {
+            return Err(ArchiveError::Invalid("truncated central directory entry"));
+        }
+        pos = entry_end;
     }
     Ok(entries)
 }
@@ -1190,14 +1237,28 @@ pub fn read_zip_entry(data: &[u8], entry: &ZipEntry) -> Result<Vec<u8>> {
     // past it in memory.
     ExtractionBudget::default()
         .check_single(entry.uncompressed_size, Some(entry.compressed_size))?;
-    let pos = entry.local_header_offset as usize;
-    if data.get(pos..pos + 4) != Some(b"PK\x03\x04") {
+    // Declared offsets/sizes are u64 and may be hostile
+    // (ZIP64 extras can carry values near u64::MAX): every
+    // conversion and addition is checked so a crafted entry
+    // is refused by name instead of overflowing.
+    let pos = usize::try_from(entry.local_header_offset)
+        .map_err(|_| ArchiveError::Invalid("local header offset"))?;
+    let sig_end = pos
+        .checked_add(4)
+        .ok_or(ArchiveError::Invalid("local header offset"))?;
+    if data.get(pos..sig_end) != Some(b"PK\x03\x04") {
         return Err(ArchiveError::Invalid("bad local header signature"));
     }
     let name_len = u16le(data, pos + 26)? as usize;
     let extra_len = u16le(data, pos + 28)? as usize;
-    let start = pos + 30 + name_len + extra_len;
-    let end = start + entry.compressed_size as usize;
+    let start = pos
+        .checked_add(30 + name_len + extra_len)
+        .ok_or(ArchiveError::Invalid("truncated entry data"))?;
+    let compressed = usize::try_from(entry.compressed_size)
+        .map_err(|_| ArchiveError::Invalid("truncated entry data"))?;
+    let end = start
+        .checked_add(compressed)
+        .ok_or(ArchiveError::Invalid("truncated entry data"))?;
     let payload = data
         .get(start..end)
         .ok_or(ArchiveError::Invalid("truncated entry data"))?;
@@ -5091,5 +5152,578 @@ mod chief1911_tests {
         assert!(err.to_string().contains("nope.bin"), "{err}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod chief2011_tests {
+    use super::*;
+
+    const SAT32: u64 = 0xFFFF_FFFF;
+
+    fn chief2011_get16(d: &[u8], o: usize) -> u16 {
+        u16::from_le_bytes(d[o..o + 2].try_into().unwrap())
+    }
+    fn chief2011_get32(d: &[u8], o: usize) -> u32 {
+        u32::from_le_bytes(d[o..o + 4].try_into().unwrap())
+    }
+    fn chief2011_get64(d: &[u8], o: usize) -> u64 {
+        u64::from_le_bytes(d[o..o + 8].try_into().unwrap())
+    }
+    fn chief2011_put16(d: &mut [u8], o: usize, v: u16) {
+        d[o..o + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    fn chief2011_put32(d: &mut [u8], o: usize, v: u32) {
+        d[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn chief2011_put64(d: &mut [u8], o: usize, v: u64) {
+        d[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    fn chief2011_find(d: &[u8], sig: &[u8; 4]) -> usize {
+        d.windows(4).position(|w| w == sig).unwrap()
+    }
+    fn chief2011_rfind(d: &[u8], sig: &[u8; 4]) -> usize {
+        d.windows(4).rposition(|w| w == sig).unwrap()
+    }
+
+    /// One deflated entry in a forced-ZIP64 archive: every
+    /// classic field is saturated and the wide values live in
+    /// the central ZIP64 extra (uncompressed, compressed,
+    /// offset) and the ZIP64 EOCD record, so tests can mutate
+    /// exactly one wide field at a time without materializing
+    /// a >4 GiB payload.
+    fn chief2011_forced_zip64() -> Vec<u8> {
+        let mut w = ZipWriter::new();
+        w.set_force_zip64(true);
+        w.add_file("a.txt", b"zip64 boundary ".repeat(30).as_slice(), true);
+        w.finish()
+    }
+
+    /// (central, extra_body, record, locator, eocd) offsets in
+    /// the forced fixture, with the exact layout asserted.
+    fn chief2011_layout(zip: &[u8]) -> (usize, usize, usize, usize, usize) {
+        let central = chief2011_find(zip, b"PK\x01\x02");
+        let record = chief2011_find(zip, b"PK\x06\x06");
+        let locator = chief2011_find(zip, b"PK\x06\x07");
+        let eocd = chief2011_rfind(zip, b"PK\x05\x06");
+        // Local header: 30 + name 5 + ZIP64 extra 20, then the
+        // deflated payload, then central (46 + 5 + extra 28),
+        // record 56, locator 20, EOCD 22, nothing else.
+        let entries = list_zip(zip).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].method, 8);
+        assert_eq!(entries[0].local_header_offset, 0);
+        assert_eq!(entries[0].uncompressed_size, 450);
+        let payload_start = 30 + 5 + 20;
+        assert_eq!(
+            central as u64,
+            payload_start + entries[0].compressed_size,
+            "central directory starts exactly after the payload"
+        );
+        assert_eq!(record, central + 46 + 5 + 28);
+        assert_eq!(locator, record + 56);
+        assert_eq!(eocd, locator + 20);
+        assert_eq!(zip.len(), eocd + 22);
+        // Local ZIP64 extra carries both sizes even though
+        // neither saturates (forced), in uncompressed-then-
+        // compressed order.
+        assert_eq!(chief2011_get16(zip, 30 + 5), 0x0001);
+        assert_eq!(chief2011_get16(zip, 30 + 5 + 2), 16);
+        assert_eq!(chief2011_get64(zip, 30 + 5 + 4), 450);
+        assert_eq!(
+            chief2011_get64(zip, 30 + 5 + 12),
+            entries[0].compressed_size
+        );
+        // Central extra: id, size 24, then the three values.
+        let extra = central + 46 + 5;
+        assert_eq!(chief2011_get16(zip, extra), 0x0001);
+        assert_eq!(chief2011_get16(zip, extra + 2), 24);
+        (central, extra + 4, record, locator, eocd)
+    }
+
+    #[test]
+    fn chief2011_zip64_reader_hostile_eocd_fields_refused_by_name() {
+        let zip = chief2011_forced_zip64();
+        let (_central, _extra, record, locator, eocd) = chief2011_layout(&zip);
+        // Sanity: the unmutated fixture reads back exactly.
+        assert_eq!(
+            read_zip_entry(&zip, &list_zip(&zip).unwrap()[0]).unwrap(),
+            b"zip64 boundary ".repeat(30)
+        );
+
+        let cases: Vec<(&str, Box<dyn Fn(&mut Vec<u8>)>)> = vec![
+            // A declared count far beyond what the declared
+            // central directory could hold must be refused,
+            // not fed to an allocation.
+            (
+                "entry count",
+                Box::new(move |z: &mut Vec<u8>| {
+                    chief2011_put64(z, record + 24, 1 << 40);
+                    chief2011_put64(z, record + 32, 1 << 40);
+                }),
+            ),
+            (
+                "entry count",
+                Box::new(move |z: &mut Vec<u8>| {
+                    chief2011_put64(z, record + 24, u64::MAX);
+                    chief2011_put64(z, record + 32, u64::MAX);
+                }),
+            ),
+            // Entries-on-this-disk disagreeing with the total
+            // means another disk holds part of the directory.
+            (
+                "multi-disk",
+                Box::new(move |z: &mut Vec<u8>| {
+                    chief2011_put64(z, record + 24, 2);
+                }),
+            ),
+            (
+                "central directory past end",
+                Box::new(move |z: &mut Vec<u8>| {
+                    chief2011_put64(z, record + 40, u64::MAX);
+                }),
+            ),
+            (
+                "central directory past end",
+                Box::new(move |z: &mut Vec<u8>| {
+                    chief2011_put64(z, record + 48, u64::MAX - 10);
+                }),
+            ),
+            // Directory size shrunk below one central entry:
+            // the count no longer fits inside it.
+            (
+                "entry count",
+                Box::new(move |z: &mut Vec<u8>| {
+                    chief2011_put64(z, record + 40, 45);
+                }),
+            ),
+            // Locator pointing at/past the end, or at itself.
+            (
+                "zip64 record",
+                Box::new(move |z: &mut Vec<u8>| {
+                    chief2011_put64(z, locator + 8, u64::MAX);
+                }),
+            ),
+            (
+                "zip64 record",
+                Box::new(move |z: &mut Vec<u8>| {
+                    let at = (z.len() - 10) as u64;
+                    chief2011_put64(z, locator + 8, at);
+                }),
+            ),
+            (
+                "zip64 record",
+                Box::new(move |z: &mut Vec<u8>| {
+                    chief2011_put64(z, locator + 8, locator as u64);
+                }),
+            ),
+            // Record size field below the fixed part, or so
+            // large the record would swallow the locator/EOCD
+            // (fields must not be read out of those bytes).
+            (
+                "zip64 record truncated",
+                Box::new(move |z: &mut Vec<u8>| {
+                    chief2011_put64(z, record + 4, 43);
+                }),
+            ),
+            (
+                "zip64 record truncated",
+                Box::new(move |z: &mut Vec<u8>| {
+                    chief2011_put64(z, record + 4, u64::MAX);
+                }),
+            ),
+            (
+                "zip64 record truncated",
+                Box::new(move |z: &mut Vec<u8>| {
+                    chief2011_put64(z, record + 4, 45);
+                }),
+            ),
+            // Non-zero, non-saturated classic disk numbers are
+            // multi-disk even on the ZIP64 path.
+            (
+                "multi-disk",
+                Box::new(move |z: &mut Vec<u8>| {
+                    chief2011_put16(z, eocd + 4, 1);
+                }),
+            ),
+            (
+                "multi-disk",
+                Box::new(move |z: &mut Vec<u8>| {
+                    chief2011_put16(z, eocd + 6, 1);
+                }),
+            ),
+            // ZIP64 record disk fields non-zero.
+            (
+                "multi-disk",
+                Box::new(move |z: &mut Vec<u8>| {
+                    chief2011_put32(z, record + 16, 1);
+                }),
+            ),
+        ];
+        for (want, mutate) in cases {
+            let mut bad = zip.clone();
+            mutate(&mut bad);
+            let err = list_zip(&bad).unwrap_err();
+            assert!(
+                err.to_string().contains(want),
+                "want refusal naming {want:?}, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn chief2011_zip64_reader_hostile_entry_sizes_refused_by_name() {
+        let zip = chief2011_forced_zip64();
+        let (_central, extra, _record, _locator, _eocd) = chief2011_layout(&zip);
+        // extra body: uncompressed, compressed, local offset.
+
+        // Uncompressed crossing far past the extraction budget:
+        // listing reports the exact declared size, reading
+        // refuses by the named limit before inflating.
+        let mut bad = zip.clone();
+        chief2011_put64(&mut bad, extra, u64::MAX);
+        let entries = list_zip(&bad).unwrap();
+        assert_eq!(entries[0].uncompressed_size, u64::MAX);
+        let err = read_zip_entry(&bad, &entries[0]).unwrap_err();
+        assert!(err.to_string().contains("entry size"), "{err}");
+
+        // Deflated entry claiming exactly the saturation
+        // sentinel as its uncompressed size with a tiny real
+        // payload: ratio refusal, named.
+        let mut bad = zip.clone();
+        chief2011_put64(&mut bad, extra, SAT32);
+        let entries = list_zip(&bad).unwrap();
+        assert_eq!(entries[0].uncompressed_size, SAT32);
+        let err = read_zip_entry(&bad, &entries[0]).unwrap_err();
+        assert!(err.to_string().contains("compression ratio"), "{err}");
+
+        // Compressed size crossing the sentinel (and, at the
+        // extreme, u64::MAX) while uncompressed stays just
+        // under it: listing is exact, reading refuses the
+        // truncated payload instead of overflowing the end
+        // offset arithmetic.
+        for compressed in [SAT32, SAT32 + 12_345, u64::MAX] {
+            let mut bad = zip.clone();
+            chief2011_put64(&mut bad, extra, SAT32 - 1);
+            chief2011_put64(&mut bad, extra + 8, compressed);
+            let entries = list_zip(&bad).unwrap();
+            assert_eq!(entries[0].uncompressed_size, SAT32 - 1);
+            assert_eq!(entries[0].compressed_size, compressed);
+            let err = read_zip_entry(&bad, &entries[0]).unwrap_err();
+            assert!(
+                err.to_string().contains("truncated entry data"),
+                "compressed {compressed}: {err}"
+            );
+        }
+
+        // Local-header offset crossing the sentinel and at the
+        // u64 extreme: listing is exact, reading refuses by
+        // name instead of overflowing pos + 4.
+        for offset in [SAT32, SAT32 + 99, 1u64 << 40, u64::MAX - 3, u64::MAX] {
+            let mut bad = zip.clone();
+            chief2011_put64(&mut bad, extra + 16, offset);
+            let entries = list_zip(&bad).unwrap();
+            assert_eq!(entries[0].local_header_offset, offset);
+            let err = read_zip_entry(&bad, &entries[0]).unwrap_err();
+            assert!(
+                err.to_string().contains("local header"),
+                "offset {offset}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn chief2011_zip64_truncation_and_mutation_sweep_never_panics() {
+        let zip = chief2011_forced_zip64();
+        let (central, extra, _record, _locator, _eocd) = chief2011_layout(&zip);
+        let entry = list_zip(&zip).unwrap().remove(0);
+
+        // Every proper truncation loses the EOCD (its comment
+        // length pins it to the exact end) and must refuse;
+        // reading the known entry against truncated bytes must
+        // refuse or succeed, never panic.
+        for len in 0..zip.len() {
+            assert!(list_zip(&zip[..len]).is_err(), "truncation at {len}");
+            let _ = read_zip_entry(&zip[..len], &entry);
+        }
+
+        // Single-byte mutations across the local ZIP64 extra,
+        // the central directory, and the ZIP64 record /
+        // locator / EOCD: listing and any entry read it
+        // yields must refuse by name or succeed, never panic
+        // (and never allocate by a declared count: the sweep
+        // covers the count bytes).
+        for pos in (30 + 5)..zip.len() {
+            if (55..central).contains(&pos) {
+                continue; // deflated payload bytes, not structure
+            }
+            for value in [0x00u8, 0xFF] {
+                let mut bad = zip.clone();
+                bad[pos] = value;
+                if let Ok(entries) = list_zip(&bad) {
+                    for e in &entries {
+                        let _ = read_zip_entry(&bad, e);
+                    }
+                }
+            }
+        }
+        let _ = extra;
+    }
+
+    #[test]
+    fn chief2011_zip64_extra_field_order_and_truncation() {
+        // A UT extra field before the ZIP64 field is skipped;
+        // values are read in spec order, each present only
+        // when its classic field saturated.
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0x5455u16.to_le_bytes());
+        extra.extend_from_slice(&5u16.to_le_bytes());
+        extra.extend_from_slice(&[1, 0, 0, 0, 0]);
+        extra.extend_from_slice(&0x0001u16.to_le_bytes());
+        extra.extend_from_slice(&16u16.to_le_bytes());
+        extra.extend_from_slice(&(SAT32 + 1).to_le_bytes()); // uncompressed
+        extra.extend_from_slice(&(SAT32 + 2).to_le_bytes()); // offset (compressed fits)
+        let values = zip64_extra_values(&extra, [true, false, true, false]).unwrap();
+        assert_eq!(values, [Some(SAT32 + 1), None, Some(SAT32 + 2), None]);
+
+        // Disk start alone is a 4-byte value.
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0x0001u16.to_le_bytes());
+        extra.extend_from_slice(&4u16.to_le_bytes());
+        extra.extend_from_slice(&7u32.to_le_bytes());
+        let values = zip64_extra_values(&extra, [false, false, false, true]).unwrap();
+        assert_eq!(values, [None, None, None, Some(7)]);
+
+        // Truncated body, missing field, and an extra field
+        // whose declared size overruns the block all refuse
+        // by name.
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0x0001u16.to_le_bytes());
+        extra.extend_from_slice(&4u16.to_le_bytes());
+        extra.extend_from_slice(&[0u8; 4]);
+        let err = zip64_extra_values(&extra, [true, false, false, false]).unwrap_err();
+        assert!(err.to_string().contains("truncated zip64 extra"), "{err}");
+
+        let err = zip64_extra_values(&[], [true, false, false, false]).unwrap_err();
+        assert!(err.to_string().contains("missing zip64 extra"), "{err}");
+
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0x0001u16.to_le_bytes());
+        extra.extend_from_slice(&64u16.to_le_bytes());
+        extra.extend_from_slice(&[0u8; 8]);
+        let err = zip64_extra_values(&extra, [true, false, false, false]).unwrap_err();
+        assert!(err.to_string().contains("truncated entry extra"), "{err}");
+    }
+
+    /// Stream-writer finish with fabricated retained metadata:
+    /// the payload bytes are represented by the writer offset
+    /// (already counted and discarded, as in the chief1911
+    /// counting-sink proof), so saturation boundaries are
+    /// exercised exactly without streaming 4 GiB of DEFLATE.
+    fn chief2011_stream_finish(
+        compressed: u64,
+        uncompressed: u64,
+        offset: u64,
+        cd_offset: u64,
+    ) -> Vec<u8> {
+        let writer = ZipStreamWriter {
+            inner: Vec::new(),
+            entries: vec![ZipStreamEntry {
+                name: "big.bin".to_string(),
+                method: 8,
+                crc: 0x1234_5678,
+                compressed,
+                uncompressed,
+                offset,
+                modified_unix: None,
+            }],
+            offset: cd_offset,
+            level: 6,
+            failed: false,
+        };
+        writer.finish().unwrap()
+    }
+
+    #[test]
+    fn chief2011_deflated_stream_writer_saturation_boundaries() {
+        // Both sizes just under the sentinel: classic fields
+        // carry them exactly, no ZIP64 extra, no ZIP64 EOCD.
+        let out = chief2011_stream_finish(SAT32 - 1, SAT32 - 1, 0, 12_345);
+        let central_len = 46 + 7;
+        assert_eq!(out.len(), central_len + 22);
+        assert_eq!(chief2011_get16(&out, 10), 8); // deflated
+        assert_eq!(chief2011_get32(&out, 20), (SAT32 - 1) as u32);
+        assert_eq!(chief2011_get32(&out, 24), (SAT32 - 1) as u32);
+        assert_eq!(chief2011_get16(&out, 30), 0); // extra len
+        assert_eq!(chief2011_get32(&out, 42), 0); // local offset
+        let eocd = central_len;
+        assert_eq!(&out[eocd..eocd + 4], b"PK\x05\x06");
+        assert_eq!(chief2011_get16(&out, eocd + 10), 1);
+        assert_eq!(chief2011_get32(&out, eocd + 12), central_len as u32);
+        assert_eq!(chief2011_get32(&out, eocd + 16), 12_345);
+
+        // Uncompressed exactly at the sentinel (the first size
+        // classic fields cannot represent), compressed just
+        // under: only uncompressed saturates, the extra is
+        // that one value, and no ZIP64 EOCD is needed because
+        // count/directory size/offset all fit.
+        let out = chief2011_stream_finish(SAT32 - 1, SAT32, 0, 12_345);
+        let central_len = 46 + 7 + 12;
+        assert_eq!(out.len(), central_len + 22);
+        assert_eq!(chief2011_get32(&out, 20), (SAT32 - 1) as u32);
+        assert_eq!(chief2011_get32(&out, 24), 0xFFFF_FFFF);
+        assert_eq!(chief2011_get16(&out, 30), 12); // extra len
+        assert_eq!(chief2011_get16(&out, 46 + 7), 0x0001);
+        assert_eq!(chief2011_get16(&out, 46 + 7 + 2), 8);
+        assert_eq!(chief2011_get64(&out, 46 + 7 + 4), SAT32);
+        assert_eq!(&out[central_len..central_len + 4], b"PK\x05\x06");
+        assert_eq!(chief2011_get32(&out, central_len + 12), central_len as u32);
+        assert_eq!(chief2011_get32(&out, central_len + 16), 12_345);
+
+        // Compressed crossing while uncompressed fits (a
+        // deflated entry that expanded past the sentinel):
+        // only compressed saturates and the extra's sole
+        // value is the compressed size, read back in that
+        // position by the conditional spec order.
+        let out = chief2011_stream_finish(SAT32 + 7, SAT32 - 1, 0, 12_345);
+        let central_len = 46 + 7 + 12;
+        assert_eq!(out.len(), central_len + 22);
+        assert_eq!(chief2011_get32(&out, 20), 0xFFFF_FFFF);
+        assert_eq!(chief2011_get32(&out, 24), (SAT32 - 1) as u32);
+        assert_eq!(chief2011_get64(&out, 46 + 7 + 4), SAT32 + 7);
+        let values =
+            zip64_extra_values(&out[46 + 7..central_len], [false, true, false, false]).unwrap();
+        assert_eq!(values, [None, Some(SAT32 + 7), None, None]);
+
+        // Offset exactly at the sentinel, sizes small: the
+        // extra is the offset alone.
+        let out = chief2011_stream_finish(5, 9, SAT32, SAT32 + 100);
+        let central_len = 46 + 7 + 12;
+        assert_eq!(chief2011_get32(&out, 20), 5);
+        assert_eq!(chief2011_get32(&out, 24), 9);
+        assert_eq!(chief2011_get32(&out, 42), 0xFFFF_FFFF);
+        assert_eq!(chief2011_get64(&out, 46 + 7 + 4), SAT32);
+        // Directory offset saturated too: ZIP64 record +
+        // locator appear, count and directory size stay exact
+        // in the classic EOCD.
+        assert_eq!(out.len(), central_len + 56 + 20 + 22);
+        let record = central_len;
+        assert_eq!(&out[record..record + 4], b"PK\x06\x06");
+        assert_eq!(chief2011_get64(&out, record + 24), 1);
+        assert_eq!(chief2011_get64(&out, record + 32), 1);
+        assert_eq!(chief2011_get64(&out, record + 40), central_len as u64);
+        assert_eq!(chief2011_get64(&out, record + 48), SAT32 + 100);
+        let locator = record + 56;
+        assert_eq!(&out[locator..locator + 4], b"PK\x06\x07");
+        assert_eq!(
+            chief2011_get64(&out, locator + 8),
+            SAT32 + 100 + central_len as u64,
+            "locator points at the record's exact archive offset"
+        );
+        let eocd = locator + 20;
+        assert_eq!(chief2011_get16(&out, eocd + 10), 1);
+        assert_eq!(chief2011_get32(&out, eocd + 12), central_len as u32);
+        assert_eq!(chief2011_get32(&out, eocd + 16), 0xFFFF_FFFF);
+
+        // Everything crossing at once: extra carries
+        // uncompressed, compressed, offset in spec order.
+        let out = chief2011_stream_finish(SAT32 + 7, SAT32 + 9, SAT32 + 11, SAT32 + 1000);
+        let central_len = 46 + 7 + 28;
+        assert_eq!(out.len(), central_len + 56 + 20 + 22);
+        assert_eq!(chief2011_get32(&out, 20), 0xFFFF_FFFF);
+        assert_eq!(chief2011_get32(&out, 24), 0xFFFF_FFFF);
+        assert_eq!(chief2011_get32(&out, 42), 0xFFFF_FFFF);
+        assert_eq!(chief2011_get16(&out, 30), 28);
+        assert_eq!(chief2011_get64(&out, 46 + 7 + 4), SAT32 + 9);
+        assert_eq!(chief2011_get64(&out, 46 + 7 + 12), SAT32 + 7);
+        assert_eq!(chief2011_get64(&out, 46 + 7 + 20), SAT32 + 11);
+        let record = central_len;
+        assert_eq!(chief2011_get64(&out, record + 48), SAT32 + 1000);
+        assert_eq!(
+            chief2011_get64(&out, record + 56 + 8),
+            SAT32 + 1000 + central_len as u64
+        );
+    }
+
+    #[test]
+    fn chief2011_deflated_in_memory_writer_uncompressed_crossing() {
+        // ZipWriter holds its payload, so its compressed size
+        // is the real (small) deflated length; the declared
+        // uncompressed size is fabricated past the sentinel to
+        // exercise the writer+reader saturation branches
+        // without a 4 GiB allocation. (Compressed crossing in
+        // this writer would need a >4 GiB payload Vec; the
+        // stream-writer finish test above covers that branch,
+        // which shares the conditional-extra logic.)
+        let payload = deflate(b"boundary payload ".repeat(20).as_slice());
+        let compressed = payload.len() as u64;
+        let writer = ZipWriter {
+            entries: vec![(
+                "big.bin".to_string(),
+                8,
+                0x1234_5678,
+                payload.clone(),
+                SAT32 + 9,
+                None,
+            )],
+            force_zip64: false,
+            level: 6,
+        };
+        let zip = writer.finish();
+        // Local header: version 45, compressed exact,
+        // uncompressed saturated, ZIP64 extra with both sizes.
+        assert_eq!(chief2011_get16(&zip, 4), 45);
+        assert_eq!(chief2011_get16(&zip, 8), 8);
+        assert_eq!(chief2011_get32(&zip, 18), compressed as u32);
+        assert_eq!(chief2011_get32(&zip, 22), 0xFFFF_FFFF);
+        assert_eq!(chief2011_get16(&zip, 30 + 7), 0x0001);
+        assert_eq!(chief2011_get16(&zip, 30 + 7 + 2), 16);
+        assert_eq!(chief2011_get64(&zip, 30 + 7 + 4), SAT32 + 9);
+        assert_eq!(chief2011_get64(&zip, 30 + 7 + 12), compressed);
+        // Central directory at the exact offset after the
+        // payload; extra carries uncompressed alone; no ZIP64
+        // EOCD because count/size/offset fit.
+        let central = 30 + 7 + 20 + payload.len();
+        assert_eq!(&zip[central..central + 4], b"PK\x01\x02");
+        assert_eq!(chief2011_get32(&zip, central + 20), compressed as u32);
+        assert_eq!(chief2011_get32(&zip, central + 24), 0xFFFF_FFFF);
+        assert_eq!(chief2011_get32(&zip, central + 42), 0);
+        assert_eq!(chief2011_get16(&zip, central + 30), 12);
+        assert_eq!(chief2011_get64(&zip, central + 46 + 7 + 4), SAT32 + 9);
+        let eocd = central + 46 + 7 + 12;
+        assert_eq!(zip.len(), eocd + 22);
+        assert_eq!(&zip[eocd..eocd + 4], b"PK\x05\x06");
+        assert_eq!(chief2011_get32(&zip, eocd + 12), (46 + 7 + 12) as u32);
+        assert_eq!(chief2011_get32(&zip, eocd + 16), central as u32);
+        // Reader resolves the exact wide size and refuses the
+        // read by the named ratio limit.
+        let entries = list_zip(&zip).unwrap();
+        assert_eq!(entries[0].uncompressed_size, SAT32 + 9);
+        assert_eq!(entries[0].compressed_size, compressed);
+        assert_eq!(entries[0].local_header_offset, 0);
+        let err = read_zip_entry(&zip, &entries[0]).unwrap_err();
+        assert!(err.to_string().contains("compression ratio"), "{err}");
+
+        // Just under the sentinel: no ZIP64 anywhere, classic
+        // fields exact, version 20.
+        let writer = ZipWriter {
+            entries: vec![(
+                "big.bin".to_string(),
+                8,
+                0x1234_5678,
+                payload,
+                SAT32 - 1,
+                None,
+            )],
+            force_zip64: false,
+            level: 6,
+        };
+        let zip = writer.finish();
+        assert_eq!(chief2011_get16(&zip, 4), 20);
+        assert_eq!(chief2011_get32(&zip, 22), (SAT32 - 1) as u32);
+        assert_eq!(chief2011_get16(&zip, 28), 0); // local extra len
+        let entries = list_zip(&zip).unwrap();
+        assert_eq!(entries[0].uncompressed_size, SAT32 - 1);
+        assert_eq!(entries[0].compressed_size, compressed);
     }
 }
