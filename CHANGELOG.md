@@ -6,6 +6,21 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1011 cycle 2026-12-27: Search exclusion patterns fold once
+
+- Index scan, manifest diff, query, signature polling,
+  watch-dir collection, and watcher-event filtering no
+  longer refold every exclusion pattern (and the entry
+  label, once per pattern and again per root-context
+  prefix) for every entry. Patterns prepare once per
+  pass via `PreparedExclusions`; each entry label and
+  root-context suffix folds once and is reused.
+  Matching semantics are unchanged (Unicode folding,
+  ß/ss, final sigma, component globs, anchoring,
+  over-long-pattern collapse, first-match order),
+  pinned by equivalence tests against the one-shot
+  `exclusion_for` path.
+
 ### Chief 0941 cycle 2026-12-27: Backup catalog search streams manifests
 
 - Catalog refresh and cross-job search no longer load every
