@@ -4248,9 +4248,9 @@ mod login10_tests {
             assert!(!out.contains("hunter"), "{case:?} -> {out:?}");
             assert!(!out.contains("alice"), "{case:?} -> {out:?}");
         }
-        // Pinned foundation gap: a digit-suffixed key
-        // (`password1=`) is not classified sensitive.
-        assert!(capped_redacted("password1=hunter2", 160).contains("hunter2"));
+        // Digit-suffixed keys are classified sensitive.
+        assert!(!capped_redacted("password1=hunter2", 160).contains("hunter2"));
+        assert!(!capped_redacted("token2=hunter2", 160).contains("hunter2"));
         // A port + path is not userinfo.
         assert_eq!(
             capped_redacted("https://example.com:8080/path", 160),
