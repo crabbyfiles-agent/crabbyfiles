@@ -28,8 +28,8 @@ use std::sync::atomic::AtomicBool;
 use crabby_core::{FileIndex, IndexError, IndexOptions, UpdateStats};
 
 use crate::model::{
-    fuzzy_score, human_size, relative_time, Category, ItemAction, Preview, Provider, SearchItem,
-    SourceStatus,
+    human_size, relative_time, Category, ItemAction, PreparedField, PreparedQuery, Preview,
+    Provider, SearchItem, SourceStatus,
 };
 
 /// Overlay-sized index caps: big enough for a home document
@@ -578,7 +578,15 @@ impl Provider for IndexedFilesProvider {
             // match in a 60k-entry index (chief0941). The
             // entry index tiebreak reproduces the old stable
             // sort exactly.
-            let tokens: Vec<&str> = query.split_whitespace().take(8).collect();
+            // Each token folded once for the whole index, and
+            // each entry name folded once for all tokens:
+            // `fuzzy_score` per token per entry re-folded
+            // both sides up to 8 x 60k times per keystroke.
+            let tokens: Vec<PreparedQuery> = query
+                .split_whitespace()
+                .take(8)
+                .map(PreparedQuery::new)
+                .collect();
             let keep = 200 - items.len();
             let mut fuzzy: Vec<(i32, usize, &crabby_core::IndexedEntry)> = self
                 .index
@@ -588,9 +596,10 @@ impl Provider for IndexedFilesProvider {
                 .filter(|(_, e)| !seen.contains(e.path.as_ref()))
                 .filter_map(|(i, e)| {
                     let name = e.name();
+                    let field = PreparedField::new(&name);
                     let mut total: i32 = 0;
                     for t in &tokens {
-                        total += fuzzy_score(t, &name)?.0;
+                        total += t.score(&field)?.0;
                     }
                     Some((total / 2 - 100, i, e))
                 })

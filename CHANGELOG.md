@@ -6,6 +6,32 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1211 cycle 2026-12-27: Search tokenises and folds once per query
+
+- Residual from the providers/explain folding audit:
+  `Engine::search` called `score_item` per candidate, so
+  the same query was re-tokenised and every token
+  re-folded (with a fresh KMP table) for each of up to
+  20,000 items per keystroke, and each item's title,
+  subtitle, and keywords were re-folded once per token --
+  twice per token for quoted phrases (containment check,
+  then rescore) and once more per negation. Tokens are
+  now prepared once per query (`PreparedToken`: folded
+  chars + KMP table) and fields folded lazily once per
+  item (`PreparedFields`, shared by positive scoring,
+  negations, and rank-hint highlighting, preserving the
+  old short-circuits); a phrase is decided and scored by
+  one KMP scan. The clipboard provider and the indexed
+  files fuzzy fallback (up to 8 tokens x 60k entries) use
+  the same prepared path, and highlight collection is
+  sort+dedup once instead of a per-index linear scan.
+  Folding stays per-char through the existing table --
+  no whole-string lowercasing -- so ß/İ/final-sigma
+  behaviour, ranking, keyword cap, and over-long-token
+  precedence are unchanged, pinned by exact-score,
+  phrase/negation, engine-vs-`score_item` equivalence,
+  and a 20,000-candidate multi-token test.
+
 ### Chief 1141 cycle 2026-12-27: Backup --partials single scan, discard re-verifies identity
 
 - Residual from the bounded partial/catalog scans
