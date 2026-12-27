@@ -2652,30 +2652,7 @@ fn parse_trigger(
 /// Fold a content line to <= 75 octets per RFC 5545, never splitting
 /// a UTF-8 character. Continuation lines start with one space.
 fn fold_line(line: &str, out: &mut String) {
-    let mut first = true;
-    let mut rest = line;
-    loop {
-        let budget = if first { 75 } else { 74 };
-        if rest.len() <= budget {
-            if !first {
-                out.push(' ');
-            }
-            out.push_str(rest);
-            out.push_str("\r\n");
-            return;
-        }
-        let mut cut = budget;
-        while !rest.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        if !first {
-            out.push(' ');
-        }
-        out.push_str(&rest[..cut]);
-        out.push_str("\r\n");
-        rest = &rest[cut..];
-        first = false;
-    }
+    foundation::text::fold_line(line, out);
 }
 
 fn push_prop(out: &mut String, line: String) {
