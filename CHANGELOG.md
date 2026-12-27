@@ -6,6 +6,21 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0941 cycle 2026-12-27: Backup catalog search streams manifests
+
+- Catalog refresh and cross-job search no longer load every
+  snapshot manifest into a `Vec` first (the catalog_search
+  counterpart of the shared-store streaming in #1985).
+  Manifests are visited one at a time in sorted directory
+  order; refresh retains only the latest manifest plus
+  per-query counts, cross-job search only the grouped
+  distinct matches, and the snapshot/entry caps trip
+  mid-scan. Counts, refusals, and newest/latest semantics
+  (by creation time, not directory order) are unchanged,
+  pinned by equivalence tests against the timeline path.
+  `list_snapshots` likewise retains at most
+  `MAX_LISTED_SNAPSHOTS` directory names while scanning
+  instead of collecting every entry before truncating.
 ### Chief 0941 cycle 2026-12-27: Calendar planner quadratic lookups + mail multibyte truncation
 
 - The availability, conflict-planner, and transition-planner

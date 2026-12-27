@@ -160,7 +160,7 @@
 //! invokes periodically. It is not an installed OS service by
 //! itself, and retention is never run implicitly.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -3300,6 +3300,26 @@ pub struct SnapshotInfo {
 /// unbounded manifests.
 pub const MAX_LISTED_SNAPSHOTS: usize = 4096;
 
+/// The lexicographically largest [`MAX_LISTED_SNAPSHOTS`]
+/// names, sorted, retaining at most that many at a time.
+/// Collecting every directory entry first and draining the
+/// excess afterwards let a snapshots directory with
+/// millions of entries exhaust memory before the cap
+/// applied; the retained set (and therefore which
+/// snapshots are listed) is unchanged.
+fn bounded_snapshot_names(
+    names: impl Iterator<Item = std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    let mut kept: BTreeSet<std::ffi::OsString> = BTreeSet::new();
+    for name in names {
+        kept.insert(name);
+        if kept.len() > MAX_LISTED_SNAPSHOTS {
+            kept.pop_first();
+        }
+    }
+    kept.into_iter().collect()
+}
+
 /// All complete snapshots for a job, oldest first. `.partial-`
 /// directories and folders without a parseable manifest are
 /// ignored, as are folders whose name is not exactly the
@@ -3324,15 +3344,12 @@ pub fn list_snapshots(job: &BackupJob) -> Vec<SnapshotInfo> {
     let Ok(entries) = fs::read_dir(job.snapshots_dir()) else {
         return out;
     };
-    let mut names: Vec<std::ffi::OsString> = entries
-        .flatten()
-        .map(|e| e.file_name())
-        .filter(|n| !n.to_string_lossy().starts_with('.'))
-        .collect();
-    names.sort();
-    if names.len() > MAX_LISTED_SNAPSHOTS {
-        names.drain(..names.len() - MAX_LISTED_SNAPSHOTS);
-    }
+    let names = bounded_snapshot_names(
+        entries
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|n| !n.to_string_lossy().starts_with('.')),
+    );
     for name in names {
         let dir = job.snapshots_dir().join(&name);
         // A symlinked "snapshot" is never listed (and so never
@@ -14484,6 +14501,38 @@ mod backup3_hardening_tests {
     }
 
     #[test]
+    fn bounded_snapshot_names_keeps_largest_capped_set() {
+        // Reverse order input, more than the cap: exactly
+        // the lexicographically largest MAX_LISTED_SNAPSHOTS
+        // names survive, sorted (the pre-streaming
+        // collect-sort-drain result).
+        let total = MAX_LISTED_SNAPSHOTS + 37;
+        let names = (0..total)
+            .rev()
+            .map(|i| std::ffi::OsString::from(format!("snap-{i:06}")));
+        let kept = bounded_snapshot_names(names);
+        assert_eq!(kept.len(), MAX_LISTED_SNAPSHOTS);
+        assert_eq!(
+            kept.first().unwrap().to_string_lossy(),
+            format!("snap-{:06}", total - MAX_LISTED_SNAPSHOTS)
+        );
+        assert_eq!(
+            kept.last().unwrap().to_string_lossy(),
+            format!("snap-{:06}", total - 1)
+        );
+        assert!(kept.windows(2).all(|w| w[0] < w[1]));
+        // Under the cap everything is kept, sorted.
+        let small = bounded_snapshot_names(["b", "a"].into_iter().map(std::ffi::OsString::from));
+        assert_eq!(
+            small
+                .iter()
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["a".to_string(), "b".to_string()]
+        );
+    }
+
+    #[test]
     fn list_snapshots_requires_dir_manifest_job_identity() {
         let tmp = TempDir::new("identity");
         let src = tmp.path().join("src");
@@ -14738,7 +14787,7 @@ mod backup5_tests {
         let job_dir = dir.join("job");
         fs::create_dir_all(&job_dir).unwrap();
         std::os::unix::fs::symlink(&real, job_dir.join("snapshots")).unwrap();
-        assert!(crate::catalog_search::load_job_manifests(&job_dir).is_err());
+        assert!(crate::catalog_search::for_each_job_manifest(&job_dir, |_| Ok(())).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
