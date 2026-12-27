@@ -3300,18 +3300,51 @@ pub struct SnapshotInfo {
 /// unbounded manifests.
 pub const MAX_LISTED_SNAPSHOTS: usize = 4096;
 
+/// Most `snapshots/` entries [`list_snapshots`] will examine
+/// in one listing, counting every entry the OS yields —
+/// dot-prefixed partials, junk, and unreadable entries
+/// included. Matches the crate's other 100,000-entry
+/// catalog caps (`MAX_CATALOG_SCAN_ENTRIES`,
+/// `MAX_RETENTION_SNAPSHOTS`, `MAX_GC_SCAN_SNAPSHOTS`).
+/// Past the cap the scan stops (truncation, documented on
+/// [`list_snapshots`]): retention of the returned names was
+/// already bounded by [`MAX_LISTED_SNAPSHOTS`], but the
+/// scan itself walked every entry, so a hostile or corrupt
+/// snapshots folder with millions of entries made every
+/// listing (GUI refresh, retention, daemon tick) pay for
+/// all of them.
+pub const MAX_SNAPSHOT_SCAN_ENTRIES: usize = 100_000;
+
 /// The lexicographically largest [`MAX_LISTED_SNAPSHOTS`]
-/// names, sorted, retaining at most that many at a time.
-/// Collecting every directory entry first and draining the
-/// excess afterwards let a snapshots directory with
+/// names among the first `max_examined` entries, sorted,
+/// retaining at most that many at a time. `None` entries
+/// (unreadable directory entries) and dot-prefixed names
+/// count toward `max_examined` but are never kept, matching
+/// the scan cap in catalog search, where every entry counts.
+/// Entries past the cap are not pulled from the iterator at
+/// all. Collecting every directory entry first and draining
+/// the excess afterwards let a snapshots directory with
 /// millions of entries exhaust memory before the cap
-/// applied; the retained set (and therefore which
-/// snapshots are listed) is unchanged.
+/// applied; below both caps the retained set (and therefore
+/// which snapshots are listed) is unchanged.
 fn bounded_snapshot_names(
-    names: impl Iterator<Item = std::ffi::OsString>,
+    entries: impl Iterator<Item = Option<std::ffi::OsString>>,
+    max_examined: usize,
 ) -> Vec<std::ffi::OsString> {
     let mut kept: BTreeSet<std::ffi::OsString> = BTreeSet::new();
-    for name in names {
+    let mut entries = entries;
+    let mut examined: usize = 0;
+    while examined < max_examined {
+        let Some(entry) = entries.next() else {
+            break;
+        };
+        examined += 1;
+        let Some(name) = entry else {
+            continue;
+        };
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
         kept.insert(name);
         if kept.len() > MAX_LISTED_SNAPSHOTS {
             kept.pop_first();
@@ -3328,6 +3361,18 @@ fn bounded_snapshot_names(
 /// directory (a spliced/copied catalog entry must not be
 /// listed — and so never pruned or restored — under an
 /// identity its directory does not prove).
+///
+/// Truncation, honestly: at most [`MAX_LISTED_SNAPSHOTS`]
+/// snapshots are listed (the lexicographically newest
+/// directory names), and at most
+/// [`MAX_SNAPSHOT_SCAN_ENTRIES`] entries of `snapshots/` are
+/// examined to find them. The scan examines entries in OS
+/// directory order, which is unspecified, so past the scan
+/// cap a snapshot — even the newest — may be omitted simply
+/// because its entry came after the cap; callers (retention
+/// included) see a bounded view of an over-cap catalog, not
+/// the whole catalog. Below both caps the listing is exact,
+/// as before.
 pub fn list_snapshots(job: &BackupJob) -> Vec<SnapshotInfo> {
     let mut out = Vec::new();
     // The job dir and snapshots/ themselves must be real
@@ -3345,10 +3390,8 @@ pub fn list_snapshots(job: &BackupJob) -> Vec<SnapshotInfo> {
         return out;
     };
     let names = bounded_snapshot_names(
-        entries
-            .flatten()
-            .map(|e| e.file_name())
-            .filter(|n| !n.to_string_lossy().starts_with('.')),
+        entries.map(|e| e.ok().map(|e| e.file_name())),
+        MAX_SNAPSHOT_SCAN_ENTRIES,
     );
     for name in names {
         let dir = job.snapshots_dir().join(&name);
@@ -14509,8 +14552,8 @@ mod backup3_hardening_tests {
         let total = MAX_LISTED_SNAPSHOTS + 37;
         let names = (0..total)
             .rev()
-            .map(|i| std::ffi::OsString::from(format!("snap-{i:06}")));
-        let kept = bounded_snapshot_names(names);
+            .map(|i| Some(std::ffi::OsString::from(format!("snap-{i:06}"))));
+        let kept = bounded_snapshot_names(names, MAX_SNAPSHOT_SCAN_ENTRIES);
         assert_eq!(kept.len(), MAX_LISTED_SNAPSHOTS);
         assert_eq!(
             kept.first().unwrap().to_string_lossy(),
@@ -14522,7 +14565,12 @@ mod backup3_hardening_tests {
         );
         assert!(kept.windows(2).all(|w| w[0] < w[1]));
         // Under the cap everything is kept, sorted.
-        let small = bounded_snapshot_names(["b", "a"].into_iter().map(std::ffi::OsString::from));
+        let small = bounded_snapshot_names(
+            ["b", "a"]
+                .into_iter()
+                .map(|n| Some(std::ffi::OsString::from(n))),
+            MAX_SNAPSHOT_SCAN_ENTRIES,
+        );
         assert_eq!(
             small
                 .iter()
@@ -14530,6 +14578,56 @@ mod backup3_hardening_tests {
                 .collect::<Vec<_>>(),
             vec!["a".to_string(), "b".to_string()]
         );
+    }
+
+    #[test]
+    fn bounded_snapshot_names_scan_cap_counts_every_entry() {
+        let names = |raw: &[Option<&str>]| {
+            raw.iter()
+                .map(|n| n.map(std::ffi::OsString::from))
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        let kept = |raw: &[Option<&str>], cap: usize| {
+            bounded_snapshot_names(names(raw), cap)
+                .iter()
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        // Exactly at the cap: every entry is examined, dot
+        // and unreadable entries are skipped but counted,
+        // and the rest are kept sorted (below-cap behavior).
+        assert_eq!(
+            kept(&[Some(".partial-x"), None, Some("b"), Some("a")], 4),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        // Over the cap: entries past it are never examined,
+        // even when they would sort into the kept set.
+        assert_eq!(
+            kept(&[Some("c"), Some("a"), Some("b"), Some("d")], 3),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+        // Dot/unreadable entries consume scan budget: "b"
+        // sits past the cap behind them and is not listed.
+        assert_eq!(
+            kept(&[Some(".partial-x"), None, Some("a"), Some("b")], 3),
+            vec!["a".to_string()]
+        );
+        // The iterator is not pulled past the cap at all:
+        // scan work, not just retention, is bounded.
+        let pulls = std::cell::Cell::new(0usize);
+        let endless = (0..).map(|i| {
+            pulls.set(pulls.get() + 1);
+            Some(std::ffi::OsString::from(format!("snap-{i:06}")))
+        });
+        let kept = bounded_snapshot_names(endless, 5);
+        assert_eq!(pulls.get(), 5);
+        assert_eq!(kept.len(), 5);
+        // The production cap matches the crate's other
+        // 100,000-entry catalog caps and leaves room for
+        // every listed snapshot plus partials/junk.
+        assert_eq!(MAX_SNAPSHOT_SCAN_ENTRIES, 100_000);
+        assert!(MAX_SNAPSHOT_SCAN_ENTRIES > MAX_LISTED_SNAPSHOTS);
     }
 
     #[test]
