@@ -753,7 +753,11 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
         for tok in &toks {
             if redact_next {
                 // `pass = value`: separator is not the value.
-                if matches!(*tok, "=" | ":") {
+                // Separator runs (`==`, `:=`, `=>`) likewise.
+                if !tok.is_empty()
+                    && tok.chars().all(|c| matches!(c, '=' | ':' | '>'))
+                    && tok.contains(['=', ':'])
+                {
                     out.push(tok.to_string());
                     continue;
                 }
@@ -776,37 +780,122 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
                     | "master_key"
                     | "signing-key"
                     | "masterkey"
-            ) {
+                    | "pw"
+                    | "jwt"
+                    | "sig"
+                    | "mfa"
+                    | "cert"
+                    | "csrf"
+                    | "xsrf"
+                    | "code"
+                    | "totp"
+                    | "otp"
+                    | "pin"
+                    | "phpsessid"
+                    | "jsessionid"
+                    | "backupcode"
+            ) || crabby_services::unitfiles::glued_secret_key(&key)
+            {
                 redact_next = true;
             }
             out.push(tok.to_string());
         }
         staged = out.join(" ");
     }
-    // Quoted multiword credential value: redact whole span.
+    // Quoted multiword credential values: every occurrence,
+    // either quote kind, redact whole span.
     {
+        let mut out = String::with_capacity(staged.len());
         let lower = staged.to_ascii_lowercase();
-        for key in ["password=", "passphrase=", "token=", "secret="] {
-            if let Some(pos) = lower.find(key) {
-                let after = pos + key.len();
-                if staged[after..].starts_with('"') {
-                    if let Some(end) = staged[after + 1..].find('"') {
-                        staged = format!(
-                            "{}[redacted]{}",
-                            &staged[..after],
-                            &staged[after + 1 + end + 1..]
-                        );
-                    }
+        let mut cursor = 0usize;
+        while cursor < staged.len() {
+            let hit = ["password=", "passphrase=", "token=", "secret="]
+                .iter()
+                .filter_map(|key| {
+                    lower[cursor..]
+                        .find(key)
+                        .map(|rel| (cursor + rel, key.len()))
+                })
+                .min();
+            let Some((pos, key_len)) = hit else { break };
+            let after = pos + key_len;
+            let quote = staged[after..]
+                .chars()
+                .next()
+                .filter(|c| matches!(c, '"' | '\''));
+            match quote.and_then(|q| staged[after + 1..].find(q).map(|end| end)) {
+                Some(end) => {
+                    out.push_str(&staged[cursor..after]);
+                    out.push_str("[redacted]");
+                    cursor = after + 1 + end + 1;
+                }
+                None => {
+                    out.push_str(&staged[cursor..after]);
+                    cursor = after;
                 }
             }
         }
+        out.push_str(&staged[cursor..]);
+        staged = out;
     }
-    // Bearer prose (`bearer of news`) is not a credential.
+    // A planted bearer marker is not itself a credential,
+    // but the rest is still judged: benign prose tail only
+    // returns verbatim; anything credential-shaped is
+    // normalised to the bracket marker for the shared pass
+    // and the spelling restored after. Never early-return
+    // the whole staged string unchecked.
+    // Bearer prose is not a credential, but only with a
+    // benign tail: credential-shaped rest is judged below.
     if staged.to_ascii_lowercase().starts_with("bearer of ") {
-        return (staged, more);
+        let rest = &staged["bearer of ".len()..];
+        if !rest.contains('=')
+            && !rest.chars().any(|c| c.is_ascii_digit())
+            && !crabby_redact::contains_secret(rest)
+            && !rest
+                .split_whitespace()
+                .any(crabby_services::unitfiles::glued_secret_key)
+            && !contains_secret(rest)
+        {
+            return (staged, more);
+        }
+    }
+    let bearer_marker = staged
+        .to_ascii_lowercase()
+        .starts_with("bearer <redacted> ");
+    if bearer_marker {
+        // Benign prose tail only: no credential grammar in
+        // the rest, keep verbatim. Anything credential-
+        // shaped goes through the shared pass below.
+        let rest = &staged["bearer <redacted> ".len()..];
+        // Glued key + value in the tail (`mysid hunter`)
+        // is credential grammar the foundation does not
+        // know; judge tail tokens with the shared glued
+        // rule, not only the foundation verdict.
+        if !rest.contains('=')
+            && !rest.chars().any(|c| c.is_ascii_digit())
+            && !crabby_redact::contains_secret(rest)
+            && !rest
+                .split_whitespace()
+                .any(crabby_services::unitfiles::glued_secret_key)
+            && !contains_secret(rest)
+        {
+            return (staged, more);
+        }
+        staged = format!("bearer [redacted]{}", &staged["bearer <redacted>".len()..]);
     }
     let cap = max_chars.saturating_add(8192);
-    (redact_display_text(&staged, cap), more)
+    let mut redacted = redact_display_text(&staged, cap);
+    if bearer_marker
+        && redacted
+            .to_ascii_lowercase()
+            .starts_with("bearer [redacted]")
+    {
+        redacted = format!(
+            "bearer <redacted>{}",
+            &redacted["bearer [redacted]".len()..]
+        );
+    }
+    (redacted, more)
 }
 
 fn contains_secret(text: &str) -> bool {
@@ -828,9 +917,24 @@ fn contains_secret(text: &str) -> bool {
             "sid",
             "csrf",
             "xsrf",
+            "backupcode",
+            "pass",
+            "totp",
+            "otp",
+            "pin",
+            "pwd",
+            "code",
+            "phpsessid",
+            "jsessionid",
+            "pw",
+            "jwt",
+            "sig",
+            "mfa",
+            "cert",
         ]
         .iter()
         .any(|w| text.to_ascii_lowercase().contains(w))
+        && !crabby_services::unitfiles::glued_secret_key(text)
     {
         return false;
     }
@@ -840,6 +944,79 @@ fn contains_secret(text: &str) -> bool {
         return true;
     }
     let lower = text.to_ascii_lowercase();
+    // Bare short-key shapes the identity early-return above
+    // must not wave through and the foundation may judge as
+    // identity/path (`backupcode:hunter2`, `pass:hunter2`,
+    // `totp:hunter2`, `backupcode/hunter2`): a denylisted
+    // key at a word boundary, a `:`/`/`/`=` separator, and
+    // an alphanumeric value is secret-shaped. A mere
+    // substring (`shipping:8080`, `code.service`) is not.
+    for word in [
+        "backupcode",
+        "phpsessid",
+        "jsessionid",
+        "pass",
+        "totp",
+        "otp",
+        "pin",
+        "pwd",
+        "code",
+        "sid",
+        "csrf",
+        "xsrf",
+        "pw",
+        "jwt",
+        "sig",
+        "mfa",
+        "cert",
+    ] {
+        let mut from = 0usize;
+        while let Some(rel) = lower[from..].find(word) {
+            let pos = from + rel;
+            let boundary = pos == 0
+                || !lower[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            let after = &lower[pos + word.len()..];
+            if boundary
+                && after.starts_with([':', '/', '='])
+                && after[1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+            {
+                return true;
+            }
+            from = pos + word.len();
+        }
+    }
+    // Glued compounds (`mysid:hunter2`, `mypw=hunter2`):
+    // an alphanumeric segment the shared glued rule calls a
+    // credential key, a `:`/`=` separator, and an
+    // alphanumeric value is secret-shaped even though no
+    // denylisted word sits at a word boundary.
+    {
+        let bytes = lower.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphanumeric() {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                    i += 1;
+                }
+                if crabby_services::unitfiles::glued_secret_key(&lower[start..i])
+                    && i < bytes.len()
+                    && matches!(bytes[i], b':' | b'=')
+                    && bytes.get(i + 1).is_some_and(|b| b.is_ascii_alphanumeric())
+                {
+                    return true;
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
     let mut cursor = 0usize;
     while let Some(rel) = lower[cursor..].find("digest ") {
         let pos = cursor + rel;
@@ -6014,11 +6191,99 @@ mod remy_1910_main_tests {
     fn supplement_pins() {
         assert!(!redact_secrets("bearer <redacted> password=hunter2").contains("hunter2"));
         assert!(redact_secrets("bearer <redacted> news").contains("news"));
+        let out = redact_secrets("password=\"correct horse\" token='battery staple'");
+        assert!(
+            !out.contains("correct") && !out.contains("battery"),
+            "{out}"
+        );
         let out = redact_secrets("Digest abc123 Digest def456");
         assert!(!out.contains("abc123") && !out.contains("def456"), "{out}");
         assert!(!redact_secrets("DIGEST abc123").contains("abc123"));
         assert!(!redact_secrets("pass = hunter2").contains("hunter2"));
         assert!(contains_secret("ghp_abc123token"));
         assert!(contains_secret("sid:hunter2"));
+    }
+
+    #[test]
+    fn remy_1923_contains_secret_and_separator_pins() {
+        for input in [
+            "backupcode:hunter2",
+            "pass:hunter2",
+            "totp:hunter2",
+            "backupcode/hunter2",
+            "otp:hunter2",
+            "pin:hunter2",
+            "pwd:hunter2",
+            "code:hunter2",
+        ] {
+            assert!(contains_secret(input), "{input}");
+        }
+        assert!(!contains_secret("example.service"));
+        assert!(!contains_secret("example.com:8080"));
+        assert!(!contains_secret("shipping:8080"));
+        assert!(!contains_secret("code.service"));
+        for input in [
+            "pass == hunter2",
+            "sid := hunter2",
+            "pass => hunter2",
+            "bearer abc123 csrf hunter",
+            "token:123456",
+            "sid:123456",
+            "password:123456",
+            "mysid=hunter2",
+        ] {
+            let out = redact_secrets(input);
+            assert!(
+                !out.contains("hunter") && !out.contains("123456"),
+                "{input:?} -> {out:?}"
+            );
+        }
+        assert_eq!(
+            redact_secrets("bearer <redacted> news"),
+            "bearer <redacted> news"
+        );
+    }
+
+    #[test]
+    fn remy_1934_glued_contains_and_bearer_pins() {
+        for input in [
+            "mysid:hunter2",
+            "dbpass:hunter2",
+            "appcode:hunter2",
+            "mypw:hunter2",
+            "myjwt:hunter2",
+            "mysig:hunter2",
+            "mymfa:hunter2",
+            "mycert:hunter2",
+            "pw:hunter2",
+            "jwt:hunter2",
+            "sig:hunter2",
+            "mfa:hunter2",
+            "cert:hunter2",
+            "mysid=hunter2",
+            "mypw=hunter2",
+        ] {
+            assert!(contains_secret(input), "{input}");
+        }
+        assert!(!contains_secret("example.com:8080"));
+        assert!(!contains_secret("shipping:8080"));
+        assert!(!contains_secret("code.service"));
+        for input in [
+            "mysid hunter2",
+            "dbpass hunter2",
+            "mypw hunter2",
+            "mysid == hunter2",
+            "pass === hunter2",
+            "pass:=hunter2",
+        ] {
+            let out = redact_secrets(input);
+            assert!(!out.contains("hunter2"), "{input:?} -> {out:?}");
+        }
+        // Bearer planted-marker tail with glued key + value.
+        let marker = ["bearer <", "redacted> mysid hunter"].concat();
+        let out = redact_secrets(&marker);
+        assert!(!out.contains("hunter"), "{marker:?} -> {out:?}");
+        let benign = ["bearer <", "redacted> news"].concat();
+        assert_eq!(redact_secrets(&benign), benign);
     }
 }
