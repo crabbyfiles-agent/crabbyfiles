@@ -17,6 +17,27 @@ version (currently 0.2.0, pre-release).
   error precedence (earliest invalid-or-duplicated index
   decides, validation winning a tie), pinned by precedence
   tests and a 50,000-entry owned-list test.
+### Chief 1111 cycle 2026-12-27: Backup catalog-consistency scan accounting
+- Residual from the bounded snapshot/partial scans
+  (#2018/#2032): `catalog_consistency` walked
+  `snapshots/` via `entries.flatten()`, so unreadable
+  entries were neither counted toward its 100,000-entry
+  cap nor reported (an all-unreadable catalog was
+  unbounded work and could still be called sound), and
+  it pulled one entry past the cap to prove truncation.
+  The catalog scan now counts every entry the OS yields
+  (snapshots, partials, dot entries, junk, unreadable)
+  toward `MAX_CATALOG_SCAN_ENTRIES`, never pulls past
+  the cap (exactly-at-cap reports truncated/unproven,
+  matching #2018/#2032), counts unreadable entries in
+  the new `CatalogReport::unreadable_entries` (any make
+  the catalog unsound), and names truncation/scan
+  errors in the report lines. `--catalog-check` already
+  exited 1 on unsound/truncated and now prints lines
+  from the same single scan it judged. A partial past
+  the cap behind over-cap junk remains unreachable by
+  discard re-runs alone; the catalog report now says so
+  and names the junk to clear by hand first.
 
 ### Chief 1041 cycle 2026-12-27: Search entry labels fold once
 

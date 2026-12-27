@@ -75,8 +75,17 @@ pub const MAX_PARTIAL_SNAPSHOTS: usize = 1_000;
 /// the scan stops (truncation, documented on
 /// [`list_partial_snapshots`]).
 pub const MAX_PARTIAL_SCAN_ENTRIES: usize = crate::MAX_SNAPSHOT_SCAN_ENTRIES;
-/// Most entries one catalog-consistency scan will examine.
-pub const MAX_CATALOG_SCAN_ENTRIES: usize = 100_000;
+/// Most `snapshots/` entries one catalog-consistency scan
+/// will examine, counting every entry the OS yields --
+/// complete snapshots, partials, non-partial dot entries,
+/// junk, and unreadable entries included, exactly as
+/// [`crate::MAX_SNAPSHOT_SCAN_ENTRIES`] counts for
+/// [`list_snapshots`] and [`MAX_PARTIAL_SCAN_ENTRIES`]
+/// counts for [`list_partial_snapshots`], whose value this
+/// matches. Past the cap the scan stops without pulling
+/// past it (truncation, documented on
+/// [`catalog_consistency`]).
+pub const MAX_CATALOG_SCAN_ENTRIES: usize = crate::MAX_SNAPSHOT_SCAN_ENTRIES;
 
 /// Which operation an interrupted partial belonged to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -479,6 +488,42 @@ pub fn discard_partial_snapshots(
     Ok(report)
 }
 
+/// The entries among the first `max_examined` entries, in
+/// OS directory order, plus how many of the examined
+/// entries were unreadable (`None`) and whether the scan
+/// was truncated. Every entry counts toward `max_examined`
+/// -- complete snapshots, partials, other dot entries,
+/// junk, and unreadable entries alike -- matching the
+/// [`list_snapshots`] / [`list_partial_snapshots`] scan
+/// caps. Entries past the cap are not pulled from the
+/// iterator at all, so scan work is bounded and a catalog
+/// of exactly the cap reports truncated: the scan cannot
+/// prove the directory ends there without pulling past
+/// the cap. Below the cap the returned entries (and
+/// therefore the classification) are unchanged from the
+/// unbounded walk, except unreadable entries are now
+/// counted instead of silently skipped.
+fn bounded_catalog_entries(
+    entries: impl Iterator<Item = Option<(String, PathBuf)>>,
+    max_examined: usize,
+) -> (Vec<(String, PathBuf)>, usize, bool) {
+    let mut kept = Vec::new();
+    let mut unreadable = 0usize;
+    let mut entries = entries;
+    let mut examined: usize = 0;
+    while examined < max_examined {
+        let Some(entry) = entries.next() else {
+            return (kept, unreadable, false);
+        };
+        examined += 1;
+        match entry {
+            Some(entry) => kept.push(entry),
+            None => unreadable += 1,
+        }
+    }
+    (kept, unreadable, true)
+}
+
 /// Whole-catalog consistency for one job as it lies on disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogReport {
@@ -495,16 +540,29 @@ pub struct CatalogReport {
     /// non-directories -- never listed, pruned or restored
     /// from, named here.
     pub not_directories: Vec<String>,
-    /// The scan stopped at [`MAX_CATALOG_SCAN_ENTRIES`]; counts
-    /// are a lower bound and the catalog is not called sound.
+    /// Entries the OS yielded but could not be read (or
+    /// whose metadata could not be read during the scan),
+    /// counted toward [`MAX_CATALOG_SCAN_ENTRIES`] like
+    /// every other entry. They cannot be classified, so
+    /// any unreadable entry makes the catalog unsound
+    /// instead of being silently skipped.
+    pub unreadable_entries: usize,
+    /// The scan stopped at [`MAX_CATALOG_SCAN_ENTRIES`]
+    /// entries examined without pulling past the cap, so
+    /// it cannot prove whether entries past the cap exist
+    /// (a catalog of exactly the cap reports the same);
+    /// counts are a lower bound and the catalog is not
+    /// called sound.
     pub truncated: bool,
     /// `snapshots/` could not be scanned: NOT sound (backup6).
     pub scan_error: Option<String>,
 }
 
 impl CatalogReport {
-    /// Sound catalog: chain has no issues and nothing under
-    /// `snapshots/` is unparseable or not a directory.
+    /// Sound catalog: chain has no issues, nothing under
+    /// `snapshots/` is unparseable or not a directory, no
+    /// entry was unreadable, and the scan proved it saw
+    /// the whole directory (not truncated).
     /// Partials do not make the catalog unsound (the complete
     /// snapshots still form their chain), but they block GC
     /// and are reported separately via [`Self::has_partials`].
@@ -514,6 +572,7 @@ impl CatalogReport {
             && self.chain.is_sound()
             && self.unparseable.is_empty()
             && self.not_directories.is_empty()
+            && self.unreadable_entries == 0
     }
 
     pub fn has_partials(&self) -> bool {
@@ -522,16 +581,17 @@ impl CatalogReport {
 
     pub fn summary(&self) -> String {
         format!(
-            "{} snapshot(s), chain {} issue(s)/{} warning(s), {} partial(s), {} unparseable, {} not-directories; catalog {}",
+            "{} snapshot(s), chain {} issue(s)/{} warning(s), {} partial(s), {} unparseable, {} not-directories, {} unreadable entr(ies); catalog {}",
             self.snapshots,
             self.chain.issues.len(),
             self.chain.warnings.len(),
             self.partials.len(),
             self.unparseable.len(),
             self.not_directories.len(),
+            self.unreadable_entries,
             if self.is_sound() { "sound" } else { "UNSOUND" }
         ) + if self.truncated {
-            "; scan truncated at the entry cap, counts are a lower bound"
+            "; scan truncated at the entry cap, counts are a lower bound and entries past the cap, if any, were not examined"
         } else {
             ""
         }
@@ -541,6 +601,29 @@ impl CatalogReport {
 /// Catalog consistency for a job: chain analysis plus every
 /// entry under `snapshots/` that normal listing skips, named.
 /// Read-only; deletes and repairs nothing.
+///
+/// Truncation, honestly: at most
+/// [`MAX_CATALOG_SCAN_ENTRIES`] entries of `snapshots/`
+/// are examined, counting every entry the OS yields --
+/// complete snapshots, partials, other dot entries, junk,
+/// and unreadable entries included, exactly as the
+/// [`list_snapshots`] and [`list_partial_snapshots`] scan
+/// caps count. Entries past the cap are not pulled at
+/// all, so a catalog of exactly the cap also reports
+/// truncated (completeness unproven) and is not called
+/// sound; below the cap the report is exact, as before,
+/// except unreadable entries are now counted and make
+/// the catalog unsound instead of being silently skipped.
+/// The scan examines entries in OS directory order, which
+/// is unspecified, so past the cap the named partials /
+/// unparseable / non-directory entries are a lower bound.
+/// In particular a partial past the cap behind over-cap
+/// junk is named by neither this report nor a discard
+/// pass, and discard re-runs alone may never reach it:
+/// the junk entries named here (a lower bound) must be
+/// cleared by hand first, after which re-running this
+/// check and discard brings more of the catalog into the
+/// scanned window.
 pub fn catalog_consistency(job: &BackupJob) -> CatalogReport {
     let snapshots = list_snapshots(job);
     let chain = analyze_chain(&snapshots, Some(&job.id));
@@ -549,6 +632,7 @@ pub fn catalog_consistency(job: &BackupJob) -> CatalogReport {
     let mut partials = Vec::new();
     let mut unparseable = Vec::new();
     let mut not_directories = Vec::new();
+    let mut unreadable_entries = 0usize;
     let mut truncated = false;
     let mut scan_error: Option<String> = None;
     match fs::symlink_metadata(job.snapshots_dir()) {
@@ -559,15 +643,16 @@ pub fn catalog_consistency(job: &BackupJob) -> CatalogReport {
     }
     if scan_error.is_none() {
         if let Ok(entries) = fs::read_dir(job.snapshots_dir()) {
-            let mut examined = 0usize;
-            for entry in entries.flatten() {
-                examined += 1;
-                if examined > MAX_CATALOG_SCAN_ENTRIES {
-                    truncated = true;
-                    break;
-                }
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let dir = entry.path();
+            let (kept, unreadable, scan_truncated) = bounded_catalog_entries(
+                entries.map(|e| {
+                    e.ok()
+                        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+                }),
+                MAX_CATALOG_SCAN_ENTRIES,
+            );
+            unreadable_entries = unreadable;
+            truncated = scan_truncated;
+            for (name, dir) in kept {
                 if name.starts_with(".partial-") {
                     partials.push(name);
                     continue;
@@ -578,7 +663,13 @@ pub fn catalog_consistency(job: &BackupJob) -> CatalogReport {
                             unparseable.push(name);
                         }
                     }
-                    _ => not_directories.push(name),
+                    Ok(_) => not_directories.push(name),
+                    // Vanished or unreadable between the
+                    // directory read and the stat: it was
+                    // examined and cannot be classified, so
+                    // count it unreadable (unsound) rather
+                    // than misnaming it a non-directory.
+                    Err(_) => unreadable_entries += 1,
                 }
             }
         } else if fs::symlink_metadata(job.snapshots_dir()).is_ok() {
@@ -594,6 +685,7 @@ pub fn catalog_consistency(job: &BackupJob) -> CatalogReport {
         partials,
         unparseable,
         not_directories,
+        unreadable_entries,
         truncated,
         scan_error,
     }
@@ -721,7 +813,7 @@ pub fn partial_report_lines(job: &BackupJob) -> Vec<String> {
             "partial list truncated at {MAX_PARTIAL_SNAPSHOTS}; more partials exist"
         )),
         Some(PartialTruncation::ScanCap) => lines.push(format!(
-            "partial list truncated after examining {MAX_PARTIAL_SCAN_ENTRIES} snapshots/ entries; partials past the cap, if any, are not listed"
+            "partial list truncated after examining {MAX_PARTIAL_SCAN_ENTRIES} snapshots/ entries; partials past the cap, if any, are not listed -- clear the over-cap catalog (see --catalog-check); discard re-runs alone may never reach a partial behind over-cap junk"
         )),
         None => {}
     }
@@ -756,12 +848,37 @@ pub fn partial_report_lines(job: &BackupJob) -> Vec<String> {
 /// non-directory entries named, exact totals first.
 /// Read-only; deletes and repairs nothing.
 pub fn catalog_report_lines(job: &BackupJob) -> Vec<String> {
-    let report = catalog_consistency(job);
+    catalog_report_lines_for(job, &catalog_consistency(job))
+}
+
+/// [`catalog_report_lines`] for an already-computed
+/// report, so a caller that also acts on the report
+/// (CLI exit code, agent log) prints lines from the same
+/// single scan it judged, never a second scan that could
+/// disagree under a racing writer.
+pub fn catalog_report_lines_for(job: &BackupJob, report: &CatalogReport) -> Vec<String> {
     let mut lines = vec![format!(
         "job {}: {}",
         report_name(&job.id),
         report.summary()
     )];
+    if let Some(error) = &report.scan_error {
+        lines.push(format!(
+            "scan error: {} (catalog not proven sound)",
+            report_name(error)
+        ));
+    }
+    if report.unreadable_entries > 0 {
+        lines.push(format!(
+            "{} unreadable entr(ies) under snapshots/ (counted toward the scan cap, could not be classified; catalog unsound)",
+            report.unreadable_entries
+        ));
+    }
+    if report.truncated {
+        lines.push(format!(
+            "catalog scan truncated after examining {MAX_CATALOG_SCAN_ENTRIES} snapshots/ entries; entries past the cap, if any, were not examined and counts are a lower bound -- clear the junk/unparseable/non-directory entries named below by hand and re-run; discard re-runs alone may never reach a partial past the cap behind over-cap junk"
+        ));
+    }
     bounded_rows(&mut lines, &report.chain.issues, "chain issue(s)", |i| {
         format!(
             "chain issue {}: {} ({})",
@@ -1432,5 +1549,146 @@ mod tests {
             "{}",
             lines.len()
         );
+    }
+    #[test]
+    fn bounded_catalog_entries_scan_cap_counts_every_entry() {
+        let entries = |raw: &[Option<&str>]| {
+            raw.iter()
+                .map(|n| n.map(|n| (n.to_string(), PathBuf::from(n))))
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        let scan = |raw: &[Option<&str>], cap: usize| {
+            let (kept, unreadable, truncated) = bounded_catalog_entries(entries(raw), cap);
+            (
+                kept.into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
+                unreadable,
+                truncated,
+            )
+        };
+        // Below the cap: every readable entry is kept in OS
+        // order for classification (dot entries and junk
+        // included), unreadable entries are counted rather
+        // than silently skipped, and completeness is proven.
+        assert_eq!(
+            scan(
+                &[
+                    Some(".hidden"),
+                    None,
+                    Some("20231114-221320"),
+                    Some(".partial-a"),
+                    Some("junk"),
+                ],
+                100,
+            ),
+            (
+                vec![
+                    ".hidden".to_string(),
+                    "20231114-221320".to_string(),
+                    ".partial-a".to_string(),
+                    "junk".to_string(),
+                ],
+                1,
+                false,
+            )
+        );
+        // Exactly at the cap: every entry is examined, but
+        // the scan never pulls past the cap (the
+        // list_snapshots / partial-scan semantics), so it
+        // cannot prove the directory ends there and
+        // reports truncated -- previously it pulled one
+        // entry past the cap to prove truncation.
+        assert_eq!(
+            scan(&[Some(".hidden"), None, Some(".partial-a")], 3),
+            (
+                vec![".hidden".to_string(), ".partial-a".to_string()],
+                1,
+                true,
+            )
+        );
+        // Over the cap: entries past it are never examined.
+        // Dot/junk/unreadable entries consume scan budget
+        // exactly like snapshots and partials do, so an
+        // unreadable entry can no longer hide work (or a
+        // partial behind it) from the cap accounting.
+        assert_eq!(
+            scan(
+                &[Some(".hidden"), None, Some("junk"), Some(".partial-a")],
+                3,
+            ),
+            (vec![".hidden".to_string(), "junk".to_string()], 1, true,)
+        );
+        // The iterator is not pulled past the cap at all:
+        // scan work is bounded even when every entry is
+        // unreadable (the old flatten() walk skipped those
+        // uncounted and unbounded).
+        let pulls = std::cell::Cell::new(0usize);
+        let endless = (0..).map(|_| {
+            pulls.set(pulls.get() + 1);
+            None::<(String, PathBuf)>
+        });
+        let (kept, unreadable, truncated) = bounded_catalog_entries(endless, 5);
+        assert_eq!(pulls.get(), 5);
+        assert!(kept.is_empty());
+        assert_eq!(unreadable, 5);
+        assert!(truncated);
+        // Production cap matches the other catalog scans.
+        assert_eq!(MAX_CATALOG_SCAN_ENTRIES, 100_000);
+        assert_eq!(MAX_CATALOG_SCAN_ENTRIES, crate::MAX_SNAPSHOT_SCAN_ENTRIES);
+        assert_eq!(MAX_CATALOG_SCAN_ENTRIES, MAX_PARTIAL_SCAN_ENTRIES);
+    }
+
+    #[test]
+    fn catalog_below_cap_is_exact_and_unreadable_or_truncated_is_unsound() {
+        let (_dir, job, _src) = fixture("catalog-exact");
+        run_backup(&job, 1_700_000_000).unwrap();
+        fs::create_dir_all(job.snapshots_dir().join(".hidden")).unwrap();
+        fs::write(job.snapshots_dir().join("junk.txt"), "x").unwrap();
+        let report = catalog_consistency(&job);
+        assert!(!report.truncated, "{report:?}");
+        assert_eq!(report.unreadable_entries, 0);
+        // Dot/junk entries are examined and classified, not
+        // skipped: the dot directory is unparseable, the
+        // junk file is not a directory.
+        assert_eq!(report.unparseable, vec![".hidden".to_string()]);
+        assert_eq!(report.not_directories, vec!["junk.txt".to_string()]);
+        assert!(!report.is_sound());
+        assert!(
+            report.summary().contains("0 unreadable"),
+            "{}",
+            report.summary()
+        );
+
+        // Unreadable entries, truncation, and a scan error
+        // each make the catalog unsound and are named in
+        // the report lines (the CLI --catalog-check exit
+        // code keys off is_sound(), so each exits 1).
+        let mut report = catalog_consistency(&job);
+        report.unparseable.clear();
+        report.not_directories.clear();
+        report.unreadable_entries = 2;
+        assert!(!report.is_sound());
+        let lines = catalog_report_lines_for(&job, &report);
+        assert!(
+            lines.iter().any(|l| l.contains("2 unreadable entr(ies)")),
+            "{lines:?}"
+        );
+        report.unreadable_entries = 0;
+        report.truncated = true;
+        assert!(!report.is_sound());
+        let lines = catalog_report_lines_for(&job, &report);
+        assert!(
+            lines.iter().any(|l| {
+                l.contains("catalog scan truncated")
+                    && l.contains("lower bound")
+                    && l.contains("discard re-runs alone may never reach")
+            }),
+            "{lines:?}"
+        );
+        report.truncated = false;
+        report.scan_error = Some("snapshots folder unreadable: test".into());
+        assert!(!report.is_sound());
+        let lines = catalog_report_lines_for(&job, &report);
+        assert!(lines.iter().any(|l| l.contains("scan error:")), "{lines:?}");
     }
 }

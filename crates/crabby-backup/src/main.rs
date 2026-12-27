@@ -13049,7 +13049,7 @@ fn main() {
         }
         if args.catalog_check.is_some() {
             let report = catalog_consistency(&job);
-            for line in catalog_report_lines(&job) {
+            for line in catalog_report_lines_for(&job, &report) {
                 println!("{line}");
             }
             if !report.is_sound() || report.has_partials() {
