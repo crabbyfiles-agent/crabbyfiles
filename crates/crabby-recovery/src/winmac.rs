@@ -15,9 +15,27 @@
 //! words — never invented restore points.
 
 use crate::{
-    format_unix_utc, now_unix, sane_point_time, sanitize_text, unix_from_ymd_hms, RestorePoint,
-    SnapshotKind,
+    format_unix_utc, now_unix, redact_secret_text, sane_point_time, sanitize_text,
+    unix_from_ymd_hms, RestorePoint, SnapshotKind,
 };
+
+/// Redact secrets BEFORE capping an excerpt/label: capping
+/// first can leave the surviving prefix of a
+/// `password=...`/userinfo value in the report and can hide
+/// the key that would have triggered redaction.
+fn redacted_capped(s: &str, cap_chars: usize) -> String {
+    sanitize_text(
+        &redact_secret_text(s)
+            .chars()
+            .take(cap_chars)
+            .collect::<String>(),
+    )
+}
+
+/// A single tool-output line longer than this is not a field
+/// line any of these tools prints; it is partial evidence,
+/// refused before cloning/splitting it into field values.
+const MAX_TOOL_LINE_BYTES: usize = 4096;
 
 /// Cap parsed points: tool output is hostile-sized input.
 const MAX_PARSED_POINTS: usize = 4096;
@@ -306,11 +324,14 @@ impl VssParser {
             return;
         }
         let created_label: String =
-            sanitize_text(self.creation.as_deref().unwrap_or("unknown time"))
-                .chars()
-                .take(64)
-                .collect();
+            redacted_capped(self.creation.as_deref().unwrap_or("unknown time"), 64);
         let created_unix = self.creation.as_deref().and_then(parse_vss_creation_time);
+        if self.creation.is_some() && created_unix.is_none() {
+            // A creation time we cannot parse (ambiguous
+            // locale date included) cannot date the inventory:
+            // partial evidence, nothing verifies beside it.
+            self.partial = true;
+        }
         let machines_match = match (&self.originating, &self.service) {
             (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
             _ => false,
@@ -428,6 +449,13 @@ impl VssParser {
             for &i in &self.set_indices {
                 self.points[i].verified = false;
             }
+        }
+        if !count_ok || self.creation_conflict {
+            // The set declares copies the listing does not
+            // show (or shows extra): the inventory is
+            // truncated/contradictory, not a clean enumeration
+            // of fewer points.
+            self.partial = true;
         }
         if let Some(guid) = self.set_guid.take() {
             self.set_guid_indices
@@ -577,6 +605,17 @@ pub fn parse_vssadmin_shadows_report(text: &str) -> (Vec<RestorePoint>, bool) {
             // nothing already read stays verified.
             parser.truncated = true;
             break;
+        }
+        if raw_line.len() > MAX_TOOL_LINE_BYTES {
+            parser.partial = true;
+            parser.truncated = true;
+            if parser.set_started {
+                parser.set_poison = true;
+            }
+            if parser.copy_started {
+                parser.copy_poison = true;
+            }
+            continue;
         }
         let line = raw_line.trim();
         if line.is_empty() {
@@ -759,6 +798,15 @@ pub fn parse_vssadmin_shadows_report(text: &str) -> (Vec<RestorePoint>, bool) {
     if parser.seen_no_copies && !parser.points.is_empty() {
         parser.partial = true;
     }
+    if parser.points.is_empty()
+        && !parser.seen_no_copies
+        && text.lines().any(|l| !l.trim().is_empty())
+    {
+        // Banner-only (or otherwise content-free) output is a
+        // truncated listing: only the explicit no-copies
+        // sentence proves a clean zero.
+        parser.partial = true;
+    }
     if parser.truncated || parser.partial {
         for point in &mut parser.points {
             point.verified = false;
@@ -768,7 +816,7 @@ pub fn parse_vssadmin_shadows_report(text: &str) -> (Vec<RestorePoint>, bool) {
     (parser.points, partial)
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct ReagentcInfo {
     pub winre_enabled: Option<bool>,
     pub winre_location: Option<String>,
@@ -776,6 +824,22 @@ pub struct ReagentcInfo {
     /// fields are unknown, not a clean enabled/disabled read
     /// from a truncated prefix.
     pub partial: bool,
+}
+
+impl std::fmt::Debug for ReagentcInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReagentcInfo")
+            .field("winre_enabled", &self.winre_enabled)
+            .field(
+                "winre_location",
+                &self
+                    .winre_location
+                    .as_deref()
+                    .map(|l| redacted_capped(l, 256)),
+            )
+            .field("partial", &self.partial)
+            .finish()
+    }
 }
 
 /// Parse `reagentc /info`:
@@ -789,6 +853,8 @@ pub fn parse_reagentc_info(text: &str) -> ReagentcInfo {
     let mut seen_status = false;
     let mut seen_location = false;
     let mut seen_ancillary: Vec<&str> = Vec::new();
+    let mut seen_header = false;
+    let mut seen_information = false;
     if text.contains('\0') {
         info.partial = true;
     }
@@ -796,6 +862,10 @@ pub fn parse_reagentc_info(text: &str) -> ReagentcInfo {
         if n >= 4096 {
             info.partial = true;
             break;
+        }
+        if line.len() > MAX_TOOL_LINE_BYTES {
+            info.partial = true;
+            continue;
         }
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("Windows RE status:") {
@@ -940,21 +1010,46 @@ pub fn parse_reagentc_info(text: &str) -> ReagentcInfo {
                     } else if prefix.contains("index") {
                         !v.is_empty() && v.len() <= 6 && v.bytes().all(|b| b.is_ascii_digit())
                     } else {
+                        // Local drive path only: `C:\...` with
+                        // real components — no drive-relative
+                        // `C:evil`, traversal, ADS colon, or
+                        // control/format characters.
                         v.is_empty()
-                            || ((v.len() >= 3
+                            || (v.len() >= 3
+                                && v.len() <= 512
                                 && v.as_bytes()[0].is_ascii_alphabetic()
-                                && v.as_bytes()[1] == b':')
-                                && !v.contains("://")
-                                && v.len() <= 512)
+                                && v.as_bytes()[1] == b':'
+                                && matches!(v.as_bytes()[2], b'\\' | b'/')
+                                && !v
+                                    .chars()
+                                    .any(|c| c.is_control() || crate::is_format_char(c))
+                                && v[3..].split(['\\', '/']).all(|part| {
+                                    !part.is_empty()
+                                        && part != "."
+                                        && part != ".."
+                                        && !part.ends_with(['.', ' '])
+                                        && !part.starts_with(' ')
+                                        && !part.contains([':', '<', '>', '"', '|', '?', '*'])
+                                }))
                     };
                     if !ok {
                         info.partial = true;
                     }
                 }
                 None => {
-                    if line != "Windows Recovery Environment (Windows RE) and system reset configuration"
-                        && line != "Information:"
+                    if line
+                        == "Windows Recovery Environment (Windows RE) and system reset configuration"
                     {
+                        if seen_header {
+                            info.partial = true;
+                        }
+                        seen_header = true;
+                    } else if line == "Information:" {
+                        if seen_information {
+                            info.partial = true;
+                        }
+                        seen_information = true;
+                    } else {
                         info.partial = true;
                     }
                 }
@@ -984,7 +1079,7 @@ pub fn parse_reagentc_info(text: &str) -> ReagentcInfo {
 
 // ---------- macOS tmutil parsers ----------
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct TmDestination {
     pub name: Option<String>,
     pub kind: Option<String>,
@@ -995,6 +1090,31 @@ pub struct TmDestination {
     /// appeared beside other content: destination state is
     /// unknown, not a clean "none configured".
     pub partial: bool,
+}
+
+impl std::fmt::Debug for TmDestination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Fields keep the exact identity; only rendering is
+        // redacted/capped (a volume name can carry
+        // `password=...`).
+        f.debug_struct("TmDestination")
+            .field(
+                "name",
+                &self.name.as_deref().map(|n| redacted_capped(n, 128)),
+            )
+            .field(
+                "kind",
+                &self.kind.as_deref().map(|k| redacted_capped(k, 64)),
+            )
+            .field(
+                "mount_point",
+                &self.mount_point.as_deref().map(|m| redacted_capped(m, 256)),
+            )
+            .field("id", &self.id.as_deref().map(|i| redacted_capped(i, 128)))
+            .field("configured", &self.configured)
+            .field("partial", &self.partial)
+            .finish()
+    }
 }
 
 /// Parse `tmutil destinationinfo`:
@@ -1058,10 +1178,13 @@ pub fn parse_tmutil_destinationinfo(text: &str) -> TmDestination {
             if configured_blocks > 1 {
                 // Multiple destinations: silently reporting
                 // the first omits the rest; state is partial
-                // until every destination is represented.
-                dest.configured = false;
-                dest.partial = true;
-                return dest;
+                // until every destination is represented, and
+                // no single destination's identity is retained
+                // for a caller to bind backups to.
+                return TmDestination {
+                    partial: true,
+                    ..TmDestination::default()
+                };
             }
             if first.is_some() {
                 extra_block = true;
@@ -1103,6 +1226,17 @@ pub fn parse_tmutil_destinationinfo(text: &str) -> TmDestination {
         dest.configured = false;
         dest.partial = true;
     }
+    if dest.partial {
+        // Partial/conflicting output proves no destination
+        // identity (same posture as reagentc/status clearing
+        // their fields): retaining name/mount/id invited a
+        // caller to bind backups to an unproven destination.
+        dest.configured = false;
+        dest.name = None;
+        dest.kind = None;
+        dest.mount_point = None;
+        dest.id = None;
+    }
     dest
 }
 
@@ -1114,6 +1248,10 @@ fn parse_tm_destination_block(lines: &[&str]) -> TmDestination {
     let mut url_ok = false;
     for line in lines {
         if line.trim().is_empty() {
+            continue;
+        }
+        if line.len() > MAX_TOOL_LINE_BYTES {
+            ambiguous = true;
             continue;
         }
         let Some((key, value)) = line.split_once(':') else {
@@ -1404,6 +1542,11 @@ fn tm_backup_stamp<'a>(path: &'a str, mount_point: Option<&str>) -> Option<&'a s
             && part.len() <= 255
             && !part.ends_with(['.', ' '])
             && !part.starts_with(' ')
+            // `:` is the legacy Mac separator (Finder swaps it
+            // with `/`) and `\` is no POSIX separator at all:
+            // a component carrying either is not a stable
+            // backup identity.
+            && !part.contains([':', '\\'])
     };
     // Components below the destination mount (or below
     // /Volumes/<volume> when no mount is known).
@@ -1442,7 +1585,7 @@ fn tm_backup_stamp<'a>(path: &'a str, mount_point: Option<&str>) -> Option<&'a s
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct TmStatus {
     pub running: Option<bool>,
     pub percent: Option<f64>,
@@ -1454,6 +1597,30 @@ pub struct TmStatus {
     /// Output was truncated or self-contradictory: status is
     /// unknown, not a clean idle read from a prefix.
     pub partial: bool,
+}
+
+impl std::fmt::Debug for TmStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TmStatus")
+            .field("running", &self.running)
+            .field("percent", &self.percent)
+            .field(
+                "destination_id",
+                &self
+                    .destination_id
+                    .as_deref()
+                    .map(|i| redacted_capped(i, 128)),
+            )
+            .field(
+                "destination_mount_point",
+                &self
+                    .destination_mount_point
+                    .as_deref()
+                    .map(|m| redacted_capped(m, 256)),
+            )
+            .field("partial", &self.partial)
+            .finish()
+    }
 }
 
 /// Parse `tmutil status` (old-style plist dict):
@@ -1472,6 +1639,10 @@ pub fn parse_tmutil_status(text: &str) -> TmStatus {
     let mut seen_known: Vec<String> = Vec::new();
     let mut seen_dest_id = false;
     let mut seen_dest_mount = false;
+    let mut raw_percent: Option<f64> = None;
+    let mut seen_header = false;
+    let mut seen_open_brace = false;
+    let mut seen_close_brace = false;
     if text.contains('\0') {
         status.partial = true;
     }
@@ -1479,6 +1650,10 @@ pub fn parse_tmutil_status(text: &str) -> TmStatus {
         if n >= 4096 {
             status.partial = true;
             break;
+        }
+        if line.len() > MAX_TOOL_LINE_BYTES {
+            status.partial = true;
+            continue;
         }
         // Exactly one ';' terminator, as tmutil prints:
         // trim_end_matches(';') repaired ";;", and a missing
@@ -1629,24 +1804,37 @@ pub fn parse_tmutil_status(text: &str) -> TmStatus {
                     if !ok {
                         status.partial = true;
                     }
-                    if k == "_raw_Percent"
-                        && status.percent.is_some()
-                        && quoted.and_then(parse_percent_fraction) != status.percent
-                    {
-                        status.partial = true;
+                    if k == "_raw_Percent" {
+                        raw_percent = quoted.and_then(parse_percent_fraction);
                     }
                 }
                 _ => {
                     status.partial = true;
                 }
             }
-        } else if !trimmed.is_empty()
-            && trimmed != "{"
-            && trimmed != "}"
-            && !trimmed.starts_with("Backup session status:")
-        {
+        } else if trimmed == "Backup session status:" {
+            if seen_header {
+                status.partial = true;
+            }
+            seen_header = true;
+        } else if trimmed == "{" {
+            if seen_open_brace {
+                status.partial = true;
+            }
+            seen_open_brace = true;
+        } else if trimmed == "}" {
+            if seen_close_brace {
+                status.partial = true;
+            }
+            seen_close_brace = true;
+        } else if !trimmed.is_empty() {
             status.partial = true;
         }
+    }
+    if raw_percent.is_some() && status.percent.is_some() && raw_percent != status.percent {
+        // `_raw_Percent` contradicting `Percent` is partial
+        // whichever order tmutil printed them in.
+        status.partial = true;
     }
     if seen_percent && !seen_running {
         status.partial = true;
@@ -1836,7 +2024,7 @@ fn run_capture(prog: &str, args: &[&str]) -> Result<(String, bool), String> {
             })
             .or_else(|| combined.lines().find(|l| !l.trim().is_empty()))
             .unwrap_or("");
-        let first: String = sanitize_text(chosen.trim()).chars().take(256).collect();
+        let first: String = redacted_capped(chosen.trim(), 256);
         Err(format!("{prog} {}: {first}", args.join(" ")))
     }
 }
@@ -1893,7 +2081,7 @@ pub(crate) fn detect_windows_restore(points: &mut Vec<RestorePoint>) -> Provider
                 }
             }
             let trunc_note = if truncated {
-                " Output was truncated; inventory is partial and no point is verified."
+                " Output was partial or conflicting; inventory is partial and no point is verified."
             } else {
                 ""
             };
@@ -1986,6 +2174,8 @@ pub(crate) fn detect_time_machine(points: &mut Vec<RestorePoint>) -> Provider {
                 status.partial = true;
                 status.running = None;
                 status.percent = None;
+                status.destination_id = None;
+                status.destination_mount_point = None;
             }
             // Destination binding: status naming another
             // destination (by ID or mount) is not this
@@ -2032,7 +2222,7 @@ pub(crate) fn detect_time_machine(points: &mut Vec<RestorePoint>) -> Provider {
                 }
             }
             let trunc_note = if truncated {
-                " Output was truncated; inventory is partial and no backup is verified."
+                " Output was partial or conflicting; inventory is partial and no backup is verified."
             } else {
                 ""
             };
@@ -2043,7 +2233,7 @@ pub(crate) fn detect_time_machine(points: &mut Vec<RestorePoint>) -> Provider {
                 status: ProviderStatus::Available,
                 detail: format!(
                     "Destination {} via tmutil; {count} backup(s) listed (unverified on hardware).{running_note}{status_err}{trunc_note}",
-                    dest.name.as_deref().map(sanitize_text).as_deref().unwrap_or("(unnamed)")
+                    dest.name.as_deref().map(|n| redacted_capped(n, 128)).as_deref().unwrap_or("(unnamed)")
                 ),
                 executable: Some("/usr/bin/tmutil".into()),
                 store_path: dest.mount_point,
@@ -2060,7 +2250,7 @@ pub(crate) fn detect_time_machine(points: &mut Vec<RestorePoint>) -> Provider {
             },
             detail: format!(
                 "Time Machine destination {} is configured but backups could not be listed ({e}). Listing usually needs Full Disk Access; no backups are claimed.{running_note}",
-                dest.name.as_deref().map(sanitize_text).as_deref().unwrap_or("(unnamed)")
+                dest.name.as_deref().map(|n| redacted_capped(n, 128)).as_deref().unwrap_or("(unnamed)")
             ),
             executable: Some("/usr/bin/tmutil".into()),
             store_path: dest.mount_point,
@@ -2912,5 +3102,150 @@ mod recovery7_tests {
             .partial
         );
         assert!(!parse_tmutil_status("{\nRunning = 0;\nStopping = 0;\n}\n").partial);
+    }
+}
+
+#[cfg(test)]
+mod recovery_depth2_tests {
+    use super::*;
+
+    fn complete_set(contained: u32, creation: &str) -> String {
+        format!(
+            "Contents of shadow copy set ID: {{11111111-2222-3333-4444-555555555555}}\n   Contained {contained} shadow copies at creation time: {creation}\n      Shadow Copy ID: {{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}}\n      Original Volume: (C:)\\\\?\\Volume{{99999999-8888-7777-6666-555555555555}}\\\n      Shadow Copy Volume: \\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy1\n      Originating Machine: DESKTOP-1\n      Service Machine: DESKTOP-1\n      Provider: 'Microsoft Software Shadow Copy provider 1.0'\n      Type: ClientAccessible\n      Attributes: Persistent, Client-accessible, No auto release, Differential\n"
+        )
+    }
+
+    #[test]
+    fn vss_count_mismatch_and_undatable_set_are_partial() {
+        // Declares 2 copies, lists 1: truncated inventory,
+        // not a clean enumeration of one point.
+        let (points, partial) =
+            parse_vssadmin_shadows_report(&complete_set(2, "12/15/2026 10:00:00 AM"));
+        assert_eq!(points.len(), 1);
+        assert!(partial && !points[0].verified, "{points:?}");
+        // Ambiguous locale date cannot date the inventory.
+        let (points, partial) =
+            parse_vssadmin_shadows_report(&complete_set(1, "05/12/2026 10:00:00 AM"));
+        assert!(partial && !points[0].verified, "{points:?}");
+        // Banner-only output is not a clean zero; the
+        // explicit no-copies sentence is.
+        let (points, partial) = parse_vssadmin_shadows_report(
+            "vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool\n(C) Copyright 2001-2013 Microsoft Corp.\n",
+        );
+        assert!(points.is_empty() && partial);
+        let (points, partial) = parse_vssadmin_shadows_report("No shadow copies found.\n");
+        assert!(points.is_empty() && !partial);
+        // Over-long line is partial evidence, refused whole.
+        let mut text = complete_set(1, "12/15/2026 10:00:00 AM");
+        text.push_str(&"x".repeat(MAX_TOOL_LINE_BYTES + 1));
+        text.push('\n');
+        let (points, partial) = parse_vssadmin_shadows_report(&text);
+        assert!(partial && points.iter().all(|p| !p.verified));
+    }
+
+    #[test]
+    fn reagentc_duplicate_header_and_ancillary_path_strict() {
+        let base = "Windows Recovery Environment (Windows RE) and system reset configuration\nInformation:\nWindows RE status: Enabled\nWindows RE location: C:\\Recovery\\WindowsRE\n";
+        assert!(!parse_reagentc_info(base).partial);
+        assert!(parse_reagentc_info(&format!("{base}Information:\n")).partial);
+        for bad in [
+            "Recovery image location: C:evil\\install.wim\n",
+            "Recovery image location: C:\\..\\install.wim\n",
+            "Recovery image location: C:\\dir\\file.wim:ads\n",
+            "Recovery image location: \\\\server\\share\\install.wim\n",
+        ] {
+            assert!(
+                parse_reagentc_info(&format!("{base}{bad}")).partial,
+                "{bad}"
+            );
+        }
+        assert!(
+            !parse_reagentc_info(&format!(
+                "{base}Recovery image location: C:\\RecoveryImage\\install.wim\n"
+            ))
+            .partial
+        );
+    }
+
+    #[test]
+    fn tm_partial_destination_retains_no_identity() {
+        // Complete block beside a stray block: partial, and
+        // no name/mount/id survives for a caller to bind to.
+        let text = "Name : Backup\nKind : Local\nMount Point : /Volumes/Backup\nID : 12345678-1234-1234-1234-1234567890AB\n====================\nName : Stray\n";
+        let dest = parse_tmutil_destinationinfo(text);
+        assert!(!dest.configured && dest.partial, "{dest:?}");
+        assert!(dest.name.is_none() && dest.mount_point.is_none() && dest.id.is_none());
+        // Two complete destinations likewise retain neither.
+        let two = format!("{text}Kind : Local\nMount Point : /Volumes/Stray\nID : 12345678-1234-1234-1234-1234567890CD\n");
+        let dest = parse_tmutil_destinationinfo(&two);
+        assert!(!dest.configured && dest.partial, "{dest:?}");
+        assert!(dest.name.is_none() && dest.mount_point.is_none() && dest.id.is_none());
+    }
+
+    #[test]
+    fn tm_status_raw_percent_order_independent_and_header_exact() {
+        // _raw_Percent before Percent still cross-checks.
+        assert!(
+            parse_tmutil_status(
+                "{\nRunning = 1;\n_raw_Percent = \"0.9\";\nPercent = \"0.1\";\n}\n"
+            )
+            .partial
+        );
+        assert!(
+            !parse_tmutil_status(
+                "Backup session status:\n{\nRunning = 1;\n_raw_Percent = \"0.1\";\nPercent = \"0.1\";\n}\n"
+            )
+            .partial
+        );
+        // Header with trailing garbage / duplicated braces.
+        assert!(
+            parse_tmutil_status("Backup session status: garbage\n{\nRunning = 0;\n}\n").partial
+        );
+        assert!(parse_tmutil_status("{\n{\nRunning = 0;\n}\n").partial);
+        assert!(parse_tmutil_status("{\nRunning = 0;\n}\n}\n").partial);
+    }
+
+    #[test]
+    fn tm_backup_components_refuse_colon_and_backslash() {
+        for bad in [
+            "/Volumes/Ba:ckup/2026-12-15-101500.backup\n",
+            "/Volumes/Backup/Backups.backupdb/My:Mac/2026-12-15-101500\n",
+            "/Volumes/Backup/Backups.backupdb/My\\Mac/2026-12-15-101500\n",
+        ] {
+            let (points, partial) = parse_tmutil_listbackups_report(bad);
+            assert!(points.is_empty() && partial, "{bad}");
+        }
+    }
+
+    #[test]
+    fn winmac_debug_and_labels_redact_secrets() {
+        let secret = "hunter2hunter2";
+        let dest = TmDestination {
+            name: Some(format!("password={secret}")),
+            kind: Some("Local".into()),
+            mount_point: Some(format!("/Volumes/password={secret}")),
+            id: Some("12345678-1234-1234-1234-1234567890AB".into()),
+            configured: true,
+            partial: false,
+        };
+        let info = ReagentcInfo {
+            winre_enabled: Some(true),
+            winre_location: Some(format!("C:\\password={secret}\\Recovery\\WindowsRE")),
+            partial: false,
+        };
+        let status = TmStatus {
+            running: Some(true),
+            percent: Some(0.5),
+            destination_id: None,
+            destination_mount_point: Some(format!("/Volumes/token={secret}")),
+            partial: false,
+        };
+        let rendered = format!("{dest:?} {info:?} {status:?}");
+        assert!(!rendered.contains(secret), "{rendered}");
+        // VSS creation label carrying a secret redacts too.
+        let (points, _) =
+            parse_vssadmin_shadows_report(&complete_set(1, &format!("password={secret}")));
+        assert!(!points[0].label.contains(secret), "{}", points[0].label);
+        assert!(!points[0].created_label.contains(secret));
     }
 }

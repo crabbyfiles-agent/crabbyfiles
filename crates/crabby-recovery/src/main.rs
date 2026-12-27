@@ -37,7 +37,7 @@ use crabby_suite_ui::{
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
-use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::framebuffer::{DamageRect, DamageSet};
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
@@ -131,19 +131,48 @@ fn accent_ink(app: &App) -> Color {
 /// characters (bidi overrides, zero-width, escapes) into the
 /// window, and a hostile megabyte-long label is capped
 /// before it is measured or rasterised.
+/// Redact BEFORE capping, with bounded work: redaction runs
+/// over a window `cap + 4096` chars wide so a secret that
+/// straddles the display cap (bare `user:pass@host` whose
+/// `@` sits past the cap, a key whose `=` does) is still
+/// recognised whole instead of leaking its capped prefix.
+/// If the window itself cuts a token in half, that final
+/// partial token is dropped outright: its unseen tail could
+/// be what makes it a credential, so no prefix of it is
+/// shown. Only then is the result capped to `cap` chars.
+fn capped_clean(s: &str, cap: usize) -> String {
+    let window_cap = cap + 4096;
+    let window: String = s.chars().take(window_cap).collect();
+    let mut clean = sanitize_text(&redact_secret_text(&window));
+    let mut chars = s.chars();
+    let cut_mid_token = chars.nth(window_cap).is_some_and(|next| {
+        !next.is_whitespace()
+            && window
+                .chars()
+                .last()
+                .is_some_and(|last| !last.is_whitespace())
+    });
+    if cut_mid_token {
+        match clean.rfind(char::is_whitespace) {
+            Some(idx) => clean.truncate(idx),
+            None => clean.clear(),
+        }
+    }
+    clean.chars().take(cap).collect()
+}
+
 fn gui_clean(s: &str) -> String {
-    sanitize_text(&redact_secret_text(
-        &s.chars().take(4096).collect::<String>(),
-    ))
+    capped_clean(s, 4096)
 }
 
 /// Sanitized, capped echo of a path/value in terminal output:
 /// a hostile path must not inject escapes or flood stderr.
+/// Redaction precedes the cap (see `capped_clean`); the
+/// length probe is bounded, never a full scan of hostile
+/// input.
 fn echo_capped(s: &str) -> String {
-    let clean = sanitize_text(&redact_secret_text(
-        &s.chars().take(256).collect::<String>(),
-    ));
-    if s.chars().count() > 256 {
+    let clean = capped_clean(s, 256);
+    if s.chars().take(257).count() > 256 {
         format!("{clean}…")
     } else {
         clean
@@ -232,11 +261,19 @@ impl Text {
         self.draw(p, s, cx - self.width(s, size) / 2.0, baseline, size, color);
     }
     fn fit(&self, s: &str, size: f32, max: f32) -> String {
+        // No room even for the ellipsis: draw nothing rather
+        // than an ellipsis overflowing its panel.
+        if !max.is_finite() || max <= 0.0 {
+            return String::new();
+        }
         let s = &gui_clean(s);
         // Incremental width with a char ceiling: re-measuring a
         // growing prefix per char is O(n^2) on a hostile label
         // (e.g. hundreds of thousands of zero-width chars).
         let ellipsis_w = self.width("…", size);
+        if max < ellipsis_w {
+            return String::new();
+        }
         let mut out = String::new();
         let mut w = 0.0f32;
         for ch in s.chars().take(512) {
@@ -260,28 +297,61 @@ impl Text {
         out
     }
     fn wrap(&self, s: &str, size: f32, max_w: f32, max_lines: usize) -> Vec<String> {
+        if !max_w.is_finite() || max_w <= 0.0 || max_lines == 0 {
+            return Vec::new();
+        }
         let s = &gui_clean(s);
         let mut lines: Vec<String> = Vec::new();
         let mut cur = String::new();
+        // Bounded word scan; anything past the caps (or past
+        // max_lines) is truncation and must say so with an
+        // ellipsis on the last line, never vanish silently.
+        let mut truncated = s.split_whitespace().take(257).count() > 256;
         for word in s.split_whitespace().take(256) {
+            if word.chars().take(257).count() > 256 {
+                truncated = true;
+            }
             let word: String = word.chars().take(256).collect();
+            // A single word wider than the panel is ellipsized
+            // to fit, not drawn overflowing the panel edge.
+            let word = if self.width(&word, size) > max_w {
+                truncated = true;
+                self.fit(&word, size, max_w)
+            } else {
+                word
+            };
+            if word.is_empty() {
+                continue;
+            }
             let cand = if cur.is_empty() {
                 word.clone()
             } else {
                 format!("{cur} {word}")
             };
-            if self.width(&cand, size) <= max_w || cur.is_empty() {
+            if self.width(&cand, size) <= max_w {
                 cur = cand;
             } else {
                 lines.push(cur);
                 if lines.len() >= max_lines {
-                    return lines;
+                    truncated = true;
+                    cur = String::new();
+                    break;
                 }
                 cur = word;
             }
         }
         if !cur.is_empty() && lines.len() < max_lines {
             lines.push(cur);
+        } else if !cur.is_empty() {
+            truncated = true;
+        }
+        if truncated {
+            if let Some(last) = lines.last_mut() {
+                let marked = self.fit(&format!("{last}…"), size, max_w);
+                if !marked.is_empty() {
+                    *last = marked;
+                }
+            }
         }
         lines
     }
@@ -324,6 +394,27 @@ enum Field {
     Label,
     Phrase,
     Admin,
+}
+
+/// Identity of a pointer target for press-release
+/// same-target activation (see `hit_target`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PressTarget {
+    DialogClose,
+    DialogPrimary,
+    DialogLabel,
+    DialogPhrase,
+    DialogAdmin,
+    DialogBody,
+    Accent,
+    Theme(usize),
+    Refresh,
+    Nav(usize),
+    FooterPrimary,
+    FooterSecondary,
+    PointRow(usize),
+    ResetRow(usize),
+    Other,
 }
 
 /// Derived view data cached between frames: readiness,
@@ -383,6 +474,18 @@ struct App {
     /// of the machine that may have changed, cannot be
     /// reviewed as if fresh.
     create_confirm_since: Option<Instant>,
+    /// Generation the current confirmation was typed against
+    /// (dialog open/close, label edit and refresh all bump
+    /// `generation`); a confirmation whose generation no
+    /// longer matches can never be reviewed.
+    confirm_generation: Option<u64>,
+    generation: u64,
+    /// Press-release activation: the target pressed (and the
+    /// generation at press time). Activation fires on
+    /// release only over the same target in the same
+    /// generation, so press-drag-release elsewhere — or a
+    /// state change mid-press — activates nothing.
+    press: Option<(PressTarget, u64)>,
     focus: Field,
     /// Review outcome plus the gate verdict at review time
     /// (the confirmation is consumed by reviewing, so the
@@ -399,6 +502,13 @@ struct App {
 
 /// A typed confirmation is fresh for two minutes.
 const CONFIRM_TTL: Duration = Duration::from_secs(120);
+
+/// Dwell: a confirmation younger than this cannot be
+/// reviewed yet, so a paste-and-click (or a click-through
+/// double-click that opened the dialog) cannot mint a
+/// review in the same instant the phrase appears. Typing
+/// the phrase by hand always exceeds it.
+const CONFIRM_DWELL: Duration = Duration::from_millis(600);
 
 impl App {
     fn new(theme: Theme, demo: bool, section: Section, locale: Locale) -> Self {
@@ -444,6 +554,9 @@ impl App {
             create_phrase: String::new(),
             create_admin: false,
             create_confirm_since: None,
+            confirm_generation: None,
+            generation: 0,
+            press: None,
             focus: Field::Label,
             dialog_result: None,
             locale,
@@ -457,10 +570,23 @@ impl App {
     /// rescan, label edit or dialog reopen voids the typed
     /// phrase and admin acknowledgement (provider re-pick on
     /// refresh must not inherit a phrase typed for another).
+    /// Status text is stored already redacted/sanitized/
+    /// capped (redact-before-cap), never raw: a dispatch
+    /// message echoing a label or target must not sit in
+    /// state — or reach the status bar — with a secret in it.
+    fn set_status(&mut self, msg: String) {
+        self.status = capped_clean(&msg, 512);
+    }
+
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     fn clear_create_confirmation(&mut self) {
         self.create_phrase.clear();
         self.create_admin = false;
         self.create_confirm_since = None;
+        self.confirm_generation = None;
         self.dialog_result = None;
     }
 
@@ -470,8 +596,10 @@ impl App {
     fn touch_create_confirmation(&mut self) {
         if self.create_phrase.is_empty() && !self.create_admin {
             self.create_confirm_since = None;
+            self.confirm_generation = None;
         } else if self.create_confirm_since.is_none() {
             self.create_confirm_since = Some(Instant::now());
+            self.confirm_generation = Some(self.generation);
         }
     }
 
@@ -507,10 +635,12 @@ impl App {
     /// never inherits a phrase/admin tick from before.
     fn close_dialog(&mut self) {
         self.dialog = None;
+        self.bump_generation();
         self.clear_create_confirmation();
     }
 
     fn open_create_dialog(&mut self) {
+        self.bump_generation();
         self.clear_create_confirmation();
         self.dialog = Some(Dialog::Create);
         self.focus = Field::Label;
@@ -523,6 +653,7 @@ impl App {
         if self.dialog.is_some() {
             return;
         }
+        self.bump_generation();
         self.clear_create_confirmation();
         if self.state.sample_data {
             self.status = "Sample data (--demo): refresh keeps the sample set.".into();
@@ -546,11 +677,12 @@ impl App {
             "ok",
             "Read-only rescan from the GUI.",
         );
-        self.status = format!(
-            "Rescanned: {} provider(s), {} restore point(s). No commands were run.",
+        self.set_status(format!(
+            "Rescanned: {} provider(s) ({} usable), {} restore point(s). No commands were run.",
             self.state.providers.len(),
+            self.state.usable_providers(),
             self.state.points.len()
-        );
+        ));
     }
 
     /// Age-based derived data (readiness/retention) refreshes
@@ -583,6 +715,9 @@ impl App {
             .min(i32::MAX as usize) as i32;
         let last = (self.state.points.len() - 1).min(i32::MAX as usize) as i32;
         let next = cur.saturating_add(delta).clamp(0, last) as usize;
+        if self.selected.as_deref() != Some(self.state.points[next].id.as_str()) {
+            self.bump_generation();
+        }
         self.selected = Some(self.state.points[next].id.clone());
         if next < self.scroll {
             self.scroll = next;
@@ -602,9 +737,38 @@ impl App {
     }
 
     fn review_create_plan(&mut self) {
-        if self.expire_create_confirmation() {
+        self.review_create_plan_at(Instant::now());
+    }
+
+    fn review_create_plan_at(&mut self, now: Instant) {
+        if self.expire_create_confirmation_at(now) {
             self.dialog_result = Some((self.status.clone(), false));
             return;
+        }
+        // Generation binding: a confirmation typed against an
+        // earlier dialog/label/state generation never reviews
+        // the current one, even if the fields still hold it.
+        if (!self.create_phrase.is_empty() || self.create_admin)
+            && self.confirm_generation != Some(self.generation)
+        {
+            self.clear_create_confirmation();
+            self.set_status(
+                "Confirmation no longer matches this dialog; type the phrase and acknowledge again."
+                    .into(),
+            );
+            self.dialog_result = Some((self.status.clone(), false));
+            return;
+        }
+        // Dwell: too-fresh confirmations wait, unconsumed.
+        if let Some(since) = self.create_confirm_since {
+            if now.duration_since(since) < CONFIRM_DWELL {
+                self.set_status(
+                    "Confirmation just entered; wait a moment, check the gates, then review."
+                        .into(),
+                );
+                self.dialog_result = Some((self.status.clone(), false));
+                return;
+            }
         }
         let perms: BTreeSet<Permission> =
             [Permission::Read, Permission::Plan].into_iter().collect();
@@ -622,14 +786,15 @@ impl App {
         )
         .gates_passed();
         let resp = agent_dispatch(&self.state, Actor::Human, &perms, &req, &mut self.audit);
-        self.dialog_result = Some((resp.message.clone(), gates_passed));
-        self.status = resp.message;
+        self.set_status(resp.message);
+        self.dialog_result = Some((self.status.clone(), gates_passed));
         // Consumed: one confirmation reviews once. Re-review
         // needs the phrase typed and admin ticked again; the
         // result above stays until a gate input changes.
         self.create_phrase.clear();
         self.create_admin = false;
         self.create_confirm_since = None;
+        self.confirm_generation = None;
     }
 
     fn request_restore(&mut self) {
@@ -638,7 +803,7 @@ impl App {
         let mut req = AgentRequest::new("recovery.restore");
         req.target = self.selected.clone().unwrap_or_default();
         let resp = agent_dispatch(&self.state, Actor::Human, &perms, &req, &mut self.audit);
-        self.status = resp.message;
+        self.set_status(resp.message);
     }
 
     fn open_reset_dialog(&mut self, reset_id: &str) {
@@ -647,7 +812,8 @@ impl App {
         let mut req = AgentRequest::new("recovery.reset");
         req.target = format!("reset:{reset_id}");
         let resp = agent_dispatch(&self.state, Actor::Human, &perms, &req, &mut self.audit);
-        self.status = resp.message;
+        self.set_status(resp.message);
+        self.bump_generation();
         self.clear_create_confirmation();
         self.dialog = Some(Dialog::Reset(reset_id.to_string()));
     }
@@ -662,7 +828,8 @@ impl App {
             &AgentRequest::new("recovery.plan_drive"),
             &mut self.audit,
         );
-        self.status = resp.message;
+        self.set_status(resp.message);
+        self.bump_generation();
         self.clear_create_confirmation();
         self.dialog = Some(Dialog::Drive);
     }
@@ -862,7 +1029,11 @@ fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, style: 
     p.border(r, r.height() / 2.0, stroke::HAIRLINE, pal.line);
     text.draw_center(
         p,
-        label,
+        &text.fit(
+            label,
+            type_token(13.5),
+            (r.width() - space_token(16.0)).max(0.0),
+        ),
         r.center().x,
         r.center().y + 5.0,
         type_token(13.5),
@@ -1140,10 +1311,14 @@ fn draw_clipped(
     draw_sidebar(app, text, &mut p, &l);
 
     let score = app.derived.score;
+    // Sample counts say so in the subtitle itself: the
+    // SAMPLE DATA badge can clip away at narrow widths, and
+    // the counts must not then read as this machine's.
     let sub = format!(
-        "{}  \u{b7}  {} restore point(s)  \u{b7}  readiness {}% ({})  \u{b7}  destructive actions disabled",
+        "{}  \u{b7}  {} {}restore point(s)  \u{b7}  readiness {}% ({})  \u{b7}  destructive actions disabled",
         app.state.platform.label(),
         app.state.points.len(),
+        if app.state.sample_data { "sample " } else { "" },
         score,
         RecoveryState::readiness_label(score)
     );
@@ -1296,7 +1471,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let (title, body) = match app.ui_state {
         UiState::Empty => (
             "No restore points to show",
-            "Nothing was found on this machine yet. Set up Timeshift or Snapper, then press Refresh.",
+            "Nothing was found on this machine yet. Set up a snapshot provider for this OS, then press Refresh.",
         ),
         UiState::Error => (
             "Recovery scan could not be read",
@@ -1331,16 +1506,27 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
     if app.ui_state == UiState::Loading {
-        // Indeterminate bar (render QA only; live refresh is
+        // Indeterminate segments, not a determinate-looking
+        // 40% fill (render QA only; live refresh is
         // synchronous and never shows this).
         let bar = Rect::new(card.center().x - 110.0, card.bottom() - 42.0, 220.0, 6.0);
         p.rounded_rect(bar, 3.0, pal.line);
-        p.rounded_rect(
-            Rect::new(bar.x(), bar.y(), 88.0, 6.0),
-            3.0,
-            accent_fill(app),
-        );
+        for seg_x in [bar.x() + 18.0, bar.x() + 96.0, bar.x() + 174.0] {
+            p.rounded_rect(Rect::new(seg_x, bar.y(), 28.0, 6.0), 3.0, accent_fill(app));
+        }
     }
+    // Forced states exist only in render QA over whatever
+    // scan is behind the card; the card must say it is
+    // simulated so a screenshot cannot pass as a live
+    // empty/error/loading machine state.
+    text.draw_center(
+        p,
+        "Simulated state (render QA only)",
+        card.center().x,
+        card.bottom() - 16.0,
+        type_token(11.5),
+        warn(app),
+    );
 }
 
 fn section_key(section: Section) -> I18nKey {
@@ -1372,6 +1558,12 @@ fn build_hits(app: &App, w: f32, h: f32) -> (Hits, Vec<(String, Rect)>) {
                 id: &str,
                 label: &str,
                 selected: bool| {
+        // Never expose a clipped/off-window target to
+        // keyboard/AT: activating its centre could fire a
+        // control the user cannot fully see.
+        if r.x() < 0.0 || r.y() < 0.0 || r.right() > w || r.bottom() > h {
+            return;
+        }
         hits.push_semantic(r, id, HitMeta::button(label.to_string()).selected(selected));
         rects.push((id.to_string(), r));
     };
@@ -1491,9 +1683,26 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         }
     }
 
-    // Providers mini-list pinned to the sidebar foot.
-    let base =
-        l.sidebar.bottom() - 16.0 - app.state.providers.len() as f32 * row_pitch::PROVIDER - 28.0;
+    // Providers mini-list pinned to the sidebar foot, capped
+    // to the rows that fit below the nav: an unbounded list
+    // drew every provider offscreen each frame and pushed
+    // the heading over the nav. Overflow says so.
+    let nav_bottom = l.nav[4].bottom();
+    let max_rows = (((l.sidebar.bottom() - 16.0 - 28.0) - (nav_bottom + 36.0))
+        / row_pitch::PROVIDER)
+        .floor()
+        .max(0.0) as usize;
+    let total = app.state.providers.len();
+    let shown = if total > max_rows {
+        max_rows.saturating_sub(1)
+    } else {
+        total
+    };
+    let rows = shown + usize::from(total > shown && max_rows > 0);
+    let base = l.sidebar.bottom() - 16.0 - rows as f32 * row_pitch::PROVIDER - 28.0;
+    if max_rows == 0 {
+        return;
+    }
     text.draw(
         p,
         tr(app.locale, I18nKey::Providers),
@@ -1502,7 +1711,8 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         type_token(11.5),
         white_a,
     );
-    for (i, provider) in app.state.providers.iter().enumerate() {
+    let status_right = l.sidebar.right() - space_token(16.0);
+    for (i, provider) in app.state.providers.iter().take(shown).enumerate() {
         let y = base + 22.0 + i as f32 * row_pitch::PROVIDER;
         p.circle(
             Point::new(34.0, y - 4.0),
@@ -1510,7 +1720,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             status_color(app, provider.status),
         );
         let status_w = text.width(provider.status.label(), type_token(11.5));
-        let name_max = (248.0 - status_w - 10.0) - 48.0;
+        let name_max = (status_right - status_w - 10.0) - 48.0;
         text.draw(
             p,
             &text.fit(
@@ -1520,7 +1730,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                     provider.name()
                 },
                 type_token(13.0),
-                name_max.max(40.0),
+                name_max.max(0.0),
             ),
             48.0,
             y,
@@ -1530,9 +1740,19 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text.draw_right(
             p,
             provider.status.label(),
-            248.0,
+            status_right,
             y,
             type_token(11.5),
+            white_a,
+        );
+    }
+    if total > shown {
+        text.draw(
+            p,
+            &format!("+{} more providers", total - shown),
+            48.0,
+            base + 22.0 + shown as f32 * row_pitch::PROVIDER,
+            type_token(12.0),
             white_a,
         );
     }
@@ -1605,6 +1825,56 @@ fn checklist_panel(
             t.text_faint,
         );
     }
+}
+
+/// Silent truncation is a lie by omission: rows clipped by
+/// the content bottom are counted out loud.
+fn draw_overflow_note(app: &App, text: &Text, p: &mut Painter, content: Rect, hidden: usize) {
+    if hidden == 0 {
+        return;
+    }
+    let label = format!("+{hidden} more not shown (enlarge window)");
+    let w = text.width(&label, type_token(12.0)) + space_token(20.0);
+    let r = Rect::new(
+        content.right() - w,
+        content.bottom() - control_token(26.0),
+        w,
+        control_token(26.0),
+    );
+    p.rounded_rect(
+        r,
+        radius_token(13.0),
+        app_palette(app.theme.kind).content.with_alpha(255),
+    );
+    p.border(
+        r,
+        radius_token(13.0),
+        stroke::HAIRLINE,
+        app.theme.border.with_alpha(255),
+    );
+    text.draw_center(
+        p,
+        &label,
+        r.center().x,
+        r.center().y + 4.0,
+        type_token(12.0),
+        app.theme.text_muted,
+    );
+}
+
+fn draw_empty_section(app: &App, text: &Text, p: &mut Painter, content: Rect, msg: &str) {
+    text.draw_center(
+        p,
+        &text.fit(
+            msg,
+            type_token(14.0),
+            (content.width() - space_token(48.0)).max(0.0),
+        ),
+        content.center().x,
+        content.y() + 140.0,
+        type_token(14.0),
+        app.theme.text_muted,
+    );
 }
 
 fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
@@ -1802,13 +2072,22 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             type_token(16.0),
             t.text,
         );
-        let detail = app
+        // Capped join: provider count/detail size must not
+        // build an unbounded string per frame.
+        let mut detail = app
             .state
             .providers
             .iter()
+            .take(6)
             .map(|pr| format!("{}: {}", pr.name(), pr.detail))
             .collect::<Vec<_>>()
             .join("  ");
+        if app.state.providers.len() > 6 {
+            detail.push_str(&format!(
+                "  (+{} more providers)",
+                app.state.providers.len() - 6
+            ));
+        }
         let lines = text.wrap(&detail, type_token(13.0), table.width() - 160.0, 3);
         for (i, line) in lines.iter().enumerate() {
             text.draw_center(
@@ -1822,7 +2101,7 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         }
         text.draw_center(
             p,
-            "Nothing is invented: set up Timeshift or Snapper, then Refresh.",
+            "Nothing is invented: set up a snapshot provider for this OS, then Refresh.",
             cx,
             table.y() + 158.0 + lines.len() as f32 * 19.0 + 8.0,
             type_token(13.0),
@@ -1973,7 +2252,12 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             );
             text.draw_wrapped(
                 p,
-                &reasons.join("  \u{b7}  "),
+                &reasons
+                    .iter()
+                    .take(6)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("  \u{b7}  "),
                 table.x() + space_token(20.0),
                 strip_y + 50.0,
                 type_token(12.5),
@@ -2001,16 +2285,22 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 app,
                 text,
                 p,
-                if point.verified {
-                    "Verified on disk"
-                } else if app.state.sample_data {
+                // Sample first: sample data must never claim
+                // on-disk verification, whatever its flags say.
+                if app.state.sample_data {
                     "Sample data"
+                } else if point.verified {
+                    "Verified on disk"
                 } else {
                     "Unverified"
                 },
                 detail.right() - space_token(16.0),
                 detail.y() + 22.0,
-                if point.verified { good(app) } else { warn(app) },
+                if point.verified && !app.state.sample_data {
+                    good(app)
+                } else {
+                    warn(app)
+                },
             );
             text.draw_wrapped(
                 p,
@@ -2058,7 +2348,14 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 13.0),
                 t.text_muted,
             );
-            let notes = app.state.notes.join(" ");
+            let notes = app
+                .state
+                .notes
+                .iter()
+                .take(6)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
             text.draw(
                 p,
                 &text.fit(&notes, type_token(12.5), detail.width() - space_token(32.0)),
@@ -2095,11 +2392,22 @@ fn draw_backup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         "Derived only from readable snapshot stores. Unknown means unknown, never a guess.",
     );
     let top = l.content.y() + 72.0;
+    if app.state.backups.is_empty() {
+        draw_empty_section(
+            app,
+            text,
+            p,
+            l.content,
+            "No backup status reported by any provider. Unknown means unknown.",
+        );
+    }
+    let mut visible = 0usize;
     for (i, backup) in app.state.backups.iter().enumerate() {
         let r = list_row(l.content, i, top, row_pitch::LIST_BACKUP_H);
         if r.bottom() > l.content.bottom() {
             break;
         }
+        visible += 1;
         panel(app, p, r, t.radius_lg);
         let provider = app.state.provider(&backup.provider_id);
         draw_icon(
@@ -2157,6 +2465,7 @@ fn draw_backup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
 
+    draw_overflow_note(app, text, p, l.content, app.state.backups.len() - visible);
     let rows_bottom =
         top + app.state.backups.len() as f32 * (row_pitch::LIST_BACKUP_H + row_pitch::LIST_GAP);
     if l.content.bottom() - rows_bottom > 120.0 {
@@ -2226,11 +2535,22 @@ fn draw_startup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         "Information only: these paths run in firmware or the OS recovery environment, never from here.",
     );
     let top = l.content.y() + 72.0;
+    if app.state.boot_options.is_empty() {
+        draw_empty_section(
+            app,
+            text,
+            p,
+            l.content,
+            "No boot options were reported for this platform.",
+        );
+    }
+    let mut visible = 0usize;
     for (i, opt) in app.state.boot_options.iter().enumerate() {
         let r = list_row(l.content, i, top, row_pitch::LIST_STARTUP_H);
         if r.bottom() > l.content.bottom() {
             break;
         }
+        visible += 1;
         panel(app, p, r, t.radius_lg);
         draw_icon(p, Section::Startup, r.x() + 34.0, r.center().y, info(app));
         text.draw(
@@ -2265,6 +2585,13 @@ fn draw_startup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             t.text_muted,
         );
     }
+    draw_overflow_note(
+        app,
+        text,
+        p,
+        l.content,
+        app.state.boot_options.len() - visible,
+    );
 }
 
 fn draw_reset(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
@@ -2318,11 +2645,22 @@ fn draw_reset(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         t.text,
     );
     let top = banner.bottom() + space_token(14.0);
+    if app.state.reset_options.is_empty() {
+        draw_empty_section(
+            app,
+            text,
+            p,
+            l.content,
+            "No reset options were reported for this platform.",
+        );
+    }
+    let mut visible = 0usize;
     for (i, opt) in app.state.reset_options.iter().enumerate() {
         let r = list_row(l.content, i, top, row_pitch::LIST_RESET_H);
         if r.bottom() > l.content.bottom() {
             break;
         }
+        visible += 1;
         panel(app, p, r, t.radius_lg);
         draw_icon(p, Section::Reset, r.x() + 34.0, r.y() + 36.0, t.danger);
         text.draw(
@@ -2383,6 +2721,13 @@ fn draw_reset(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
 
+    draw_overflow_note(
+        app,
+        text,
+        p,
+        l.content,
+        app.state.reset_options.len() - visible,
+    );
     let rows_bottom = top
         + app.state.reset_options.len() as f32 * (row_pitch::LIST_RESET_H + row_pitch::LIST_GAP);
     if l.content.bottom() - rows_bottom > 110.0 {
@@ -2734,13 +3079,40 @@ struct DialogLayout {
     admin_box: Rect,
 }
 
-fn dialog_layout(app: &App, w: f32, h: f32) -> DialogLayout {
-    let dh = match app.dialog {
-        Some(Dialog::Create) => dialog::CREATE.height,
-        Some(Dialog::Drive) => dialog::DRIVE.height,
+/// Height the dialog body actually needs. The shared
+/// dialog-size token heights (600/520) are shorter than the
+/// create gate list + command preview + result (9 checks)
+/// and the drive blockers + steps + blocked reason, so the
+/// result/blocked text drew underneath the buttons. These
+/// content-fit heights keep every line above the button row.
+fn dialog_content_height(app: &App) -> f32 {
+    match app.dialog {
+        Some(Dialog::Create) => 676.0,
+        Some(Dialog::Drive) => 560.0,
         _ => dialog::RESET.height,
-    };
-    let rect = dialog_rect(w, h, dialog::CREATE.width, dh);
+    }
+}
+
+/// A dialog fits only when its full content rect is inside
+/// the window with margin. When it does not fit, the dialog
+/// is cancel-only: a confirm the user cannot fully read
+/// (gates/preview clipped or under the buttons) must never
+/// be activatable.
+fn dialog_fits(app: &App, w: f32, h: f32) -> bool {
+    w.is_finite()
+        && h.is_finite()
+        && w >= dialog::CREATE.width + 16.0
+        && h >= dialog_content_height(app) + 16.0
+}
+
+fn dialog_layout(app: &App, w: f32, h: f32) -> DialogLayout {
+    // Clamp into the window so Cancel stays visible and
+    // reachable even when the content does not fit (the
+    // clipped body is covered and inert; see draw_dialog
+    // and click).
+    let dw = dialog::CREATE.width.min((w - 16.0).max(0.0));
+    let dh = dialog_content_height(app).min((h - 16.0).max(0.0));
+    let rect = dialog_rect(w, h, dw, dh);
     let primary_btn = Rect::new(
         rect.right() - space_token(24.0) - 170.0,
         rect.bottom() - space_token(22.0) - 38.0,
@@ -2760,13 +3132,13 @@ fn dialog_layout(app: &App, w: f32, h: f32) -> DialogLayout {
         label_field: Rect::new(
             rect.x() + space_token(24.0),
             rect.y() + 118.0,
-            rect.width() - space_token(48.0),
+            (rect.width() - space_token(48.0)).max(0.0),
             control_token(40.0),
         ),
         phrase_field: Rect::new(
             rect.x() + space_token(24.0),
             rect.y() + 196.0,
-            rect.width() - space_token(48.0),
+            (rect.width() - space_token(48.0)).max(0.0),
             control_token(40.0),
         ),
         admin_box: Rect::new(rect.x() + space_token(24.0), rect.y() + 252.0, 22.0, 22.0),
@@ -3207,33 +3579,250 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         }
         None => {}
     }
+    if app.dialog.is_some() && !dialog_fits(app, w, h) {
+        // Cancel-only when clipped: cover the body so no
+        // partial gate list/preview can be read as complete,
+        // disable the primary, keep Cancel reachable.
+        let cover = Rect::new(
+            r.x() + 1.0,
+            r.y() + 76.0,
+            (r.width() - 2.0).max(0.0),
+            (dl.primary_btn.y() - space_token(12.0) - (r.y() + 76.0)).max(0.0),
+        );
+        p.rounded_rect(
+            cover,
+            radius_token(12.0),
+            app_palette(t.kind).content.with_alpha(255),
+        );
+        text.draw_wrapped(
+            p,
+            "Window too small to show this dialog in full. Enlarge the window to review it; only Cancel is available at this size.",
+            r.x() + space_token(24.0),
+            r.y() + 116.0,
+            type_token(13.5),
+            (r.width() - space_token(48.0)).max(0.0),
+            4,
+            warn(app),
+        );
+        button(
+            app,
+            text,
+            p,
+            dl.primary_btn,
+            "Unavailable (window too small)",
+            ButtonStyle::DangerDisabled,
+        );
+        button(app, text, p, dl.close_btn, "Cancel", ButtonStyle::Normal);
+    }
 }
 
 // ---------- input ----------
-fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
+
+/// Admin acknowledgement hit rect, bounded inside the
+/// dialog (a fixed 420px width escaped a clamped dialog and
+/// toggled from clicks that should have closed it).
+fn admin_hit_rect(dl: &DialogLayout) -> Rect {
+    Rect::new(
+        dl.admin_box.x(),
+        dl.admin_box.y() - 4.0,
+        420.0_f32.min((dl.rect.right() - space_token(24.0) - dl.admin_box.x()).max(0.0)),
+        control_token(30.0),
+    )
+}
+
+/// Point-row index under `pt`, bounded to the visible rows
+/// inside the table rect: clicks in the detail panel or
+/// status bar below a clipped table select nothing.
+fn point_row_at(app: &App, l: &Layout, pt: Point) -> Option<usize> {
+    let table = points_table(l.content);
+    let rows_top = table.y() + table_header_h() + 4.0;
+    let page = visible_rows(table);
+    let rows_bottom = (rows_top + page as f32 * row_h()).min(table.bottom());
+    if pt.x < table.x() || pt.x > table.right() || pt.y < rows_top || pt.y >= rows_bottom {
+        return None;
+    }
+    let idx = app
+        .scroll
+        .saturating_add(((pt.y - rows_top) / row_h()).floor().max(0.0) as usize);
+    if idx < app.scroll + page && idx < app.state.points.len() {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+fn reset_row_at(app: &App, l: &Layout, pt: Point) -> Option<usize> {
+    let banner_bottom = l.content.y() + 68.0 + panel_size::BANNER_H;
+    let top = banner_bottom + space_token(14.0);
+    if !l.content.contains(pt) {
+        return None;
+    }
+    for (i, _opt) in app.state.reset_options.iter().enumerate() {
+        let r = list_row(l.content, i, top, row_pitch::LIST_RESET_H);
+        // Same bound as drawing: rows past the content
+        // bottom are invisible and must not be clickable
+        // through the status bar.
+        if r.bottom() > l.content.bottom() {
+            break;
+        }
+        if r.contains(pt) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Target identity at a point, mirroring `click` precedence
+/// (Cancel first: where rects overlap at clipped sizes,
+/// cancel wins over confirm). Used for press-release
+/// same-target activation.
+fn hit_target(app: &App, x: f32, y: f32, w: f32, h: f32) -> PressTarget {
     let pt = Point::new(x, y);
+    if !(0.0..=w).contains(&x) || !(0.0..=h).contains(&y) {
+        return PressTarget::Other;
+    }
     if app.dialog.is_some() {
         let dl = dialog_layout(app, w, h);
+        if dl.close_btn.contains(pt) || !dl.rect.contains(pt) {
+            return PressTarget::DialogClose;
+        }
+        if !dialog_fits(app, w, h) {
+            return PressTarget::DialogBody;
+        }
+        return match &app.dialog {
+            Some(Dialog::Create) if dl.label_field.contains(pt) => PressTarget::DialogLabel,
+            Some(Dialog::Create) if dl.phrase_field.contains(pt) => PressTarget::DialogPhrase,
+            Some(Dialog::Create) if admin_hit_rect(&dl).contains(pt) => PressTarget::DialogAdmin,
+            _ if dl.primary_btn.contains(pt) => PressTarget::DialogPrimary,
+            _ => PressTarget::DialogBody,
+        };
+    }
+    let l = layout_content(w, h);
+    if l.accent_btn.contains(pt) {
+        return PressTarget::Accent;
+    }
+    for i in 0..3 {
+        if l.theme_btns[i].contains(pt) {
+            return PressTarget::Theme(i);
+        }
+    }
+    if l.refresh_btn.contains(pt) {
+        return PressTarget::Refresh;
+    }
+    for i in 0..5 {
+        if l.nav[i].contains(pt) {
+            return PressTarget::Nav(i);
+        }
+    }
+    if l.primary_btn.contains(pt) {
+        return PressTarget::FooterPrimary;
+    }
+    if l.secondary_btn.contains(pt) {
+        return PressTarget::FooterSecondary;
+    }
+    match app.section {
+        Section::Points => point_row_at(app, &l, pt)
+            .map(PressTarget::PointRow)
+            .unwrap_or(PressTarget::Other),
+        Section::Reset => reset_row_at(app, &l, pt)
+            .map(PressTarget::ResetRow)
+            .unwrap_or(PressTarget::Other),
+        _ => PressTarget::Other,
+    }
+}
+
+impl App {
+    /// Record a press; nothing activates until release.
+    fn press(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        self.press = Some((hit_target(self, x, y, w, h), self.generation));
+    }
+
+    /// Release activates only the same target in the same
+    /// generation it was pressed in. Returns true when an
+    /// activation fired.
+    fn release(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        let Some((target, generation)) = self.press.take() else {
+            return false;
+        };
+        if generation != self.generation || target == PressTarget::Other {
+            return false;
+        }
+        if hit_target(self, x, y, w, h) != target {
+            return false;
+        }
+        click(self, x, y, w, h);
+        true
+    }
+}
+
+/// Chord guard: plain keys act plainly, Ctrl/Cmd-R refreshes,
+/// Shift-Tab reverses focus — every other modifier chord
+/// (Ctrl+1..5, Ctrl+Space admin toggle, Ctrl+Enter review,
+/// Alt+F5, ...) is inert instead of leaking into the plain
+/// key's action.
+fn chord_allows(key: Key, m: Modifiers) -> bool {
+    let plain = !m.ctrl && !m.alt && !m.meta;
+    match key {
+        Key::Char('r') => (m.ctrl ^ m.meta) && !m.alt && !m.shift,
+        Key::Tab => plain,
+        Key::Enter
+        | Key::Escape
+        | Key::Backspace
+        | Key::Down
+        | Key::Up
+        | Key::PageDown
+        | Key::PageUp
+        | Key::Home
+        | Key::End
+        | Key::F(5)
+        | Key::Char(' ')
+        | Key::Char('1'..='5') => plain && !m.shift,
+        _ => false,
+    }
+}
+
+/// Committed text admitted into dialog fields: no control
+/// or bidi/format characters (a pasted label must not carry
+/// escapes/overrides into the field, the plan or the audit).
+fn input_char_ok(c: char) -> bool {
+    !c.is_control()
+        && !matches!(c,
+            '\u{00ad}' | '\u{061c}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}')
+}
+
+fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
+    let pt = Point::new(x, y);
+    // Coordinates outside the window hit nothing, even where
+    // a clipped rect extends past the edge.
+    if !(0.0..=w).contains(&x) || !(0.0..=h).contains(&y) {
+        return;
+    }
+    if app.dialog.is_some() {
+        let dl = dialog_layout(app, w, h);
+        // Cancel first, and cancel-only when clipped.
+        if dl.close_btn.contains(pt) || !dl.rect.contains(pt) {
+            app.close_dialog();
+            return;
+        }
+        if !dialog_fits(app, w, h) {
+            app.set_status(
+                "Window too small to show this dialog in full; enlarge it to review, or Cancel."
+                    .into(),
+            );
+            return;
+        }
         match &app.dialog {
             Some(Dialog::Create) => {
                 if dl.label_field.contains(pt) {
                     app.focus = Field::Label;
                 } else if dl.phrase_field.contains(pt) {
                     app.focus = Field::Phrase;
-                } else if dl.admin_box.contains(pt)
-                    || Rect::new(
-                        dl.admin_box.x(),
-                        dl.admin_box.y() - 4.0,
-                        420.0,
-                        control_token(30.0),
-                    )
-                    .contains(pt)
-                {
+                } else if admin_hit_rect(&dl).contains(pt) {
                     app.toggle_create_admin();
                 } else if dl.primary_btn.contains(pt) {
                     app.review_create_plan();
-                } else if dl.close_btn.contains(pt) || !dl.rect.contains(pt) {
-                    app.close_dialog();
                 }
             }
             Some(Dialog::Drive) => {
@@ -3247,17 +3836,14 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                         &AgentRequest::new("recovery.write_drive"),
                         &mut app.audit,
                     );
-                    app.status = resp.message;
-                } else if dl.close_btn.contains(pt) || !dl.rect.contains(pt) {
-                    app.close_dialog();
+                    app.set_status(resp.message);
                 }
             }
             Some(Dialog::Reset(_)) => {
-                if dl.close_btn.contains(pt) || !dl.rect.contains(pt) {
-                    app.close_dialog();
-                } else if dl.primary_btn.contains(pt) {
-                    app.status =
-                        "Reset is disabled in Crabby Recovery and will not run from here.".into();
+                if dl.primary_btn.contains(pt) {
+                    app.set_status(
+                        "Reset is disabled in Crabby Recovery and will not run from here.".into(),
+                    );
                 }
             }
             None => {}
@@ -3269,7 +3855,8 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     if l.accent_btn.contains(pt) {
         app.accent = app.accent.next();
         app.theme = recovery_theme(app.theme.kind, app.accent);
-        app.status = format!("Accent: {}", app.accent.name());
+        app.bump_generation();
+        app.set_status(format!("Accent: {}", app.accent.name()));
         return;
     }
     for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
@@ -3279,6 +3866,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         if l.theme_btns[i].contains(pt) {
             app.theme_changed_by_user = true;
             app.theme = recovery_theme(*kind, app.accent);
+            app.bump_generation();
             return;
         }
     }
@@ -3288,6 +3876,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
     for (i, section) in Section::ALL.iter().enumerate() {
         if l.nav[i].contains(pt) {
+            if app.section != *section {
+                app.bump_generation();
+            }
             app.section = *section;
             app.section_changed_by_user = true;
             return;
@@ -3297,12 +3888,15 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     if l.primary_btn.contains(pt) {
         match app.section {
             Section::Drive => app.open_drive_dialog(),
-            Section::Reset => {
-                if let Some(first) = app.state.reset_options.first() {
+            Section::Reset => match app.state.reset_options.first() {
+                Some(first) => {
                     let id = first.id.clone();
                     app.open_reset_dialog(&id);
                 }
-            }
+                None => app.set_status(
+                    "No reset options were reported for this platform; nothing to explain.".into(),
+                ),
+            },
             _ => app.open_create_dialog(),
         }
         return;
@@ -3320,7 +3914,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                     &AgentRequest::new("recovery.write_drive"),
                     &mut app.audit,
                 );
-                app.status = resp.message;
+                app.set_status(resp.message);
             }
             _ => {}
         }
@@ -3329,46 +3923,19 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     // Section content.
     match app.section {
         Section::Points => {
-            let table = points_table(l.content);
-            let rows_top = table.y() + table_header_h() + 4.0;
-            if pt.x >= table.x() && pt.x <= table.right() && pt.y >= rows_top {
-                let idx = app
-                    .scroll
-                    .saturating_add(((pt.y - rows_top) / row_h()).floor().max(0.0) as usize);
-                if idx < app.scroll + visible_rows(table) {
-                    if let Some(point) = app.state.points.get(idx) {
-                        app.selected = Some(point.id.clone());
-                    }
+            if let Some(idx) = point_row_at(app, &l, pt) {
+                let id = app.state.points[idx].id.clone();
+                if app.selected.as_deref() != Some(id.as_str()) {
+                    app.bump_generation();
                 }
+                app.selected = Some(id);
             }
         }
         Section::Reset => {
-            let banner_bottom = l.content.y() + 68.0 + panel_size::BANNER_H;
-            let top = banner_bottom + 14.0;
-            for (i, opt) in app.state.reset_options.iter().enumerate() {
-                let r = list_row(l.content, i, top, row_pitch::LIST_RESET_H);
-                // Same bound as drawing: rows past the
-                // content bottom are invisible and must not
-                // be clickable through the status_bar.
-                if r.bottom() > l.content.bottom() || !l.content.contains(pt) {
-                    break;
-                }
-                let btn = Rect::new(
-                    r.right() - space_token(16.0) - 140.0,
-                    r.bottom() - space_token(14.0) - 34.0,
-                    140.0,
-                    control_token(34.0),
-                );
-                if btn.contains(pt) || r.contains(pt) {
-                    let id = opt.id.clone();
-                    app.open_reset_dialog(&id);
-                    return;
-                }
+            if let Some(i) = reset_row_at(app, &l, pt) {
+                let id = app.state.reset_options[i].id.clone();
+                app.open_reset_dialog(&id);
             }
-        }
-        Section::Drive => {
-            // Whole section click opens the plan dialog via status_bar too;
-            // content click is a no-op to avoid surprises.
         }
         _ => {}
     }
@@ -3418,7 +3985,18 @@ fn theme_from(choice: ThemeChoice) -> Theme {
 }
 
 fn parse_render_size(v: &str) -> Option<(u32, u32)> {
+    // Canonical WxH only: no sign, no leading zeros, no
+    // spaces or extra separators ("+2560x1440" and
+    // "02560x01440" are not the documented spelling).
     let (a, b) = v.split_once('x')?;
+    let canonical = |t: &str| {
+        !t.is_empty()
+            && t.bytes().all(|c| c.is_ascii_digit())
+            && (t.len() == 1 || !t.starts_with('0'))
+    };
+    if !canonical(a) || !canonical(b) {
+        return None;
+    }
     let w: u32 = a.parse().ok()?;
     let h: u32 = b.parse().ok()?;
     if (1000..=3840).contains(&w) && (720..=2160).contains(&h) {
@@ -3479,11 +4057,9 @@ fn print_once(state: &RecoveryState) {
 /// inject terminal escapes or flood the output.
 fn render_once(state: &RecoveryState) -> String {
     use std::fmt::Write as _;
-    let clean = |v: &str| {
-        echo_capped(&sanitize_text(&redact_secret_text(
-            &v.chars().take(1024).collect::<String>(),
-        )))
-    };
+    // echo_capped redacts before it caps; no pre-truncation
+    // here may cut a secret in half before redaction sees it.
+    let clean = |v: &str| echo_capped(v);
     let now = now_unix();
     let (score, reasons) = state.readiness(now);
     let mut out = String::new();
@@ -3899,6 +4475,12 @@ fn validate_modes_and_env(
     let theme_env = if one_shot { None } else { theme_env };
     let locale_env = if one_shot { None } else { locale_env };
     let cmdline_env = if args.boot_status { cmdline_env } else { None };
+    // Accent/state/size likewise: a one-shot mode never
+    // consumes them, so an invalid value there must not
+    // block --once/--json/--export-csv/--boot-status.
+    let accent_env = if one_shot { None } else { accent_env };
+    let state_env = if one_shot { None } else { state_env };
+    let size_env = if one_shot { None } else { size_env };
     if let Some(v) = env_string("CRABBY_RECOVERY_THEME", theme_env)? {
         env.theme = Some(parse_theme(&v).ok_or_else(|| {
             format!(
@@ -4115,9 +4697,9 @@ fn main() {
     if let Some(state) = env.ui_state {
         app.ui_state = state;
         app.status = match state {
-            UiState::Empty => "No restore points found.".into(),
-            UiState::Error => "Recovery scan could not be read.".into(),
-            UiState::Loading => "Scanning recovery providers\u{2026}".into(),
+            UiState::Empty => "Simulated empty state (render QA only).".into(),
+            UiState::Error => "Simulated error state (render QA only).".into(),
+            UiState::Loading => "Simulated loading state (render QA only).".into(),
             UiState::Normal => app.status.clone(),
         };
     }
@@ -4210,13 +4792,12 @@ fn main() {
         let hover_dt = hover_now.duration_since(hover_last_tick).as_secs_f32();
         hover_last_tick = hover_now;
         if app.hover_fades.tick(hover_dt) {
+            // Full-width band: hover targets span the sidebar
+            // nav and full-width points rows, so a 560px box
+            // around the cursor left stale row hover outside
+            // the damage clip.
             for pt in [hover_prev, app.hover] {
-                damage.add_rect(DamageRect::new(
-                    (pt.x - 280.0) as i32,
-                    (pt.y - 48.0) as i32,
-                    560,
-                    96,
-                ));
+                damage.add_rect(DamageRect::new(0, (pt.y - 48.0) as i32, w as i32, 96));
             }
             pending.invalidate_region();
         }
@@ -4264,6 +4845,9 @@ fn main() {
                 w = width;
                 h = height;
                 retained = None;
+                // Geometry changed under any press: it can no
+                // longer release onto the target it pressed.
+                app.press = None;
                 // Keep scroll/selection inside the new page.
                 let page = visible_rows(points_table(layout_content(w as f32, h as f32).content));
                 app.scroll = app.scroll.min(app.state.points.len().saturating_sub(page));
@@ -4275,12 +4859,7 @@ fn main() {
                 app.hover = Point::new(x as f32, y as f32);
                 if app.dialog.is_none() {
                     for pt in [old, app.hover] {
-                        damage.add_rect(DamageRect::new(
-                            (pt.x - 280.0) as i32,
-                            (pt.y - 48.0) as i32,
-                            560,
-                            96,
-                        ));
+                        damage.add_rect(DamageRect::new(0, (pt.y - 48.0) as i32, w as i32, 96));
                     }
                     pending.invalidate_region();
                 }
@@ -4289,13 +4868,60 @@ fn main() {
                 x,
                 y,
                 button: MouseButton::Left,
-                ..
+                modifiers,
             }) => {
-                click(&mut app, x as f32, y as f32, w as f32, h as f32);
+                // Press only records the target; activation
+                // waits for release over the same target.
+                // Modified clicks (Ctrl/Alt/Meta/Shift chord)
+                // record nothing.
+                if modifiers == Modifiers::NONE {
+                    app.press(x as f32, y as f32, w as f32, h as f32);
+                } else {
+                    app.press = None;
+                }
+            }
+            Some(Event::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers,
+            }) => {
+                if modifiers == Modifiers::NONE
+                    && app.release(x as f32, y as f32, w as f32, h as f32)
+                {
+                    pending.request_full();
+                } else {
+                    app.press = None;
+                }
+            }
+            Some(Event::Focus(false)) => {
+                // Focus loss cancels any press and hover: no
+                // stale highlight, no release-activation
+                // after returning.
+                app.press = None;
+                app.hover = Point::new(-100.0, -100.0);
                 pending.request_full();
             }
-            Some(Event::Wheel { delta_y, .. }) => {
-                if app.section == Section::Points && app.dialog.is_none() {
+            Some(Event::Wheel {
+                x,
+                y,
+                delta_y,
+                modifiers,
+                ..
+            }) => {
+                // Plain wheel over the points table only:
+                // Ctrl/Alt/Meta-wheel (zoom chords) and wheel
+                // over the sidebar/status bar scroll nothing.
+                let over_table = points_table(layout_content(w as f32, h as f32).content)
+                    .contains(Point::new(x as f32, y as f32));
+                if app.section == Section::Points
+                    && app.dialog.is_none()
+                    && over_table
+                    && !modifiers.ctrl
+                    && !modifiers.alt
+                    && !modifiers.meta
+                    && delta_y.is_finite()
+                {
                     let page =
                         visible_rows(points_table(layout_content(w as f32, h as f32).content));
                     let max_scroll = app.state.points.len().saturating_sub(page);
@@ -4307,27 +4933,44 @@ fn main() {
                 }
             }
             Some(Event::Text(s)) => {
-                if matches!(app.dialog, Some(Dialog::Create)) {
+                // Clipped dialog is cancel-only, fields
+                // included: typing into a covered field must
+                // not build a confirmation sight unseen.
+                if matches!(app.dialog, Some(Dialog::Create))
+                    && dialog_fits(&app, w as f32, h as f32)
+                {
                     let room = |cur: &String| 256usize.saturating_sub(cur.chars().count());
+                    let mut changed = false;
                     match app.focus {
                         Field::Label => {
                             let take = room(&app.create_label);
-                            app.create_label.extend(s.chars().take(take));
-                            // Label changed after confirming:
-                            // phrase/admin no longer bind.
-                            app.create_phrase.clear();
-                            app.create_admin = false;
-                            app.create_confirm_since = None;
+                            let before = app.create_label.chars().count();
+                            app.create_label
+                                .extend(s.chars().filter(|c| input_char_ok(*c)).take(take));
+                            changed = app.create_label.chars().count() != before;
+                            if changed {
+                                // Label changed after confirming:
+                                // phrase/admin no longer bind.
+                                app.bump_generation();
+                                app.clear_create_confirmation();
+                            }
                         }
                         Field::Phrase => {
                             let take = room(&app.create_phrase);
-                            app.create_phrase.extend(s.chars().take(take));
-                            app.touch_create_confirmation();
+                            let before = app.create_phrase.chars().count();
+                            app.create_phrase
+                                .extend(s.chars().filter(|c| input_char_ok(*c)).take(take));
+                            changed = app.create_phrase.chars().count() != before;
+                            if changed {
+                                app.touch_create_confirmation();
+                            }
                         }
                         Field::Admin => {}
                     }
-                    app.dialog_result = None;
-                    pending.request_full();
+                    if changed {
+                        app.dialog_result = None;
+                        pending.request_full();
+                    }
                 }
             }
             Some(Event::Key {
@@ -4337,6 +4980,17 @@ fn main() {
             }) => {
                 let mut acted = true;
                 match key {
+                    // Chord guard first: modifier chords never
+                    // leak into plain-key actions.
+                    _ if !chord_allows(key, modifiers) => acted = false,
+                    // Clipped dialog is cancel-only from the
+                    // keyboard too (Escape below still closes).
+                    _ if app.dialog.is_some()
+                        && key != Key::Escape
+                        && !dialog_fits(&app, w as f32, h as f32) =>
+                    {
+                        acted = false
+                    }
                     Key::Escape => {
                         if app.dialog.is_some() {
                             app.close_dialog();
@@ -4365,20 +5019,30 @@ fn main() {
                     }
                     Key::Backspace => {
                         if matches!(app.dialog, Some(Dialog::Create)) {
-                            match app.focus {
+                            // Only an actual edit voids the
+                            // confirmation/result; backspacing
+                            // an empty field changes nothing.
+                            let changed = match app.focus {
                                 Field::Label => {
-                                    app.create_label.pop();
-                                    app.create_phrase.clear();
-                                    app.create_admin = false;
-                                    app.create_confirm_since = None;
+                                    let changed = app.create_label.pop().is_some();
+                                    if changed {
+                                        app.bump_generation();
+                                        app.clear_create_confirmation();
+                                    }
+                                    changed
                                 }
                                 Field::Phrase => {
-                                    app.create_phrase.pop();
-                                    app.touch_create_confirmation();
+                                    let changed = app.create_phrase.pop().is_some();
+                                    if changed {
+                                        app.touch_create_confirmation();
+                                    }
+                                    changed
                                 }
-                                Field::Admin => {}
+                                Field::Admin => false,
+                            };
+                            if changed {
+                                app.dialog_result = None;
                             }
-                            app.dialog_result = None;
                         }
                     }
                     Key::Char(' ')
@@ -4406,31 +5070,34 @@ fn main() {
                             }
                         }
                     }
-                    Key::Down => {
-                        if app.dialog.is_none() {
-                            app.section = Section::Points;
-                            app.section_changed_by_user = true;
+                    // Selection keys act only in Points: they
+                    // must not yank the user (and the persisted
+                    // section) out of another section.
+                    Key::Down | Key::Up | Key::PageDown | Key::PageUp | Key::Home | Key::End => {
+                        if app.dialog.is_none() && app.section == Section::Points {
                             let page = visible_rows(points_table(
                                 layout_content(w as f32, h as f32).content,
                             ));
-                            app.move_selection_page(1, page);
-                        }
-                    }
-                    Key::Up => {
-                        if app.dialog.is_none() {
-                            app.section = Section::Points;
-                            app.section_changed_by_user = true;
-                            let page = visible_rows(points_table(
-                                layout_content(w as f32, h as f32).content,
-                            ));
-                            app.move_selection_page(-1, page);
+                            let delta = match key {
+                                Key::Down => 1,
+                                Key::Up => -1,
+                                Key::PageDown => page.min(i32::MAX as usize) as i32,
+                                Key::PageUp => -(page.min(i32::MAX as usize) as i32),
+                                Key::Home => i32::MIN / 2,
+                                _ => i32::MAX / 2,
+                            };
+                            app.move_selection_page(delta, page);
                         }
                     }
                     Key::F(5) => app.refresh(),
                     Key::Char('r') if modifiers.primary() => app.refresh(),
                     Key::Char(c @ '1'..='5') => {
                         if app.dialog.is_none() {
-                            app.section = Section::ALL[(c as usize) - ('1' as usize)];
+                            let next = Section::ALL[(c as usize) - ('1' as usize)];
+                            if app.section != next {
+                                app.bump_generation();
+                            }
+                            app.section = next;
                             app.section_changed_by_user = true;
                         }
                     }
@@ -4596,6 +5263,8 @@ mod hardening_tests {
         app.create_phrase = CREATE_PHRASE.into();
         app.create_admin = true;
         app.touch_create_confirmation();
+        // Past the dwell: a just-typed confirmation waits.
+        app.create_confirm_since = Some(Instant::now() - CONFIRM_DWELL - Duration::from_millis(1));
         app.review_create_plan();
         assert!(app.create_phrase.is_empty() && !app.create_admin);
         assert!(app.create_confirm_since.is_none());
@@ -5312,5 +5981,218 @@ mod control_token_tests {
                 nominal * 2.0
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod recovery_depth2_tests {
+    use super::*;
+
+    fn demo_app() -> App {
+        App::new(
+            theme_from(ThemeChoice::Glass),
+            true,
+            Section::Points,
+            Locale::En,
+        )
+    }
+
+    fn confirmed_app() -> App {
+        let mut app = demo_app();
+        app.open_create_dialog();
+        app.create_label = "x".into();
+        app.create_phrase = CREATE_PHRASE.into();
+        app.create_admin = true;
+        app.touch_create_confirmation();
+        app.create_confirm_since = Some(Instant::now() - CONFIRM_DWELL - Duration::from_millis(1));
+        app
+    }
+
+    #[test]
+    fn redact_before_cap_straddling_secrets() {
+        // Bare user:pass@host whose '@' sits past the echo
+        // cap: cap-first leaked the password prefix.
+        let s = format!("{} user:hunter2secretvalue@host", "a ".repeat(120));
+        let out = echo_capped(&s);
+        assert!(!out.contains("hunter2"), "{out}");
+        // Same across the GUI cap.
+        let s = format!("{} user:hunter2secretvalue@host", "a ".repeat(2040));
+        assert!(!gui_clean(&s).contains("hunter2"));
+        // A credential token longer than the redaction window
+        // is dropped whole, never prefix-shown.
+        let s = format!("user:{}@host", "hunter2".repeat(2000));
+        assert!(!echo_capped(&s).contains("hunter2"));
+        assert!(!gui_clean(&s).contains("hunter2"));
+        // Status is redacted at rest, not only at draw time.
+        let mut app = demo_app();
+        app.set_status("failed token=hunter2secretvalue badly".into());
+        assert!(!app.status.contains("hunter2"), "{}", app.status);
+        // render_once: secret straddling the old 1024 pre-cap.
+        let mut state = sample_state(now_unix());
+        state.providers[0].detail = format!("{} user:hunter2secretvalue@host", "a ".repeat(500));
+        assert!(!render_once(&state).contains("hunter2"));
+    }
+
+    #[test]
+    fn clipped_dialog_is_cancel_only() {
+        let mut app = confirmed_app();
+        assert!(dialog_fits(&app, 1180.0, 800.0));
+        assert!(!dialog_fits(&app, 500.0, 500.0));
+        assert!(!dialog_fits(&app, 1180.0, 640.0));
+        // Primary click at clipped size reviews nothing.
+        let dl = dialog_layout(&app, 500.0, 500.0);
+        let c = dl.primary_btn.center();
+        click(&mut app, c.x, c.y, 500.0, 500.0);
+        assert!(app.dialog.is_some());
+        assert_eq!(app.create_phrase, CREATE_PHRASE);
+        assert!(app.status.contains("too small"), "{}", app.status);
+        // Cancel still works at clipped size.
+        let dl = dialog_layout(&app, 500.0, 500.0);
+        let c = dl.close_btn.center();
+        click(&mut app, c.x, c.y, 500.0, 500.0);
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn press_release_same_target_only() {
+        // Press primary, release elsewhere: no review.
+        let mut app = confirmed_app();
+        let dl = dialog_layout(&app, 1180.0, 800.0);
+        let c = dl.primary_btn.center();
+        app.press(c.x, c.y, 1180.0, 800.0);
+        assert!(!app.release(10.0, 10.0, 1180.0, 800.0));
+        assert!(app.dialog.is_some());
+        assert_eq!(app.create_phrase, CREATE_PHRASE);
+        // Press and release on primary: reviews (consumes).
+        app.press(c.x, c.y, 1180.0, 800.0);
+        assert!(app.release(c.x, c.y, 1180.0, 800.0));
+        assert!(app.create_phrase.is_empty());
+        // Generation change mid-press cancels activation.
+        let mut app = confirmed_app();
+        let dl = dialog_layout(&app, 1180.0, 800.0);
+        let c = dl.primary_btn.center();
+        app.press(c.x, c.y, 1180.0, 800.0);
+        app.bump_generation();
+        assert!(!app.release(c.x, c.y, 1180.0, 800.0));
+        assert_eq!(app.create_phrase, CREATE_PHRASE);
+        // Press outside (close), release on primary: stays open.
+        let mut app = confirmed_app();
+        app.press(10.0, 10.0, 1180.0, 800.0);
+        let dl = dialog_layout(&app, 1180.0, 800.0);
+        let c = dl.primary_btn.center();
+        assert!(!app.release(c.x, c.y, 1180.0, 800.0));
+        assert!(app.dialog.is_some());
+    }
+
+    #[test]
+    fn dwell_and_generation_binding() {
+        // Fresh confirmation waits, unconsumed.
+        let mut app = demo_app();
+        app.open_create_dialog();
+        app.create_phrase = CREATE_PHRASE.into();
+        app.create_admin = true;
+        app.touch_create_confirmation();
+        app.review_create_plan();
+        assert_eq!(app.create_phrase, CREATE_PHRASE);
+        assert!(app.status.contains("wait a moment"), "{}", app.status);
+        // Generation mismatch never reviews, even past dwell.
+        let mut app = confirmed_app();
+        app.bump_generation();
+        app.review_create_plan();
+        assert!(app.create_phrase.is_empty());
+        assert!(app.status.contains("no longer matches"), "{}", app.status);
+    }
+
+    #[test]
+    fn chord_guards() {
+        let m = |shift, ctrl, alt, meta| Modifiers {
+            shift,
+            ctrl,
+            alt,
+            meta,
+        };
+        assert!(chord_allows(Key::Enter, m(false, false, false, false)));
+        assert!(!chord_allows(Key::Enter, m(false, true, false, false)));
+        assert!(!chord_allows(Key::Char(' '), m(false, true, false, false)));
+        assert!(!chord_allows(Key::Char('1'), m(false, false, true, false)));
+        assert!(!chord_allows(Key::F(5), m(false, false, false, true)));
+        assert!(chord_allows(Key::Tab, m(true, false, false, false)));
+        assert!(!chord_allows(Key::Tab, m(false, true, false, false)));
+        assert!(chord_allows(Key::Char('r'), m(false, true, false, false)));
+        assert!(chord_allows(Key::Char('r'), m(false, false, false, true)));
+        assert!(!chord_allows(Key::Char('r'), m(false, true, true, false)));
+        assert!(!chord_allows(Key::Char('r'), m(false, false, false, false)));
+        assert!(!chord_allows(Key::Escape, m(true, false, false, false)));
+    }
+
+    #[test]
+    fn env_oneshot_ignores_presentation_env_and_size_canonical() {
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        let mut once = Args::default();
+        once.once = true;
+        assert!(validate_modes_and_env(
+            &once,
+            None,
+            None,
+            None,
+            None,
+            false,
+            os("banana"),
+            os("empty"),
+            os("banana")
+        )
+        .is_ok());
+        let gui = Args::default();
+        assert!(validate_modes_and_env(
+            &gui,
+            None,
+            None,
+            None,
+            None,
+            false,
+            os("banana"),
+            None,
+            None
+        )
+        .is_err());
+        assert_eq!(parse_render_size("+2560x1440"), None);
+        assert_eq!(parse_render_size("02560x1440"), None);
+        assert_eq!(parse_render_size("2560x1440 "), None);
+        assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
+    }
+
+    #[test]
+    fn fit_wrap_and_hit_bounds() {
+        let text = Text {
+            font: None,
+            cache: RefCell::new(HashMap::new()),
+        };
+        assert_eq!(text.fit("hello", 13.0, 0.0), "");
+        assert_eq!(text.fit("hello", 13.0, -5.0), "");
+        let lines = text.wrap(&"word ".repeat(80), 13.0, 200.0, 2);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].ends_with('…'), "{lines:?}");
+        let lines = text.wrap(&"x".repeat(300), 13.0, 200.0, 3);
+        assert!(
+            lines.iter().all(|l| text.width(l, 13.0) <= 200.0),
+            "{lines:?}"
+        );
+        // Detail-panel click below the table selects nothing.
+        let app = demo_app();
+        assert_eq!(
+            hit_target(&app, 400.0, 700.0, 1180.0, 800.0),
+            PressTarget::Other
+        );
+        // Semantic hits never leave the window.
+        let (_, rects) = build_hits(&app, 700.0, 500.0);
+        assert!(rects.iter().all(|(_, r)| r.x() >= 0.0
+            && r.y() >= 0.0
+            && r.right() <= 700.0
+            && r.bottom() <= 500.0));
+        // Input filter drops control/format chars.
+        assert!(input_char_ok('a'));
+        assert!(!input_char_ok('\u{1b}'));
+        assert!(!input_char_ok('\u{202e}'));
+        assert!(!input_char_ok('\n'));
     }
 }

@@ -18,7 +18,6 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod boot_mode;
 pub mod i18n;
@@ -161,15 +160,16 @@ fn healthy_backup_confirmed(state: &RecoveryState, now_unix: i64) -> bool {
         return false;
     }
     let usable = usable_provider_kinds(state);
+    // Count once: per-row duplicate scans made an 8192-row
+    // fabricated list quadratic (67M string compares).
+    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for b in &state.backups {
+        *counts.entry(b.provider_id.as_str()).or_default() += 1;
+    }
     state.backups.iter().any(|b| {
         b.state == BackupState::Healthy
             && usable.iter().any(|k| k.id() == b.provider_id)
-            && state
-                .backups
-                .iter()
-                .filter(|other| other.provider_id == b.provider_id)
-                .count()
-                == 1
+            && counts.get(b.provider_id.as_str()).copied().unwrap_or(0) == 1
             && b.last_backup_unix.is_some_and(|t| {
                 sane_point_time(t, now_unix) && now_unix.saturating_sub(t) <= 7 * 86_400
             })
@@ -207,7 +207,7 @@ impl ProviderStatus {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Provider {
     pub kind: ProviderKind,
     pub status: ProviderStatus,
@@ -255,7 +255,7 @@ impl SnapshotKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct RestorePoint {
     pub id: String,
     pub provider_id: String,
@@ -290,7 +290,7 @@ impl BackupState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct BackupStatus {
     pub provider_id: String,
     pub state: BackupState,
@@ -318,7 +318,7 @@ impl Availability {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct BootOption {
     pub id: String,
     pub title: String,
@@ -344,7 +344,7 @@ impl DangerLevel {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ResetOption {
     pub id: String,
     pub title: String,
@@ -355,7 +355,7 @@ pub struct ResetOption {
     pub gate_reason: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct RecoveryState {
     pub platform: PlatformKind,
     pub providers: Vec<Provider>,
@@ -837,10 +837,56 @@ pub fn redact_secret_text(s: &str) -> String {
         }
         tok.to_string()
     }
+    // An auth scheme word, however quoted/escaped/punctuated:
+    // `Bearer`, `"Bearer`, `Bearer"`, `\"Bearer`, `'Basic`.
+    // The credential follows the scheme, so recognising only
+    // the bare spelling leaked every JSON/escaped-quote form
+    // (`{"Authorization": "Bearer <secret>"}`).
+    fn scheme_word(tok: &str) -> bool {
+        let bare = tok.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\''
+                    | '\\'
+                    | '{'
+                    | '}'
+                    | '['
+                    | ']'
+                    | '('
+                    | ')'
+                    | ','
+                    | ';'
+                    | ':'
+                    | '='
+                    | '<'
+                    | '>'
+            )
+        });
+        bare.eq_ignore_ascii_case("bearer")
+            || bare.eq_ignore_ascii_case("basic")
+            || bare.eq_ignore_ascii_case("digest")
+    }
+    // A quoted secret value may span tokens
+    // (`password="two words"`): the opening quote, if not
+    // closed inside this token, keeps redacting until the
+    // token carrying the closing quote.
+    fn unclosed_quote(value: &str) -> Option<char> {
+        let t = value.trim_start_matches(|c: char| matches!(c, '{' | '[' | '(' | ',' | ';'));
+        let q = t.chars().next()?;
+        if q != '"' && q != '\'' {
+            return None;
+        }
+        if t[q.len_utf8()..].contains(q) {
+            None
+        } else {
+            Some(q)
+        }
+    }
     // Preserve whitespace exactly (leading spaces, CR/LF
     // that later sanitizers escape): only tokens change.
     let mut out = String::with_capacity(s.len());
     let mut redact_next = false;
+    let mut redact_until_quote: Option<char> = None;
     let mut pending_secret_key = false;
     let mut rest = s;
     while !rest.is_empty() {
@@ -853,11 +899,24 @@ pub fn redact_secret_text(s: &str) -> String {
         let tok_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let tok = &rest[..tok_len];
         rest = &rest[tok_len..];
+        if let Some(q) = redact_until_quote {
+            out.push_str("[redacted]");
+            if tok.contains(q) {
+                redact_until_quote = None;
+            }
+            continue;
+        }
         if redact_next {
             out.push_str("[redacted]");
             // "Authorization: Bearer <secret>": Bearer is
-            // itself redacted and the secret follows it.
-            redact_next = tok.eq_ignore_ascii_case("bearer") || tok.eq_ignore_ascii_case("basic");
+            // itself redacted and the secret follows it,
+            // quoted or escaped spellings included.
+            if scheme_word(tok) {
+                redact_next = true;
+            } else {
+                redact_next = false;
+                redact_until_quote = unclosed_quote(tok);
+            }
             continue;
         }
         // "password: value", "Authorization: Bearer value",
@@ -869,22 +928,50 @@ pub fn redact_secret_text(s: &str) -> String {
                 redact_next = true;
                 continue;
             }
-            if let Some(rest) = tok.strip_prefix('=') {
-                let _ = rest;
+            if let Some(value) = tok.strip_prefix('=') {
                 out.push_str("=[redacted]");
+                if scheme_word(value) {
+                    redact_next = true;
+                } else {
+                    redact_until_quote = unclosed_quote(value);
+                }
                 continue;
             }
+            // "--password <secret>" spaced CLI form: the
+            // token after a bare secret key is the secret,
+            // equals sign or not.
+            out.push_str("[redacted]");
+            if scheme_word(tok) {
+                redact_next = true;
+            } else {
+                redact_until_quote = unclosed_quote(tok);
+            }
+            continue;
         }
         let bare = tok.trim_end_matches(':');
-        if (tok.ends_with(':') && secret_key(bare)) || bare.eq_ignore_ascii_case("bearer") {
+        if (tok.ends_with(':') && secret_key(bare))
+            || (scheme_word(tok)
+                && bare
+                    .trim_matches(|c: char| {
+                        matches!(c, '"' | '\'' | '\\' | '{' | '}' | '[' | ']' | ',' | ';')
+                    })
+                    .eq_ignore_ascii_case("bearer"))
+        {
             out.push_str(tok);
             redact_next = true;
             continue;
         }
-        // "password:value" colon form.
-        if let Some((key, _)) = tok.split_once(':') {
+        // "password:value" colon form. When the value is an
+        // auth scheme ("Authorization:Bearer <secret>"),
+        // the credential is the following token.
+        if let Some((key, value)) = tok.split_once(':') {
             if secret_key(key) && !tok.contains("://") {
                 out.push_str(&format!("{key}:[redacted]"));
+                if scheme_word(value) {
+                    redact_next = true;
+                } else {
+                    redact_until_quote = unclosed_quote(value);
+                }
                 continue;
             }
         }
@@ -897,9 +984,79 @@ pub fn redact_secret_text(s: &str) -> String {
             redact_next = true;
             continue;
         }
+        // "Authorization=Bearer <secret>": the equals value
+        // is the scheme; the credential follows it. A quoted
+        // equals value may likewise span tokens.
+        if let Some(eq) = tok.find('=') {
+            let (before, value) = tok.split_at(eq);
+            let key = before
+                .rsplit(['?', '&', ';', ',', '#'])
+                .next()
+                .unwrap_or(before);
+            if secret_key(key) {
+                if scheme_word(&value[1..]) {
+                    redact_next = true;
+                } else {
+                    redact_until_quote = unclosed_quote(&value[1..]);
+                }
+            }
+        }
         out.push_str(&redact_token(tok));
     }
     out
+}
+
+/// Redact a bounded head of `s` (at most `wide_chars` chars
+/// are ever walked/copied), returning the redacted head and
+/// whether `s` continued past it. Redaction always runs on
+/// the wide head *before* any narrower cap: capping first
+/// leaked cap-straddling secrets. A final token cut by the
+/// wide head that carries credential punctuation (`:`/`@`,
+/// e.g. `user:partial…` whose `@host` fell past the head,
+/// or a URL password containing `/`) is replaced whole:
+/// its retained prefix cannot be proven non-secret.
+fn redact_wide_head(s: &str, wide_chars: usize) -> (String, bool) {
+    let wide: String = s.chars().take(wide_chars).collect();
+    let beyond = s.chars().take(wide_chars + 1).count() > wide_chars;
+    (redact_wide_str(&wide, beyond), beyond)
+}
+
+fn redact_wide_str(wide: &str, beyond: bool) -> String {
+    let mut wide = wide.to_string();
+    if beyond {
+        // The wide head ends mid-token (the caller knows the
+        // input continues; a whitespace boundary is checked
+        // by the head's last char being non-whitespace and
+        // is conservative when it is not).
+        if wide.chars().last().is_some_and(|c| !c.is_whitespace()) {
+            match wide.rfind(char::is_whitespace) {
+                Some(ws) if wide[ws..].contains([':', '@']) => {
+                    wide.truncate(ws);
+                    wide.push_str(" [redacted]");
+                }
+                None if wide.contains([':', '@']) => {
+                    wide = "[redacted]".into();
+                }
+                _ => {}
+            }
+        }
+    }
+    redact_secret_text(&wide)
+}
+
+/// Redact-then-cap for echoed caller/scan text (error
+/// messages, plan fields, Debug): at most `cap` chars of
+/// sanitized, redacted text, truncation marked.
+pub(crate) fn redacted_capped(s: &str, cap: usize) -> String {
+    let (redacted, beyond) = redact_wide_head(s, 4096);
+    let sanitized = sanitize_text(&redacted);
+    let mut it = sanitized.chars();
+    let head: String = it.by_ref().take(cap).collect();
+    if it.next().is_some() || beyond {
+        format!("{head}...[truncated]")
+    } else {
+        head
+    }
 }
 
 pub fn sane_point_time(t: i64, now: i64) -> bool {
@@ -962,14 +1119,24 @@ fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        std::fs::metadata(&canon)
-            .map(|m| {
-                m.is_file()
-                    && m.uid() == 0
-                    && m.permissions().mode() & 0o111 != 0
-                    && m.permissions().mode() & 0o022 == 0
-            })
-            .unwrap_or(false)
+        // The parent directory too: a root-owned binary in a
+        // group/world-writable directory can be replaced by
+        // whoever can write the directory, however clean the
+        // file's own mode looks.
+        let parent_ok = canon
+            .parent()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.is_dir() && m.uid() == 0 && m.permissions().mode() & 0o022 == 0)
+            .unwrap_or(false);
+        parent_ok
+            && std::fs::metadata(&canon)
+                .map(|m| {
+                    m.is_file()
+                        && m.uid() == 0
+                        && m.permissions().mode() & 0o111 != 0
+                        && m.permissions().mode() & 0o022 == 0
+                })
+                .unwrap_or(false)
     }
     #[cfg(not(unix))]
     {
@@ -1028,7 +1195,7 @@ fn read_kernel_text(path: &Path, cap: u64) -> std::io::Result<String> {
     }
     let file = std::fs::File::open(path)?;
     let mut buf = Vec::new();
-    file.take(cap + 1).read_to_end(&mut buf)?;
+    file.take(cap.saturating_add(1)).read_to_end(&mut buf)?;
     if buf.len() as u64 > cap {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -1445,6 +1612,20 @@ fn xml_field_scan(xml: &str, tag: &str, direct_only: bool) -> Option<String> {
         }
         let gt = gt?;
         let self_closing = xml[lt..gt].trim_end().ends_with('/');
+        if name == tag {
+            // Snapper writes field elements bare: attributes
+            // (or malformed tag junk) on the field itself are
+            // not that grammar and verify nothing.
+            let inner = xml[j..gt].trim();
+            let inner = if self_closing {
+                inner.strip_suffix('/').unwrap_or(inner).trim()
+            } else {
+                inner
+            };
+            if !inner.is_empty() {
+                return None;
+            }
+        }
         if name != tag {
             if !self_closing {
                 if stack.len() >= 64 {
@@ -1685,6 +1866,9 @@ fn list_subdirs_capped(
     let mut truncated = false;
     let mut scanned = 0usize;
     let mut rd = std::fs::read_dir(path)?;
+    if max_collected == 0 {
+        return Ok((out, rd.next().is_some()));
+    }
     // Cap during iteration, not after collecting: collecting
     // first is exactly the unbounded allocation being refused.
     loop {
@@ -2699,14 +2883,14 @@ pub fn format_bytes(bytes: u64) -> String {
 
 pub const CREATE_PHRASE: &str = "CREATE RESTORE POINT";
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct GateCheck {
     pub name: String,
     pub passed: bool,
     pub detail: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct CreatePlan {
     pub provider_id: String,
     pub label: String,
@@ -2734,6 +2918,11 @@ fn has_format_or_control(c: char) -> bool {
 }
 
 pub fn validate_label(label: &str) -> Result<String, String> {
+    // Bound the raw input before trim() walks it: a multi-MB
+    // all-whitespace label must be refused from its head.
+    if label.chars().take(4097).count() > 4096 {
+        return Err("Label must be 80 characters or fewer.".into());
+    }
     let label = label.trim();
     if label.is_empty() {
         return Err("Label must not be empty.".into());
@@ -2780,6 +2969,19 @@ pub fn validate_label(label: &str) -> Result<String, String> {
         })
     {
         return Err("Label must not contain shell metacharacters or start with '-'.".into());
+    }
+    // The label is retained in snapshot metadata, the plan
+    // and agent JSON: a credential-shaped label
+    // (`password=…`, `Bearer …`, URL userinfo) would publish
+    // the secret it names. Plain prose mentioning passwords
+    // ("password rotation") carries no credential and stays.
+    if (label.contains(['=', ':', '@'])
+        || label
+            .split_whitespace()
+            .any(|t| t.eq_ignore_ascii_case("bearer") || t.eq_ignore_ascii_case("basic")))
+        && redact_secret_text(label) != label
+    {
+        return Err("Label must not contain a credential or secret value.".into());
     }
     Ok(label.to_string())
 }
@@ -2957,10 +3159,7 @@ fn plan_create_point_inner(
                 state.platform.label()
             ),
             Some(p) => format!("{}: {}", p.name(), p.status.label()),
-            None => format!(
-                "Unknown provider \"{}\"",
-                sanitize_text(&provider_id.chars().take(128).collect::<String>())
-            ),
+            None => format!("Unknown provider \"{}\"", redacted_capped(provider_id, 128)),
         },
     });
     checks.push(GateCheck {
@@ -3140,9 +3339,9 @@ fn plan_create_point_inner(
     // the plan only to be truncated afterwards.
     let label: String = match label_ok {
         Ok(l) => l,
-        Err(_) => sanitize_text(&label.trim().chars().take(128).collect::<String>()),
+        Err(_) => redacted_capped(label, 128),
     };
-    let provider_id_owned: String = provider_id.chars().take(128).collect();
+    let provider_id_owned: String = redacted_capped(provider_id, 128);
     let provider_id = provider_id_owned.as_str();
     let all_passed = checks.iter().all(|c| c.passed);
     // Preview withheld until every gate passes: the documented
@@ -3199,13 +3398,13 @@ pub fn gate_restore(state: &RecoveryState, point_id: &str) -> Result<(), String>
     {
         return Err(format!(
             "Ambiguous restore point \"{}\": duplicate ids, refusing to pick one.",
-            sanitize_text(&point_id.chars().take(128).collect::<String>())
+            redacted_capped(point_id, 128)
         ));
     }
     if state.point(point_id).is_none() {
         return Err(format!(
             "Unknown restore point \"{}\".",
-            sanitize_text(&point_id.chars().take(128).collect::<String>())
+            redacted_capped(point_id, 128)
         ));
     }
     Err("Restore is disabled in Crabby Recovery: rolling back replaces system files and needs a privileged, reboot-aware helper that does not exist yet. Use the provider's own restore flow (Timeshift/Snapper/WinRE/macOS Recovery).".into())
@@ -3222,17 +3421,15 @@ pub fn gate_reset(state: &RecoveryState, reset_id: &str) -> Result<(), String> {
     {
         return Err(format!(
             "Ambiguous reset option \"{}\": duplicate ids, refusing to pick one.",
-            sanitize_text(&reset_id.chars().take(128).collect::<String>())
+            redacted_capped(reset_id, 128)
         ));
     }
     match state.reset_options.iter().find(|r| r.id == reset_id) {
         None => Err(format!(
             "Unknown reset option \"{}\".",
-            sanitize_text(&reset_id.chars().take(128).collect::<String>())
+            redacted_capped(reset_id, 128)
         )),
-        Some(r) if !r.enabled => Err(sanitize_text(&redact_secret_text(
-            &r.gate_reason.chars().take(512).collect::<String>(),
-        ))),
+        Some(r) if !r.enabled => Err(redacted_capped(&r.gate_reason, 512)),
         Some(_) => Err("Reset is disabled.".into()),
     }
 }
@@ -3243,7 +3440,7 @@ pub fn gate_reset(state: &RecoveryState, reset_id: &str) -> Result<(), String> {
 
 pub const RECOVERY_DRIVE_MIN_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct DriveCandidate {
     pub label: String,
     pub size_bytes: u64,
@@ -3252,7 +3449,7 @@ pub struct DriveCandidate {
     pub filesystem: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct RecoveryDrivePlan {
     pub candidate_label: String,
     pub required_bytes: u64,
@@ -3281,7 +3478,14 @@ pub fn plan_recovery_drive(candidate: &DriveCandidate) -> RecoveryDrivePlan {
             format_bytes(RECOVERY_DRIVE_MIN_BYTES)
         ));
     }
-    if candidate.label.trim().is_empty() {
+    // Bounded emptiness checks: trim() on a multi-MB
+    // all-whitespace label/filesystem walked it whole.
+    if !candidate
+        .label
+        .chars()
+        .take(129)
+        .any(|c| !c.is_whitespace())
+    {
         blockers
             .push("Target has no label; refusing to plan against an unidentified device.".into());
     }
@@ -3294,7 +3498,12 @@ pub fn plan_recovery_drive(candidate: &DriveCandidate) -> RecoveryDrivePlan {
                 .into(),
         );
     }
-    if candidate.filesystem.trim().is_empty() {
+    if !candidate
+        .filesystem
+        .chars()
+        .take(129)
+        .any(|c| !c.is_whitespace())
+    {
         blockers.push(
             "Target filesystem is unknown; the candidate was not identified by a device scan."
                 .into(),
@@ -3311,7 +3520,7 @@ pub fn plan_recovery_drive(candidate: &DriveCandidate) -> RecoveryDrivePlan {
             .into(),
     );
     RecoveryDrivePlan {
-        candidate_label: sanitize_text(&candidate.label.chars().take(128).collect::<String>()),
+        candidate_label: redacted_capped(&candidate.label, 128),
         required_bytes: RECOVERY_DRIVE_MIN_BYTES,
         target_filesystem: "Not determined (unsupported: no recovery image in this build)".into(),
         steps: vec![
@@ -3353,7 +3562,7 @@ impl Actor {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AuditEntry {
     pub seq: u64,
     pub unix: i64,
@@ -3390,7 +3599,7 @@ fn audit_hash(e: &AuditEntry) -> String {
 
 pub const MAX_AUDIT_ENTRIES: usize = 4096;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct AuditLog {
     entries: Vec<AuditEntry>,
     dropped: u64,
@@ -3436,11 +3645,11 @@ impl AuditLog {
             // Redact a wider head BEFORE truncating: cutting
             // at 512 first leaked partial URL credentials
             // whose '@' fell past the cap.
-            let head: String = v.chars().take(4096).collect();
-            let redacted = sanitize_text(&redact_secret_text(&head));
+            let (head, beyond) = redact_wide_head(v, 4096);
+            let redacted = sanitize_text(&head);
             let mut it = redacted.chars();
             let mut t: String = it.by_ref().take(512).collect();
-            if it.next().is_some() || v.chars().take(4097).count() > 4096 {
+            if it.next().is_some() || beyond {
                 t.push_str("...[truncated]");
             }
             t
@@ -3514,7 +3723,7 @@ impl AuditLog {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Json {
     Null,
     Bool(bool),
@@ -3630,7 +3839,7 @@ pub fn escape_json(s: &str) -> String {
     out
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AgentRequest {
     pub action: String,
     pub target: String,
@@ -3651,12 +3860,286 @@ impl AgentRequest {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AgentResponse {
     pub ok: bool,
     pub code: String,
     pub message: String,
     pub data: Json,
+}
+
+// Redacted, capped Debug for every secret-bearing type:
+// derived Debug printed scan/caller strings whole (labels,
+// details, destinations, gate reasons, typed phrase), so a
+// single `{:?}` in a log leaked whatever they carried and
+// a fabricated huge state flooded it. Strings go through
+// redact-before-cap; lists show a bounded head plus count.
+fn dbg_str(s: &str) -> String {
+    redacted_capped(s, 256)
+}
+fn dbg_opt(s: &Option<String>) -> Option<String> {
+    s.as_deref().map(dbg_str)
+}
+fn dbg_strs(v: &[String]) -> Vec<String> {
+    v.iter().take(16).map(|s| dbg_str(s)).collect()
+}
+
+impl std::fmt::Debug for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Provider")
+            .field("kind", &self.kind)
+            .field("status", &self.status)
+            .field("detail", &dbg_str(&self.detail))
+            .field("executable", &dbg_opt(&self.executable))
+            .field("store_path", &dbg_opt(&self.store_path))
+            .field("configs", &dbg_strs(&self.configs))
+            .field("configs_len", &self.configs.len())
+            .field("configs_truncated", &self.configs_truncated)
+            .finish()
+    }
+}
+impl std::fmt::Debug for RestorePoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RestorePoint")
+            .field("id", &dbg_str(&self.id))
+            .field("provider_id", &dbg_str(&self.provider_id))
+            .field("label", &dbg_str(&self.label))
+            .field("created_unix", &self.created_unix)
+            .field("created_label", &dbg_str(&self.created_label))
+            .field("kind", &self.kind)
+            .field("size_bytes", &self.size_bytes)
+            .field("description", &dbg_str(&self.description))
+            .field("verified", &self.verified)
+            .field("tags", &dbg_strs(&self.tags))
+            .field("tags_len", &self.tags.len())
+            .finish()
+    }
+}
+impl std::fmt::Debug for BackupStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackupStatus")
+            .field("provider_id", &dbg_str(&self.provider_id))
+            .field("state", &self.state)
+            .field("last_backup_unix", &self.last_backup_unix)
+            .field("destination", &dbg_opt(&self.destination))
+            .field("detail", &dbg_str(&self.detail))
+            .finish()
+    }
+}
+impl std::fmt::Debug for BootOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BootOption")
+            .field("id", &dbg_str(&self.id))
+            .field("title", &dbg_str(&self.title))
+            .field("detail", &dbg_str(&self.detail))
+            .field("availability", &self.availability)
+            .field("reference", &dbg_opt(&self.reference))
+            .finish()
+    }
+}
+impl std::fmt::Debug for ResetOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResetOption")
+            .field("id", &dbg_str(&self.id))
+            .field("title", &dbg_str(&self.title))
+            .field("detail", &dbg_str(&self.detail))
+            .field("danger", &self.danger)
+            .field("keeps_files", &self.keeps_files)
+            .field("enabled", &self.enabled)
+            .field("gate_reason", &dbg_str(&self.gate_reason))
+            .finish()
+    }
+}
+impl std::fmt::Debug for RecoveryState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecoveryState")
+            .field("platform", &self.platform)
+            .field(
+                "providers",
+                &self.providers.iter().take(8).collect::<Vec<_>>(),
+            )
+            .field("providers_len", &self.providers.len())
+            .field("points", &self.points.iter().take(8).collect::<Vec<_>>())
+            .field("points_len", &self.points.len())
+            .field("backups", &self.backups.iter().take(8).collect::<Vec<_>>())
+            .field("backups_len", &self.backups.len())
+            .field(
+                "boot_options",
+                &self.boot_options.iter().take(8).collect::<Vec<_>>(),
+            )
+            .field("boot_options_len", &self.boot_options.len())
+            .field(
+                "reset_options",
+                &self.reset_options.iter().take(8).collect::<Vec<_>>(),
+            )
+            .field("reset_options_len", &self.reset_options.len())
+            .field("scanned_unix", &self.scanned_unix)
+            .field("sample_data", &self.sample_data)
+            .field("notes", &dbg_strs(&self.notes))
+            .field("notes_len", &self.notes.len())
+            .finish()
+    }
+}
+impl std::fmt::Debug for GateCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GateCheck")
+            .field("name", &dbg_str(&self.name))
+            .field("passed", &self.passed)
+            .field("detail", &dbg_str(&self.detail))
+            .finish()
+    }
+}
+impl std::fmt::Debug for CreatePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreatePlan")
+            .field("provider_id", &dbg_str(&self.provider_id))
+            .field("label", &dbg_str(&self.label))
+            .field("command_preview", &dbg_str(&self.command_preview))
+            .field("checks", &self.checks.iter().take(16).collect::<Vec<_>>())
+            .field("checks_len", &self.checks.len())
+            .field("executable", &self.executable)
+            .field("blocked_reason", &dbg_str(&self.blocked_reason))
+            .finish()
+    }
+}
+impl std::fmt::Debug for DriveCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DriveCandidate")
+            .field("label", &dbg_str(&self.label))
+            .field("size_bytes", &self.size_bytes)
+            .field("removable", &self.removable)
+            .field("is_system_disk", &self.is_system_disk)
+            .field("filesystem", &dbg_str(&self.filesystem))
+            .finish()
+    }
+}
+impl std::fmt::Debug for RecoveryDrivePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecoveryDrivePlan")
+            .field("candidate_label", &dbg_str(&self.candidate_label))
+            .field("required_bytes", &self.required_bytes)
+            .field("target_filesystem", &dbg_str(&self.target_filesystem))
+            .field("steps", &dbg_strs(&self.steps))
+            .field("steps_len", &self.steps.len())
+            .field("blockers", &dbg_strs(&self.blockers))
+            .field("blockers_len", &self.blockers.len())
+            .field("ready", &self.ready)
+            .field("writable", &self.writable)
+            .field("blocked_reason", &dbg_str(&self.blocked_reason))
+            .finish()
+    }
+}
+impl std::fmt::Debug for AuditEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("seq", &self.seq)
+            .field("unix", &self.unix)
+            .field("actor", &self.actor)
+            .field("action", &dbg_str(&self.action))
+            .field("target", &dbg_str(&self.target))
+            .field("outcome", &dbg_str(&self.outcome))
+            .field("detail", &dbg_str(&self.detail))
+            .field("prev_hash", &dbg_str(&self.prev_hash))
+            .field("hash", &dbg_str(&self.hash))
+            .finish()
+    }
+}
+impl std::fmt::Debug for AuditLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditLog")
+            .field("entries", &self.entries.iter().take(8).collect::<Vec<_>>())
+            .field("entries_len", &self.entries.len())
+            .field("dropped", &self.dropped)
+            .finish()
+    }
+}
+fn fmt_json_debug(f: &mut std::fmt::Formatter<'_>, j: &Json, depth: usize) -> std::fmt::Result {
+    if depth > 8 {
+        return f.write_str("...");
+    }
+    match j {
+        Json::Null => f.write_str("Null"),
+        Json::Bool(b) => write!(f, "Bool({b})"),
+        Json::Num(n) => write!(f, "Num({n})"),
+        Json::UNum(n) => write!(f, "UNum({n})"),
+        Json::Str(s) => write!(f, "Str({:?})", dbg_str(s)),
+        Json::Arr(items) => {
+            f.write_str("Arr([")?;
+            for (i, item) in items.iter().take(8).enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                fmt_json_debug(f, item, depth + 1)?;
+            }
+            if items.len() > 8 {
+                write!(f, ", ...({} total)", items.len())?;
+            }
+            f.write_str("])")
+        }
+        Json::Obj(fields) => {
+            f.write_str("Obj([")?;
+            for (i, (k, v)) in fields.iter().take(8).enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                write!(f, "({:?}, ", dbg_str(k))?;
+                fmt_json_debug(f, v, depth + 1)?;
+                f.write_str(")")?;
+            }
+            if fields.len() > 8 {
+                write!(f, ", ...({} total)", fields.len())?;
+            }
+            f.write_str("])")
+        }
+    }
+}
+impl std::fmt::Debug for Json {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt_json_debug(f, self, 0)
+    }
+}
+impl std::fmt::Debug for AgentRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentRequest")
+            .field("action", &dbg_str(&self.action))
+            .field("target", &dbg_str(&self.target))
+            .field("label", &dbg_str(&self.label))
+            .field("admin_acknowledged", &self.admin_acknowledged)
+            .field(
+                "typed_phrase",
+                &self.typed_phrase.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
+}
+impl std::fmt::Debug for AgentResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentResponse")
+            .field("ok", &self.ok)
+            .field("code", &dbg_str(&self.code))
+            .field("message", &dbg_str(&self.message))
+            .field("data", &self.data)
+            .finish()
+    }
+}
+impl std::fmt::Debug for Args {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Args")
+            .field("theme", &self.theme)
+            .field("render", &dbg_opt(&self.render))
+            .field("section", &self.section)
+            .field("dialog", &dbg_opt(&self.dialog))
+            .field("once", &self.once)
+            .field("json", &self.json)
+            .field("locale", &self.locale)
+            .field("export_csv", &self.export_csv)
+            .field("boot_status", &self.boot_status)
+            .field("boot_status_json", &self.boot_status_json)
+            .field("cmdline_file", &dbg_opt(&self.cmdline_file))
+            .field("demo", &self.demo)
+            .field("help", &self.help)
+            .finish()
+    }
 }
 
 /// Cap a state string before cloning it into agent JSON.
@@ -3669,11 +4152,31 @@ fn capped_json_str(s: &str) -> Json {
     // before capping, exactly like audit fields: agent
     // JSON must not export URL/query/bearer secrets that
     // scan data happened to carry.
-    let wide: String = s.chars().take(4096).collect();
-    let redacted = redact_secret_text(&wide);
+    capped_json_str_cap(s, 1024, 4096)
+}
+
+fn capped_json_str_cap(s: &str, cap: usize, wide_chars: usize) -> Json {
+    let (redacted, beyond) = redact_wide_head(s, wide_chars);
+    let mut it = redacted.chars();
+    let head: String = it.by_ref().take(cap).collect();
+    if it.next().is_some() || beyond {
+        Json::Str(format!("{head}...[truncated]"))
+    } else {
+        Json::Str(head)
+    }
+}
+
+/// `prefix + s` capped without first cloning all of `s`:
+/// `format!("backup:{huge}")` copied a fabricated multi-MB
+/// id whole before the cap ever ran.
+fn capped_json_prefixed(prefix: &str, s: &str) -> Json {
+    let room = 4096usize.saturating_sub(prefix.len());
+    let wide = format!("{prefix}{}", s.chars().take(room).collect::<String>());
+    let beyond = s.chars().take(room + 1).count() > room;
+    let redacted = redact_wide_str(&wide, beyond);
     let mut it = redacted.chars();
     let head: String = it.by_ref().take(1024).collect();
-    if it.next().is_some() || s.chars().take(4097).count() > 4096 {
+    if it.next().is_some() || beyond {
         Json::Str(format!("{head}...[truncated]"))
     } else {
         Json::Str(head)
@@ -3692,7 +4195,7 @@ fn provider_json(p: &Provider, usable: &[ProviderKind]) -> Json {
                 p.configs
                     .iter()
                     .take(64)
-                    .map(|c| capped_json_str(c))
+                    .map(|c| capped_json_str_cap(c, 128, 512))
                     .collect(),
             ),
         ),
@@ -3736,7 +4239,13 @@ fn point_json(p: &RestorePoint) -> Json {
         ("verified", Json::Bool(p.verified)),
         (
             "tags",
-            Json::Arr(p.tags.iter().take(64).map(|t| capped_json_str(t)).collect()),
+            Json::Arr(
+                p.tags
+                    .iter()
+                    .take(64)
+                    .map(|t| capped_json_str_cap(t, 128, 512))
+                    .collect(),
+            ),
         ),
         ("tags_truncated", Json::Bool(p.tags.len() > 64)),
     ])
@@ -3805,7 +4314,7 @@ fn summary_json(state: &RecoveryState) -> Json {
                     .take(1024)
                     .map(|b| {
                         Json::obj(vec![
-                            ("id", capped_json_str(&format!("backup:{}", b.provider_id))),
+                            ("id", capped_json_prefixed("backup:", &b.provider_id)),
                             ("state", Json::str(b.state.label())),
                             ("detail", capped_json_str(&b.detail)),
                         ])
@@ -3900,14 +4409,25 @@ pub fn recommendations(state: &RecoveryState, now_unix: i64) -> Vec<String> {
 fn csv_field(raw: &str) -> String {
     // Cap before cloning/sanitizing: one fabricated multi-MB
     // field must not be copied whole into the export.
+    // Redact a wider head before capping so a secret split
+    // by the 1024-char cap cannot leak its head.
+    let (redacted, beyond) = redact_wide_head(raw, 4096);
+    csv_field_capped(&redacted, beyond)
+}
+
+/// `prefix + raw` CSV field without cloning all of `raw`.
+fn csv_field_prefixed(prefix: &str, raw: &str) -> String {
+    let room = 4096usize.saturating_sub(prefix.len());
+    let wide = format!("{prefix}{}", raw.chars().take(room).collect::<String>());
+    let beyond = raw.chars().take(room + 1).count() > room;
+    csv_field_capped(&redact_wide_str(&wide, beyond), beyond)
+}
+
+fn csv_field_capped(redacted: &str, beyond: bool) -> String {
     let capped: String = {
-        // Redact a wider head before capping so a secret
-        // split by the 1024-char cap cannot leak its head.
-        let wide: String = raw.chars().take(4096).collect();
-        let redacted = redact_secret_text(&wide);
         let mut it = redacted.chars();
         let head: String = it.by_ref().take(1024).collect();
-        if it.next().is_some() || raw.chars().take(4097).count() > 4096 {
+        if it.next().is_some() || beyond {
             format!("{head}...[truncated]")
         } else {
             head
@@ -4008,7 +4528,7 @@ pub fn export_inventory_csv(state: &RecoveryState) -> String {
             let row = format!(
                 "backup,{},{},,{},{},{},
 ",
-                csv_field(&format!("backup:{}", b.provider_id)),
+                csv_field_prefixed("backup:", &b.provider_id),
                 csv_field(&b.provider_id),
                 b.last_backup_unix
                     .map(|n| n.to_string())
@@ -4175,7 +4695,7 @@ pub fn agent_dispatch(
                                 .take(MAX_LIST_ENTRIES)
                                 .map(|b| {
                                     Json::obj(vec![
-                                        ("id", capped_json_str(&format!("boot:{}", b.id))),
+                                        ("id", capped_json_prefixed("boot:", &b.id)),
                                         ("title", capped_json_str(&b.title)),
                                         ("availability", Json::str(b.availability.label())),
                                     ])
@@ -4192,7 +4712,7 @@ pub fn agent_dispatch(
                                 .take(MAX_LIST_ENTRIES)
                                 .map(|r| {
                                     Json::obj(vec![
-                                        ("id", capped_json_str(&format!("reset:{}", r.id))),
+                                        ("id", capped_json_prefixed("reset:", &r.id)),
                                         ("title", capped_json_str(&r.title)),
                                         ("danger", Json::str(r.danger.label())),
                                         ("enabled", Json::Bool(r.enabled)),
@@ -4236,7 +4756,7 @@ pub fn agent_dispatch(
                     "ambiguous",
                     format!(
                         "Ambiguous id \"{}\": duplicate entries, refusing to pick one.",
-                        sanitize_text(&redact_secret_text(&target.chars().take(128).collect::<String>()))
+                        redacted_capped(target, 128)
                     ),
                     Json::Null,
                 );
@@ -4246,7 +4766,7 @@ pub fn agent_dispatch(
             } else if let Some(id) = target.strip_prefix("boot:") {
                 state.boot_options.iter().find(|b| b.id == id).map(|b| {
                     Json::obj(vec![
-                        ("id", capped_json_str(&format!("boot:{}", b.id))),
+                        ("id", capped_json_prefixed("boot:", &b.id)),
                         ("title", capped_json_str(&b.title)),
                         ("detail", capped_json_str(&b.detail)),
                         ("availability", Json::str(b.availability.label())),
@@ -4259,7 +4779,7 @@ pub fn agent_dispatch(
             } else if let Some(id) = target.strip_prefix("reset:") {
                 state.reset_options.iter().find(|r| r.id == id).map(|r| {
                     Json::obj(vec![
-                        ("id", capped_json_str(&format!("reset:{}", r.id))),
+                        ("id", capped_json_prefixed("reset:", &r.id)),
                         ("title", capped_json_str(&r.title)),
                         ("detail", capped_json_str(&r.detail)),
                         ("danger", Json::str(r.danger.label())),
@@ -4271,7 +4791,7 @@ pub fn agent_dispatch(
             } else if let Some(id) = target.strip_prefix("backup:") {
                 state.backups.iter().find(|b| b.provider_id == id).map(|b| {
                     Json::obj(vec![
-                        ("id", capped_json_str(&format!("backup:{}", b.provider_id))),
+                        ("id", capped_json_prefixed("backup:", &b.provider_id)),
                         ("state", Json::str(b.state.label())),
                         (
                             "last_backup_unix",
@@ -4294,7 +4814,7 @@ pub fn agent_dispatch(
                     "ok",
                     format!(
                         "Found {}.",
-                        sanitize_text(&redact_secret_text(&target.chars().take(128).collect::<String>()))
+                        redacted_capped(target, 128)
                     ),
                     data,
                 ),
@@ -4304,7 +4824,7 @@ pub fn agent_dispatch(
                     "not_found",
                     format!(
                         "No recovery object with id \"{}\".",
-                        sanitize_text(&redact_secret_text(&target.chars().take(128).collect::<String>()))
+                        redacted_capped(target, 128)
                     ),
                     Json::Null,
                 ),
@@ -4428,7 +4948,7 @@ pub fn agent_dispatch(
                             "not_found",
                             format!(
                                 "Unknown retention target provider \"{}\".",
-                                sanitize_text(&id.chars().take(128).collect::<String>())
+                                redacted_capped(id, 128)
                             ),
                             Json::Null,
                         );
@@ -4474,12 +4994,27 @@ pub fn agent_dispatch(
             // deleting points whose newer siblings were cut, so
             // oversize refuses instead of truncating.
             const MAX_RETENTION_POINTS: usize = 4096;
+            // Slim clones only (identity/date/kind/verified,
+            // the fields retention reads): cloning whole
+            // points copied fabricated multi-MB labels/tags
+            // for up to 4096 points before any cap ran.
             let scoped: Vec<RestorePoint> = state
                 .points
                 .iter()
                 .filter(|p| scope.as_deref().is_none_or(|s| p.provider_id == s))
                 .take(MAX_RETENTION_POINTS + 1)
-                .cloned()
+                .map(|p| RestorePoint {
+                    id: p.id.chars().take(1025).collect(),
+                    provider_id: p.provider_id.chars().take(1025).collect(),
+                    label: String::new(),
+                    created_unix: p.created_unix,
+                    created_label: String::new(),
+                    kind: p.kind,
+                    size_bytes: None,
+                    description: String::new(),
+                    verified: p.verified,
+                    tags: Vec::new(),
+                })
                 .collect();
             if scoped.len() > MAX_RETENTION_POINTS {
                 return respond(
@@ -4634,6 +5169,10 @@ pub fn agent_dispatch(
             };
             let plan = plan_create_point(state, provider_id, &req.label, admin_ack, phrase);
             let data = Json::obj(vec![
+                // Bind the plan to the scan it rests on: a
+                // preview pasted later must be re-planned
+                // against a fresh scan, not silently reused.
+                ("scanned_unix", Json::num(state.scanned_unix)),
                 ("provider_id", Json::str(&plan.provider_id)),
                 ("label", Json::str(&plan.label)),
                 ("command_preview", Json::str(&plan.command_preview)),
@@ -4743,7 +5282,7 @@ pub fn agent_dispatch(
             "unknown_action",
             format!(
                 "Unknown action \"{}\".",
-                sanitize_text(&other.chars().take(128).collect::<String>())
+                redacted_capped(other, 128)
             ),
             Json::Null,
         ),
@@ -4781,6 +5320,10 @@ impl Section {
         }
     }
     pub fn parse(s: &str) -> Option<Section> {
+        // Length first: lowercasing a multi-MB value copies it.
+        if s.len() > 16 {
+            return None;
+        }
         match s.to_ascii_lowercase().as_str() {
             "points" | "restore" => Some(Section::Points),
             "backup" => Some(Section::Backup),
@@ -4799,7 +5342,7 @@ impl Section {
     ];
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Args {
     pub theme: Option<ThemeChoice>,
     pub render: Option<String>,
@@ -4817,6 +5360,9 @@ pub struct Args {
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
+    if s.len() > 16 {
+        return None;
+    }
     match s.to_ascii_lowercase().as_str() {
         "light" => Some(ThemeChoice::Light),
         "dark" => Some(ThemeChoice::Dark),
@@ -4829,7 +5375,10 @@ fn parse_dialog(v: &str) -> Result<String, String> {
     if matches!(v, "create" | "drive" | "reset") {
         Ok(v.to_string())
     } else {
-        Err(format!("unknown dialog {v:?} (create|drive|reset)"))
+        Err(format!(
+            "unknown dialog {:?} (create|drive|reset)",
+            redacted_capped(v, 128)
+        ))
     }
 }
 
@@ -4855,7 +5404,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
         let v = it.next().ok_or(format!("{name} needs {needs}"))?;
         if v.is_empty() || v.starts_with('-') {
             return Err(format!(
-                "{name} needs {needs}, not {v:?} (use {name}=<value> for a value starting with '-')"
+                "{name} needs {needs}, not {:?} (use {name}=<value> for a value starting with '-')",
+                redacted_capped(&v, 128)
             ));
         }
         Ok(v)
@@ -4907,12 +5457,18 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             "--locale" => {
                 once(&mut seen, "--locale")?;
                 let v = value(&mut it, "--locale", "en|fr|de|es")?;
-                a.locale = Some(Locale::parse(&v).ok_or(format!("unknown locale {v:?}"))?);
+                a.locale = Some(
+                    Locale::parse(&v)
+                        .ok_or(format!("unknown locale {:?}", redacted_capped(&v, 128)))?,
+                );
             }
             "--theme" => {
                 once(&mut seen, "--theme")?;
                 let v = value(&mut it, "--theme", "light|dark|glass")?;
-                a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
+                a.theme = Some(
+                    parse_theme(&v)
+                        .ok_or(format!("unknown theme {:?}", redacted_capped(&v, 128)))?,
+                );
             }
             "--render" => {
                 once(&mut seen, "--render")?;
@@ -4921,7 +5477,10 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             "--section" => {
                 once(&mut seen, "--section")?;
                 let v = value(&mut it, "--section", "points|backup|startup|reset|drive")?;
-                a.section = Some(Section::parse(&v).ok_or(format!("unknown section {v:?}"))?);
+                a.section = Some(
+                    Section::parse(&v)
+                        .ok_or(format!("unknown section {:?}", redacted_capped(&v, 128)))?,
+                );
             }
             "--dialog" => {
                 once(&mut seen, "--dialog")?;
@@ -4931,7 +5490,10 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             other if other.starts_with("--theme=") => {
                 once(&mut seen, "--theme")?;
                 let v = eq_value(other, "--theme")?;
-                a.theme = Some(parse_theme(v).ok_or(format!("unknown theme {v:?}"))?);
+                a.theme = Some(
+                    parse_theme(v)
+                        .ok_or(format!("unknown theme {:?}", redacted_capped(&v, 128)))?,
+                );
             }
             other if other.starts_with("--render=") => {
                 once(&mut seen, "--render")?;
@@ -4940,7 +5502,10 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             other if other.starts_with("--section=") => {
                 once(&mut seen, "--section")?;
                 let v = eq_value(other, "--section")?;
-                a.section = Some(Section::parse(v).ok_or(format!("unknown section {v:?}"))?);
+                a.section = Some(
+                    Section::parse(v)
+                        .ok_or(format!("unknown section {:?}", redacted_capped(&v, 128)))?,
+                );
             }
             other if other.starts_with("--dialog=") => {
                 once(&mut seen, "--dialog")?;
@@ -4953,9 +5518,17 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             other if other.starts_with("--locale=") => {
                 once(&mut seen, "--locale")?;
                 let v = eq_value(other, "--locale")?;
-                a.locale = Some(Locale::parse(v).ok_or(format!("unknown locale {v:?}"))?);
+                a.locale = Some(
+                    Locale::parse(v)
+                        .ok_or(format!("unknown locale {:?}", redacted_capped(&v, 128)))?,
+                );
             }
-            other => return Err(format!("unknown argument {other:?} (try --help)")),
+            other => {
+                return Err(format!(
+                    "unknown argument {:?} (try --help)",
+                    redacted_capped(other, 128)
+                ))
+            }
         }
     }
     // One output mode per run: main dispatches help, boot-status,
@@ -7292,5 +7865,135 @@ mod recovery7_tests {
             let out = redact_secret_text(raw);
             assert!(!out.contains("hunter2"), "{raw} -> {out}");
         }
+    }
+}
+
+#[cfg(test)]
+mod recovery8_tests {
+    use super::*;
+    const SECRET: &str = "s3cr3t-value";
+    #[test]
+    fn redaction_quoted_escaped_scheme_and_quoted_values() {
+        for raw in [
+            format!("{{\"Authorization\": \"Bearer {SECRET}\"}}"),
+            format!("{{\"Authorization\":\"Basic {SECRET}\"}}"),
+            format!("Authorization: \"Bearer\" {SECRET}"),
+            format!("Authorization: 'Bearer {SECRET}'"),
+            format!("Authorization:Bearer {SECRET}"),
+            format!("Authorization=Bearer {SECRET}"),
+            format!("x Authorization:\\\"Bearer {SECRET}\\\""),
+            format!("bearer=\"{SECRET}\""),
+            format!("password=\"{SECRET} second-word\""),
+            format!("{{\"password\": \"{SECRET} second-word\"}}"),
+            format!("--password {SECRET}"),
+            format!("Authorization: Digest {SECRET}"),
+        ] {
+            let out = redact_secret_text(&raw);
+            assert!(!out.contains(SECRET), "{raw} -> {out}");
+            assert!(!out.contains("second-word"), "{raw} -> {out}");
+        }
+    }
+    #[test]
+    fn redact_before_cap_straddling_and_echoes() {
+        // Credential token cut by the wide head: '@host'
+        // past 4096 chars, password containing '/'.
+        let long = format!("https://user:{SECRET}/{}@host", "p/".repeat(3000));
+        assert!(!capped_json_str(&long).to_string().contains(SECRET));
+        assert!(!csv_field(&long).contains(SECRET));
+        let mut audit = AuditLog::new();
+        audit.record(Actor::Agent, "a", "t", "ok", &long);
+        assert!(!audit.entries()[0].detail.contains(SECRET));
+        let mut state = sample_state(now_unix());
+        state.reset_options[0].gate_reason = long.clone();
+        let id = state.reset_options[0].id.clone();
+        assert!(!gate_reset(&state, &id).unwrap_err().contains(SECRET));
+        // Caller-supplied echoes are redacted, not just capped.
+        let both: BTreeSet<Permission> = [Permission::Read, Permission::Plan].into_iter().collect();
+        let r = agent_dispatch(
+            &state,
+            Actor::Agent,
+            &both,
+            &AgentRequest::new(&format!("password={SECRET}")),
+            &mut audit,
+        );
+        assert!(!r.message.contains(SECRET), "{}", r.message);
+        let err = parse_args(vec![format!("--password={SECRET}")].into_iter()).unwrap_err();
+        assert!(!err.contains(SECRET), "{err}");
+        assert!(!gate_restore(&state, &format!("password={SECRET}"))
+            .unwrap_err()
+            .contains(SECRET));
+    }
+    #[test]
+    fn debug_is_redacted_and_bounded() {
+        let mut state = sample_state(now_unix());
+        state.points[0].label = format!("password={SECRET}");
+        state.providers[0].detail = format!("Authorization: Bearer {SECRET}");
+        let dbg = format!("{state:?}");
+        assert!(!dbg.contains(SECRET), "{dbg}");
+        let mut req = AgentRequest::new("recovery.plan_create");
+        req.label = format!("token={SECRET}");
+        req.typed_phrase = Some(CREATE_PHRASE.into());
+        let dbg = format!("{req:?}");
+        assert!(
+            !dbg.contains(SECRET) && !dbg.contains(CREATE_PHRASE),
+            "{dbg}"
+        );
+        let mut deep = Json::Str(format!("password={SECRET}"));
+        for _ in 0..100 {
+            deep = Json::Arr(vec![deep]);
+        }
+        let dbg = format!("{deep:?}");
+        assert!(!dbg.contains(SECRET) && dbg.len() < 500, "{dbg}");
+    }
+    #[test]
+    fn label_secret_rejected_prose_kept_and_xml_attributes_refused() {
+        assert!(validate_label(&format!("password={SECRET}")).is_err());
+        assert!(validate_label(&format!("Bearer {SECRET}")).is_err());
+        assert!(validate_label("password rotation").is_ok());
+        assert_eq!(
+            xml_field(
+                "<snapshot><date x=\"1\">2026-01-01</date></snapshot>",
+                "date"
+            ),
+            None
+        );
+        assert_eq!(
+            xml_field("<snapshot><date>2026-01-01</date></snapshot>", "date").as_deref(),
+            Some("2026-01-01")
+        );
+    }
+    #[test]
+    fn healthy_backup_duplicate_and_retention_slim_and_zero_cap() {
+        let now = now_unix();
+        let mut state = sample_state(now);
+        state.sample_data = false;
+        for p in &mut state.points {
+            p.verified = true;
+        }
+        let backup = BackupStatus {
+            provider_id: "timeshift".into(),
+            state: BackupState::Healthy,
+            last_backup_unix: Some(now),
+            destination: None,
+            detail: String::new(),
+        };
+        state.backups = vec![backup.clone(), backup];
+        assert!(!healthy_backup_confirmed(&state, now));
+        state.backups.truncate(1);
+        assert!(healthy_backup_confirmed(&state, now));
+        // Retention planning does not need (or clone) labels.
+        state.points[0].label = "x".repeat(1_000_000);
+        let both: BTreeSet<Permission> = [Permission::Read, Permission::Plan].into_iter().collect();
+        let mut audit = AuditLog::new();
+        let r = agent_dispatch(
+            &state,
+            Actor::Agent,
+            &both,
+            &AgentRequest::new("recovery.plan_retention"),
+            &mut audit,
+        );
+        assert_eq!(r.code, "planned_not_executed", "{}", r.message);
+        let (dirs, truncated) = list_subdirs_capped(Path::new("/"), 8192, 0).unwrap();
+        assert!(dirs.is_empty() && truncated);
     }
 }
