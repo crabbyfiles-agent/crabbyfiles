@@ -150,11 +150,7 @@ fn bounded(value: u64, max: u64, what: &str) -> Result<(), String> {
     foundation::text::bounded_field(value, max, what)
 }
 fn yes_no(value: &str, what: &str) -> Result<bool, String> {
-    match value {
-        "yes" => Ok(true),
-        "no" => Ok(false),
-        _ => Err(format!("{what} {value:?} wants yes|no; refusing")),
-    }
+    foundation::text::yes_no_field(value, what)
 }
 
 pub const ADVANCES: [&str; 2] = ["manual", "timed"];
