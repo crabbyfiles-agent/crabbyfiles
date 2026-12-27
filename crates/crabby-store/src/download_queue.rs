@@ -598,6 +598,14 @@ impl DownloadQueue {
     }
 
     pub fn decode(text: &str) -> Result<DownloadQueue, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_QUEUE_BYTES {
+            return Err("download-queue file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-download-queue v1") {
             return Err("download-queue file has an unknown header".into());
@@ -1044,5 +1052,23 @@ mod store3_tests {
         assert!(q.fail("com.example.app", "token=abc123").is_err());
         let failed = q.fail("com.example.app", "network reset").unwrap();
         assert_eq!(failed.state, QueueState::Failed);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        // One byte over the loader bound: refused by name
+        // before any header/record scanning, however the
+        // payload is framed.
+        let over = "x".repeat(MAX_QUEUE_BYTES + 1);
+        assert_eq!(
+            DownloadQueue::decode(&over).unwrap_err(),
+            "download-queue file is too large"
+        );
+        // Exactly at the bound is not a size refusal (it
+        // still fails as malformed content).
+        let at = "x".repeat(MAX_QUEUE_BYTES);
+        assert_ne!(
+            DownloadQueue::decode(&at).unwrap_err(),
+            "download-queue file is too large"
+        );
     }
 }

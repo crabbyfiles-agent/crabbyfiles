@@ -458,6 +458,14 @@ impl Bundles {
     }
 
     pub fn decode(text: &str) -> Result<Bundles, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BUNDLES_BYTES {
+            return Err("bundles file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-bundles v1") {
             return Err("bundles file has an unknown header".into());
@@ -725,5 +733,23 @@ mod tests {
             assert!(save_bundles(&dir, &Bundles::demo()).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        // One byte over the loader bound: refused by name
+        // before any header/record scanning, however the
+        // payload is framed.
+        let over = "x".repeat(MAX_BUNDLES_BYTES + 1);
+        assert_eq!(
+            Bundles::decode(&over).unwrap_err(),
+            "bundles file is too large"
+        );
+        // Exactly at the bound is not a size refusal (it
+        // still fails as malformed content).
+        let at = "x".repeat(MAX_BUNDLES_BYTES);
+        assert_ne!(
+            Bundles::decode(&at).unwrap_err(),
+            "bundles file is too large"
+        );
     }
 }

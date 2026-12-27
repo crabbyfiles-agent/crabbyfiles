@@ -6,6 +6,55 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1441 cycle 2026-12-27: Store sidecar-book hardening -- decode byte caps, linear validate/findings/merge scans
+
+- Every sidecar-book `decode()` now refuses oversized
+  input by name (`"<book> file is too large"`) at the same
+  byte bound its file loader already enforced, before any
+  header/record scanning: addons, bundle-depth, bundles,
+  compat, app-detail, dev-responses,
+  developer-verification, download-history,
+  download-queue, editorial, family-approvals, gift
+  plans, parental, preorder, price-history,
+  ratings-histogram, region-pricing, reviews,
+  sandbox-grants, search-facets, sharing, storage-usage,
+  subscriptions, update-notes-diff, update-scheduling
+  and wishlist. Previously only the loader capped reads,
+  so a direct decode of unbounded text built (and
+  quadratically re-scanned) a huge book only to refuse it
+  in `validate()`. Exactly-at-bound input is unchanged
+  (still refused as malformed content, not by size).
+  Install/uninstall journal decodes likewise refuse over
+  their journal byte bounds by name, version-history
+  decode gains a named 16 KiB bound (`MAX_HISTORY_BYTES`,
+  64 records encode well under it), and addons decode
+  refuses ownership records past the bound during the
+  scan with `validate()`'s existing message.
+- Quadratic duplicate scans in `validate()` are now
+  seen-set lookups with identical error order/messages
+  (entry validation before the duplicate check,
+  first duplicate named with its own spelling):
+  bundle-depth (entries and owned items), dev-responses,
+  developer-verification, download-history,
+  family-approvals, ratings-histogram, region-pricing,
+  subscriptions, update-scheduling, preorder (offers,
+  duplicate-live reservations, reservation offer lookup)
+  and update-notes-diff. Install/uninstall journal
+  repeat-app checks use a folded-id set likewise.
+- Findings/diff/merge rescans are linear: family
+  approvals duplicate-pending facts are indexed once
+  (same line, same output position, first-match id
+  semantics kept), region-pricing findings group by
+  folded app id once (first-seen spelling/order kept),
+  update-notes added/removed/unchanged use folded note
+  key sets, and portability journal/history merge and
+  preview counts use identity key sets (duplicates
+  inside the incoming side still append exactly once).
+- 42 new `chief1441*` tests pin the oversized/at-bound
+  decode refusals, case-fold duplicate semantics,
+  findings grouping/order and merge dedup. No new
+  dependencies; `deps.rs`/`version_range.rs` untouched.
+
 ### Chief 1241 cycle 2026-12-27: Explorer grouping/filter residuals -- parse dedup, O(log groups) hit-testing, sigma candidates stop allocating
 
 - Residuals from the 1211 filter/grouping pass, all in

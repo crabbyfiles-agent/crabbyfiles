@@ -190,12 +190,16 @@ impl SubscriptionsBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} subscriptions; refusing"));
         }
-        for (i, entry) in self.entries.iter().enumerate() {
+        // Folded-pair seen-set instead of rescanning prior
+        // entries per entry; error order/message unchanged.
+        let mut seen: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        for entry in &self.entries {
             entry.validate()?;
-            if self.entries[..i].iter().any(|e| {
-                e.app_id.eq_ignore_ascii_case(&entry.app_id)
-                    && e.plan.eq_ignore_ascii_case(&entry.plan)
-            }) {
+            if !seen.insert((
+                entry.app_id.to_ascii_lowercase(),
+                entry.plan.to_ascii_lowercase(),
+            )) {
                 return Err(format!(
                     "subscription {:?} plan {:?} is recorded twice; refusing duplicate",
                     entry.app_id, entry.plan
@@ -485,6 +489,14 @@ impl SubscriptionsBook {
         out
     }
     pub fn decode(text: &str) -> Result<SubscriptionsBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("subscription file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-subscriptions v1") {
             return Err("subscription file has an unknown header".into());
@@ -665,5 +677,36 @@ mod tests {
             assert!(save_subscriptions(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        let over = "x".repeat(MAX_BYTES + 1);
+        assert_eq!(
+            SubscriptionsBook::decode(&over).unwrap_err(),
+            "subscription file is too large"
+        );
+        let at = "x".repeat(MAX_BYTES);
+        assert_ne!(
+            SubscriptionsBook::decode(&at).unwrap_err(),
+            "subscription file is too large"
+        );
+    }
+    #[test]
+    fn chief1441_validate_folded_pair_duplicate() {
+        let mut book = SubscriptionsBook::demo();
+        let mut dup = book.entries[0].clone();
+        dup.app_id = dup.app_id.to_ascii_uppercase();
+        dup.plan = dup.plan.to_ascii_uppercase();
+        book.entries.push(dup);
+        assert!(book
+            .validate()
+            .unwrap_err()
+            .contains("is recorded twice; refusing duplicate"));
+        // Same app, different plan is not a duplicate.
+        let mut book = SubscriptionsBook::demo();
+        let mut other = book.entries[0].clone();
+        other.plan = "chief1441-other-plan".into();
+        book.entries.push(other);
+        book.validate().unwrap();
     }
 }

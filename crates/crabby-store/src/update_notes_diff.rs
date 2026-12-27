@@ -183,17 +183,18 @@ impl UpdateNotesDiffBook {
             return Err(format!("already {MAX_NOTES} notes on one side; refusing"));
         }
         for notes in [&self.old_notes, &self.new_notes] {
-            let mut seen: Vec<String> = Vec::new();
+            // Seen-set instead of a linear `contains` rescan
+            // per note; error order/message unchanged.
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             for note in notes {
                 note.validate()?;
                 let key = format!("{}|{}", note.category.key(), note.text.to_ascii_lowercase());
-                if seen.contains(&key) {
+                if !seen.insert(key) {
                     return Err(format!(
                         "release note {:?} repeats on one side; refusing a duplicate",
                         note.text
                     ));
                 }
-                seen.push(key);
             }
         }
         Ok(())
@@ -265,22 +266,36 @@ impl UpdateNotesDiffBook {
         ])
     }
 
+    /// Folded identity of a note, matching `DiffNote::same`
+    /// (category plus ASCII-case-insensitive text).
+    fn note_key(note: &DiffNote) -> (&'static str, String) {
+        (note.category.key(), note.text.to_ascii_lowercase())
+    }
+
     pub fn added(&self) -> Vec<&DiffNote> {
+        // Key set instead of rescanning the old side per
+        // new note; result order is unchanged.
+        let old: std::collections::HashSet<(&str, String)> =
+            self.old_notes.iter().map(Self::note_key).collect();
         self.new_notes
             .iter()
-            .filter(|n| !self.old_notes.iter().any(|o| o.same(n)))
+            .filter(|n| !old.contains(&Self::note_key(n)))
             .collect()
     }
     pub fn removed(&self) -> Vec<&DiffNote> {
+        let new: std::collections::HashSet<(&str, String)> =
+            self.new_notes.iter().map(Self::note_key).collect();
         self.old_notes
             .iter()
-            .filter(|o| !self.new_notes.iter().any(|n| n.same(o)))
+            .filter(|o| !new.contains(&Self::note_key(o)))
             .collect()
     }
     pub fn unchanged(&self) -> Vec<&DiffNote> {
+        let old: std::collections::HashSet<(&str, String)> =
+            self.old_notes.iter().map(Self::note_key).collect();
         self.new_notes
             .iter()
-            .filter(|n| self.old_notes.iter().any(|o| o.same(n)))
+            .filter(|n| old.contains(&Self::note_key(n)))
             .collect()
     }
 
@@ -361,6 +376,14 @@ impl UpdateNotesDiffBook {
     }
 
     pub fn decode(text: &str) -> Result<UpdateNotesDiffBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_UPDATE_NOTES_DIFF_BYTES {
+            return Err("update notes diff file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-update-notes-diff v1") {
             return Err("update notes diff file has an unknown header".into());
@@ -569,5 +592,36 @@ mod tests {
             assert!(save_update_notes_diff(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        let over = "x".repeat(MAX_UPDATE_NOTES_DIFF_BYTES + 1);
+        assert_eq!(
+            UpdateNotesDiffBook::decode(&over).unwrap_err(),
+            "update notes diff file is too large"
+        );
+        let at = "x".repeat(MAX_UPDATE_NOTES_DIFF_BYTES);
+        assert_ne!(
+            UpdateNotesDiffBook::decode(&at).unwrap_err(),
+            "update notes diff file is too large"
+        );
+    }
+    #[test]
+    fn chief1441_diff_case_fold_identity() {
+        // same() identity is category + ASCII-folded text:
+        // a case-variant note is unchanged, not added+removed.
+        let book = UpdateNotesDiffBook::parse_spec(
+            "a.b",
+            "1.0",
+            "2.0",
+            "feature|Offline Sync;fix|Crash on empty",
+            "feature|offline sync;feature|Shared folders",
+        )
+        .unwrap();
+        assert_eq!(book.unchanged().len(), 1);
+        assert_eq!(book.added().len(), 1);
+        assert_eq!(book.removed().len(), 1);
+        assert_eq!(book.added()[0].text, "Shared folders");
+        assert_eq!(book.removed()[0].text, "Crash on empty");
     }
 }

@@ -131,9 +131,10 @@ impl DeveloperVerificationBook {
                 "already {MAX_ENTRIES} developer_verification entries; refusing"
             ));
         }
-        for (i, e) in self.entries.iter().enumerate() {
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for e in &self.entries {
             e.validate()?;
-            if self.entries[..i].iter().any(|x| x.check == e.check) {
+            if !seen.insert(e.check.as_str()) {
                 return Err(format!(
                     "verification check {0} is recorded twice; refusing duplicate",
                     e.check
@@ -451,6 +452,14 @@ impl DeveloperVerificationBook {
         out
     }
     pub fn decode(text: &str) -> Result<DeveloperVerificationBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("developer_verification file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-developer-verification v1") {
             return Err("developer_verification file has an unknown header".into());
@@ -656,5 +665,30 @@ mod tests {
             assert!(save_developer_verification(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        // One byte over the loader bound: refused by name
+        // before any header/record scanning, however the
+        // payload is framed.
+        let over = "x".repeat(MAX_BYTES + 1);
+        assert_eq!(
+            DeveloperVerificationBook::decode(&over).unwrap_err(),
+            "developer_verification file is too large"
+        );
+        // Exactly at the bound is not a size refusal (it
+        // still fails as malformed content).
+        let at = "x".repeat(MAX_BYTES);
+        assert_ne!(
+            DeveloperVerificationBook::decode(&at).unwrap_err(),
+            "developer_verification file is too large"
+        );
+    }
+    #[test]
+    fn chief1441_validate_duplicate_entry_refuses() {
+        let mut book = DeveloperVerificationBook::demo();
+        let dup = book.entries[0].clone();
+        book.entries.push(dup);
+        assert!(book.validate().unwrap_err().contains("recorded twice"));
     }
 }

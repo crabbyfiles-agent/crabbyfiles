@@ -83,12 +83,13 @@ impl BundleDepthEntry {
         if self.owned_items.len() as u64 > self.total_items {
             return Err("bundle depth owned items exceed the bundle total; refusing".into());
         }
-        for (i, item) in self.owned_items.iter().enumerate() {
+        // Folded seen-set instead of rescanning prior items
+        // per item; validation-before-duplicate order and
+        // the first-duplicate error are unchanged.
+        let mut seen_items: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for item in &self.owned_items {
             valid_text(item, "bundle depth owned item", 96)?;
-            if self.owned_items[..i]
-                .iter()
-                .any(|o| o.eq_ignore_ascii_case(item))
-            {
+            if !seen_items.insert(item.to_ascii_lowercase()) {
                 return Err(format!(
                     "bundle depth owned item {item:?} is recorded twice; refusing"
                 ));
@@ -225,12 +226,10 @@ impl BundleDepthBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} bundles; refusing"));
         }
-        for (i, entry) in self.entries.iter().enumerate() {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for entry in &self.entries {
             entry.validate()?;
-            if self.entries[..i]
-                .iter()
-                .any(|e| e.bundle_id.eq_ignore_ascii_case(&entry.bundle_id))
-            {
+            if !seen.insert(entry.bundle_id.to_ascii_lowercase()) {
                 return Err(format!(
                     "bundle depth {:?} is recorded twice; refusing",
                     entry.bundle_id
@@ -637,6 +636,14 @@ impl BundleDepthBook {
         out
     }
     pub fn decode(text: &str) -> Result<BundleDepthBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("bundle-depth file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-bundle-depth v1") {
             return Err("bundle-depth file has an unknown header".into());
@@ -816,5 +823,46 @@ mod tests {
             assert!(save_bundle_depth(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        // One byte over the loader bound: refused by name
+        // before any header/record scanning, however the
+        // payload is framed.
+        let over = "x".repeat(MAX_BYTES + 1);
+        assert_eq!(
+            BundleDepthBook::decode(&over).unwrap_err(),
+            "bundle-depth file is too large"
+        );
+        // Exactly at the bound is not a size refusal (it
+        // still fails as malformed content).
+        let at = "x".repeat(MAX_BYTES);
+        assert_ne!(
+            BundleDepthBook::decode(&at).unwrap_err(),
+            "bundle-depth file is too large"
+        );
+    }
+    #[test]
+    fn chief1441_validate_first_duplicate_and_case_fold() {
+        // Case-variant duplicate bundle id refuses with the
+        // second record's spelling, as the prior scan did.
+        let mut book = BundleDepthBook::demo();
+        let mut dup = book.entries[0].clone();
+        dup.bundle_id = dup.bundle_id.to_ascii_uppercase();
+        let spelling = dup.bundle_id.clone();
+        book.entries.push(dup);
+        assert_eq!(
+            book.validate().unwrap_err(),
+            format!("bundle depth {spelling:?} is recorded twice; refusing")
+        );
+        // Case-variant duplicate owned item likewise.
+        let mut book = BundleDepthBook::demo();
+        let item = book.entries[0].owned_items[0].clone();
+        book.entries[0].owned_items.push(item.to_ascii_uppercase());
+        book.entries[0].total_items = 20;
+        assert!(book
+            .validate()
+            .unwrap_err()
+            .contains("is recorded twice; refusing"));
     }
 }

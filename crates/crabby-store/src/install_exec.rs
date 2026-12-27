@@ -140,6 +140,11 @@ impl InstallBatchTxn {
         out
     }
     pub fn decode(text: &str) -> Result<Self, String> {
+        // Refuse oversized input by name before scanning:
+        // the journal loader caps reads at the same bound.
+        if text.len() as u64 > MAX_JOURNAL_BYTES {
+            return Err("install batch journal is too large".into());
+        }
         // Canonical shape only, exactly as encode() writes it
         // (parity with the uninstall journal): LF endings, a
         // trailing newline, no blank lines, and header /
@@ -173,6 +178,10 @@ impl InstallBatchTxn {
             .ok_or("install batch journal missing fingerprint")?
             .to_string();
         let mut items: Vec<BatchInstallItem> = Vec::new();
+        // Folded-id set instead of rescanning every prior
+        // item per line (quadratic on a crafted journal);
+        // first-repeat error and order are unchanged.
+        let mut seen_apps: std::collections::HashSet<String> = std::collections::HashSet::new();
         for line in lines {
             let fields: Vec<&str> = line.split('\t').collect();
             match fields.as_slice() {
@@ -183,7 +192,7 @@ impl InstallBatchTxn {
                     // Case-insensitive: app ids become directory
                     // names, and case variants are one app on
                     // case-insensitive filesystems.
-                    if items.iter().any(|i| i.app_id.eq_ignore_ascii_case(app)) {
+                    if !seen_apps.insert(app.to_ascii_lowercase()) {
                         return Err(format!("install batch journal repeats {app:?}"));
                     }
                     let from_version =
@@ -1475,5 +1484,24 @@ mod tests {
         assert_eq!(fs::read(dir.join("artifact.bin")).unwrap(), b"bytes-a");
         assert!(load_state(&home).unwrap().is_none());
         let _ = fs::remove_dir_all(root);
+    }
+    #[test]
+    fn chief1441_journal_decode_oversized_and_repeat() {
+        let over = "x".repeat(MAX_JOURNAL_BYTES as usize + 1);
+        assert_eq!(
+            InstallBatchTxn::decode(&over).unwrap_err(),
+            "install batch journal is too large"
+        );
+        // Case-variant repeat app id refuses by name.
+        let sha = "a".repeat(64);
+        let text = format!(
+            "{HEADER}\nstarted-unix\t1\nfingerprint\t{}\n\
+             install\tcom.example.a\t-\t1.0.0\t{sha}\t10\n\
+             install\tCOM.EXAMPLE.A\t-\t2.0.0\t{sha}\t10\n",
+            "b".repeat(64)
+        );
+        assert!(InstallBatchTxn::decode(&text)
+            .unwrap_err()
+            .contains("repeats"));
     }
 }

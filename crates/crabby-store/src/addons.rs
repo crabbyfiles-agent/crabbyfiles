@@ -635,6 +635,14 @@ impl AddonsBook {
     }
 
     pub fn decode(text: &str) -> Result<AddonsBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_ADDONS_BYTES {
+            return Err("addons file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-addons v1") {
             return Err("addons file has an unknown header".into());
@@ -679,6 +687,12 @@ impl AddonsBook {
                 let state = OwnershipState::parse(parts[1])?;
                 if state.key() != parts[1] {
                     return Err(format!("addons record {line:?} is not canonical"));
+                }
+                if book.ownership.len() >= MAX_ADDONS {
+                    // Refuse during the scan, as record_addon
+                    // does for addons, instead of building an
+                    // unbounded ownership list for validate().
+                    return Err("addons book over bound; refusing".into());
                 }
                 book.ownership.push(Ownership {
                     addon_id: unesc(parts[0])?,
@@ -1037,5 +1051,37 @@ mod tests {
             assert!(save_addons(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        // One byte over the loader bound: refused by name
+        // before any header/record scanning, however the
+        // payload is framed.
+        let over = "x".repeat(MAX_ADDONS_BYTES + 1);
+        assert_eq!(
+            AddonsBook::decode(&over).unwrap_err(),
+            "addons file is too large"
+        );
+        // Exactly at the bound is not a size refusal (it
+        // still fails as malformed content).
+        let at = "x".repeat(MAX_ADDONS_BYTES);
+        assert_ne!(
+            AddonsBook::decode(&at).unwrap_err(),
+            "addons file is too large"
+        );
+    }
+    #[test]
+    fn chief1441_decode_ownership_over_bound_refuses() {
+        // More ownership records than the bound refuse
+        // during decode with validate()'s message, instead
+        // of building the whole list first.
+        let mut text = String::from("crabby-store-addons v1\n");
+        for i in 0..=MAX_ADDONS {
+            text.push_str(&format!("ownership: addon-{i}|owned\n"));
+        }
+        assert_eq!(
+            AddonsBook::decode(&text).unwrap_err(),
+            "addons book over bound; refusing"
+        );
     }
 }
