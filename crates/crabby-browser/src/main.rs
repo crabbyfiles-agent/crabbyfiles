@@ -1297,7 +1297,10 @@ impl App {
         self.address = if url == InternalPage::Start.url() {
             String::new()
         } else if url.starts_with("data:") && url.len() > 90 {
-            format!("{}...", &url[..87])
+            // Data URLs are user/remote text: a multi-byte
+            // char may straddle byte 87, so cut on a char
+            // boundary (ASCII keeps the exact 87-byte cut).
+            web_security::truncate_url_display(url, 87)
         } else {
             url.clone()
         };
