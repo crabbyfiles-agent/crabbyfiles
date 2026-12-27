@@ -23,6 +23,19 @@ version (currently 0.2.0, pre-release).
   tests against one-shot folding and `exclusion_for`,
   including past the cache cap.
 
+### Chief 1041 cycle 2026-12-27: Notes attachment dedupe linear
+
+- ENEX attachment-name dedupe no longer reprobes suffixes
+  from ` (2)` for every same-name resource (quadratic over
+  an import of up to 10,000 notes x 256 resources into one
+  folder, on top of the capped folder scan from #2022).
+  Batch allocation goes through `FileNameDeduper`, whose
+  per-base next-suffix counter makes each allocation
+  amortized O(1); naming semantics are unchanged (gaps
+  fill first, pre-existing suffixed names are skipped,
+  literal suffixed names are taken as-is), pinned by
+  equivalence tests against the one-shot probing path and
+  a 50,000 same-name allocation test.
 ### Chief 1011 cycle 2026-12-27: Search exclusion patterns fold once
 
 - Index scan, manifest diff, query, signature polling,
