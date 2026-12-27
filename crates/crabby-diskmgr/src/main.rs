@@ -179,18 +179,33 @@ fn parse_render_size(v: &str) -> Option<(u32, u32)> {
     ((900..=3840).contains(&w) && (600..=2160).contains(&h)).then_some((w, h))
 }
 
-/// Escape untrusted text for GUI/terminal display: control and
-/// format-spoof characters (bidi overrides, zero-width, ...)
-/// become visible `\\u{...}` escapes via the library mount
-/// escaper, while ordinary backslashes (Windows paths, labels)
-/// stay readable. Length is capped so a hostile field cannot
-/// make per-frame width measurement unbounded.
+/// Escape untrusted text for GUI/terminal display: secret
+/// shapes are redacted by the library redactor (the single
+/// implementation; a weaker local copy leaked encoded
+/// separators, `note:password=...`, Bearer/Basic values and
+/// secret query parameters), then control and format-spoof
+/// characters (bidi overrides, zero-width, ...) become visible
+/// `\\u{...}` escapes via the library mount escaper, while
+/// ordinary backslashes (Windows paths, labels) stay readable.
+///
+/// Redaction runs on a scan window past the 1024-char cap
+/// before capping, so a secret straddling the cap (including
+/// a raw filesystem label) leaks no prefix. Every label,
+/// mount point, source, warning, status and error string
+/// this UI prints goes through here.
 fn disp(s: &str) -> String {
+    disp_capped(&redact_display_text(s, 1024))
+}
+
+/// Cap + escape text that has already been redacted with a
+/// scan window past the cap (mount options, whose innocent
+/// fragments the general redactor would mangle).
+fn disp_capped(redacted: &str) -> String {
     const CAP: usize = 1024;
-    let mut out = String::with_capacity(s.len().min(CAP));
-    for (i, c) in s.chars().enumerate() {
+    let mut out = String::with_capacity(redacted.len().min(CAP));
+    for (i, c) in redacted.chars().enumerate() {
         if i >= CAP {
-            out.push('…');
+            out.push('\u{2026}');
             break;
         }
         if c == '\\' {
@@ -203,74 +218,15 @@ fn disp(s: &str) -> String {
     out
 }
 
-/// True when a secret-looking `key` names credential material.
-/// Mirrors the library's mount-option key set for the fields
-/// this UI prints itself (mount points, fstab options), which
-/// the library redactors (crate-private) do not cover.
-fn secret_display_key(key: &str) -> bool {
-    let k = key.trim().to_ascii_lowercase();
-    [
-        "password",
-        "passwd",
-        "passphrase",
-        "pass",
-        "pwd",
-        "secret",
-        "token",
-        "credential",
-        "api_key",
-        "apikey",
-        "access_key",
-        "private_key",
-        "auth",
-        "bearer",
-        "session",
-        "cookie",
-        "signature",
-        "jwt",
-        "otp",
-        "bindpw",
-        "oauth",
-        "psk",
-        "identityfile",
-    ]
-    .iter()
-    .any(|n| k.contains(n))
-}
-
-/// Redact credential-shaped fragments from a path/source before
-/// display: `key=secret` / `key:secret` path segments and
-/// `user:pass@host` userinfo. The stored value is untouched;
-/// only rendering is redacted (a mount point such as
-/// `/mnt/token=<redacted>` must not leak into screenshots/logs).
-fn redact_display_path(path: &str) -> String {
-    path.split('/')
-        .map(|seg| {
-            if let Some(at) = seg.rfind('@') {
-                if seg[..at].contains(':') {
-                    return format!("***{}", &seg[at..]);
-                }
-            }
-            let kv = seg.split_once('=').or_else(|| seg.split_once(':'));
-            match kv {
-                Some((k, _)) if secret_display_key(k) => {
-                    let sep = if seg.contains('=') { '=' } else { ':' };
-                    format!("{k}{sep}***")
-                }
-                _ => seg.to_string(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-/// Join mount points for display, redacted then escaped.
+/// Join mount points for display, redacted then escaped,
+/// capped so a hostile mount list cannot mint an unbounded
+/// display string.
 fn mounts_display(mounts: &[String]) -> String {
-    mounts
-        .iter()
-        .map(|m| escape_mount_display(&redact_display_path(m)))
-        .collect::<Vec<_>>()
-        .join(", ")
+    let mut out: Vec<String> = mounts.iter().take(64).map(|m| disp(m)).collect();
+    if mounts.len() > 64 {
+        out.push(format!("\u{2026} and {} more", mounts.len() - 64));
+    }
+    out.join(", ")
 }
 
 /// Saturating byte sum: hostile partition/usage sizes must not
@@ -2668,8 +2624,8 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let y = area.y() + 42.0 + i as f32 * 20.0;
         let label = format!(
             "{}  ({}, {})",
-            escape_mount_display(&redact_display_path(&v.mount_point)),
-            escape_mount_display(&redact_display_path(&v.source)),
+            disp(&v.mount_point),
+            disp(&v.source),
             disp(&v.filesystem)
         );
         text.draw(
@@ -3534,7 +3490,7 @@ fn print_once(snap: &DiskSnapshot) {
         println!("{}", disp(&snap.note));
     }
     for w in &snap.warnings {
-        println!("warning: {}", disp(&redact_display_path(w)));
+        println!("warning: {}", disp(w));
     }
     for disk in &snap.disks {
         println!(
@@ -3609,8 +3565,8 @@ fn print_once(snap: &DiskSnapshot) {
     for v in &snap.volumes {
         println!(
             "  {:<28} {:<22} {:<10} {}",
-            escape_mount_display(&redact_display_path(&v.mount_point)),
-            escape_mount_display(&redact_display_path(&v.source)),
+            disp(&v.mount_point),
+            disp(&v.source),
             disp(&v.filesystem),
             v.usage
                 .map(|u| format!(
@@ -3861,22 +3817,10 @@ fn main() {
         for e in entries {
             println!(
                 "{} {} {} {} dump={} pass={}",
-                disp(&redact_display_path(&e.spec)),
-                disp(&redact_display_path(&e.mount_point)),
+                disp(&e.spec),
+                disp(&e.mount_point),
                 disp(&e.fs_type),
-                e.options
-                    .iter()
-                    .map(|o| {
-                        let kv = o.split_once('=').or_else(|| o.split_once(':'));
-                        match kv {
-                            Some((k, _)) if secret_display_key(k) => {
-                                format!("{k}=***")
-                            }
-                            _ => disp(o),
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(","),
+                disp_capped(&redact_mount_options_text(&e.options.join(","), 1024)),
                 e.dump,
                 e.pass
             );
@@ -4712,16 +4656,54 @@ mod audit_disk_depth2_tests {
     #[test]
     fn mount_display_redacts_secrets() {
         assert_eq!(
-            mounts_display(&["/mnt/token=hunter2/data".into()]),
-            "/mnt/token=***/data"
+            mounts_display(&["/mnt/token=hunter2secret".into()]),
+            "/mnt/token=***"
         );
-        assert_eq!(
-            redact_display_path("//alice:hunter2@host/share"),
-            "//***@host/share"
+        assert_eq!(disp("//alice:hunter2secret@host/share"), "//***@host/share");
+        assert_eq!(disp("/mnt/data"), "/mnt/data");
+        assert_eq!(disp("My Passport"), "My Passport");
+    }
+
+    #[test]
+    fn disp_redacts_fs_label_and_encoded_bearer_shapes() {
+        // Shapes the deleted UI-local redactor leaked.
+        for label in [
+            "note:password=hunter2secret",
+            "password%3Dhunter2secret",
+            "password%253Dhunter2secret",
+            "Bearer hunter2secret",
+            "Basic hunter2secret",
+            "Authorization: Bearer hunter2secret",
+            "//host/share?token=hunter2secret&x=1",
+            "password hunter2secret",
+        ] {
+            assert!(!disp(label).contains("hunter2"), "{label}: {}", disp(label));
+        }
+        // Fstab options: bare-key fragment redacts its value,
+        // innocent options survive.
+        let out = disp_capped(&redact_mount_options_text(
+            "rw,password,hunter2secret,uid=1000",
+            1024,
+        ));
+        assert!(
+            !out.contains("hunter2") && out.contains("uid=1000"),
+            "{out}"
         );
-        assert_eq!(redact_display_path("/mnt/data"), "/mnt/data");
-        assert!(secret_display_key("password"));
-        assert!(!secret_display_key("subvol"));
+    }
+
+    #[test]
+    fn disp_redacts_before_cap_straddling_secret() {
+        // Secret straddling the 1024 display cap leaks no prefix.
+        let text = format!("{} password=hunter2secret", "a".repeat(1010));
+        assert!(!disp(&text).contains("hunter2"), "{}", disp(&text));
+        let text = format!("{} Bearer hunter2secret", "a".repeat(1012));
+        assert!(!disp(&text).contains("hunter2"), "{}", disp(&text));
+        // Userinfo secret longer than the scan window.
+        let text = format!("alice:{}", "hunter2secret".repeat(1000));
+        assert!(!disp(&text).contains("hunter2"), "{:.80}", disp(&text));
+        // Mount list rendering goes through the same redactor.
+        let mounts = vec![format!("{} password=hunter2secret", "a".repeat(1010))];
+        assert!(!mounts_display(&mounts).contains("hunter2"));
     }
 
     #[test]

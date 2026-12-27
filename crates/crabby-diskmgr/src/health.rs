@@ -1119,27 +1119,65 @@ fn gpt_entry_structural_problems(
     problems
 }
 
+/// What the final sector says about a backup GPT header.
+/// `PresentCorrupt` (signature present, header size/CRC does not
+/// verify) and `Unknown` (the final sector cannot even be
+/// located) must never be reported as "no backup GPT": a corrupt
+/// backup is still evidence of a GPT layout, and an unlocatable
+/// one is unverified, not absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackupHeaderProbe {
+    Absent,
+    PresentCrcValid,
+    PresentCorrupt,
+    Unknown,
+}
+
 /// Backup-header probe for images whose primary header is
-/// unreadable: `(signature_present, header_crc_ok)` at the final
-/// sector. A protective-MBR disk with a destroyed primary header
-/// still has a backup; reporting it as "not GPT" would hide the
-/// only recovery source.
-fn backup_header_probe(image: &[u8], sector_size: usize) -> (bool, bool) {
+/// unreadable or is a plain MBR. A protective-MBR disk with a
+/// destroyed primary header still has a backup; reporting it as
+/// "not GPT" would hide the only recovery source.
+fn backup_header_probe(image: &[u8], sector_size: usize) -> BackupHeaderProbe {
     if image.len() % sector_size != 0 || image.len() < sector_size * 2 {
-        return (false, false);
+        return BackupHeaderProbe::Unknown;
     }
     let off = image.len() - sector_size;
     if &image[off..off + 8] != b"EFI PART" {
-        return (false, false);
+        return BackupHeaderProbe::Absent;
     }
     let header_size = u32::from_le_bytes(image[off + 12..off + 16].try_into().unwrap()) as usize;
     if !(92..=sector_size).contains(&header_size) {
-        return (true, false);
+        return BackupHeaderProbe::PresentCorrupt;
     }
     let mut hdr = image[off..off + header_size].to_vec();
     let stored = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
     hdr[16..20].copy_from_slice(&[0; 4]);
-    (true, crc32(&hdr) == stored)
+    if crc32(&hdr) == stored {
+        BackupHeaderProbe::PresentCrcValid
+    } else {
+        BackupHeaderProbe::PresentCorrupt
+    }
+}
+
+/// `(protective, legacy)` MBR evidence from the raw first sector:
+/// a 0xee entry marks a GPT disk even when its primary header is
+/// unreadable, and a 0xee entry beside legacy entries is a hybrid
+/// layout. `parse_partition_table` returning `None` must not be
+/// read as "no GPT evidence" when this says otherwise.
+fn mbr_protective_and_legacy(image: &[u8]) -> (bool, bool) {
+    if image.len() < 512 || image[510] != 0x55 || image[511] != 0xaa {
+        return (false, false);
+    }
+    let mut protective = false;
+    let mut legacy = false;
+    for i in 0..4 {
+        match image[446 + i * 16 + 4] {
+            0xee => protective = true,
+            0 => {}
+            _ => legacy = true,
+        }
+    }
+    (protective, legacy)
 }
 
 /// Assess primary vs backup GPT from a full image (or a header+tail
@@ -1177,23 +1215,46 @@ pub fn assess_gpt_image(image: &[u8], sector_size: usize) -> GptAssessment {
     let mut notes: Vec<String> = Vec::new();
     let primary = parse_partition_table(image, sector_size);
     let Some(table) = primary.clone() else {
-        // Protective MBR with an unreadable primary header, or
-        // no signature at all: a backup header at the final
-        // sector means this is a damaged GPT disk needing
-        // manual review, never "not GPT".
-        let (sig, crc_ok) = backup_header_probe(image, sector_size);
-        if sig {
+        // Protective/hybrid MBR with an unreadable primary
+        // header, or no signature at all: a backup header at
+        // the final sector — CRC-valid or corrupt — and equally
+        // a protective MBR on its own, mean this is a damaged
+        // GPT disk needing manual review, never "not GPT" and
+        // never "no backup exists". Only a final sector that
+        // was actually located and carries no signature proves
+        // the backup absent, and even then a protective MBR
+        // says the primary side was GPT.
+        let probe = backup_header_probe(image, sector_size);
+        let (protective, legacy) = mbr_protective_and_legacy(image);
+        let note = match (protective, probe) {
+            (_, BackupHeaderProbe::PresentCrcValid) => {
+                "primary GPT header is unreadable but a CRC-valid backup GPT header is present at the final sector; manual review before any restore"
+            }
+            (_, BackupHeaderProbe::PresentCorrupt) => {
+                "primary GPT header is unreadable and a backup GPT header signature is present at the final sector but its header size/CRC does not verify (present but corrupt, not absent); manual review before any restore"
+            }
+            (true, BackupHeaderProbe::Absent) => {
+                "protective MBR present but the primary GPT header is unreadable and no backup GPT header signature is at the final sector; damaged GPT disk, manual review"
+            }
+            (true, BackupHeaderProbe::Unknown) => {
+                "protective MBR present but the primary GPT header is unreadable and the image is not sector-aligned, so a backup GPT header cannot be located or ruled out; manual review"
+            }
+            (false, _) => "no readable MBR/GPT signature",
+        };
+        if protective
+            || matches!(
+                probe,
+                BackupHeaderProbe::PresentCrcValid | BackupHeaderProbe::PresentCorrupt
+            )
+        {
             return GptAssessment {
                 recovery: GptRecovery::ManualReview,
                 primary: None,
-                backup_header_ok: crc_ok,
+                backup_header_ok: probe == BackupHeaderProbe::PresentCrcValid,
                 backup_entries_crc_ok: None,
-                hybrid_mbr: false,
+                hybrid_mbr: protective && legacy,
                 sector_size,
-                notes: vec![
-                    "primary GPT header is unreadable but a backup GPT header signature is present at the final sector; manual review before any restore"
-                        .into(),
-                ],
+                notes: vec![note.into()],
             };
         }
         return GptAssessment {
@@ -1203,16 +1264,23 @@ pub fn assess_gpt_image(image: &[u8], sector_size: usize) -> GptAssessment {
             backup_entries_crc_ok: None,
             hybrid_mbr: false,
             sector_size,
-            notes: vec!["no readable MBR/GPT signature".into()],
+            notes: vec![note.into()],
         };
     };
     if table.kind == "MBR" {
-        // A CRC-valid backup GPT header behind a plain MBR is a
+        // A backup GPT header behind a plain MBR is a
         // conflicting layout (converted/spliced disk), not a
-        // clean "no backup exists".
-        let (sig, crc_ok) = backup_header_probe(image, sector_size);
-        if sig && crc_ok {
-            return GptAssessment {
+        // clean "no backup exists" — and that holds when the
+        // backup header is present but corrupt: a signature
+        // with a failing header size/CRC is evidence of a GPT
+        // layout, not proof that no backup exists. (A
+        // protective/hybrid MBR cannot reach this branch:
+        // `parse_partition_table` returns `None` for a
+        // protective MBR with no readable GPT header and
+        // kind "hybrid" when one is readable, both handled
+        // elsewhere without claiming the backup absent.)
+        return match backup_header_probe(image, sector_size) {
+            BackupHeaderProbe::PresentCrcValid => GptAssessment {
                 recovery: GptRecovery::ManualReview,
                 primary,
                 backup_header_ok: true,
@@ -1223,16 +1291,42 @@ pub fn assess_gpt_image(image: &[u8], sector_size: usize) -> GptAssessment {
                     "MBR primary table but a CRC-valid backup GPT header is present at the final sector; manual review"
                         .into(),
                 ],
-            };
-        }
-        return GptAssessment {
-            recovery: GptRecovery::NotGpt,
-            primary,
-            backup_header_ok: false,
-            backup_entries_crc_ok: None,
-            hybrid_mbr: false,
-            sector_size,
-            notes: vec!["plain MBR table; no GPT backup exists".into()],
+            },
+            BackupHeaderProbe::PresentCorrupt => GptAssessment {
+                recovery: GptRecovery::ManualReview,
+                primary,
+                backup_header_ok: false,
+                backup_entries_crc_ok: None,
+                hybrid_mbr: false,
+                sector_size,
+                notes: vec![
+                    "MBR primary table but a backup GPT header signature is present at the final sector and its header size/CRC does not verify (present but corrupt, not absent); manual review"
+                        .into(),
+                ],
+            },
+            BackupHeaderProbe::Absent => GptAssessment {
+                recovery: GptRecovery::NotGpt,
+                primary,
+                backup_header_ok: false,
+                backup_entries_crc_ok: None,
+                hybrid_mbr: false,
+                sector_size,
+                notes: vec![
+                    "plain MBR table; no backup GPT header signature at the final sector".into(),
+                ],
+            },
+            BackupHeaderProbe::Unknown => GptAssessment {
+                recovery: GptRecovery::NotGpt,
+                primary,
+                backup_header_ok: false,
+                backup_entries_crc_ok: None,
+                hybrid_mbr: false,
+                sector_size,
+                notes: vec![
+                    "plain MBR table; image is not sector-aligned, so a backup GPT header cannot be located or ruled out"
+                        .into(),
+                ],
+            },
         };
     }
     let hybrid_mbr = table.kind == "hybrid";
@@ -1460,10 +1554,20 @@ pub fn assess_gpt_image(image: &[u8], sector_size: usize) -> GptAssessment {
                 notes.push(format!("backup structural warning: {p}"));
             }
             backup_structural_ok = structural.is_empty();
-        } else {
+        } else if aligned {
             notes.push(format!(
                 "no backup GPT header signature at LBA {backup_lba} (image may be truncated)"
             ));
+        } else {
+            // The final sector cannot be located in an
+            // unaligned image, so the backup is unverified —
+            // claiming its signature absent at a computed LBA
+            // would state a fact the bytes do not support.
+            notes.push(
+                "backup GPT header cannot be located in a sector-unaligned image; \
+                 its presence is unverified, not absent"
+                    .into(),
+            );
         }
     }
     // Byte-compare the entry arrays when both are present. A
@@ -2877,5 +2981,163 @@ mod depth2_tests {
         let (gaps, w) = partition_gaps(&many, 34, 1_000_000, 512);
         assert!(gaps.is_empty());
         assert!(w.iter().any(|x| x.contains("cap")), "{w:?}");
+    }
+}
+
+#[cfg(test)]
+mod remy_backup_presence_tests {
+    use super::*;
+
+    const SECTOR: usize = 512;
+    const TOTAL: usize = 200;
+
+    fn mbr_image() -> Vec<u8> {
+        let mut img = vec![0u8; SECTOR * TOTAL];
+        img[440..444].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        img[446] = 0x80;
+        img[446 + 4] = 0x83;
+        img[446 + 8..446 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&4096u32.to_le_bytes());
+        img[510] = 0x55;
+        img[511] = 0xaa;
+        img
+    }
+
+    fn protective_image(hybrid: bool) -> Vec<u8> {
+        let mut img = vec![0u8; SECTOR * TOTAL];
+        img[446 + 4] = 0xee;
+        img[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&((TOTAL - 1) as u32).to_le_bytes());
+        if hybrid {
+            img[462 + 4] = 0x83;
+            img[462 + 8..462 + 12].copy_from_slice(&2048u32.to_le_bytes());
+            img[462 + 12..462 + 16].copy_from_slice(&4096u32.to_le_bytes());
+        }
+        img[510] = 0x55;
+        img[511] = 0xaa;
+        img
+    }
+
+    /// Plant a backup header at the final sector; `crc_valid`
+    /// decides whether its stored header CRC actually verifies.
+    fn plant_backup(img: &mut [u8], crc_valid: bool) {
+        let bh = (TOTAL - 1) * SECTOR;
+        img[bh..bh + 8].copy_from_slice(b"EFI PART");
+        img[bh + 8..bh + 12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        img[bh + 12..bh + 16].copy_from_slice(&92u32.to_le_bytes());
+        img[bh + 24..bh + 32].copy_from_slice(&((TOTAL - 1) as u64).to_le_bytes());
+        img[bh + 32..bh + 40].copy_from_slice(&1u64.to_le_bytes());
+        let crc = crc32(&img[bh..bh + 92]);
+        let stored = if crc_valid { crc } else { crc ^ 0xffff_ffff };
+        img[bh + 16..bh + 20].copy_from_slice(&stored.to_le_bytes());
+    }
+
+    #[test]
+    fn mbr_with_crc_invalid_backup_is_present_but_corrupt_not_no_backup() {
+        let mut img = mbr_image();
+        plant_backup(&mut img, false);
+        let a = assess_gpt_image(&img, SECTOR);
+        assert_eq!(a.recovery, GptRecovery::ManualReview, "{:?}", a.notes);
+        assert!(!a.backup_header_ok);
+        assert!(
+            a.notes.iter().any(|n| n.contains("present but corrupt")),
+            "{:?}",
+            a.notes
+        );
+        assert!(
+            !a.notes.iter().any(|n| n.contains("no GPT backup exists")),
+            "{:?}",
+            a.notes
+        );
+
+        // Signature with an out-of-range header size is likewise
+        // present-but-corrupt, never absent.
+        let mut img = mbr_image();
+        plant_backup(&mut img, true);
+        let bh = (TOTAL - 1) * SECTOR;
+        img[bh + 12..bh + 16].copy_from_slice(&10u32.to_le_bytes());
+        let a = assess_gpt_image(&img, SECTOR);
+        assert_eq!(a.recovery, GptRecovery::ManualReview, "{:?}", a.notes);
+        assert!(
+            a.notes.iter().any(|n| n.contains("present but corrupt")),
+            "{:?}",
+            a.notes
+        );
+
+        // CRC-valid backup behind MBR stays ManualReview, and a
+        // genuinely absent backup is the only "no signature" case.
+        let mut img = mbr_image();
+        plant_backup(&mut img, true);
+        let a = assess_gpt_image(&img, SECTOR);
+        assert_eq!(a.recovery, GptRecovery::ManualReview, "{:?}", a.notes);
+        assert!(a.backup_header_ok);
+
+        let a = assess_gpt_image(&mbr_image(), SECTOR);
+        assert_eq!(a.recovery, GptRecovery::NotGpt, "{:?}", a.notes);
+        assert!(
+            a.notes
+                .iter()
+                .any(|n| n.contains("no backup GPT header signature")),
+            "{:?}",
+            a.notes
+        );
+    }
+
+    #[test]
+    fn protective_or_hybrid_mbr_never_claims_no_backup() {
+        // Protective MBR, unreadable primary, backup absent:
+        // damaged GPT, not "not GPT".
+        let a = assess_gpt_image(&protective_image(false), SECTOR);
+        assert_eq!(a.recovery, GptRecovery::ManualReview, "{:?}", a.notes);
+        assert!(!a.hybrid_mbr);
+        assert!(
+            a.notes.iter().any(|n| n.contains("protective MBR")),
+            "{:?}",
+            a.notes
+        );
+
+        // Hybrid MBR, unreadable primary, corrupt backup.
+        let mut img = protective_image(true);
+        plant_backup(&mut img, false);
+        let a = assess_gpt_image(&img, SECTOR);
+        assert_eq!(a.recovery, GptRecovery::ManualReview, "{:?}", a.notes);
+        assert!(a.hybrid_mbr);
+        assert!(
+            a.notes.iter().any(|n| n.contains("present but corrupt")),
+            "{:?}",
+            a.notes
+        );
+
+        // Protective MBR in a sector-unaligned image: the backup
+        // cannot be located or ruled out.
+        let mut img = protective_image(false);
+        img.push(0);
+        let a = assess_gpt_image(&img, SECTOR);
+        assert_eq!(a.recovery, GptRecovery::ManualReview, "{:?}", a.notes);
+        assert!(
+            a.notes
+                .iter()
+                .any(|n| n.contains("cannot be located or ruled out")),
+            "{:?}",
+            a.notes
+        );
+
+        // Plain MBR in a sector-unaligned image must not claim
+        // the backup absent either.
+        let mut img = mbr_image();
+        img.push(0);
+        let a = assess_gpt_image(&img, SECTOR);
+        assert!(
+            a.notes
+                .iter()
+                .any(|n| n.contains("cannot be located or ruled out")),
+            "{:?}",
+            a.notes
+        );
+        assert!(
+            !a.notes.iter().any(|n| n.contains("no GPT backup exists")),
+            "{:?}",
+            a.notes
+        );
     }
 }
