@@ -1,6 +1,16 @@
 # Work Tracker
 
-Updated: 2026-12-17 (dashboard + CI truth pass, chief shared duty)
+Updated: 2026-12-26 (docs audit, chief shared duty)
+
+## Docs audit 2026-12-26
+
+- `docs/GOOD_FIRST_ISSUES.md` agent-ready seed pool refreshed
+  against live open `agent-ready` issues (#1040, #1039, #912,
+  #910, #855, #775, #11, #10, #5); closed #754/#771/#774/#776/#777
+  removed.
+- README Status: screenshot count (3,210) recounted 2026-12-26;
+  agent API catalog count (1,295) unchanged from its earlier
+  measurement. Dates now stated separately.
 
 ## v0.2.0 download documentation (2026-12-24)
 

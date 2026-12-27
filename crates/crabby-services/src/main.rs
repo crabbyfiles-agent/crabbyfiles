@@ -177,6 +177,17 @@ fn confirm_text_fits(pending: &PendingAction, w: f32, width: &dyn Fn(&str, f32) 
     }
     // Bounded measurement: hostile field lengths fail closed
     // instead of being measured whole on every frame.
+    if [
+        &pending.service_id,
+        &pending.command,
+        &pending.consequence,
+        &pending.undo_note,
+    ]
+    .iter()
+    .any(|t| t.chars().any(|c| c.is_control() || is_format_char(c)))
+    {
+        return false;
+    }
     if pending.service_id.chars().count() > 512
         || pending.command.chars().count() > 2048
         || pending.consequence.chars().count() > 2048
@@ -279,14 +290,84 @@ fn confirm_dialog_fits(
         && panel.x() >= 0.0
 }
 
+/// Renderer-equality gate: the exact strings the dialog will
+/// paint (`Text::fit`/`Text::wrap`, which redact and truncate)
+/// must equal the pending fields word-for-word. The width-only
+/// gate above approximates the renderer; this checks the
+/// renderer itself, so a fit/wrap change cannot silently start
+/// truncating the exact command while confirming stays live.
+fn confirm_text_fits_rendered(pending: &PendingAction, w: f32, text: &Text) -> bool {
+    if !w.is_finite() || pending_has_secret(pending) {
+        return false;
+    }
+    let dw = dialog::CONFIRM_LG
+        .width
+        .min(w - space_token(dialog::EDGE_MARGIN));
+    let inner_w = dw - space_token(48.0);
+    if inner_w <= 0.0 {
+        return false;
+    }
+    let title = format!("{} {}?", pending.action.label(), pending.service_id);
+    if text.fit(&title, type_token(19.0), inner_w - 44.0) != title {
+        return false;
+    }
+    if text.fit(
+        &pending.command,
+        type_token(13.0),
+        inner_w - space_token(24.0),
+    ) != pending.command
+    {
+        return false;
+    }
+    if text.fit(&pending.undo_note, type_token(13.0), inner_w) != pending.undo_note {
+        return false;
+    }
+    if text.fit(
+        "Administrator approval may be required.",
+        type_token(12.0),
+        inner_w,
+    ) != "Administrator approval may be required."
+    {
+        return false;
+    }
+    let confirm_label = format!("{} service", pending.action.label());
+    if text.fit(&confirm_label, type_token(14.0), 134.0) != confirm_label
+        || text.fit("Cancel", type_token(14.0), 94.0) != "Cancel"
+    {
+        return false;
+    }
+    // Consequence wrap: at most 3 lines, every word preserved
+    // in order, no truncation marker injected.
+    let lines = text.wrap(&pending.consequence, type_token(14.0), inner_w, 3);
+    if lines.len() > 3 {
+        return false;
+    }
+    let shown: Vec<&str> = lines.iter().flat_map(|l| l.split_whitespace()).collect();
+    let want: Vec<&str> = pending.consequence.split_whitespace().collect();
+    shown == want
+}
+
+/// Whole-dialog gate against the real renderer (see
+/// [`confirm_text_fits_rendered`]).
+fn confirm_dialog_fits_rendered(pending: &PendingAction, w: f32, h: f32, text: &Text) -> bool {
+    confirm_dialog_fits(pending, w, h, &|s, size| text.width(s, size))
+        && confirm_text_fits_rendered(pending, w, text)
+}
+
 /// A pending action whose fields carry a credential-looking
 /// value can never be shown exactly (the dialog redacts), so
-/// it is cancel-only rather than confirmable blind.
+/// it is cancel-only rather than confirmable blind. The same
+/// holds for control/format/bidi characters: the renderer
+/// would show a different string than the one that executes
+/// (invisible reordering, line spoofing), so exact-text
+/// confirmation is impossible and it is cancel-only too.
 fn pending_has_secret(pending: &PendingAction) -> bool {
-    contains_secret(&pending.service_id)
-        || contains_secret(&pending.command)
-        || contains_secret(&pending.consequence)
-        || contains_secret(&pending.undo_note)
+    let unshowable =
+        |t: &str| contains_secret(t) || t.chars().any(|c| c.is_control() || is_format_char(c));
+    unshowable(&pending.service_id)
+        || unshowable(&pending.command)
+        || unshowable(&pending.consequence)
+        || unshowable(&pending.undo_note)
 }
 
 /// Env vars are parsed exactly once, strictly: present but empty,
@@ -450,7 +531,14 @@ fn emit_stdout(text: &str) -> Option<i32> {
 /// Bare ids without `/`/`:` or a marker prefix pass through.
 fn encode_selected_for_prefs(selected: Option<&str>) -> Option<String> {
     let selected = selected?;
-    if selected.is_empty() {
+    if selected.is_empty()
+        || contains_secret(selected)
+        || selected
+            .chars()
+            .any(|c| c.is_control() || is_format_char(c))
+    {
+        // A credential-shaped (or control/format-laden)
+        // selection is never written to prefs at rest.
         return None;
     }
     let needs = selected.contains('/')
@@ -740,18 +828,115 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
             "encryptionkey",
             "signingkey",
             "sharedkey",
+            "signature",
+            "passcode",
         ];
         const EXACT: &[&str] = &[
-            "pwd", "pass", "auth", "bearer", "basic", "digest", "session", "otp", "response",
-            "nonce", "cnonce", "keyfile", "username",
+            "pwd",
+            "pass",
+            "auth",
+            "bearer",
+            "basic",
+            "digest",
+            "session",
+            "sessionid",
+            "sid",
+            "otp",
+            "totp",
+            "pin",
+            "response",
+            "nonce",
+            "cnonce",
+            "keyfile",
+            "username",
         ];
         CONTAINS.iter().any(|k| norm.contains(k)) || EXACT.contains(&norm)
+    }
+    /// `*key` suffix keys (`master_key`, `signing-key`,
+    /// `masterKey`): judged on the raw spelling so ordinary
+    /// words ending in "key" (`monkey=banana`) stay prose.
+    fn has_key_suffix(raw: &[char]) -> bool {
+        let tail: String = raw
+            .iter()
+            .rev()
+            .take(4)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let lower = tail.to_ascii_lowercase();
+        (lower.ends_with("_key") || lower.ends_with("-key") || lower.ends_with(".key"))
+            && raw.len() > 4
+            || (tail.ends_with("Key") && raw.len() > 3 && raw[raw.len() - 4].is_ascii_lowercase())
+    }
+    /// Keys whose value may be space-separated (`--api-key v`,
+    /// `password v`, `Api-Key v`): every credential key, not
+    /// just the original handful.
+    fn space_separated_ok(norm: &str, raw: &[char]) -> bool {
+        matches!(
+            norm,
+            "password"
+                | "passwd"
+                | "passphrase"
+                | "pwd"
+                | "pass"
+                | "passcode"
+                | "secret"
+                | "token"
+                | "apikey"
+                | "xapikey"
+                | "accesstoken"
+                | "clientsecret"
+                | "privatekey"
+                | "credential"
+                | "credentials"
+                | "session"
+                | "sessionid"
+                | "sid"
+                | "otp"
+                | "totp"
+                | "pin"
+                | "signature"
+                | "authorization"
+                | "cookie"
+                | "auth"
+        ) || has_key_suffix(raw)
+    }
+    /// Password-like keys: the value is a passphrase and may
+    /// contain spaces, so it runs to end of line.
+    fn password_like(norm: &str) -> bool {
+        matches!(
+            norm,
+            "password" | "passwd" | "passphrase" | "pwd" | "pass" | "passcode"
+        ) || norm.contains("password")
+            || norm.contains("passphrase")
     }
     let starts_with = |i: usize, pat: &str| -> bool {
         pat.chars()
             .enumerate()
             .all(|(j, c)| chars.get(i + j).is_some_and(|x| fold_char(*x) == Some(c)))
     };
+    // Percent-encoded separator, possibly double-encoded:
+    // `%3D`, `%253D`, `%25253D` (and `%3A` forms). Returns
+    // its length in chars.
+    fn encoded_sep_len(chars: &[char], i: usize) -> Option<usize> {
+        if chars.get(i) != Some(&'%') {
+            return None;
+        }
+        let mut j = i + 1;
+        while chars.get(j) == Some(&'2') && chars.get(j + 1) == Some(&'5') {
+            j += 2;
+        }
+        (chars.get(j) == Some(&'3') && matches!(chars.get(j + 1), Some('d' | 'D' | 'a' | 'A')))
+            .then_some(j + 2 - i)
+    }
+    fn is_blank(c: char) -> bool {
+        matches!(
+            c,
+            ' ' | '\t' | '\u{00a0}' | '\u{2000}'
+                ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+        )
+    }
     let mut out = String::new();
     let mut i = 0usize;
     while i < chars.len() {
@@ -845,11 +1030,9 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
         let body_start = j;
         while j < chars.len() {
             let c = chars[j];
-            // An encoded separator ends the key: password%3Dv
-            if c == '%'
-                && matches!(chars.get(j + 1), Some('3'))
-                && matches!(chars.get(j + 2), Some('d' | 'D' | 'a' | 'A'))
-            {
+            // An encoded separator ends the key:
+            // password%3Dv, password%253Dv (double-encoded).
+            if c == '%' && encoded_sep_len(&chars, j).is_some() {
                 break;
             }
             if c.is_alphanumeric()
@@ -893,17 +1076,33 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
             k += 1;
         }
         let mut m = k;
-        while matches!(chars.get(m), Some(' ' | '\t')) {
+        while chars.get(m).is_some_and(|c| is_blank(*c)) {
             m += 1;
         }
+        // Newline separator: `password\nhunter2` (and NBSP
+        // blanks above). The value starts after the newline
+        // and any following blanks.
+        let mut nl = m;
+        if matches!(chars.get(nl), Some('\n' | '\r')) {
+            while matches!(chars.get(nl), Some('\n' | '\r')) {
+                nl += 1;
+            }
+            while chars.get(nl).is_some_and(|c| is_blank(*c)) {
+                nl += 1;
+            }
+        }
         let (sep_end, sep_is_space) =
-            if matches!(chars.get(m), Some('=' | ':' | '\u{ff1d}' | '\u{ff1a}')) {
+            if chars.get(m) == Some(&'=') && chars.get(m + 1) == Some(&'>') {
+                // `password=>hunter2`
+                (m + 2, false)
+            } else if chars.get(m) == Some(&':') && chars.get(m + 1) == Some(&'=') {
+                (m + 2, false)
+            } else if matches!(chars.get(m), Some('=' | ':' | '\u{ff1d}' | '\u{ff1a}')) {
                 (m + 1, false)
-            } else if chars.get(m) == Some(&'%')
-                && chars.get(m + 1) == Some(&'3')
-                && matches!(chars.get(m + 2), Some('d' | 'D' | 'a' | 'A'))
-            {
-                (m + 3, false)
+            } else if let Some(len) = encoded_sep_len(&chars, m) {
+                (m + len, false)
+            } else if nl > m {
+                (nl, true)
             } else if m > k {
                 (m, true)
             } else {
@@ -911,25 +1110,28 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
             };
         let has_sep = sep_end > k;
         let auth_scheme = matches!(norm.as_str(), "basic" | "bearer" | "digest");
-        let sensitive = is_sensitive_key(&norm) || (norm == "key" && (dashed || quote.is_some()));
+        let sensitive = is_sensitive_key(&norm)
+            || has_key_suffix(&chars[body_start..j])
+            || (norm == "key" && (dashed || quote.is_some()));
         if !has_sep
             || (!auth_scheme && !sensitive)
             || (sep_is_space
                 && !dashed
                 && quote.is_none()
                 && !auth_scheme
-                && !matches!(
-                    norm.as_str(),
-                    "password" | "passwd" | "token" | "secret" | "authorization" | "cookie"
-                ))
+                && !space_separated_ok(&norm, &chars[body_start..j]))
         {
             out.extend(&chars[key_start..key_end]);
             i = key_end;
             continue;
         }
-        // Copy key + separator + following blanks.
+        // Copy key + separator + following blanks (NBSP and
+        // newline included: `password=\nhunter2`).
         let mut v = sep_end;
-        while matches!(chars.get(v), Some(' ' | '\t')) {
+        while chars
+            .get(v)
+            .is_some_and(|c| is_blank(*c) || matches!(c, '\n' | '\r'))
+        {
             v += 1;
         }
         out.extend(&chars[key_start..v]);
@@ -939,15 +1141,55 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
             // loop (username/response/nonce/... are sensitive).
             continue;
         }
-        if norm == "authorization"
-            && ["basic", "bearer", "digest"]
-                .iter()
-                .any(|p| starts_with(i, p))
-        {
-            continue;
-        }
         if i >= chars.len() {
             break;
+        }
+        if norm == "authorization" {
+            // Any scheme (`Basic`, `Bearer`, `Digest`,
+            // `Hawk`, `AWS4-HMAC-SHA256`, ...): keep the
+            // scheme word, redact the rest of the line —
+            // credentials, parameters and tails alike.
+            let scheme_start = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '-' | '_' | '.'))
+            {
+                i += 1;
+            }
+            let mut rest = i;
+            while chars.get(rest).is_some_and(|c| is_blank(*c)) {
+                rest += 1;
+            }
+            if i > scheme_start && rest > i && rest < chars.len() && chars[rest] != '\n' {
+                out.extend(&chars[scheme_start..rest]);
+                i = rest;
+            } else {
+                i = scheme_start;
+            }
+            let val_start = i;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            if i > val_start {
+                out.push_str("[redacted]");
+            }
+            continue;
+        }
+        if chars[i] == '<' {
+            // Angle-wrapped value: `password=<hunter2>`.
+            out.push('<');
+            i += 1;
+            let val_start = i;
+            while i < chars.len() && chars[i] != '>' && chars[i] != '\n' {
+                i += 1;
+            }
+            if i > val_start {
+                out.push_str("[redacted]");
+            }
+            if chars.get(i) == Some(&'>') {
+                out.push('>');
+                i += 1;
+            }
+            continue;
         }
         // Quoted value (possibly escaped quotes).
         let (vquote, vq_len) = if chars[i] == '\\' && matches!(chars.get(i + 1), Some('"' | '\'')) {
@@ -976,12 +1218,41 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
             if i > val_start {
                 out.push_str("[redacted]");
             }
+            // Delimiter tail glued to a quoted value
+            // (`token="abc",def` / `;def` / `&def` / `)def`)
+            // is part of the credential, not a new field —
+            // unless a quote/brace follows, which is real
+            // structure (JSON) handled by the main loop.
+            if chars.get(i) == Some(&q) {
+                let tail = i + 1;
+                if matches!(chars.get(tail), Some(',' | ';' | '&' | ')'))
+                    && chars
+                        .get(tail + 1)
+                        .is_some_and(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '{' | '}'))
+                {
+                    out.push(q);
+                    i = tail;
+                    while i < chars.len()
+                        && !chars[i].is_whitespace()
+                        && !matches!(chars[i], '"' | '\'')
+                    {
+                        i += 1;
+                    }
+                    out.push_str("[redacted]");
+                }
+            }
             continue;
         }
-        if norm.contains("cookie") {
-            // Cookie values run to end of line / closing quote.
+        if norm.contains("cookie") || password_like(&norm) {
+            // Cookie values and multi-word passphrases run to
+            // end of line (cookie also stops at a closing
+            // quote): `password=correct horse battery` must
+            // not leave "horse battery" behind.
             let val_start = i;
-            while i < chars.len() && chars[i] != '\n' && chars[i] != '"' {
+            while i < chars.len()
+                && chars[i] != '\n'
+                && !(norm.contains("cookie") && chars[i] == '"')
+            {
                 i += 1;
             }
             if i > val_start {
@@ -989,19 +1260,19 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
             }
             continue;
         }
-        // Bare value: to whitespace / delimiters, honouring
-        // backslash escapes (escaped spaces stay in the value).
+        // Bare value: to whitespace, honouring backslash
+        // escapes (escaped spaces stay in the value).
+        // Delimiter tails (`, ; & )`) glued to the value are
+        // a continuation of the credential
+        // (`token=abc,def`), not a field boundary, so they
+        // are consumed too; over-redacting a glued-on field
+        // is accepted, leaking the tail is not.
         let val_start = i;
         while i < chars.len() {
             let c = chars[i];
             if c == '\\' && i + 1 < chars.len() {
                 i += 2;
-            } else if c.is_whitespace()
-                || matches!(
-                    c,
-                    ',' | ';' | '&' | ']' | '}' | ')' | '"' | '\'' | '<' | '>'
-                )
-            {
+            } else if c.is_whitespace() || matches!(c, ']' | '}' | '"' | '\'' | '<' | '>') {
                 break;
             } else {
                 i += 1;
@@ -1023,12 +1294,46 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
             }
         }
     }
+    if more {
+        // Tail-safe boundary: an unterminated credential
+        // construct at the end of the scanned prefix must be
+        // dropped whole, not shown up to the cap. The leak
+        // shape is URL userinfo whose `@` lies beyond the
+        // scan window (`https://user:ZZZ...` with the `@`
+        // unscanned): the password half already copied to
+        // `out` would survive capping. Key=value/quoted/
+        // Authorization values are already replaced by the
+        // marker even when unterminated, so only userinfo
+        // needs this. Truncate back to the scheme start.
+        if let Some(scheme_end) = out.rfind("://") {
+            let rest = &out[scheme_end + 3..];
+            let seg_len = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+                .unwrap_or(rest.len());
+            let seg = &rest[..seg_len];
+            if seg_len == rest.len() && seg.contains(':') && !seg.contains('@') {
+                let mut start = scheme_end;
+                while start > 0 {
+                    let prev = out[..start].chars().next_back().unwrap_or(' ');
+                    if prev.is_ascii_alphanumeric() || matches!(prev, '+' | '-' | '.') {
+                        start -= prev.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                out.truncate(start);
+            }
+        }
+    }
     (out, more)
 }
 
 fn contains_secret(text: &str) -> bool {
-    let prefix: String = text.chars().take(8192).collect();
-    redact_secrets(&prefix) != prefix
+    // Scan the whole given input: callers bound it (query
+    // capped at 200, pending fields capped by the fits gate),
+    // and a prefix-only scan missed a credential sitting
+    // past 8192 chars in a longer field.
+    redact_secrets(text) != text
 }
 
 /// Stored display text (status, source note, detail error):
@@ -1036,7 +1341,7 @@ fn contains_secret(text: &str) -> bool {
 /// app state waiting for a later sink, and controls cannot
 /// spoof a second line.
 fn clean_stored(text: &str, cap: usize) -> String {
-    let (redacted, more) = redact_secrets_prefix(text, cap.saturating_add(512));
+    let (redacted, more) = redact_secrets_prefix(text, cap.saturating_add(8192));
     let mut out = String::new();
     let mut truncated = more;
     let mut n = 0usize;
@@ -1066,7 +1371,7 @@ fn clean_stored(text: &str, cap: usize) -> String {
 fn terminal_line(s: &str, cap: usize) -> String {
     // Redact before capping: a value straddling the cap must
     // not leave its visible half behind.
-    let (redacted, more) = redact_secrets_prefix(s, cap.saturating_add(512));
+    let (redacted, more) = redact_secrets_prefix(s, cap.saturating_add(8192));
     let mut out = String::new();
     let mut n = 0usize;
     let mut truncated = more;
@@ -1180,7 +1485,7 @@ impl Text {
         // Last-resort sink guard: even an un-fitted caller
         // cannot paint a credential. fit()/wrap() already
         // redact; this is idempotent on their output.
-        let (redacted, _) = redact_secrets_prefix(s, 4096);
+        let (redacted, _) = redact_secrets_prefix(s, 4096 + 8192);
         // Bounded glyph work per call: callers fit() first, but
         // a hostile un-fitted string must not rasterize forever.
         for ch in redacted.chars().take(4096) {
@@ -1405,6 +1710,13 @@ struct App {
     /// not let the dialog act on a different incarnation.
     pending_generation: u64,
     pending_key: Option<String>,
+    /// Backend the pending action was armed against.
+    pending_backend: Option<Backend>,
+    /// Monotonic epoch bumped on every arm: press targets
+    /// carry it, so a press aimed at a previous dialog (or at
+    /// an action button before this dialog existed) can never
+    /// activate the current one.
+    pending_epoch: u64,
     /// Space held / armed-while-held, mirroring Enter: a held
     /// Space's auto-repeat must not re-request after cancel.
     space_down: bool,
@@ -1449,6 +1761,19 @@ fn demo_detail(id: &str) -> ServiceDetail {
     }
 }
 
+/// Whether a fresh discovery still shows the exact armed
+/// incarnation: same backend (discovery-level and row-level),
+/// same identity key, and state/startup/pid matching the
+/// armed fingerprint. A degraded discovery proves nothing,
+/// so it never matches.
+fn rediscovered_match(pending: &PendingAction, key: &str, d: &Discovery) -> bool {
+    d.backend == pending.backend
+        && discovery_failure(&d.source_note).is_none()
+        && d.services
+            .iter()
+            .any(|svc| svc.identity_key() == key && pending.matches_service(svc))
+}
+
 impl App {
     fn new(theme: Theme, demo: bool, theme_choice: Option<ThemeChoice>) -> Self {
         let prefs = if demo { Prefs::default() } else { load_prefs() };
@@ -1476,6 +1801,8 @@ impl App {
             pending_since: None,
             pending_generation: 0,
             pending_key: None,
+            pending_backend: None,
+            pending_epoch: 0,
             space_down: false,
             space_suppressed: false,
             enter_down: false,
@@ -1509,6 +1836,15 @@ impl App {
     }
 
     fn refresh(&mut self) {
+        // Any refresh cancels a pending confirmation: the
+        // dialog described the pre-refresh incarnation, and
+        // the refreshed list is a new generation of evidence.
+        // (Confirm re-discovers separately without refreshing
+        // the list first; see `confirm`.)
+        if self.gate.pending().is_some() {
+            self.gate.cancel();
+            self.sync_pending_tracking();
+        }
         self.generation = self.generation.wrapping_add(1);
         if self.demo {
             self.services = demo_services();
@@ -1588,6 +1924,7 @@ impl App {
         if self.gate.pending().is_none() {
             self.pending_since = None;
             self.pending_key = None;
+            self.pending_backend = None;
             if !self.space_down {
                 self.space_suppressed = false;
             }
@@ -1850,6 +2187,8 @@ impl App {
                 self.pending_since = Some(Instant::now());
                 self.pending_generation = self.generation;
                 self.pending_key = self.selected.clone();
+                self.pending_backend = Some(self.backend);
+                self.pending_epoch = self.pending_epoch.wrapping_add(1);
                 // Armed by (or during) a held Enter/Space: its
                 // auto-repeat must not confirm or re-request.
                 // Release + fresh press required.
@@ -1876,6 +2215,11 @@ impl App {
             return;
         }
         let bound = self.pending_generation == self.generation
+            && self.pending_backend == Some(self.backend)
+            && self
+                .gate
+                .pending()
+                .is_some_and(|p| Some(p.backend) == self.pending_backend)
             && self.pending_key.is_some()
             && self.pending_key == self.selected
             && self
@@ -1927,7 +2271,7 @@ impl App {
         let exact = self
             .gate
             .pending()
-            .is_some_and(|p| confirm_dialog_fits(p, w, h, &|s, size| text.width(s, size)));
+            .is_some_and(|p| confirm_dialog_fits_rendered(p, w, h, text));
         if !exact {
             self.set_status(
                 "Confirmation text is too long to show exactly; \
@@ -1936,6 +2280,60 @@ impl App {
                 true,
             );
             return;
+        }
+        // Re-discover at confirm time: the in-memory list is
+        // only as fresh as the last refresh, and the unit may
+        // have exited/restarted (new pid) since arming without
+        // any refresh. Compare identity/backend/state/startup/
+        // pid against the armed fingerprint; any drift (or a
+        // degraded re-discovery that cannot prove identity)
+        // cancels instead of executing.
+        if !self.demo {
+            let d = discover();
+            let fresh = self
+                .gate
+                .pending()
+                .zip(self.pending_key.as_deref())
+                .and_then(|(pending, key)| {
+                    rediscovered_match(pending, key, &d).then(|| {
+                        d.services
+                            .iter()
+                            .find(|svc| svc.identity_key() == key)
+                            .cloned()
+                    })
+                });
+            match fresh {
+                Some(Some(current)) => {
+                    // Execute against the freshly discovered
+                    // incarnation, not the stale list row.
+                    let result = self.gate.confirm_current(self.backend, &current);
+                    self.sync_pending_tracking();
+                    let is_error = result.is_err();
+                    self.set_status(
+                        match result {
+                            Ok(msg) => msg,
+                            Err(e) => e,
+                        },
+                        is_error,
+                    );
+                    self.refresh();
+                    if let Some(note) = discovery_failure(&self.source_note) {
+                        let msg = format!("{} (refresh degraded: {note})", self.status);
+                        self.set_status(msg, true);
+                    }
+                    return;
+                }
+                _ => {
+                    self.gate.cancel();
+                    self.sync_pending_tracking();
+                    self.set_status(
+                        "Service changed or could not be re-verified since the confirmation was opened; nothing was executed \u{2014} refresh and request the action again"
+                            .into(),
+                        true,
+                    );
+                    return;
+                }
+            }
         }
         // Bind to the current incarnation: if the selected
         // service changed state/startup/pid since arming, the
@@ -3006,7 +3404,11 @@ fn join_display_capped(v: &[String], cap: usize) -> String {
     if v.is_empty() {
         return "\u{2014}".to_string();
     }
-    let shown: Vec<&str> = v.iter().take(cap).map(|s| s.as_str()).collect();
+    // Per-entry redaction/control-strip/cap: joining raw
+    // entries let one credential-shaped or control-laden
+    // dependency ride into the detail pane (fit() downstream
+    // is a second line of defence, not the only one).
+    let shown: Vec<String> = v.iter().take(cap).map(|s| terminal_line(s, 256)).collect();
     if v.len() > cap {
         format!("{} \u{2026} (+{} more)", shown.join(", "), v.len() - cap)
     } else {
@@ -3332,7 +3734,7 @@ fn draw_confirm_dialog(
         t.border.with_alpha(255),
     );
     let secret = pending_has_secret(pending);
-    let fits = !secret && confirm_dialog_fits(pending, w, h, &|s, size| text.width(s, size));
+    let fits = !secret && confirm_dialog_fits_rendered(pending, w, h, text);
     if !fits {
         text.draw_center(
             p,
@@ -3500,9 +3902,29 @@ fn draw_confirm_dialog(
 /// under the pointer between press and release) never fires.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum ClickTarget {
-    DialogConfirm,
-    DialogCancel,
-    Action(usize),
+    /// Bound to the exact dialog incarnation: epoch +
+    /// generation + identity key at press time must still
+    /// match at release, so a press begun before this dialog
+    /// armed (or against a previous one) never confirms it.
+    DialogConfirm {
+        epoch: u64,
+        generation: u64,
+        key: Option<String>,
+    },
+    DialogCancel {
+        epoch: u64,
+        generation: u64,
+        key: Option<String>,
+    },
+    /// Bound to the selection/generation/epoch at press time:
+    /// a selection or refresh change between press and
+    /// release must not arm an action on a different service.
+    Action {
+        index: usize,
+        epoch: u64,
+        generation: u64,
+        key: Option<String>,
+    },
     Accent,
     Theme(usize),
     Refresh,
@@ -3512,6 +3934,72 @@ enum ClickTarget {
 
 fn release_activates(pressed: Option<&ClickTarget>, released: Option<&ClickTarget>) -> bool {
     pressed.is_some() && pressed == released
+}
+
+/// A dialog-confirm press must *begin* after the dwell has
+/// elapsed: pressing during the dwell and releasing after it
+/// (or a press queued before the dialog was seen) is not a
+/// reviewed confirmation.
+fn press_after_dwell(
+    target: &ClickTarget,
+    press_time: Instant,
+    pending_since: Option<Instant>,
+) -> bool {
+    match target {
+        ClickTarget::DialogConfirm { .. } => {
+            pending_since.is_some_and(|t| press_time.duration_since(t) >= CONFIRM_DWELL)
+        }
+        _ => true,
+    }
+}
+
+/// Whether a recorded press is still aimed at the current
+/// UI state. Any pending/selection/generation change since
+/// the press invalidates it; the event loop clears stale
+/// presses instead of letting them activate on release.
+fn press_still_current(app: &App, target: &ClickTarget) -> bool {
+    match target {
+        ClickTarget::DialogConfirm {
+            epoch,
+            generation,
+            key,
+        }
+        | ClickTarget::DialogCancel {
+            epoch,
+            generation,
+            key,
+        } => {
+            app.gate.pending().is_some()
+                && *epoch == app.pending_epoch
+                && *generation == app.generation
+                && *generation == app.pending_generation
+                && key == &app.pending_key
+                && key == &app.selected
+        }
+        ClickTarget::Action {
+            epoch,
+            generation,
+            key,
+            ..
+        } => {
+            app.gate.pending().is_none()
+                && *epoch == app.pending_epoch
+                && *generation == app.generation
+                && key == &app.selected
+        }
+        _ => true,
+    }
+}
+
+/// Focus/pointer leaving mid-gesture clears hover only.
+/// Held Enter/Space suppression is *not* cleared: the key
+/// may still be physically held (its release happens
+/// outside the window and is never seen), and clearing
+/// suppression here let the returning auto-repeat confirm
+/// or re-request. Suppression clears on the actual key
+/// release event.
+fn note_focus_or_pointer_leave(app: &mut App) {
+    app.hover = Point::new(-100.0, -100.0);
 }
 
 /// Exact hit test mirroring draw order (topmost first) and
@@ -3525,10 +4013,18 @@ fn target_at(app: &App, x: f32, y: f32, w: f32, h: f32) -> Option<ClickTarget> {
     if app.gate.pending().is_some() {
         let (_, cancel, confirm) = dialog_layout(w, h);
         if confirm.contains(pt) {
-            return Some(ClickTarget::DialogConfirm);
+            return Some(ClickTarget::DialogConfirm {
+                epoch: app.pending_epoch,
+                generation: app.generation,
+                key: app.pending_key.clone(),
+            });
         }
         if cancel.contains(pt) {
-            return Some(ClickTarget::DialogCancel);
+            return Some(ClickTarget::DialogCancel {
+                epoch: app.pending_epoch,
+                generation: app.generation,
+                key: app.pending_key.clone(),
+            });
         }
         return None;
     }
@@ -3547,7 +4043,12 @@ fn target_at(app: &App, x: f32, y: f32, w: f32, h: f32) -> Option<ClickTarget> {
     if app.selected_service().is_some() {
         for i in 0..Action::ALL.len() {
             if l.action_btns[i].contains(pt) {
-                return Some(ClickTarget::Action(i));
+                return Some(ClickTarget::Action {
+                    index: i,
+                    epoch: app.pending_epoch,
+                    generation: app.generation,
+                    key: app.selected.clone(),
+                });
             }
         }
     }
@@ -3593,10 +4094,10 @@ fn target_at(app: &App, x: f32, y: f32, w: f32, h: f32) -> Option<ClickTarget> {
 
 fn activate(app: &mut App, text: &Text, target: ClickTarget, w: f32, h: f32) {
     match target {
-        ClickTarget::DialogConfirm => app.confirm(text, w, h),
-        ClickTarget::DialogCancel => app.cancel_pending(),
-        ClickTarget::Action(i) => {
-            if let Some(action) = Action::ALL.get(i) {
+        ClickTarget::DialogConfirm { .. } => app.confirm(text, w, h),
+        ClickTarget::DialogCancel { .. } => app.cancel_pending(),
+        ClickTarget::Action { index, .. } => {
+            if let Some(action) = Action::ALL.get(index) {
                 app.request(*action);
             }
         }
@@ -4093,8 +4594,14 @@ fn main() {
     let mut pending = PendingRedraw::default();
     pending.request_full();
     let mut hover_last_tick = Instant::now();
-    let mut pressed_target: Option<ClickTarget> = None;
+    let mut pressed_target: Option<(ClickTarget, Instant)> = None;
     loop {
+        if pressed_target
+            .as_ref()
+            .is_some_and(|(t, _)| !press_still_current(&app, t))
+        {
+            pressed_target = None;
+        }
         if app.expire_pending(Instant::now()) {
             app.swallow_next_input = true;
             pending.request_full();
@@ -4137,13 +4644,11 @@ fn main() {
                 pending.request_full();
             }
             Some(Event::PointerLeave) | Some(Event::Focus(false)) => {
-                // No stuck hover, held-key or press state when
-                // the pointer/focus leaves mid-gesture.
-                app.hover = Point::new(-100.0, -100.0);
-                app.enter_down = false;
-                app.enter_suppressed = false;
-                app.space_down = false;
-                app.space_suppressed = false;
+                // No stuck hover or press state when the
+                // pointer/focus leaves mid-gesture — but held
+                // Enter/Space suppression survives (see
+                // note_focus_or_pointer_leave).
+                note_focus_or_pointer_leave(&mut app);
                 pressed_target = None;
                 add_hover_damage(
                     &mut damage,
@@ -4178,7 +4683,8 @@ fn main() {
                 if app.swallow_next_input {
                     app.swallow_next_input = false;
                 } else if mouse_modifiers_clean(modifiers) && !app.expire_pending(Instant::now()) {
-                    pressed_target = target_at(&app, x as f32, y as f32, w as f32, h as f32);
+                    pressed_target = target_at(&app, x as f32, y as f32, w as f32, h as f32)
+                        .map(|t| (t, Instant::now()));
                 }
             }
             Some(Event::MouseDown { .. }) => {
@@ -4195,7 +4701,16 @@ fn main() {
                     app.swallow_next_input = false;
                 } else if mouse_modifiers_clean(modifiers) && !app.expire_pending(Instant::now()) {
                     let released = target_at(&app, x as f32, y as f32, w as f32, h as f32);
-                    if release_activates(pressed.as_ref(), released.as_ref()) {
+                    let (pressed_target_ref, press_time) = match &pressed {
+                        Some((t, at)) => (Some(t), Some(*at)),
+                        None => (None, None),
+                    };
+                    if release_activates(pressed_target_ref, released.as_ref())
+                        && pressed_target_ref.is_some_and(|t| press_still_current(&app, t))
+                        && released.as_ref().is_some_and(|t| {
+                            press_time.is_some_and(|at| press_after_dwell(t, at, app.pending_since))
+                        })
+                    {
                         if let Some(target) = released {
                             activate(&mut app, &text, target, w as f32, h as f32);
                         }
@@ -4223,6 +4738,7 @@ fn main() {
                 }
             }
             Some(Event::Text(s)) => {
+                pressed_target = None;
                 if app.swallow_next_input {
                     app.swallow_next_input = false;
                 } else if !app.expire_pending(Instant::now()) && app.gate.pending().is_none() {
@@ -4265,6 +4781,9 @@ fn main() {
                 pressed: true,
                 modifiers,
             }) => {
+                // A keyboard change invalidates any recorded
+                // mouse press (selection/pending may move).
+                pressed_target = None;
                 if key == Key::Enter {
                     app.enter_down = true;
                 }
@@ -5527,10 +6046,24 @@ mod services_depth2_tests {
         assert!(release_activates(Some(&a), Some(&a)));
         assert!(!release_activates(Some(&a), Some(&b)));
         assert!(!release_activates(None, Some(&a)));
-        assert!(!release_activates(
-            Some(&ClickTarget::DialogConfirm),
-            Some(&ClickTarget::DialogCancel)
-        ));
+        let confirm_t = ClickTarget::DialogConfirm {
+            epoch: 1,
+            generation: 2,
+            key: Some("a.service".into()),
+        };
+        let cancel_t = ClickTarget::DialogCancel {
+            epoch: 1,
+            generation: 2,
+            key: Some("a.service".into()),
+        };
+        assert!(!release_activates(Some(&confirm_t), Some(&cancel_t)));
+        // Same button, different epoch (previous dialog): no.
+        let stale_t = ClickTarget::DialogConfirm {
+            epoch: 0,
+            generation: 2,
+            key: Some("a.service".into()),
+        };
+        assert!(!release_activates(Some(&stale_t), Some(&confirm_t)));
         let app = App::new(theme_from(ThemeChoice::Dark), true, None);
         let l = layout_content(1100.0, 720.0);
         let rows_y = l.table.y() + header_h();
@@ -5609,5 +6142,280 @@ mod services_depth2_tests {
         let d = damage_rect_clamped(Rect::new(-50.0, -50.0, 5000.0, 5000.0), 800.0, 600.0).unwrap();
         assert_eq!((d.x, d.y, d.w, d.h), (0, 0, 800, 600));
         assert!(damage_rect_clamped(Rect::new(0.0, 0.0, 10.0, 10.0), f32::NAN, 600.0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod services_residuals_tests {
+    use super::*;
+
+    fn text() -> Text {
+        Text {
+            font: None,
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn pending_with(command: &str) -> PendingAction {
+        PendingAction {
+            backend: Backend::Systemd,
+            launchd_domain: None,
+            action: Action::Stop,
+            service_id: "demo.service".into(),
+            command: command.into(),
+            consequence: "It will stop now.".into(),
+            undo_note: "Undo: start it.".into(),
+            armed_state: ServiceState::Running,
+            armed_startup: Startup::Enabled,
+            armed_main_pid: Some(42),
+        }
+    }
+
+    #[test]
+    fn space_separated_sensitive_keys_all_redacted() {
+        for key in [
+            "api_key",
+            "access_token",
+            "client_secret",
+            "private_key",
+            "passphrase",
+            "credential",
+            "session",
+            "otp",
+            "pwd",
+            "pass",
+            "Api-Key",
+            "X-Api-Key",
+            "session_id",
+            "sid",
+            "passcode",
+            "pin",
+            "totp",
+            "signature",
+            "master_key",
+            "signing-key",
+            "masterKey",
+        ] {
+            for input in [
+                format!("{key} hunter2secret"),
+                format!("{key}=hunter2secret"),
+                format!("--{key} hunter2secret"),
+            ] {
+                let out = redact_secrets(&input);
+                assert!(!out.contains("hunter2secret"), "{input} -> {out}");
+            }
+        }
+        // Ordinary words ending in "key" stay prose.
+        assert_eq!(redact_secrets("monkey=banana"), "monkey=banana");
+    }
+
+    #[test]
+    fn multiword_and_authorization_and_delimiter_tails() {
+        for (input, secret) in [
+            ("password=correct horse battery", "horse"),
+            ("password correct horse battery", "battery"),
+            ("passphrase: correct horse battery", "horse"),
+            (
+                "Authorization: Hawk id=\"a1\", mac=\"hunter2secret\"",
+                "hunter2secret",
+            ),
+            (
+                "Authorization: AWS4-HMAC-SHA256 Credential=AKID, Signature=hunter2secret",
+                "hunter2secret",
+            ),
+            ("Authorization: CustomScheme hunter2secret tail", "tail"),
+            ("token=abc123,def456", "def456"),
+            ("token=abc123;def456", "def456"),
+            ("token=abc123&def456", "def456"),
+            ("token=abc123)def456", "def456"),
+            ("token=\"abc123\",def456", "def456"),
+            ("password=<hunter2secret>", "hunter2secret"),
+            ("password=>hunter2secret", "hunter2secret"),
+            ("password => hunter2secret", "hunter2secret"),
+            ("password\nhunter2secret", "hunter2secret"),
+            ("password\u{00a0}hunter2secret", "hunter2secret"),
+            ("password=\nhunter2secret", "hunter2secret"),
+            ("password=\u{00a0}hunter2secret", "hunter2secret"),
+            ("password%253Dhunter2secret", "hunter2secret"),
+            ("password%25253Dhunter2secret", "hunter2secret"),
+            ("token%253Ahunter2secret", "hunter2secret"),
+        ] {
+            let out = redact_secrets(input);
+            assert!(!out.contains(secret), "{input:?} -> {out}");
+            assert!(out.contains("[redacted]"), "{input:?} -> {out}");
+        }
+        // Scheme word is kept, credentials are not.
+        let out = redact_secrets("Authorization: Bearer abc123token");
+        assert!(out.starts_with("Authorization: Bearer "), "{out}");
+        assert!(!out.contains("abc123token"), "{out}");
+    }
+
+    #[test]
+    fn tail_safe_prefix_no_shrinkage_leak() {
+        // The pinned shape: a long redacted value shrinks the
+        // output, pulling a later URL password into the cap
+        // window if the scan window is too narrow.
+        let input = format!(
+            "password={} https://user:{}@host",
+            "A".repeat(800),
+            "Z".repeat(300)
+        );
+        for out in [clean_stored(&input, 512), terminal_line(&input, 512)] {
+            assert!(!out.contains('Z'), "leaked: {out}");
+            assert!(out.chars().count() <= 513, "{}", out.chars().count());
+        }
+        // Unterminated userinfo beyond the scan window is
+        // dropped whole, not shown up to the boundary.
+        let input = format!("https://user:{}@host", "Z".repeat(20_000));
+        for out in [clean_stored(&input, 512), terminal_line(&input, 512)] {
+            assert!(!out.contains('Z'), "leaked: {out}");
+        }
+        // contains_secret scans the whole given input.
+        let far = format!("{} password=hunter2secret", "x ".repeat(6000));
+        assert!(contains_secret(&far));
+    }
+
+    #[test]
+    fn join_display_and_persist_selected_gates() {
+        let v = vec![
+            "password=hunter2secret".to_string(),
+            "evil\nline".to_string(),
+            "y".repeat(400),
+        ];
+        let joined = join_display_capped(&v, 64);
+        assert!(!joined.contains("hunter2secret"), "{joined}");
+        assert!(!joined.contains('\n'), "{joined}");
+        assert!(joined.chars().count() < 400, "per-entry cap: {joined}");
+        assert_eq!(encode_selected_for_prefs(Some("password=hunter2")), None);
+        assert_eq!(encode_selected_for_prefs(Some("token=abc123")), None);
+        assert_eq!(
+            encode_selected_for_prefs(Some("cron.service")).as_deref(),
+            Some("cron.service")
+        );
+    }
+
+    #[test]
+    fn pending_control_format_bidi_cancel_only() {
+        for bad in ["\u{202e}", "\u{200b}", "\n", "\u{1b}", "\u{2066}"] {
+            let p = pending_with(&format!("systemctl stop demo{bad}.service"));
+            assert!(pending_has_secret(&p), "{bad:?}");
+            assert!(
+                !confirm_text_fits(&p, 1180.0, &|s, _| s.len() as f32),
+                "{bad:?}"
+            );
+            assert!(!confirm_text_fits_rendered(&p, 1180.0, &text()), "{bad:?}");
+        }
+        let ok = pending_with("systemctl stop demo.service");
+        assert!(!pending_has_secret(&ok));
+        assert!(confirm_text_fits_rendered(&ok, 1180.0, &text()));
+        // Renderer equality: a command the renderer would
+        // truncate does not fit, however the width gate votes.
+        let long = pending_with(&format!("systemctl stop {}", "x".repeat(200)));
+        assert!(!confirm_text_fits_rendered(&long, 1180.0, &text()));
+    }
+
+    #[test]
+    fn press_epoch_dwell_and_current_binding() {
+        let mut app = App::new(theme_from(ThemeChoice::Dark), true, None);
+        let key = app
+            .services
+            .iter()
+            .find(|s| s.state.is_running())
+            .unwrap()
+            .identity_key();
+        app.select(&key);
+        app.demo = false;
+        for svc in &mut app.services {
+            svc.load_state = "loaded".into();
+        }
+        app.request(Action::Stop);
+        assert!(app.gate.pending().is_some());
+        let (_, _, confirm_r) = dialog_layout(1180.0, 760.0);
+        let c = confirm_r.center();
+        let target = target_at(&app, c.x, c.y, 1180.0, 760.0).unwrap();
+        assert!(matches!(target, ClickTarget::DialogConfirm { .. }));
+        assert!(press_still_current(&app, &target));
+        // Press begun during the dwell never confirms.
+        let armed = app.pending_since.unwrap();
+        assert!(!press_after_dwell(&target, armed, Some(armed)));
+        assert!(press_after_dwell(
+            &target,
+            armed + CONFIRM_DWELL,
+            Some(armed)
+        ));
+        // Selection/generation/pending changes stale the press.
+        let mut moved = App::new(theme_from(ThemeChoice::Dark), true, None);
+        moved.pending_epoch = app.pending_epoch;
+        assert!(!press_still_current(&moved, &target));
+        app.generation = app.generation.wrapping_add(1);
+        assert!(!press_still_current(&app, &target));
+        // Any refresh cancels the pending dialog.
+        app.demo = true;
+        app.refresh();
+        assert!(app.gate.pending().is_none());
+        assert!(app.pending_key.is_none() && app.pending_backend.is_none());
+    }
+
+    #[test]
+    fn held_suppression_survives_focus_leave() {
+        let mut app = App::new(theme_from(ThemeChoice::Dark), true, None);
+        app.enter_down = true;
+        app.enter_suppressed = true;
+        app.space_down = true;
+        app.space_suppressed = true;
+        note_focus_or_pointer_leave(&mut app);
+        assert!(app.enter_suppressed && app.space_suppressed);
+        assert!(app.enter_down && app.space_down);
+    }
+
+    #[test]
+    fn rediscovery_match_requires_exact_incarnation() {
+        let p = pending_with("systemctl stop demo.service");
+        let mut svc = demo_services()
+            .into_iter()
+            .find(|s| s.state.is_running())
+            .unwrap();
+        svc.id = "demo.service".into();
+        svc.backend = Backend::Systemd;
+        svc.state = ServiceState::Running;
+        svc.startup = Startup::Enabled;
+        svc.main_pid = Some(42);
+        let mk = |services: Vec<Service>, note: &str| Discovery {
+            captured_at: 0,
+            services,
+            backend: Backend::Systemd,
+            source_note: note.into(),
+        };
+        assert!(rediscovered_match(
+            &p,
+            "demo.service",
+            &mk(vec![svc.clone()], "systemd")
+        ));
+        // Pid drift (restarted incarnation) refuses.
+        let mut drifted = svc.clone();
+        drifted.main_pid = Some(43);
+        assert!(!rediscovered_match(
+            &p,
+            "demo.service",
+            &mk(vec![drifted], "systemd")
+        ));
+        // State drift, absence, and degraded discovery refuse.
+        let mut stopped = svc.clone();
+        stopped.state = ServiceState::Stopped;
+        assert!(!rediscovered_match(
+            &p,
+            "demo.service",
+            &mk(vec![stopped], "systemd")
+        ));
+        assert!(!rediscovered_match(
+            &p,
+            "demo.service",
+            &mk(vec![], "systemd")
+        ));
+        assert!(!rediscovered_match(
+            &p,
+            "demo.service",
+            &mk(vec![svc], "systemd failed")
+        ));
     }
 }

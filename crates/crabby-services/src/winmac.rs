@@ -91,7 +91,7 @@ impl std::fmt::Debug for ScConfig {
             .dependencies
             .iter()
             .take(64)
-            .map(|d| crate::bundle::redact_retained(&crate::bundle::sanitize_text(d, 256)))
+            .map(|d| crate::bundle::redact_display_capped(d, 256, false))
             .collect();
         if self.dependencies.len() > 64 {
             deps.push(format!("… {} more", self.dependencies.len() - 64));
@@ -99,29 +99,20 @@ impl std::fmt::Debug for ScConfig {
         f.debug_struct("ScConfig")
             .field(
                 "service_name",
-                &crate::bundle::redact_retained(&crate::bundle::sanitize_text(
-                    &self.service_name,
-                    256,
-                )),
+                &crate::bundle::redact_display_capped(&self.service_name, 256, false),
             )
             .field("startup", &self.startup)
             .field(
                 "binary_path",
-                &crate::bundle::redact_retained(&crate::bundle::sanitize_text(
-                    &self.binary_path,
-                    1024,
-                )),
+                &crate::bundle::redact_display_capped(&self.binary_path, 1024, true),
             )
             .field(
                 "display_name",
-                &crate::bundle::redact_retained(&crate::bundle::sanitize_text(
-                    &self.display_name,
-                    300,
-                )),
+                &crate::bundle::redact_display_capped(&self.display_name, 300, false),
             )
             .field(
                 "account",
-                &crate::bundle::redact_retained(&crate::bundle::sanitize_text(&self.account, 256)),
+                &crate::bundle::redact_display_capped(&self.account, 256, false),
             )
             .field("dependencies", &deps)
             .field("incomplete", &self.incomplete)
@@ -469,21 +460,24 @@ fn sc_identity(value: &str) -> String {
 /// the UI, JSON/CSV export, or logs uncleaned.
 fn clean_display(value: &str) -> String {
     // Display text reaches GUI/JSON/CSV: credential shapes in
-    // a display name are redacted like exec text. Judged on
-    // the retained (sanitised, 300-char) form so format-char
-    // padding cannot pull a credential into the display
-    // region past the redactor's scan prefix.
-    let retained = crate::bundle::sanitize_text(value, 300);
-    crate::bundle::sanitize_text(&crate::bundle::redact_retained(&retained), 300)
+    // a display name are redacted like exec text. The unified
+    // pipeline scans the original past the 300-char cap
+    // (sanitize-wide strip-join: format/control padding cannot
+    // pull a credential into the display region unseen, and a
+    // control splitting a key cannot shield it), then caps.
+    crate::bundle::redact_display_capped(value, 300, false)
 }
 
 fn clean_account(value: &str) -> String {
     if value.chars().take(257).count() > 256 {
         return String::new();
     }
+    // Identity judged whole first (format/control/NBSP
+    // refuses, never sanitised into a clean account), then
+    // the pipeline redacts any credential shape in what
+    // remains before the 256-char cap.
     let identity = sc_identity(value);
-    let retained = crate::bundle::sanitize_text(&identity, 256);
-    crate::bundle::sanitize_text(&crate::bundle::redact_retained(&retained), 256)
+    crate::bundle::redact_display_capped(&identity, 256, false)
 }
 
 fn clean_exec(value: &str) -> String {
@@ -491,10 +485,10 @@ fn clean_exec(value: &str) -> String {
     if identity.is_empty() {
         String::new()
     } else {
-        // Retained form is the identity itself (<=1024
-        // chars): a credential past the shared redactor's
-        // scan prefix must not ride through unexamined.
-        crate::bundle::redact_retained(&identity)
+        // Exec form through the unified pipeline: scan past
+        // the 1024-char cap, strip-join controls, redact,
+        // cap, verify the retained region.
+        crate::bundle::redact_display_capped(&identity, 1024, true)
     }
 }
 
@@ -563,16 +557,16 @@ impl std::fmt::Debug for LaunchdPrint {
         f.debug_struct("LaunchdPrint")
             .field(
                 "target",
-                &crate::bundle::redact_retained(&crate::bundle::sanitize_text(&self.target, 512)),
+                &crate::bundle::redact_display_capped(&self.target, 512, false),
             )
             .field("pid", &self.pid)
             .field(
                 "state",
-                &crate::bundle::redact_retained(&crate::bundle::sanitize_text(&self.state, 64)),
+                &crate::bundle::redact_display_capped(&self.state, 64, false),
             )
             .field(
                 "program",
-                &crate::bundle::redact_retained(&crate::bundle::sanitize_text(&self.program, 1024)),
+                &crate::bundle::redact_display_capped(&self.program, 1024, true),
             )
             .field("last_exit_code", &self.last_exit_code)
             .field("incomplete", &self.incomplete)
@@ -764,7 +758,22 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
             out.incomplete = true;
         }
         match key {
-            "state" => out.state = identity(value, 64),
+            // Only known launchd state words are stored: an
+            // unrecognised value (garbled, or credential-shaped
+            // like `password=…`) is dropped to empty and
+            // flagged incomplete, never carried in the public
+            // `state` field for a caller to display verbatim.
+            "state" => {
+                out.state = match value {
+                    "running" | "waiting" | "spawn scheduled" | "not running" | "exited" => {
+                        value.to_string()
+                    }
+                    _ => {
+                        out.incomplete = true;
+                        String::new()
+                    }
+                };
+            }
             // Program text is executable text: redact any
             // credential-looking arguments before display.
             // A value refused whole (format/control chars,
@@ -977,24 +986,15 @@ const LAUNCHCTL_PATH: &str = "/bin/launchctl";
 /// 4 MiB capture cap verbatim into the UI/log.
 #[cfg(any(target_os = "macos", test))]
 fn sanitize_error_output(text: &str) -> String {
-    // Redact-before-cap: the retained region is the first
-    // 8192 cleaned chars, probed past the shared redactor's
-    // scan prefix, and only then capped to the 512-char
-    // display form. (Capping first and trusting the shared
-    // pass left a credential straddling/past its prefix
-    // unexamined in the retained text.)
-    let capped: String = text.chars().take(8192).collect();
-    let cleaned: String = capped
-        .chars()
-        .map(|c| {
-            if c.is_control() || crate::bundle::is_format_char(c) {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    crate::bundle::sanitize_text(&crate::bundle::redact_retained(cleaned.trim()), 512)
+    // Unified pipeline on the original text: sanitize-wide
+    // strip-join (a control splitting a credential key joins
+    // back up for judgement instead of becoming a space that
+    // shields it; whitespace controls stay separators), scan
+    // past the 512-char display cap, redact, cap, verify.
+    // Capping/cleaning first left a credential straddling the
+    // cap, or pulled into the retained region by format
+    // padding, unexamined in the retained text.
+    crate::bundle::redact_display_capped(text.trim(), 512, false)
 }
 
 /// Pure outcome judgement for a captured launchctl run.
@@ -2527,5 +2527,68 @@ mod depth2_tests {
         let err = capture_outcome(true, "", "password=hunter2").unwrap_err();
         assert!(!err.contains("hunter2"), "{err}");
         assert!(capture_outcome(false, "", "boom").is_err());
+    }
+}
+
+#[cfg(test)]
+mod services_residuals_winmac_tests {
+    use super::*;
+
+    #[test]
+    fn winmac_sinks_scan_past_cap_and_strip_join() {
+        // Debug fields: credential straddling/past the field
+        // cap, format padding, planted marker.
+        let cfg = ScConfig {
+            service_name: "Svc".into(),
+            binary_path: format!("C:\\svc.exe {} password=hunter2", "é".repeat(300)),
+            display_name: format!("{}password=hunter2", "\u{200b}".repeat(400)),
+            account: "token=[redacted] hunter2".into(),
+            dependencies: vec!["password=hunter2".into()],
+            ..Default::default()
+        };
+        assert!(!format!("{cfg:?}").contains("hunter2"), "{cfg:?}");
+        let p = LaunchdPrint {
+            target: "system/com.example".into(),
+            state: "password=hunter2".into(),
+            program: "/bin/app --password [redacted] hunter2".into(),
+            ..Default::default()
+        };
+        assert!(!format!("{p:?}").contains("hunter2"), "{p:?}");
+
+        // clean_* boundary cleaning.
+        assert!(
+            !clean_display(&format!("{} password=hunter2", "x".repeat(290))).contains("hunter2")
+        );
+        assert!(!clean_display("pass\u{1b}word=hunter2").contains("hunter2"));
+        assert!(!clean_account("token=hunter2").contains("hunter2"));
+        assert!(!clean_exec("/bin/app Cookie: session = hunter2").contains("hunter2"));
+
+        // Error output: control-split key joins for judgement,
+        // credential straddling the 512 cap is seen whole.
+        assert!(!sanitize_error_output("failed pass\u{1b}word=hunter2").contains("hunter2"));
+        let err = sanitize_error_output(&format!("{} password=hunter2", "é".repeat(300)));
+        assert!(!err.contains("hunter2"), "{err}");
+        assert!(!sanitize_error_output("token=[redacted] hunter2").contains("hunter2"));
+    }
+
+    #[test]
+    fn launchctl_state_only_known_words() {
+        for (value, stored) in [
+            ("running", "running"),
+            ("not running", "not running"),
+            ("spawn scheduled", "spawn scheduled"),
+            ("banana", ""),
+            ("password=hunter2", ""),
+            ("run\u{200b}ning", ""),
+        ] {
+            let p = parse_launchctl_print(&format!(
+                "system/com.example = {{\n\tstate = {value}\n\tpid = 412\n}}\n"
+            ));
+            assert_eq!(p.state, stored, "{value:?}");
+            if stored.is_empty() {
+                assert!(p.incomplete, "{value:?}");
+                assert!(!format!("{p:?}").contains("hunter2"), "{p:?}");
+            }
+        }
     }
 }

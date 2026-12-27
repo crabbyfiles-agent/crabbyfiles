@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
-use crate::bundle::sanitize_text;
+use crate::bundle::{redact_display_capped, sanitize_text};
 use crate::unitfiles::UnitFile;
 use crate::validate_service_id;
 
@@ -253,12 +253,22 @@ impl std::fmt::Debug for InstantiatedUnit {
             .text
             .lines()
             .take(128)
-            .map(|l| sanitize_text(&crate::unitfiles::redact_free_text(l), 512))
+            .map(|l| redact_display_capped(l, 512, false))
+            .collect();
+        // id/unexpanded are pub hand-buildable strings too:
+        // sanitize-only let a credential shape in either print
+        // verbatim, and an unbounded unexpanded list printed
+        // whole.
+        let unexpanded: Vec<String> = self
+            .unexpanded
+            .iter()
+            .take(64)
+            .map(|u| redact_display_capped(u, 64, false))
             .collect();
         f.debug_struct("InstantiatedUnit")
-            .field("id", &sanitize_text(&self.id, 255))
+            .field("id", &redact_display_capped(&self.id, 255, false))
             .field("text", &text.join("\n"))
-            .field("unexpanded", &self.unexpanded)
+            .field("unexpanded", &unexpanded)
             .finish()
     }
 }
@@ -350,26 +360,23 @@ pub fn instantiate_template(
                     replaced = Some(format!("{key}=<redacted>"));
                 }
                 k if k.starts_with("Exec") || k == "Description" => {
-                    // Preview lines may exceed redact_exec's
-                    // 512 cap; truncating an ExecStart preview
+                    // Preview lines may exceed the 512 display
+                    // cap; truncating an ExecStart preview
                     // silently hid its tail arguments.
-                    replaced = Some(crate::unitfiles::redact_exec_capped(line, 8192));
+                    replaced = Some(redact_display_capped(line, 8192, true));
                 }
                 _ => {}
             }
         }
-        // Any other credential-shaped assignment (including in
-        // comments) goes through exec redaction.
-        let line = replaced.unwrap_or_else(|| crate::unitfiles::redact_free_text(line));
-        // Preview text must not carry control/format spoofing
-        // on ordinary lines either (redact_exec already
-        // sanitises the lines it handles; redact_free_text
-        // returns clean-looking lines verbatim).
-        redacted.push(
-            line.chars()
-                .filter(|c| *c == '\t' || (!c.is_control() && !crate::bundle::is_format_char(*c)))
-                .collect(),
-        );
+        // Every other line (including comments) goes through
+        // the same display pipeline, capped like the Exec
+        // lines: free-text redaction returned clean-looking
+        // lines verbatim, so a credential shape past its scan
+        // prefix, behind format-char padding, or in a shape
+        // only the supplement recognises rode into the preview
+        // whole, control/format spoofing included.
+        let line = replaced.unwrap_or_else(|| redact_display_capped(line, 8192, false));
+        redacted.push(line);
     }
     let text = redacted.join("\n");
     Ok(InstantiatedUnit {
@@ -1430,15 +1437,9 @@ impl std::fmt::Debug for JournalEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JournalEntry")
             .field("epoch_us", &self.epoch_us)
-            .field("unit", &sanitize_text(&self.unit, 255))
+            .field("unit", &redact_display_capped(&self.unit, 255, false))
             .field("priority", &self.priority)
-            .field(
-                "message",
-                &sanitize_text(
-                    &crate::unitfiles::redact_exec_capped(&self.message, 2048),
-                    2048,
-                ),
-            )
+            .field("message", &redact_display_capped(&self.message, 2048, true))
             .finish()
     }
 }
@@ -1804,16 +1805,16 @@ pub fn parse_journal_json_report(text: &str) -> JournalParseReport {
         };
         Some(JournalEntry {
             epoch_us,
-            unit: sanitize_text(&unit, 255),
+            unit: redact_display_capped(&unit, 255, false),
             priority,
-            // Redact on the raw message first: sanitising
-            // first deletes the format char in
-            // `password\u{200b}hunter2`, joining key and secret
-            // into one token the redactor then keeps whole.
-            // Redact over the full 2048 display range:
-            // redact_exec's 512 cap silently truncated every
-            // longer journal message.
-            message: sanitize_text(&crate::unitfiles::redact_exec_capped(&message, 2048), 2048),
+            // Through the display pipeline over the full 2048
+            // range: it sanitises wide (format-char padding
+            // cannot push a credential past the scan), scans
+            // past the cap, then caps and verifies — the old
+            // redact-then-sanitize order both truncated at the
+            // redactor's scan prefix and let shapes it does
+            // not recognise ride through.
+            message: redact_display_capped(&message, 2048, true),
         })
     }
 
@@ -2824,5 +2825,74 @@ mod services_depth2_tests {
         assert!(journal_tail_plan("sshd.service", UnitScope::System, 0, false).is_err());
         let plan = journal_tail_plan("sshd.service", UnitScope::System, 999_999, false).unwrap();
         assert!(plan.args.contains(&"--lines=10000".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod services_residuals_tests {
+    use super::*;
+
+    const NONCE: &str = "hunter2nonce";
+    const OPAQUE: &str = "hunter2opaque";
+    const JWT_PAYLOAD: &str = "c2VjcmV0cGF5bG9hZA";
+    const USERINFO: &str = "hunter2userinfo";
+
+    fn supplement_text() -> String {
+        format!(
+            "Authorization: Digest username=\"u\", nonce=\"{NONCE}\", opaque=\"{OPAQUE}\" \
+             eyJhbGciOiJIUzI1NiJ9.{JWT_PAYLOAD} https://user:{USERINFO}"
+        )
+    }
+
+    fn assert_no_secrets(out: &str, what: &str) {
+        for secret in [NONCE, OPAQUE, JWT_PAYLOAD, USERINFO, "hunter2"] {
+            assert!(!out.contains(secret), "{what} leaked {secret}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn instantiate_all_lines_and_debug_through_pipeline() {
+        let pad = "\u{200b}".repeat(9000);
+        let text = format!(
+            "[Service]\nExecStart=/bin/app --user password=hunter2 %i\n\
+             X-Custom={}\n# comment {}\nNote={pad}password=hunter2\n\
+             Description={}\n",
+            supplement_text(),
+            supplement_text(),
+            supplement_text()
+        );
+        let out = instantiate_template("app@.service", "one", &text).unwrap();
+        assert_no_secrets(&out.text, "instantiate_template text");
+        assert!(out.text.contains("ExecStart=/bin/app"), "{}", out.text);
+        // Hand-built Debug: id and unexpanded are sinks too.
+        let inst = InstantiatedUnit {
+            id: "token=hunter2".into(),
+            text: format!("line {}\n", supplement_text()),
+            unexpanded: vec!["password=hunter2".into(), "%H".into()],
+        };
+        let dbg = format!("{inst:?}");
+        assert_no_secrets(&dbg, "InstantiatedUnit Debug");
+        assert!(dbg.contains("%H"), "{dbg}");
+    }
+
+    #[test]
+    fn journal_parse_and_debug_through_pipeline() {
+        let pad = "\\u200b".repeat(9000);
+        let line = format!(
+            "{{\"MESSAGE\":\"{pad}password=hunter2 --user password=hunter2 {}\",\"_SYSTEMD_UNIT\":\"app.service\",\"PRIORITY\":\"6\"}}",
+            supplement_text().replace('"', "\\\"")
+        );
+        let entries = parse_journal_json(&line);
+        assert_eq!(entries.len(), 1);
+        assert_no_secrets(&entries[0].message, "journal message");
+        assert_no_secrets(&format!("{:?}", entries[0]), "journal Debug");
+        // Hand-built entry: unit is a sink too, not sanitize-only.
+        let entry = JournalEntry {
+            epoch_us: None,
+            unit: "token=hunter2".into(),
+            priority: 6,
+            message: supplement_text(),
+        };
+        assert_no_secrets(&format!("{entry:?}"), "hand-built journal Debug");
     }
 }

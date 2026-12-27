@@ -20,6 +20,13 @@ version (currently 0.2.0, pre-release).
   now refused by name ("DIB bitfield mask is not
   contiguous"), and the channel scaler uses u64 math so
   it cannot wrap. (#10, #1039)
+### Docs audit 2026-12-26 (chief)
+
+- Refreshed the agent-ready seed pool in
+  `docs/GOOD_FIRST_ISSUES.md` to the live open issues, updated
+  the `docs/TRACKER.md` header/audit entry, and split the README
+  Status measurement dates (catalog 1,295 unchanged; screenshots
+  3,210 recounted 2026-12-26).
 
 ### Chief 2041 cycle 2026-12-26: SFTP buffered alignment, Files overflow menu, FTP folder streaming
 
