@@ -36,14 +36,7 @@ fn is_format_spoof(c: char) -> bool {
 }
 
 fn canonical_u64(s: &str) -> Option<u64> {
-    if s.is_empty()
-        || s.len() > 20
-        || !s.bytes().all(|b| b.is_ascii_digit())
-        || (s.len() > 1 && s.starts_with('0'))
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_u64_len20_option(s)
 }
 
 /// Kernel /proc fields are separated by ASCII spaces (runs of
