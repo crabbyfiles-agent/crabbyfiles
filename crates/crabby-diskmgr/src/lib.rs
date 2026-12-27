@@ -355,14 +355,22 @@ pub(crate) fn secret_option_key(key: &str) -> bool {
 /// whose value is the following token, as helper stderr and
 /// audit details echo credentials (`password: hunter2`).
 fn bare_secret_key(token: &str) -> bool {
-    let core = token
+    // Format/control splices (`pass\u{200b}word`) must not evade:
+    // drop them before matching, as `secret_option_key` does.
+    let core: String = token
+        .rsplit('/')
+        .next()
+        .unwrap_or(token)
         .trim_matches(|c| {
             matches!(
                 c,
                 '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | ':' | '='
             )
         })
-        .trim_start_matches('-');
+        .trim_start_matches('-')
+        .chars()
+        .filter(|c| !c.is_control() && !is_format_spoof(*c))
+        .collect();
     matches!(
         core.to_ascii_lowercase().as_str(),
         "password"
@@ -383,6 +391,11 @@ fn bare_secret_key(token: &str) -> bool {
             | "username"
             | "user"
             | "bearer"
+            | "basic"
+            | "digest"
+            | "negotiate"
+            | "ntlm"
+            | "authorization"
             | "session"
             | "cookie"
             | "signature"
@@ -464,9 +477,53 @@ fn value_has_userinfo(value: &str) -> bool {
 /// audit details, error strings, Debug output), preserving the
 /// whitespace layout. A bare secret key redacts the next token
 /// too: `password: hunter2` must not leak `hunter2`.
+fn bare_key_word(token: &str) -> String {
+    token
+        .rsplit('/')
+        .next()
+        .unwrap_or(token)
+        .trim_matches(|c| {
+            matches!(
+                c,
+                '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | ':' | '='
+            )
+        })
+        .trim_start_matches('-')
+        .chars()
+        .filter(|c| !c.is_control() && !is_format_spoof(*c))
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// Whether the token after a bare key must be redacted. Auth
+/// scheme words (`Basic`/`Digest`/...) are also ordinary label
+/// words (`Microsoft Basic Data` is a partition type), so they
+/// redact the next token only when it is credential-shaped
+/// (digit/symbol-bearing or long) or an `Authorization` key
+/// preceded the scheme.
+fn next_token_redacts(token: &str, rest: &str, prev_authorization: bool) -> bool {
+    if !bare_secret_key(token) {
+        return false;
+    }
+    if !matches!(
+        bare_key_word(token).as_str(),
+        "basic" | "digest" | "negotiate" | "ntlm"
+    ) || prev_authorization
+    {
+        return true;
+    }
+    let next = rest.trim_start();
+    let next = &next[..next.find(char::is_whitespace).unwrap_or(next.len())];
+    next.chars().count() >= 16
+        || next
+            .chars()
+            .any(|c| c.is_ascii_digit() || matches!(c, '+' | '/' | '=' | '.' | '_' | '-' | '@'))
+}
+
 pub(crate) fn redact_secret_tokens(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut redact_next = false;
+    let mut prev_authorization = false;
     let mut rest = text;
     while !rest.is_empty() {
         let ws_len = rest.len() - rest.trim_start().len();
@@ -488,14 +545,17 @@ pub(crate) fn redact_secret_tokens(text: &str) -> String {
                 .unwrap_or(0);
             out.push_str("***");
             out.push_str(&token[trail_start..]);
-            redact_next = bare_secret_key(token);
+            redact_next = next_token_redacts(token, rest, prev_authorization);
+            prev_authorization = bare_key_word(token) == "authorization";
             continue;
         }
         if bare_secret_key(token) {
             out.push_str(token);
-            redact_next = true;
+            redact_next = next_token_redacts(token, rest, prev_authorization);
+            prev_authorization = bare_key_word(token) == "authorization";
             continue;
         }
+        prev_authorization = false;
         // `password:` / `password=` with the value in the next
         // token, and any other secret kv / userinfo / path shape.
         let trimmed =
@@ -503,23 +563,120 @@ pub(crate) fn redact_secret_tokens(text: &str) -> String {
         let empty_secret_value = trimmed.ends_with(['=', ':'])
             && redact_kv_token(&trimmed[..trimmed.len() - 1]).is_none()
             && redact_kv_token(trimmed).is_some();
-        out.push_str(&redact_mount_source(token));
+        // Comma fragments are mount-option shaped: a bare key
+        // fragment (`password,SECRET,rw`) or a secret tail
+        // fragment must redact like `redact_mount_options`, not
+        // survive as one whitespace token.
+        let token_redacted = redact_mount_source(token);
+        if token_redacted.contains(',') {
+            out.push_str(&redact_mount_options(&token_redacted));
+        } else {
+            out.push_str(&token_redacted);
+        }
         redact_next = empty_secret_value;
     }
     out
+}
+
+/// Bounded scan window for redact-before-cap: redaction runs on
+/// up to `scan_chars` chars (well past the caller's display cap)
+/// so a secret straddling the cap is recognised whole and no
+/// secret prefix survives capping. The caller caps the redacted
+/// result; capping first and redacting the head leaked the
+/// prefix of a straddling secret (the key/separator or the
+/// `@` of userinfo sat past the cap).
+fn scan_window<'a>(s: &'a str, cap_chars: usize, scan_chars: usize) -> std::borrow::Cow<'a, str> {
+    let scan = scan_chars.max(cap_chars);
+    let (window, truncated) = match s.char_indices().nth(scan) {
+        Some((i, _)) => (&s[..i], true),
+        None => (s, false),
+    };
+    if !truncated {
+        return std::borrow::Cow::Borrowed(window);
+    }
+    // Tail guard: the final fragment is incomplete (its
+    // disambiguating suffix, e.g. the `@` in `alice:SECRET@host`,
+    // may sit past the scan window). When that fragment starts
+    // before the display cap and carries a separator before the
+    // cap, everything after the separator may be secret material
+    // the redactors cannot yet prove, so cut it to `***`.
+    let frag_start = window
+        .rfind(|c: char| c.is_whitespace() || c == ',' || c == '/')
+        .map(|i| i + window[i..].chars().next().unwrap().len_utf8())
+        .unwrap_or(0);
+    let frag_start_chars = window[..frag_start].chars().count();
+    if frag_start_chars < cap_chars {
+        let frag = &window[frag_start..];
+        if let Some((sep_idx, sep)) = frag
+            .char_indices()
+            .find(|(_, c)| matches!(c, ':' | '=' | '%'))
+        {
+            let sep_chars = frag_start_chars + frag[..sep_idx].chars().count();
+            if sep_chars < cap_chars {
+                return std::borrow::Cow::Owned(format!(
+                    "{}{sep}***",
+                    &window[..frag_start + sep_idx]
+                ));
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(window)
+}
+
+/// Redact secret shapes in a bounded scan window past
+/// `cap_chars`; the caller caps the result at `cap_chars`.
+fn redact_before_cap(s: &str, cap_chars: usize, scan_chars: usize) -> String {
+    let window = scan_window(s, cap_chars, scan_chars);
+    redact_secret_tokens(&redact_mount_source(&window))
+}
+
+/// Redact secret-shaped fragments (key=value / key:value,
+/// percent-encoded separators, `note:password=...`, bare keys
+/// with a following value token such as `Bearer ...` /
+/// `Basic ...`, userinfo, secret query parameters, comma
+/// option fragments) from untrusted text for display.
+///
+/// Redaction runs on a scan window several times `cap_chars`
+/// before the caller caps at `cap_chars`, so a secret
+/// straddling the cap leaks no prefix. This is the single
+/// redactor for UI/CLI rendering of labels, mount points,
+/// sources, warnings and status text; do not reimplement a
+/// weaker per-surface copy.
+pub fn redact_display_text(s: &str, cap_chars: usize) -> String {
+    redact_before_cap(s, cap_chars, cap_chars.saturating_mul(8).max(2048))
+}
+
+fn redact_options_window(window: &str) -> String {
+    // Mount-options redaction first (bare-key fragments and
+    // secret tails across commas), then the general token
+    // redactor per fragment (userinfo / Bearer shapes an
+    // option fragment can still carry).
+    redact_mount_options(window)
+        .split(',')
+        .map(redact_secret_tokens)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Like [`redact_display_text`], for a comma-joined mount
+/// options list, preserving innocent options after a redacted
+/// secret (`rw,password=***,uid=1000`).
+pub fn redact_mount_options_text(s: &str, cap_chars: usize) -> String {
+    let window = scan_window(s, cap_chars, cap_chars.saturating_mul(8).max(2048));
+    redact_options_window(&window)
 }
 
 /// Redact + escape a string for display/Debug/error sinks: secret
 /// shapes are removed and control/format characters cannot spoof
 /// a line or impersonate another identity.
 pub(crate) fn display_safe(s: &str) -> String {
-    // Cap before allocating redacted/escaped copies: a hostile
-    // megabyte-long label must not mint a megabyte display string.
-    let (head, truncated) = match s.char_indices().nth(4096) {
-        Some((i, _)) => (&s[..i], true),
-        None => (s, false),
-    };
-    let mut out = escape_mount_display(&redact_secret_tokens(&redact_mount_source(head)));
+    const CAP: usize = 4096;
+    // Redact a larger scan window first, then cap: capping the
+    // raw head first leaked a straddling secret's prefix.
+    let redacted = redact_before_cap(s, CAP, 8192);
+    let truncated = s.char_indices().nth(CAP).is_some() || redacted.chars().count() > CAP;
+    let capped: String = redacted.chars().take(CAP).collect();
+    let mut out = escape_mount_display(&capped);
     if truncated {
         out.push_str("…[truncated]");
     }
@@ -527,7 +684,26 @@ pub(crate) fn display_safe(s: &str) -> String {
 }
 
 fn debug_redacted(s: &str) -> String {
-    redact_secret_tokens(&redact_mount_source(s))
+    const CAP: usize = 4096;
+    let redacted = redact_before_cap(s, CAP, 8192);
+    let truncated = s.char_indices().nth(CAP).is_some() || redacted.chars().count() > CAP;
+    let mut out: String = redacted.chars().take(CAP).collect();
+    if truncated {
+        out.push_str("…[truncated]");
+    }
+    out
+}
+
+fn debug_redacted_options(s: &str) -> String {
+    const CAP: usize = 4096;
+    let window = scan_window(s, CAP, 8192);
+    let redacted = redact_options_window(&window);
+    let truncated = s.char_indices().nth(CAP).is_some() || redacted.chars().count() > CAP;
+    let mut out: String = redacted.chars().take(CAP).collect();
+    if truncated {
+        out.push_str("…[truncated]");
+    }
+    out
 }
 
 fn debug_redacted_opt(v: &Option<String>) -> Option<String> {
@@ -1085,10 +1261,7 @@ impl std::fmt::Debug for Volume {
             .field("source", &debug_redacted(&self.source))
             .field("mount_point", &debug_redacted(&self.mount_point))
             .field("filesystem", &debug_redacted(&self.filesystem))
-            .field(
-                "options",
-                &redact_secret_tokens(&redact_mount_options(&self.options)),
-            )
+            .field("options", &debug_redacted_options(&self.options))
             .field("read_only", &self.read_only)
             .field("usage", &self.usage)
             .finish()
@@ -1870,10 +2043,10 @@ pub fn parse_proc_mounts_checked(text: &str) -> (Vec<Volume>, bool) {
         out.push(Volume {
             // Options/source can carry credentials; never retain
             // them verbatim in a public struct.
-            source: redact_mount_source(&source),
-            mount_point,
+            source: redact_display_text(&source, 4096),
+            mount_point: redact_display_text(&mount_point, 4096),
             filesystem: f[2].to_string(),
-            options: redact_mount_options(&options),
+            options: redact_mount_options_text(&options, 4096),
             read_only,
             usage: None,
         });
@@ -1904,7 +2077,7 @@ pub fn parse_sysfs_bool(text: &str) -> Option<bool> {
 
 /// Clean a sysfs model/vendor string (trailing spaces are common).
 pub fn clean_sysfs_string(text: &str) -> Option<String> {
-    let s = sanitize_untrusted(text.trim().trim_matches('\0').trim(), 512);
+    let s = clean_stored_text(text.trim().trim_matches('\0').trim(), 512);
     if s.is_empty() {
         None
     } else {
@@ -1967,9 +2140,17 @@ pub struct RawPartition {
 }
 
 fn push_capped_warning(warnings: &mut Vec<String>, warning: String) {
-    let warning = match warning.char_indices().nth(640) {
-        Some((i, _)) => format!("{}…[truncated]", &warning[..i]),
-        None => warning,
+    // Redact a scan window past the cap first: warnings can
+    // carry hostile names/paths, and capping raw text at 640
+    // leaked a straddling secret's prefix into the snapshot.
+    const CAP: usize = 640;
+    let redacted = redact_before_cap(&warning, CAP, 2048);
+    let truncated = warning.char_indices().nth(CAP).is_some() || redacted.chars().count() > CAP;
+    let warning: String = redacted.chars().take(CAP).collect();
+    let warning = if truncated {
+        format!("{warning}…[truncated]")
+    } else {
+        warning
     };
     if warnings.contains(&warning) {
         return;
@@ -2078,7 +2259,7 @@ pub fn assemble_snapshot(
         // not reach display/JSON/Debug verbatim.
         let clean_opt = |v: &Option<String>| -> Option<String> {
             v.as_deref()
-                .map(|t| sanitize_untrusted(t.trim(), 512))
+                .map(|t| clean_stored_text(t.trim(), 512))
                 .filter(|t| !t.is_empty())
         };
         dev.model = clean_opt(&dev.model);
@@ -2109,6 +2290,13 @@ pub fn assemble_snapshot(
             );
         }
         for (kernel, value) in map.iter().take(8192) {
+            // Exact identity or nothing: an over-cap/dirty value
+            // is rejected by the equality check below, never
+            // stored truncated (a truncated label could leak a
+            // straddling secret prefix and would misattribute
+            // by-label mounts). A within-cap secret-shaped label
+            // is stored exact for identity resolution; every
+            // rendering sink (display/JSON/Debug/UI) redacts it.
             let cleaned = sanitize_untrusted(value, cap);
             if !clean_device_name(kernel) || cleaned.is_empty() || cleaned != *value {
                 push_capped_warning(
@@ -2209,9 +2397,9 @@ pub fn assemble_snapshot(
         }
         // Hand-built volumes get the same credential redaction as
         // parsed ones before they can reach display/JSON/audit.
-        v.source = redact_mount_source(&v.source);
-        v.options = redact_mount_options(&v.options);
-        v.mount_point = redact_path_secrets(&v.mount_point);
+        v.source = redact_display_text(&v.source, 4096);
+        v.options = redact_mount_options_text(&v.options, 4096);
+        v.mount_point = redact_display_text(&v.mount_point, 4096);
         valid_mounts.push(v);
     }
     let mut mounts = valid_mounts;
@@ -4179,11 +4367,11 @@ impl AuditLog {
                     "{{\"seq\":{},\"unix_time\":{},\"actor\":{},\"action\":{},\"target\":{},\"outcome\":{},\"detail\":{}}}",
                     e.seq,
                     e.unix_time,
-                    json_str(&e.actor),
-                    json_str(&e.action),
-                    json_str(&e.target_id),
-                    json_str(&e.outcome),
-                    json_str(&e.detail),
+                    json_redacted(&e.actor),
+                    json_redacted(&e.action),
+                    json_redacted(&e.target_id),
+                    json_redacted(&e.outcome),
+                    json_redacted(&e.detail),
                 )
             })
             .collect();
@@ -4625,7 +4813,7 @@ pub fn capture_target_identity(
             label,
             uuid,
             mount_points: vec![v.mount_point.clone()],
-            source: Some(redact_mount_source(&v.source)),
+            source: Some(redact_display_text(&v.source, 4096)),
             layout,
             parent_size_bytes,
             parent_layout,
@@ -5528,24 +5716,29 @@ fn check_typed_confirmation(req: &ActionRequest) -> Result<(), ActionError> {
 /// with an explicit marker.
 fn sanitize_subprocess_output(bytes: &[u8]) -> String {
     const CAP: usize = 8192;
+    const SCAN: usize = 16384;
     let text = String::from_utf8_lossy(bytes);
-    let mut out = String::new();
+    // Sanitise a scan window past the cap first (control/format
+    // removal rejoins a spliced key), redact that window, and
+    // only then cap: capping sanitised text at CAP before
+    // redacting leaked a straddling secret's prefix.
+    let mut clean = String::new();
     let mut kept = 0usize;
-    let mut truncated = false;
     for c in text.chars() {
         if c == '\n' || c == '\t' || (!c.is_control() && !is_format_spoof(c)) {
-            if kept >= CAP {
-                truncated = true;
+            if kept > SCAN {
                 break;
             }
-            out.push(c);
+            clean.push(c);
             kept += 1;
         }
     }
+    let truncated = kept > CAP;
     // Helper stderr can echo credentials in any shape
     // (`password=...`, `password: ...`, a userinfo URL): redact
     // secret tokens before any sink.
-    let mut out = redact_secret_tokens(out.trim());
+    let redacted = redact_before_cap(clean.trim(), CAP, SCAN);
+    let mut out: String = redacted.chars().take(CAP).collect();
     if truncated {
         out.push_str("\n[output capped]");
     }
@@ -5653,11 +5846,12 @@ pub fn json_str(s: &str) -> String {
 /// hostile label/model/mount string cannot leak a secret shape
 /// or mint an unbounded JSON document.
 fn json_redacted(s: &str) -> String {
-    let (head, truncated) = match s.char_indices().nth(4096) {
-        Some((i, _)) => (&s[..i], true),
-        None => (s, false),
-    };
-    let mut out = redact_secret_tokens(&redact_mount_source(head));
+    const CAP: usize = 4096;
+    // Redact a scan window past the cap first, then cap the
+    // redacted result (see `scan_window`).
+    let redacted = redact_before_cap(s, CAP, 8192);
+    let truncated = s.char_indices().nth(CAP).is_some() || redacted.chars().count() > CAP;
+    let mut out: String = redacted.chars().take(CAP).collect();
     if truncated {
         out.push_str("…[truncated]");
     }
@@ -6066,17 +6260,35 @@ pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
         .collect()
 }
 
+/// Sanitise + redact untrusted text that will be *stored*
+/// capped at `cap_chars` (sysfs model/vendor, hand-built
+/// model/vendor/health strings): sanitising only to the cap
+/// and storing the head leaked a straddling secret's prefix
+/// into the snapshot. Sanitise a larger window, redact it,
+/// then cap the redacted result.
+pub(crate) fn clean_stored_text(text: &str, cap_chars: usize) -> String {
+    let scan = cap_chars.saturating_mul(4);
+    let clean = sanitize_untrusted(text, scan.saturating_add(1));
+    redact_before_cap(&clean, cap_chars, scan)
+        .chars()
+        .take(cap_chars)
+        .collect()
+}
+
 #[allow(dead_code)]
 pub(crate) fn cap_audit_field(text: &str) -> String {
-    // Sanitise first (control/format removal rejoins a spliced
-    // `pass\u{200b}word=`), then redact secret tokens: an audit
-    // field must never retain credential material, whether it
-    // arrived as `password=...`, `password: ...`, or a userinfo
-    // URL in a target/detail string.
-    let clean = sanitize_untrusted(text, AUDIT_FIELD_CAP + 1);
-    let truncated = clean.chars().count() > AUDIT_FIELD_CAP;
-    let redacted = redact_secret_tokens(&clean);
-    if truncated || redacted.chars().count() > AUDIT_FIELD_CAP {
+    // Sanitise a scan window past the field cap first
+    // (control/format removal rejoins a spliced
+    // `pass\u{200b}word=`), redact that window, then cap:
+    // sanitising to AUDIT_FIELD_CAP + 1 before redacting
+    // leaked a straddling secret's prefix. An audit field must
+    // never retain credential material, whether it arrived as
+    // `password=...`, `password: ...`, or a userinfo URL in a
+    // target/detail string.
+    let scan = AUDIT_FIELD_CAP * 4;
+    let clean = sanitize_untrusted(text, scan + 1);
+    let redacted = redact_before_cap(&clean, AUDIT_FIELD_CAP, scan);
+    if clean.chars().count() > AUDIT_FIELD_CAP || redacted.chars().count() > AUDIT_FIELD_CAP {
         let mut out: String = redacted
             .chars()
             .take(AUDIT_FIELD_CAP.saturating_sub(12))
@@ -6181,7 +6393,6 @@ pub fn read_bounded_text_checked(path: &std::path::Path, cap: usize) -> Option<(
 
 /// Output of a bounded subprocess run.
 #[allow(dead_code)]
-#[derive(Debug)]
 pub(crate) struct BoundedOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -6190,11 +6401,27 @@ pub(crate) struct BoundedOutput {
     pub truncated: bool,
 }
 
+// Manual Debug: derived Debug would print raw helper
+// stdout/stderr bytes, which can echo credentials.
+impl std::fmt::Debug for BoundedOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundedOutput")
+            .field("stdout_len", &self.stdout.len())
+            .field("stderr_len", &self.stderr.len())
+            .field("status", &self.status)
+            .field("timed_out", &self.timed_out)
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
 #[allow(dead_code)]
 impl BoundedOutput {
     pub fn success(&self) -> bool {
         !self.timed_out && self.status.success()
     }
+    /// Raw helper output: parse it or run it through
+    /// `sanitize_subprocess_output`; never display it directly.
     pub fn stdout_text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
     }
@@ -6281,13 +6508,16 @@ fn resolve_trusted_prog(prog: &str) -> std::io::Result<std::path::PathBuf> {
         }
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!("refusing untrusted absolute program path {prog:?}"),
+            format!(
+                "refusing untrusted absolute program path {:?}",
+                display_safe(prog)
+            ),
         ));
     }
     if prog.contains('/') || prog.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("refusing relative program path {prog:?}"),
+            format!("refusing relative program path {:?}", display_safe(prog)),
         ));
     }
     for dir in ["/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
@@ -6303,7 +6533,10 @@ fn resolve_trusted_prog(prog: &str) -> std::io::Result<std::path::PathBuf> {
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::NotFound,
-        format!("{prog} not found as a trusted binary in system directories"),
+        format!(
+            "{} not found as a trusted binary in system directories",
+            display_safe(prog)
+        ),
     ))
 }
 
@@ -9417,5 +9650,161 @@ mod disk8_depth2_tests {
         let png = encode_png_argb(&pixels, 1024, 1024);
         assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
         assert!(png.ends_with(b"IEND\xaeB`\x82"));
+    }
+}
+
+#[cfg(test)]
+mod redact_before_cap_tests {
+    use super::*;
+
+    const SECRET: &str = "hunter2secret";
+
+    #[test]
+    fn display_json_debug_args_redact_before_cap() {
+        // Secret straddling the 4096 display/JSON/Debug cap:
+        // capping raw text first leaked its prefix.
+        let filler = "a".repeat(4080);
+        let text = format!("{filler} password={SECRET} tail");
+        assert!(!display_safe(&text).contains("hunter"));
+        assert!(!json_redacted(&text).contains("hunter"));
+        assert!(!debug_redacted(&text).contains("hunter"));
+        let args = Args {
+            render: Some(text.clone()),
+            ..Default::default()
+        };
+        assert!(!format!("{args:?}").contains("hunter"));
+        // Bare-key value straddling the cap.
+        let text = format!("{} Bearer {SECRET}", "a".repeat(4084));
+        assert!(!display_safe(&text).contains("hunter"));
+        assert!(!json_redacted(&text).contains("hunter"));
+        // Userinfo secret longer than the whole scan window:
+        // the `@` is never seen, so the tail guard must cut it.
+        let text = format!("alice:{}", SECRET.repeat(1000));
+        let out = display_safe(&text);
+        assert!(!out.contains("hunter"), "{:.80}", out);
+        assert!(out.starts_with("alice:***"), "{:.80}", out);
+        // Volume options Debug, secret straddling the cap.
+        let vol = Volume {
+            options: format!("rw,{},password={SECRET}", "x".repeat(4080)),
+            ..Default::default()
+        };
+        assert!(!format!("{vol:?}").contains("hunter"));
+    }
+
+    #[test]
+    fn audit_warning_subprocess_stored_redact_before_cap() {
+        // Audit field (512 cap): userinfo secret straddling it.
+        let text = format!("{} alice:{SECRET}@host", "a".repeat(490));
+        let out = cap_audit_field(&text);
+        assert!(!out.contains("hunter"), "{out}");
+        assert!(out.chars().count() <= AUDIT_FIELD_CAP);
+        let mut log = AuditLog::new();
+        log.record("gui", "mount", "/mnt/x", "refused", &text);
+        assert!(!log.to_json().contains("hunter"));
+        assert!(!format!("{:?}", log.entries()[0]).contains("hunter"));
+        // Warning cap (640) with no prior redaction.
+        let mut warnings = Vec::new();
+        push_capped_warning(
+            &mut warnings,
+            format!("{} password={SECRET}", "a".repeat(620)),
+        );
+        assert!(!warnings[0].contains("hunter"), "{}", warnings[0]);
+        // Incomplete-marker reason cap (512).
+        let mut snap = DiskSnapshot::default();
+        snap.mark_mount_knowledge_incomplete(&format!("{} password={SECRET}", "a".repeat(500)));
+        assert!(!snap.warnings[0].contains("hunter"));
+        // Subprocess output cap (8192), plus a userinfo secret
+        // longer than the scan window.
+        let bytes = format!("{} password={SECRET}", "a".repeat(8180));
+        assert!(!sanitize_subprocess_output(bytes.as_bytes()).contains("hunter"));
+        let bytes = format!("alice:{}", SECRET.repeat(2000));
+        assert!(!sanitize_subprocess_output(bytes.as_bytes()).contains("hunter"));
+        // Stored sysfs/model text cap (512).
+        let text = format!("{} password={SECRET}", "a".repeat(500));
+        let stored = clean_sysfs_string(&text).unwrap();
+        assert!(!stored.contains("hunter"), "{stored}");
+        assert!(stored.chars().count() <= 512);
+        let snap = assemble_snapshot(
+            vec![RawDevice {
+                name: "sda".into(),
+                size_bytes: 1 << 30,
+                model: Some(text),
+                ..Default::default()
+            }],
+            Vec::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &|_| None,
+        );
+        let model = snap.disks[0].model.as_deref().unwrap_or("");
+        assert!(!model.contains("hunter"), "{model}");
+    }
+
+    #[test]
+    fn fs_label_and_encoded_bearer_shapes_redacted() {
+        // Shapes the old UI-local redactor leaked, now covered
+        // by the single library redactor at every sink.
+        for label in [
+            format!("note:password={SECRET}"),
+            format!("password%3D{SECRET}"),
+            format!("password%253D{SECRET}"),
+            format!("Bearer {SECRET}"),
+            format!("Basic {SECRET}"),
+            format!("Authorization: Bearer {SECRET}"),
+            format!("//host/share?token={SECRET}&x=1"),
+            format!("pass\u{200b}word {SECRET}"),
+            format!("/mnt/Bearer {SECRET}"),
+        ] {
+            assert!(
+                !redact_display_text(&label, 1024).contains("hunter"),
+                "{label}"
+            );
+            let part = Partition {
+                name: "sda1".into(),
+                label: Some(label.clone()),
+                ..Default::default()
+            };
+            assert!(!part.display_name().contains("hunter"), "{label}");
+            assert!(!format!("{part:?}").contains("hunter"), "{label}");
+        }
+        // Label secret straddling the display cap, via JSON.
+        let part = Partition {
+            name: "sda1".into(),
+            label: Some(format!("{} password={SECRET}", "a".repeat(4080))),
+            ..Default::default()
+        };
+        assert!(!part.display_name().contains("hunter"));
+        let snap = DiskSnapshot {
+            disks: vec![Disk {
+                name: "sda".into(),
+                kind: DiskKind::Physical,
+                model: None,
+                vendor: None,
+                mapper_name: None,
+                size_bytes: 1 << 30,
+                removable: false,
+                read_only: false,
+                rotational: None,
+                partitions: vec![part],
+                mount_points: Vec::new(),
+                filesystem: None,
+                label: None,
+                uuid: None,
+                usage: None,
+                health: Health::Unknown("fixture".into()),
+            }],
+            ..Default::default()
+        };
+        assert!(!snapshot_to_json(&snap).contains("hunter"));
+        assert!(!format!("{snap:?}").contains("hunter"));
+        // Innocent labels/options survive.
+        assert_eq!(redact_display_text("My Passport", 1024), "My Passport");
+        assert_eq!(redact_display_text("/mnt/data", 1024), "/mnt/data");
+        assert_eq!(
+            redact_mount_options_text(&format!("rw,password={SECRET},uid=1000"), 1024),
+            "rw,password=***,uid=1000"
+        );
+        let out = redact_mount_options_text(&format!("rw,password,{SECRET},uid=1000"), 1024);
+        assert!(!out.contains("hunter") && out.contains("uid=1000"), "{out}");
     }
 }

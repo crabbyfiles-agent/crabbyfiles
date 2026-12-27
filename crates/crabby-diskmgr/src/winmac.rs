@@ -19,7 +19,7 @@ use crate::{Disk, DiskKind, DiskSnapshot, Health, Partition, Usage, Volume};
 
 // ---------- Windows model (pure builder, fixture-tested) ----------
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct WindowsVolume {
     /// Drive letter with colon, e.g. "C:".
     pub letter: String,
@@ -36,6 +36,22 @@ pub struct WindowsVolume {
     /// alone never proves writable (write-protected removable
     /// media is still type 2).
     pub read_only: Option<bool>,
+}
+
+/// Manual Debug: derived Debug would print a hand-built
+/// label/filesystem verbatim, secret shapes included.
+impl std::fmt::Debug for WindowsVolume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowsVolume")
+            .field("letter", &crate::debug_redacted(&self.letter))
+            .field("label", &crate::debug_redacted(&self.label))
+            .field("filesystem", &crate::debug_redacted(&self.filesystem))
+            .field("drive_type", &self.drive_type)
+            .field("usage", &self.usage)
+            .field("serial", &self.serial)
+            .field("read_only", &self.read_only)
+            .finish()
+    }
 }
 
 pub fn windows_drive_kind(drive_type: u32) -> DiskKind {
@@ -142,9 +158,9 @@ pub fn snapshot_from_windows_volumes(mut volumes: Vec<WindowsVolume>) -> DiskSna
         let mount = format!("{}\\", v.letter);
         let usage = v.usage.and_then(valid_usage);
         let size = usage.map(|u| u.total_bytes).unwrap_or(0);
-        let label = clean_text(&v.label).then(|| crate::redact_path_secrets(&v.label));
+        let label = clean_text(&v.label).then(|| crate::redact_display_text(&v.label, 512));
         let filesystem =
-            clean_text(&v.filesystem).then(|| crate::redact_path_secrets(&v.filesystem));
+            clean_text(&v.filesystem).then(|| crate::redact_display_text(&v.filesystem, 512));
         // Writable requires both a writable-capable type
         // (removable 2, fixed 3) and OS evidence the volume is
         // not read-only; CD-ROM, remote, RAM, unknown/no-root,
@@ -497,10 +513,10 @@ pub fn parse_diskutil_list(text: &str) -> Vec<Disk> {
             number: Some(number),
             size_bytes: size,
             start_sector: None,
-            filesystem: Some(crate::redact_path_secrets(&fs_type)),
+            filesystem: Some(crate::redact_display_text(&fs_type, 512)),
             label: label
                 .filter(|l| l != "-")
-                .map(|l| crate::redact_path_secrets(&l)),
+                .map(|l| crate::redact_display_text(&l, 512)),
             uuid: None,
             mount_points: Vec::new(),
             usage: None,
@@ -519,7 +535,7 @@ pub fn parse_diskutil_list(text: &str) -> Vec<Disk> {
     disks
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct DiskutilInfo {
     pub identifier: String,
     pub volume_name: Option<String>,
@@ -529,6 +545,24 @@ pub struct DiskutilInfo {
     pub free_bytes: Option<u64>,
     pub uuid: Option<String>,
     pub read_only: bool,
+}
+
+/// Manual Debug: derived Debug would print a hand-built
+/// volume name/mount point/filesystem verbatim, secret
+/// shapes included.
+impl std::fmt::Debug for DiskutilInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskutilInfo")
+            .field("identifier", &crate::debug_redacted(&self.identifier))
+            .field("volume_name", &crate::debug_redacted_opt(&self.volume_name))
+            .field("mount_point", &crate::debug_redacted_opt(&self.mount_point))
+            .field("filesystem", &crate::debug_redacted_opt(&self.filesystem))
+            .field("total_bytes", &self.total_bytes)
+            .field("free_bytes", &self.free_bytes)
+            .field("uuid", &crate::debug_redacted_opt(&self.uuid))
+            .field("read_only", &self.read_only)
+            .finish()
+    }
 }
 
 /// Extract the exact byte count from a diskutil size field like
@@ -768,13 +802,15 @@ pub fn parse_diskutil_info(text: &str) -> DiskutilInfo {
                 info.identifier = value.to_string()
             }
             "Volume Name" if value != "Not applicable (no file system)" && clean_value(value) => {
-                info.volume_name = Some(crate::redact_path_secrets(value))
+                info.volume_name = Some(crate::redact_display_text(value, 512))
             }
-            "Mount Point" if canonical_mount(value) => info.mount_point = Some(value.to_string()),
+            "Mount Point" if canonical_mount(value) => {
+                info.mount_point = Some(crate::redact_display_text(value, 512))
+            }
             // "None" is diskutil's no-filesystem sentinel, not
             // a filesystem personality.
             "File System Personality" if value != "None" && clean_value(value) => {
-                info.filesystem = Some(crate::redact_path_secrets(value))
+                info.filesystem = Some(crate::redact_display_text(value, 512))
             }
             "Volume Total Space" | "Disk Size" => {
                 info.total_bytes = exact_bytes(value);
@@ -914,10 +950,10 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
             // Hand-built infos are revalidated like parsed ones:
             // control/bidi/huge filesystem or label text is dropped.
             if let Some(fs) = info.filesystem.as_deref().filter(|f| clean_value(f)) {
-                part.filesystem = Some(crate::redact_path_secrets(fs));
+                part.filesystem = Some(crate::redact_display_text(fs, 512));
             }
             if let Some(label) = info.volume_name.as_deref().filter(|l| clean_value(l)) {
-                part.label = Some(crate::redact_path_secrets(label));
+                part.label = Some(crate::redact_display_text(label, 512));
             }
             part.uuid = match info.uuid.as_deref() {
                 Some(uuid) if canonical_uuid(uuid) && !duplicated(&duplicated_uuids, uuid) => {
@@ -967,7 +1003,7 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
                     if duplicated(&duplicated_mounts, mount) {
                         if !warned_mounts.iter().any(|w| w == mount) {
                             warned_mounts.push(mount.clone());
-                            let shown = crate::redact_path_secrets(mount);
+                            let shown = crate::redact_display_text(mount, 512);
                             warnings.push(format!(
                                 "duplicate mount point {shown} claimed by multiple devices; mount not trusted"
                             ));
@@ -978,10 +1014,11 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
                         }
                         continue;
                     }
+                    let mount = crate::redact_display_text(mount, 512);
                     part.mount_points = vec![mount.clone()];
                     volumes.push(Volume {
                         source: format!("/dev/{}", part.name),
-                        mount_point: mount.clone(),
+                        mount_point: mount,
                         filesystem: part.filesystem.clone().unwrap_or_default(),
                         options: String::new(),
                         read_only: info.read_only,
@@ -997,10 +1034,10 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
             disk.read_only = info.read_only;
             if disk.partitions.is_empty() {
                 if let Some(fs) = info.filesystem.as_deref().filter(|f| clean_value(f)) {
-                    disk.filesystem = Some(crate::redact_path_secrets(fs));
+                    disk.filesystem = Some(crate::redact_display_text(fs, 512));
                 }
                 if let Some(label) = info.volume_name.as_deref().filter(|l| clean_value(l)) {
-                    disk.label = Some(crate::redact_path_secrets(label));
+                    disk.label = Some(crate::redact_display_text(label, 512));
                 }
                 if let Some(uuid) = info
                     .uuid
@@ -1018,10 +1055,11 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
                 }
                 if let Some(mount) = &info.mount_point {
                     if canonical_mount(mount) && !duplicated(&duplicated_mounts, mount) {
+                        let mount = crate::redact_display_text(mount, 512);
                         disk.mount_points = vec![mount.clone()];
                         volumes.push(Volume {
                             source: format!("/dev/{}", disk.name),
-                            mount_point: mount.clone(),
+                            mount_point: mount,
                             filesystem: disk.filesystem.clone().unwrap_or_default(),
                             options: String::new(),
                             read_only: info.read_only,
@@ -2122,6 +2160,36 @@ mod depth2_tests {
         );
         // Warning count stays bounded regardless of row count.
         assert!(snap.warnings.len() <= 6, "{:?}", snap.warnings);
+    }
+
+    #[test]
+    fn debug_and_stored_labels_redact_bearer_shapes() {
+        // Derived Debug printed hand-built labels verbatim and
+        // stored labels used path-only redaction, which leaked
+        // Bearer/Basic and note:password= shapes.
+        let mut v = win("C:", 3, Some(false));
+        v.label = "Bearer hunter2secret".into();
+        v.filesystem = "note:password=hunter2secret".into();
+        assert!(!format!("{v:?}").contains("hunter2"));
+        let snap = snapshot_from_windows_volumes(vec![v]);
+        assert!(!snap.disks[0]
+            .label
+            .as_deref()
+            .unwrap_or("")
+            .contains("hunter2"));
+        assert!(!snap.disks[0]
+            .filesystem
+            .as_deref()
+            .unwrap_or("")
+            .contains("hunter2"));
+        let info = DiskutilInfo {
+            identifier: "disk0s1".into(),
+            volume_name: Some("Basic hunter2secret".into()),
+            mount_point: Some("/Volumes/Bearer hunter2secret".into()),
+            filesystem: Some("password%3Dhunter2secret".into()),
+            ..Default::default()
+        };
+        assert!(!format!("{info:?}").contains("hunter2"));
     }
 
     #[test]
