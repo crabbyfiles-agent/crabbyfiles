@@ -760,7 +760,7 @@ fn attachment_bytes(msg: &Message) -> u64 {
     msg.attachments
         .iter()
         .map(|a| a.size_bytes.max(a.data.len() as u64))
-        .sum()
+        .fold(0u64, u64::saturating_add)
 }
 
 fn age_days(now_unix: i64, date_unix: i64) -> i64 {
@@ -1312,6 +1312,18 @@ mod tests {
             .iter()
             .find(|i| i.message_id == id)
             .unwrap_or_else(|| panic!("no item {id}: {:?}", plan.items))
+    }
+
+    #[test]
+    fn hostile_attachment_sizes_saturate() {
+        // Server/store-supplied sizes are uncapped metadata;
+        // their total must saturate, not overflow.
+        let mut m = msg("huge", "inbox", "a@example.com", 1);
+        m.attachments = vec![
+            Attachment::metadata("a.pdf", "application/pdf", u64::MAX),
+            Attachment::metadata("b.pdf", "application/pdf", u64::MAX),
+        ];
+        assert_eq!(attachment_bytes(&m), u64::MAX);
     }
 
     #[test]

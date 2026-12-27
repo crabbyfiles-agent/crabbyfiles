@@ -3249,13 +3249,15 @@ fn eval_test(
             .all(|n| !part_header_values(state, msg, n).is_empty()),
         SieveTest::Size { over, bytes } => {
             let size = ctx.size_bytes.unwrap_or_else(|| {
-                (msg.subject.len()
-                    + msg.body_text.len()
-                    + msg
-                        .attachments
-                        .iter()
-                        .map(|a| a.size_bytes as usize)
-                        .sum::<usize>()) as u64
+                (msg.subject
+                    .len()
+                    .saturating_add(msg.body_text.len())
+                    .saturating_add(
+                        msg.attachments
+                            .iter()
+                            .map(|a| usize::try_from(a.size_bytes).unwrap_or(usize::MAX))
+                            .fold(0usize, usize::saturating_add),
+                    )) as u64
             });
             if *over {
                 size > *bytes

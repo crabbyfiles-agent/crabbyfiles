@@ -244,12 +244,13 @@ impl SearchIndex {
                 });
             }
         }
-        let size_bytes = message.body_text.len() as u64
-            + message
+        let size_bytes = (message.body_text.len() as u64).saturating_add(
+            message
                 .attachments
                 .iter()
                 .map(|a| a.size_bytes)
-                .sum::<u64>();
+                .fold(0u64, u64::saturating_add),
+        );
         self.docs.insert(
             message.id.clone(),
             DocMeta {
