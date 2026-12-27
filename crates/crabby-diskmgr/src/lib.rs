@@ -594,33 +594,227 @@ fn scan_window<'a>(s: &'a str, cap_chars: usize, scan_chars: usize) -> std::borr
     if !truncated {
         return std::borrow::Cow::Borrowed(window);
     }
-    // Tail guard: the final fragment is incomplete (its
+    // Tail guard: the final token is incomplete (its
     // disambiguating suffix, e.g. the `@` in `alice:SECRET@host`,
-    // may sit past the scan window). When that fragment starts
-    // before the display cap and carries a separator before the
-    // cap, everything after the separator may be secret material
-    // the redactors cannot yet prove, so cut it to `***`.
-    let frag_start = window
-        .rfind(|c: char| c.is_whitespace() || c == ',' || c == '/')
+    // may sit past the scan window), so everything after the
+    // separator that introduces its possible secret is cut to
+    // `***`. Two earlier forms of this guard leaked:
+    //
+    // * Separators inside the secret reset the fragment: in
+    //   `alice:SECRET/SECRET...` (or with `,`, `;`, ...) the
+    //   final `/`-fragment carried no separator, so no cut
+    //   happened and the userinfo prefix survived. Only
+    //   whitespace bounds the token here; `/`, `,` and friends
+    //   are separators *inside* it, and the earliest
+    //   secret-introducing separator in the token wins.
+    // * Shrinkage: the guard only fired when the fragment and
+    //   its separator started before the display cap, but
+    //   redacting an earlier long secret to `***` shrinks the
+    //   output and pulls a second incomplete fragment that
+    //   started past the cap inside it. The guard therefore
+    //   fires regardless of where the fragment sits relative
+    //   to the cap; cutting past the cap cannot change a
+    //   capped innocent rendering, and stored (uncapped)
+    //   renderings must not retain the incomplete fragment
+    //   either.
+    let cut = |end: usize| std::borrow::Cow::Owned(format!("{}***", &window[..end]));
+    // An unclosed quote opened in a secret-bearing context
+    // (`password="SECRET more...` truncated inside the quote)
+    // makes every continuation word secret material, including
+    // words before the final token.
+    if let Some(end) = unclosed_secret_quote(window) {
+        return cut(end);
+    }
+    if window.ends_with(char::is_whitespace) {
+        // The final token is complete; the redactors can prove
+        // its shape whole.
+        return std::borrow::Cow::Borrowed(window);
+    }
+    let token_start = window
+        .rfind(char::is_whitespace)
         .map(|i| i + window[i..].chars().next().unwrap().len_utf8())
         .unwrap_or(0);
-    let frag_start_chars = window[..frag_start].chars().count();
-    if frag_start_chars < cap_chars {
-        let frag = &window[frag_start..];
-        if let Some((sep_idx, sep)) = frag
-            .char_indices()
-            .find(|(_, c)| matches!(c, ':' | '=' | '%'))
-        {
-            let sep_chars = frag_start_chars + frag[..sep_idx].chars().count();
-            if sep_chars < cap_chars {
-                return std::borrow::Cow::Owned(format!(
-                    "{}{sep}***",
-                    &window[..frag_start + sep_idx]
-                ));
-            }
+    let token = &window[token_start..];
+    // Earliest secret-introducing separator in the final token.
+    // A colon is userinfo/key:value shaped (the scheme colon in
+    // `https://` excepted); `=` and percent-encoded separators
+    // count when their key is secret-shaped; the remaining
+    // separators count when the segment before them is a secret
+    // key (`password/SECRET`, `password;SECRET`, ...), so an
+    // innocent `uid=1000` or `/mnt/data` tail is preserved.
+    let mut segment_start = 0usize;
+    for (i, c) in token.char_indices() {
+        if !matches!(
+            c,
+            ':' | '=' | '%' | '/' | ',' | ';' | '?' | '&' | '#' | '@' | '\\' | '|' | '+'
+        ) {
+            continue;
+        }
+        // A colon introduces regardless of its segment, so
+        // the segment check (which copies) runs only for the
+        // separators that need it.
+        let secret_segment = c != ':' && secret_segment(&token[segment_start..i]);
+        let introduces = match c {
+            ':' => !token[i..].starts_with("://"),
+            '=' => secret_segment,
+            '%' => secret_segment || percent_encoded_separator(&token[i..]),
+            '/' | ',' | ';' | '?' | '&' | '#' | '@' | '\\' | '|' | '+' => secret_segment,
+            _ => false,
+        };
+        if introduces {
+            return cut(token_start + i + c.len_utf8());
+        }
+        if matches!(
+            c,
+            '=' | '/' | ',' | ';' | '?' | '&' | '#' | '@' | '\\' | '|' | '+'
+        ) {
+            segment_start = i + c.len_utf8();
         }
     }
+    // No separator in the final token: it may still be the
+    // value/continuation of a secret-bearing preceding token
+    // (`password : SECRET...`, `alice: SECRET...`, a bare key
+    // whose value is truncated). Cut it whole.
+    let before = window[..token_start].trim_end();
+    let prev_start = before
+        .rfind(char::is_whitespace)
+        .map(|i| i + before[i..].chars().next().unwrap().len_utf8())
+        .unwrap_or(0);
+    let prev = &before[prev_start..];
+    let prev2 = before[..prev_start].trim_end();
+    let prev2_start = prev2
+        .rfind(char::is_whitespace)
+        .map(|i| i + prev2[i..].chars().next().unwrap().len_utf8())
+        .unwrap_or(0);
+    let separator_only = !prev.is_empty()
+        && prev
+            .chars()
+            .all(|c| matches!(c, ':' | '=' | '%' | ';' | '?' | '&' | '#' | '/' | ',' | '@'));
+    if secret_context_token(prev) || (separator_only && secret_context_token(&prev2[prev2_start..]))
+    {
+        return cut(token_start);
+    }
     std::borrow::Cow::Borrowed(window)
+}
+
+/// Whether the segment before a separator is a secret key.
+/// Inspection is bounded to the head and tail of a long
+/// segment: checking the whole growing segment at every
+/// separator in a hostile token would be quadratic, and a
+/// secret key spelling sits at one end or the other.
+fn secret_segment(segment: &str) -> bool {
+    fn check(s: &str) -> bool {
+        bare_secret_key(s)
+            || secret_option_key(s)
+            || matches!(s.to_ascii_lowercase().as_str(), "comment" | "x-comment")
+    }
+    if segment.len() <= 256 {
+        return check(segment);
+    }
+    let mut head_end = 128;
+    while !segment.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = segment.len() - 128;
+    while !segment.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    check(&segment[..head_end]) || check(&segment[tail_start..])
+}
+
+/// Whether `rest` starts with a percent-encoded (or
+/// double-encoded) separator: `%3A` for `:`, `%253D` for `=`,
+/// and friends. An encoded separator introduces a secret just
+/// as its literal spelling does.
+fn percent_encoded_separator(rest: &str) -> bool {
+    // Only the encoded separator itself is inspected; copying
+    // the whole tail at every `%` would be quadratic on a
+    // hostile token full of percent signs.
+    let lower: String = rest
+        .chars()
+        .take(6)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    [
+        "%3a", "%3d", "%3b", "%3f", "%26", "%23", "%2f", "%2c", "%40", "%5c", "%7c", "%2b",
+        "%253a", "%253d", "%253b", "%253f", "%2526", "%2523", "%252f", "%252c", "%2540", "%255c",
+        "%257c", "%252b",
+    ]
+    .iter()
+    .any(|enc| lower.starts_with(enc))
+}
+
+/// Whether a complete token is secret-bearing enough that the
+/// following token may be its value or continuation: a bare
+/// secret key, a secret `key=value`/`key:value`, a userinfo
+/// colon, or a secret key before a boundary separator.
+fn secret_context_token(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    if bare_secret_key(token)
+        || token.ends_with([
+            ':', '=', '%', ';', '?', '&', '#', '/', ',', '@', '\\', '|', '+',
+        ])
+    {
+        return true;
+    }
+    // Userinfo colon (`alice:SECRET`), scheme colon excepted.
+    let after_scheme = match token.find("://") {
+        Some(i) => &token[i + 3..],
+        None => token,
+    };
+    if after_scheme.contains(':') {
+        return true;
+    }
+    token
+        .split(['/', ',', ';', '?', '&', '#', '@', '\\', '|', '+'])
+        .any(secret_segment)
+}
+
+/// Byte index just past an unclosed quote that opened in a
+/// secret-bearing context, if any. Everything after such a
+/// quote is possible secret continuation.
+fn unclosed_secret_quote(window: &str) -> Option<usize> {
+    for quote in ['"', '\''] {
+        let mut count = 0usize;
+        let mut last = None;
+        let mut backslashes = 0usize;
+        for (i, c) in window.char_indices() {
+            if c == '\\' {
+                backslashes += 1;
+                continue;
+            }
+            // Backslash-escaped quotes do not open/close.
+            if c == quote && backslashes % 2 == 0 {
+                count += 1;
+                last = Some(i);
+            }
+            backslashes = 0;
+        }
+        if count % 2 == 0 {
+            continue;
+        }
+        let q = last?;
+        // Context before the quote: its token, or the token
+        // before a quote that starts a token (`password:
+        // "SECRET...`). Context after it: the first token
+        // inside the quote (`"password: SECRET...`).
+        let before = window[..q].trim_end();
+        let ctx_start = before
+            .rfind(char::is_whitespace)
+            .map(|i| i + before[i..].chars().next().unwrap().len_utf8())
+            .unwrap_or(0);
+        let inside = &window[q + quote.len_utf8()..];
+        let inside_token = &inside[..inside.find(char::is_whitespace).unwrap_or(inside.len())];
+        if secret_context_token(&before[ctx_start..])
+            || secret_context_token(inside_token)
+            || before.ends_with([':', '='])
+        {
+            return Some(q + quote.len_utf8());
+        }
+    }
+    None
 }
 
 /// Redact secret shapes in a bounded scan window past
@@ -9806,5 +10000,85 @@ mod redact_before_cap_tests {
         );
         let out = redact_mount_options_text(&format!("rw,password,{SECRET},uid=1000"), 1024);
         assert!(!out.contains("hunter") && out.contains("uid=1000"), "{out}");
+    }
+
+    #[test]
+    fn tail_guard_separators_inside_userinfo_secret() {
+        // A separator inside the secret itself must not reset
+        // the tail fragment: the `@` is past the scan window,
+        // so everything after the userinfo colon is unproven.
+        for sep in ["/", ",", ";", "?", "&", "#", "@", "\\", "|"] {
+            let text = format!("alice:{SECRET}{sep}{}", SECRET.repeat(1000));
+            let out = display_safe(&text);
+            assert!(!out.contains("hunter"), "sep {sep:?}: {:.80}", out);
+            let out = cap_audit_field(&text);
+            assert!(!out.contains("hunter"), "audit sep {sep:?}: {out}");
+        }
+        // Secret introduced by a non-`:`/`=` separator, and
+        // percent-encoded separators, past the scan window.
+        for sep in [
+            "/", ",", ";", "?", "&", "#", "@", "\\", "|", "%3D", "%3A", "%253D",
+        ] {
+            let text = format!("password{sep}{}", SECRET.repeat(1000));
+            let out = display_safe(&text);
+            assert!(!out.contains("hunter"), "key sep {sep:?}: {:.80}", out);
+        }
+        // Spaced separator: the value token is the incomplete
+        // final fragment.
+        for text in [
+            format!("password : {}", SECRET.repeat(1000)),
+            format!("alice : {}", SECRET.repeat(1000)),
+            format!("Authorization : Bearer {}", SECRET.repeat(1000)),
+        ] {
+            let out = display_safe(&text);
+            assert!(!out.contains("hunter"), "{:.80}", out);
+        }
+        // Quoted multi-word secret truncated inside the quote:
+        // continuation words are secret material too.
+        let text = format!("password=\"{SECRET} {SECRET} {}", SECRET.repeat(1000));
+        assert!(!display_safe(&text).contains("hunter"));
+        // Innocent long text with no secret shape survives to
+        // the cap; a complete innocent URL is unchanged.
+        assert!(display_safe(&"x".repeat(10_000)).starts_with(&"x".repeat(100)));
+        assert!(display_safe(&format!("/mnt/{}", "a".repeat(10_000))).starts_with("/mnt/aaa"));
+        assert_eq!(
+            redact_display_text("https://example.com/share", 1024),
+            "https://example.com/share"
+        );
+    }
+
+    #[test]
+    fn tail_guard_shrinkage_second_straddle() {
+        // The first secret redacts to `***`, shrinking the
+        // output so a second incomplete userinfo fragment that
+        // started past the cap is pulled inside it. The tail
+        // guard must not skip it for starting past the cap.
+        let text = format!(
+            "password={} alice:{}",
+            "x".repeat(1000),
+            SECRET.repeat(1000)
+        );
+        let out = cap_audit_field(&text);
+        assert!(!out.contains("hunter"), "{out}");
+        let text = format!(
+            "password={} alice:{}/{}",
+            "x".repeat(7000),
+            SECRET,
+            SECRET.repeat(1000)
+        );
+        let out = display_safe(&text);
+        assert!(!out.contains("hunter"), "{:.120}", out);
+        assert!(!json_redacted(&text).contains("hunter"));
+        assert!(!debug_redacted(&text).contains("hunter"));
+        // Second straddle introduced by other separators.
+        for sep in [":", "=", ";", "/", "%3D"] {
+            let text = format!(
+                "password={} token{sep}{}",
+                "x".repeat(7000),
+                SECRET.repeat(1000)
+            );
+            let out = display_safe(&text);
+            assert!(!out.contains("hunter"), "sep {sep:?}: {:.120}", out);
+        }
     }
 }

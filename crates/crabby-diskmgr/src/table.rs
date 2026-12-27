@@ -863,6 +863,94 @@ fn probe_candidate_score(
     score
 }
 
+/// Whether a GPT candidate's geometry cross-validates strongly
+/// enough that it could be the real table, independent of the
+/// incidental score terms (CRCs, warnings, partition count).
+/// A stale header fails at least one check: no protective MBR
+/// entry, a protective count or alternate LBA describing a
+/// different disk size than the supplied bytes, a contradicted
+/// backup header, or incoherent entry geometry. A candidate
+/// whose alternate LBA and protective count both describe a
+/// disk larger than the supplied bytes is a truncated extract
+/// and stays plausible: nothing in the bytes refutes it.
+///
+/// Two plausible candidates are genuinely ambiguous even when
+/// their scores differ — a damaged entries CRC or an extra
+/// warning on the real side must not let a dual-geometry image
+/// be planned in the wrong LBA units — so plausibility, not
+/// an exact score tie, is the ambiguity test.
+fn probe_candidate_plausible(
+    buf: &[u8],
+    table: &PartitionTable,
+    sector: usize,
+    disk_bytes: Option<u64>,
+    backup: BackupCheck,
+) -> bool {
+    if table.kind == "MBR" || backup == BackupCheck::Contradicted {
+        return false;
+    }
+    let Some(geo) = table.gpt_geometry else {
+        return false;
+    };
+    let protective = protective_mbr_entries(buf);
+    let [(first, count)] = protective.as_slice() else {
+        return false;
+    };
+    if *first != 1 {
+        return false;
+    }
+    // Header claims LBA1 as itself.
+    if buf.len() < sector + 32
+        || u64::from_le_bytes(buf[sector + 24..sector + 32].try_into().unwrap()) != 1
+    {
+        return false;
+    }
+    // Coherent entry geometry with room for the backup array
+    // before the alternate header.
+    if geo.entry_count == 0
+        || !(128..=4096).contains(&geo.entry_size)
+        || !geo.entry_size.is_power_of_two()
+        || geo.entries_lba < 2
+    {
+        return false;
+    }
+    let entry_sectors = (geo.entry_count as u64)
+        .saturating_mul(geo.entry_size as u64)
+        .div_ceil(sector as u64);
+    if geo.first_usable_lba < geo.entries_lba.saturating_add(entry_sectors)
+        || geo.first_usable_lba > geo.last_usable_lba
+        || geo.alternate_lba <= geo.last_usable_lba.saturating_add(entry_sectors)
+    {
+        return false;
+    }
+    if let Some(total) = disk_bytes
+        .map(|bytes| bytes / sector as u64)
+        .filter(|t| *t > 0)
+    {
+        let last = total - 1;
+        if geo.alternate_lba < last {
+            // Backup claimed inside the supplied bytes but not
+            // at their end: stale geometry or a grown disk.
+            return false;
+        }
+        let expected = last.min(0xffff_ffff);
+        if geo.alternate_lba == last {
+            // Full-size geometry: the protective count, in
+            // this candidate's LBA units, must describe the
+            // same disk (saturating at 0xffffffff).
+            if *count != expected {
+                return false;
+            }
+        } else if *count < expected {
+            // Alternate beyond the supplied bytes but the
+            // protective count describes a smaller disk than
+            // supplied: incoherent, not a truncated extract.
+            return false;
+        }
+    }
+    true
+}
+
 /// Read-only header probe of a device path (never writes). Errors are
 /// honest strings (permission, not a device, short read).
 pub fn probe_partition_table(path: &str) -> Result<PartitionTable, String> {
@@ -881,8 +969,9 @@ pub fn probe_partition_table(path: &str) -> Result<PartitionTable, String> {
 /// the backup header itself, canonical entry geometry and
 /// header fields — before CRC agreement counts for anything
 /// (see `probe_candidate_score`). Two GPT candidates that
-/// cross-validate exactly equally are refused as ambiguous
-/// rather than guessed.
+/// both cross-validate plausibly are refused as ambiguous
+/// rather than guessed, even when incidental score terms
+/// (CRCs, warnings) differ between them.
 pub fn probe_partition_table_with_sector_size(
     path: &str,
 ) -> Result<(PartitionTable, usize), String> {
@@ -947,7 +1036,7 @@ pub fn probe_partition_table_with_sector_size(
     // trying only 512-byte sectors reports "no signature" for
     // a valid protective-MBR/GPT disk. Both offsets are tried
     // and cross-validated; neither wins by position or CRC.
-    let mut candidates: Vec<(PartitionTable, usize, i32)> = Vec::new();
+    let mut candidates: Vec<(PartitionTable, usize, i32, bool)> = Vec::new();
     for sector in [512usize, 4096] {
         if let Some(t) = parse_partition_table(&buf, sector) {
             let backup = match t.gpt_geometry {
@@ -957,15 +1046,25 @@ pub fn probe_partition_table_with_sector_size(
                 _ => BackupCheck::Unknown,
             };
             let score = probe_candidate_score(&buf, &t, sector, disk_bytes, backup);
-            candidates.push((t, sector, score));
+            let plausible = probe_candidate_plausible(&buf, &t, sector, disk_bytes, backup);
+            candidates.push((t, sector, score, plausible));
         }
     }
     if candidates.len() == 2 {
-        let both_gpt = candidates.iter().all(|(t, _, _)| t.kind != "MBR");
-        if both_gpt && candidates[0].2 == candidates[1].2 {
+        let both_gpt = candidates.iter().all(|(t, _, _, _)| t.kind != "MBR");
+        // Dual-plausible geometry is ambiguous regardless of
+        // the score gap: incidental terms (a damaged CRC, an
+        // extra warning) must not decide the LBA units. The
+        // exact-tie refusal is kept for candidates that are
+        // equally (un)convincing without either being
+        // plausible.
+        if both_gpt
+            && (candidates.iter().all(|(_, _, _, plausible)| *plausible)
+                || candidates[0].2 == candidates[1].2)
+        {
             return Err(format!(
                 "ambiguous partition table in {path}: GPT headers at both 512- and \
-                 4096-byte sector offsets cross-validate equally; refusing to guess \
+                 4096-byte sector offsets cross-validate plausibly; refusing to guess \
                  the sector size"
             ));
         }
@@ -973,7 +1072,7 @@ pub fn probe_partition_table_with_sector_size(
             candidates.swap(0, 1);
         }
     }
-    if let Some((table, sector, _)) = candidates.into_iter().next() {
+    if let Some((table, sector, _, _)) = candidates.into_iter().next() {
         return Ok((table, sector));
     }
     Err(format!("no MBR/GPT signature in first {n} bytes of {path}"))
@@ -2975,6 +3074,62 @@ mod remy_table_tests {
             0x11,
         );
         let err = probe_image(&img, "ambiguous").unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+    }
+
+    #[test]
+    fn probe_dual_geometry_ambiguous_despite_score_gap() {
+        // Both geometries cross-validate (canonical, protective
+        // count and alternate LBA describe a larger disk than
+        // the truncated extract, backup beyond the bytes), but
+        // incidental score terms differ: one side's entries CRC
+        // is damaged. Refusing only on an exact score tie would
+        // guess the other sector size and plan in wrong LBA
+        // units, so dual-plausible geometry is ambiguous
+        // regardless of the score gap.
+        let mut img = vec![0u8; 64 * 1024];
+        img[446 + 4] = 0xee;
+        img[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        img[510] = 0x55;
+        img[511] = 0xaa;
+        write_gpt_side(
+            &mut img,
+            512,
+            1024,
+            1,
+            100000,
+            2,
+            4,
+            99997,
+            (2048, 4095),
+            0x11,
+        );
+        write_gpt_side(
+            &mut img,
+            4096,
+            8192,
+            1,
+            12500,
+            2,
+            3,
+            12498,
+            (256, 511),
+            0x11,
+        );
+        // Damage the 512-side entries CRC (partition name byte)
+        // and give the 4096 side an extra warning-free shape:
+        // scores now differ, geometry plausibility does not.
+        img[1024 + 56] = b'A';
+        assert_eq!(
+            parse_partition_table(&img, 512).unwrap().entries_crc_ok,
+            Some(false)
+        );
+        assert_eq!(
+            parse_partition_table(&img, 4096).unwrap().entries_crc_ok,
+            Some(true)
+        );
+        let err = probe_image(&img, "dual-geometry").unwrap_err();
         assert!(err.contains("ambiguous"), "{err}");
     }
 }

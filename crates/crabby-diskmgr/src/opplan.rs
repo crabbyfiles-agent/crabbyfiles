@@ -190,9 +190,12 @@ pub fn alignment_sectors(sector_size: u64, alignment_bytes: u64) -> u64 {
 /// identity a human reads back at confirmation time: a newline,
 /// ANSI escape or bidi override in it must not spoof that
 /// confirmation, and a hostile megabyte-long name must not mint
-/// a megabyte-long plan.
+/// a megabyte-long plan. Redaction runs on a scan window past
+/// the 64-char cap before capping: sanitising/capping first
+/// leaked the prefix of a secret straddling the cap into the
+/// plan message.
 fn display_clean(s: &str) -> String {
-    crate::sanitize_untrusted(s, 64)
+    crate::sanitize_untrusted(&crate::redact_display_text(s, 64), 64)
 }
 
 // ---------- layout analysis ----------
@@ -6175,6 +6178,14 @@ mod depth2_tests {
         let summary = plan.summary();
         assert!(summary.contains("+12 more"), "{summary}");
         assert!(!summary.contains("blocker-19"), "{summary}");
+        // Plan-message names redact before the 64-char cap: a
+        // secret straddling it, or containing separators past
+        // the scan window, leaks no prefix.
+        let name = format!("{} password=hunter2secret", "a".repeat(50));
+        assert!(!display_clean(&name).contains("hunter"));
+        let name = format!("alice:hunter2secret/{}", "hunter2secret".repeat(1000));
+        assert!(!display_clean(&name).contains("hunter"));
+        assert_eq!(display_clean("My Passport"), "My Passport");
     }
 
     #[test]
