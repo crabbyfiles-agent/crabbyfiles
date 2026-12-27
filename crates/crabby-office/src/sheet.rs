@@ -15348,18 +15348,7 @@ pub(crate) fn excel_serial_ymd(serial: i64) -> (i64, u32, u32) {
 /// Days in a Gregorian month (1900 is not a leap year here;
 /// the fictitious 1900-02-29 only exists as serial 60).
 fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
+    foundation::time::days_in_month(year, month)
 }
 
 /// EDATE/EOMONTH core: shift a serial by whole months, clamping
