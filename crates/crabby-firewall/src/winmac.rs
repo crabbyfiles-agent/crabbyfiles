@@ -451,7 +451,27 @@ fn parse_netsh_profiles_detailed(text: &str) -> (Vec<NetshProfile>, bool) {
             };
         }
     }
+    // A section missing State/Firewall Policy/LocalFirewallRules
+    // is partial evidence: absent policy must not read as a
+    // known default, absent LocalFirewallRules not as Enable.
+    for idx in 0..out.len() {
+        if !state_seen.contains(&idx) || !policy_seen.contains(&idx) || !local_seen.contains(&idx) {
+            partial = true;
+        }
+    }
     (out, partial)
+}
+
+/// Short digest of raw backend evidence. Refused records,
+/// ignored profile fields, unknown policy tokens and other
+/// unmodelled evidence collapse to generic warnings; binding
+/// the digest into the snapshot detail (hence both
+/// fingerprints) means a materially different ruleset cannot
+/// validate a basis minted against another one. Digest only:
+/// the evidence itself may carry secrets and is never echoed.
+fn evidence_digest(text: &str) -> String {
+    let hash = foundation::crypto::sha256(text.as_bytes());
+    hash.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
 /// Parse `netsh advfirewall firewall show rule name=all` (many record
@@ -661,7 +681,11 @@ pub fn snapshot_from_netsh(profiles_text: &str, rules_text: Option<&str>) -> Sna
     let (profiles, profiles_partial) = parse_netsh_profiles_detailed(profiles_text);
     let (mut rules, mut warnings) = match rules_text {
         Some(text) => parse_netsh_rules_detailed(text),
-        None => (Vec::new(), Vec::new()),
+        // Unread rules are not zero rules.
+        None => (
+            Vec::new(),
+            vec!["netsh rule list was not read; rules may be missing (partial)".into()],
+        ),
     };
     let home: Vec<&NetshProfile> = profiles
         .iter()
@@ -784,8 +808,13 @@ pub fn snapshot_from_netsh(profiles_text: &str, rules_text: Option<&str>) -> Sna
             warnings.push("netsh listed rules but none could be parsed".into());
         }
     }
+    let evidence = format!(
+        "evidence profiles={} rules={}",
+        evidence_digest(profiles_text),
+        rules_text.map_or_else(|| "not-read".to_string(), evidence_digest)
+    );
     let detail = if profiles.is_empty() {
-        "Read from netsh advfirewall (profile state not understood)".to_string()
+        format!("Read from netsh advfirewall (profile state not understood); {evidence}")
     } else {
         // Per-profile policy is encoded, not collapsed: which
         // profile allows inbound / locks down is verdict state
@@ -823,7 +852,7 @@ pub fn snapshot_from_netsh(profiles_text: &str, rules_text: Option<&str>) -> Sna
             })
             .collect();
         format!(
-            "Windows Defender Firewall via netsh advfirewall: {} (current profile not determined; unverified on hardware)",
+            "Windows Defender Firewall via netsh advfirewall: {} (current profile not determined; unverified on hardware; {evidence})",
             parts.join(", ")
         )
     };
