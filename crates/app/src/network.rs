@@ -65,7 +65,7 @@ use crabby_core::sftp::{
 use crabby_core::smb::{self, DirEntry as SmbDirEntry};
 use crabby_core::{HttpClient, NtlmCredentials, SmbClient, SmbOptions, Url};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1116,7 +1116,11 @@ fn download_tree_inner(
         }
     };
     entries.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut seen: Vec<String> = Vec::new();
+    // HashSet, not a Vec scan: one folder may hold up to
+    // REMOTE_WALK_MAX_ENTRIES (100k) rows, and a linear
+    // `contains` per row makes duplicate detection
+    // quadratic in the listing size (chief0911).
+    let mut seen: HashSet<String> = HashSet::new();
     for entry in entries {
         if entry.name == "." || entry.name == ".." {
             continue;
@@ -1148,7 +1152,7 @@ fn download_tree_inner(
             ));
             continue;
         }
-        seen.push(entry.name.clone());
+        seen.insert(entry.name.clone());
         let child_rel = join_remote(rel, &entry.name);
         let child_local = local.join(&entry.name);
         if entry.is_symlink {
@@ -1246,7 +1250,11 @@ fn delete_tree_inner(
         }
     };
     entries.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut seen: Vec<String> = Vec::new();
+    // HashSet, not a Vec scan: one folder may hold up to
+    // REMOTE_WALK_MAX_ENTRIES (100k) rows, and a linear
+    // `contains` per row makes duplicate detection
+    // quadratic in the listing size (chief0911).
+    let mut seen: HashSet<String> = HashSet::new();
     for entry in entries {
         if entry.name == "." || entry.name == ".." {
             continue;
@@ -1275,7 +1283,7 @@ fn delete_tree_inner(
             report.cancelled = true;
             return;
         }
-        seen.push(entry.name.clone());
+        seen.insert(entry.name.clone());
         let child = join_remote(rel, &entry.name);
         if entry.is_dir && !entry.is_symlink {
             delete_tree_inner(ops, &child, depth + 1, budget, report, progress);
@@ -5805,6 +5813,63 @@ mod tests {
         assert!(delete_tree(&mut fake, "", &mut |_, _| true).is_err());
         assert!(delete_tree(&mut fake, "/", &mut |_, _| true).is_err());
         assert!(delete_tree(&mut fake, "..", &mut |_, _| true).is_err());
+    }
+
+    #[test]
+    fn chief0911_tree_walks_large_listing_duplicate_detection() {
+        // Regression: duplicate detection in both remote
+        // tree walks used a linear Vec scan per row, so a
+        // folder near the 100k-entry walk budget paid
+        // quadratic duplicate checks. A large listing with
+        // duplicates of its first/last names must still
+        // report exactly those two duplicates (and attempt
+        // every unique row exactly once) in both walks.
+        const N: usize = 20_000;
+        let row = |name: String| RemoteEntry {
+            name,
+            is_dir: false,
+            is_symlink: false,
+            size: 1,
+            modified_unix: 0,
+        };
+        let mut rows: Vec<RemoteEntry> = (0..N).map(|i| row(format!("file{i:06}.txt"))).collect();
+        rows.push(row("file000000.txt".to_string()));
+        rows.push(row(format!("file{:06}.txt", N - 1)));
+
+        // Delete walk: unique rows are attempted (and fail
+        // in the fake, which holds no such files); the two
+        // duplicates are skipped as duplicates.
+        let mut fake = FakeTree::default();
+        fake.dir("Photos");
+        fake.extra_listing
+            .insert("Photos".to_string(), rows.clone());
+        let report = delete_tree(&mut fake, "Photos", &mut |_, _| true).unwrap();
+        let duplicates = report
+            .errors
+            .iter()
+            .filter(|e| e.contains("duplicate name in listing"))
+            .count();
+        assert_eq!(duplicates, 2, "{:?}", &report.errors[..3]);
+        // N failed unique deletes + 2 duplicates + the
+        // root folder itself, which stays non-empty.
+        assert_eq!(report.errors.len(), N + 3);
+        assert_eq!(report.files_deleted, 0);
+
+        // Download walk: same listing, same accounting.
+        let local = tree_tempdir("large-listing");
+        let mut fake = FakeTree::default();
+        fake.dir("Photos");
+        fake.extra_listing.insert("Photos".to_string(), rows);
+        let report = download_tree(&mut fake, "Photos", &local, &mut |_, _| true).unwrap();
+        let duplicates = report
+            .errors
+            .iter()
+            .filter(|e| e.contains("duplicate name in listing"))
+            .count();
+        assert_eq!(duplicates, 2, "{:?}", &report.errors[..3]);
+        assert_eq!(report.errors.len(), N + 2);
+        assert_eq!(report.files_downloaded, 0);
+        let _ = std::fs::remove_dir_all(&local);
     }
 
     #[test]
