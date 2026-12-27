@@ -182,6 +182,7 @@ pub use dedup::{
     chunk_path, chunk_present, chunk_ranges, chunk_refs, decode_stored_chunk,
     encode_chunk_for_store, execute_gc, plan_gc, read_chunk_plain, store_chunk_plain, ChunkRef,
     GcChunk, GcPlan, GcReport, CHUNK_CONTAINER_MAGIC, CHUNK_MAX_LEN, CHUNK_MIN_LEN,
+    MAX_GC_CHUNK_REFS, MAX_GC_SCAN_SNAPSHOTS, MAX_GC_STORE_ENTRIES,
 };
 pub mod encryption;
 pub use encryption::{

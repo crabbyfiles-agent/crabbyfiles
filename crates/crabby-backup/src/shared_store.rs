@@ -51,7 +51,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::dedup::{
-    chunk_path, chunk_present, read_chunk_plain, store_chunk_plain, store_chunks, ChunkRef, GcChunk,
+    chunk_path, chunk_present, read_chunk_plain, store_chunk_plain, store_chunks, ChunkRef,
+    GcChunk, MAX_GC_SCAN_SNAPSHOTS,
 };
 use crate::lock::JobLock;
 use crate::{
@@ -791,6 +792,12 @@ fn load_job_manifests(job_dir: &Path) -> Result<Vec<(PathBuf, SnapshotManifest)>
                 dir.display()
             ));
         }
+        if dirs.len() >= MAX_GC_SCAN_SNAPSHOTS {
+            return invalid(format!(
+                "job in {} has more than {MAX_GC_SCAN_SNAPSHOTS} snapshots; GC/migration scan refused within the cap",
+                job_dir.display()
+            ));
+        }
         dirs.push(dir);
     }
     dirs.sort();
@@ -1527,7 +1534,11 @@ pub fn plan_shared_store_gc(jobs: &[BackupJob], shared_store: &Path) -> Result<S
                                 chunk.sha256_hex, chunk.len
                             ))
                         }
-                        _ => {
+                        // Already kept at this length: do not
+                        // clone/reinsert the same hash for every
+                        // repeat reference across snapshots.
+                        Some(_) => {}
+                        None => {
                             referenced.insert(chunk.sha256_hex.clone(), chunk.len);
                         }
                     }
