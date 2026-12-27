@@ -6,6 +6,21 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1141 cycle 2026-12-27: Explorer filter folds pattern once
+
+- `EntryFilter::apply` lowercased (and allocated) both the
+  name pattern and every entry's name for each entry in a
+  listing, and wildcard patterns rebuilt their folded
+  pattern `Vec` per entry — over 200,000 allocations to
+  filter a 100,000-file folder. The pattern is now folded
+  once per `apply` and names fold into a reused scratch
+  buffer, so filtering allocates nothing per entry after
+  warm-up. Semantics are unchanged, including whole-string
+  substring folding (names containing `Σ` keep the
+  allocating reference path for final-sigma) and
+  per-character wildcard folding, pinned by equivalence
+  tests against the old expressions and a 100,000-entry
+  listing test.
 ### Chief 1111 cycle 2026-12-27: Browser history/downloads indexes
 
 - Residual from the bookmark indexing work (#2021/#2033):
