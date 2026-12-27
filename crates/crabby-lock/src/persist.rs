@@ -477,7 +477,6 @@ mod fdio {
         fn fchmod(fd: i32, mode: u32) -> i32;
         fn fchmodat(dirfd: i32, pathname: *const std::ffi::c_char, mode: u32, flags: i32) -> i32;
         fn fstatat(dirfd: i32, pathname: *const std::ffi::c_char, buf: *mut u8, flags: i32) -> i32;
-        fn geteuid() -> u32;
     }
 
     #[cfg(any(
@@ -494,11 +493,10 @@ mod fdio {
     const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
 
     fn effective_uid() -> u32 {
-        // SAFETY: geteuid takes no arguments and cannot fail.
         // The effective uid is who the process acts as (and
         // who newly created files belong to); the real uid
         // would misjudge ownership under setuid helpers.
-        unsafe { geteuid() }
+        foundation::fs::effective_uid()
     }
 
     /// Authenticate a pinned directory fd. The final prefs
@@ -998,13 +996,9 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     unix
 ))]
 fn effective_uid() -> u32 {
-    extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: geteuid takes no arguments and cannot fail.
     // The effective uid is who the process acts as (and who
     // newly created files belong to).
-    unsafe { geteuid() }
+    foundation::fs::effective_uid()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
