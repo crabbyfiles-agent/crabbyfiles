@@ -15,7 +15,10 @@
 //! keep existing). Nothing is overwritten silently: applying
 //! returns a report of exactly what changed.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::caldav_sync::event_content_hash;
+use crate::datetime::DateTime;
 use crate::model::{Calendar, CalendarStore, Event};
 
 /// Most incoming components one preview classifies.
@@ -153,11 +156,20 @@ pub fn classify_import(store: &CalendarStore, incoming: &[Event]) -> ImportPrevi
         truncated: incoming.len() > MAX_IMPORT_PREVIEW_ITEMS,
         ..ImportPreview::default()
     };
+    // Index the store once by (UID, RECURRENCE-ID): a linear
+    // find per incoming component is O(incoming x store),
+    // which is seconds of CPU on a large store (the incoming
+    // side alone may hold MAX_IMPORT_PREVIEW_ITEMS). First
+    // entry wins, matching the old `iter().find(...)`.
+    let mut by_key: HashMap<(&str, Option<DateTime>), &Event> =
+        HashMap::with_capacity(store.events.len());
+    for stored in &store.events {
+        by_key
+            .entry((stored.uid(), stored.recurrence_id))
+            .or_insert(stored);
+    }
     for event in incoming.iter().take(MAX_IMPORT_PREVIEW_ITEMS) {
-        let existing = store
-            .events
-            .iter()
-            .find(|e| e.uid() == event.uid() && e.recurrence_id == event.recurrence_id);
+        let existing = by_key.get(&(event.uid(), event.recurrence_id)).copied();
         let (class, detail) = match existing {
             None => (ImportClass::New, "UID not in the store".to_string()),
             Some(old) => {
@@ -237,26 +249,50 @@ pub fn apply_import(
     target_calendar_id: &str,
 ) -> ImportApplyReport {
     let mut report = ImportApplyReport::default();
+    // Indexes over the store, maintained as events land, so
+    // each incoming component is O(1) instead of a linear
+    // scan of the whole store (KeepBoth also rescanned once
+    // per candidate copy number). First position wins,
+    // matching the old `iter().position(...)`; replacements
+    // keep the stored id and the incoming UID/RECURRENCE-ID,
+    // so no index entry changes on replace.
+    let mut pos_by_key: HashMap<(String, Option<DateTime>), usize> =
+        HashMap::with_capacity(store.events.len());
+    let mut ids: HashSet<String> = HashSet::with_capacity(store.events.len());
+    let mut uids: HashSet<String> = HashSet::with_capacity(store.events.len());
+    for (pos, stored) in store.events.iter().enumerate() {
+        pos_by_key
+            .entry((stored.uid().to_string(), stored.recurrence_id))
+            .or_insert(pos);
+        ids.insert(stored.id.clone());
+        uids.insert(stored.uid().to_string());
+    }
     for (event, item) in incoming.iter().zip(&preview.items) {
         match item.choice {
             ImportChoice::KeepExisting => report.skipped += 1,
             ImportChoice::Replace => {
                 let mut fresh = event.clone();
                 fresh.calendar_id = target_calendar_id.to_string();
-                if let Some(pos) = store
-                    .events
-                    .iter()
-                    .position(|e| e.uid() == event.uid() && e.recurrence_id == event.recurrence_id)
-                {
+                let key = (event.uid().to_string(), event.recurrence_id);
+                if let Some(&pos) = pos_by_key.get(&key) {
                     // Preserve the stored internal id so local
                     // references (reminders, exceptions) hold.
                     fresh.id = store.events[pos].id.clone();
                     store.events[pos] = fresh;
                     report.replaced += 1;
                 } else {
-                    if store.events.iter().any(|e| e.id == fresh.id) {
+                    if ids.contains(&fresh.id) {
                         fresh.id = format!("{}-imported", fresh.id);
                     }
+                    // Key by the landed event's UID: with an
+                    // empty uid field it falls back to the id,
+                    // which the collision rename just changed.
+                    pos_by_key.insert(
+                        (fresh.uid().to_string(), fresh.recurrence_id),
+                        store.events.len(),
+                    );
+                    ids.insert(fresh.id.clone());
+                    uids.insert(fresh.uid().to_string());
                     store.events.push(fresh);
                     report.inserted += 1;
                 }
@@ -267,13 +303,18 @@ pub fn apply_import(
                 let mut n = 1u32;
                 loop {
                     let candidate = format!("{}-copy-{n}", event.uid());
-                    if !store.events.iter().any(|e| e.uid() == candidate) {
+                    if !uids.contains(&candidate) {
                         fresh.uid = candidate.clone();
                         fresh.id = candidate;
                         break;
                     }
                     n += 1;
                 }
+                pos_by_key
+                    .entry((fresh.uid().to_string(), fresh.recurrence_id))
+                    .or_insert(store.events.len());
+                ids.insert(fresh.id.clone());
+                uids.insert(fresh.uid().to_string());
                 store.events.push(fresh);
                 report.kept_both += 1;
             }
@@ -363,6 +404,75 @@ mod tests {
                 .title,
             "Planning"
         );
+    }
+
+    #[test]
+    fn duplicate_store_keys_match_first_entry_only() {
+        // The indexed lookup must keep the old linear-find
+        // semantics: with two stored components sharing a
+        // UID + RECURRENCE-ID, classify and replace both see
+        // the first, and the second is never touched.
+        let mut store = store();
+        store.events.push(event("b@x", "Review (shadow copy)", 9));
+        let incoming = vec![event("b@x", "Review (moved)", 3)];
+        let preview = classify_import(&store, &incoming);
+        assert_eq!(preview.items[0].existing_sequence, Some(2));
+        assert_eq!(preview.items[0].existing_title.as_deref(), Some("Review"));
+        let report = apply_import(&mut store, &incoming, &preview, "personal");
+        assert_eq!(report.replaced, 1);
+        let titles: Vec<&str> = store
+            .events
+            .iter()
+            .filter(|e| e.uid() == "b@x")
+            .map(|e| e.title.as_str())
+            .collect();
+        assert_eq!(titles, ["Review (moved)", "Review (shadow copy)"]);
+    }
+
+    #[test]
+    fn keep_both_skips_existing_and_freshly_minted_copies() {
+        let mut store = store();
+        store.events.push(event("c@x-copy-1", "Planning copy", 3));
+        store.events.push(event("c@x-copy-2", "Planning copy", 3));
+        let incoming = vec![
+            event("c@x", "Planning (edited elsewhere)", 3),
+            event("c@x", "Planning (edited again)", 4),
+        ];
+        let mut preview = classify_import(&store, &incoming);
+        for item in &mut preview.items {
+            item.choice = ImportChoice::KeepBoth;
+        }
+        let report = apply_import(&mut store, &incoming, &preview, "personal");
+        assert_eq!(report.kept_both, 2);
+        let uids: Vec<&str> = store.events.iter().map(|e| e.uid()).collect();
+        assert!(uids.contains(&"c@x-copy-3"), "{uids:?}");
+        assert!(uids.contains(&"c@x-copy-4"), "{uids:?}");
+    }
+
+    #[test]
+    fn large_store_classify_and_apply_counts() {
+        // Regression shape for the quadratic scan: thousands
+        // of stored events against hundreds of incoming, half
+        // matching stored UIDs (replace), half brand new.
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("personal", "Personal", "#F06423"));
+        store.events = (0..2_000)
+            .map(|i| event(&format!("stored-{i}@x"), "Stored", 1))
+            .collect();
+        let mut incoming: Vec<Event> = (0..250)
+            .map(|i| event(&format!("stored-{i}@x"), "Stored (moved)", 2))
+            .collect();
+        incoming.extend((0..250).map(|i| event(&format!("incoming-{i}@x"), "Incoming", 1)));
+        let preview = classify_import(&store, &incoming);
+        assert_eq!(preview.updated_count, 250);
+        assert_eq!(preview.new_count, 250);
+        let report = apply_import(&mut store, &incoming, &preview, "personal");
+        assert_eq!(report.replaced, 250);
+        assert_eq!(report.inserted, 250);
+        assert_eq!(store.events.len(), 2_250);
+        assert_eq!(store.events[0].title, "Stored (moved)");
+        assert_eq!(store.events[249].title, "Stored (moved)");
+        assert_eq!(store.events[250].title, "Stored");
     }
 
     #[test]
