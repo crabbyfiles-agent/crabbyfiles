@@ -764,4 +764,44 @@ mod tests {
         assert_eq!(diff.changed_bytes, u64::MAX);
         assert_eq!(diff.net_bytes, i64::MAX);
     }
+
+    #[test]
+    fn selective_restore_many_prefixes_is_indexed() {
+        // Regression seed: plan_selective_restore probed every
+        // selection prefix against every manifest entry, then
+        // filtered the plan with a linear `includes` scan per
+        // action -- quadratic in (prefixes x files) for a
+        // many-folder selective restore.
+        let root = std::env::temp_dir().join(format!(
+            "crabby-backup-compare-many-prefixes-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let snap = root.join("snapshot");
+        fs::create_dir_all(&snap).unwrap();
+        let n = 12_000usize;
+        let files: Vec<(String, u64, String)> = (0..n)
+            .map(|i| (format!("dir{i:05}/f.txt"), 1, "a".repeat(64)))
+            .collect();
+        let refs: Vec<(&str, u64, &str)> = files
+            .iter()
+            .map(|(rel, size, hash)| (rel.as_str(), *size, hash.as_str()))
+            .collect();
+        let manifest = manifest("many", &refs);
+        fs::write(snap.join(crate::MANIFEST_NAME), manifest.to_text()).unwrap();
+        let selection = RestoreSelection {
+            paths: vec![],
+            prefixes: (0..n).map(|i| format!("dir{i:05}")).collect(),
+        };
+        let (plan, estimate) = plan_selective_restore(
+            &snap,
+            &root.join("restore"),
+            ConflictPolicy::FailOnConflict,
+            &selection,
+        )
+        .unwrap();
+        assert_eq!(plan.actions.len(), n);
+        assert!(estimate.unmatched.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
 }
