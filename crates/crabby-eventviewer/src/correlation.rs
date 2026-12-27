@@ -1439,15 +1439,54 @@ fn provider_display(raw: &str) -> String {
 /// Credential-redact a display field (provider/source) before
 /// summaries/exports. Bounded scan.
 pub(crate) fn redact_display(raw: &str) -> String {
-    let bounded = truncate_to(raw, 4096);
+    redact_capped(raw, 4096)
+}
+
+/// Redact BEFORE capping: scan a window well past the display
+/// cap, redact credentials in that window, and only then cap
+/// the redacted result to `cap_chars`. Capping first left a
+/// secret straddling the cap as a short prefix no
+/// assignment/shape rule recognised (quoted values in
+/// particular), and that prefix was displayed verbatim.
+/// When the scan window itself truncates the input, a tail
+/// that could be the start of a credential whose recognising
+/// context lies past the window (URL userinfo with no `@`
+/// yet, an unterminated quoted assignment) is cut to
+/// `<redacted>` rather than shown.
+pub(crate) fn redact_capped(raw: &str, cap_chars: usize) -> String {
+    let scan_chars = cap_chars.saturating_add(4096);
+    let mut scan = String::new();
+    let mut truncated = false;
+    for (n, c) in raw.chars().enumerate() {
+        if n >= scan_chars {
+            truncated = true;
+            break;
+        }
+        scan.push(c);
+    }
     // Format chars inside a key (`pass<ZWSP>word=…`) and
     // entity-encoded markup must not defeat redaction here
     // either; fingerprint() already stripped/decoded both.
-    let stripped: String = bounded
+    let stripped: String = scan
         .chars()
         .filter(|c| !crate::is_format_spoof_char(*c))
         .collect();
-    redact_sensitive(&decode_xml_entities(&stripped))
+    let mut redacted = redact_sensitive(&decode_xml_entities(&stripped));
+    if truncated {
+        // URL userinfo whose `@` is past the scan window:
+        // `scheme://user:pass…` was copied verbatim because
+        // the authority never terminated inside the window.
+        if let Some(at) = redacted.rfind("://") {
+            let authority = &redacted[at + 3..];
+            if !authority.contains(['@', '/', '?', '#', ' ', '\t', '\n', '\r'])
+                && authority.contains(':')
+            {
+                redacted.truncate(at + 3);
+                redacted.push_str("<redacted>");
+            }
+        }
+    }
+    crate::sanitize_log_text(&redacted, cap_chars)
 }
 
 /// Group events by (provider, fingerprint), most frequent first
@@ -1903,7 +1942,7 @@ fn clean_display(s: &str) -> String {
     // Redact as well as sanitise: report fields are public, so
     // a crafted provider/fingerprint/label must not leak a
     // credential through summary/CSV sinks.
-    crate::sanitize_log_text(&redact_display(s), 512)
+    redact_capped(s, 512)
         .chars()
         .map(|c| {
             if matches!(c, '\n' | '\t' | '\r') {
@@ -2689,5 +2728,29 @@ mod depth2_tests {
         let msg = format!("{} password=hunter2secret", "<a".repeat(4_000));
         let fp = fingerprint(&msg);
         assert!(!fp.contains("hunter"), "{fp:?}");
+    }
+}
+
+#[cfg(test)]
+mod mustfix_tests {
+    use super::*;
+
+    #[test]
+    fn redact_capped_redacts_before_cap() {
+        // Quoted secret straddling the display cap.
+        let raw = format!(
+            "{} password=\"SECRETSTRADDLE{}\" tail",
+            "p".repeat(220),
+            "x".repeat(400)
+        );
+        let out = redact_capped(&raw, 256);
+        assert!(!out.contains("SECRETSTRADDLE"), "{out}");
+        assert!(out.chars().count() <= 256);
+        // URL userinfo whose `@` lies past the scan window.
+        let raw = format!("https://user:SECRETUSERINFO{}", "x".repeat(6000));
+        let out = redact_capped(&raw, 256);
+        assert!(!out.contains("SECRETUSERINFO"), "{out}");
+        // Ordinary text is unchanged apart from the cap.
+        assert_eq!(redact_capped("hello world", 256), "hello world");
     }
 }

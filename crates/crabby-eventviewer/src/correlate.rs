@@ -116,11 +116,11 @@ pub(crate) fn provider_group_key(provider: &str) -> String {
 /// canonical form, so case/whitespace spellings of one long
 /// provider display identically.
 pub(crate) fn provider_display(provider: &str) -> String {
-    let prefix: String = provider.chars().take(1024).collect();
-    let joined_raw = prefix.split_whitespace().collect::<Vec<_>>().join(" ");
-    let redacted = crate::correlation::redact_display(&joined_raw);
-    let cleaned = crate::sanitize_log_text(&redacted, 256);
-    let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Redact before cap over a scan window past the cap:
+    // prefixing at 1024 chars and joining whitespace first
+    // could split a quoted credential at the prefix edge.
+    let redacted = crate::correlation::redact_capped(provider, 256);
+    let joined = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
     if joined.is_empty() {
         "(unknown)".to_string()
     } else {
@@ -158,7 +158,7 @@ pub(crate) fn disambiguate_display(key: &str, display: &str, colliding: bool) ->
 /// a derived `Debug` or a summary just because the producing
 /// analysis would have redacted it.
 pub(crate) fn debug_text(s: &str) -> String {
-    crate::sanitize_log_text(&crate::correlation::redact_display(s), 256)
+    crate::correlation::redact_capped(s, 256)
 }
 
 /// Cap slice helper: last 200k in input order, same policy
@@ -1348,6 +1348,19 @@ pub enum TextOp {
     Contains,
 }
 
+/// A text needle with no visible content (empty, whitespace,
+/// control or format chars only). Blank terms fail closed
+/// everywhere: `provider!=""` / `provider~=""` /
+/// `contains=""` otherwise match (nearly) every event, so a
+/// hand-built or spliced term silently widened the view.
+/// The parser rejects blank values too; this guards direct
+/// construction, which the public enum allows.
+pub(crate) fn blank_needle(value: &str) -> bool {
+    value
+        .chars()
+        .all(|c| c.is_whitespace() || c.is_control() || crate::is_format_spoof_char(c))
+}
+
 impl TextOp {
     pub fn label(self) -> &'static str {
         match self {
@@ -1358,6 +1371,9 @@ impl TextOp {
     }
 
     fn matches(self, haystack: &str, needle: &str) -> bool {
+        if blank_needle(needle) {
+            return false;
+        }
         match self {
             // Canonical identity: padded / whitespace-collapsed /
             // Unicode-folded spellings match the grouped provider.
@@ -1532,6 +1548,9 @@ impl ViewTerm {
             ViewTerm::Provider { op, value } => op.matches(&event.provider, value),
             ViewTerm::Source { op, value } => op.matches(&event.source, value),
             ViewTerm::Contains { value, negated } => {
+                if blank_needle(value) {
+                    return false;
+                }
                 let hit = ascii_ci_contains(&event.message, value)
                     || ascii_ci_contains(&event.provider, value)
                     || ascii_ci_contains(&event.source, value);
@@ -2090,7 +2109,7 @@ impl Parser {
                     "!=" => true,
                     _ => return Err(bad_op("=, !=")),
                 };
-                if value.is_empty() {
+                if blank_needle(&value) {
                     return Err(parse_err(value_pos, "contains value must not be empty"));
                 }
                 Ok(ViewTerm::Contains { value, negated })
@@ -2339,6 +2358,8 @@ enum CompiledTerm {
         negated: bool,
     },
     TooDeep,
+    /// Blank text needle: matches nothing (fail closed).
+    Blank,
     Level {
         op: CmpOp,
         level: Level,
@@ -2432,6 +2453,12 @@ impl CompiledExpr {
         }
         match expr {
             ViewExpr::Term(term) => CompiledExpr::Term(match term {
+                ViewTerm::Provider { value, .. } | ViewTerm::Source { value, .. }
+                    if blank_needle(value) =>
+                {
+                    CompiledTerm::Blank
+                }
+                ViewTerm::Contains { value, .. } if blank_needle(value) => CompiledTerm::Blank,
                 ViewTerm::Provider { op, value } => CompiledTerm::Provider {
                     op: *op,
                     needle_key: provider_key(value),
@@ -2522,6 +2549,7 @@ impl CompiledExpr {
                     hit != *negated
                 }
                 CompiledTerm::TooDeep => return None,
+                CompiledTerm::Blank => false,
                 CompiledTerm::Level { op, level } => op.apply(event.level, *level),
                 CompiledTerm::Pid { op, value } => {
                     event.pid.is_some_and(|pid| op.apply(pid, *value))
@@ -3740,5 +3768,87 @@ mod depth2_tests {
     #[test]
     fn health_grade_nan_is_critical() {
         assert_eq!(HealthGrade::from_score(f64::NAN), HealthGrade::Critical);
+    }
+}
+
+#[cfg(test)]
+mod mustfix_tests {
+    use super::*;
+
+    fn ev() -> Event {
+        Event {
+            id: 1,
+            time: String::new(),
+            sort_key: 100_000_000,
+            level: Level::Info,
+            source: "journal".into(),
+            provider: "sshd".into(),
+            pid: None,
+            message: "hello world".into(),
+            raw: "hello world".into(),
+        }
+    }
+
+    #[test]
+    fn blank_view_terms_fail_closed() {
+        let e = ev();
+        for value in ["", " ", "  \t ", "\u{200b}", "\u{1b}"] {
+            for op in [TextOp::Eq, TextOp::Ne, TextOp::Contains] {
+                assert!(
+                    !ViewTerm::Provider {
+                        op,
+                        value: value.into()
+                    }
+                    .matches(&e, 100_000_000),
+                    "provider {op:?} {value:?}"
+                );
+                assert!(
+                    !ViewTerm::Source {
+                        op,
+                        value: value.into()
+                    }
+                    .matches(&e, 100_000_000),
+                    "source {op:?} {value:?}"
+                );
+            }
+            for negated in [false, true] {
+                assert!(
+                    !ViewTerm::Contains {
+                        value: value.into(),
+                        negated
+                    }
+                    .matches(&e, 100_000_000),
+                    "contains negated={negated} {value:?}"
+                );
+            }
+            // Compiled evaluation (evaluate_report) agrees.
+            let view = CompiledView {
+                expr: ViewExpr::Term(ViewTerm::Contains {
+                    value: value.into(),
+                    negated: true,
+                }),
+                now_key: 100_000_000,
+                source_text: String::new(),
+            };
+            assert!(view.evaluate(std::slice::from_ref(&e)).is_empty());
+            let view = CompiledView {
+                expr: ViewExpr::Term(ViewTerm::Provider {
+                    op: TextOp::Ne,
+                    value: value.into(),
+                }),
+                now_key: 100_000_000,
+                source_text: String::new(),
+            };
+            assert!(view.evaluate(std::slice::from_ref(&e)).is_empty());
+        }
+        // Parser rejects blank contains like blank provider.
+        assert!(parse_view_query("contains=\" \"", 100_000_000).is_err());
+        assert!(parse_view_query("contains!=\"\"", 100_000_000).is_err());
+        // Non-blank terms still match.
+        assert!(ViewTerm::Contains {
+            value: "hello".into(),
+            negated: false
+        }
+        .matches(&e, 100_000_000));
     }
 }

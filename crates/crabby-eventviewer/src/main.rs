@@ -1312,6 +1312,36 @@ fn visible_sources(l: &Layout) -> usize {
     ((l.sources_area.height() / source_row_h()).floor() as usize).max(1)
 }
 
+/// Wheel scroll target, clamped to `0..=max`. Saturating
+/// throughout: a finite but huge `delta_y` (1e30) saturated
+/// the old `as i32` step at i32::MAX and the following
+/// `scroll as i32 + step` overflowed (panic in debug, wrap
+/// to a negative clamp in release); `max as i32` likewise
+/// wrapped for very long lists.
+fn wheel_scroll(current: usize, max: usize, delta_y: f32) -> usize {
+    if !delta_y.is_finite() {
+        return current.min(max);
+    }
+    let step = (delta_y * 3.0).round();
+    if step >= 0.0 {
+        // Compare in f64/usize space without overflow: any
+        // step at least the remaining distance lands on max.
+        let remaining = max.saturating_sub(current.min(max));
+        if step >= remaining as f32 {
+            max
+        } else {
+            (current.min(max) + step as usize).min(max)
+        }
+    } else {
+        let back = -step;
+        if back >= current.min(max) as f32 {
+            0
+        } else {
+            current.min(max).saturating_sub(back as usize)
+        }
+    }
+}
+
 // ---------- drawing ----------
 fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
     let pal = app_palette(app.theme.kind);
@@ -3435,16 +3465,14 @@ fn main() {
             Some(Event::Wheel { x, delta_y, .. }) => {
                 if app.confirm_clear.is_none() && (x as f32).is_finite() && delta_y.is_finite() {
                     let l = layout_content(w as f32, h as f32, app.sources.len());
-                    let step = (delta_y * 3.0).round() as i32;
                     if (x as f32) < l.sidebar.right() {
                         let page = visible_sources(&l);
                         let max = app.sources.len().saturating_sub(page);
-                        app.source_scroll =
-                            (app.source_scroll as i32 + step).clamp(0, max as i32) as usize;
+                        app.source_scroll = wheel_scroll(app.source_scroll, max, delta_y);
                     } else {
                         let page = visible_rows(&l);
                         let max = app.visible().len().saturating_sub(page);
-                        app.scroll = (app.scroll as i32 + step).clamp(0, max as i32) as usize;
+                        app.scroll = wheel_scroll(app.scroll, max, delta_y);
                     }
                     pending.request_full();
                 }
@@ -4356,5 +4384,24 @@ mod depth2_section_b_tests {
         let first = app.visible().first().map(|e| e.id);
         assert_eq!(app.selected, first);
         app.move_selection(1, 0); // page 0 must not underflow
+    }
+}
+
+#[cfg(test)]
+mod mustfix_tests {
+    use super::*;
+
+    #[test]
+    fn wheel_scroll_extremes_clamp_without_overflow() {
+        assert_eq!(wheel_scroll(0, 100, 1e30), 100);
+        assert_eq!(wheel_scroll(100, 100, -1e30), 0);
+        assert_eq!(wheel_scroll(50, 100, f32::MAX), 100);
+        assert_eq!(wheel_scroll(50, 100, f32::MIN), 0);
+        assert_eq!(wheel_scroll(50, 100, f32::NAN), 50);
+        assert_eq!(wheel_scroll(50, 100, f32::INFINITY), 50);
+        assert_eq!(wheel_scroll(0, 0, 1e30), 0);
+        assert_eq!(wheel_scroll(10, 100, 1.0), 13);
+        assert_eq!(wheel_scroll(10, 100, -1.0), 7);
+        assert_eq!(wheel_scroll(200, 100, 1.0), 100);
     }
 }

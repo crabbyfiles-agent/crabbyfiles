@@ -46,7 +46,10 @@ pub fn crabby_log_dirs(home: Option<&Path>, xdg_state: Option<&Path>) -> Vec<Pat
 /// a hostile filename (ESC/newline/bidi) cannot forge UI lines
 /// or drive a terminal. The exact path stays in `Source::id`.
 fn clean_display(text: &str, max_chars: usize) -> String {
-    crate::sanitize_log_text(text, max_chars)
+    // Redact before cap: summary/top-provider text is a
+    // display sink, and capping first leaked the prefix of a
+    // quoted credential straddling the cap.
+    crate::correlation::redact_capped(text, max_chars)
         .chars()
         .map(|c| {
             if matches!(c, '\n' | '\t' | '\r') {
@@ -282,12 +285,14 @@ pub fn discover_crabby_logs_in(dirs: &[PathBuf]) -> Vec<Source> {
             }
             Source {
                 id,
-                // 128 chars: 256 four-byte chars plus the
-                // prefix exceeded the 512-byte label bound
-                // source validation enforces.
-                label: format!("Crabby · {}", clean_display(&name, 128)),
+                // Exactly the form validate_source recomputes
+                // (clean_source_name): discovery capped at 128
+                // chars while the validator expected the
+                // 256-char form, so one 129+-char filename
+                // made the whole source list fail validation.
+                label: format!("Crabby · {}", crate::clean_source_name(&name)),
                 kind: SourceKind::CrabbyLog,
-                detail: clean_display(&path.display().to_string(), 1024),
+                detail: crate::clean_display_path(&path.display().to_string()),
                 available,
                 note,
             }
@@ -433,12 +438,35 @@ pub fn provider_rollup(events: &[Event]) -> Vec<ProviderStat> {
                     hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
                 }
                 let k = format!("{cleaned}#{hash:016x}");
-                (k.clone(), k)
+                // Display is redacted before its cap (the
+                // identity key above is never displayed):
+                // capping the raw provider at 256 first left
+                // a quoted credential straddling the cap as a
+                // leaked prefix in summary_line.
+                let shown = crate::correlation::redact_capped(e.provider.trim(), 239);
+                let shown: String = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+                (k, format!("{shown}#{hash:016x}"))
             } else {
                 // Literal name, quoted when it could be
                 // confused with the empty-provider row or a
-                // generated long-key display.
-                let display = disambiguated_display(cleaned.clone());
+                // generated long-key display. Redacted first:
+                // a provider carrying `password="…"` must not
+                // reach summary_line verbatim.
+                let shown = crate::correlation::redact_capped(e.provider.trim(), 256);
+                let shown: String = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+                // Redaction can make distinct providers
+                // display identically (`password=<redacted>`);
+                // a key hash keeps the rows distinguishable.
+                let display = if shown != cleaned {
+                    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+                    for b in cleaned.bytes() {
+                        hash ^= b as u64;
+                        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                    disambiguated_display(format!("{shown}#{hash:016x}"))
+                } else {
+                    disambiguated_display(shown)
+                };
                 (cleaned, display)
             }
         };
@@ -963,5 +991,75 @@ mod depth2_tests {
         let dbg = format!("{stat:?}");
         assert!(!dbg.contains("SECRETVALUE"), "{dbg}");
         assert!(dbg.contains("provider_chars"), "{dbg}");
+    }
+}
+
+#[cfg(test)]
+mod mustfix_tests {
+    use super::*;
+
+    fn ev(provider: &str) -> Event {
+        Event {
+            id: 1,
+            time: String::new(),
+            sort_key: 1,
+            level: Level::Error,
+            source: "t".into(),
+            provider: provider.into(),
+            pid: None,
+            message: "m".into(),
+            raw: "m".into(),
+        }
+    }
+
+    #[test]
+    fn summary_redacts_provider_quoted_secret_straddling_cap() {
+        // Secret starts before the 256-char provider cap and
+        // its closing quote is far past it.
+        let provider = format!(
+            "{} password=\"SECRETSTRADDLE{}\"",
+            "p".repeat(220),
+            "x".repeat(400)
+        );
+        let rollup = provider_rollup(&[ev(&provider)]);
+        assert!(
+            !rollup[0].provider.contains("SECRETSTRADDLE"),
+            "{}",
+            rollup[0].provider
+        );
+        let summary = summary_line(&[ev(&provider)]);
+        assert!(!summary.contains("SECRETSTRADDLE"), "{summary}");
+        assert!(summary.contains("<redacted>"), "{summary}");
+        // Plain credential provider, no straddle.
+        let summary = summary_line(&[ev("svc password=hunter2secret")]);
+        assert!(!summary.contains("hunter2secret"), "{summary}");
+    }
+
+    #[test]
+    fn discovery_long_filename_label_matches_validator() {
+        // 129..=256-char names: discovery capped the label at
+        // 128 while validate_source expected the 256-char
+        // clean_source_name form, failing the whole list.
+        let dir = std::env::temp_dir().join(format!("crabby-ev-mustfix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = format!("{}.log", "a".repeat(180));
+        std::fs::write(dir.join(&name), "x\n").unwrap();
+        let found = discover_crabby_logs_in(&[dir.clone()]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].label,
+            format!("Crabby · {}", crate::clean_source_name(&name))
+        );
+        assert!(found[0].label.len() <= 512);
+        let _ = std::fs::remove_dir_all(&dir);
+        // Byte bound: multi-byte names stay within 512 bytes
+        // including the Crabby prefix.
+        let cleaned = crate::clean_source_name(&"é".repeat(300));
+        assert!(
+            cleaned.len() + "Crabby · ".len() <= 512,
+            "{}",
+            cleaned.len()
+        );
     }
 }

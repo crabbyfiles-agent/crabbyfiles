@@ -708,16 +708,25 @@ pub fn is_pseudo_fs_path(path: &Path) -> bool {
 /// this form, so a hostile filename neither spoofs a label nor
 /// makes the whole source list unloadable.
 pub(crate) fn clean_source_name(name: &str) -> String {
-    sanitize_log_text(name, 256)
-        .chars()
-        .map(|c| {
-            if matches!(c, '\n' | '\t' | '\r') {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect()
+    // Char cap AND byte cap: 256 four-byte chars are 1024
+    // bytes, past the 512-byte label bound validate_source
+    // enforces (the Crabby label adds a 10-byte prefix), so
+    // one such filename failed the whole source list. The
+    // single shared form keeps discovery and the validator
+    // in exact agreement.
+    let mut out = String::new();
+    for c in sanitize_log_text(name, 256).chars() {
+        let c = if matches!(c, '\n' | '\t' | '\r') {
+            ' '
+        } else {
+            c
+        };
+        if out.len() + c.len_utf8() > 502 {
+            break;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Single-line form for identity/display fields (provider,
@@ -983,10 +992,10 @@ pub fn load_source(source: &Source, limit: usize) -> Result<Vec<Event>, String> 
         return Err(if source.note.is_empty() {
             format!(
                 "{} is not available on this system",
-                sanitize_terminal_text(&source.label, 128)
+                sanitize_terminal_text(&correlation::redact_capped(&source.label, 128), 128)
             )
         } else {
-            sanitize_terminal_text(&source.note, 512)
+            sanitize_terminal_text(&correlation::redact_capped(&source.note, 512), 512)
         });
     }
     if limit == 0 || limit > 20_000 {
@@ -2902,7 +2911,7 @@ pub fn request_clear_system_logs(source: &Source, confirmed: bool) -> Result<(),
          Use the platform retention tool instead (journalctl --vacuum-time, \
          Event Viewer channel policy, or log retention settings). \
          Clearing the in-memory view is available and safe.",
-        sanitize_terminal_text(&source.label, 128),
+        sanitize_terminal_text(&correlation::redact_capped(&source.label, 128), 128),
         source.kind.label()
     ))
 }
@@ -3288,9 +3297,11 @@ impl AgentApi {
             .iter()
             .map(|src| {
                 let mut src = src.clone();
-                src.label = sanitize_terminal_text(&src.label, 256);
-                src.detail = sanitize_terminal_text(&src.detail, 512);
-                src.note = sanitize_terminal_text(&src.note, 512);
+                src.label =
+                    sanitize_terminal_text(&correlation::redact_capped(&src.label, 256), 256);
+                src.detail =
+                    sanitize_terminal_text(&correlation::redact_capped(&src.detail, 512), 512);
+                src.note = sanitize_terminal_text(&correlation::redact_capped(&src.note, 512), 512);
                 src
             })
             .collect())
