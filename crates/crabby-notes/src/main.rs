@@ -1326,8 +1326,9 @@ impl App {
         let cur = self
             .selected
             .and_then(|id| ids.iter().position(|x| *x == id))
-            .unwrap_or(0) as i32;
-        let next = (cur + delta).clamp(0, ids.len() as i32 - 1) as usize;
+            .unwrap_or(0) as i64;
+        // i64 so an extreme delta clamps instead of overflowing.
+        let next = (cur + i64::from(delta)).clamp(0, ids.len() as i64 - 1) as usize;
         self.select(ids[next]);
         if next < self.list_scroll {
             self.list_scroll = next;

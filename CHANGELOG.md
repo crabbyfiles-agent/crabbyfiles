@@ -6,6 +6,14 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0011 cycle 2026-12-27: Notes extreme-delta clamp hardening
+
+- `EditorBuffer::move_vertical` and the note-list
+  `move_selection` now clamp in i64, so an extreme
+  `i32` delta from any caller lands on the first/last
+  line instead of overflowing. Regression test covers
+  `i32::MAX`/`i32::MIN` from a middle line.
+
 ### Chief 0011 cycle 2026-12-27: Mail extreme-date/range overflow hardening
 
 - Duplicate detection's near-duplicate date-span check

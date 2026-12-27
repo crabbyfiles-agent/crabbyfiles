@@ -212,8 +212,9 @@ impl EditorBuffer {
     pub fn move_vertical(&mut self, delta: i32) {
         let col = self.cursor_column();
         let lines: Vec<&str> = self.text.split('\n').collect();
-        let cur = self.cursor_line() as i32;
-        let target = (cur + delta).clamp(0, lines.len() as i32 - 1) as usize;
+        // i64 so an extreme delta clamps instead of overflowing.
+        let cur = self.cursor_line() as i64;
+        let target = (cur + i64::from(delta)).clamp(0, lines.len() as i64 - 1) as usize;
         if target == cur as usize {
             return;
         }
@@ -359,6 +360,16 @@ mod tests {
         assert!(b.delete_word_back());
         assert_eq!(b.text(), "");
         assert!(!b.delete_word_back());
+    }
+
+    #[test]
+    fn move_vertical_extreme_delta_clamps() {
+        let mut b = EditorBuffer::new("one\ntwo\nthree");
+        b.set_cursor(5); // line 1: 1 + i32::MAX overflows i32
+        b.move_vertical(i32::MAX);
+        assert_eq!(b.cursor_line(), 2);
+        b.move_vertical(i32::MIN);
+        assert_eq!(b.cursor_line(), 0);
     }
 
     #[test]
