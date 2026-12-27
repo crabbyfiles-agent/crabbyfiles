@@ -60,8 +60,8 @@ use std::time::Duration;
 use crabby_core::watch::{native_backend, WatchBackend, WatchEvent, WatchKind, Watcher};
 
 use crate::index_maintenance::{
-    exclusion_for, plan_index_maintenance, MaintenanceConditions, MaintenancePlan,
-    MaintenancePolicy, RootAction, RootKind, RootState,
+    plan_index_maintenance, MaintenanceConditions, MaintenancePlan, MaintenancePolicy,
+    PreparedExclusionLabel, PreparedExclusions, RootAction, RootKind, RootState,
 };
 
 pub const MANIFEST_VERSION: u32 = 1;
@@ -395,13 +395,18 @@ impl ScanReport {
 /// ([`MAX_PENDING_SCAN_DIRS`]); hitting the cap marks
 /// the scan truncated, so absence claims stay honest.
 pub fn scan_root(root: &Path, exclusion_patterns: &[String]) -> ScanReport {
-    scan_root_with_pending_cap("", root, exclusion_patterns, MAX_PENDING_SCAN_DIRS)
+    scan_root_with_pending_cap(
+        "",
+        root,
+        &PreparedExclusions::new(exclusion_patterns),
+        MAX_PENDING_SCAN_DIRS,
+    )
 }
 
 fn scan_root_with_pending_cap(
     label: &str,
     root: &Path,
-    exclusion_patterns: &[String],
+    exclusions: &PreparedExclusions,
     pending_cap: usize,
 ) -> ScanReport {
     use crate::store_paths::{fs_identity, VerifiedDir};
@@ -412,11 +417,11 @@ fn scan_root_with_pending_cap(
     // carry the excluded components, so without this check
     // the whole tree would enter the manifest. Privacy
     // patterns match any path component, root included.
-    if root_is_excluded(label, root, exclusion_patterns) {
+    if root_is_excluded_prepared(label, root, exclusions) {
         report.excluded_skipped = 1;
         return report;
     }
-    let prefixes = root_context_prefixes(label, root, exclusion_patterns);
+    let prefixes = root_context_prefixes(label, root, exclusions);
     let root_dir = match VerifiedDir::open_root(root) {
         Ok(d) => d,
         Err(_) => {
@@ -483,12 +488,12 @@ fn scan_root_with_pending_cap(
             // represented in the manifest; lossy spelling
             // would index a path that does not exist and
             // could collide with a sibling. Skip honestly.
-            let Some(name) = name_os.to_str().map(str::to_string) else {
+            let Some(name) = name_os.to_str() else {
                 report.record_error(&rel);
                 continue;
             };
             let child_rel = if rel.is_empty() {
-                name.clone()
+                name.to_string()
             } else {
                 format!("{rel}/{name}")
             };
@@ -504,7 +509,7 @@ fn scan_root_with_pending_cap(
                 report.symlinks_skipped += 1;
                 continue;
             }
-            if excluded_in_context(exclusion_patterns, &prefixes, &child_rel) {
+            if excluded_in_context(exclusions, &prefixes, &child_rel) {
                 report.excluded_skipped += 1;
                 continue;
             }
@@ -583,7 +588,12 @@ pub fn diff_manifest(
     scan: &ScanReport,
     exclusion_patterns: &[String],
 ) -> ManifestDiff {
-    diff_manifest_in_context(manifest, scan, exclusion_patterns, &[])
+    diff_manifest_in_context(
+        manifest,
+        scan,
+        &PreparedExclusions::new(exclusion_patterns),
+        &[],
+    )
 }
 
 /// Diff with root-context prefixes, so an entry indexed
@@ -594,8 +604,8 @@ pub fn diff_manifest(
 fn diff_manifest_in_context(
     manifest: &Manifest,
     scan: &ScanReport,
-    exclusion_patterns: &[String],
-    prefixes: &[String],
+    exclusions: &PreparedExclusions,
+    prefixes: &[PreparedExclusionLabel],
 ) -> ManifestDiff {
     let mut diff = ManifestDiff::default();
     let scanned: BTreeMap<&str, &ManifestEntry> = scan
@@ -635,7 +645,7 @@ fn diff_manifest_in_context(
         }
     };
     for rel in manifest.entries.keys() {
-        if excluded_in_context(exclusion_patterns, prefixes, rel) {
+        if excluded_in_context(exclusions, prefixes, rel) {
             diff.now_excluded.push(rel.clone());
         } else if !scanned.contains_key(rel.as_str()) && !absence_unproven(rel) {
             // A truncated or errored scan cannot prove
@@ -665,11 +675,12 @@ fn diff_manifest_in_context(
 /// hole without un-anchoring the pattern grammar itself.
 /// Empty when no pattern is multi-component: single-
 /// component patterns already match any component.
-fn root_context_prefixes(label: &str, root: &Path, exclusion_patterns: &[String]) -> Vec<String> {
-    let multi = exclusion_patterns
-        .iter()
-        .any(|p| p.trim().trim_matches(['/', '\\']).contains(['/', '\\']));
-    if !multi {
+fn root_context_prefixes(
+    label: &str,
+    root: &Path,
+    exclusions: &PreparedExclusions,
+) -> Vec<PreparedExclusionLabel> {
+    if !exclusions.has_multi_component() {
         return Vec::new();
     }
     let mut prefixes: Vec<String> = Vec::new();
@@ -693,18 +704,33 @@ fn root_context_prefixes(label: &str, root: &Path, exclusion_patterns: &[String]
     if let Ok(canonical) = std::fs::canonicalize(root) {
         add_suffixes(&canonical.to_string_lossy());
     }
+    // Fold each suffix once here; per-entry checks reuse
+    // them instead of reformatting and refolding
+    // `prefix/rel` for every entry.
     prefixes
+        .iter()
+        .map(|suffix| PreparedExclusionLabel::new(suffix))
+        .collect()
 }
 
 /// Exclusion test for a root-relative path, including
 /// root-context completions (see `root_context_prefixes`).
-fn excluded_in_context(exclusion_patterns: &[String], prefixes: &[String], rel: &str) -> bool {
-    if exclusion_for(exclusion_patterns, rel).is_some() {
-        return true;
+fn excluded_in_context(
+    exclusions: &PreparedExclusions,
+    prefixes: &[PreparedExclusionLabel],
+    rel: &str,
+) -> bool {
+    if exclusions.is_empty() {
+        return false;
     }
-    prefixes
-        .iter()
-        .any(|prefix| exclusion_for(exclusion_patterns, &format!("{prefix}/{rel}")).is_some())
+    // The entry label folds once, however many patterns
+    // and root-context prefixes it is checked against;
+    // the patterns were folded once by the caller.
+    let rel = PreparedExclusionLabel::new(rel);
+    exclusions.matches_label(&rel)
+        || prefixes
+            .iter()
+            .any(|prefix| exclusions.matches_prefixed(prefix, &rel))
 }
 
 /// True when the root itself is covered by an exclusion
@@ -724,33 +750,23 @@ fn excluded_in_context(exclusion_patterns: &[String], prefixes: &[String], rel: 
 /// a root symlink retargeted into an excluded tree after
 /// indexing is purged/hidden on the next run/query
 /// instead of staying searchable.
-fn root_is_excluded(label: &str, root: &Path, exclusion_patterns: &[String]) -> bool {
-    if exclusion_patterns.is_empty() {
+fn root_is_excluded_prepared(label: &str, root: &Path, exclusions: &PreparedExclusions) -> bool {
+    if exclusions.is_empty() {
         return false;
     }
-    if exclusion_for(exclusion_patterns, label).is_some()
-        || exclusion_for(
-            exclusion_patterns,
-            &root.to_string_lossy().replace('\\', "/"),
-        )
-        .is_some()
-    {
+    if exclusions.matches(label) || exclusions.matches(&root.to_string_lossy().replace('\\', "/")) {
         return true;
     }
     // Multi-component pattern matching the root itself or
     // an ancestor suffix of it.
-    if root_context_prefixes(label, root, exclusion_patterns)
+    if root_context_prefixes(label, root, exclusions)
         .iter()
-        .any(|suffix| exclusion_for(exclusion_patterns, suffix).is_some())
+        .any(|suffix| exclusions.matches_label(suffix))
     {
         return true;
     }
     match std::fs::canonicalize(root) {
-        Ok(canonical) => exclusion_for(
-            exclusion_patterns,
-            &canonical.to_string_lossy().replace('\\', "/"),
-        )
-        .is_some(),
+        Ok(canonical) => exclusions.matches(&canonical.to_string_lossy().replace('\\', "/")),
         // Unresolvable. A plain missing root (unmounted
         // drive, deleted folder) keeps its literal verdict
         // so the offline index stays queryable. But when
@@ -781,7 +797,14 @@ pub fn root_state_from_disk(
     manifest: &Manifest,
     exclusion_patterns: &[String],
 ) -> (RootState, ScanReport, ManifestDiff) {
-    root_state_from_disk_inner(label, kind, root, manifest, exclusion_patterns, None)
+    root_state_from_disk_inner(
+        label,
+        kind,
+        root,
+        manifest,
+        &PreparedExclusions::new(exclusion_patterns),
+        None,
+    )
 }
 
 fn root_state_from_disk_inner(
@@ -789,11 +812,11 @@ fn root_state_from_disk_inner(
     kind: RootKind,
     root: &Path,
     manifest: &Manifest,
-    exclusion_patterns: &[String],
+    exclusions: &PreparedExclusions,
     manifest_path: Option<&Path>,
 ) -> (RootState, ScanReport, ManifestDiff) {
     let available = root.is_dir();
-    if root_is_excluded(label, root, exclusion_patterns) {
+    if root_is_excluded_prepared(label, root, exclusions) {
         // Do not even scan an excluded root, and every
         // indexed entry under it is now-excluded: the
         // planner's purge must empty the manifest, not
@@ -825,7 +848,7 @@ fn root_state_from_disk_inner(
         // Label-aware scan: an entry excluded only via the
         // root label must never enter the scan (and thus a
         // rebuild manifest) in the first place.
-        scan_root_with_pending_cap(label, root, exclusion_patterns, MAX_PENDING_SCAN_DIRS)
+        scan_root_with_pending_cap(label, root, exclusions, MAX_PENDING_SCAN_DIRS)
     } else {
         ScanReport::default()
     };
@@ -854,8 +877,8 @@ fn root_state_from_disk_inner(
             });
         }
     }
-    let prefixes = root_context_prefixes(label, root, exclusion_patterns);
-    let diff = diff_manifest_in_context(manifest, &scan, exclusion_patterns, &prefixes);
+    let prefixes = root_context_prefixes(label, root, exclusions);
+    let diff = diff_manifest_in_context(manifest, &scan, exclusions, &prefixes);
     let state = RootState {
         label: label.to_string(),
         kind,
@@ -1043,6 +1066,8 @@ pub fn run_maintenance(
     // planner sees real stats; scanning roots it will
     // ignore is pure waste. Ignored roots get a cheap
     // state so planner warnings/counts stay honest.
+    // Patterns fold once for every root's scan + diff.
+    let exclusions = PreparedExclusions::new(&policy.exclusion_patterns);
     let mut measured = Vec::with_capacity(roots.len());
     let mut seen_labels: std::collections::BTreeSet<String> = Default::default();
     for (i, r) in roots.iter().enumerate() {
@@ -1059,7 +1084,7 @@ pub fn run_maintenance(
                 r.kind,
                 &r.root,
                 &r.manifest,
-                &policy.exclusion_patterns,
+                &exclusions,
                 Some(&r.manifest_path),
             ));
         } else {
@@ -1381,13 +1406,16 @@ pub fn query_manifests(
     let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<Ranked>> =
         std::collections::BinaryHeap::with_capacity(limit + 1);
     let mut seq: u64 = 0;
+    // Exclusion patterns fold once for the whole query,
+    // not once per entry (and per root-context prefix).
+    let exclusions = PreparedExclusions::new(exclusion_patterns);
     for root in roots {
-        if root_is_excluded(&root.label, &root.root, exclusion_patterns) {
+        if root_is_excluded_prepared(&root.label, &root.root, &exclusions) {
             continue;
         }
-        let prefixes = root_context_prefixes(&root.label, &root.root, exclusion_patterns);
+        let prefixes = root_context_prefixes(&root.label, &root.root, &exclusions);
         for e in root.manifest.entries.values() {
-            if excluded_in_context(exclusion_patterns, &prefixes, &e.rel_path) {
+            if excluded_in_context(&exclusions, &prefixes, &e.rel_path) {
                 continue;
             }
             let path_l = e.rel_path.to_lowercase();
@@ -1490,13 +1518,13 @@ pub const MIN_REARM_SECS: i64 = 60;
 /// scheduled stale run's size+mtime diff, not the watcher,
 /// and the label says so.
 pub fn root_signature(root: &Path) -> Vec<(String, i64)> {
-    root_signature_excluding("", root, &[])
+    root_signature_excluding("", root, &PreparedExclusions::default())
 }
 
 fn root_signature_excluding(
     label: &str,
     root: &Path,
-    exclusion_patterns: &[String],
+    exclusions: &PreparedExclusions,
 ) -> Vec<(String, i64)> {
     use crate::store_paths::{fs_identity, VerifiedDir};
     fn mtime_of(meta: &std::fs::Metadata) -> i64 {
@@ -1516,7 +1544,7 @@ fn root_signature_excluding(
             return vec![(String::new(), mtime)];
         }
     };
-    let prefixes = root_context_prefixes(label, root, exclusion_patterns);
+    let prefixes = root_context_prefixes(label, root, exclusions);
     let mut out: Vec<(String, i64)> = Vec::new();
     // Pending stack is capped like the scan's: signature
     // polling runs on a timer and must not allocate for a
@@ -1581,7 +1609,7 @@ fn root_signature_excluding(
             // Excluded subtrees are not even polled: their
             // names/mtimes stay out of the signature and
             // writes there do not dirty the host.
-            if excluded_in_context(exclusion_patterns, &prefixes, &child_rel) {
+            if excluded_in_context(exclusions, &prefixes, &child_rel) {
                 continue;
             }
             stack.push((
@@ -1620,26 +1648,31 @@ pub fn collect_watch_dirs(
     exclusion_patterns: &[String],
     budget: usize,
 ) -> (Vec<PathBuf>, bool) {
-    collect_watch_dirs_labeled("", root, exclusion_patterns, budget)
+    collect_watch_dirs_labeled(
+        "",
+        root,
+        &PreparedExclusions::new(exclusion_patterns),
+        budget,
+    )
 }
 
 fn collect_watch_dirs_labeled(
     label: &str,
     root: &Path,
-    exclusion_patterns: &[String],
+    exclusions: &PreparedExclusions,
     budget: usize,
 ) -> (Vec<PathBuf>, bool) {
     use crate::store_paths::{fs_identity, VerifiedDir};
     // An excluded root — including a symlink alias into an
     // excluded tree, or a root that *is* a multi-component
     // pattern's directory — is not even watched.
-    if root_is_excluded(label, root, exclusion_patterns) {
+    if root_is_excluded_prepared(label, root, exclusions) {
         return (Vec::new(), false);
     }
     if budget == 0 {
         return (Vec::new(), root.is_dir());
     }
-    let prefixes = root_context_prefixes(label, root, exclusion_patterns);
+    let prefixes = root_context_prefixes(label, root, exclusions);
     let root_dir = match VerifiedDir::open_root(root) {
         Ok(d) => d,
         Err(_) => return (Vec::new(), false),
@@ -1710,7 +1743,7 @@ fn collect_watch_dirs_labeled(
             } else {
                 format!("{rel}/{name}")
             };
-            if excluded_in_context(exclusion_patterns, &prefixes, &child_rel) {
+            if excluded_in_context(exclusions, &prefixes, &child_rel) {
                 continue;
             }
             if depth >= WATCH_DEPTH {
@@ -1930,16 +1963,13 @@ impl IndexHost {
     /// pruned) and arm one inotify watch per directory.
     fn arm_per_directory(&mut self, backend: WatchBackend) {
         let label = backend.label();
+        let exclusions = PreparedExclusions::new(&self.policy.exclusion_patterns);
         let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
         let mut partial = false;
         for root in &self.roots {
             let budget = MAX_WATCH_DIRS.saturating_sub(dirs.len());
-            let (found, truncated) = collect_watch_dirs_labeled(
-                &root.label,
-                &root.root,
-                &self.policy.exclusion_patterns,
-                budget,
-            );
+            let (found, truncated) =
+                collect_watch_dirs_labeled(&root.label, &root.root, &exclusions, budget);
             // Truncation (budget, depth, enumeration cap,
             // swapped/unreadable dirs) is partial native
             // coverage, labelled as such with the stale
@@ -1993,12 +2023,12 @@ impl IndexHost {
         // recursive kernel watch either: a subtree watch on
         // an alias into `.ssh` would observe the whole
         // excluded tree and only filter afterwards.
+        let exclusions = PreparedExclusions::new(&self.policy.exclusion_patterns);
         let roots: Vec<PathBuf> = self
             .roots
             .iter()
             .filter(|r| {
-                r.root.is_dir()
-                    && !root_is_excluded(&r.label, &r.root, &self.policy.exclusion_patterns)
+                r.root.is_dir() && !root_is_excluded_prepared(&r.label, &r.root, &exclusions)
             })
             .map(|r| r.root.clone())
             .collect();
@@ -2044,7 +2074,7 @@ impl IndexHost {
     /// state dir sits inside a root) and excluded paths
     /// never dirty the index; opens and unknown kinds are
     /// noise.
-    fn event_is_relevant(&self, ev: &WatchEvent) -> bool {
+    fn event_is_relevant(&self, ev: &WatchEvent, exclusions: &PreparedExclusions) -> bool {
         match ev.kind {
             WatchKind::Opened | WatchKind::Other => return false,
             _ => {}
@@ -2069,15 +2099,12 @@ impl IndexHost {
                 // path carries no excluded component, so the
                 // entry-level check alone would let excluded
                 // writes dirty the index.
-                if root_is_excluded(&root.label, &root.root, &self.policy.exclusion_patterns) {
+                if root_is_excluded_prepared(&root.label, &root.root, exclusions) {
                     return false;
                 }
                 let rel = rel.to_string_lossy().replace('\\', "/");
-                let prefixes =
-                    root_context_prefixes(&root.label, &root.root, &self.policy.exclusion_patterns);
-                if !rel.is_empty()
-                    && excluded_in_context(&self.policy.exclusion_patterns, &prefixes, &rel)
-                {
+                let prefixes = root_context_prefixes(&root.label, &root.root, exclusions);
+                if !rel.is_empty() && excluded_in_context(exclusions, &prefixes, &rel) {
                     return false;
                 }
             }
@@ -2119,10 +2146,13 @@ impl IndexHost {
             self.refresh_signatures();
             return true;
         }
+        // Patterns fold once for the whole event batch,
+        // not once per event/root/entry check.
+        let exclusions = PreparedExclusions::new(&self.policy.exclusion_patterns);
         let mut changed = false;
         let mut new_dirs: Vec<PathBuf> = Vec::new();
         for ev in &events {
-            if !self.event_is_relevant(ev) {
+            if !self.event_is_relevant(ev, &exclusions) {
                 continue;
             }
             changed = true;
@@ -2151,8 +2181,7 @@ impl IndexHost {
         }
         for dir in new_dirs {
             let budget = MAX_WATCH_DIRS.saturating_sub(self.watched.len());
-            let (found, truncated) =
-                collect_watch_dirs(&dir, &self.policy.exclusion_patterns, budget);
+            let (found, truncated) = collect_watch_dirs_labeled("", &dir, &exclusions, budget);
             if truncated {
                 // Partial coverage from here on: keep the
                 // watches that arm, label the gap, and let
@@ -2230,13 +2259,14 @@ impl IndexHost {
         roots: &[ManagedRoot],
         exclusion_patterns: &[String],
     ) -> Vec<Vec<(String, i64)>> {
+        let exclusions = PreparedExclusions::new(exclusion_patterns);
         roots
             .iter()
             .map(|r| {
-                if root_is_excluded(&r.label, &r.root, exclusion_patterns) {
+                if root_is_excluded_prepared(&r.label, &r.root, &exclusions) {
                     Vec::new()
                 } else {
-                    root_signature_excluding(&r.label, &r.root, exclusion_patterns)
+                    root_signature_excluding(&r.label, &r.root, &exclusions)
                 }
             })
             .collect()
@@ -3243,11 +3273,15 @@ mod search2_tests {
         // plain missing root keeps the literal verdict.
         let dangling = dir.join("dangling");
         std::os::unix::fs::symlink(dir.join(".ssh-gone"), &dangling).unwrap();
-        assert!(root_is_excluded("docs", &dangling, &[".ssh".into()]));
-        assert!(!root_is_excluded(
+        assert!(root_is_excluded_prepared(
+            "docs",
+            &dangling,
+            &PreparedExclusions::new(&[".ssh".into()])
+        ));
+        assert!(!root_is_excluded_prepared(
             "docs",
             &dir.join("missing"),
-            &[".ssh".into()]
+            &PreparedExclusions::new(&[".ssh".into()])
         ));
         // A symlink root into a non-excluded tree still
         // indexes normally.
@@ -3497,7 +3531,7 @@ mod hardening_tests {
         for i in 0..12 {
             write(&dir, &format!("d{i}/f.txt"), "x");
         }
-        let scan = scan_root_with_pending_cap("", &dir, &[], 2);
+        let scan = scan_root_with_pending_cap("", &dir, &PreparedExclusions::default(), 2);
         assert!(scan.truncated, "pending cap must mark truncated");
         assert!(scan.entries.len() < 12, "{scan:?}");
         assert!(!scan.is_complete());
