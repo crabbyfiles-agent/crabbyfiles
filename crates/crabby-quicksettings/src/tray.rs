@@ -362,19 +362,7 @@ pub const MAX_TRAY_ITEMS: usize = 256;
 
 pub(crate) fn is_format_spoof(c: char) -> bool {
     // Canonical extended format set (parity with other Crabby parsers).
-    c.is_control()
-        || (c as u32 & 0xffff) >= 0xfffe
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
-            | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
-            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-            | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
-            | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
-        )
+    c.is_control() || foundation::text::is_format_char(c)
 }
 
 /// Strict D-Bus bus-name shape for a tray identity: a unique
