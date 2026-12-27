@@ -6,6 +6,35 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1341 cycle 2026-12-27: Mail search index -- suggest range scan, removal run drain, negated clauses as exclusions
+
+- All in `crates/crabby-mail/src/search_index.rs`, semantics
+  preserved exactly (scores bit-identical, same ordering):
+- `suggest` no longer scans the whole vocabulary per
+  keystroke or builds a doc-id hash set per matching term:
+  postings are key-ordered (`BTreeMap`), so prefix matches
+  are one contiguous range, and a term's distinct-doc count
+  is its number of contiguous same-doc posting runs.
+- `remove_message` drains the doc's one contiguous posting
+  run per term instead of `retain`-scanning (and
+  string-comparing) the entire posting list of every
+  contributed term, tail included.
+- Negated clauses no longer materialize a candidate map of
+  the whole complement (every indexed doc cloned, each with
+  an empty field set) to intersect with the positives:
+  positives intersect first (smaller side iterated) and
+  negated clauses contribute a borrowed exclusion id set.
+  Only-negated groups still yield the zero-score complement,
+  built in one pass. Term-clause scoring also accumulates
+  under borrowed ids, cloning each doc id once instead of
+  once per posting.
+- Pinning tests: suggest range boundaries and distinct-doc
+  counting across fields/replacements/removals, removal of
+  first/middle/last runs with survivors' hits unchanged,
+  negated term/field/filter/phrase equivalence in either
+  clause position plus only-negated and OR-group cases,
+  and exact capped sets over a 20,000-doc corpus.
+
 ### Chief 1241 cycle 2026-12-27: Explorer grouping/filter residuals -- parse dedup, O(log groups) hit-testing, sigma candidates stop allocating
 
 - Residuals from the 1211 filter/grouping pass, all in
