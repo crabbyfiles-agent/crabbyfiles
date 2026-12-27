@@ -860,6 +860,23 @@ impl FullResolutionPlan {
 /// need `policy.opt_in`. `policy.max_download_bytes` drops
 /// optional then recommended inclusions (largest first);
 /// required downloads over budget block. Plan only.
+///
+/// Droppable attribution is textual, deliberately: when a
+/// round produces blockers, at most one recommended/
+/// optional inclusion is dropped per round and the round
+/// re-runs without it. Which inclusion is blamed is
+/// decided by substring matching over the blocker text
+/// (the three sites are commented where they sit), not by
+/// structured provenance -- blockers are free-form strings
+/// from several producers. Substring means substring: an
+/// id matches inside a longer id (`li` inside `libx`) and
+/// inside range/version/reason text, with no token or
+/// word-boundary check. Tightening that would change
+/// which soft inclusions drop versus which plans block,
+/// so the semantics are pinned by tests instead of
+/// "fixed" silently. A blocker consumed as a drop reason
+/// is not also reported that round; if its cause survives
+/// the drop, it surfaces as a blocker in a later round.
 pub fn resolve_install_full(
     requested: &[String],
     relations: &[AppRelations],
@@ -1125,8 +1142,17 @@ pub fn resolve_install_full(
         // order: the per-blocker parent search below
         // otherwise retested kind/kind/requested for
         // every live edge per blocker. The substring
-        // test itself is the semantics (a blocker naming
-        // the dependency anywhere), so it stays.
+        // test itself is the semantics, so it stays:
+        // for each optional-planner blocker (in planner
+        // order), the first edge here whose dependency
+        // id occurs anywhere in the blocker text -- as
+        // a bare substring, inside a longer id or inside
+        // range/version/reason text, no token boundary
+        // -- blames its parent. Only the first blamed
+        // parent per round drops (a range-verdict or
+        // conflict blame earlier in the round wins);
+        // once one is set, later blockers are reported
+        // as blockers even if they would also match.
         let droppable_edges: Vec<&RangedRelation> = live_ranged
             .iter()
             .copied()
@@ -1145,6 +1171,15 @@ pub fn resolve_install_full(
             // visited in; the soft app never blocks the
             // required set it merely accompanied.
             if droppable_parent.is_none() && blocker.contains(" conflicts with ") {
+                // Unlike the substring sites around it, this
+                // attribution is anchored: the soft app's id
+                // must be exactly the text before
+                // " conflicts with " or exactly the text
+                // after it, so a soft id that is merely a
+                // substring of a conflicting party's id does
+                // not match here (it still can at the
+                // substring sites). First matching soft
+                // inclusion in planner order wins.
                 // Allocation-free spelling of the old
                 // `starts_with(format!("{app} conflicts
                 // with "))` / `ends_with(format!("
@@ -1182,6 +1217,14 @@ pub fn resolve_install_full(
         // Batch-resolver blockers attributable to a droppable
         // inclusion (its plain dependency missing/conflicting,
         // its own offered build revoked, ...) drop it too.
+        // Same substring semantics, wider name set: soft
+        // inclusions are tried in planner order, and for
+        // each, batch blockers in resolver order; the first
+        // blocker containing -- anywhere, no token boundary
+        // -- the app's own id, any of its plain dependency
+        // ids, or any id it declares a conflict with blames
+        // that app. Only reached when no range-verdict,
+        // conflict, or optional-planner blame fired.
         if droppable_parent.is_none() && !plan.blockers.is_empty() {
             'outer: for app in &optional.included {
                 if app.kind == RelationKind::Required || requested_set.contains(app.app_id.as_str())
@@ -3619,5 +3662,137 @@ mod tests {
         assert!(full.can_proceed(), "{:?}", full.plan.blockers);
         assert_eq!(full.plan.ordered.len(), 1 + 64 + 64 * 8);
         assert_eq!(full.plan.ordered.last().unwrap().app_id, "root");
+    }
+}
+
+#[cfg(test)]
+mod chief1341_tests {
+    use super::*;
+
+    fn v(s: &str) -> Version {
+        Version::parse(s).unwrap()
+    }
+    fn entry(id: &str, version: &str, size: u64) -> ManifestEntry {
+        ManifestEntry {
+            app_id: id.into(),
+            version: v(version),
+            size_bytes: size,
+            sha256_hex: "a".repeat(64),
+            url: format!("https://example.invalid/{id}"),
+            release_notes: String::new(),
+            deltas: Vec::new(),
+            security_floor: None,
+            revoked: Vec::new(),
+            depends_on: Vec::new(),
+            conflicts_with: Vec::new(),
+            range_relations: Vec::new(),
+        }
+    }
+    fn ranged(app: &str, dep: &str, kind: RelationKind, range: &str) -> RangedRelation {
+        RangedRelation {
+            app_id: app.into(),
+            dependency: dep.into(),
+            kind,
+            range: range.into(),
+        }
+    }
+
+    #[test]
+    fn chief1341_droppable_blame_is_substring_not_token() {
+        // Pins the documented semantics: optional-planner
+        // blame matches a droppable parent's required
+        // dependency id as a bare substring of the blocker
+        // text. Here soft's dependency "li" is fine; the
+        // blocker is about the required app's "libx", but
+        // "li" occurs inside "libx", so soft is dropped
+        // first. The cause survives the drop, so the next
+        // round reports the libx blocker for real.
+        let offered = vec![
+            entry("app", "1.0.0", 10),
+            entry("soft", "1.0.0", 10),
+            entry("li", "1.0.0", 10),
+            entry("libx", "1.0.0", 10),
+        ];
+        let rels = vec![
+            ranged("app", "soft", RelationKind::Recommended, "*"),
+            ranged("app", "libx", RelationKind::Required, "^9.0.0"),
+            ranged("soft", "li", RelationKind::Required, "*"),
+        ];
+        let full = resolve_install_full(
+            &["app".into()],
+            &[],
+            &rels,
+            &offered,
+            &[],
+            &OptionalPolicy::new(),
+        );
+        assert!(!full.can_proceed(), "{:?}", full.plan.blockers);
+        assert!(
+            full.plan.blockers.iter().any(|b| b.contains("libx")),
+            "{:?}",
+            full.plan.blockers
+        );
+        let dropped = full
+            .skipped
+            .iter()
+            .find(|s| s.app_id == "soft")
+            .unwrap_or_else(|| panic!("soft must be dropped first: {:?}", full.skipped));
+        assert!(
+            dropped
+                .reason
+                .contains("dropped: its own requirement cannot be met")
+                && dropped.reason.contains("libx"),
+            "{}",
+            dropped.reason
+        );
+        assert!(!full.plan.ordered.iter().any(|a| a.app_id == "soft"));
+    }
+
+    #[test]
+    fn chief1341_batch_blame_is_substring_of_soft_id() {
+        // Same pinning for the batch-resolver site: the
+        // soft inclusion "sof" is blamed for a batch
+        // blocker naming the required app's missing plain
+        // dependency "softly", purely because "sof" is a
+        // substring of it. The blocker then surfaces in
+        // the following round once sof is gone.
+        let offered = vec![entry("app", "1.0.0", 10), entry("sof", "1.0.0", 10)];
+        let relations = vec![AppRelations {
+            app_id: "app".into(),
+            depends_on: vec![Dependency {
+                app_id: "softly".into(),
+                min_version: None,
+            }],
+            conflicts_with: Vec::new(),
+        }];
+        let rels = vec![ranged("app", "sof", RelationKind::Recommended, "*")];
+        let full = resolve_install_full(
+            &["app".into()],
+            &relations,
+            &rels,
+            &offered,
+            &[],
+            &OptionalPolicy::new(),
+        );
+        assert!(!full.can_proceed(), "{:?}", full.plan.blockers);
+        assert!(
+            full.plan.blockers.iter().any(|b| b.contains("softly")),
+            "{:?}",
+            full.plan.blockers
+        );
+        let dropped = full
+            .skipped
+            .iter()
+            .find(|s| s.app_id == "sof")
+            .unwrap_or_else(|| panic!("sof must be dropped first: {:?}", full.skipped));
+        assert!(
+            dropped
+                .reason
+                .contains("dropped: its own requirement cannot be met")
+                && dropped.reason.contains("softly"),
+            "{}",
+            dropped.reason
+        );
+        assert!(!full.plan.ordered.iter().any(|a| a.app_id == "sof"));
     }
 }
