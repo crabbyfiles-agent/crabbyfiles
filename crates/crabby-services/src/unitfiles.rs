@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::bundle::sanitize_text;
+use crate::bundle::{redact_display_capped, sanitize_text};
 use crate::{Backend, Service, ServiceDetail, ServiceState, Startup};
 
 pub(crate) const MAX_UNIT_FILE_BYTES: u64 = 256 * 1024;
@@ -25,7 +25,13 @@ pub struct UnitFile {
     pub user: String,
     pub service_type: String,
     pub restart: String,
+    /// [Install] WantedBy= targets (`.wants` enablement owners).
     pub wanted_by: Vec<String>,
+    /// [Install] RequiredBy= targets (`.requires` enablement
+    /// owners), kept apart from `wanted_by`: a `.wants` link
+    /// under a RequiredBy-only owner (or vice versa) is not
+    /// the enablement the unit declares.
+    pub required_by: Vec<String>,
     pub requires: Vec<String>,
     pub wants: Vec<String>,
     pub after: Vec<String>,
@@ -71,7 +77,7 @@ pub struct UnitFile {
 impl std::fmt::Debug for UnitFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         fn red(v: &str) -> String {
-            sanitize_text(&redact_free_text(v), 256)
+            redact_display_capped(v, 256, false)
         }
         fn red_list(v: &[String]) -> Vec<String> {
             v.iter().take(64).map(|x| red(x)).collect()
@@ -83,11 +89,15 @@ impl std::fmt::Debug for UnitFile {
             .field("id", &red(&self.id))
             .field("path", &red(&self.path))
             .field("description", &red(&self.description))
-            .field("exec_start", &red(&self.exec_start))
+            .field(
+                "exec_start",
+                &redact_display_capped(&self.exec_start, 256, true),
+            )
             .field("user", &red(&self.user))
             .field("service_type", &red(&self.service_type))
             .field("restart", &red(&self.restart))
             .field("wanted_by", &red_list(&self.wanted_by))
+            .field("required_by", &red_list(&self.required_by))
             .field("requires", &red_list(&self.requires))
             .field("wants", &red_list(&self.wants))
             .field("after", &red_list(&self.after))
@@ -158,7 +168,7 @@ impl UnitFile {
                     self.socket_listen
                         .iter()
                         .take(64)
-                        .map(|v| sanitize_text(&redact_free_text(v), 256))
+                        .map(|v| redact_display_capped(v, 256, false))
                         .collect::<Vec<_>>()
                         .join(", ")
                 },
@@ -169,13 +179,13 @@ impl UnitFile {
                     .timer_on_calendar
                     .iter()
                     .take(64)
-                    .map(|c| sanitize_text(&redact_free_text(&format!("OnCalendar={c}")), 256))
+                    .map(|c| redact_display_capped(&format!("OnCalendar={c}"), 256, false))
                     .collect();
                 when.extend(
                     self.timer_monotonic
                         .iter()
                         .take(64)
-                        .map(|(k, v)| sanitize_text(&redact_free_text(&format!("{k}={v}")), 256)),
+                        .map(|(k, v)| redact_display_capped(&format!("{k}={v}"), 256, false)),
                 );
                 format!(
                     "{} -> {}{}",
@@ -200,7 +210,7 @@ impl UnitFile {
                     self.path_triggers
                         .iter()
                         .take(64)
-                        .map(|(k, v)| sanitize_text(&redact_free_text(&format!("{k}={v}")), 256))
+                        .map(|(k, v)| redact_display_capped(&format!("{k}={v}"), 256, false))
                         .collect::<Vec<_>>()
                         .join(", ")
                 },
@@ -211,7 +221,7 @@ impl UnitFile {
         if summary.is_empty() {
             summary
         } else {
-            sanitize_text(&redact_free_text(&summary), 512)
+            redact_display_capped(&summary, 512, false)
         }
     }
     pub fn startup(&self) -> Startup {
@@ -220,9 +230,12 @@ impl UnitFile {
         } else if self.enabled_link {
             Startup::Enabled
         } else if self.has_install
-            && (!self.wanted_by.is_empty() || !self.also.is_empty() || !self.aliases.is_empty())
+            && (!self.wanted_by.is_empty()
+                || !self.required_by.is_empty()
+                || !self.also.is_empty()
+                || !self.aliases.is_empty())
         {
-            // An [Install] section with no WantedBy/Also/Alias
+            // An [Install] section with no WantedBy/RequiredBy/Also/Alias
             // (or one reset to empty) cannot be enabled: static,
             // not disabled.
             Startup::Disabled
@@ -240,7 +253,7 @@ impl UnitFile {
             ""
         };
         let mut s = Service::new(id, Backend::Systemd);
-        s.description = sanitize_text(&redact_exec(&self.description), 300);
+        s.description = redact_display_capped(&self.description, 300, true);
         s.state = if self.masked {
             ServiceState::Stopped
         } else {
@@ -280,14 +293,14 @@ impl UnitFile {
             } else {
                 String::new()
             },
-            description: sanitize_text(&redact_exec(&self.description), 300),
+            description: redact_display_capped(&self.description, 300, true),
             load_state: if self.masked { "masked" } else { "unit-file" }.into(),
             active_state: "unknown".into(),
             sub_state: "offline".into(),
             unit_file_state: self.startup().label().to_ascii_lowercase(),
-            exec_start: redact_exec(&self.exec_start),
+            exec_start: redact_display_capped(&self.exec_start, 512, true),
             fragment_path: if path_ok {
-                sanitize_text(&redact_free_text(&self.path), 1024)
+                redact_display_capped(&self.path, 1024, false)
             } else {
                 String::new()
             },
@@ -337,20 +350,7 @@ fn split_list(v: &str) -> (Vec<String>, bool) {
 /// Redact credential-looking ExecStart arguments before display:
 /// unit files routinely carry `--password=...` / `--token ...`.
 /// Environment= lines are never parsed at all.
-/// Free-text variant: `redact_exec` normalises whitespace and
-/// strips format chars, which would mangle ordinary display
-/// text (CSV formula guards, bidi marks) on every export.
-/// Only when a credential shape is actually detected does the
-/// redacted form replace the original.
-pub(crate) fn redact_free_text(text: &str) -> String {
-    let redacted = redact_exec(text);
-    if redacted.contains("[redacted]") {
-        redacted
-    } else {
-        text.to_string()
-    }
-}
-
+#[cfg(test)]
 pub(crate) fn redact_exec(exec: &str) -> String {
     redact_exec_capped(exec, 512)
 }
@@ -822,9 +822,13 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                     continue;
                 }
             }
-            // Bare user name: not a credential.
-            push_out!(arg.to_string());
-            continue;
+            // No user:pass colon: do NOT pass the argument
+            // through as a presumed bare user name. Fall
+            // through to the span scan below so a credential
+            // shape in this position (`--user password=hunter`,
+            // `-u token=hunter`, `--user Bearer …`) is judged
+            // like any other argument; a plain user name has
+            // no credential span and is kept by that scan.
         }
 
         // `-p` password forms (mysql-style): `-p value`,
@@ -1449,9 +1453,13 @@ fn parse_unit_text_into(u: &mut UnitFile, text: &str, exec: &mut ExecParseState)
             ("Unit", "After") => Some(&mut u.after),
             ("Unit", "Before") => Some(&mut u.before),
             ("Unit", "Conflicts") => Some(&mut u.conflicts),
-            // RequiredBy is enablement like WantedBy (stronger);
-            // ignoring it labelled an enableable unit Static.
-            ("Install", "WantedBy") | ("Install", "RequiredBy") => Some(&mut u.wanted_by),
+            // RequiredBy is enablement like WantedBy (stronger)
+            // but a different link kind (`.requires`): ignoring
+            // it labelled an enableable unit Static, and merging
+            // it into wanted_by let a `.wants` link under a
+            // RequiredBy-only owner count as declared.
+            ("Install", "WantedBy") => Some(&mut u.wanted_by),
+            ("Install", "RequiredBy") => Some(&mut u.required_by),
             ("Install", "Also") => Some(&mut u.also),
             ("Install", "Alias") => Some(&mut u.aliases),
             _ => None,
@@ -1502,7 +1510,7 @@ fn parse_unit_text_into(u: &mut UnitFile, text: &str, exec: &mut ExecParseState)
         match (section.as_str(), key) {
             // Descriptions routinely carry credentials
             // (`Description=token=…`); redact like ExecStart.
-            ("Unit", "Description") => u.description = sanitize_text(&redact_exec(value), 300),
+            ("Unit", "Description") => u.description = redact_display_capped(value, 300, true),
             ("Service", "ExecStart") => {
                 if value.is_empty() {
                     exec.count = 0;
@@ -1553,7 +1561,7 @@ fn parse_unit_text_into(u: &mut UnitFile, text: &str, exec: &mut ExecParseState)
                                 u.exec_argv0.clear();
                                 u.exec_binaries.clear();
                             } else {
-                                u.exec_start = redact_exec(rest);
+                                u.exec_start = redact_display_capped(rest, 512, true);
                                 let bin = bin_raw
                                     .and_then(|b| expand_unit_specifiers(b, &u.id))
                                     .filter(|b| {
@@ -1960,7 +1968,13 @@ pub fn enumerate_unit_files_report_in_kinds(
     // count. Any-owner wants dirs (`random.service.wants/…`)
     // marked units Enabled that no target wants at boot, and a
     // symlinked wants dir was followed wherever it pointed.
-    let mut enabled_links: Vec<(String, PathBuf)> = Vec::new();
+    // The owner and link kind are kept with each link: a link
+    // under an owner the unit never declared in WantedBy (for
+    // `.wants`) / RequiredBy (for `.requires`) is not the
+    // enablement `systemctl enable` would have created, however
+    // well-formed the symlink itself is.
+    // (owner, is_requires, link_name, link_path)
+    let mut enabled_links: Vec<(String, bool, String, PathBuf)> = Vec::new();
     for dir in dirs {
         let mut candidates: Vec<Candidate> = Vec::new();
         // An unreadable search dir is not an absent one: a
@@ -1983,10 +1997,11 @@ pub fn enumerate_unit_files_report_in_kinds(
                 };
                 let name = e.file_name().to_string_lossy().into_owned();
                 let is_symlink = e.file_type().map(|t| t.is_symlink()).unwrap_or(false);
-                if let Some(owner) = name
+                let link_kind = name
                     .strip_suffix(".wants")
-                    .or_else(|| name.strip_suffix(".requires"))
-                {
+                    .map(|owner| (owner, false))
+                    .or_else(|| name.strip_suffix(".requires").map(|owner| (owner, true)));
+                if let Some((owner, is_requires)) = link_kind {
                     let owner_is_target = crate::units::parse_unit_name(owner)
                         .is_ok_and(|n| n.kind == crate::units::UnitKind::Target);
                     if !owner_is_target || is_symlink {
@@ -2020,7 +2035,12 @@ pub fn enumerate_unit_files_report_in_kinds(
                                 truncated = true;
                                 continue;
                             }
-                            enabled_links.push((link_name, link.path()));
+                            enabled_links.push((
+                                owner.to_string(),
+                                is_requires,
+                                link_name,
+                                link.path(),
+                            ));
                         }
                     }
                     continue;
@@ -2068,8 +2088,9 @@ pub fn enumerate_unit_files_report_in_kinds(
     // itself, an alias target in the search path, or the
     // template an instance was enabled from
     // (`foo@bar.service -> ../foo@.service`).
-    let mut enabled: HashMap<String, Vec<(String, String)>> = HashMap::new();
-    for (link_name, link_path) in enabled_links {
+    // link_name -> (owner, is_requires, canonical_name)
+    let mut enabled: HashMap<String, Vec<(String, bool, String)>> = HashMap::new();
+    for (owner, is_requires, link_name, link_path) in enabled_links {
         let Ok(canonical) = std::fs::canonicalize(&link_path) else {
             continue;
         };
@@ -2087,71 +2108,79 @@ pub fn enumerate_unit_files_report_in_kinds(
         let canonical_trusted = canonical
             .parent()
             .is_some_and(|parent| canonical_dirs.iter().any(|d| d == parent));
-        // Identity from the link's own target name (a further
-        // symlink hop to the real file keeps the unit name);
-        // existence/type/location from the canonical checks.
-        let target_name = std::fs::read_link(&link_path)
-            .ok()
-            .and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .unwrap_or_default();
-        let (Ok(link), Ok(target), Ok(canonical_unit)) = (
+        // Identity is the canonical name only. The link's own
+        // target name is an intermediate hop an attacker (or a
+        // stale alias symlink) controls: `wants/alias.service
+        // -> ../app.service` where `app.service` itself links
+        // on to `other.service` does not enable app, and
+        // `wants/alias.service -> ../alias.service` where
+        // alias.service is a different real unit does not
+        // enable the unit that merely declares that alias.
+        let (Ok(link), Ok(canonical_unit)) = (
             crate::units::parse_unit_name(&link_name),
-            crate::units::parse_unit_name(&target_name),
             crate::units::parse_unit_name(&canonical_name),
         ) else {
             continue;
         };
         if canonical_trusted
-            && link.kind == target.kind
             && link.kind == canonical_unit.kind
-            && (target_name == link_name
-                || candidate_names.contains(&target_name)
-                || (target.is_template && target.template == link.template))
+            && (canonical_name == link_name
+                || candidate_names.contains(&canonical_name)
+                || (canonical_unit.is_template
+                    && canonical_unit.template.is_some()
+                    && canonical_unit.template == link.template))
         {
-            // Record where the link actually points, not just
-            // its name: `wants/evil.service -> ../app.service`
-            // must not mark evil Enabled (wrong target), while
-            // a declared-alias link (`wants/app-alias.service
-            // -> ../app.service`) enables app through its
-            // alias list. Assignment below checks identity.
+            // Record owner, kind and where the link ultimately
+            // resolves, not just its name: assignment below
+            // checks all three against the unit's declaration.
             enabled
                 .entry(link_name)
                 .or_default()
-                .push((target_name, canonical_name));
+                .push((owner, is_requires, canonical_name));
         }
     }
-    // A wants link enables a unit only when the link's target
-    // identity is that unit: the link name is the unit (or a
-    // declared alias of it) and the target/canonical name is
-    // the unit itself, the alias symlink name, or the template
-    // an instance was enabled from.
-    let link_enables = |enabled: &HashMap<String, Vec<(String, String)>>,
+    // A wants/requires link enables a unit only when every
+    // part matches the unit's own declaration: the link name
+    // is the unit (or a declared alias of it), the owner is
+    // listed in WantedBy for a `.wants` link / RequiredBy for
+    // a `.requires` link, and the canonical identity is the
+    // unit itself or the template an instance was enabled
+    // from (canonical template == the instance's template).
+    let link_enables = |enabled: &HashMap<String, Vec<(String, bool, String)>>,
                         unit_id: &str,
-                        aliases: &[String]|
+                        aliases: &[String],
+                        wanted_by: &[String],
+                        required_by: &[String]|
      -> bool {
-        let template_of = |name: &str| {
-            crate::units::parse_unit_name(name)
-                .ok()
-                .filter(|n| !n.is_template)
-                .and_then(|n| n.template)
-        };
-        let check = |link_name: &str, is_alias: bool| {
-            enabled.get(link_name).is_some_and(|targets| {
-                targets.iter().any(|(target, canonical)| {
-                    target == unit_id
-                        || canonical == unit_id
-                        || (is_alias && target == link_name)
-                        || (crate::units::parse_unit_name(target).is_ok_and(|t| t.is_template)
-                            && template_of(unit_id).is_some()
-                            && template_of(unit_id)
-                                == crate::units::parse_unit_name(target)
-                                    .ok()
-                                    .and_then(|t| t.template)
-                            && link_name == unit_id)
+        let unit_template = crate::units::parse_unit_name(unit_id)
+            .ok()
+            .filter(|n| !n.is_template)
+            .and_then(|n| n.template);
+        let check = |link_name: &str| {
+            enabled.get(link_name).is_some_and(|links| {
+                links.iter().any(|(owner, is_requires, canonical)| {
+                    let owner_declared = if *is_requires {
+                        required_by.iter().any(|o| o == owner)
+                    } else {
+                        wanted_by.iter().any(|o| o == owner)
+                    };
+                    if !owner_declared {
+                        return false;
+                    }
+                    if canonical == unit_id {
+                        return true;
+                    }
+                    // Instance-from-template: only under the
+                    // instance's own link name, and only the
+                    // instance's own template.
+                    link_name == unit_id
+                        && unit_template.is_some()
+                        && crate::units::parse_unit_name(canonical)
+                            .is_ok_and(|t| t.is_template && t.template == unit_template)
                 })
             })
         };
-        check(unit_id, false) || aliases.iter().any(|a| check(a, true))
+        check(unit_id) || aliases.iter().any(|a| check(a))
     };
     let mut seen: HashMap<String, UnitFile> = HashMap::new();
     // Alias symlinks (`alias.service -> real.service` in the
@@ -2370,7 +2399,7 @@ pub fn enumerate_unit_files_report_in_kinds(
                     ..Default::default()
                 },
             };
-            u.enabled_link = link_enables(&enabled, name, &u.aliases);
+            u.enabled_link = link_enables(&enabled, name, &u.aliases, &u.wanted_by, &u.required_by);
             seen.insert(name.clone(), u);
         }
     }
@@ -2401,7 +2430,14 @@ pub fn enumerate_unit_files_report_in_kinds(
                         if !u.aliases.contains(&alias) {
                             u.aliases.push(alias.clone());
                         }
-                        if link_enables(&enabled, &real, std::slice::from_ref(&alias)) {
+                        let enables = link_enables(
+                            &enabled,
+                            &real,
+                            std::slice::from_ref(&alias),
+                            &u.wanted_by,
+                            &u.required_by,
+                        );
+                        if enables {
                             u.enabled_link = true;
                         }
                     }
@@ -2423,7 +2459,8 @@ pub fn enumerate_unit_files_report_in_kinds(
             UnitRead::Bytes(bytes) => match std::str::from_utf8(&bytes) {
                 Ok(text) => {
                     let mut u = parse_unit_file(&alias, &path.display().to_string(), text);
-                    u.enabled_link = link_enables(&enabled, &alias, &u.aliases);
+                    u.enabled_link =
+                        link_enables(&enabled, &alias, &u.aliases, &u.wanted_by, &u.required_by);
                     seen.insert(alias, u);
                 }
                 Err(_) => {
@@ -2487,6 +2524,11 @@ pub fn enumerate_unit_files_report_in_kinds(
     for id in ambiguous {
         if let Some(u) = seen.get_mut(&id) {
             u.incomplete = true;
+            // Enablement claimed through an ambiguous alias
+            // cannot be attributed to this unit: the same link
+            // name is claimed by another unit (or is a real
+            // unit itself), so Enabled would be a guess.
+            u.enabled_link = false;
         }
     }
     let mut out: Vec<UnitFile> = seen.into_values().collect();
@@ -2582,7 +2624,7 @@ impl std::fmt::Debug for ProcEvidence {
             .field("pid", &self.pid)
             .field(
                 "argv",
-                &redact_exec(
+                &redact_display_capped(
                     &self
                         .argv
                         .iter()
@@ -2590,6 +2632,8 @@ impl std::fmt::Debug for ProcEvidence {
                         .cloned()
                         .collect::<Vec<_>>()
                         .join(" "),
+                    512,
+                    true,
                 ),
             )
             .field(
@@ -2597,7 +2641,7 @@ impl std::fmt::Debug for ProcEvidence {
                 &self
                     .exe
                     .as_deref()
-                    .map(|e| sanitize_text(&redact_free_text(e), 256)),
+                    .map(|e| redact_display_capped(e, 256, false)),
             )
             .field("starttime", &self.starttime)
             .finish()
@@ -4746,7 +4790,8 @@ mod services_depth2_tests {
             "[Unit]\nRequisite=db.service\nBindsTo=cache.service\n[Install]\nRequiredBy=multi-user.target\n",
         );
         assert_eq!(u.requires, ["db.service", "cache.service"]);
-        assert_eq!(u.wanted_by, ["multi-user.target"]);
+        assert_eq!(u.wanted_by, Vec::<String>::new());
+        assert_eq!(u.required_by, ["multi-user.target"]);
         assert_eq!(u.startup(), Startup::Disabled);
         let u = parse_unit_file(
             "x.service",
@@ -4832,6 +4877,238 @@ mod services_depth2_tests {
             find("app@q1.service").map(|u| u.description.as_str()),
             Some("high template")
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod services_residuals_tests {
+    use super::*;
+
+    // Shapes only the display pipeline's supplement recognises:
+    // Digest nonce/opaque, a one-dot (unsigned) JWT, and URL
+    // userinfo with no `@host` tail.
+    const NONCE: &str = "hunter2nonce";
+    const OPAQUE: &str = "hunter2opaque";
+    const JWT_PAYLOAD: &str = "c2VjcmV0cGF5bG9hZA";
+    const USERINFO: &str = "hunter2userinfo";
+
+    fn supplement_text() -> String {
+        format!(
+            "Authorization: Digest username=\"u\", nonce=\"{NONCE}\", opaque=\"{OPAQUE}\" \
+             eyJhbGciOiJIUzI1NiJ9.{JWT_PAYLOAD} https://user:{USERINFO}"
+        )
+    }
+
+    fn assert_no_secrets(out: &str, what: &str) {
+        for secret in [NONCE, OPAQUE, JWT_PAYLOAD, USERINFO, "hunter2"] {
+            assert!(!out.contains(secret), "{what} leaked {secret}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn redact_exec_user_option_next_arg_span_scanned() {
+        // The argument after -u/--user is not a presumed bare
+        // user name: credential shapes there redact.
+        for exec in [
+            "/bin/x --user password=hunter2",
+            "/bin/x -u password=hunter2",
+            "/bin/x --proxy-user token=hunter2",
+            "/bin/x --username secret=hunter2",
+            "/bin/x --user Bearer hunter2",
+            "/bin/x --user password: hunter2",
+        ] {
+            let out = redact_exec(exec);
+            assert!(!out.contains("hunter2"), "{exec:?} -> {out:?}");
+        }
+        // Bare user names and user:pass keep the user part.
+        assert!(redact_exec("/bin/x --user root --verbose").contains("root"));
+        assert!(redact_exec("/bin/x -u root").contains("root"));
+        let out = redact_exec("/bin/x --user root:hunter2");
+        assert!(out.contains("root") && !out.contains("hunter2"), "{out:?}");
+    }
+
+    #[test]
+    fn display_sinks_route_through_pipeline_supplement_and_padding() {
+        let pad = "\u{200b}".repeat(9000);
+        let u = UnitFile {
+            id: "app.socket".into(),
+            path: format!("/srv/https://user:{USERINFO}/app.socket"),
+            description: format!("{pad}password=hunter2 {}", supplement_text()),
+            exec_start: format!("/bin/app --user password=hunter2 {}", supplement_text()),
+            socket_listen: vec![format!("stream:{pad}token=hunter2.sock")],
+            triggered_unit: "app.service".into(),
+            timer_on_calendar: vec![supplement_text()],
+            path_triggers: vec![("PathChanged".into(), supplement_text())],
+            ..Default::default()
+        };
+        assert_no_secrets(&format!("{u:?}"), "UnitFile Debug");
+        assert_no_secrets(&u.activation_summary(), "activation_summary");
+        assert_no_secrets(&u.to_service().description, "to_service description");
+        let detail = u.to_detail();
+        assert_no_secrets(&detail.description, "to_detail description");
+        assert_no_secrets(&detail.exec_start, "to_detail exec_start");
+        assert_no_secrets(&detail.fragment_path, "to_detail fragment_path");
+        assert!(
+            detail.fragment_path.chars().count() <= 1024,
+            "{}",
+            detail.fragment_path
+        );
+        // Timer/path summaries carry the same shapes.
+        let mut timer = u.clone();
+        timer.id = "app.timer".into();
+        assert_no_secrets(&timer.activation_summary(), "timer summary");
+        let mut path = u.clone();
+        path.id = "app.path".into();
+        assert_no_secrets(&path.activation_summary(), "path summary");
+        // ProcEvidence Debug: argv split across elements and a
+        // credential-shaped exe path.
+        let p = ProcEvidence {
+            pid: 42,
+            argv: vec![
+                "/bin/app".into(),
+                "--user".into(),
+                "password=hunter2".into(),
+            ],
+            exe: Some(format!("/bin/token=hunter2")),
+            starttime: Some(1),
+        };
+        assert_no_secrets(&format!("{p:?}"), "ProcEvidence Debug");
+    }
+
+    #[test]
+    fn parser_storage_description_and_exec_through_pipeline() {
+        let pad = "\u{200b}".repeat(9000);
+        let text = format!(
+            "[Unit]\nDescription={pad}password=hunter2 {}\n[Service]\nExecStart=/bin/app --user password=hunter2 {}\n[Install]\nWantedBy=multi-user.target\nRequiredBy=graphical.target\n",
+            supplement_text(),
+            supplement_text()
+        );
+        let u = parse_unit_file("app.service", "/x/app.service", &text);
+        assert_no_secrets(&u.description, "stored description");
+        assert_no_secrets(&u.exec_start, "stored exec_start");
+        // WantedBy/RequiredBy are separate lists; an empty
+        // assignment resets only its own list.
+        assert_eq!(u.wanted_by, ["multi-user.target"]);
+        assert_eq!(u.required_by, ["graphical.target"]);
+        let u = parse_unit_file(
+            "app.service",
+            "/x",
+            "[Install]\nWantedBy=multi-user.target\nRequiredBy=graphical.target\nWantedBy=\n",
+        );
+        assert!(u.wanted_by.is_empty());
+        assert_eq!(u.required_by, ["graphical.target"]);
+        assert_eq!(u.startup(), Startup::Disabled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enablement_owner_kind_canonical_and_ambiguous_alias() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-services-residuals-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let high = base.join("high");
+        let wants = high.join("multi-user.target.wants");
+        let requires = high.join("multi-user.target.requires");
+        std::fs::create_dir_all(&wants).unwrap();
+        std::fs::create_dir_all(&requires).unwrap();
+        let write = |name: &str, install: &str| {
+            std::fs::write(
+                high.join(name),
+                format!("[Service]\nExecStart=/usr/bin/app\n[Install]\n{install}"),
+            )
+            .unwrap();
+        };
+        // Declared owner + kind: enabled.
+        write("good.service", "WantedBy=multi-user.target\n");
+        write("req.service", "RequiredBy=multi-user.target\n");
+        // Link owner not declared / wrong link kind for the
+        // declared list: not enabled.
+        write("wrongowner.service", "WantedBy=graphical.target\n");
+        write("reqwants.service", "RequiredBy=multi-user.target\n");
+        write("wantsreq.service", "WantedBy=multi-user.target\n");
+        // Declared alias, canonical identity is the unit.
+        write(
+            "app.service",
+            "WantedBy=multi-user.target\nAlias=app-alias.service\n",
+        );
+        // Declared alias that is a different real unit: the
+        // canonical identity is that unit, not the declarer.
+        write(
+            "other.service",
+            "WantedBy=multi-user.target\nAlias=other-alias.service\n",
+        );
+        write("other-alias.service", "WantedBy=multi-user.target\n");
+        // Alias link hopping through an intermediate name to a
+        // different canonical unit.
+        write(
+            "decl.service",
+            "WantedBy=multi-user.target\nAlias=decl-alias.service\n",
+        );
+        // Template identity: own template enables, another
+        // unit's template does not.
+        write("app@q1.service", "WantedBy=multi-user.target\n");
+        write("app@.service", "WantedBy=multi-user.target\n");
+        write("worker@q1.service", "WantedBy=multi-user.target\n");
+        write("other@.service", "WantedBy=multi-user.target\n");
+        // Ambiguous alias claimed by two units.
+        write(
+            "a1.service",
+            "WantedBy=multi-user.target\nAlias=shared.service\n",
+        );
+        write(
+            "a2.service",
+            "WantedBy=multi-user.target\nAlias=shared.service\n",
+        );
+        let link = |dir: &Path, name: &str, target: &str| {
+            std::os::unix::fs::symlink(target, dir.join(name)).unwrap();
+        };
+        link(&wants, "good.service", "../good.service");
+        link(&requires, "req.service", "../req.service");
+        link(&wants, "wrongowner.service", "../wrongowner.service");
+        link(&wants, "reqwants.service", "../reqwants.service");
+        link(&requires, "wantsreq.service", "../wantsreq.service");
+        link(&wants, "app-alias.service", "../app.service");
+        link(&wants, "other-alias.service", "../other-alias.service");
+        std::os::unix::fs::symlink("other.service", high.join("mid-link.service")).unwrap();
+        link(&wants, "decl-alias.service", "../mid-link.service");
+        link(&wants, "app@q1.service", "../app@.service");
+        link(&wants, "worker@q1.service", "../other@.service");
+        link(&wants, "shared.service", "../a1.service");
+        link(&wants, "a1.service", "../a1.service");
+
+        let report = enumerate_unit_files_report_in_kinds(&[high], false);
+        let find = |id: &str| report.units.iter().find(|u| u.id == id);
+        let enabled = |id: &str| find(id).is_some_and(|u| u.enabled_link);
+        assert!(enabled("good.service"), "declared wants owner");
+        assert!(enabled("req.service"), "declared requires owner");
+        assert!(!enabled("wrongowner.service"), "owner not in WantedBy");
+        assert!(
+            !enabled("reqwants.service"),
+            ".wants link for RequiredBy-only unit"
+        );
+        assert!(
+            !enabled("wantsreq.service"),
+            ".requires link for WantedBy-only unit"
+        );
+        assert!(enabled("app.service"), "declared alias, canonical is unit");
+        assert!(
+            !enabled("other.service"),
+            "alias canonical is a different real unit"
+        );
+        assert!(
+            enabled("other-alias.service"),
+            "the real alias-named unit itself"
+        );
+        assert!(
+            !enabled("decl.service"),
+            "alias link canonical is another unit"
+        );
+        assert!(enabled("app@q1.service"), "own template");
+        assert!(!enabled("worker@q1.service"), "another unit's template");
+        assert!(!enabled("a1.service"), "ambiguous alias clears enabled");
+        assert!(!enabled("a2.service"), "ambiguous alias claimant");
+        assert!(find("a1.service").is_some_and(|u| u.incomplete));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

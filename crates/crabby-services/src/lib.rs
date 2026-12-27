@@ -38,7 +38,8 @@ pub mod lifecycle;
 pub mod unitfiles;
 pub mod units;
 pub use bundle::{
-    export_csv, health, labels, load_prefs, parse_locale, save_prefs, Health, Labels, Locale, Prefs,
+    export_csv, health, labels, load_prefs, parse_locale, redact_display_text, save_prefs, Health,
+    Labels, Locale, Prefs,
 };
 pub use unitfiles::{
     discover_offline, enumerate_unit_files, enumerate_unit_files_in_kinds, parse_unit_file,
@@ -347,197 +348,20 @@ pub fn counts(services: &[Service]) -> Counts {
 
 // ---------- redaction: scan window first, cap last ----------
 
-/// Extra chars scanned past a display cap before redacting.
-/// Capping first leaked the prefix of any secret whose
-/// recognisable shape completed past the cap (a JWT cut before
-/// its second dot, `https://user:pass` cut before the `@`, a
-/// Digest `response=` past the cut): the redactor never saw
-/// the shape, so the partial secret stood. Redacting a bounded
-/// window that extends past the cap, then capping the redacted
-/// result, closes that without scanning unbounded input.
-const REDACT_SCAN_EXTRA: usize = 8192;
-
-/// Supplemental auth-shape redaction the shared redactor does
-/// not cover: HTTP Digest parameters (`response=`/`nonce=`/
-/// `cnonce=`/`opaque=` are not credential keys, so a Digest
-/// header leaked its hash after the scheme word consumed the
-/// one redaction), bare JWTs cut before the second dot, and
-/// URL authority userinfo cut before the `@`. Applied to the
-/// scan window before the shared redactor, never instead of it.
-fn redact_auth_supplement(text: &str) -> String {
-    fn is_word_byte(b: u8) -> bool {
-        b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
-    }
-    let bytes = text.as_bytes();
-    let lower: Vec<u8> = bytes.iter().map(|b| b.to_ascii_lowercase()).collect();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0usize;
-    let mut digest_from: Option<usize> = None;
-    while i < bytes.len() {
-        // JWT: `eyJ...` base64url token with at least one dot.
-        // The shared redactor needs two dots; a cap/window cut
-        // before the second dot leaked header+payload prefix.
-        if text[i..].starts_with("eyJ") && (i == 0 || !is_word_byte(bytes[i - 1])) {
-            let mut j = i;
-            while j < bytes.len()
-                && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'-' | b'_' | b'.'))
-            {
-                j += 1;
-            }
-            if j - i >= 20 && bytes[i..j].contains(&b'.') {
-                out.push_str("[redacted]");
-                i = j;
-                continue;
-            }
-        }
-        // URL authority userinfo, terminated or cut: after
-        // `scheme://`, an authority containing `:` with a
-        // non-numeric password part is userinfo even when the
-        // `@` is past the window (`https://user:hunter2`).
-        // A numeric tail is a port and is kept.
-        if text[i..].starts_with("://") {
-            let auth_start = i + 3;
-            let mut auth_end = auth_start;
-            while auth_end < bytes.len()
-                && !matches!(bytes[auth_end], b'/' | b'?' | b'#' | b' ' | b'"' | b'\'')
-            {
-                auth_end += 1;
-            }
-            let authority = &text[auth_start..auth_end];
-            if let Some(colon) = authority.find(':') {
-                let (user, rest) = authority.split_at(colon);
-                let pass = &rest[1..];
-                let pass_end = pass.find('@').unwrap_or(pass.len());
-                let pass = &pass[..pass_end];
-                if !user.is_empty() && !pass.is_empty() && !pass.bytes().all(|b| b.is_ascii_digit())
-                {
-                    out.push_str("://[redacted]");
-                    // Keep `@host` (and everything after) intact.
-                    let keep_from = auth_start + colon + 1 + pass_end;
-                    out.push_str(&text[keep_from..auth_end]);
-                    i = auth_end;
-                    continue;
-                }
-            }
-        }
-        // Digest scheme word: redact its auth-param values for
-        // the rest of the window.
-        if lower[i..].starts_with(b"digest")
-            && (i == 0 || !is_word_byte(bytes[i - 1]))
-            && bytes.get(i + 6).is_none_or(|b| !is_word_byte(*b))
-        {
-            digest_from = Some(i + 6);
-            out.push_str(&text[i..i + 6]);
-            i += 6;
-            continue;
-        }
-        if digest_from.is_some() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
-            // Parse one `key = value` / `key="value"` param.
-            let key_start = i;
-            while i < bytes.len() && is_word_byte(bytes[i]) {
-                i += 1;
-            }
-            let key = &lower[key_start..i];
-            let mut j = i;
-            while j < bytes.len() && bytes[j] == b' ' {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'=' {
-                j += 1;
-                while j < bytes.len() && bytes[j] == b' ' {
-                    j += 1;
-                }
-                let value_end = if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
-                    let quote = bytes[j];
-                    let mut k = j + 1;
-                    while k < bytes.len() {
-                        if bytes[k] == b'\\' {
-                            k += 2;
-                            continue;
-                        }
-                        if bytes[k] == quote {
-                            k += 1;
-                            break;
-                        }
-                        k += 1;
-                    }
-                    k.min(bytes.len())
-                } else {
-                    let mut k = j;
-                    while k < bytes.len() && !matches!(bytes[k], b' ' | b',' | b';') {
-                        k += 1;
-                    }
-                    k
-                };
-                const DIGEST_PARAMS: [&[u8]; 11] = [
-                    b"username",
-                    b"realm",
-                    b"nonce",
-                    b"uri",
-                    b"response",
-                    b"cnonce",
-                    b"opaque",
-                    b"qop",
-                    b"nc",
-                    b"algorithm",
-                    b"stale",
-                ];
-                if DIGEST_PARAMS.contains(&key) && value_end > j {
-                    out.push_str(&text[key_start..j]);
-                    out.push_str("[redacted]");
-                    i = value_end;
-                    continue;
-                }
-            }
-            out.push_str(&text[key_start..i]);
-            continue;
-        }
-        // Copy one char (byte index stays on a char boundary:
-        // every multi-byte step above stops at ASCII bytes).
-        let ch_len = text[i..].chars().next().map_or(1, |c| c.len_utf8());
-        out.push_str(&text[i..i + ch_len]);
-        i += ch_len;
-    }
-    out
-}
+/// Extra chars scanned past a display cap before redacting;
+/// the pipeline itself lives in [`bundle::redact_display_capped`]
+/// (sanitize-wide strip-join, supplement, shared redactor over
+/// the scan window, cap, retained-region verify). This alias
+/// keeps audit pre-capping on the same window.
+const REDACT_SCAN_EXTRA: usize = bundle::REDACT_SCAN_EXTRA;
 
 /// Redact `text` over a scan window extending past `cap`, then
-/// cap the redacted result to `cap` chars. Control/format
-/// chars are stripped (whitespace controls become spaces, so
-/// words are not joined) before redaction: a control splitting
-/// a credential key (`password<ESC>=...`) must not shield it.
-/// `exec` selects the argv redactor (whitespace-normalising);
-/// otherwise the free-text redactor preserves benign text.
+/// cap the redacted result to `cap` chars. Delegates to the
+/// unified bundle pipeline; `exec` selects the argv form
+/// (whitespace-normalising), otherwise free text preserves
+/// benign spacing.
 fn redact_capped(text: &str, cap: usize, exec: bool) -> String {
-    let window: String = text
-        .chars()
-        .take(cap.saturating_add(REDACT_SCAN_EXTRA))
-        .map(|c| {
-            if matches!(c, '\t' | '\n' | '\r') {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    let window = bundle::sanitize_text(&window, usize::MAX);
-    let window = redact_auth_supplement(&window);
-    // Scan the whole window, not just the shared redactor's
-    // 512-char default prefix: a credential at char 900 of a
-    // 1024-char retained field is inside the display cap and
-    // must be seen. Free text keeps its benign form when no
-    // credential shape is detected in the window.
-    let scan_cap = cap.saturating_add(REDACT_SCAN_EXTRA);
-    let redacted = unitfiles::redact_exec_capped(&window, scan_cap);
-    let redacted = if exec || redacted.contains("[redacted]") {
-        redacted
-    } else {
-        window
-    };
-    // Verify the retained region itself: pass-through contexts
-    // in the shared redactor (`-u password=...` rides through
-    // as a bare user name) must not leak into the capped field.
-    bundle::redact_retained(&bundle::sanitize_text(&redacted, cap))
+    bundle::redact_display_capped(text, cap, exec)
 }
 
 fn redact_free_capped(text: &str, cap: usize) -> String {
@@ -550,36 +374,24 @@ fn redact_exec_capped(text: &str, cap: usize) -> String {
 
 /// Like [`redact_free_capped`] but benign text keeps its exact
 /// chars (controls included, for `json_escape` to escape):
-/// detection runs on the sanitised window, and only a detected
-/// credential switches the output to the sanitised redacted
-/// form. Returns up to `cap + 1` chars so the caller's
-/// truncation marker stays honest.
+/// detection runs through the unified pipeline, and only a
+/// detected credential (or a retained region that fails
+/// verification, e.g. a planted marker shielding a live word)
+/// switches the output to the sanitised redacted form.
+/// Returns up to `cap + 1` chars so the caller's truncation
+/// marker stays honest.
 fn redact_free_capped_preserve(text: &str, cap: usize) -> String {
-    let window: String = text
-        .chars()
-        .take(cap.saturating_add(REDACT_SCAN_EXTRA))
-        .collect();
-    let cleaned: String = window
-        .chars()
-        .map(|c| {
-            if matches!(c, '\t' | '\n' | '\r') {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    let cleaned = bundle::sanitize_text(&cleaned, usize::MAX);
-    let redacted = unitfiles::redact_exec_capped(
-        &redact_auth_supplement(&cleaned),
-        cap.saturating_add(REDACT_SCAN_EXTRA),
-    );
-    let retained = if redacted.contains("[redacted]") {
-        bundle::sanitize_text(&redacted, cap.saturating_add(1))
+    let redacted = bundle::redact_display_capped(text, cap.saturating_add(1), false);
+    if redacted.contains("[redact") {
+        return redacted;
+    }
+    let retained: String = text.chars().take(cap.saturating_add(1)).collect();
+    let verified = bundle::redact_retained(&retained);
+    if verified == retained {
+        retained
     } else {
-        window.chars().take(cap.saturating_add(1)).collect()
-    };
-    bundle::redact_retained(&retained)
+        bundle::sanitize_text(&verified, cap.saturating_add(1))
+    }
 }
 
 /// String field as shown by manual `Debug` impls: redacted
@@ -4048,14 +3860,15 @@ pub const AUDIT_CAP: usize = 512;
 /// Per-field audit string cap (chars).
 pub const AUDIT_FIELD_CAP: usize = 512;
 
-/// Strip control/bidi-override chars and cap length for untrusted
-/// strings (device names, audit fields, partition names, ...).
+/// Clean untrusted strings (device names, audit fields,
+/// partition names, ...) for display: strip-join
+/// control/bidi-override chars, redact credential shapes over
+/// the scan window past the cap, then cap. Sanitising alone
+/// (the old behaviour) carried `password=…` through verbatim
+/// into whatever displayed the result.
 #[allow(dead_code)]
 pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
-    text.chars()
-        .filter(|c| !c.is_control() && !bundle::is_format_char(*c))
-        .take(max_chars)
-        .collect()
+    bundle::redact_display_capped(text, max_chars, false)
 }
 
 #[allow(dead_code)]
@@ -7444,5 +7257,46 @@ mod services_depth2_tests {
         let _ = std::fs::remove_file(&dest);
         assert!(write_render_png(dest.to_str().unwrap(), b"").is_err());
         assert!(!dest.exists());
+    }
+}
+
+#[cfg(test)]
+mod services_residuals_lib_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_untrusted_and_display_text_redact() {
+        for shape in [
+            "password=hunter2",
+            "pass\u{1b}word=hunter2",
+            "token=[redacted] hunter2",
+            "Cookie: session = hunter2",
+            "nonce=hunter2value",
+        ] {
+            assert!(
+                !sanitize_untrusted(shape, 512).contains("hunter2"),
+                "{shape}"
+            );
+            assert!(
+                !redact_display_text(shape, 512).contains("hunter2"),
+                "{shape}"
+            );
+            assert!(
+                !bundle::redact_display_text(shape, 512).contains("hunter2"),
+                "{shape}"
+            );
+        }
+        // Cap-before-redact straddle through the lib sinks.
+        let stderr = format!("{} password=hunter2", "é".repeat(300));
+        assert!(!describe_detail_error("cron.service", &stderr).contains("hunter2"));
+        let mut svc = Service::new("cron.service", Backend::Systemd);
+        svc.description = "token=[redacted] hunter2".into();
+        assert!(
+            !service_json(&svc).contains("hunter2"),
+            "{}",
+            service_json(&svc)
+        );
+        svc.description = "ordinary description".into();
+        assert!(service_json(&svc).contains("ordinary description"));
     }
 }

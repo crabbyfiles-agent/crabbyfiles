@@ -209,18 +209,15 @@ pub struct DependencyGraph {
 const MAX_GRAPH_SERVICES: usize = 65_536;
 const MAX_GRAPH_EDGES: usize = 262_144;
 
-/// Identity for an error message: Debug-escaped (no raw
-/// control/newline injection) and capped. Targets passed to
-/// the order/plan queries are unvalidated caller text, so a
-/// multi-megabyte "id" must not be copied whole into an
-/// error that lands in a log or UI banner.
+/// Identity for an error message: redacted, control/format
+/// sanitised and capped via the shared bundle redactor.
+/// Targets passed to the order/plan queries are unvalidated
+/// caller text, so a credential-shaped or multi-megabyte
+/// "id" must not be copied whole into an error that lands
+/// in a log or UI banner (Debug-escaping alone still showed
+/// `password=...` in plain sight).
 fn display_id(id: &str) -> String {
-    let capped: String = id.chars().take(128).collect();
-    if capped.len() < id.len() {
-        format!("{capped:?}…")
-    } else {
-        format!("{id:?}")
-    }
+    crate::bundle::redact_display_capped(id, 128, false)
 }
 
 impl DependencyGraph {
@@ -246,7 +243,7 @@ impl DependencyGraph {
         validate_service_id(id)?;
         validate_service_id(dependency)?;
         if id == dependency {
-            return Err(format!("{id} cannot depend on itself"));
+            return Err(format!("{} cannot depend on itself", display_id(id)));
         }
         // Caps checked before any mutation, so a refused edge
         // leaves the graph exactly as it was (no half-added
@@ -340,7 +337,16 @@ impl DependencyGraph {
                                 // services must not mint a
                                 // megabyte error string.
                                 let shown = cycle.len().min(16);
-                                let mut path = cycle[..shown].join(" -> ");
+                                // Per-id redaction/cap: one
+                                // credential-shaped or huge id
+                                // in the path must not ride
+                                // along raw just because the
+                                // path as a whole is capped.
+                                let mut path = cycle[..shown]
+                                    .iter()
+                                    .map(|id| display_id(id))
+                                    .collect::<Vec<_>>()
+                                    .join(" -> ");
                                 if cycle.len() > shown {
                                     path.push_str(&format!(" -> … ({} more)", cycle.len() - shown));
                                 }
@@ -373,10 +379,15 @@ impl DependencyGraph {
     /// affected set, restricted to services that are not already
     /// stopped/exited when `states` is provided.
     ///
-    /// State-evidence contract: an explicit `Unknown` (or
-    /// transitional/stopped) entry excludes the service, but a
-    /// service *missing* from `states` is kept planned — the map
-    /// is treated as partial evidence. A caller holding a
+    /// State-evidence contract: a proven stopped/exited entry
+    /// excludes the service, but an explicit `Unknown` or
+    /// transitional (`Starting`/`Stopping`) entry for any
+    /// affected service (target or dependent) *blocks* the
+    /// whole plan with an error — silently dropping an
+    /// unknown-state dependent and still stopping the service
+    /// it needs would act on unproven state. A service
+    /// *missing* from `states` is kept planned — the map is
+    /// treated as partial evidence. A caller holding a
     /// complete discovery snapshot must therefore fill in
     /// `Unknown` for anything it could not observe, or this
     /// order will plan stops for services whose state was
@@ -429,18 +440,36 @@ impl DependencyGraph {
         let affected_refs: Vec<&str> = affected_sorted.iter().map(String::as_str).collect();
         let mut order = sub.start_order(&affected_refs)?;
         order.reverse();
-        // Known non-stoppable states are excluded; missing
+        // Explicit unknown/transitional evidence blocks the
+        // plan: that dependent may be running, and stopping
+        // what it needs underneath it is exactly the unsafe
+        // outcome the order exists to prevent. It must not
+        // simply vanish from the order. Deterministic first
+        // blocker (sorted affected set).
+        for id in &affected_sorted {
+            match states.get(id) {
+                Some(ServiceState::Unknown) => {
+                    return Err(format!(
+                        "cannot plan stop: {} state is unknown; refresh before acting",
+                        display_id(id)
+                    ));
+                }
+                Some(s @ (ServiceState::Starting | ServiceState::Stopping)) => {
+                    return Err(format!(
+                        "cannot plan stop: {} is {}; wait for it to settle",
+                        display_id(id),
+                        s.label().to_ascii_lowercase()
+                    ));
+                }
+                _ => {}
+            }
+        }
+        // Proven stopped/exited are excluded; missing
         // evidence keeps the node planned (partial map).
         order.retain(|id| {
             !matches!(
                 states.get(id),
-                Some(
-                    ServiceState::Stopped
-                        | ServiceState::Exited
-                        | ServiceState::Unknown
-                        | ServiceState::Starting
-                        | ServiceState::Stopping
-                )
+                Some(ServiceState::Stopped | ServiceState::Exited)
             )
         });
         Ok(order)
@@ -1680,15 +1709,42 @@ mod depth2_tests {
     }
 
     #[test]
-    fn stop_order_missing_state_planned_unknown_excluded() {
+    fn stop_order_missing_state_planned_unknown_blocks() {
         let mut g = DependencyGraph::new();
         g.add_dependency("app.service", "db.service").unwrap();
         // Partial evidence: missing = planned (documented).
         let order = g.stop_order(&["db.service"], &HashMap::new()).unwrap();
         assert_eq!(order, vec!["app.service", "db.service"]);
-        // Explicit Unknown = excluded.
-        let states = HashMap::from([("app.service".to_string(), ServiceState::Unknown)]);
+        // Explicit Unknown dependent blocks the whole plan
+        // instead of vanishing while db still stops.
+        for state in [
+            ServiceState::Unknown,
+            ServiceState::Starting,
+            ServiceState::Stopping,
+        ] {
+            let states = HashMap::from([("app.service".to_string(), state)]);
+            let err = g.stop_order(&["db.service"], &states).unwrap_err();
+            assert!(err.contains("app.service"), "{state:?}: {err}");
+            // Unknown/transitional target blocks too.
+            let states = HashMap::from([("db.service".to_string(), state)]);
+            assert!(g.stop_order(&["db.service"], &states).is_err(), "{state:?}");
+        }
+        // Proven stopped dependent is still just excluded.
+        let states = HashMap::from([("app.service".to_string(), ServiceState::Stopped)]);
         let order = g.stop_order(&["db.service"], &states).unwrap();
         assert_eq!(order, vec!["db.service"]);
+    }
+
+    #[test]
+    fn graph_errors_redact_credential_shaped_ids() {
+        let g = DependencyGraph::new();
+        let err = g
+            .start_order(&["password=hunter2secret.service"])
+            .unwrap_err();
+        assert!(!err.contains("hunter2secret"), "{err}");
+        let err = g
+            .stop_order(&["https://user:hunter2secret@host"], &HashMap::new())
+            .unwrap_err();
+        assert!(!err.contains("hunter2secret"), "{err}");
     }
 }
