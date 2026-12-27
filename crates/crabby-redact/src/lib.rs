@@ -1174,33 +1174,23 @@ fn match_secret(text: &str, norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize
     match_token_shape(text, norm, i)
 }
 
-/// Characters that may appear in an email local part for
-/// span-extension purposes (RFC atext minus the quote
-/// delimiters this engine treats as wrappers). Judging
-/// stays on the narrower bounded lookback; once an address
-/// is judged, the replaced span extends over these to the
-/// real local-part start so a capped lookback cannot leave
-/// most of a long account name standing.
+/// Characters that may appear in an email local part, for
+/// judging and span extension alike — one shared set, so
+/// the two cannot drift (a symbol-final local part the
+/// extension claimed but judging rejected leaked whole,
+/// and vice versa). RFC atext minus the quote delimiters
+/// this engine treats as wrappers and minus the
+/// structured delimiters `& = ? # |`: in log/query text
+/// those are field boundaries, not local-part glue, so
+/// extension stops at them (`note=hello&alice@example.com`
+/// keeps the preceding field) and the segment after them
+/// is judged as the address (`alice#tag@example.com`
+/// redacts `tag@example.com`, host included).
 fn is_email_local_char(ch: char) -> bool {
     ch.is_alphanumeric()
         || matches!(
             ch,
-            '.' | '_'
-                | '%'
-                | '+'
-                | '-'
-                | '!'
-                | '#'
-                | '$'
-                | '&'
-                | '*'
-                | '='
-                | '?'
-                | '^'
-                | '{'
-                | '|'
-                | '}'
-                | '~'
+            '.' | '_' | '%' | '+' | '-' | '!' | '$' | '*' | '^' | '{' | '}' | '~'
         )
 }
 
@@ -1209,6 +1199,14 @@ fn is_email_local_char(ch: char) -> bool {
 /// bounded host scan. Returns a span starting at the local
 /// part, which may precede the current scan index.
 fn match_email_at(norm: &[Norm], at: usize) -> Option<(usize, usize, usize)> {
+    // Only the final `@` of a run can judge an address:
+    // walking back over the whole run at every `@` is
+    // quadratic on an `@` flood (`a`×20k + `@`×20k).
+    // Non-final positions bail in O(1); the final one
+    // walks the run once.
+    if norm.get(at + 1).map(|n| n.ch) == Some('@') {
+        return None;
+    }
     // A decoded separator glued to the real `@`
     // (`alice%40@example.com` normalises to
     // `alice@@example.com`) is part of the address, not a
@@ -1218,11 +1216,10 @@ fn match_email_at(norm: &[Norm], at: usize) -> Option<(usize, usize, usize)> {
     while start > 0 && norm[start - 1].ch == '@' {
         start -= 1;
     }
-    while start > 0
-        && at - start < 1024
-        && (norm[start - 1].ch.is_alphanumeric()
-            || matches!(norm[start - 1].ch, '.' | '_' | '%' | '+' | '-'))
-    {
+    // Judging lookback uses the same local-part charset as
+    // span extension: a symbol-final local part
+    // (`alice!@example.com`) is judged, not stranded.
+    while start > 0 && at - start < 1024 && is_email_local_char(norm[start - 1].ch) {
         start -= 1;
     }
     // A local part running past the lookback bound is
@@ -1585,6 +1582,39 @@ fn match_bare_userinfo(norm: &[Norm], i: usize) -> Option<(usize, usize, usize)>
         .iter()
         .position(|n| matches!(n.ch, ':' | ';' | '|' | '=' | '+' | '#' | '?' | '&' | '\\'))?;
     let (user, secret) = (&segment[..sep], &segment[sep + 1..]);
+    // A dotted host makes this email-shaped, not bare
+    // userinfo with a context host to keep: structured
+    // separators (`= & ? # | +`) are field boundaries, so
+    // the segment after them is the address
+    // (`note=hello&alice@example.com` keeps `note=hello&`,
+    // `alice+tag@example.com` is one address) and the
+    // email matcher owns it. Judging it as userinfo here
+    // replaced only the local segment and left
+    // `@example.com` standing.
+    // A credential-shaped secret segment with no further
+    // structured delimiter is userinfo, not an email
+    // segment (`alice|hunter2x@example.com` — the user
+    // name goes too); a plain-word segment, or one
+    // containing another field boundary
+    // (`note=hello&alice@…`), defers to the email matcher.
+    let secret_shaped = {
+        let has_digit = secret.iter().any(|n| n.ch.is_ascii_digit());
+        let has_letter = secret.iter().any(|n| n.ch.is_ascii_alphabetic());
+        let has_symbol = secret.iter().any(|n| !n.ch.is_alphanumeric());
+        (has_digit && has_letter && secret.len() >= 6)
+            || (has_symbol && secret.len() >= 8)
+            || secret.len() >= 16
+            || (has_digit && !has_letter && !has_symbol && secret.len() >= 6)
+    };
+    if host.iter().any(|n| n.ch == '.')
+        && matches!(segment[sep].ch, '=' | '&' | '?' | '#' | '|' | '+')
+        && (!secret_shaped
+            || secret
+                .iter()
+                .any(|n| matches!(n.ch, '=' | '&' | '?' | '#' | '|' | '+')))
+    {
+        return None;
+    }
     let user_ok = !user.is_empty()
         && user
             .iter()
@@ -1610,6 +1640,12 @@ fn match_bare_userinfo(norm: &[Norm], i: usize) -> Option<(usize, usize, usize)>
             tail += 1;
         }
         return Some((segment_start, tail, tail));
+    }
+    // Dotted host (`alice:tag@example.com`): email-shaped,
+    // so the host is part of the identity and goes too;
+    // only a bare server host is kept for context.
+    if host.iter().any(|n| n.ch == '.') {
+        return Some((segment_start, host_end, host_end));
     }
     Some((segment_start, at, at + 1))
 }
@@ -2210,6 +2246,22 @@ fn secret_ish_value(norm: &[Norm], pos: usize, kind: KeyKind) -> bool {
     }
 }
 
+/// Letters-only tail on the line after a planted marker
+/// in credential position (`token=[redacted]` then
+/// `hunterletters` on the next line): credential position
+/// plus a marker is
+/// a strong signal, so a long non-stopword word fails
+/// closed even across the newline. Short next-line prose
+/// (`password=[redacted]\nWeekly`) survives.
+fn crossed_newline_long_tail(norm: &[Norm], pos: usize, kind: KeyKind) -> bool {
+    peek_word(norm, pos)
+        .map(|(start, end, word)| {
+            end - start >= 8 && !is_stopword(&word) && !is_stopword_digit_word(&word)
+        })
+        .unwrap_or(false)
+        && secret_ish_value(norm, pos, kind)
+}
+
 fn skip_spaces(norm: &[Norm], mut pos: usize) -> usize {
     while pos < norm.len() && norm[pos].ch == ' ' {
         pos += 1;
@@ -2229,9 +2281,10 @@ fn skip_blank(norm: &[Norm], mut pos: usize) -> usize {
 
 /// End (past `>`) of a simple HTML/XML tag at `pos`
 /// (`<code>`, `</b>`, `<br/>`), bounded so a stray `<`
-/// in prose is never walked far. Attribute values are
-/// not parsed: a `>` inside a quoted attribute ends the
-/// tag early, which only leaves more text to judge.
+/// in prose is never walked far. Quoted attribute values
+/// are honoured: a `>` inside quotes
+/// (`<code lang="x>y">SECRET</code>`) does not end the
+/// tag early and strand the value.
 fn html_tag_end(norm: &[Norm], pos: usize) -> Option<usize> {
     if norm.get(pos).map(|n| n.ch) != Some('<') {
         return None;
@@ -2245,12 +2298,28 @@ fn html_tag_end(norm: &[Norm], pos: usize) -> Option<usize> {
     if !norm.get(j).map(|n| n.ch.is_alphabetic()).unwrap_or(false) {
         return None;
     }
-    while j < norm.len() && j - pos <= 64 {
-        match norm[j].ch {
-            '>' => return Some(j + 1),
-            '\n' | '<' => return None,
-            _ => j += 1,
+    let mut quote: Option<char> = None;
+    while j < norm.len() && j - pos <= 256 {
+        let ch = norm[j].ch;
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+        } else {
+            match ch {
+                '>' => return Some(j + 1),
+                '\n' | '<' => return None,
+                // Only an attribute value quote (after `=`)
+                // shields a `>`; a stray apostrophe does not.
+                '"' | '\''
+                    if norm[..j].iter().rev().find(|n| n.ch != ' ').map(|n| n.ch) == Some('=') =>
+                {
+                    quote = Some(ch)
+                }
+                _ => {}
+            }
         }
+        j += 1;
     }
     None
 }
@@ -2405,7 +2474,42 @@ fn parse_key_value(
         // SECRET`, `password: : SECRET`, `Bearer ; SECRET`).
         loop {
             let next = skip_blank(norm, pos);
-            if next < norm.len() && matches!(norm[next].ch, '=' | ':' | ';' | '|') {
+            // YAML block scalar (`password: >-\n  SECRET`,
+            // `|`, `>+`, `|-2`): folded/literal marker with
+            // optional chomping/indent indicators, then a
+            // newline (or a credential-shaped same-line
+            // value). Without this the indicator itself was
+            // consumed as the value and the secret on the
+            // next line leaked.
+            let yaml_end = if next < norm.len() && matches!(norm[next].ch, '>' | '|') {
+                let mut j = next + 1;
+                if j < norm.len() && matches!(norm[j].ch, '+' | '-') {
+                    j += 1;
+                }
+                if j < norm.len() && norm[j].ch.is_ascii_digit() {
+                    j += 1;
+                }
+                if j < norm.len() && matches!(norm[j].ch, '+' | '-') {
+                    j += 1;
+                }
+                let after = skip_spaces(norm, j);
+                if after >= norm.len()
+                    || norm[after].ch == '\n'
+                    || (j > next + 1
+                        && after < norm.len()
+                        && norm[after].ch.is_alphanumeric()
+                        && credential_shaped_token(norm, after))
+                {
+                    Some(j)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(end) = yaml_end {
+                pos = end;
+            } else if next < norm.len() && matches!(norm[next].ch, '=' | ':' | ';' | '|') {
                 pos = next + 1;
             } else if next < norm.len() && norm[next].ch == '>' && {
                 // `>` is only the YAML folded-block
@@ -2439,14 +2543,44 @@ fn parse_key_value(
                 && norm[next + 1].ch == norm[next].ch
                 && norm[next + 2].ch == norm[next].ch
             {
-                // Markdown fence after the separator
-                // (`password:\n```\nSECRET\n```): skip the
-                // fence line; the value starts on the next.
-                let mut j = next;
-                while j < norm.len() && norm[j].ch != '\n' {
-                    j += 1;
+                // Markdown fence after the separator. The
+                // fence-then-newline form
+                // (`password:\n```\nSECRET\n```) skips the
+                // fence line; an info string
+                // (```rust\nSECRET) likewise. But same-line
+                // content (`password: ```SECRET```) is the
+                // value: a closing fence on the line, or a
+                // credential-shaped token right after the
+                // opening fence, starts the value there
+                // instead of skipping the whole line.
+                let fence = norm[next].ch;
+                let mut run_end = next;
+                while run_end < norm.len() && norm[run_end].ch == fence {
+                    run_end += 1;
                 }
-                pos = j;
+                // Bounded line scan: an unbounded walk to
+                // the newline at every fence in a no-newline
+                // flood is quadratic. Past the bound the
+                // content is the value (fail closed).
+                let mut line_end = run_end;
+                while line_end < norm.len() && norm[line_end].ch != '\n' && line_end - next < 1024 {
+                    line_end += 1;
+                }
+                let line_over_bound = line_end < norm.len() && norm[line_end].ch != '\n';
+                let content = skip_spaces(norm, run_end);
+                let closing_on_line = (content..line_end.saturating_sub(2)).any(|k| {
+                    norm[k].ch == fence && norm[k + 1].ch == fence && norm[k + 2].ch == fence
+                });
+                if content < line_end
+                    && (line_over_bound
+                        || closing_on_line
+                        || (norm[content].ch.is_alphanumeric()
+                            && credential_shaped_token(norm, content)))
+                {
+                    pos = content;
+                    break;
+                }
+                pos = line_end;
             } else {
                 pos = next;
                 break;
@@ -2568,11 +2702,12 @@ fn parse_key_value(
                 break;
             }
         }
-        // A tail on a later line is consumed only when it is
-        // itself credential-shaped/secret-ish: the class-kind
-        // letters-only rule is same-line credential position,
-        // so `password=[redacted]\nWeekly` keeps the next
-        // line's prose while `...\nhunter2secret` consumes.
+        // A tail on a later line is consumed when it is
+        // credential-shaped, or a long letters-only word in
+        // credential position (fail closed:
+        // `token=[redacted]\nhunterletters`); short
+        // next-line prose (`password=[redacted]\nWeekly`)
+        // survives.
         let crossed_newline = norm[after..next].iter().any(|n| n.ch == '\n');
         let structured_tail = next > after
             && next < norm.len()
@@ -2591,6 +2726,7 @@ fn parse_key_value(
                         class.kind,
                         KeyKind::Header | KeyKind::Digest | KeyKind::Password
                     ) || secret_ish_value(norm, next, class.kind)))
+                    || (crossed_newline && crossed_newline_long_tail(norm, next, class.kind))
                     || credential_shaped_token(norm, next)));
         if !consume {
             return Some((pos, after, after));
@@ -2756,6 +2892,7 @@ fn parse_key_value(
                             class.kind,
                             KeyKind::Header | KeyKind::Digest | KeyKind::Password
                         ) || secret_ish_value(norm, after, class.kind)))
+                        || (crossed_newline && crossed_newline_long_tail(norm, after, class.kind))
                         || credential_shaped_token(norm, after)))
             {
                 let mut tail = after;
@@ -3004,6 +3141,30 @@ fn parse_key_value(
 /// the whole key, while `password hunter` still matches on
 /// the one-word prefix.
 fn match_key_value(norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize, usize, usize)> {
+    // A tag name is markup, not a key, when the tagged
+    // content is prose: `password: <code>field</code>
+    // required` must not re-judge `code` as a credential
+    // key with `>` as its separator (the stopword gate in
+    // the value wrapper is bypassed by that path). Tagged
+    // secrets (`<code>hunter2secret</code>`) still judge.
+    let tag_start = if i > 0 && norm[i - 1].ch == '<' {
+        Some(i - 1)
+    } else if i > 1 && norm[i - 1].ch == '/' && norm[i - 2].ch == '<' {
+        Some(i - 2)
+    } else {
+        None
+    };
+    if let Some(tag_start) = tag_start {
+        if let Some(tag_end) = html_tag_end(norm, tag_start) {
+            let after = skip_spaces(norm, tag_end);
+            if peek_word(norm, after)
+                .map(|(_, _, w)| is_stopword(&w))
+                .unwrap_or(false)
+            {
+                return None;
+            }
+        }
+    }
     let mut pos = i;
     let mut quoted_key = false;
     if norm[pos].ch == '\\'
@@ -3343,9 +3504,7 @@ fn token_is_secret(core: &str, original: &str) -> bool {
         let local_ok = !local.is_empty()
             && !local.starts_with('.')
             && !local.ends_with('.')
-            && local
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-'));
+            && local.chars().all(is_email_local_char);
         let host_ok = host.len() >= 2
             && host.chars().any(|c| c.is_alphanumeric())
             && !host.starts_with(|c| matches!(c, '.' | '-'))
@@ -4633,6 +4792,101 @@ mod tests {
         }
     }
 
+    /// Remy post-merge residuals on #1890/#1892/#1899:
+    /// `@`-run quadratic, crossed-newline marker tail in
+    /// credential position, email extension/judging charset
+    /// drift, and fence/YAML-chomping/markup variants.
+    #[test]
+    fn remy_1890_1892_1899_residuals() {
+        // Crossed-newline letters-only tail behind a marker
+        // in credential position fails closed; next-line
+        // prose (short/stopword) survives.
+        for case in [
+            "token=[redacted]\nhunterletters",
+            "password=[redacted]\nhunterletters",
+            "token=\"[redacted]\"\nhunterletters",
+            "password=\"[redacted]\"\nhunterletters",
+        ] {
+            let out = redact(case);
+            assert!(
+                !out.contains("hunterletters"),
+                "leaked: {case:?} -> {out:?}"
+            );
+            assert!(contains_secret(case), "missed: {case:?}");
+        }
+        for case in [
+            "password=[redacted]\nWeekly",
+            "token=[redacted]\nWeekly report",
+            "[redacted]\nWeekly report",
+        ] {
+            assert_eq!(redact(case), case, "over-redacted: {case:?}");
+            assert!(!contains_secret(case), "false positive: {case:?}");
+        }
+        // Email: structured delimiters are boundaries, not
+        // local-part glue; the preceding field survives and
+        // the host never stands. Symbol-final local parts
+        // are judged with the same charset as extension.
+        for (case, kept) in [
+            ("note=hello&alice@example.com", "note=hello&"),
+            ("note=hello?alice@example.com", "note=hello?"),
+            ("alice#tag@example.com", "alice#"),
+            ("alice=tag@example.com", "alice="),
+            ("alice&tag@example.com", "alice&"),
+            ("alice?tag@example.com", "alice?"),
+            ("alice|tag@example.com", "alice|"),
+            ("alice!@example.com", ""),
+            ("a!a!a!@example.com", ""),
+            ("alice!tag@example.com", ""),
+            ("alice~tag@example.com", ""),
+            ("alice+tag@example.com", ""),
+            ("alice;tag@example.com", ""),
+            ("alice:tag@example.com", ""),
+            ("note=hello#alice@example.com", "note=hello#"),
+            ("note=hello|alice@example.com", "note=hello|"),
+            ("alice$tag@example.com", ""),
+            ("alice|hunter2x@example.com", ""),
+            ("alice=hunter2x@example.com", ""),
+        ] {
+            let out = redact(case);
+            assert!(
+                !out.contains("example.com"),
+                "host leaked: {case:?} -> {out:?}"
+            );
+            assert!(out.starts_with(kept), "field eaten: {case:?} -> {out:?}");
+            assert!(contains_secret(case), "missed: {case:?}");
+        }
+        // Fence/YAML/markup spelling variants.
+        for case in [
+            format!("password: ```{SECRET}```"),
+            format!("password: ```hunterletters123```"),
+            format!("password: >-\n  {SECRET}"),
+            format!("password: |-\n  {SECRET}"),
+            format!("password: >+\n  {SECRET}"),
+            format!("password: |+\n  {SECRET}"),
+            format!("password: <code lang=\"x>y\">{SECRET}</code>"),
+            format!("password: <code lang='x>y'>{SECRET}</code>"),
+            format!("password:\n```rust\n{SECRET}\n```"),
+            format!("password: ~~~{SECRET}~~~"),
+            format!("password: >2-\n  {SECRET}"),
+            format!("password: |-2\n  {SECRET}"),
+        ] {
+            let out = redact(&case);
+            assert!(!out.contains(SECRET), "leaked: {case:?} -> {out:?}");
+            assert!(
+                !out.contains("hunterletters123"),
+                "leaked: {case:?} -> {out:?}"
+            );
+            assert!(contains_secret(&case), "missed: {case:?}");
+        }
+        for benign in [
+            "password: <code>field</code> required",
+            "password <code>field</code> required",
+        ] {
+            assert_eq!(redact(benign), benign, "benign changed: {benign:?}");
+            assert!(!contains_secret(benign), "benign flagged: {benign:?}");
+        }
+    }
+
     #[test]
     fn bounded_hostile_input() {
         // Quadratic guard shapes from the firewall round.
@@ -4668,6 +4922,17 @@ mod tests {
         let _ = redact(&"[redacted] ".repeat(6_000));
         assert!(contains_secret(&"[redacted] ".repeat(6_000)));
         let _ = redact(&format!("token={}", "[redacted] ".repeat(3_000)));
+        // `@`-run flood: walking back over the run at every
+        // `@` was quadratic; only the final `@` judges.
+        let at_flood = format!("{}{}", "a".repeat(20_000), "@".repeat(20_000));
+        let _ = redact(&at_flood);
+        let _ = contains_secret(&at_flood);
+        let _ = redact(&format!("{}@example.com", "@".repeat(20_000)));
+        let _ = redact(&format!(
+            "{}{}example.com",
+            "a".repeat(20_000),
+            "@".repeat(20_000)
+        ));
         let flood = format!("{}password=hunter2secret", "\u{200b}".repeat(200_000));
         let out = redact(&flood);
         assert!(!out.contains(SECRET), "hostile flood leaked");
