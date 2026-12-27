@@ -6,6 +6,24 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 2041 cycle 2026-12-26: SFTP buffered alignment, Files overflow menu, FTP folder streaming
+
+- Files narrow window (#1333): below 520px the hidden top
+  buttons (Preview, Dual pane, Terminal, Column View,
+  Gallery View) are reachable from a new More overflow
+  menu with checked state, shortcuts, keyboard and
+  accessibility support; list-header hint/labels and the
+  Hidden pill can no longer overlap at narrow widths
+  (LTR and RTL). Geometry/menu tests only; real-Windows
+  resize proof still owed.
+- FTP folder download streams each file to disk in
+  bounded chunks (temp file, published only on
+  completion, cancel leaves no partial under the final
+  name, resume appends exactly the remaining listed
+  bytes, hostile traversal/absurd-size entries refused
+  by name). Mock-server proof only; real-server proof
+  still owed, including servers with stale LIST sizes.
+
 ### Chief 2041 cycle 2026-12-26 (lane 1): SFTP buffered-read short-read alignment
 
 - SFTP buffered `read_file` now runs on the same pipelined
