@@ -510,11 +510,7 @@ fn display_path(path: &Path) -> String {
 /// system C library every Unix target already links).
 #[cfg(unix)]
 fn euid() -> u32 {
-    extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: geteuid takes no arguments and cannot fail.
-    unsafe { geteuid() }
+    foundation::fs::effective_uid()
 }
 
 /// On Unix the views file and its parent directory must belong
