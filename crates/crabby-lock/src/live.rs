@@ -50,7 +50,7 @@ use crate::model::{
     LockNotification, MediaSession, NetworkKind, NetworkStatus, PlaybackState, SecureAuthenticator,
     UserAccount,
 };
-use crate::shell::sanitize_display_text;
+use crate::shell::{sanitize_display_text, sanitize_redacted};
 
 const MAX_PASSWD_BYTES: u64 = 1024 * 1024;
 const MAX_USERS: usize = 512;
@@ -201,7 +201,10 @@ fn clean_error(e: &dyn std::fmt::Display) -> String {
     } else {
         redacted.push_str(&digits);
     }
-    sanitize_display_text(&redacted, 160)
+    // Then secret-shape redaction (residuals): digit runs
+    // alone left `password=…`/`Bearer …`/userinfo in an
+    // echoed path/error untouched, partial at the cap.
+    sanitize_redacted(&redacted, 160)
 }
 
 /// D-Bus errors are peer-controlled text: a fake player or
@@ -560,7 +563,7 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         }
         sig_by_name.insert(username.to_string(), signature.clone());
         sig_by_uid.insert(uid, signature);
-        let gecos = sanitize_display_text(f[4].split(',').next().unwrap_or(""), 64);
+        let gecos = sanitize_redacted(f[4].split(',').next().unwrap_or(""), 64);
         let display = if gecos.is_empty() {
             username.to_string()
         } else {
@@ -991,7 +994,7 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
         };
         let name = dir
             .file_name()
-            .map(|n| sanitize_display_text(&n.to_string_lossy(), 32))
+            .map(|n| sanitize_redacted(&n.to_string_lossy(), 32))
             .unwrap_or_else(|| "battery".into());
         let state = parse_battery_state(&status_raw);
         let energy_now = read_sys_i64(&dir, "energy_now");
@@ -1797,6 +1800,19 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
         let sensitive = notification_is_sensitive(&app, &title, &body, &category)
             || notification_is_sensitive(&windows[0], &windows[1], &windows[2], "")
             || malformed_ids.contains(&id);
+        // Store redacted (residuals): classification above
+        // judged the raw/capped text first, so redaction
+        // cannot weaken sensitivity detection; the retained
+        // fields then carry no secret shape (`Bearer …`,
+        // `Cookie: …`, userinfo) the classifier has no term
+        // for, and no cap-straddling fragment. Wipe the
+        // pre-redaction capped copies before replacing them.
+        for field in [&mut app, &mut title, &mut body] {
+            wipe_bytes(unsafe { field.as_bytes_mut() });
+        }
+        app = sanitize_redacted(&raw_app, 64);
+        title = sanitize_redacted(&raw_title, 120);
+        body = sanitize_redacted(&raw_body, 240);
         for window in &mut windows {
             if let std::borrow::Cow::Owned(text) = window {
                 wipe_bytes(unsafe { text.as_bytes_mut() });
@@ -2364,7 +2380,7 @@ fn capability_value(items: &[Value], key: &str) -> Option<bool> {
 
 fn as_str(v: Option<&Value>) -> Option<String> {
     match v {
-        Some(Value::String(s)) => Some(sanitize_display_text(s, 160)),
+        Some(Value::String(s)) => Some(sanitize_redacted(s, 160)),
         _ => None,
     }
 }
@@ -2458,7 +2474,7 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
             .join(", "),
         other => as_str(other).unwrap_or_default(),
     };
-    let artist = sanitize_display_text(&artist, 160);
+    let artist = sanitize_redacted(&artist, 160);
     let album = as_str(dict_get(metadata, "xesam:album")).unwrap_or_default();
     // Out-of-range times are unknown (0), not clamped into
     // plausible facts: a hostile length of i64::MAX is not a
@@ -5482,5 +5498,95 @@ mod lock_depth2_tests {
         assert!(!valid_unique_bus_name(":1."));
         assert!(!valid_unique_bus_name(":1.42.7"));
         assert!(!valid_unique_bus_name(":a.b"));
+    }
+}
+
+#[cfg(test)]
+mod residuals_tests {
+    use super::*;
+
+    #[test]
+    fn clean_error_redacts_secret_shapes_before_cap() {
+        for (msg, secret) in [
+            (
+                "/tmp/db_password=hunter2pw unavailable".to_string(),
+                "hunter2pw",
+            ),
+            ("Bearer abcdef123456 refused".to_string(), "abcdef123456"),
+            ("Cookie: session=abcdef123456".to_string(), "abcdef123456"),
+            (
+                format!("{} x-api-key=abcdef123456", "x ".repeat(70)),
+                "abcdef123456",
+            ),
+        ] {
+            let cleaned = clean_error(&msg);
+            assert!(!cleaned.contains(secret), "{cleaned}");
+            assert!(cleaned.chars().count() <= 160, "{cleaned}");
+        }
+    }
+
+    #[test]
+    fn notification_storage_redacted_classification_kept() {
+        // Bearer/Cookie shapes have no classifier keyword:
+        // stored fields must still carry no secret.
+        let content = "crabby-shell-notifications 1\n\
+            1\t100\t1\t0\t0\tMail\tBearer abcdef123456\tCookie: session=abcdef123456\t\t\t\n\
+            2\t101\t1\t0\t0\tMail\tHello\tdb_password=hunter2pw\t\t\t\n";
+        let items = parse_notifications_at(content, 200);
+        assert_eq!(items.len(), 2);
+        let rendered = format!(
+            "{:?}",
+            items
+                .iter()
+                .map(|n| (&n.app, &n.title, &n.body))
+                .collect::<Vec<_>>()
+        );
+        assert!(!rendered.contains("abcdef123456"), "{rendered}");
+        assert!(!rendered.contains("hunter2pw"), "{rendered}");
+        // db_password body still classified sensitive (and
+        // therefore wiped) — redaction did not weaken it.
+        assert!(items.iter().any(|n| n.sensitive && n.body.is_empty()));
+    }
+
+    #[test]
+    fn mpris_metadata_redacted_before_cap() {
+        let entry = |k: &str, v: Value| (Value::String(k.into()), Value::variant(v).unwrap());
+        let metadata = Value::dict(
+            "s",
+            "v",
+            vec![
+                entry("xesam:title", Value::String("Bearer abcdef123456".into())),
+                entry(
+                    "xesam:artist",
+                    Value::String("Cookie: session=abcdef123456".into()),
+                ),
+                entry("xesam:album", Value::String("Secret Track".into())),
+            ],
+        );
+        let props = vec![Value::dict(
+            "s",
+            "v",
+            vec![
+                entry("PlaybackStatus", Value::String("Playing".into())),
+                entry("Metadata", metadata),
+            ],
+        )];
+        let m = extract_mpris(&props, None).expect("session");
+        assert!(!m.title.contains("abcdef123456"), "{}", m.title);
+        assert!(!m.artist.contains("abcdef123456"), "{}", m.artist);
+        assert_eq!(m.album, "Secret Track");
+    }
+
+    #[test]
+    fn gecos_secret_shape_redacted_username_kept() {
+        let content = "alice:x:1000:1000:db_password=hunter2pw:/home/alice:/bin/bash\n";
+        let users = parse_passwd_users(content, None);
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].id, "alice");
+        assert!(
+            !users[0].display_name.contains("hunter2pw"),
+            "{}",
+            users[0].display_name
+        );
     }
 }

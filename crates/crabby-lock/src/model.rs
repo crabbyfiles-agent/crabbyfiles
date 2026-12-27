@@ -1045,7 +1045,10 @@ pub fn preview_notification(
 ) -> NotificationPreview {
     // Every rendered field is sanitised and capped: app/title/
     // body are attacker-influenced strings on a lock screen.
-    let clean = |s: &str, max: usize| crate::shell::sanitize_display_text(s, max);
+    // Redact-before-cap (residuals): plain sanitising left
+    // `Bearer …`/`Cookie: …`/userinfo shapes (no classifier
+    // keyword) in app/title/body at every privacy level.
+    let clean = |s: &str, max: usize| crate::shell::sanitize_redacted(s, max);
     // Defense in depth: never trust the stored flag alone —
     // a directly-constructed or misclassified notification
     // with a code in its content is sensitive here too.
@@ -1389,7 +1392,7 @@ impl NetworkStatus {
                 // SSIDs are broadcast by strangers: sanitise and
                 // cap before they reach the lock screen.
                 Some(ssid) => {
-                    let clean = crate::shell::sanitize_display_text(ssid, 32);
+                    let clean = crate::shell::sanitize_redacted(ssid, 32);
                     if clean.is_empty() {
                         "Wi-Fi".into()
                     } else {
@@ -2430,7 +2433,7 @@ impl LockController {
             // Bounded, sanitised retention (lock6): a
             // corrupt-file error embedding file content is
             // not kept verbatim for the controller's life.
-            self.family_gate_error = Some(crate::shell::sanitize_display_text(&error, 256));
+            self.family_gate_error = Some(crate::shell::sanitize_redacted(&error, 256));
         }
         self.announcement = self.locked_announcement();
         // Clamp to real timezone offsets (-12h..=+14h): an
@@ -6209,5 +6212,70 @@ mod depth2_tests {
         assert_eq!(c.policy.base_secs, 5);
         assert_eq!(c.policy.max_secs, 5);
         assert_eq!(c.current_lockout().consecutive_failures(), 1);
+    }
+}
+
+#[cfg(test)]
+mod residuals_tests {
+    use super::*;
+
+    #[test]
+    fn preview_redacts_secret_shapes_at_every_privacy() {
+        let n = LockNotification {
+            id: 1,
+            app: "x-api-key=abcdef123456".into(),
+            title: "Bearer abcdef123456".into(),
+            body: "Cookie: session=abcdef123456".into(),
+            at_unix: 0,
+            sensitive: false,
+        };
+        for privacy in [NotificationPrivacy::HideBody, NotificationPrivacy::ShowAll] {
+            let p = preview_notification(&n, privacy);
+            for field in [&p.app, &p.title, &p.body].into_iter().flatten() {
+                assert!(!field.contains("abcdef123456"), "{field}");
+            }
+        }
+        // Ordinary notification text survives untouched.
+        let plain = LockNotification {
+            app: "Mail".into(),
+            title: "Blue Track".into(),
+            body: "Meeting at noon".into(),
+            ..n.clone()
+        };
+        let p = preview_notification(&plain, NotificationPrivacy::ShowAll);
+        assert_eq!(p.title.as_deref(), Some("Blue Track"));
+        assert_eq!(p.body.as_deref(), Some("Meeting at noon"));
+    }
+
+    #[test]
+    fn family_gate_error_and_ssid_redacted_before_cap() {
+        let mut c = LockController::new(
+            vec![UserAccount::new("alice", "Alice", "", true)],
+            CredentialKind::Password,
+        );
+        c.set_family_gate_load_error(
+            Some(format!(
+                "{} db_password=hunter2pw Cookie: session=abcdef123456",
+                "x ".repeat(100)
+            )),
+            0,
+        );
+        let err = c.family_gate_error().unwrap_or("");
+        assert!(!err.contains("hunter2pw"), "{err}");
+        assert!(!err.contains("abcdef123456"), "{err}");
+        assert!(err.chars().count() <= 256, "{err}");
+
+        let net = NetworkStatus {
+            kind: NetworkKind::Wifi,
+            ssid: Some("password=hunter2pw".into()),
+            signal_bars: 3,
+            vpn_active: false,
+        };
+        assert!(!net.label().contains("hunter2pw"), "{}", net.label());
+        let plain = NetworkStatus {
+            ssid: Some("HomeNet".into()),
+            ..net
+        };
+        assert_eq!(plain.label(), "Wi-Fi · HomeNet");
     }
 }
