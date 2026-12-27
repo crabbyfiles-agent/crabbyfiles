@@ -1349,12 +1349,14 @@ pub enum TextOp {
 }
 
 /// A text needle with no visible content (empty, whitespace,
-/// control or format chars only). Blank terms fail closed
-/// everywhere: `provider!=""` / `provider~=""` /
-/// `contains=""` otherwise match (nearly) every event, so a
-/// hand-built or spliced term silently widened the view.
-/// The parser rejects blank values too; this guards direct
-/// construction, which the public enum allows.
+/// control or format chars only). Blank terms are invalid, not
+/// merely false: `provider!=""` / `provider~=""` /
+/// `contains=""` otherwise match (nearly) every event, and a
+/// plain `false` under `NOT` (or `NOT (blank AND x)`) inverts
+/// into match-all. So a blank term poisons any expression
+/// containing it -- the whole view matches nothing, like the
+/// too-deep guard. The parser rejects blank values too; this
+/// guards direct construction, which the public enum allows.
 pub(crate) fn blank_needle(value: &str) -> bool {
     value
         .chars()
@@ -1543,6 +1545,18 @@ impl fmt::Debug for ViewTerm {
 }
 
 impl ViewTerm {
+    /// Invalid blank text needle (see `blank_needle`): poisons
+    /// any containing expression rather than evaluating false,
+    /// which `NOT` would invert into match-all.
+    fn is_blank(&self) -> bool {
+        match self {
+            ViewTerm::Provider { value, .. }
+            | ViewTerm::Source { value, .. }
+            | ViewTerm::Contains { value, .. } => blank_needle(value),
+            _ => false,
+        }
+    }
+
     pub fn matches(&self, event: &Event, now_key: i64) -> bool {
         match self {
             ViewTerm::Provider { op, value } => op.matches(&event.provider, value),
@@ -1683,17 +1697,29 @@ impl ViewExpr {
                 return None;
             }
             match e {
+                // Blank is invalid (None), not false: NOT must
+                // not invert it into match-all.
+                ViewExpr::Term(t) if t.is_blank() => None,
                 ViewExpr::Term(t) => Some(t.matches(event, now)),
+                // Both sides always evaluate: short-circuiting
+                // would let `matching OR blank` (or a too-deep
+                // branch) slip past the poison depending on
+                // operand order.
                 ViewExpr::And(a, b) => {
-                    Some(go(a, event, now, depth + 1)? && go(b, event, now, depth + 1)?)
+                    let a = go(a, event, now, depth + 1)?;
+                    let b = go(b, event, now, depth + 1)?;
+                    Some(a && b)
                 }
                 ViewExpr::Or(a, b) => {
-                    Some(go(a, event, now, depth + 1)? || go(b, event, now, depth + 1)?)
+                    let a = go(a, event, now, depth + 1)?;
+                    let b = go(b, event, now, depth + 1)?;
+                    Some(a || b)
                 }
                 ViewExpr::Not(i) => Some(!go(i, event, now, depth + 1)?),
             }
         }
-        // Too-deep is false at the root, never negated into true.
+        // Too-deep / blank-containing is false at the root,
+        // never negated into true.
         go(self, event, now_key, 0).unwrap_or(false)
     }
 
@@ -2358,7 +2384,9 @@ enum CompiledTerm {
         negated: bool,
     },
     TooDeep,
-    /// Blank text needle: matches nothing (fail closed).
+    /// Blank text needle: invalid, poisons the whole
+    /// expression (None) so `NOT` cannot invert it into
+    /// match-all.
     Blank,
     Level {
         op: CmpOp,
@@ -2548,8 +2576,7 @@ impl CompiledExpr {
                     };
                     hit != *negated
                 }
-                CompiledTerm::TooDeep => return None,
-                CompiledTerm::Blank => false,
+                CompiledTerm::TooDeep | CompiledTerm::Blank => return None,
                 CompiledTerm::Level { op, level } => op.apply(event.level, *level),
                 CompiledTerm::Pid { op, value } => {
                     event.pid.is_some_and(|pid| op.apply(pid, *value))
@@ -2560,11 +2587,18 @@ impl CompiledExpr {
                         && event.sort_key <= now_key
                 }
             }),
+            // Both sides always evaluate (see ViewExpr::matches):
+            // a blank/too-deep branch poisons regardless of
+            // operand order or a deciding sibling.
             CompiledExpr::And(a, b) => {
-                Some(a.matches_opt(event, now_key, ctx)? && b.matches_opt(event, now_key, ctx)?)
+                let a = a.matches_opt(event, now_key, ctx)?;
+                let b = b.matches_opt(event, now_key, ctx)?;
+                Some(a && b)
             }
             CompiledExpr::Or(a, b) => {
-                Some(a.matches_opt(event, now_key, ctx)? || b.matches_opt(event, now_key, ctx)?)
+                let a = a.matches_opt(event, now_key, ctx)?;
+                let b = b.matches_opt(event, now_key, ctx)?;
+                Some(a || b)
             }
             CompiledExpr::Not(inner) => Some(!inner.matches_opt(event, now_key, ctx)?),
         }
@@ -3850,5 +3884,71 @@ mod mustfix_tests {
             negated: false
         }
         .matches(&e, 100_000_000));
+    }
+
+    #[test]
+    fn blank_term_not_composition_never_match_all() {
+        // A blank term is invalid, not false: NOT (and any
+        // composition that would invert or bypass it) must not
+        // widen the view to match-all. The whole expression
+        // containing a blank term matches nothing.
+        let e = ev();
+        let blank = || {
+            ViewExpr::Term(ViewTerm::Contains {
+                value: " ".into(),
+                negated: false,
+            })
+        };
+        let blank_provider_ne = || {
+            ViewExpr::Term(ViewTerm::Provider {
+                op: TextOp::Ne,
+                value: String::new(),
+            })
+        };
+        let matching = || {
+            ViewExpr::Term(ViewTerm::Contains {
+                value: "hello".into(),
+                negated: false,
+            })
+        };
+        let absent = || {
+            ViewExpr::Term(ViewTerm::Contains {
+                value: "absent".into(),
+                negated: false,
+            })
+        };
+        let not = |x: ViewExpr| ViewExpr::Not(Box::new(x));
+        let and = |a: ViewExpr, b: ViewExpr| ViewExpr::And(Box::new(a), Box::new(b));
+        let or = |a: ViewExpr, b: ViewExpr| ViewExpr::Or(Box::new(a), Box::new(b));
+        for (label, expr) in [
+            ("NOT blank", not(blank())),
+            ("NOT blank provider!=", not(blank_provider_ne())),
+            ("NOT NOT blank", not(not(blank()))),
+            ("NOT (blank AND matching)", not(and(blank(), matching()))),
+            ("NOT (matching AND blank)", not(and(matching(), blank()))),
+            ("NOT (blank OR absent)", not(or(blank(), absent()))),
+            ("matching OR NOT blank", or(matching(), not(blank()))),
+            ("NOT blank OR matching", or(not(blank()), matching())),
+            ("matching AND NOT blank", and(matching(), not(blank()))),
+            // Poison regardless of a deciding sibling / order.
+            ("matching OR blank", or(matching(), blank())),
+            ("blank OR matching", or(blank(), matching())),
+        ] {
+            assert!(!expr.matches(&e, 100_000_000), "{label} must not match");
+            let view = CompiledView {
+                expr,
+                now_key: 100_000_000,
+                source_text: String::new(),
+            };
+            assert!(
+                view.evaluate(std::slice::from_ref(&e)).is_empty(),
+                "compiled {label} must not match"
+            );
+        }
+        // Non-blank composition is unaffected.
+        assert!(not(absent()).matches(&e, 100_000_000));
+        assert!(or(matching(), absent()).matches(&e, 100_000_000));
+        assert!(and(matching(), not(absent())).matches(&e, 100_000_000));
+        assert!(!not(matching()).matches(&e, 100_000_000));
     }
 }
