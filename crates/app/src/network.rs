@@ -25,7 +25,19 @@
 //! Remote delete is confirmation-gated (permanent, no trash).
 //!
 //! Honest limits: HTTP(S) listings are read-only autoindex
-//! parsing, and uploads/downloads are whole-file in memory. Folder paste-upload and Ctrl+D folder
+//! parsing. Uploads stream from disk on every writable
+//! protocol. Downloads stream to a temp file in the
+//! destination folder and publish by rename/link only on
+//! success, so cancel/failure leaves no partial file and an
+//! existing destination is never overwritten: SMB reads in
+//! bounded offset chunks and WebDAV/HTTP in bounded `Range`
+//! chunks (a server without range support falls back to one
+//! capped whole-body read, written out in slices), while
+//! FTP/SFTP core clients expose only whole-file reads, so
+//! those two still buffer one capped file in memory before
+//! slice-writing it (chief1841). FTP folder download still
+//! runs the core walk (resume + mtime), which buffers each
+//! file the same way. Folder paste-upload and Ctrl+D folder
 //! download recurse on every protocol (FTP via the core
 //! MKD/STOR and LIST/RETR walks; WebDAV/SFTP/SMB/HTTP-download via
 //! the protocol-neutral tree walker below, each with per-item
@@ -54,6 +66,7 @@ use crabby_core::smb::{self, DirEntry as SmbDirEntry};
 use crabby_core::{HttpClient, NtlmCredentials, SmbClient, SmbOptions, Url};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::io::Write as _;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Protocol {
@@ -538,13 +551,295 @@ pub(crate) struct RemoteDeleteReport {
 const REMOTE_WALK_MAX_DEPTH: usize = 64;
 const REMOTE_WALK_MAX_ENTRIES: usize = 100_000;
 
+/// Streaming download chunk: one bounded read/write step, so
+/// progress and cancellation land between chunks and a large
+/// file is never held whole where the backend can read at an
+/// offset / by range (chief1841).
+const DOWNLOAD_STREAM_CHUNK_BYTES: u64 = 256 * 1024;
+/// SMB offset-read chunk: core negotiates `max_read_size`
+/// privately and falls back to 64 KiB, so request no more
+/// than that from the app layer.
+const DOWNLOAD_SMB_CHUNK_BYTES: u32 = 64 * 1024;
+/// The whole-file cap every core client already enforced
+/// (HTTP/DAV body, FTP transfer, SFTP and SMB reads are all
+/// 1 GiB), kept as a streaming cap: exceeding it mid-stream
+/// is an error and the temp file is removed.
+const DOWNLOAD_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Why a streamed download stopped. `Cancelled` is distinct
+/// so the tree walker can stop the whole walk instead of
+/// recording a per-file error and continuing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StreamDownloadError {
+    Cancelled,
+    CapExceeded(u64),
+    /// Remote/protocol failure, already user-facing.
+    Failed(String),
+    /// Local disk failure (temp create/write/publish).
+    Local(String),
+}
+
+impl StreamDownloadError {
+    fn message(&self) -> String {
+        match self {
+            StreamDownloadError::Cancelled => i18n::t("net.cancelled"),
+            StreamDownloadError::CapExceeded(cap) => {
+                format!("download exceeds {cap} byte cap")
+            }
+            StreamDownloadError::Failed(e) | StreamDownloadError::Local(e) => e.clone(),
+        }
+    }
+}
+
+/// Sink for one streamed download: enforces the cap before
+/// writing each chunk, counts bytes, and reports progress
+/// (`progress(done, total_hint)`; `false` cancels) after
+/// each chunk.
+struct DownloadSink<'a> {
+    writer: &'a mut dyn std::io::Write,
+    progress: &'a mut dyn FnMut(u64, u64) -> bool,
+    total_hint: u64,
+    cap: u64,
+    done: u64,
+}
+
+impl DownloadSink<'_> {
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), StreamDownloadError> {
+        if self.done + chunk.len() as u64 > self.cap {
+            return Err(StreamDownloadError::CapExceeded(self.cap));
+        }
+        self.writer
+            .write_all(chunk)
+            .map_err(|e| StreamDownloadError::Local(e.to_string()))?;
+        self.done += chunk.len() as u64;
+        if !(self.progress)(self.done, self.total_hint) {
+            return Err(StreamDownloadError::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// Write an already-buffered body in slices, so cap,
+    /// progress, and cancellation still apply between slices
+    /// even where the backend had to buffer the file.
+    fn write_sliced(&mut self, data: &[u8]) -> Result<(), StreamDownloadError> {
+        // Empty body: nothing to write; the caller's final
+        // progress check still honours a pending cancel.
+        for slice in data.chunks(DOWNLOAD_STREAM_CHUNK_BYTES as usize) {
+            self.write_chunk(slice)?;
+        }
+        Ok(())
+    }
+}
+
+/// One `Range` response: `partial` is a 206; a 200 means the
+/// server ignored the range and sent the whole body (core
+/// caps that body at the requested range length, so a 200
+/// that arrives at all is the complete file).
+struct RangeChunk {
+    data: Vec<u8>,
+    partial: bool,
+    total: Option<u64>,
+}
+
+enum RangeFetchError {
+    /// 416: range start is at/past EOF.
+    NotSatisfiable,
+    /// The bounded range body hit its cap: the server
+    /// ignored `Range` on a file larger than one chunk.
+    BodyCap,
+    Failed(String),
+}
+
+/// Total from a `Content-Range: bytes <a>-<b>/<total>` value.
+fn parse_content_range_total(value: Option<&str>) -> Option<u64> {
+    value?
+        .rsplit_once('/')
+        .and_then(|(_, total)| total.trim().parse().ok())
+}
+
+/// Download by bounded `Range` chunks (WebDAV/HTTP). A
+/// server without range support is detected on the first
+/// chunk (416 on an empty file, or the whole body hitting
+/// the chunk cap) and falls back to `fetch_whole`, one
+/// capped whole-body read written out in slices — honest
+/// buffering, never a silent truncation.
+fn download_via_ranges(
+    sink: &mut DownloadSink<'_>,
+    mut fetch: impl FnMut(u64, u64) -> Result<RangeChunk, RangeFetchError>,
+    mut fetch_whole: impl FnMut() -> Result<Vec<u8>, String>,
+) -> Result<u64, StreamDownloadError> {
+    let mut offset: u64 = 0;
+    loop {
+        let end = offset + DOWNLOAD_STREAM_CHUNK_BYTES - 1;
+        let chunk = match fetch(offset, end) {
+            Ok(chunk) => chunk,
+            Err(RangeFetchError::NotSatisfiable) if offset == 0 => {
+                let data = fetch_whole().map_err(StreamDownloadError::Failed)?;
+                sink.write_sliced(&data)?;
+                return Ok(sink.done);
+            }
+            Err(RangeFetchError::NotSatisfiable) => return Ok(sink.done),
+            Err(RangeFetchError::BodyCap) if offset == 0 => {
+                let data = fetch_whole().map_err(StreamDownloadError::Failed)?;
+                sink.write_sliced(&data)?;
+                return Ok(sink.done);
+            }
+            Err(RangeFetchError::BodyCap) => {
+                return Err(StreamDownloadError::Failed(
+                    "range response exceeds chunk cap".to_string(),
+                ));
+            }
+            Err(RangeFetchError::Failed(e)) => return Err(StreamDownloadError::Failed(e)),
+        };
+        if !chunk.partial {
+            if offset != 0 {
+                return Err(StreamDownloadError::Failed(
+                    "server ignored Range mid-download".to_string(),
+                ));
+            }
+            sink.write_sliced(&chunk.data)?;
+            return Ok(sink.done);
+        }
+        if chunk.data.len() as u64 > DOWNLOAD_STREAM_CHUNK_BYTES {
+            return Err(StreamDownloadError::Failed(
+                "range response larger than requested".to_string(),
+            ));
+        }
+        if chunk.data.is_empty() {
+            return Ok(sink.done);
+        }
+        let len = chunk.data.len() as u64;
+        sink.write_chunk(&chunk.data)?;
+        offset += len;
+        match chunk.total {
+            Some(total) if offset >= total => return Ok(sink.done),
+            Some(_) => {}
+            None if len < DOWNLOAD_STREAM_CHUNK_BYTES => return Ok(sink.done),
+            None => {}
+        }
+    }
+}
+
+/// Stream `rel` into a temp file in `dest`'s folder, then
+/// publish it: hard-link (atomic, fails if `dest` appeared
+/// meanwhile) or, with `replace_existing`, rename over.
+/// Cancel/failure/cap removes the temp file, so no partial
+/// file ever claims to be the download and an existing
+/// destination is never overwritten unless replacing was
+/// explicitly requested (the open-in-temp-folder path).
+fn download_ops_to_file(
+    ops: &mut dyn RemoteTreeOps,
+    rel: &str,
+    dest: &Path,
+    total_hint: u64,
+    cap: u64,
+    replace_existing: bool,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<u64, StreamDownloadError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| StreamDownloadError::Local(format!("bad local path: {}", dest.display())))?;
+    let mut temp: Option<(PathBuf, std::fs::File)> = None;
+    for _ in 0..100 {
+        let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{name}.crabby-part-{}-{n}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                temp = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(StreamDownloadError::Local(e.to_string())),
+        }
+    }
+    let Some((temp_path, mut file)) = temp else {
+        return Err(StreamDownloadError::Local(
+            "could not create a temp download file".to_string(),
+        ));
+    };
+    let result = ops
+        .tree_download_to_writer(rel, &mut file, total_hint, cap, progress)
+        .and_then(|bytes| {
+            file.flush()
+                .map_err(|e| StreamDownloadError::Local(e.to_string()))?;
+            // Final cancel check before publishing: covers
+            // empty files and a cancel that landed during a
+            // buffered backend read.
+            if !progress(bytes, total_hint) {
+                return Err(StreamDownloadError::Cancelled);
+            }
+            Ok(bytes)
+        });
+    drop(file);
+    let bytes = match result {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(e);
+        }
+    };
+    let publish = if replace_existing {
+        std::fs::rename(&temp_path, dest)
+    } else {
+        match std::fs::hard_link(&temp_path, dest) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&temp_path);
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+            // Filesystem without hard links: fall back to a
+            // checked rename (still never overwriting).
+            Err(_) if !dest.exists() => std::fs::rename(&temp_path, dest),
+            Err(e) => Err(e),
+        }
+    };
+    match publish {
+        Ok(()) => Ok(bytes),
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp_path);
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                Err(StreamDownloadError::Local(format!(
+                    "{}: skipped, local file already exists",
+                    dest.display()
+                )))
+            } else {
+                Err(StreamDownloadError::Local(e.to_string()))
+            }
+        }
+    }
+}
+
 /// The single-item operations the tree walker needs, addressed by
 /// path relative to the connection root (`""` = root), matching
 /// `RemoteSession`'s own addressing. Implemented by the live
 /// session and by an in-memory fake in tests.
 trait RemoteTreeOps {
     fn tree_list(&mut self, rel: &str) -> Result<Vec<RemoteEntry>, String>;
-    fn tree_download(&mut self, rel: &str) -> Result<Vec<u8>, String>;
+    /// Stream `rel` to `writer` in bounded chunks where the
+    /// backend allows it (SMB offset reads, WebDAV/HTTP
+    /// ranges); FTP/SFTP buffer one capped file in core and
+    /// slice-write it here. `cap` is a streaming cap,
+    /// `progress(done, total_hint)` returning `false`
+    /// cancels between chunks. Returns bytes written.
+    fn tree_download_to_writer(
+        &mut self,
+        rel: &str,
+        writer: &mut dyn std::io::Write,
+        total_hint: u64,
+        cap: u64,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<u64, StreamDownloadError>;
     /// Stream one local file to `rel`; returns bytes sent.
     /// Implementations must not hold the file whole in memory
     /// (the test fake may, it is in-memory by design).
@@ -846,22 +1141,34 @@ fn download_tree_inner(
                 child_local.display()
             ));
         } else {
-            match ops.tree_download(&child_rel) {
-                Ok(data) => match std::fs::write(&child_local, &data) {
-                    Ok(()) => {
-                        report.files_downloaded += 1;
-                        report.bytes_downloaded += data.len() as u64;
-                    }
-                    Err(e) => {
-                        // Never leave a partial file claiming to
-                        // be the download.
-                        let _ = std::fs::remove_file(&child_local);
-                        report
-                            .errors
-                            .push(format!("{}: {e}", child_local.display()));
-                    }
-                },
-                Err(e) => report.errors.push(format!("{child_rel}: {e}")),
+            // Streamed into a temp file in this folder and
+            // published only on success (chief1841): cancel
+            // or failure leaves no partial file, and the
+            // publish step never overwrites an existing file.
+            // Byte progress maps back to the walker's item
+            // progress so cancellation lands between chunks
+            // without corrupting the item count.
+            let items_done =
+                (report.files_downloaded + report.dirs_created + report.dirs_existing) as u64;
+            let mut byte_progress = |_done: u64, _total: u64| progress(items_done, 0);
+            match download_ops_to_file(
+                ops,
+                &child_rel,
+                &child_local,
+                entry.size,
+                DOWNLOAD_MAX_BYTES,
+                false,
+                &mut byte_progress,
+            ) {
+                Ok(bytes) => {
+                    report.files_downloaded += 1;
+                    report.bytes_downloaded += bytes;
+                }
+                Err(StreamDownloadError::Cancelled) => {
+                    report.cancelled = true;
+                    return;
+                }
+                Err(e) => report.errors.push(format!("{child_rel}: {}", e.message())),
             }
         }
     }
@@ -1315,21 +1622,94 @@ impl RemoteSession {
         }
     }
 
-    fn download(&mut self, rel: &str) -> Result<Vec<u8>, String> {
+    /// Stream one remote file to `writer` (chief1841).
+    /// SMB reads at bounded offsets and WebDAV/HTTP by
+    /// bounded `Range` chunks, so those never hold the file
+    /// whole; FTP (`retr`/`retr_from` return the whole tail,
+    /// no length-bounded read in core) and SFTP (`read_file`
+    /// only) still buffer one capped file in memory and
+    /// slice-write it — progress/cancel/cap apply between
+    /// slices, but the read itself cannot be interrupted.
+    fn download_to_writer(
+        &mut self,
+        rel: &str,
+        writer: &mut dyn std::io::Write,
+        total_hint: u64,
+        cap: u64,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<u64, StreamDownloadError> {
         let full = self.full(rel);
+        let failed = |e: &dyn std::fmt::Display| {
+            i18n::tf("net.download_failed", &[("error", &e.to_string())])
+        };
+        let mut sink = DownloadSink {
+            writer,
+            progress,
+            total_hint,
+            cap,
+            done: 0,
+        };
         match &mut self.client {
-            Client::Dav(dav) => dav
-                .get(rel)
-                .map_err(|e| i18n::tf("net.download_failed", &[("error", &e.to_string())])),
-            Client::Ftp(ftp) => ftp
-                .retr(&format!("/{}", full))
-                .map_err(|e| i18n::tf("net.download_failed", &[("error", &e.to_string())])),
-            Client::Smb(smb) => smb
-                .read_file(&full.replace('/', "\\"))
-                .map_err(|e| i18n::tf("net.download_failed", &[("error", &e.to_string())])),
-            Client::Sftp(sftp) => sftp
-                .read_file(&full)
-                .map_err(|e| i18n::tf("net.download_failed", &[("error", &e.to_string())])),
+            Client::Dav(dav) => {
+                let dav = &*dav;
+                download_via_ranges(
+                    &mut sink,
+                    |start, end| match dav.get_range(rel, start, Some(end)) {
+                        Ok(range) => Ok(RangeChunk {
+                            total: parse_content_range_total(range.content_range.as_deref()),
+                            data: range.data,
+                            partial: range.partial,
+                        }),
+                        Err(NetError::Http { status: 416, .. }) => {
+                            Err(RangeFetchError::NotSatisfiable)
+                        }
+                        Err(NetError::Invalid(msg)) if msg.contains("byte cap") => {
+                            Err(RangeFetchError::BodyCap)
+                        }
+                        Err(e) => Err(RangeFetchError::Failed(failed(&e))),
+                    },
+                    || dav.get(rel).map_err(|e| failed(&e)),
+                )
+            }
+            Client::Ftp(ftp) => {
+                let data = ftp
+                    .retr(&format!("/{}", full))
+                    .map_err(|e| StreamDownloadError::Failed(failed(&e)))?;
+                sink.write_sliced(&data)?;
+                Ok(sink.done)
+            }
+            Client::Smb(smb) => {
+                let created = smb
+                    .create(&smb::CreateRequest::open_read(&full.replace('/', "\\")))
+                    .map_err(|e| StreamDownloadError::Failed(failed(&e)))?;
+                let result = (|| {
+                    if created.end_of_file > cap {
+                        return Err(StreamDownloadError::CapExceeded(cap));
+                    }
+                    loop {
+                        if created.end_of_file > 0 && sink.done >= created.end_of_file {
+                            break;
+                        }
+                        let part = smb
+                            .read(&created.file_id, sink.done, DOWNLOAD_SMB_CHUNK_BYTES)
+                            .map_err(|e| StreamDownloadError::Failed(failed(&e)))?;
+                        if part.is_empty() {
+                            break;
+                        }
+                        sink.write_chunk(&part)?;
+                    }
+                    Ok(sink.done)
+                })();
+                let _ = smb.close(&created.file_id);
+                result
+            }
+            Client::Sftp(sftp) => {
+                let data = sftp
+                    .read_file(&full)
+                    .map_err(|e| StreamDownloadError::Failed(failed(&e)))?;
+                sink.write_sliced(&data)?;
+                Ok(sink.done)
+            }
             Client::Http { client, base } => {
                 let url = format!(
                     "{}://{}{}/{}",
@@ -1338,14 +1718,41 @@ impl RemoteSession {
                     base.path.trim_end_matches('/'),
                     percent_encode(rel)
                 );
-                let resp = client
-                    .get(&url)
-                    .map_err(|e| i18n::tf("net.download_failed", &[("error", &e.to_string())]))?;
-                if resp.is_success() {
-                    Ok(resp.body)
-                } else {
-                    Err(format!("HTTP {} {}", resp.status, resp.reason))
-                }
+                let client = &*client;
+                download_via_ranges(
+                    &mut sink,
+                    |start, end| {
+                        let mut ranged = client.clone();
+                        ranged.max_body_bytes = ranged.max_body_bytes.min(end - start + 1);
+                        let headers = vec![("Range".to_string(), format!("bytes={start}-{end}"))];
+                        match ranged.request("GET", &url, &headers, None) {
+                            Ok(resp) if resp.status == 206 || resp.status == 200 => {
+                                Ok(RangeChunk {
+                                    total: parse_content_range_total(resp.header("Content-Range")),
+                                    data: resp.body,
+                                    partial: resp.status == 206,
+                                })
+                            }
+                            Ok(resp) if resp.status == 416 => Err(RangeFetchError::NotSatisfiable),
+                            Ok(resp) => Err(RangeFetchError::Failed(format!(
+                                "HTTP {} {}",
+                                resp.status, resp.reason
+                            ))),
+                            Err(NetError::Invalid(msg)) if msg.contains("byte cap") => {
+                                Err(RangeFetchError::BodyCap)
+                            }
+                            Err(e) => Err(RangeFetchError::Failed(failed(&e))),
+                        }
+                    },
+                    || {
+                        let resp = client.get(&url).map_err(|e| failed(&e))?;
+                        if resp.is_success() {
+                            Ok(resp.body)
+                        } else {
+                            Err(format!("HTTP {} {}", resp.status, resp.reason))
+                        }
+                    },
+                )
             }
         }
     }
@@ -1408,9 +1815,11 @@ impl RemoteSession {
     }
 
     /// Recursively download a remote folder tree into `local`:
-    /// FTP via the core LIST + RETR walk, every other protocol
-    /// (HTTP autoindex included) via the tree walker. The report
-    /// carries per-file errors for partial downloads.
+    /// FTP via the core LIST + RETR walk (kept for its resume
+    /// and mtime handling; it still buffers each file), every
+    /// other protocol (HTTP autoindex included) via the tree
+    /// walker, streaming each file to a temp file first. The
+    /// report carries per-file errors for partial downloads.
     fn download_dir(
         &mut self,
         rel: &str,
@@ -1554,8 +1963,15 @@ impl RemoteTreeOps for RemoteSession {
     fn tree_list(&mut self, rel: &str) -> Result<Vec<RemoteEntry>, String> {
         self.list(rel).map_err(|e| e.message)
     }
-    fn tree_download(&mut self, rel: &str) -> Result<Vec<u8>, String> {
-        self.download(rel)
+    fn tree_download_to_writer(
+        &mut self,
+        rel: &str,
+        writer: &mut dyn std::io::Write,
+        total_hint: u64,
+        cap: u64,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<u64, StreamDownloadError> {
+        self.download_to_writer(rel, writer, total_hint, cap, progress)
     }
     fn tree_upload_file(&mut self, rel: &str, local: &Path) -> Result<u64, String> {
         self.upload_file(rel, local)
@@ -2349,32 +2765,38 @@ impl SessionOp {
                 if !progress(0, size) {
                     i18n::t("net.cancelled")
                 } else {
-                    match session.download(&rel) {
+                    // Streamed to a temp file beside the target
+                    // and renamed over it only on success, so a
+                    // cancelled/failed open never leaves a
+                    // partial file to launch.
+                    let dir = std::env::temp_dir().join("crabbyfiles-network");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let path = dir.join(&name);
+                    match download_ops_to_file(
+                        &mut session,
+                        &rel,
+                        &path,
+                        size,
+                        DOWNLOAD_MAX_BYTES,
+                        true,
+                        progress,
+                    ) {
                         Ok(bytes) => {
-                            if !progress(size, size) {
-                                i18n::t("net.cancelled")
-                            } else {
-                                let dir = std::env::temp_dir().join("crabbyfiles-network");
-                                let _ = std::fs::create_dir_all(&dir);
-                                let path = dir.join(&name);
-                                match std::fs::write(&path, &bytes) {
-                                    Ok(()) => {
-                                        open_path = Some(path);
-                                        i18n::tf(
-                                            "net.downloaded_opening",
-                                            &[
-                                                ("name", &name),
-                                                ("size", &i18n::fmt_size(bytes.len() as u64)),
-                                            ],
-                                        )
-                                    }
-                                    Err(e) => {
-                                        i18n::tf("common.save_failed", &[("error", &e.to_string())])
-                                    }
-                                }
-                            }
+                            open_path = Some(path);
+                            i18n::tf(
+                                "net.downloaded_opening",
+                                &[("name", &name), ("size", &i18n::fmt_size(bytes))],
+                            )
                         }
-                        Err(e) => e,
+                        Err(StreamDownloadError::Cancelled) => i18n::t("net.cancelled"),
+                        Err(StreamDownloadError::Local(e)) => {
+                            i18n::tf("common.save_failed", &[("error", &e)])
+                        }
+                        Err(StreamDownloadError::CapExceeded(cap)) => i18n::tf(
+                            "net.download_failed",
+                            &[("error", &format!("download exceeds {cap} byte cap"))],
+                        ),
+                        Err(StreamDownloadError::Failed(e)) => e,
                     }
                 }
             }
@@ -2419,23 +2841,40 @@ impl SessionOp {
                 } else if !progress(0, size) {
                     i18n::t("net.cancelled")
                 } else {
-                    match session.download(&rel) {
-                        Ok(bytes) => {
-                            if !progress(size, size) {
-                                i18n::t("net.cancelled")
-                            } else {
-                                match std::fs::write(&dest, &bytes) {
-                                    Ok(()) => i18n::tf(
-                                        "net.downloaded_to",
-                                        &[("name", &name), ("path", &dest.display().to_string())],
-                                    ),
-                                    Err(e) => {
-                                        i18n::tf("common.save_failed", &[("error", &e.to_string())])
-                                    }
-                                }
-                            }
+                    // Streamed to a temp file in the destination
+                    // folder, published only on success; a name
+                    // taken since the click gets the next unique
+                    // name instead of being overwritten.
+                    let dest = if dest.exists() {
+                        match dest.parent() {
+                            Some(parent) => unique_download_path(parent, &name, false),
+                            None => dest,
                         }
-                        Err(e) => e,
+                    } else {
+                        dest
+                    };
+                    match download_ops_to_file(
+                        &mut session,
+                        &rel,
+                        &dest,
+                        size,
+                        DOWNLOAD_MAX_BYTES,
+                        false,
+                        progress,
+                    ) {
+                        Ok(_) => i18n::tf(
+                            "net.downloaded_to",
+                            &[("name", &name), ("path", &dest.display().to_string())],
+                        ),
+                        Err(StreamDownloadError::Cancelled) => i18n::t("net.cancelled"),
+                        Err(StreamDownloadError::Local(e)) => {
+                            i18n::tf("common.save_failed", &[("error", &e)])
+                        }
+                        Err(StreamDownloadError::CapExceeded(cap)) => i18n::tf(
+                            "net.download_failed",
+                            &[("error", &format!("download exceeds {cap} byte cap"))],
+                        ),
+                        Err(StreamDownloadError::Failed(e)) => e,
                     }
                 }
             }
@@ -4789,6 +5228,10 @@ mod tests {
         nodes: std::collections::BTreeMap<String, FakeNode>,
         fail_upload: HashSet<String>,
         fail_delete: HashSet<String>,
+        /// Downloads that error after their first slice.
+        fail_download: HashSet<String>,
+        /// Every streamed download, in order (chief1841).
+        streamed_downloads: Vec<String>,
         /// Extra listing rows a hostile/buggy server might send.
         extra_listing: HashMap<String, Vec<RemoteEntry>>,
     }
@@ -4834,11 +5277,37 @@ mod tests {
             }
             Ok(out)
         }
-        fn tree_download(&mut self, rel: &str) -> Result<Vec<u8>, String> {
-            match self.nodes.get(rel) {
-                Some(FakeNode::File(data)) => Ok(data.clone()),
-                _ => Err(format!("no such file: {rel}")),
+        fn tree_download_to_writer(
+            &mut self,
+            rel: &str,
+            writer: &mut dyn std::io::Write,
+            total_hint: u64,
+            cap: u64,
+            progress: &mut dyn FnMut(u64, u64) -> bool,
+        ) -> Result<u64, StreamDownloadError> {
+            self.streamed_downloads.push(rel.to_string());
+            let data = match self.nodes.get(rel) {
+                Some(FakeNode::File(data)) => data.clone(),
+                _ => return Err(StreamDownloadError::Failed(format!("no such file: {rel}"))),
+            };
+            // Tiny slices so progress/cancel/cap land
+            // mid-file in tests, like a chunked backend.
+            let mut sink = DownloadSink {
+                writer,
+                progress,
+                total_hint,
+                cap,
+                done: 0,
+            };
+            for (i, slice) in data.chunks(4).enumerate() {
+                sink.write_chunk(slice)?;
+                if i == 0 && self.fail_download.contains(rel) {
+                    return Err(StreamDownloadError::Failed(
+                        "connection dropped".to_string(),
+                    ));
+                }
             }
+            Ok(sink.done)
         }
         fn tree_upload_file(&mut self, rel: &str, local: &Path) -> Result<u64, String> {
             if self.fail_upload.contains(rel) {
@@ -5013,6 +5482,195 @@ mod tests {
         ] {
             assert!(errors.contains(needle), "missing {needle:?} in {errors}");
         }
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    fn dir_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn chief1841_streamed_single_file_roundtrip() {
+        let local = tree_tempdir("stream-single");
+        let payload: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let mut fake = FakeTree::default();
+        fake.file("big.bin", &payload);
+        fake.file("empty.bin", b"");
+        let dest = local.join("out.bin");
+        let mut seen: Vec<u64> = Vec::new();
+        let bytes = download_ops_to_file(
+            &mut fake,
+            "big.bin",
+            &dest,
+            payload.len() as u64,
+            DOWNLOAD_MAX_BYTES,
+            false,
+            &mut |done, _| {
+                seen.push(done);
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(bytes, payload.len() as u64);
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        assert!(seen.len() > 1, "progress landed between chunks: {seen:?}");
+        assert_eq!(seen.last(), Some(&(payload.len() as u64)));
+        assert_eq!(fake.streamed_downloads, ["big.bin"]);
+        assert_eq!(dir_names(&local), ["out.bin"], "no temp left behind");
+
+        let empty_dest = local.join("empty.bin");
+        let bytes = download_ops_to_file(
+            &mut fake,
+            "empty.bin",
+            &empty_dest,
+            0,
+            DOWNLOAD_MAX_BYTES,
+            false,
+            &mut |_, _| true,
+        )
+        .unwrap();
+        assert_eq!(bytes, 0);
+        assert_eq!(std::fs::read(&empty_dest).unwrap(), b"");
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn chief1841_tree_download_streams_and_skips_unsafe_and_existing() {
+        let local = tree_tempdir("stream-tree");
+        std::fs::write(local.join("a.txt"), b"mine").unwrap();
+        let mut fake = FakeTree::default();
+        fake.dir("Photos");
+        fake.file("Photos/a.txt", b"theirs");
+        fake.dir("Photos/sub");
+        fake.file("Photos/sub/c.txt", b"gamma-gamma-gamma");
+        fake.nodes
+            .insert("Photos/link".to_string(), FakeNode::Link { is_dir: false });
+        fake.extra_listing.insert(
+            "Photos".to_string(),
+            vec![RemoteEntry {
+                name: "../evil.txt".to_string(),
+                is_dir: false,
+                is_symlink: false,
+                size: 1,
+                modified_unix: 0,
+            }],
+        );
+        let report = download_tree(&mut fake, "Photos", &local, &mut |_, _| true).unwrap();
+        assert_eq!(report.files_downloaded, 1);
+        assert_eq!(report.bytes_downloaded, 17);
+        assert_eq!(
+            fake.streamed_downloads,
+            ["Photos/sub/c.txt"],
+            "only the downloadable file was streamed"
+        );
+        assert_eq!(
+            std::fs::read(local.join("sub/c.txt")).unwrap(),
+            b"gamma-gamma-gamma"
+        );
+        assert_eq!(std::fs::read(local.join("a.txt")).unwrap(), b"mine");
+        assert!(!local.join("evil.txt").exists());
+        assert_eq!(dir_names(&local.join("sub")), ["c.txt"], "no temp left");
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn chief1841_cancel_and_failure_leave_no_partial() {
+        // Single file, cancelled after the first chunk.
+        let local = tree_tempdir("stream-cancel");
+        let mut fake = FakeTree::default();
+        fake.file("big.bin", &[7u8; 100]);
+        let dest = local.join("out.bin");
+        let err = download_ops_to_file(
+            &mut fake,
+            "big.bin",
+            &dest,
+            100,
+            DOWNLOAD_MAX_BYTES,
+            false,
+            &mut |done, _| done == 0,
+        )
+        .unwrap_err();
+        assert_eq!(err, StreamDownloadError::Cancelled);
+        assert!(!dest.exists());
+        assert_eq!(dir_names(&local), Vec::<String>::new(), "temp removed");
+
+        // Single file, backend drops mid-stream.
+        fake.fail_download.insert("big.bin".to_string());
+        let err = download_ops_to_file(
+            &mut fake,
+            "big.bin",
+            &dest,
+            100,
+            DOWNLOAD_MAX_BYTES,
+            false,
+            &mut |_, _| true,
+        )
+        .unwrap_err();
+        assert!(err.message().contains("connection dropped"), "{err:?}");
+        assert!(!dest.exists());
+        assert_eq!(dir_names(&local), Vec::<String>::new(), "temp removed");
+        let _ = std::fs::remove_dir_all(&local);
+
+        // Tree: cancel lands mid-file and stops the walk.
+        let local = tree_tempdir("stream-tree-cancel");
+        let mut fake = FakeTree::default();
+        fake.dir("Photos");
+        fake.file("Photos/a.bin", &[9u8; 100]);
+        fake.file("Photos/b.bin", &[9u8; 100]);
+        let mut calls = 0;
+        let report = download_tree(&mut fake, "Photos", &local, &mut |_, _| {
+            calls += 1;
+            calls <= 2
+        })
+        .unwrap();
+        assert!(report.cancelled, "{report:?}");
+        assert_eq!(report.files_downloaded, 0);
+        assert_eq!(dir_names(&local), Vec::<String>::new(), "no partial/temp");
+        let _ = std::fs::remove_dir_all(&local);
+
+        // Tree: one file drops mid-stream, sibling still lands.
+        let local = tree_tempdir("stream-tree-fail");
+        let mut fake = FakeTree::default();
+        fake.dir("Photos");
+        fake.file("Photos/a.bin", &[9u8; 100]);
+        fake.file("Photos/b.bin", b"beta");
+        fake.fail_download.insert("Photos/a.bin".to_string());
+        let report = download_tree(&mut fake, "Photos", &local, &mut |_, _| true).unwrap();
+        assert_eq!(report.files_downloaded, 1);
+        assert!(report.errors.join("\n").contains("connection dropped"));
+        assert!(!local.join("a.bin").exists());
+        assert_eq!(std::fs::read(local.join("b.bin")).unwrap(), b"beta");
+        assert_eq!(dir_names(&local), ["b.bin"], "no partial/temp");
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn chief1841_cap_exceeded_removes_temp() {
+        let local = tree_tempdir("stream-cap");
+        let mut fake = FakeTree::default();
+        fake.file("big.bin", &[7u8; 100]);
+        let dest = local.join("out.bin");
+        let err = download_ops_to_file(&mut fake, "big.bin", &dest, 100, 10, false, &mut |_, _| {
+            true
+        })
+        .unwrap_err();
+        assert_eq!(err, StreamDownloadError::CapExceeded(10));
+        assert!(!dest.exists());
+        assert_eq!(dir_names(&local), Vec::<String>::new(), "temp removed");
+
+        // Exactly at the cap succeeds.
+        let bytes =
+            download_ops_to_file(&mut fake, "big.bin", &dest, 100, 100, false, &mut |_, _| {
+                true
+            })
+            .unwrap();
+        assert_eq!(bytes, 100);
+        assert_eq!(std::fs::read(&dest).unwrap(), [7u8; 100]);
         let _ = std::fs::remove_dir_all(&local);
     }
 
