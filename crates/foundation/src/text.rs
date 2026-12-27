@@ -395,11 +395,39 @@ pub fn valid_record_text_short(t: &str, w: &str, m: usize) -> Result<(), String>
     Ok(())
 }
 
+/// RFC 5545 folding at 75 octets, UTF-8 boundary safe.
+pub fn fold_line(line: &str, out: &mut String) {
+    let mut rest = line;
+    let mut first = true;
+    loop {
+        let budget = if first { 75 } else { 74 };
+        if rest.len() <= budget {
+            if !first {
+                out.push(' ');
+            }
+            out.push_str(rest);
+            out.push_str("\r\n");
+            return;
+        }
+        let mut cut = budget;
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if !first {
+            out.push(' ');
+        }
+        out.push_str(&rest[..cut]);
+        out.push_str("\r\n");
+        rest = &rest[cut..];
+        first = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        bounded_field, escape_field, escape_pipe_comma_field, escape_pipe_field, hex_encode,
-        is_format_char, one_of_field, parse_bool, parse_canonical_u64_field,
+        bounded_field, escape_field, escape_pipe_comma_field, escape_pipe_field, fold_line,
+        hex_encode, is_format_char, one_of_field, parse_bool, parse_canonical_u64_field,
         parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
         unescape_field, unhex, valid_record_text, valid_record_text_short, yes_no_field,
     };
@@ -656,6 +684,27 @@ mod tests {
             valid_record_text_short("//user%40host/path", "label", 64),
             Err("label carries URL credentials; refusing".to_string())
         );
+    }
+
+    #[test]
+    fn fold_line_folds_at_75_octets_utf8_safe() {
+        let mut out = String::new();
+        fold_line("short", &mut out);
+        assert_eq!(out, "short\r\n");
+        let exact = "a".repeat(75);
+        out.clear();
+        fold_line(&exact, &mut out);
+        assert_eq!(out, format!("{exact}\r\n"));
+        let long = "a".repeat(76);
+        out.clear();
+        fold_line(&long, &mut out);
+        assert_eq!(out, format!("{}\r\n a\r\n", "a".repeat(75)));
+        // Multi-byte char straddling the budget moves whole to the
+        // continuation line.
+        let wide = format!("{}\u{e9}", "a".repeat(74));
+        out.clear();
+        fold_line(&wide, &mut out);
+        assert_eq!(out, format!("{}\r\n \u{e9}\r\n", "a".repeat(74)));
     }
 
     #[test]
