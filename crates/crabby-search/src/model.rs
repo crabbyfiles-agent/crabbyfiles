@@ -671,10 +671,19 @@ fn contained_in(token: &str, field: &str) -> bool {
 }
 
 fn token_contained(token: &str, item: &SearchItem) -> bool {
-    let fields = std::iter::once(&item.title)
-        .chain(std::iter::once(&item.subtitle))
-        .chain(item.keywords.iter().take(MAX_KEYWORDS_SCORED));
-    fields.into_iter().any(|f| contained_in(token, f))
+    token_contained_in_fields(token, &item.title, &item.subtitle, &item.keywords)
+}
+
+fn token_contained_in_fields<K: AsRef<str>>(
+    token: &str,
+    title: &str,
+    subtitle: &str,
+    keywords: &[K],
+) -> bool {
+    std::iter::once(title)
+        .chain(std::iter::once(subtitle))
+        .chain(keywords.iter().take(MAX_KEYWORDS_SCORED).map(AsRef::as_ref))
+        .any(|f| contained_in(token, f))
 }
 
 /// Score one token against one field. A quoted phrase is a
@@ -693,28 +702,50 @@ fn field_score(token: &QueryToken, field: &str) -> Option<(i32, Vec<usize>)> {
 /// item when contained in a searchable field. A query of
 /// only negations scores by category weight alone.
 pub fn score_item(query: &str, item: &SearchItem) -> Option<(i32, Vec<usize>)> {
-    let tokens = tokenize_query(query);
+    score_fields(
+        &tokenize_query(query),
+        item.category,
+        &item.title,
+        &item.subtitle,
+        &item.keywords,
+    )
+}
+
+/// [`score_item`] over borrowed fields with the query
+/// already tokenised once: a provider scoring many
+/// entries per keystroke (clipboard) must not rebuild a
+/// probe [`SearchItem`] (id/title/subtitle/keyword
+/// allocations) or re-tokenise the query per entry just
+/// to ask whether the title side matches. Identical
+/// scoring, including field order, keyword cap, and
+/// matched-index collection.
+pub(crate) fn score_fields<K: AsRef<str>>(
+    tokens: &[QueryToken],
+    category: Category,
+    title: &str,
+    subtitle: &str,
+    keywords: &[K],
+) -> Option<(i32, Vec<usize>)> {
     if tokens.is_empty() {
         return Some((0, Vec::new()));
     }
-    let mut total = item.category.weight();
+    let mut total = category.weight();
     let mut matched: Vec<usize> = Vec::new();
-    for token in &tokens {
+    for token in tokens {
         if token.negated {
-            if token_contained(&token.text, item) {
+            if token_contained_in_fields(&token.text, title, subtitle, keywords) {
                 return None;
             }
             continue;
         }
-        let title = field_score(token, &item.title);
-        let keyword = item
-            .keywords
+        let title = field_score(token, title);
+        let keyword = keywords
             .iter()
             .take(MAX_KEYWORDS_SCORED)
-            .filter_map(|k| field_score(token, k))
+            .filter_map(|k| field_score(token, k.as_ref()))
             .map(|(s, _)| s)
             .max();
-        let subtitle = field_score(token, &item.subtitle).map(|(s, _)| s);
+        let subtitle = field_score(token, subtitle).map(|(s, _)| s);
         let best = [
             title.as_ref().map(|(s, _)| *s),
             keyword.map(|s| s.saturating_mul(3) / 4),

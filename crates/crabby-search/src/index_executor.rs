@@ -1359,7 +1359,7 @@ pub struct IndexHit {
 /// path containing `Σ` takes the allocating whole-string
 /// path and every other path folds in place with no
 /// per-entry allocation after the buffer warms up.
-fn fold_query_path_into(buf: &mut String, path: &str) {
+pub(crate) fn fold_lowercase_into(buf: &mut String, path: &str) {
     if path.contains('Σ') {
         *buf = path.to_lowercase();
         return;
@@ -1579,7 +1579,7 @@ pub fn query_manifests(
             let score = if e.rel_path.is_ascii() {
                 query_entry_score_ascii(&e.rel_path, &terms, ext_suffix.as_deref())
             } else {
-                fold_query_path_into(&mut folded_path, &e.rel_path);
+                fold_lowercase_into(&mut folded_path, &e.rel_path);
                 query_entry_score_folded(&folded_path, &terms, ext_suffix.as_deref())
             };
             let Some(score) = score else {
@@ -2860,7 +2860,7 @@ mod tests {
         for rel in paths {
             // Buffer reuse across entries, sigma and
             // non-sigma alike, must not leak prior folds.
-            fold_query_path_into(&mut buf, rel);
+            fold_lowercase_into(&mut buf, rel);
             assert_eq!(buf, rel.to_lowercase(), "fold {rel:?}");
             for terms in &term_sets {
                 for ext in [None, Some(".pdf"), Some(".txt")] {
