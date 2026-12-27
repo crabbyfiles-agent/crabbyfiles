@@ -333,7 +333,14 @@ pub(crate) fn backend_coherent(r: &Rule) -> bool {
                 && r.direction == Direction::Inbound
                 && r.remote.is_none()
         }
-        Backend::Ufw | Backend::Nftables => r.app.is_none(),
+        // UFW application profiles (OpenSSH, Nginx Full) are a
+        // real app-scoped plane whose port set lives in the
+        // editable profile definition: coherent as app scope
+        // (Possible match, same-profile cover), never guessed
+        // as a port range and never invisible. nftables has
+        // no app scope.
+        Backend::Ufw => true,
+        Backend::Nftables => r.app.is_none(),
         Backend::Iptables => {
             r.app.is_none()
                 && r.remote
@@ -796,11 +803,11 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
             // (macOS ALF app verdict vs pf port verdict): an
             // app rule between two identical port rules does
             // not make the later copy load-bearing, and vice
-            // versa. Claiming overlap here only suppressed
-            // valid duplicate findings. (No first-match
-            // backend in the model has app scope, so this
-            // cannot mint a false Conflict either.)
-            _ => false,
+            // versa. UFW is the exception: an application
+            // profile IS a port set on the same first-match
+            // plane, so OpenSSH-Allow vs Block-22 overlap is
+            // a real conflict, not silence.
+            _ => a.backend == Backend::Ufw || b.backend == Backend::Ufw,
         }
     };
     let first_match_plane = |b: Backend| !matches!(b, Backend::WindowsDefender | Backend::MacPf);
@@ -817,9 +824,13 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
     // duplicate copies from exhausting the union candidate cap.
     let mut unreachable = vec![false; rules.len()];
     for (j, later) in rules.iter().enumerate() {
-        if !later.enabled || !coherent[j] || later.action == Action::Log {
+        if !later.enabled || later.action == Action::Log {
             continue;
         }
+        // Incoherent scope (forward+remote, app+port, invalid
+        // remote) can never be covered or cover, but it can
+        // conflict: skipping it entirely read as "matches
+        // nothing" and minted definite verdicts past it.
         let mut conflict: Option<RuleFinding> = None;
         let mut covered = false;
         // Earlier terminal rules overlapping `later`, for the
@@ -857,7 +868,7 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
             None
         };
         for (i, earlier) in rules.iter().enumerate().take(j) {
-            if !earlier.enabled || earlier.action == Action::Log || !coherent[i] || unreachable[i] {
+            if !earlier.enabled || earlier.action == Action::Log || unreachable[i] {
                 continue;
             }
             // A Limit covers nothing (over-rate traffic falls
@@ -873,7 +884,9 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
             // Cover candidate first: the pf intervening scan is
             // O(n) per pair and must not run for pairs that do
             // not even cover (that made analysis cubic).
-            let cover_candidate = earlier.action != Action::Limit
+            let cover_candidate = coherent[i]
+                && coherent[j]
+                && earlier.action != Action::Limit
                 && earlier.backend == later.backend
                 && earlier.direction == later.direction
                 && profile_covers(earlier.profile, later.profile)
@@ -884,7 +897,15 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
                     == proto_mask(later.protocol, later.ports.is_some())
                 && scope_covers_id(earlier, i, later, j)
                 && contains_parsed(parsed[i], parsed[j]);
+            // Union cells model ports as a range (portless =
+            // 1-65535): only port-scope vs port-scope or
+            // same-app pairs may enter, or an OpenSSH profile
+            // would union-"shadow" every port rule.
             if union_cands.len() < MAX_UNION_CANDIDATES
+                && coherent[i]
+                && coherent[j]
+                && ((earlier.app.is_none() && later.app.is_none())
+                    || (earlier.app.is_some() && app_ids[i].is_some() && app_ids[i] == app_ids[j]))
                 && matches!(earlier.action, Action::Allow | Action::Block)
                 && first_match_plane(earlier.backend)
                 && earlier.backend == later.backend
@@ -955,7 +976,12 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
                 && profile_overlaps(earlier.profile, later.profile)
                 && protocol_overlaps(earlier.protocol, later.protocol)
                 && scope_overlaps_id(earlier, i, later, j)
-                && (contains_parsed(parsed[i], parsed[j]) || contains_parsed(parsed[j], parsed[i]))
+                && (contains_parsed(parsed[i], parsed[j])
+                    || contains_parsed(parsed[j], parsed[i])
+                    // Forward+remote: the unmodelled other side
+                    // may overlap any remote scope.
+                    || (earlier.direction == Direction::Forward && earlier.remote.is_some())
+                    || (later.direction == Direction::Forward && later.remote.is_some()))
             {
                 conflict = Some(RuleFinding {
                     kind: FindingKind::Conflict,
@@ -1084,7 +1110,6 @@ fn match_state(r: &Rule, packet: &Packet) -> MatchState {
     // Limit leaves the verdict unknown exactly like a possible
     // match (never the deciding rule).
     if !r.enabled
-        || !coherent_rule(r)
         || r.action == Action::Log
         || r.direction != packet.direction
         || !profile_covers(r.profile, packet.profile)
@@ -1092,31 +1117,52 @@ fn match_state(r: &Rule, packet: &Packet) -> MatchState {
     {
         return MatchState::No;
     }
-    // Port scope: app rules carry no ports (coherence), port rules
-    // are decided by the known packet port.
+    // Incoherent scope (forward+remote, UFW profile handled as
+    // app scope, app+port, invalid remote, backend-inexpressible
+    // shape) is UNKNOWN scope, not "matches nothing": it can
+    // only ever be a Possible match, so a definite verdict is
+    // never claimed past it. Known-field exclusions that do
+    // not depend on the unmodelled dimension still apply.
+    let coherent = coherent_rule(r);
     if r.app.is_none() {
-        match (r.ports, packet.port) {
-            (Some((a, b)), Some(p)) if !(a <= p && p <= b) => return MatchState::No,
-            (Some(_), None) => return MatchState::No,
-            _ => {}
-        }
-    }
-    let remote_state = match packet.remote {
-        Some(ip) => {
-            if remote_contains_ip(r.remote.as_deref(), ip) {
-                MatchState::Definite
-            } else {
-                MatchState::No
+        let ports_valid = r.ports.is_none_or(|(a, b)| a >= 1 && a <= b);
+        if ports_valid && r.protocol != Protocol::Icmp {
+            match (r.ports, packet.port) {
+                (Some((a, b)), Some(p)) if !(a <= p && p <= b) => return MatchState::No,
+                (Some(_), None) => return MatchState::No,
+                _ => {}
             }
         }
-        // Unknown remote: a remote-scoped rule may or may not match.
-        None if r.remote.is_some() => MatchState::Possible,
-        None => MatchState::Definite,
+    }
+    let remote_unknown_side = r.direction == Direction::Forward && r.remote.is_some();
+    let remote_invalid = r
+        .remote
+        .as_deref()
+        .is_some_and(|remote| !crate::valid_remote(remote));
+    let remote_state = if remote_unknown_side || remote_invalid {
+        MatchState::Possible
+    } else {
+        match packet.remote {
+            Some(ip) => {
+                if remote_contains_ip(r.remote.as_deref(), ip) {
+                    MatchState::Definite
+                } else {
+                    MatchState::No
+                }
+            }
+            // Unknown remote: a remote-scoped rule may or may not match.
+            None if r.remote.is_some() => MatchState::Possible,
+            None => MatchState::Definite,
+        }
     };
     if remote_state == MatchState::No {
         return MatchState::No;
     }
-    if r.app.is_some() || remote_state == MatchState::Possible || r.action == Action::Limit {
+    if r.app.is_some()
+        || remote_state == MatchState::Possible
+        || r.action == Action::Limit
+        || !coherent
+    {
         MatchState::Possible
     } else {
         MatchState::Definite

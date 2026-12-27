@@ -28,130 +28,13 @@ use crate::{
 /// launder a secret into the snapshot just because it was printed
 /// on a line we quote. The key itself stays, so the message still
 /// says what kind of thing was withheld.
+///
+/// One shared redactor with bundle: two divergent copies meant
+/// `bearer=…`, `--password …`, quoted multiword values, and
+/// credential shapes leaked through whichever copy was weaker,
+/// and `has_secret_assignment` stored such rule names verbatim.
 fn redact_secrets(text: &str) -> String {
-    const KEYS: &[&str] = &[
-        "password",
-        "passwd",
-        "pwd",
-        "secret",
-        "token",
-        "api_key",
-        "api-key",
-        "apikey",
-        "access_key",
-        "private_key",
-        "credential",
-        "credentials",
-        "authorization",
-        "cookie",
-        "set-cookie",
-        "bearer",
-        "sessionid",
-        "session_id",
-        "session",
-    ];
-    // ASCII-lowercasing preserves byte length/indices.
-    let lower = text.to_ascii_lowercase();
-    let bytes = text.as_bytes();
-    let mut redactions: Vec<(usize, usize)> = Vec::new();
-    for key in KEYS {
-        let mut from = 0;
-        while let Some(rel) = lower[from..].find(*key) {
-            let start = from + rel;
-            let mut i = start + key.len();
-            from = i;
-            // `tokenizer=…` is not the `token` key.
-            if bytes.get(i).is_some_and(|b| b.is_ascii_alphanumeric()) {
-                continue;
-            }
-            // Optional closing quote (JSON), then `=`/`:` (or, for
-            // Bearer, plain whitespace) and optional opening quote.
-            if bytes.get(i) == Some(&b'"') || bytes.get(i) == Some(&b'\'') {
-                i += 1;
-            }
-            while bytes.get(i) == Some(&b' ') || bytes.get(i) == Some(&b'\t') {
-                i += 1;
-            }
-            if *key == "bearer" {
-                if i == start + key.len() {
-                    continue;
-                }
-            } else if bytes.get(i) == Some(&b'=') || bytes.get(i) == Some(&b':') {
-                i += 1;
-            } else {
-                continue;
-            }
-            while bytes.get(i) == Some(&b' ') || bytes.get(i) == Some(&b'\t') {
-                i += 1;
-            }
-            let quote = match bytes.get(i) {
-                Some(b'"') => Some(b'"'),
-                Some(b'\'') => Some(b'\''),
-                _ => None,
-            };
-            if quote.is_some() {
-                i += 1;
-            }
-            let value_start = i;
-            // Authorization/Cookie values run to the field
-            // separator (scheme + credential, cookie pairs);
-            // other values are one token.
-            let wide = matches!(*key, "authorization" | "cookie" | "set-cookie");
-            while i < bytes.len() {
-                let b = bytes[i];
-                if quote.is_some_and(|q| b == q)
-                    || b == b'\n'
-                    || b == b'\r'
-                    || b == b';'
-                    || (!wide
-                        && (b.is_ascii_whitespace()
-                            || matches!(b, b',' | b'<' | b'>' | b')' | b']' | b'}')))
-                    || (wide && b == b',')
-                {
-                    break;
-                }
-                i += 1;
-            }
-            if i > value_start && &text[value_start..i] != "[redacted]" {
-                redactions.push((value_start, i));
-            }
-            from = i.max(from);
-        }
-    }
-    // URL userinfo: scheme://user:password@host
-    let mut from = 0;
-    while let Some(rel) = lower[from..].find("://") {
-        let auth_start = from + rel + 3;
-        let auth_end = lower[auth_start..]
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
-            .map(|e| auth_start + e)
-            .unwrap_or(text.len());
-        if let Some(at) = lower[auth_start..auth_end].rfind('@') {
-            if let Some(colon) = lower[auth_start..auth_start + at].find(':') {
-                let (s, e) = (auth_start + colon + 1, auth_start + at);
-                if e > s {
-                    redactions.push((s, e));
-                }
-            }
-        }
-        from = auth_end.max(auth_start);
-    }
-    if redactions.is_empty() {
-        return text.to_string();
-    }
-    redactions.sort_unstable();
-    let mut out = String::with_capacity(text.len());
-    let mut pos = 0;
-    for (s, e) in redactions {
-        if s < pos {
-            continue; // overlapping match already redacted
-        }
-        out.push_str(&text[pos..s]);
-        out.push_str("[redacted]");
-        pos = e;
-    }
-    out.push_str(&text[pos..]);
-    out
+    crate::bundle::redact_secret_tokens(text)
 }
 
 /// Whether an identity field (rule name, app path) itself carries
@@ -169,13 +52,13 @@ fn has_secret_assignment(text: &str) -> bool {
 /// hostile output cannot forge extra log lines, echo a secret,
 /// or flood the UI through escape expansion.
 fn sanitize_excerpt(text: &str, max_chars: usize) -> String {
-    // Scan only a bounded prefix: a flood must not be walked
-    // whole (or redaction-searched whole) before the cap bites.
-    let prefix: String = text.chars().take(max_chars.saturating_add(1)).collect();
-    let truncated_input = prefix.chars().count() > max_chars;
-    let redacted = redact_secrets(&prefix);
+    // Redact an oversized head BEFORE the cap: capping to
+    // max+1 first left a URL userinfo / quoted value whose
+    // terminator lay past the prefix unrecognised, with its
+    // secret head inside the output.
+    let redacted = crate::bundle::redact_before_cap(text, max_chars);
     let mut out = String::new();
-    let mut truncated = truncated_input;
+    let mut truncated = text.chars().count() > max_chars;
     for c in redacted.chars() {
         let piece = if c.is_control() || c == '\\' || c == '"' || crate::is_identity_format_char(c)
         {
@@ -904,18 +787,38 @@ pub fn snapshot_from_netsh(profiles_text: &str, rules_text: Option<&str>) -> Sna
     let detail = if profiles.is_empty() {
         "Read from netsh advfirewall (profile state not understood)".to_string()
     } else {
+        // Per-profile policy is encoded, not collapsed: which
+        // profile allows inbound / locks down is verdict state
+        // a destructive plan's basis must distinguish, even
+        // when the agreed defaults are None.
         let parts: Vec<String> = profiles
             .iter()
             .map(|p| {
                 let label = p.heading;
+                let act = |a: Option<crate::Action>| match a {
+                    Some(crate::Action::Allow) => "allow",
+                    Some(crate::Action::Block) => "block",
+                    Some(crate::Action::Limit) => "limit",
+                    Some(crate::Action::Log) => "log",
+                    None => "unknown",
+                };
                 format!(
-                    "{} {}",
+                    "{} {} in={} out={}{}{}{}",
                     label,
                     match p.state_on {
                         Some(true) => "ON",
                         Some(false) => "OFF",
                         None => "unknown",
-                    }
+                    },
+                    act(p.default_inbound),
+                    act(p.default_outbound),
+                    if p.lockdown { " lockdown" } else { "" },
+                    if p.local_rules_disabled {
+                        " local-rules-off"
+                    } else {
+                        ""
+                    },
+                    if p.gpo_store_only { " gpo-only" } else { "" },
                 )
             })
             .collect();
@@ -1848,6 +1751,10 @@ LocalPort:                            Any
 RemotePort:                           53
 Edge traversal:                       No
 Program:                              Any
+InterfaceTypes:                       Any
+Service:                              Any
+Security:                             NotRequired
+Edge traversal:                       No
 Action:                               Allow
 
 Rule Name:                            Crabby: SSH
@@ -1861,6 +1768,10 @@ Protocol:                             TCP
 LocalPort:                            22
 RemotePort:                           Any
 Program:                              Any
+InterfaceTypes:                       Any
+Service:                              Any
+Security:                             NotRequired
+Edge traversal:                       No
 Action:                               Allow
 
 Rule Name:                            Crabby: SSH
@@ -1875,6 +1786,10 @@ LocalPort:                            2222
 RemotePort:                           Any
 RemoteIP:                             Any
 Program:                              Any
+InterfaceTypes:                       Any
+Service:                              Any
+Security:                             NotRequired
+Edge traversal:                       No
 Action:                               Block
 Ok.
 ";
@@ -2176,7 +2091,7 @@ mod proof74_tests {
         let snap = snapshot_from_netsh(
             "Domain Profile Settings:\nState OFF\nPrivate Profile Settings:\nState OFF\nPublic Profile Settings:\nState OFF\n",
             Some(
-                "Rule Name: Web\nEnabled: Yes\nDirection: In\nProfiles: Public\nAction: Allow\nProtocol: TCP\nLocalIP: Any\nLocalPort: 80\nRemotePort: Any\nRemoteIP: Any\nProgram: Any\n",
+                "Rule Name: Web\nEnabled: Yes\nDirection: In\nProfiles: Public\nAction: Allow\nProtocol: TCP\nLocalIP: Any\nLocalPort: 80\nRemotePort: Any\nRemoteIP: Any\nProgram: Any\nInterfaceTypes: Any\nService: Any\nSecurity: NotRequired\nEdge traversal: No\n",
             ),
         );
         assert_eq!(snap.status.enabled, Some(false));
@@ -2339,7 +2254,7 @@ Firewall Policy                       BlockInbound,AllowOutbound
 
     fn netsh_rule(name: &str, profiles: &str) -> String {
         format!(
-            "Rule Name: {name}\nEnabled: Yes\nDirection: In\nProfiles: {profiles}\nProtocol: TCP\nLocalIP: Any\nLocalPort: 80\nRemotePort: Any\nRemoteIP: Any\nProgram: Any\nAction: Allow\n"
+            "Rule Name: {name}\nEnabled: Yes\nDirection: In\nProfiles: {profiles}\nProtocol: TCP\nLocalIP: Any\nLocalPort: 80\nRemotePort: Any\nRemoteIP: Any\nProgram: Any\nAction: Allow\nInterfaceTypes: Any\nService: Any\nSecurity: NotRequired\nEdge traversal: No\n"
         )
     }
 
@@ -2581,7 +2496,7 @@ mod firewall4_winmac_tests {
     #[test]
     fn oversized_rule_name_record_counted_partial() {
         let big = format!("Rule Name: {}\nEnabled: Yes\n", "x".repeat(20_000));
-        let good = "Rule Name: Web\nEnabled: Yes\nDirection: In\nProfiles: Public\nProtocol: TCP\nLocalIP: Any\nLocalPort: 80\nRemotePort: Any\nRemoteIP: Any\nProgram: Any\nAction: Allow\n";
+        let good = "Rule Name: Web\nEnabled: Yes\nDirection: In\nProfiles: Public\nProtocol: TCP\nLocalIP: Any\nLocalPort: 80\nRemotePort: Any\nRemoteIP: Any\nProgram: Any\nAction: Allow\nInterfaceTypes: Any\nService: Any\nSecurity: NotRequired\nEdge traversal: No\n";
         let (rules, warnings) = parse_netsh_rules_detailed(&format!("{big}\n{good}"));
         assert_eq!(rules.len(), 1);
         assert!(
@@ -2690,7 +2605,7 @@ mod firewall_depth2_tests {
 
     fn rule(name: &str, profiles: &str) -> String {
         format!(
-            "Rule Name: {name}\nEnabled: Yes\nDirection: In\nProfiles: {profiles}\nProtocol: TCP\nLocalIP: Any\nLocalPort: 80\nRemotePort: Any\nRemoteIP: Any\nProgram: Any\nAction: Allow\n"
+            "Rule Name: {name}\nEnabled: Yes\nDirection: In\nProfiles: {profiles}\nProtocol: TCP\nLocalIP: Any\nLocalPort: 80\nRemotePort: Any\nRemoteIP: Any\nProgram: Any\nAction: Allow\nInterfaceTypes: Any\nService: Any\nSecurity: NotRequired\nEdge traversal: No\n"
         )
     }
 
@@ -2939,5 +2854,98 @@ mod firewall_depth2_tests {
         );
         assert_eq!(snap.rules.len(), 1, "{:?}", snap.rules);
         assert!(!format!("{:?}", snap.rules[0]).contains("hunter2secret"));
+    }
+}
+
+#[cfg(test)]
+mod remy_mustfix_winmac_tests {
+    use super::*;
+
+    fn secret() -> String {
+        ["hunter", "2secret", "value"].concat()
+    }
+
+    #[test]
+    fn shared_redactor_and_excerpt_cap() {
+        let s = secret();
+        for case in [
+            format!("bearer={s}"),
+            format!("bearer: {s}"),
+            format!("--password {s}"),
+            format!("password {s}"),
+            format!("password=\"{s} tailword\""),
+            format!("Bearer\u{a0}{s}"),
+            format!("Authorization: Basic {s}"),
+            format!("x-api-key={s}"),
+        ] {
+            let out = sanitize_excerpt(&case, 300);
+            assert!(!out.contains(&s), "leaked {case:?} -> {out:?}");
+            assert!(!out.contains("tailword"), "tail leaked {case:?} -> {out:?}");
+        }
+        assert!(has_secret_assignment(&format!("bearer={s}")));
+        for pad in (0..=96).step_by(8) {
+            let out = sanitize_excerpt(
+                &format!("{} https://user:{s}@example.com", "x".repeat(pad)),
+                64,
+            );
+            assert!(!out.contains(&s), "pad {pad}: {out:?}");
+            assert!(!out.contains(&s[..8]), "pad {pad}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn netsh_detail_distinguishes_per_profile_policy() {
+        let profiles = |domain: &str, public: &str| {
+            format!(
+                "Domain Profile Settings:\nState ON\nFirewall Policy {domain}\nPrivate Profile Settings:\nState ON\nFirewall Policy BlockInbound,AllowOutbound\nPublic Profile Settings:\nState ON\nFirewall Policy {public}\nOk.\n"
+            )
+        };
+        let a = snapshot_from_netsh(
+            &profiles("AllowInbound,AllowOutbound", "BlockInbound,AllowOutbound"),
+            None,
+        );
+        let b = snapshot_from_netsh(
+            &profiles("BlockInbound,AllowOutbound", "AllowInbound,AllowOutbound"),
+            None,
+        );
+        assert!(
+            a.status.detail.contains("Domain ON in=allow"),
+            "{}",
+            a.status.detail
+        );
+        assert!(
+            b.status.detail.contains("Public ON in=allow"),
+            "{}",
+            b.status.detail
+        );
+        assert_ne!(a.status.detail, b.status.detail);
+        assert_ne!(
+            crate::snapshot_fingerprint(&a),
+            crate::snapshot_fingerprint(&b)
+        );
+        let lock_a = snapshot_from_netsh(
+            &profiles(
+                "BlockInboundAlways,AllowOutbound",
+                "BlockInbound,AllowOutbound",
+            ),
+            None,
+        );
+        let lock_b = snapshot_from_netsh(
+            &profiles(
+                "BlockInbound,AllowOutbound",
+                "BlockInboundAlways,AllowOutbound",
+            ),
+            None,
+        );
+        assert!(
+            lock_a.status.detail.contains("lockdown"),
+            "{}",
+            lock_a.status.detail
+        );
+        assert_ne!(lock_a.status.detail, lock_b.status.detail);
+        assert_ne!(
+            crate::snapshot_fingerprint(&lock_a),
+            crate::snapshot_fingerprint(&lock_b)
+        );
     }
 }
