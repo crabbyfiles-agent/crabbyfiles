@@ -440,15 +440,7 @@ impl Parser<'_> {
 }
 
 fn utf8_len(first: u8) -> usize {
-    if first < 0x80 {
-        1
-    } else if first >> 5 == 0b110 {
-        2
-    } else if first >> 4 == 0b1110 {
-        3
-    } else {
-        4
-    }
+    foundation::text::utf8_len(first)
 }
 
 #[cfg(test)]

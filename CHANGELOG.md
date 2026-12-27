@@ -44,6 +44,108 @@ version (currently 0.2.0, pre-release).
   sort as before. Ordering, unvisited-URL, and
   invalid-URL answers are unchanged, pinned by a
   10,000-visit monotonic case and an out-of-order case.
+### Chief 1211 cycle 2026-12-27: Mail phrase search linear in matching docs
+
+- Mail search-index phrase clauses no longer rescan every
+  phrase term's whole posting list for every field for
+  every candidate doc (`phrase_is_adjacent` /
+  `doc_has_all_terms`): a common phrase over D matching
+  docs cost O(D^2 x terms x fields) posting visits, plus
+  a positions clone and hash sets per doc, so a quoted
+  phrase over a large mailbox (index cap 200,000) hung
+  the search box. Each doc is now judged from the
+  postings already gathered for scoring (borrowed, term
+  index + field + positions; linear scans for small
+  phrases, hash indexes past eight terms), so a phrase
+  query is linear in the phrase terms' postings.
+  Semantics are unchanged, including scattered-term
+  matches at plain score, cross-field terms never
+  counting as adjacent, repeated-term phrases
+  (`"alpha alpha"` needs consecutive repeats for the
+  bonus but one occurrence to match), field-restricted
+  phrases, and the 64-position posting cap; pinned by
+  targeted cases and a 20,000-doc phrase corpus with
+  exact top-1,000 selection.
+- The same surface's per-item allocations are gone:
+  `tokenize` counts a token's length instead of
+  rescanning and reallocating it for every character
+  past the 64-char cap (a separator-free 65k-char body
+  paid an allocation per character; truncation,
+  including a lowercase expansion straddling the cap, is
+  byte-identical), posting lookups borrow the list
+  instead of collecting a `Vec` of references, and
+  `search`/`suggest` select their capped top set before
+  sorting instead of fully sorting every hit/prefix
+  match (total-order comparators, so the selected set
+  and order are exactly the sorted prefix).
+### Chief 1211 cycle 2026-12-27: Search tokenises and folds once per query
+
+- Residual from the providers/explain folding audit:
+  `Engine::search` called `score_item` per candidate, so
+  the same query was re-tokenised and every token
+  re-folded (with a fresh KMP table) for each of up to
+  20,000 items per keystroke, and each item's title,
+  subtitle, and keywords were re-folded once per token --
+  twice per token for quoted phrases (containment check,
+  then rescore) and once more per negation. Tokens are
+  now prepared once per query (`PreparedToken`: folded
+  chars + KMP table) and fields folded lazily once per
+  item (`PreparedFields`, shared by positive scoring,
+  negations, and rank-hint highlighting, preserving the
+  old short-circuits); a phrase is decided and scored by
+  one KMP scan. The clipboard provider and the indexed
+  files fuzzy fallback (up to 8 tokens x 60k entries) use
+  the same prepared path, and highlight collection is
+  sort+dedup once instead of a per-index linear scan.
+  Folding stays per-char through the existing table --
+  no whole-string lowercasing -- so ß/İ/final-sigma
+  behaviour, ranking, keyword cap, and over-long-token
+  precedence are unchanged, pinned by exact-score,
+  phrase/negation, engine-vs-`score_item` equivalence,
+  and a 20,000-candidate multi-token test.
+### Chief 1211 cycle 2026-12-27: Store catalog/deps/addons/facets scans indexed
+
+- Residuals from the Store update-check indexing:
+  `revoked_installed` still rescanned every
+  manifest entry per installed row, `merge_remote_catalog`
+  counted and then rescanned the whole growing catalog
+  (plus its release-note list) per manifest entry, and
+  `Catalog::search` allocated a formatted, lowercased
+  haystack per app. Revoked-installed now binary-searches
+  the same sorted manifest index as `check_updates`
+  (extracted as a shared helper), the merge folds through
+  a folded-id index that marks case-variant duplicates
+  ambiguous and joins newly pushed apps, with lazily
+  seeded per-app note-version sets, and search reuses one
+  haystack buffer (ASCII folded in place, non-ASCII
+  char-wise into a second reused buffer, `Σ` keeping the
+  whole-string final-sigma path) with duplicate query
+  tokens folded after the 16-token cap. Semantics are
+  unchanged: duplicate installed rows each name their
+  yank, ambiguous manifest/catalog duplicates merge/find
+  nothing, yanked offers are never presented, no
+  downgrade, first note per version kept.
+- Deps: `merge_relations` and `merge_ranged_relations`
+  no longer rescan merged rows/deps/conflicts/relations
+  per input row (exact case-sensitive identity,
+  first-seen order, stricter minimum preserved), and
+  `signed_install_blockers` plus its ranged companion
+  look installed versions up in a shared first-match
+  folded-id index instead of rescanning the installed
+  set per dependency/conflict/range, blocker order and
+  first-record-wins unchanged.
+- Addons/search-facets: book validation uses folded-id
+  sets instead of linear probes and per-record rescans
+  (error precedence pinned), the collection quote and
+  listing use a first-match ownership index and indexed
+  per-currency totals (first-seen currency order and
+  overflow point unchanged), facet counts are one pass
+  over the filtered set instead of a rescan per
+  category/platform/age, and `lines_filtered` filters
+  once instead of up to four times. Pinned by
+  naive-reference equivalence tests for search and
+  revoked-installed, precedence/order tests for the
+  rest, and 5,000-20,000-row scale tests per surface.
 
 ### Chief 1141 cycle 2026-12-27: Backup --partials single scan, discard re-verifies identity
 
