@@ -889,12 +889,7 @@ mod tests {
     use super::test_fixtures::{build_zip, FixtureEntry};
     use super::*;
 
-    fn unhex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
+    use foundation::text::unhex;
 
     // Known vectors generated 2026-12-16 with Info-ZIP
     // `zip -X -P crabby-test-password` (traditional
