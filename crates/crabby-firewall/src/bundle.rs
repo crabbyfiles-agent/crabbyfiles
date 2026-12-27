@@ -141,7 +141,8 @@ fn short_temp_name(file_name: &str, nonce: u128, seq: u64, attempt: u32) -> Stri
 /// entry replaced is the entry that was validated.
 #[derive(Clone, Copy)]
 pub(crate) enum Expected<'a> {
-    /// No expectation (last writer wins), identity still rechecked.
+    /// No content expectation, but the destination identity
+    /// (including absence) must not change since validation.
     Any,
     /// Destination must still not exist.
     Absent,
@@ -805,6 +806,22 @@ fn destination_check_fallback(path: &Path) -> Result<bool, String> {
                         path.display()
                     ));
                 }
+                // Mirror the fd-relative destination checks: a
+                // group/world-accessible or foreign-owned entry
+                // is not overwritten just because this platform
+                // takes the path-based fallback.
+                if meta.mode() & 0o077 != 0 {
+                    return Err(format!(
+                        "{} is group/world-accessible; refusing to overwrite it (expected 0600)",
+                        path.display()
+                    ));
+                }
+                if euid() != 0 && meta.uid() != euid() {
+                    return Err(format!(
+                        "{} is owned by another user; not overwritten",
+                        path.display()
+                    ));
+                }
             }
             Ok(true)
         }
@@ -876,6 +893,17 @@ fn write_bytes_atomic_fallback(
         }
         match opts.open(&tmp) {
             Ok(mut f) => {
+                // Exact mode regardless of umask, as in the
+                // fd-relative path: an extreme umask otherwise
+                // leaves a 0000 file reported as saved.
+                #[cfg(unix)]
+                let r = {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    f.set_permissions(std::fs::Permissions::from_mode(mode))
+                        .and_then(|()| f.write_all(bytes))
+                        .and_then(|()| f.sync_all())
+                };
+                #[cfg(not(unix))]
                 let r = f.write_all(bytes).and_then(|_| f.sync_all());
                 drop(f);
                 let r = r.map_err(|e| e.to_string()).and_then(|()| {
@@ -920,10 +948,21 @@ fn write_bytes_atomic_fallback(
                     return r;
                 }
                 #[cfg(unix)]
-                if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-                    if let Ok(d) = std::fs::File::open(dir) {
-                        let _ = d.sync_all();
-                    }
+                {
+                    // Directory sync is part of the save claim,
+                    // as in the fd-relative path: report a save
+                    // a crash can resurrect away instead of
+                    // claiming durability that was not achieved.
+                    let dir = match path.parent() {
+                        Some(d) if !d.as_os_str().is_empty() => d,
+                        _ => Path::new("."),
+                    };
+                    let d = std::fs::File::open(dir).map_err(|e| {
+                        format!("saved {} but directory sync failed: {e}", path.display())
+                    })?;
+                    d.sync_all().map_err(|e| {
+                        format!("saved {} but directory sync failed: {e}", path.display())
+                    })?;
                 }
                 return Ok(());
             }
@@ -936,6 +975,246 @@ fn write_bytes_atomic_fallback(
 
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     write_bytes_atomic(path, text.as_bytes(), 0o600, Expected::Any)
+}
+
+// ------------------------------------------------------------- redaction
+//
+// Display/export text (log raw lines, backend warnings/detail,
+// rule names/app paths, finding messages, Debug output) is
+// untrusted and may carry a pasted credential (`token=...`,
+// `password: ...`, `Authorization: Bearer ...`, URL userinfo).
+// Redaction must run BEFORE any length cap: capping first can
+// leave the first half of a secret that straddles the cap, and
+// a redactor that then sees only the capped text may no longer
+// recognise the truncated value as a secret at all. Callers
+// therefore redact a bounded head that is several times the
+// output cap (see `redact_before_cap`) and only then sanitize
+// and cap; a secret starting inside the output region has its
+// whole (possibly truncated-in-the-head) value replaced, and
+// text beyond the head never reaches the output.
+
+fn secret_key_name(raw: &str) -> bool {
+    let key: String = raw
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';'
+            )
+        })
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    matches!(
+        key.as_str(),
+        "password"
+            | "passwd"
+            | "pwd"
+            | "passphrase"
+            | "token"
+            | "accesstoken"
+            | "refreshtoken"
+            | "idtoken"
+            | "secret"
+            | "clientsecret"
+            | "apikey"
+            | "authorization"
+            | "auth"
+            | "credential"
+            | "credentials"
+            | "privatekey"
+            | "accesskey"
+            | "secretkey"
+            | "session"
+            | "sessionid"
+            | "cookie"
+            | "bearer"
+    )
+}
+
+/// A token that is exactly a secret key (optionally punctuated,
+/// e.g. `password:` or `"token"`): its value is the next token.
+fn bare_secret_key(token: &str) -> bool {
+    let t = token.trim_end_matches([':', '=']);
+    !t.contains('=') && secret_key_name(t)
+}
+
+fn credential_shaped(token: &str) -> bool {
+    let t = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';'
+        )
+    });
+    (t.len() == 20
+        && t.starts_with("AKIA")
+        && t.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+        || (t.len() > 24
+            && (t.starts_with("ghp_")
+                || t.starts_with("gho_")
+                || t.starts_with("github_pat_")
+                || t.starts_with("xoxb-")
+                || t.starts_with("xoxp-")
+                || t.starts_with("sk-ant-")
+                || t.starts_with("sk-proj-")))
+        || (t.len() > 40
+            && t.starts_with("eyJ")
+            && t.matches('.').count() == 2
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+}
+
+/// Redact one whitespace-delimited token. Returns the replacement
+/// and whether the following token is also a secret value (bare
+/// key, empty `key=` value, `Authorization: Bearer`, or a quoted
+/// value that continues past this token).
+fn redact_token(token: &str) -> (String, bool) {
+    if credential_shaped(token) {
+        return ("[redacted]".into(), false);
+    }
+    // URL userinfo: scheme://user:pass@host
+    if let Some(scheme_end) = token.find("://") {
+        let rest = &token[scheme_end + 3..];
+        if let Some(at) = rest.find('@') {
+            if rest[..at].contains(':') {
+                return (
+                    format!("{}://[redacted]{}", &token[..scheme_end], &rest[at..]),
+                    false,
+                );
+            }
+        }
+    }
+    // key=value / key:value / key%3Dvalue, possibly embedded in a
+    // path or query segment (`/opt/token=.../app`, `?token=...&x=1`).
+    let sep = token
+        .find('=')
+        .map(|i| (i, 1))
+        .or_else(|| token.to_ascii_lowercase().find("%3d").map(|i| (i, 3)))
+        .or_else(|| token.find(':').map(|i| (i, 1)));
+    if let Some((at, sep_len)) = sep {
+        let key_part = &token[..at];
+        let key = key_part
+            .rsplit(['/', '\\', ';', ',', '&', '?', '#', '[', '(', '{', '"', '\''])
+            .next()
+            .unwrap_or(key_part);
+        if secret_key_name(key) {
+            let value_start = at + sep_len;
+            let value = &token[value_start..];
+            // The value ends at a structural delimiter; the rest
+            // of the token (path/query continuation) is kept.
+            let value_len = value
+                .find(['/', ';', ',', '&', ']', ')', '}'])
+                .unwrap_or(value.len());
+            let (raw_value, suffix) = value.split_at(value_len);
+            if raw_value.is_empty() {
+                // `password:` is a bare key: keep the key and
+                // redact the next token, rather than minting a
+                // marker value (`Authorization: Bearer ...`
+                // must keep its scheme word readable).
+                if token[at..].starts_with(':') {
+                    return (token.to_string(), true);
+                }
+                return (format!("{}[redacted]{suffix}", &token[..value_start]), true);
+            }
+            // `Authorization: Bearer` / `key=Bearer`: the scheme
+            // word is not the secret; the next token is.
+            let scheme_word = raw_value
+                .trim_matches(|c: char| matches!(c, '"' | '\''))
+                .to_ascii_lowercase();
+            let next_is_secret = matches!(scheme_word.as_str(), "bearer" | "basic")
+                || (raw_value.starts_with(['"', '\''])
+                    && !raw_value[1..].contains(raw_value.chars().next().unwrap()));
+            return (
+                format!("{}[redacted]{suffix}", &token[..value_start]),
+                next_is_secret,
+            );
+        }
+    }
+    if bare_secret_key(token) {
+        return (token.to_string(), true);
+    }
+    (token.to_string(), false)
+}
+
+/// Replace secret values in free text with `[redacted]`,
+/// preserving whitespace layout. A bare secret key redacts the
+/// next token too: `password: hunter2` must not leak `hunter2`,
+/// and `Authorization: Bearer hunter2` must not leak it either
+/// (the scheme word chains the redaction to the real value).
+pub(crate) fn redact_secret_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut redact_next = false;
+    let mut quote: Option<char> = None;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let ws_len = rest.len() - rest.trim_start().len();
+        out.push_str(&rest[..ws_len]);
+        rest = &rest[ws_len..];
+        if rest.is_empty() {
+            break;
+        }
+        let tok_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let (token, tail) = rest.split_at(tok_len);
+        rest = tail;
+        if let Some(q) = quote {
+            // Continuation of a quoted secret value.
+            match token.find(q) {
+                Some(end) => {
+                    out.push_str("[redacted]");
+                    out.push_str(&token[end + q.len_utf8()..]);
+                    quote = None;
+                }
+                None => out.push_str("[redacted]"),
+            }
+            continue;
+        }
+        if redact_next {
+            redact_next = false;
+            if bare_secret_key(token) {
+                // `Authorization: Bearer SECRET`: the scheme word
+                // is itself a bare key for the real value.
+                out.push_str(token);
+                redact_next = true;
+                continue;
+            }
+            if let Some(q) = token.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+                if !token[q.len_utf8()..].contains(q) {
+                    quote = Some(q);
+                }
+            }
+            out.push_str("[redacted]");
+            continue;
+        }
+        let (replacement, next) = redact_token(token);
+        if next {
+            // A quoted value opened in this token and not closed
+            // continues into following tokens.
+            if let Some(eq) = token.find('=') {
+                if let Some(q) = token[eq + 1..]
+                    .chars()
+                    .next()
+                    .filter(|c| matches!(c, '"' | '\''))
+                {
+                    if !token[eq + 1 + q.len_utf8()..].contains(q) {
+                        quote = Some(q);
+                    }
+                }
+            }
+        }
+        out.push_str(&replacement);
+        redact_next = next && quote.is_none();
+    }
+    out
+}
+
+/// Redact a bounded head of `text` sized for an output that will
+/// be capped at `max_chars`: redaction always precedes the cap,
+/// and the scan itself stays bounded on hostile input.
+pub(crate) fn redact_before_cap(text: &str, max_chars: usize) -> String {
+    let budget = max_chars.saturating_mul(4).saturating_add(1024);
+    let head: String = text.chars().take(budget).collect();
+    redact_secret_tokens(&head)
 }
 
 // ------------------------------------------------------------------ i18n
@@ -1094,11 +1373,27 @@ pub fn profile_label(l: Locale, p: Profile) -> &'static str {
 }
 
 // ------------------------------------------------------------ preferences
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Prefs {
     pub theme: String,
     pub profile: Profile,
     pub locale: Locale,
+}
+impl std::fmt::Debug for Prefs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `theme` is a pub field: a constructed value must not
+        // dump an unbounded or secret-bearing string into logs.
+        // Only the known theme tokens are ever shown.
+        let theme = match self.theme.as_str() {
+            "light" | "dark" | "glass" => self.theme.as_str(),
+            _ => "[redacted]",
+        };
+        f.debug_struct("Prefs")
+            .field("theme", &theme)
+            .field("profile", &self.profile)
+            .field("locale", &self.locale)
+            .finish()
+    }
 }
 impl Default for Prefs {
     fn default() -> Self {
@@ -1139,8 +1434,15 @@ impl Prefs {
         // Exact writer grammar (`key=value` LF lines): padded,
         // tabbed, NBSP or CRLF spellings are not repaired into
         // settings, and a non-canonical line does not claim the
-        // key against a later canonical one.
-        for line in s.split('\n').take(1024) {
+        // key against a later canonical one. The scan is bounded
+        // to the same 64 KiB the loader enforces: a hostile text
+        // whose first line is megabytes must not be scanned whole
+        // looking for a newline.
+        let mut limit = s.len().min(64 * 1024);
+        while limit > 0 && !s.is_char_boundary(limit) {
+            limit -= 1;
+        }
+        for line in s[..limit].split('\n').take(1024) {
             if let Some((k, v)) = line.split_once('=') {
                 // Only a valid value claims the key: an invalid
                 // first occurrence (`theme=evil`) must not block a
@@ -1205,9 +1507,10 @@ impl Prefs {
 /// a relative XDG_CONFIG_HOME / HOME is refused (per XDG spec a
 /// relative value is invalid and would write relative to cwd).
 fn config_file(env_key: &str, name: &str) -> Option<PathBuf> {
-    // An explicit override that is relative or non-UTF8 is an
-    // error state (None: callers block/report), never a silent
-    // fallthrough to a path the operator did not name.
+    // An explicit override that is relative is an error state
+    // (None: callers block/report), never a silent fallthrough
+    // to a path the operator did not name. A non-UTF8 absolute
+    // override is still a usable path and is honoured.
     if let Some(p) = std::env::var_os(env_key) {
         let p = PathBuf::from(p);
         return p.is_absolute().then_some(p);
@@ -1355,6 +1658,11 @@ pub fn audit_from_text_checkpoint(s: &str) -> Result<(Vec<AuditEntry>, u64, u64,
             if dropped != anchor_seq {
                 return Err("audit checkpoint dropped/anchor mismatch".into());
             }
+            // Raw-length cap before unescaping allocates a copy
+            // of a potentially huge anchor field.
+            if f[2].len() > 128 {
+                return Err("bad checkpoint anchor hash".into());
+            }
             anchor_hash = unesc(f[2]).ok_or("non-canonical escape in checkpoint anchor hash")?;
             if anchor_hash.is_empty() || anchor_hash.chars().count() > 128 {
                 return Err("bad checkpoint anchor hash".into());
@@ -1450,6 +1758,25 @@ pub fn audit_from_text_checkpoint(s: &str) -> Result<(Vec<AuditEntry>, u64, u64,
     }
     Ok((out, dropped, anchor_seq, anchor_hash))
 }
+/// True when any entry field exceeds the per-field cap. The
+/// scan stops one char past the cap: counting every char of a
+/// hostile megabyte field first would defeat the bound.
+fn audit_field_over_cap(entries: &[AuditEntry]) -> bool {
+    entries.iter().any(|e| {
+        [
+            &e.actor,
+            &e.action,
+            &e.target,
+            &e.outcome,
+            &e.detail,
+            &e.prev_hash,
+            &e.hash,
+        ]
+        .iter()
+        .any(|f| f.chars().take(crate::AUDIT_FIELD_CAP + 1).count() > crate::AUDIT_FIELD_CAP)
+    })
+}
+
 pub fn save_audit(path: &Path, entries: &[AuditEntry]) -> Result<(), String> {
     save_audit_checkpoint(path, entries, 0, 0, "genesis")
 }
@@ -1478,19 +1805,7 @@ pub fn save_audit_checkpoint(
     if entries.len() > crate::AUDIT_CAP {
         return Err("proposed audit log exceeds the entry cap; not saved".into());
     }
-    if entries.iter().any(|e| {
-        [
-            &e.actor,
-            &e.action,
-            &e.target,
-            &e.outcome,
-            &e.detail,
-            &e.prev_hash,
-            &e.hash,
-        ]
-        .iter()
-        .any(|f| f.chars().count() > crate::AUDIT_FIELD_CAP.max(128))
-    }) {
+    if audit_field_over_cap(entries) {
         return Err("proposed audit log has an over-cap field; not saved".into());
     }
     let proposed_text = audit_to_text_checkpoint(entries, dropped, anchor_seq, anchor_hash);
@@ -1639,17 +1954,45 @@ pub fn audit_preflight(
     anchor_hash: &str,
 ) -> Result<(), String> {
     // Parent chain trust (path-based view; fdio re-checks at
-    // save time in the pinned directory).
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+    // save time in the pinned directory). A bare file name has
+    // the current directory as its parent: skipping the checks
+    // for it let a group/world-writable cwd pass preflight and
+    // fail only at save, after the mutation.
+    {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
         let mut cur = PathBuf::new();
         for comp in parent.components() {
             cur.push(comp.as_os_str());
             if let Ok(meta) = std::fs::symlink_metadata(&cur) {
                 if meta.file_type().is_symlink() {
-                    // macOS canonical prefixes are the one exception
-                    // fdio also allows.
+                    // macOS canonical prefixes are the one
+                    // exception fdio also allows, and only when
+                    // the link really points at /private/*: a
+                    // planted /tmp link to elsewhere must not
+                    // inherit the exception by name alone.
                     #[cfg(target_os = "macos")]
-                    if matches!(cur.to_str(), Some("/tmp" | "/var" | "/etc")) {
+                    if matches!(cur.to_str(), Some("/tmp" | "/var" | "/etc"))
+                        && std::fs::read_link(&cur)
+                            .map(|t| t.to_str() == Some(&format!("private{}", cur.display())))
+                            .unwrap_or(false)
+                    {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt as _;
+                            if let Ok(target) = std::fs::metadata(&cur) {
+                                if target.is_dir()
+                                    && !dir_trusted(target.mode(), target.uid(), euid())
+                                {
+                                    return Err(format!(
+                                        "audit parent {} is group/world-writable or owned by another user; changes are disabled",
+                                        cur.display()
+                                    ));
+                                }
+                            }
+                        }
                         continue;
                     }
                     return Err(format!(
@@ -1674,14 +2017,18 @@ pub fn audit_preflight(
                 }
             }
         }
-        // Writability probe without creating the log: nearest
-        // existing ancestor must be a directory.
+        // Writability probe without creating the log: the
+        // nearest existing ancestor must be a directory the
+        // save can create entries in. That includes the final
+        // parent itself when it already exists: a read-only
+        // existing parent previously passed preflight and
+        // failed only at save, after the mutation executed.
         let mut probe = parent;
         loop {
             match std::fs::metadata(probe) {
                 Ok(m) if m.is_dir() => {
                     #[cfg(unix)]
-                    if probe != parent {
+                    {
                         use std::os::unix::fs::MetadataExt as _;
                         let writable = if euid() == 0 {
                             true
@@ -1692,8 +2039,8 @@ pub fn audit_preflight(
                         };
                         if !writable {
                             return Err(format!(
-                                "audit parent {} cannot be created under a read-only ancestor; changes are disabled",
-                                parent.display()
+                                "audit parent {} is not writable; changes are disabled",
+                                probe.display()
                             ));
                         }
                     }
@@ -1707,6 +2054,7 @@ pub fn audit_preflight(
                 }
                 Err(_) => match probe.parent() {
                     Some(p) if !p.as_os_str().is_empty() => probe = p,
+                    _ if probe != Path::new(".") => probe = Path::new("."),
                     _ => break,
                 },
             }
@@ -1719,7 +2067,15 @@ pub fn audit_preflight(
     if entries.is_empty() && anchor_seq > 0 {
         return Err("audit checkpoint-only log; changes are disabled".into());
     }
+    // Bound before serializing, as save does: a huge field must
+    // be refused without first allocating its full text form.
+    if audit_field_over_cap(entries) {
+        return Err("audit log has an over-cap field; changes are disabled".into());
+    }
     let proposed = audit_to_text_checkpoint(entries, dropped, anchor_seq, anchor_hash);
+    if proposed.len() > 16 * 1024 * 1024 {
+        return Err("audit log exceeds the loadable size cap; changes are disabled".into());
+    }
     let (parsed, p_dropped, p_anchor_seq, p_anchor_hash) = verify_audit_text(&proposed)
         .map_err(|e| format!("audit log would not verify ({e}); changes are disabled"))?;
     if parsed != entries
@@ -1814,7 +2170,7 @@ fn verify_audit_text(text: &str) -> Result<(Vec<AuditEntry>, u64, u64, String), 
 }
 
 // ---------------------------------------------------------------- log view
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LogEvent {
     pub action: String,
     pub direction: String,
@@ -1824,6 +2180,23 @@ pub struct LogEvent {
     pub spt: Option<u16>,
     pub dpt: Option<u16>,
     pub raw: String,
+}
+impl std::fmt::Debug for LogEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Fields are pub and `raw` is untrusted log text: Debug
+        // must redact secrets and cap every string, never dump
+        // a constructed event whole into a log.
+        f.debug_struct("LogEvent")
+            .field("action", &clean_text(&self.action, 64))
+            .field("direction", &clean_text(&self.direction, 64))
+            .field("src", &self.src.as_deref().map(|s| clean_text(s, 128)))
+            .field("dst", &self.dst.as_deref().map(|s| clean_text(s, 128)))
+            .field("proto", &self.proto.as_deref().map(|s| clean_text(s, 64)))
+            .field("spt", &self.spt)
+            .field("dpt", &self.dpt)
+            .field("raw", &clean_text(&self.raw, 256))
+            .finish()
+    }
 }
 /// Parse ufw/kernel-style lines (`[UFW BLOCK] IN=... SRC=.. DST=..
 /// PROTO=TCP SPT=.. DPT=..`) and plain `BLOCK IN ...` lines. Lines
@@ -1898,49 +2271,71 @@ pub fn parse_log_detailed(text: &str) -> (Vec<LogEvent>, bool) {
         // verdict gets its direction from IN=/OUT= interface
         // fields only: a stray " IN "/" OUT " in a comment must
         // never fabricate a direction for it.
-        let plain = tokens.windows(2).find_map(|w| {
+        let plain = tokens.windows(2).enumerate().find_map(|(idx, w)| {
             (["BLOCK", "ALLOW", "DENY", "LIMIT", "LOG"].contains(&w[0])
                 && matches!(w[1], "IN" | "OUT"))
-            .then_some((w[0], w[1]))
+            .then_some((idx, w[0], w[1]))
         });
-        let (action, plain_direction) = match bracket {
-            Some(a) => (Some(*a), None),
+        let (action, plain_direction, verdict_end) = match bracket {
+            Some(a) => {
+                // Token index just past `[UFW ACTION]`: fields
+                // are only the run after the verdict, so a
+                // `note=...` prefix token cannot start (and
+                // thereby truncate) the field run, and fields
+                // in a trailing comment cannot supply values.
+                let closing = format!("{a}]");
+                let toks: Vec<&str> = line.split(' ').filter(|w| !w.is_empty()).collect();
+                let end = toks
+                    .windows(2)
+                    .position(|w| {
+                        w[0].eq_ignore_ascii_case("[UFW") && w[1].eq_ignore_ascii_case(&closing)
+                    })
+                    .map(|idx| idx + 2)
+                    .unwrap_or(toks.len());
+                (Some(*a), None, end)
+            }
             None => match plain {
-                Some((a, d)) => (Some(a), Some(d)),
-                None => (None, None),
+                Some((idx, a, d)) => (Some(a), Some(d), idx + 2),
+                None => (None, None, 0),
             },
         };
         let Some(action) = action else { continue };
-        let has_field_token = tokens.iter().any(|w| {
+        // Duplicate fields with different values are conflicting
+        // evidence: the field is unknown, never first-wins.
+        // Field tokens are only the contiguous KEY=VALUE run
+        // immediately after the verdict (bare TCP flag tokens
+        // such as DF/SYN, which real kernel lines interleave
+        // before PROTO=/SPT=/DPT=, do not break the run):
+        // `BLOCK IN note SRC=1.2.3.4` in a comment must not
+        // supply direction/source, and a plain verdict with no
+        // SRC=/DPT= in its field run is prose, not an event.
+        let field_tokens: Vec<&str> = {
+            let toks: Vec<&str> = line.split(' ').filter(|w| !w.is_empty()).collect();
+            let mut fields = Vec::new();
+            for tok in toks.iter().skip(verdict_end) {
+                let is_field = tok.split('=').next().is_some_and(|k| {
+                    tok.contains('=') && !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphabetic())
+                });
+                if is_field {
+                    fields.push(*tok);
+                } else if matches!(
+                    tok.to_ascii_uppercase().as_str(),
+                    "DF" | "SYN" | "ACK" | "FIN" | "RST" | "PSH" | "URG" | "ECE" | "CWR"
+                ) {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            fields
+        };
+        let has_field_token = field_tokens.iter().any(|w| {
             w.get(..4)
                 .is_some_and(|h| h.eq_ignore_ascii_case("SRC=") || h.eq_ignore_ascii_case("DPT="))
         });
         if bracket.is_none() && !has_field_token {
             continue;
         }
-        // Duplicate fields with different values are conflicting
-        // evidence: the field is unknown, never first-wins.
-        // Field tokens are only the contiguous KEY=VALUE run
-        // after the verdict: `note SRC=1.2.3.4` in a comment
-        // must not supply direction/source.
-        let field_tokens: Vec<&str> = {
-            let toks: Vec<&str> = line.split(' ').filter(|w| !w.is_empty()).collect();
-            let start = toks
-                .iter()
-                .position(|w| w.contains('=') && !w.starts_with('='))
-                .unwrap_or(toks.len());
-            let mut end = start;
-            while end < toks.len()
-                && toks[end].contains('=')
-                && toks[end]
-                    .split('=')
-                    .next()
-                    .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphabetic()))
-            {
-                end += 1;
-            }
-            toks[start..end].to_vec()
-        };
         let field = |k: &str| -> Option<String> {
             let mut found: Option<String> = None;
             for w in &field_tokens {
@@ -1997,13 +2392,17 @@ pub fn parse_log_detailed(text: &str) -> (Vec<LogEvent>, bool) {
         } else {
             "unknown"
         };
-        // Raw is untrusted terminal-bound text: strip control
-        // (incl. ESC) and bidi/format characters so a log line
-        // cannot inject terminal escapes or disguise itself,
-        // and cap it at 1024 bytes on a char boundary.
+        // Raw is untrusted terminal-bound text: redact secrets
+        // first (the line is already bounded to 16 KiB, so the
+        // whole line is redacted before any cap can leave half
+        // a secret straddling it), then strip control (incl.
+        // ESC) and bidi/format characters so a log line cannot
+        // inject terminal escapes or disguise itself, and cap
+        // it at 1024 bytes on a char boundary.
+        let redacted = redact_secret_tokens(line);
         let mut raw = String::new();
         let mut raw_truncated = false;
-        for c in line.chars() {
+        for c in redacted.chars() {
             if c.is_control() || crate::is_identity_format_char(c) {
                 continue;
             }
@@ -2064,7 +2463,9 @@ fn parse_log_port(v: &str) -> Option<u16> {
 }
 
 pub fn log_summary(events: &[LogEvent]) -> String {
-    log_summary_detailed(events, false)
+    // Without the detailed scan flag, a set at the event cap
+    // may have been truncated, so it is reported as capped.
+    log_summary_detailed(events, events.len() >= MAX_LOG_EVENTS)
 }
 
 pub fn log_summary_detailed(events: &[LogEvent], truncated: bool) -> String {
@@ -2072,7 +2473,10 @@ pub fn log_summary_detailed(events: &[LogEvent], truncated: bool) -> String {
         .iter()
         .filter(|e| e.action == "BLOCK" || e.action == "DENY")
         .count();
-    if truncated || events.len() >= MAX_LOG_EVENTS {
+    // The detailed flag is authoritative: a complete scan that
+    // happened to land exactly on the event cap is an exact
+    // count, not "at least".
+    if truncated {
         format!(
             "at least {} events (capped), {} blocked/denied in shown set",
             events.len(),
@@ -2084,15 +2488,34 @@ pub fn log_summary_detailed(events: &[LogEvent], truncated: bool) -> String {
 }
 
 // ------------------------------------------------------------- a11y model
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct A11yNode {
     pub role: &'static str,
     pub label: String,
     pub state: String,
 }
+impl std::fmt::Debug for A11yNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Label/state carry untrusted rule/warning text: redact
+        // and cap in Debug, as in the rendered tree.
+        f.debug_struct("A11yNode")
+            .field("role", &self.role)
+            .field("label", &clean_text(&self.label, 256))
+            .field("state", &clean_text(&self.state, 256))
+            .finish()
+    }
+}
 /// Semantic tree a screen-reader bridge can consume; labels include
 /// action/direction/target/profile so rows are not colour-only.
 pub fn a11y_tree(snap: &Snapshot, locale: Locale, selected: Option<&str>) -> Vec<A11yNode> {
+    // Delete is enabled only for a selection that resolves to
+    // exactly one rule in a live (non-demo) snapshot: a stale
+    // or duplicate id is ambiguous, and demo rules are not
+    // deletable even when the detail line does not say so.
+    let demo = snap.status.detail.starts_with("Demo data")
+        || snap.rules.iter().any(|r| r.id.starts_with("demo:"));
+    let selected_unique =
+        selected.is_some_and(|id| snap.rules.iter().filter(|r| r.id == id).take(2).count() == 1);
     let mut v = vec![
         A11yNode {
             role: "heading",
@@ -2117,19 +2540,14 @@ pub fn a11y_tree(snap: &Snapshot, locale: Locale, selected: Option<&str>) -> Vec
         A11yNode {
             role: "button",
             label: t(locale, "delete_rule").into(),
-            state: if selected.is_some()
-                && snap.status.available
-                && !snap.status.detail.starts_with("Demo data")
-            {
+            state: if selected_unique && snap.status.available && !demo {
                 "enabled".into()
             } else {
                 "disabled".into()
             },
         },
     ];
-    if snap.status.detail.starts_with("Demo data")
-        || snap.rules.iter().any(|r| r.id.starts_with("demo:"))
-    {
+    if demo {
         v.push(A11yNode {
             role: "alert",
             label: t(locale, "demo").into(),
@@ -2163,7 +2581,7 @@ pub fn a11y_tree(snap: &Snapshot, locale: Locale, selected: Option<&str>) -> Vec
             label: rule_a11y_label(r, locale),
             state: format!(
                 "{}{}",
-                if Some(r.id.as_str()) == selected {
+                if selected_unique && Some(r.id.as_str()) == selected {
                     "selected, "
                 } else {
                     ""
@@ -2186,13 +2604,28 @@ pub fn a11y_tree(snap: &Snapshot, locale: Locale, selected: Option<&str>) -> Vec
     v
 }
 pub fn rule_a11y_label(r: &Rule, locale: Locale) -> String {
+    // Clean each untrusted component BEFORE formatting: the
+    // previous form allocated the full name + target label
+    // (an unbounded app path) and only then capped it.
+    let target = if let Some(app) = &r.app {
+        clean_text(app, 256)
+    } else {
+        match r.ports {
+            Some((a, b)) if a == b => format!("port {a}/{}", r.protocol.label()),
+            Some((a, b)) => format!("ports {a}-{b}/{}", r.protocol.label()),
+            None => match &r.remote {
+                Some(remote) => clean_text(remote, 128),
+                None => "any".to_string(),
+            },
+        }
+    };
     clean_text(
         &format!(
             "{}: {} {} {}, profile {}",
-            r.name,
+            clean_text(&r.name, 256),
             action_label(locale, r.action),
             direction_label(locale, r.direction),
-            r.target_label(),
+            target,
             profile_label(locale, r.profile)
         ),
         512,
@@ -2257,10 +2690,11 @@ pub fn health_json(snap: &Snapshot) -> String {
     let other = enabled - allow - block;
     let demo = snap.status.detail.starts_with("Demo data")
         || snap.rules.iter().any(|r| r.id.starts_with("demo:"));
-    // Partial is not warnings-only: an unknown enabled state
-    // or a rule list past the analysis cap is partial evidence
-    // even with no warnings attached.
-    let partial = !snap.warnings.is_empty()
+    // Partial is not warnings-only: an unavailable backend, an
+    // unknown enabled state, or a rule list past the analysis
+    // cap is partial evidence even with no warnings attached.
+    let partial = !snap.status.available
+        || !snap.warnings.is_empty()
         || snap.status.enabled.is_none()
         || snap.rules.len() > crate::analysis::MAX_ANALYZE_RULES;
     format!("{{\"backend\":\"{}\",\"available\":{},\"enabled\":{},\"demo\":{},\"partial\":{},\"rules\":{},\"enabled_rules\":{},\"allow\":{},\"block\":{},\"other\":{},\"warnings\":{},\"captured_at\":{},\"privileged\":{}}}",
@@ -2270,11 +2704,13 @@ pub fn health_json(snap: &Snapshot) -> String {
         snap.captured_at, snap.status.privileged)
 }
 
-/// Sanitize+cap untrusted text for analysis/a11y output (same
-/// discipline as finding messages): newline/ESC/bidi in backend
-/// text must not forge lines or terminal escapes.
+/// Redact, then sanitize+cap untrusted text for analysis/a11y
+/// output (same discipline as finding messages): newline/ESC/
+/// bidi in backend text must not forge lines or terminal
+/// escapes, and a secret must not survive merely because the
+/// cap cut it in half (redaction precedes the cap).
 fn clean_text(s: &str, max_chars: usize) -> String {
-    crate::sanitize_untrusted(s, max_chars)
+    crate::sanitize_untrusted(&redact_before_cap(s, max_chars), max_chars)
 }
 /// Exposure warnings across the whole set (pure analysis).
 pub fn analyze(snap: &Snapshot) -> Vec<String> {
@@ -2349,24 +2785,152 @@ pub fn analyze(snap: &Snapshot) -> Vec<String> {
     }
     // Duplicate/shadowed/conflicting rules are exposure-relevant:
     // analysis must not report a clean set while they exist.
-    for f in crate::analysis::analyze_rules(&snap.rules) {
+    // Findings are capped like every other section, with the
+    // total stated, and carry rule indices: duplicate rule
+    // names would otherwise make a finding ambiguous.
+    let findings = crate::analysis::analyze_rules(&snap.rules);
+    for f in findings.iter().take(64) {
         out.push(format!(
-            "{}: {}",
+            "{}: rule {} (earlier rule {}): {}",
             f.kind.label(),
+            f.later,
+            f.earlier,
             clean_text(&f.message, 512)
+        ));
+    }
+    if findings.len() > 64 {
+        out.push(format!(
+            "…[truncated: showing 64 of {} duplicate/shadow/conflict findings]",
+            findings.len()
         ));
     }
     if snap.rules.len() > crate::analysis::MAX_ANALYZE_RULES {
         out.push(format!(
-            "only the first {} of {} rules were analysed for duplicates/conflicts",
+            "only the first {} of {} rules were analysed for exposure warnings and duplicates/conflicts",
             crate::analysis::MAX_ANALYZE_RULES,
             snap.rules.len()
         ));
     }
     out
 }
+/// One exported text field: secrets redacted BEFORE the cap
+/// (a cap-first export could leave half a secret that
+/// straddles it), then sanitized/capped to the same limits
+/// `rule_to_json`/`snapshot_to_json` apply. The bool reports
+/// whether the exported text differs from the source, so the
+/// export can say so instead of silently presenting a
+/// truncated app path as the rule's real target.
+fn export_text(s: &str, cap: usize) -> (String, bool) {
+    let out = crate::sanitize_untrusted(&redact_before_cap(s, cap), cap);
+    let altered = out != s;
+    (out, altered)
+}
+
 pub fn export_rules_json(snap: &Snapshot) -> String {
-    crate::snapshot_to_json(snap)
+    // Same grammar and count caps as `snapshot_to_json`, but
+    // every text field is redacted before it is capped and any
+    // field the export had to truncate/sanitize/redact is
+    // counted in a warning: an exported rule whose app path
+    // was silently shortened would otherwise import back as a
+    // different rule with no sign anything changed.
+    let mut altered_rules = 0usize;
+    let rules: Vec<String> = snap
+        .rules
+        .iter()
+        .take(crate::MAX_PARSE_RULES)
+        .map(|r| {
+            let (id, a1) = export_text(&r.id, 512);
+            let (name, a2) = export_text(&r.name, 512);
+            let (app, a3) = match &r.app {
+                Some(app) => {
+                    let (text, altered) = export_text(app, 512);
+                    (Some(text), altered)
+                }
+                None => (None, false),
+            };
+            let (remote, a4) = match &r.remote {
+                Some(remote) => {
+                    let (text, altered) = export_text(remote, 128);
+                    (Some(text), altered)
+                }
+                None => (None, false),
+            };
+            if a1 || a2 || a3 || a4 {
+                altered_rules += 1;
+            }
+            crate::rule_to_json(&Rule {
+                id,
+                name,
+                enabled: r.enabled,
+                action: r.action,
+                direction: r.direction,
+                protocol: r.protocol,
+                ports: r.ports,
+                app,
+                remote,
+                profile: r.profile,
+                backend: r.backend,
+                handle: r.handle,
+                number: r.number,
+                raw: String::new(),
+            })
+        })
+        .collect();
+    let mut altered_text = 0usize;
+    let mut warnings: Vec<String> = snap
+        .warnings
+        .iter()
+        .take(crate::MAX_PARSE_WARNINGS)
+        .map(|w| {
+            let (text, altered) = export_text(w, 512);
+            if altered {
+                altered_text += 1;
+            }
+            format!("\"{}\"", json_escape_local(&text))
+        })
+        .collect();
+    let (detail, detail_altered) = export_text(&snap.status.detail, 512);
+    if detail_altered {
+        altered_text += 1;
+    }
+    if snap.rules.len() > crate::MAX_PARSE_RULES || snap.warnings.len() > crate::MAX_PARSE_WARNINGS
+    {
+        warnings.push(format!(
+            "\"truncated: showing {} of {} rules, {} of {} warnings\"",
+            rules.len(),
+            snap.rules.len(),
+            snap.warnings.len().min(crate::MAX_PARSE_WARNINGS),
+            snap.warnings.len()
+        ));
+    }
+    if altered_rules > 0 || altered_text > 0 {
+        warnings.push(format!(
+            "\"export fields truncated/sanitized/redacted: {altered_rules} rules and {altered_text} warning/detail texts affected; exported text is not exact\""
+        ));
+    }
+    format!(
+        "{{\"backend\":\"{}\",\"available\":{},\"enabled\":{},\"profile\":\"{}\",\"detail\":\"{}\",\"privileged\":{},\"captured_at\":{},\"default_inbound\":{},\"default_outbound\":{},\"warnings\":[{}],\"rules\":[{}]}}",
+        snap.status.backend.label(),
+        snap.status.available,
+        match snap.status.enabled {
+            Some(b) => b.to_string(),
+            None => "null".into(),
+        },
+        snap.status.profile.label(),
+        json_escape_local(&detail),
+        snap.status.privileged,
+        snap.captured_at,
+        snap.status
+            .default_inbound
+            .map(|a| format!("\"{}\"", a.label()))
+            .unwrap_or_else(|| "null".into()),
+        snap.status
+            .default_outbound
+            .map(|a| format!("\"{}\"", a.label()))
+            .unwrap_or_else(|| "null".into()),
+        warnings.join(","),
+        rules.join(",")
+    )
 }
 
 #[cfg(test)]
@@ -3328,5 +3892,201 @@ mod firewall_depth_tests {
         assert!(!analyze(&snap)
             .iter()
             .any(|l| l.contains("default inbound policy is Allow")));
+    }
+}
+
+#[cfg(test)]
+mod firewall_depth2_bundle_tests {
+    use super::*;
+    use crate::{Backend, FirewallStatus, Protocol};
+
+    #[test]
+    fn redaction_precedes_cap_and_covers_bare_keys() {
+        let secret = "hunter2hunter2hunter2hunter2";
+        // Secret straddling the cap: no partial value survives.
+        let text = format!("{} token={secret} tail", "x".repeat(280));
+        let out = clean_text(&text, 300);
+        assert!(!out.contains(secret), "{out}");
+        assert!(!out.contains("hunter2"), "{out}");
+        assert_eq!(
+            redact_secret_tokens("password: hunter2 ok"),
+            "password: [redacted] ok"
+        );
+        assert_eq!(
+            redact_secret_tokens("Authorization: Bearer hunter2 ok"),
+            "Authorization: Bearer [redacted] ok"
+        );
+        assert_eq!(
+            redact_secret_tokens("see https://user:hunter2@example.com/x"),
+            "see https://[redacted]@example.com/x"
+        );
+        assert_eq!(
+            redact_secret_tokens("/opt/token=hunter2/app"),
+            "/opt/token=[redacted]/app"
+        );
+    }
+
+    #[test]
+    fn log_fields_come_from_run_after_verdict() {
+        // A key=value prefix token must not truncate the field
+        // run, and DF before PROTO= must not hide proto/ports.
+        let ev = parse_log(
+            "Jan 1 host note=boot kernel: [UFW BLOCK] IN=eth0 OUT= SRC=1.2.3.4 DST=5.6.7.8 LEN=60 ID=7 DF PROTO=TCP SPT=1111 DPT=22\n",
+        );
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].direction, "inbound");
+        assert_eq!(ev[0].src.as_deref(), Some("1.2.3.4"));
+        assert_eq!(ev[0].proto.as_deref(), Some("TCP"));
+        assert_eq!(ev[0].dpt, Some(22));
+        // Comment fields after a plain verdict are not evidence.
+        assert!(parse_log("BLOCK IN note SRC=1.2.3.4 DPT=22\n").is_empty());
+        // Secrets in the raw line are redacted before the cap.
+        let ev =
+            parse_log("[UFW BLOCK] IN=eth0 SRC=1.2.3.4 DST=5.6.7.8 DPT=22 token=hunter2hunter2\n");
+        assert_eq!(ev.len(), 1);
+        assert!(!ev[0].raw.contains("hunter2"), "{}", ev[0].raw);
+        assert!(!format!("{:?}", ev[0]).contains("hunter2"));
+    }
+
+    #[test]
+    fn log_summary_exact_at_cap_when_not_truncated() {
+        let events: Vec<LogEvent> = (0..MAX_LOG_EVENTS)
+            .map(|_| LogEvent {
+                action: "BLOCK".into(),
+                direction: "inbound".into(),
+                src: None,
+                dst: None,
+                proto: None,
+                spt: None,
+                dpt: None,
+                raw: String::new(),
+            })
+            .collect();
+        assert_eq!(
+            log_summary_detailed(&events, false),
+            format!("{MAX_LOG_EVENTS} events, {MAX_LOG_EVENTS} blocked/denied")
+        );
+        assert!(log_summary_detailed(&events, true).contains("at least"));
+        // Without the detailed flag the cap still reads capped.
+        assert!(log_summary(&events).contains("at least"));
+    }
+
+    #[test]
+    fn a11y_delete_needs_unique_live_selection() {
+        let mut snap = Snapshot {
+            captured_at: 1,
+            status: FirewallStatus {
+                backend: Backend::Ufw,
+                available: true,
+                enabled: Some(true),
+                profile: Profile::All,
+                default_inbound: None,
+                default_outbound: None,
+                detail: "ok".into(),
+                privileged: false,
+            },
+            rules: vec![],
+            warnings: vec![],
+        };
+        let mut rule = Rule::new_port(
+            "web",
+            Action::Allow,
+            Direction::Inbound,
+            Protocol::Tcp,
+            (80, 80),
+            Profile::All,
+            Backend::Ufw,
+        );
+        rule.id = "ufw:1".into();
+        snap.rules.push(rule.clone());
+        let delete_state = |snap: &Snapshot, selected: Option<&str>| {
+            a11y_tree(snap, Locale::En, selected)
+                .into_iter()
+                .find(|n| n.label == "Delete rule")
+                .unwrap()
+                .state
+        };
+        assert_eq!(delete_state(&snap, Some("ufw:1")), "enabled");
+        assert_eq!(delete_state(&snap, Some("ufw:missing")), "disabled");
+        // Duplicate id: ambiguous selection, delete disabled and
+        // no row claims to be selected.
+        snap.rules.push(rule);
+        assert_eq!(delete_state(&snap, Some("ufw:1")), "disabled");
+        assert!(a11y_tree(&snap, Locale::En, Some("ufw:1"))
+            .iter()
+            .all(|n| !n.state.contains("selected")));
+        // Demo rule ids disable delete even with a live detail.
+        snap.rules.truncate(1);
+        snap.rules[0].id = "demo:1".into();
+        assert_eq!(delete_state(&snap, Some("demo:1")), "disabled");
+    }
+
+    #[test]
+    fn health_partial_when_unavailable_and_export_redacts() {
+        let mut snap = Snapshot::default();
+        snap.status.enabled = Some(true);
+        assert!(health_json(&snap).contains("\"partial\":true"));
+        // Export: secret redacted before the field cap, and the
+        // alteration is counted in a warning instead of silent.
+        snap.status.available = true;
+        snap.status.detail = "token=hunter2hunter2".into();
+        let mut rule = Rule::new_app(
+            "browser",
+            Action::Allow,
+            Direction::Outbound,
+            "/opt/token=hunter2hunter2/browser",
+            Profile::All,
+            Backend::WindowsDefender,
+        );
+        rule.id = "windows:1".into();
+        snap.rules.push(rule);
+        let out = export_rules_json(&snap);
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(
+            out.contains("export fields truncated/sanitized/redacted"),
+            "{out}"
+        );
+        assert!(out.contains("\"rules\":["), "{out}");
+        // An over-long app path is truncated only with a warning.
+        snap.rules[0].app = Some(format!("/{}", "a".repeat(600)));
+        snap.status.detail = "ok".into();
+        let out = export_rules_json(&snap);
+        assert!(out.contains("1 rules and 0 warning/detail"), "{out}");
+    }
+
+    #[test]
+    fn debug_output_redacts_and_caps() {
+        let prefs = Prefs {
+            theme: "token=hunter2hunter2".into(),
+            profile: Profile::All,
+            locale: Locale::En,
+        };
+        assert!(!format!("{prefs:?}").contains("hunter2"));
+        let node = A11yNode {
+            role: "alert",
+            label: format!("password: hunter2 {}", "x".repeat(1000)),
+            state: "warning".into(),
+        };
+        let dbg = format!("{node:?}");
+        assert!(!dbg.contains("hunter2"), "{dbg}");
+        assert!(dbg.len() < 400, "{dbg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_refuses_readonly_existing_parent() {
+        if euid() == 0 {
+            return; // root can write regardless of mode bits
+        }
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("cfw-depth2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let path = dir.join("audit.log");
+        let result = audit_preflight(&path, &[], 0, 0, "genesis");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(result.is_err(), "read-only parent passed preflight");
     }
 }
