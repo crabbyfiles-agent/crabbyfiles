@@ -323,22 +323,46 @@ pub fn suggest_corrections(raw_query: &str, candidate_titles: &[&str]) -> Vec<Su
         if term_len < 4 || term_len > MAX_SUGGESTION_WORD_CHARS {
             continue;
         }
-        if vocab.iter().any(|w| w.eq_ignore_ascii_case(term)) {
+        // `seen` already holds every vocab word ASCII-folded,
+        // which is exactly the eq_ignore_ascii_case test
+        // below it replaced (chief0941): rescanning the whole
+        // vocab per term was quadratic in vocab x terms.
+        if seen.contains(&term.to_ascii_lowercase()) {
             continue; // spelled as some real title spells it
         }
         // Allow 1 edit for short words, 2 for longer ones
         // (a transposition like reprot/report costs 2).
         let max_dist = if term_len >= 6 { 2 } else { 1 };
-        let mut best: Vec<(usize, &String)> = vocab
+        // Decorate once with the folded correction and keep
+        // only the best three (chief0941): fully sorting up
+        // to MAX_VOCAB_WORDS candidates with a comparator
+        // that lowercased both sides per comparison, just to
+        // take three, was the keystroke-path cost. The vocab
+        // index tiebreak reproduces the old stable sort's
+        // order among equal (distance, folded) pairs exactly.
+        let mut best: Vec<(usize, String, usize, &String)> = vocab
             .iter()
-            .filter_map(|w| edit_distance_at_most(term, w, max_dist).map(|d| (d, w)))
-            .filter(|(d, _)| *d > 0)
+            .enumerate()
+            .filter_map(|(i, w)| {
+                edit_distance_at_most(term, w, max_dist)
+                    .filter(|d| *d > 0)
+                    .map(|d| (d, w.to_lowercase(), i, w))
+            })
             .collect();
+        if best.len() > 3 {
+            best.select_nth_unstable_by(3, |a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then(a.2.cmp(&b.2))
+            });
+            best.truncate(3);
+        }
         best.sort_by(|a, b| {
             a.0.cmp(&b.0)
-                .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+                .then_with(|| a.1.cmp(&b.1))
+                .then(a.2.cmp(&b.2))
         });
-        for (distance, correction) in best.into_iter().take(3) {
+        for (distance, _, _, correction) in best {
             // Rebuild from the original tokens in order, with
             // this one term replaced: scope, operators
             // (`ext:pdf`), phrases and negated phrases all
@@ -395,11 +419,7 @@ pub fn suggest_corrections(raw_query: &str, candidate_titles: &[&str]) -> Vec<Su
             }
         }
     }
-    out.sort_by(|a, b| {
-        a.distance
-            .cmp(&b.distance)
-            .then_with(|| a.query.to_lowercase().cmp(&b.query.to_lowercase()))
-    });
+    out.sort_by_cached_key(|s| (s.distance, s.query.to_lowercase()));
     out.truncate(MAX_SUGGESTIONS);
     out
 }
@@ -532,6 +552,29 @@ mod tests {
         assert_eq!(s[0].correction, "Terminal");
         assert_eq!(s[0].query, "Terminal");
         assert_eq!(s[0].distance, 1);
+    }
+
+    #[test]
+    fn chief0941_suggestions_top_three_from_large_vocab() {
+        // Regression (chief0941): the candidate list (vocab up
+        // to 4096) was fully sorted with a comparator that
+        // lowercased both sides per comparison, only to keep
+        // three; the already-spelled check also rescanned the
+        // whole vocab per term. Order: distance, then folded
+        // correction.
+        let mut titles: Vec<String> = (0..2_000).map(|i| format!("filler{i}")).collect();
+        titles.extend([
+            "Report".into(),
+            "reports".into(),
+            "repot".into(),
+            "repeat".into(),
+        ]);
+        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let s = suggest_corrections("reprot", &refs);
+        let corrections: Vec<&str> = s.iter().map(|x| x.correction.as_str()).collect();
+        assert_eq!(corrections, vec!["repot", "repeat", "Report"], "{s:?}");
+        // Correctly spelled (any ASCII case) stays silent.
+        assert!(suggest_corrections("REPORT", &refs).is_empty());
     }
 
     #[test]

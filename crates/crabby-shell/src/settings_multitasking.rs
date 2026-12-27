@@ -390,13 +390,11 @@ pub fn order_windows(
         AltTabOrder::Creation => {
             picked.sort_by(|a, b| a.created_ms.cmp(&b.created_ms).then(a.id.cmp(&b.id)))
         }
-        AltTabOrder::Alphabetical => picked.sort_by(|a, b| {
-            a.app
-                .to_lowercase()
-                .cmp(&b.app.to_lowercase())
-                .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-                .then(a.id.cmp(&b.id))
-        }),
+        // Cached key (chief0941): fold app/title once per
+        // window, not once per comparison.
+        AltTabOrder::Alphabetical => {
+            picked.sort_by_cached_key(|w| (w.app.to_lowercase(), w.title.to_lowercase(), w.id))
+        }
     }
     picked.iter().map(|w| w.id).collect()
 }

@@ -427,22 +427,16 @@ impl InstalledApps {
     pub fn sorted(&self, sort: AppSort) -> Vec<&InstalledApp> {
         let mut out: Vec<&InstalledApp> = self.apps.iter().collect();
         match sort {
-            AppSort::Name => out.sort_by(|a, b| {
-                a.name
-                    .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase())
-            }),
+            // Cached keys (chief0941): fold once per app,
+            // not once per comparison.
+            AppSort::Name => out.sort_by_cached_key(|a| a.name.to_ascii_lowercase()),
             AppSort::SizeDesc => out.sort_by_key(|a| std::cmp::Reverse(a.total_bytes())),
             AppSort::RecentlyInstalled => out.sort_by_key(|a| std::cmp::Reverse(a.installed_unix)),
-            AppSort::Publisher => out.sort_by(|a, b| {
-                a.publisher
-                    .to_ascii_lowercase()
-                    .cmp(&b.publisher.to_ascii_lowercase())
-                    .then(
-                        a.name
-                            .to_ascii_lowercase()
-                            .cmp(&b.name.to_ascii_lowercase()),
-                    )
+            AppSort::Publisher => out.sort_by_cached_key(|a| {
+                (
+                    a.publisher.to_ascii_lowercase(),
+                    a.name.to_ascii_lowercase(),
+                )
             }),
         }
         out
