@@ -62,8 +62,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    crate::parse_canonical_u64(text)
-        .ok_or_else(|| format!("{what} wants a canonical number, got {text:?}"))
+    foundation::text::parse_canonical_u64_field(text, what)
 }
 fn esc(text: &str) -> String {
     foundation::text::escape_pipe_field(text)
@@ -72,21 +71,10 @@ fn unesc(text: &str) -> Result<String, String> {
     crate::unesc_canonical(text, false)
 }
 fn one_of(value: &str, allowed: &[&str], what: &str) -> Result<(), String> {
-    if allowed.contains(&value) {
-        Ok(())
-    } else {
-        Err(format!(
-            "{what} {value:?} wants one of {}; refusing",
-            allowed.join("|")
-        ))
-    }
+    foundation::text::one_of_field(value, allowed, what)
 }
 fn bounded(value: u64, max: u64, what: &str) -> Result<(), String> {
-    if value > max {
-        Err(format!("{what} {value} over {max}; refusing"))
-    } else {
-        Ok(())
-    }
+    foundation::text::bounded_field(value, max, what)
 }
 fn yes_no(value: &str, what: &str) -> Result<bool, String> {
     match value {
