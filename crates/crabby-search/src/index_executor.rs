@@ -1352,6 +1352,122 @@ pub struct IndexHit {
     pub sensitive: bool,
 }
 
+/// Fold `path` into a reused buffer, exactly
+/// `path.to_lowercase()`: char-wise folding differs from
+/// whole-string folding only for capital sigma, whose
+/// final form (ς vs σ) depends on word context, so a
+/// path containing `Σ` takes the allocating whole-string
+/// path and every other path folds in place with no
+/// per-entry allocation after the buffer warms up.
+fn fold_query_path_into(buf: &mut String, path: &str) {
+    if path.contains('Σ') {
+        *buf = path.to_lowercase();
+        return;
+    }
+    buf.clear();
+    for c in path.chars() {
+        buf.extend(c.to_lowercase());
+    }
+}
+
+/// Score one entry against already-lowercased `terms`
+/// (and the `.ext` suffix, when present), or `None` when
+/// it does not match. `path_l` is the entry path already
+/// folded with `str::to_lowercase`; this is the exact
+/// historical matching/ranking rule.
+fn query_entry_score_folded(
+    path_l: &str,
+    terms: &[String],
+    ext_suffix: Option<&str>,
+) -> Option<i64> {
+    let name_l = path_l.rsplit('/').next().unwrap_or(path_l);
+    if let Some(suffix) = ext_suffix {
+        if !name_l.ends_with(suffix) {
+            return None;
+        }
+    }
+    if !terms.iter().all(|t| path_l.contains(t.as_str())) {
+        return None;
+    }
+    let mut score: i64 = 0;
+    for t in terms {
+        if name_l == t.as_str() {
+            score += 100;
+        } else if name_l.starts_with(t.as_str()) {
+            score += 60;
+        } else if name_l.contains(t.as_str()) {
+            score += 40;
+        } else {
+            score += 10;
+        }
+    }
+    Some(score)
+}
+
+/// `hay` (ASCII) folded byte-wise equals `needle`
+/// (already lowercased, possibly non-ASCII: its bytes
+/// then simply never equal an ASCII haystack byte).
+fn ascii_folded_eq(hay: &[u8], needle: &[u8]) -> bool {
+    hay.len() == needle.len()
+        && hay
+            .iter()
+            .zip(needle)
+            .all(|(h, n)| h.to_ascii_lowercase() == *n)
+}
+
+fn ascii_folded_contains(hay: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty()
+        || (needle.len() <= hay.len()
+            && hay
+                .windows(needle.len())
+                .any(|w| ascii_folded_eq(w, needle)))
+}
+
+/// Allocation-free [`query_entry_score_folded`] for an
+/// ASCII relative path: its `to_lowercase()` is exactly
+/// ASCII folding, so matching borrows the original path
+/// and folds bytes on the fly instead of lowercasing
+/// (and allocating) the whole path per entry. The name
+/// boundary is the same `/` in both spellings, since
+/// folding never produces or removes a `/`.
+fn query_entry_score_ascii(
+    rel_path: &str,
+    terms: &[String],
+    ext_suffix: Option<&str>,
+) -> Option<i64> {
+    debug_assert!(rel_path.is_ascii());
+    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    if let Some(suffix) = ext_suffix {
+        let name = name.as_bytes();
+        let suffix = suffix.as_bytes();
+        if name.len() < suffix.len() || !ascii_folded_eq(&name[name.len() - suffix.len()..], suffix)
+        {
+            return None;
+        }
+    }
+    if !terms
+        .iter()
+        .all(|t| ascii_folded_contains(rel_path.as_bytes(), t.as_bytes()))
+    {
+        return None;
+    }
+    let mut score: i64 = 0;
+    for t in terms {
+        if ascii_folded_eq(name.as_bytes(), t.as_bytes()) {
+            score += 100;
+        } else if name.len() >= t.len()
+            && ascii_folded_eq(&name.as_bytes()[..t.len()], t.as_bytes())
+        {
+            score += 60;
+        } else if ascii_folded_contains(name.as_bytes(), t.as_bytes()) {
+            score += 40;
+        } else {
+            score += 10;
+        }
+    }
+    Some(score)
+}
+
 /// Metadata query: whitespace terms must all match the path
 /// (case-insensitive substring), `ext:pdf` filters extension.
 /// Ranking: exact file-name match > name prefix > name
@@ -1442,6 +1558,9 @@ pub fn query_manifests(
     // cache each distinct parent's folded label and fold
     // only the final component per entry.
     let mut label_folder = ExclusionLabelFolder::default();
+    // Reused fold buffer for non-ASCII paths; ASCII paths
+    // match allocation-free against the original spelling.
+    let mut folded_path = String::new();
     for root in roots {
         if root_is_excluded_prepared(&root.label, &root.root, &exclusions) {
             continue;
@@ -1457,28 +1576,15 @@ pub fn query_manifests(
             {
                 continue;
             }
-            let path_l = e.rel_path.to_lowercase();
-            let name_l = path_l.rsplit('/').next().unwrap_or(&path_l);
-            if let Some(suffix) = &ext_suffix {
-                if !name_l.ends_with(suffix.as_str()) {
-                    continue;
-                }
-            }
-            if !terms.iter().all(|t| path_l.contains(t.as_str())) {
+            let score = if e.rel_path.is_ascii() {
+                query_entry_score_ascii(&e.rel_path, &terms, ext_suffix.as_deref())
+            } else {
+                fold_query_path_into(&mut folded_path, &e.rel_path);
+                query_entry_score_folded(&folded_path, &terms, ext_suffix.as_deref())
+            };
+            let Some(score) = score else {
                 continue;
-            }
-            let mut score: i64 = 0;
-            for t in &terms {
-                if name_l == t.as_str() {
-                    score += 100;
-                } else if name_l.starts_with(t.as_str()) {
-                    score += 60;
-                } else if name_l.contains(t.as_str()) {
-                    score += 40;
-                } else {
-                    score += 10;
-                }
-            }
+            };
             seq += 1;
             if heap.len() >= limit {
                 // Compare against the worst retained hit
@@ -2683,6 +2789,97 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert!(query_manifests(&roots, "nonexistent", 10, &[]).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_scoring_matches_whole_path_lowercase_reference() {
+        // The ASCII allocation-free path and the reused
+        // fold buffer must reproduce, exactly, scoring
+        // against `rel_path.to_lowercase()` — including
+        // final-sigma context, expanding folds, and
+        // non-ASCII terms against ASCII paths.
+        fn reference(rel: &str, terms: &[String], ext: Option<&str>) -> Option<i64> {
+            let path_l = rel.to_lowercase();
+            let name_l = path_l.rsplit('/').next().unwrap_or(&path_l);
+            if let Some(suffix) = ext {
+                if !name_l.ends_with(suffix) {
+                    return None;
+                }
+            }
+            if !terms.iter().all(|t| path_l.contains(t.as_str())) {
+                return None;
+            }
+            let mut score = 0;
+            for t in terms {
+                if name_l == t.as_str() {
+                    score += 100;
+                } else if name_l.starts_with(t.as_str()) {
+                    score += 60;
+                } else if name_l.contains(t.as_str()) {
+                    score += 40;
+                } else {
+                    score += 10;
+                }
+            }
+            Some(score)
+        }
+        let paths = [
+            "Docs/Report.PDF",
+            "docs/report-final.pdf",
+            "REPORT",
+            "a/b/c.TXT",
+            "noext",
+            "trailing/",
+            "/leading.txt",
+            "Äpfel/Kuchen.TXT",
+            "STRASSE/id",
+            "straße/İSTANBUL.txt",
+            "ΟΔΟΣ/ΣΑΣ.txt",
+            "Σ/ΟΣ",
+            "ﬀoo/ǅenana.txt",
+            "ΚΣ/ΑΣΑ.txt",
+        ];
+        let term_sets: Vec<Vec<String>> = [
+            vec![],
+            vec!["report".into()],
+            vec!["docs".into(), "report".into()],
+            vec!["report.pdf".into()],
+            vec!["äpfel".into()],
+            vec!["strasse".into()],
+            vec!["i̇stanbul".into()],
+            vec!["οδος".into()],
+            vec!["σας".into()],
+            vec!["ος".into()],
+            vec!["ﬀoo".into()],
+            vec!["ǆenana".into()],
+            vec!["missing".into()],
+        ]
+        .into_iter()
+        .collect();
+        let mut buf = String::new();
+        for rel in paths {
+            // Buffer reuse across entries, sigma and
+            // non-sigma alike, must not leak prior folds.
+            fold_query_path_into(&mut buf, rel);
+            assert_eq!(buf, rel.to_lowercase(), "fold {rel:?}");
+            for terms in &term_sets {
+                for ext in [None, Some(".pdf"), Some(".txt")] {
+                    let expected = reference(rel, terms, ext);
+                    assert_eq!(
+                        query_entry_score_folded(&buf, terms, ext),
+                        expected,
+                        "folded {rel:?} {terms:?} {ext:?}"
+                    );
+                    if rel.is_ascii() {
+                        assert_eq!(
+                            query_entry_score_ascii(rel, terms, ext),
+                            expected,
+                            "ascii {rel:?} {terms:?} {ext:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

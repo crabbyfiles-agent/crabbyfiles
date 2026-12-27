@@ -255,7 +255,7 @@ impl Default for MaintenancePolicy {
 pub fn pattern_matches(pattern: &str, label: &str) -> bool {
     let pattern_parts = prepare_pattern_parts(pattern);
     let label = PreparedExclusionLabel::new(label);
-    pattern_parts_match(&pattern_parts, &label.part_refs())
+    pattern_parts_match(&pattern_parts, &label)
 }
 
 /// One folded path component. Folding is full Unicode
@@ -328,9 +328,46 @@ impl PreparedExclusionLabel {
         parts.extend(folded_components(name).into_iter().map(Arc::new));
         Self { parts }
     }
+}
 
-    fn part_refs(&self) -> Vec<&[char]> {
-        self.parts.iter().map(|p| p.as_slice()).collect()
+/// Borrowed view over a folded label's components, so
+/// matching reads components in place instead of
+/// collecting a fresh `Vec<&[char]>` for every entry
+/// checked (once per `matches_label`, and again per
+/// root-context prefix in `matches_prefixed`).
+trait LabelParts {
+    fn part_count(&self) -> usize;
+    fn part(&self, index: usize) -> &[char];
+}
+
+impl LabelParts for PreparedExclusionLabel {
+    fn part_count(&self) -> usize {
+        self.parts.len()
+    }
+
+    fn part(&self, index: usize) -> &[char] {
+        &self.parts[index]
+    }
+}
+
+/// `prefix` + `label` as one component sequence without
+/// materialising the joined parts.
+struct PrefixedLabel<'a> {
+    prefix: &'a PreparedExclusionLabel,
+    label: &'a PreparedExclusionLabel,
+}
+
+impl LabelParts for PrefixedLabel<'_> {
+    fn part_count(&self) -> usize {
+        self.prefix.parts.len() + self.label.parts.len()
+    }
+
+    fn part(&self, index: usize) -> &[char] {
+        if index < self.prefix.parts.len() {
+            &self.prefix.parts[index]
+        } else {
+            &self.label.parts[index - self.prefix.parts.len()]
+        }
     }
 }
 
@@ -433,32 +470,53 @@ fn component_matches(pattern: &[char], component: &[char]) -> bool {
 /// `**` consumes zero or more components. Memoised on
 /// (pattern, label) indices so multiple `**` cannot
 /// blow up combinatorially on a hostile pattern.
-fn anchored_matches(pattern: &[FoldedComponent], label: &[&[char]]) -> bool {
+fn anchored_matches<L: LabelParts>(pattern: &[FoldedComponent], label: &L) -> bool {
     // Iterative DP over (pattern, label) suffixes: a
     // hostile repeated-`**` pattern must not overflow
     // the stack via recursion. dp[li] = pattern[pi..]
-    // matches a prefix of label[li..].
-    let mut dp = vec![true; label.len() + 1];
-    for pi in (0..pattern.len()).rev() {
-        let mut next = vec![false; label.len() + 1];
-        if pattern[pi] == ['*', '*'] {
-            // Zero components (dp[li]) or consume one
-            // and stay (next[li+1]).
-            for li in (0..=label.len()).rev() {
-                next[li] = dp[li] || (li < label.len() && next[li + 1]);
+    // matches a prefix of label[li..]. Rows live on the
+    // stack for ordinary depths so checking an entry
+    // allocates nothing; only a label deeper than the
+    // stack rows falls back to heap rows, same DP.
+    const STACK_PARTS: usize = 64;
+    fn run<'a, L: LabelParts>(
+        pattern: &[FoldedComponent],
+        label: &L,
+        mut dp: &'a mut [bool],
+        mut next: &'a mut [bool],
+    ) -> bool {
+        let label_len = label.part_count();
+        dp[..=label_len].fill(true);
+        for pi in (0..pattern.len()).rev() {
+            next[..=label_len].fill(false);
+            if pattern[pi] == ['*', '*'] {
+                // Zero components (dp[li]) or consume one
+                // and stay (next[li+1]).
+                for li in (0..=label_len).rev() {
+                    next[li] = dp[li] || (li < label_len && next[li + 1]);
+                }
+            } else {
+                for li in 0..label_len {
+                    next[li] = component_matches(&pattern[pi], label.part(li)) && dp[li + 1];
+                }
             }
-        } else {
-            for li in 0..label.len() {
-                next[li] = component_matches(&pattern[pi], label[li]) && dp[li + 1];
-            }
+            std::mem::swap(&mut dp, &mut next);
         }
-        dp = next;
+        dp[0]
     }
-    dp[0]
+    if label.part_count() <= STACK_PARTS {
+        let mut dp = [false; STACK_PARTS + 1];
+        let mut next = [false; STACK_PARTS + 1];
+        run(pattern, label, &mut dp, &mut next)
+    } else {
+        let mut dp = vec![false; label.part_count() + 1];
+        let mut next = vec![false; label.part_count() + 1];
+        run(pattern, label, &mut dp, &mut next)
+    }
 }
 
-fn pattern_parts_match(pattern_parts: &[FoldedComponent], label_parts: &[&[char]]) -> bool {
-    if pattern_parts.is_empty() || label_parts.is_empty() {
+fn pattern_parts_match<L: LabelParts>(pattern_parts: &[FoldedComponent], label_parts: &L) -> bool {
+    if pattern_parts.is_empty() || label_parts.part_count() == 0 {
         return false;
     }
     if pattern_parts.len() == 1 {
@@ -472,7 +530,7 @@ fn pattern_parts_match(pattern_parts: &[FoldedComponent], label_parts: &[&[char]
         // Any component: `*.key` covers the dotfile named
         // `.key`, a `x.key` directory and everything under
         // it, not only a final file name.
-        return label_parts.iter().any(|c| component_matches(only, c));
+        return (0..label_parts.part_count()).any(|i| component_matches(only, label_parts.part(i)));
     }
     if anchored_matches(pattern_parts, label_parts) {
         return true;
@@ -486,11 +544,12 @@ fn pattern_parts_match(pattern_parts: &[FoldedComponent], label_parts: &[&[char]
             .all(|c| !c.contains(&'*'))
     {
         let prefix = &pattern_parts[..pattern_parts.len() - 1];
-        if !prefix.is_empty() {
-            return label_parts.windows(prefix.len()).any(|w| {
-                w.iter()
-                    .zip(prefix.iter())
-                    .all(|(label_part, pattern_part)| *label_part == pattern_part.as_slice())
+        if !prefix.is_empty() && label_parts.part_count() >= prefix.len() {
+            return (0..=label_parts.part_count() - prefix.len()).any(|start| {
+                prefix
+                    .iter()
+                    .enumerate()
+                    .all(|(i, pattern_part)| label_parts.part(start + i) == pattern_part.as_slice())
             });
         }
     }
@@ -536,7 +595,7 @@ impl PreparedExclusions {
     }
 
     /// Index of the first pattern covering `label_parts`.
-    fn exclusion_index(&self, label_parts: &[&[char]]) -> Option<usize> {
+    fn exclusion_index<L: LabelParts>(&self, label_parts: &L) -> Option<usize> {
         self.patterns
             .iter()
             .position(|parts| pattern_parts_match(parts, label_parts))
@@ -547,7 +606,7 @@ impl PreparedExclusions {
     }
 
     pub fn matches_label(&self, label: &PreparedExclusionLabel) -> bool {
-        !self.patterns.is_empty() && self.exclusion_index(&label.part_refs()).is_some()
+        !self.patterns.is_empty() && self.exclusion_index(label).is_some()
     }
 
     /// Match `prefix` + `label` as one component sequence
@@ -561,10 +620,8 @@ impl PreparedExclusions {
         if self.patterns.is_empty() {
             return false;
         }
-        let mut parts: Vec<&[char]> = Vec::with_capacity(prefix.parts.len() + label.parts.len());
-        parts.extend(prefix.parts.iter().map(|p| p.as_slice()));
-        parts.extend(label.parts.iter().map(|p| p.as_slice()));
-        self.exclusion_index(&parts).is_some()
+        self.exclusion_index(&PrefixedLabel { prefix, label })
+            .is_some()
     }
 }
 
@@ -637,7 +694,7 @@ pub fn exclusion_for<'a>(patterns: &'a [String], label: &str) -> Option<&'a str>
     let prepared = PreparedExclusions::new(patterns);
     let label = PreparedExclusionLabel::new(label);
     prepared
-        .exclusion_index(&label.part_refs())
+        .exclusion_index(&label)
         .map(|i| patterns[i].as_str())
 }
 
@@ -1725,5 +1782,50 @@ mod chief1011_prepared_exclusion_tests {
             );
         }
         assert!(folder.parents.len() <= MAX_CACHED_LABEL_PARENTS);
+    }
+
+    #[test]
+    fn deep_labels_match_across_stack_and_heap_dp_rows() {
+        // Anchored matching reads label parts in place
+        // (no per-entry parts Vec) and runs its DP on
+        // stack rows up to 64 components, heap rows past
+        // that; both sides of the boundary, and a
+        // prefixed label crossing it, must agree with
+        // matching the joined spelling.
+        let patterns: Vec<String> = vec![
+            "a/**/secret/*.key".into(),
+            "private/**".into(),
+            "*.pem".into(),
+        ];
+        let prepared = PreparedExclusions::new(&patterns);
+        for depth in [0usize, 1, 60, 63, 64, 65, 80, 130] {
+            let filler = vec!["d"; depth].join("/");
+            for rel in [
+                format!("a/{filler}/secret/server.key"),
+                format!("a/{filler}/secret/notes.txt"),
+                format!("x/{filler}/private/id"),
+                format!("{filler}/cert.pem"),
+                format!("{filler}/cert.txt"),
+            ] {
+                let rel = rel.replace("//", "/");
+                assert_eq!(
+                    prepared.matches_label(&PreparedExclusionLabel::new(&rel)),
+                    exclusion_for(&patterns, &rel).is_some(),
+                    "label {rel:?}"
+                );
+                // Split at a component boundary: the
+                // prefixed view must equal the joined one.
+                if let Some((prefix, rest)) = rel.split_once('/') {
+                    assert_eq!(
+                        prepared.matches_prefixed(
+                            &PreparedExclusionLabel::new(prefix),
+                            &PreparedExclusionLabel::new(rest),
+                        ),
+                        exclusion_for(&patterns, &rel).is_some(),
+                        "prefixed {rel:?}"
+                    );
+                }
+            }
+        }
     }
 }
