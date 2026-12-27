@@ -938,7 +938,7 @@ mod mutation_tests {
             foundation::checksum::xorshift64_next(&mut self.0)
         }
         fn below(&mut self, n: usize) -> usize {
-            (self.next() % n as u64) as usize
+            foundation::checksum::xorshift64_below(&mut self.0, n as u64) as usize
         }
     }
 
