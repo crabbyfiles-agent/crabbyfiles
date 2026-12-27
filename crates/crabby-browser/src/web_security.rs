@@ -15,7 +15,9 @@
 //! * CSP parsing (header + `<meta>`, multiple policies
 //!   intersect, report-only parsed but never enforced,
 //!   duplicate directives first-wins, hostile caps on
-//!   policy/directive/source counts and lengths).
+//!   policy/directive/source counts and lengths; a policy
+//!   that exceeds a cap fails closed as deny-all, never
+//!   dropped or truncated into a weaker policy).
 //! * Directive fallback chains (`script-src-elem` ->
 //!   `script-src` -> `default-src`, `worker-src` ->
 //!   `child-src` -> `script-src` -> `default-src`,
@@ -276,34 +278,69 @@ pub struct CspPolicy {
 }
 
 impl CspPolicy {
+    /// The fail-closed policy enforced in place of one the
+    /// hostile caps refuse: every load kind, inline content,
+    /// eval, forms, base-uri and framing denied. Dropping or
+    /// truncating an over-cap policy instead would silently
+    /// widen it -- an oversized `script-src 'none'` past the
+    /// byte cap, a restrictive directive past the directive
+    /// cap, or a nonce past the source cap (which would
+    /// revive a capped-in `'unsafe-inline'`) must never
+    /// launder into allow.
+    fn deny_all() -> CspPolicy {
+        CspPolicy {
+            directives: ["default-src", "form-action", "base-uri", "frame-ancestors"]
+                .iter()
+                .map(|name| (name.to_string(), vec![Source::None_]))
+                .collect(),
+            upgrade_insecure_requests: false,
+            block_all_mixed_content: false,
+            sandbox: Some(Vec::new()),
+        }
+    }
+
+    /// Parse one policy. `None` means a hostile cap was
+    /// exceeded (bytes, directives, or sources); callers
+    /// enforcing the policy must substitute
+    /// [`CspPolicy::deny_all`], never skip it.
     pub fn parse(text: &str) -> Option<CspPolicy> {
         if text.len() > MAX_CSP_POLICY_BYTES {
             return None;
         }
         let mut policy = CspPolicy::default();
+        let mut directive_count = 0usize;
         for part in text.split(';') {
             let mut tokens = part.split_whitespace();
             let Some(name) = tokens.next() else { continue };
             let name = name.to_ascii_lowercase();
-            if policy.directives.len() >= MAX_CSP_DIRECTIVES {
-                break;
-            }
-            // Duplicate directives: first wins (spec).
+            // Duplicate directives: first wins (spec), and a
+            // duplicate does not consume cap budget.
             if policy.directives.iter().any(|(n, _)| *n == name)
                 || (name == "sandbox" && policy.sandbox.is_some())
+                || (name == "upgrade-insecure-requests" && policy.upgrade_insecure_requests)
+                || (name == "block-all-mixed-content" && policy.block_all_mixed_content)
             {
                 continue;
             }
-            let values: Vec<&str> = tokens.take(MAX_CSP_SOURCES).collect();
+            directive_count += 1;
+            if directive_count > MAX_CSP_DIRECTIVES {
+                return None;
+            }
             match name.as_str() {
                 "upgrade-insecure-requests" => policy.upgrade_insecure_requests = true,
                 "block-all-mixed-content" => policy.block_all_mixed_content = true,
-                "sandbox" => {
-                    policy.sandbox = Some(values.iter().map(|v| v.to_ascii_lowercase()).collect());
-                }
                 _ => {
-                    let sources = values.iter().map(|v| parse_source(v)).collect();
-                    policy.directives.push((name, sources));
+                    let values: Vec<&str> = tokens.take(MAX_CSP_SOURCES + 1).collect();
+                    if values.len() > MAX_CSP_SOURCES {
+                        return None;
+                    }
+                    if name == "sandbox" {
+                        policy.sandbox =
+                            Some(values.iter().map(|v| v.to_ascii_lowercase()).collect());
+                    } else {
+                        let sources = values.iter().map(|v| parse_source(v)).collect();
+                        policy.directives.push((name, sources));
+                    }
                 }
             }
         }
@@ -500,12 +537,20 @@ impl CspSet {
                 continue;
             }
             if self.policies.len() >= MAX_CSP_POLICIES {
+                // One policy too many: the excess policy is
+                // never dropped (it could be the restrictive
+                // one); a single deny-all sentinel past the
+                // cap fails the whole set closed.
+                if self.policies.len() == MAX_CSP_POLICIES {
+                    self.policies.push(CspPolicy::deny_all());
+                    added += 1;
+                }
                 break;
             }
-            if let Some(policy) = CspPolicy::parse(value) {
-                self.policies.push(policy);
-                added += 1;
-            }
+            // An over-cap policy enforces as deny-all.
+            let policy = CspPolicy::parse(value).unwrap_or_else(CspPolicy::deny_all);
+            self.policies.push(policy);
+            added += 1;
         }
         added
     }
@@ -516,6 +561,12 @@ impl CspSet {
     /// ignored by browsers; sandbox is stripped here too.
     pub fn add_from_meta(&mut self, content: &str) -> bool {
         if self.policies.len() >= MAX_CSP_POLICIES {
+            // As with headers: excess fails closed once,
+            // never silently dropped.
+            if self.policies.len() == MAX_CSP_POLICIES {
+                self.policies.push(CspPolicy::deny_all());
+                return true;
+            }
             return false;
         }
         match CspPolicy::parse(content) {
@@ -527,7 +578,12 @@ impl CspSet {
                 self.policies.push(policy);
                 true
             }
-            None => false,
+            // Over-cap meta policy: deny-all, and the meta
+            // stripping above must not strip the denial.
+            None => {
+                self.policies.push(CspPolicy::deny_all());
+                true
+            }
         }
     }
 
@@ -1368,6 +1424,111 @@ mod tests {
             CspPolicy::parse(&huge).is_none(),
             "oversized policy refused"
         );
+    }
+
+    #[test]
+    fn csp_overflow_fails_closed_not_dropped_or_truncated() {
+        // A policy the caps refuse must never degrade to "no
+        // policy" (allow everything) or to a truncated policy
+        // missing its restrictive tail: every overflow path
+        // enforces deny-all instead.
+        let doc = "https://example.com/";
+        let assert_denied = |s: &CspSet, what: &str| {
+            assert!(
+                !s.allows_url(
+                    ResourceKind::ScriptElem,
+                    doc,
+                    "https://example.com/x.js",
+                    None
+                ),
+                "{what}: script must be denied"
+            );
+            assert!(
+                !s.allows_url(ResourceKind::Img, doc, "https://example.com/x.png", None),
+                "{what}: img must be denied"
+            );
+            assert!(
+                !s.allows_url(
+                    ResourceKind::FormAction,
+                    doc,
+                    "https://example.com/submit",
+                    None
+                ),
+                "{what}: form-action must be denied"
+            );
+            assert!(
+                !s.allows_url(ResourceKind::BaseUri, doc, "https://example.com/", None),
+                "{what}: base-uri must be denied"
+            );
+            assert!(
+                !s.allows_inline(ResourceKind::ScriptElem, None, "alert(1)"),
+                "{what}: inline script must be denied"
+            );
+            assert!(!s.allows_eval(), "{what}: eval must be denied");
+            assert!(!s.scripts_allowed(), "{what}: scripts must be denied");
+            assert!(!s.forms_allowed(), "{what}: forms must be denied");
+            assert!(
+                !s.allows_framing(doc, "https://example.com/"),
+                "{what}: framing must be denied"
+            );
+        };
+
+        // Oversized header policy (> MAX_CSP_POLICY_BYTES)
+        // whose restrictive directive sits past the cap.
+        let huge = "img-src ".to_string() + &"https: ".repeat(3000) + "; script-src 'none'";
+        assert!(huge.len() > MAX_CSP_POLICY_BYTES);
+        assert_denied(&set(&huge), "oversized header policy");
+
+        // Oversized meta policy likewise (meta stripping of
+        // sandbox/frame-ancestors must not strip the denial).
+        let mut meta = CspSet::default();
+        assert!(meta.add_from_meta(&huge));
+        assert_denied(&meta, "oversized meta policy");
+
+        // Directive overflow: 32 filler directives push the
+        // restrictive script-src past MAX_CSP_DIRECTIVES.
+        let mut many = String::new();
+        for i in 0..MAX_CSP_DIRECTIVES {
+            many.push_str(&format!("x-filler-{i} https:; "));
+        }
+        many.push_str("script-src 'none'");
+        assert_denied(&set(&many), "directive overflow");
+
+        // Source overflow: 'unsafe-inline' inside the cap, the
+        // nonce that would neutralize it past the cap.
+        let mut sources = String::from("script-src 'unsafe-inline'");
+        for i in 0..MAX_CSP_SOURCES {
+            sources.push_str(&format!(" https://cdn{i}.example"));
+        }
+        sources.push_str(" 'nonce-abc123'");
+        assert_denied(&set(&sources), "source overflow");
+
+        // Policy-count overflow: a restrictive policy after
+        // MAX_CSP_POLICIES permissive ones must not be dropped.
+        let mut headers: Vec<(String, String)> = (0..MAX_CSP_POLICIES)
+            .map(|_| {
+                (
+                    "Content-Security-Policy".into(),
+                    "default-src https: 'unsafe-inline' 'unsafe-eval'".into(),
+                )
+            })
+            .collect();
+        headers.push((
+            "Content-Security-Policy".into(),
+            "default-src 'none'".into(),
+        ));
+        let mut capped = CspSet::default();
+        capped.add_from_headers(&headers);
+        assert_denied(&capped, "policy-count overflow");
+
+        // A policy exactly at the caps still parses normally.
+        let mut at_cap = String::new();
+        for i in 0..MAX_CSP_DIRECTIVES - 1 {
+            at_cap.push_str(&format!("x-filler-{i} https:; "));
+        }
+        at_cap.push_str("img-src https:");
+        let s = set(&at_cap);
+        assert!(s.allows_url(ResourceKind::Img, doc, "https://cdn.example/x.png", None));
     }
 
     #[test]
