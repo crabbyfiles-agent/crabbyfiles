@@ -66,11 +66,7 @@ fn bounded(v: u64, m: u64, w: &str) -> Result<(), String> {
 }
 #[allow(dead_code)]
 fn yes_no(v: &str, w: &str) -> Result<bool, String> {
-    match v {
-        "yes" => Ok(true),
-        "no" => Ok(false),
-        _ => Err(format!("{w} {v:?} wants yes|no; refusing")),
-    }
+    foundation::text::yes_no_field(v, w)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
