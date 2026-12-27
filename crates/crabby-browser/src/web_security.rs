@@ -797,11 +797,15 @@ impl CspSet {
     }
 }
 
-fn truncate_url(url: &str) -> String {
-    // Hostile URLs may put a multi-byte char across the cut;
-    // never slice off a char boundary (that would panic).
-    if url.len() > 120 {
-        let mut end = 120;
+/// Display truncation at a byte budget: a URL longer than
+/// `max_bytes` is cut to at most `max_bytes` bytes plus
+/// "...". Hostile URLs may put a multi-byte char across the
+/// cut; the cut backs off to the previous char boundary
+/// instead of slicing inside the char (which would panic).
+/// ASCII URLs cut at exactly `max_bytes`, as before.
+pub fn truncate_url_display(url: &str, max_bytes: usize) -> String {
+    if url.len() > max_bytes {
+        let mut end = max_bytes;
         while !url.is_char_boundary(end) {
             end -= 1;
         }
@@ -811,8 +815,21 @@ fn truncate_url(url: &str) -> String {
     }
 }
 
+fn truncate_url(url: &str) -> String {
+    truncate_url_display(url, 120)
+}
+
 pub fn upgrade_http_url(url: &str) -> String {
-    if url.len() > 7 && url[..7].eq_ignore_ascii_case("http://") {
+    // `get(..7)`, not `url[..7]`: a hostile URL whose first
+    // bytes are multi-byte can straddle byte 7, and slicing
+    // there panics before the comparison ever runs. Once
+    // the prefix matches ASCII "http://", byte 7 is a char
+    // boundary, so the tail slice is safe.
+    if url.len() > 7
+        && url
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
         format!("https://{}", &url[7..])
     } else {
         url.to_string()
@@ -1132,6 +1149,83 @@ mod tests {
         let mut s = CspSet::default();
         s.add_from_headers(&[("Content-Security-Policy".into(), policy.into())]);
         s
+    }
+
+    #[test]
+    fn truncate_url_display_ascii_cuts_exactly_at_budget() {
+        // The two display call sites: address bar data: URLs
+        // cut at 87, webfont source URLs cut at 120.
+        let url87 = format!("data:text/html,{}", "a".repeat(100));
+        assert_eq!(
+            truncate_url_display(&url87, 87),
+            format!("{}...", &url87[..87])
+        );
+        let url120 = format!("https://example.com/{}", "a".repeat(120));
+        assert_eq!(
+            truncate_url_display(&url120, 120),
+            format!("{}...", &url120[..120])
+        );
+        // At or under the budget: unchanged, no ellipsis.
+        assert_eq!(truncate_url_display(&"a".repeat(87), 87), "a".repeat(87));
+        assert_eq!(
+            truncate_url_display("https://example.com/", 120),
+            "https://example.com/"
+        );
+    }
+
+    #[test]
+    fn truncate_url_display_backs_off_multibyte_straddle() {
+        // Regression: fixed `&url[..87]` / `&url[..120]`
+        // panicked when a multi-byte char straddled the cut
+        // ("end byte index 87 is not a char boundary").
+        // 'é' occupies bytes 86..88 here, so 87 splits it.
+        let data_url = format!("data:text/html,{}é{}", "a".repeat(71), "b".repeat(20));
+        assert_eq!(
+            truncate_url_display(&data_url, 87),
+            format!("data:text/html,{}...", "a".repeat(71))
+        );
+        // 'é' occupies bytes 119..121, so 120 splits it.
+        let font_url = format!("{}é{}", "a".repeat(119), "b".repeat(10));
+        assert_eq!(
+            truncate_url_display(&font_url, 120),
+            format!("{}...", "a".repeat(119))
+        );
+        // 4-byte char straddling the cut backs off whole.
+        let emoji_url = format!("{}🦀{}", "a".repeat(118), "b".repeat(10));
+        assert_eq!(
+            truncate_url_display(&emoji_url, 120),
+            format!("{}...", "a".repeat(118))
+        );
+        // A multi-byte char ending exactly at the cut is kept.
+        let exact_url = format!("{}é{}", "a".repeat(118), "b".repeat(10));
+        assert_eq!(
+            truncate_url_display(&exact_url, 120),
+            format!("{}é...", "a".repeat(118))
+        );
+    }
+
+    #[test]
+    fn upgrade_http_url_multibyte_prefix_does_not_panic() {
+        // Regression: `url[..7]` panicked on "ééééx" (byte 7
+        // is inside the fourth 'é') before comparing.
+        assert_eq!(upgrade_http_url("ééééx"), "ééééx");
+        assert_eq!(upgrade_http_url("é"), "é");
+        assert_eq!(
+            upgrade_http_url("http://é.example/path"),
+            "https://é.example/path"
+        );
+        assert_eq!(
+            upgrade_http_url("HTTP://EXAMPLE.COM/"),
+            "https://EXAMPLE.COM/"
+        );
+        // Preserved ASCII behavior: bare scheme, already
+        // https, and non-http inputs pass through unchanged.
+        assert_eq!(upgrade_http_url("http://"), "http://");
+        assert_eq!(
+            upgrade_http_url("https://example.com/"),
+            "https://example.com/"
+        );
+        assert_eq!(upgrade_http_url("http:/example.com/"), "http:/example.com/");
     }
 
     #[test]

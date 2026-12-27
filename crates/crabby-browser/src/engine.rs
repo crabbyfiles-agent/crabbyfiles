@@ -1379,11 +1379,11 @@ impl Document {
                                 .map_err(|e| format!("font parse failed: {e:?}"))
                         }) {
                             Ok((font, format)) => {
-                                let shown_url = if final_url.len() > 120 {
-                                    format!("{}...", &final_url[..120])
-                                } else {
-                                    final_url
-                                };
+                                // Remote/redirect URL: a multi-byte
+                                // char may straddle byte 120, so
+                                // cut on a char boundary.
+                                let shown_url =
+                                    crate::web_security::truncate_url_display(&final_url, 120);
                                 self.webfonts.push(LoadedFace {
                                     face: face.clone(),
                                     font: Arc::new(font),

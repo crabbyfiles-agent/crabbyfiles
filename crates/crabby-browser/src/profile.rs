@@ -224,7 +224,14 @@ impl Profile {
     }
 
     pub fn deserialize(text: &str) -> Profile {
-        let text = &text[..text.len().min(32 * 1024 * 1024)];
+        // Bound the input on a char boundary (as in
+        // session::deserialize): a multi-byte char straddling
+        // the cap in a hostile profile must not panic.
+        let mut end = text.len().min(32 * 1024 * 1024);
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let text = &text[..end];
         let mut profile = Profile::default();
         let mut history: Vec<HistoryEntry> = Vec::new();
         let mut bookmarks: Vec<Bookmark> = Vec::new();
@@ -483,6 +490,19 @@ impl Profile {
 mod tests {
     use super::*;
     use crate::session::NavEntry;
+
+    #[test]
+    fn deserialize_multibyte_straddling_size_cap_does_not_panic() {
+        // Regression: `&text[..32 MiB]` panicked when a
+        // multi-byte char straddled the cap. 'é' occupies
+        // bytes cap-1..cap+1 here.
+        let cap = 32 * 1024 * 1024;
+        let mut text = "a".repeat(cap - 1);
+        text.push('é');
+        text.push('x');
+        let profile = Profile::deserialize(&text);
+        assert!(profile.history.entries().is_empty());
+    }
 
     fn sample_profile() -> Profile {
         let mut history = History::new();

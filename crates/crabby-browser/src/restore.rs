@@ -1550,7 +1550,15 @@ impl SnapshotStore {
     /// form fields are dropped tab/field-wise. Never panics,
     /// never returns a private tab.
     pub fn deserialize(text: &str) -> LoadedStore {
-        let text = &text[..text.len().min(MAX_RESTORE_BYTES)];
+        // Bound the input on a char boundary (as in
+        // session::deserialize): a multi-byte char straddling
+        // the cap in a hostile store must not panic; the
+        // doc above promises "never panics".
+        let mut end = text.len().min(MAX_RESTORE_BYTES);
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let text = &text[..end];
         let mut store = SnapshotStore::new();
         let mut report = LoadReport::default();
         let mut block: Option<String> = None;
@@ -1922,6 +1930,19 @@ mod tests {
             session.open_tab(NavEntry::new(*url, "Title"), false);
         }
         session
+    }
+
+    #[test]
+    fn deserialize_multibyte_straddling_size_cap_does_not_panic() {
+        // Regression: `&text[..MAX_RESTORE_BYTES]` panicked
+        // when a multi-byte char straddled the cap, despite
+        // the "never panics" contract. 'é' occupies bytes
+        // cap-1..cap+1 here.
+        let mut text = "a".repeat(MAX_RESTORE_BYTES - 1);
+        text.push('é');
+        text.push('x');
+        let loaded = SnapshotStore::deserialize(&text);
+        assert!(loaded.store.snapshots.is_empty());
     }
 
     fn snapshot(id: u64, created: i64, urls: &[&str]) -> SessionSnapshot {
