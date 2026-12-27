@@ -459,11 +459,7 @@ fn unescape_field_strict(s: &str) -> Option<String> {
 }
 /// Canonical u64 as written: digits, no sign/leading zeros.
 fn parse_u64_canonical(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_u64_option(s)
 }
 fn hex32(key: &[u8; 32]) -> String {
     key.iter().map(|b| format!("{b:02x}")).collect()
