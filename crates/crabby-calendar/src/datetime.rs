@@ -188,7 +188,12 @@ impl Date {
     }
 
     pub fn month_name(self) -> &'static str {
-        MONTH_NAMES[(self.month - 1) as usize]
+        // Pub fields: an unvalidated month outside 1..=12 must
+        // not underflow/index-panic a display path.
+        self.month
+            .checked_sub(1)
+            .and_then(|i| MONTH_NAMES.get(i as usize).copied())
+            .unwrap_or("Unknown")
     }
 
     /// `2026-12-15`
@@ -1023,5 +1028,18 @@ mod etc_gmt_and_windows_tests {
             "2026-01-14 22:00",
             "Sydney is on AEDT (+11) in January"
         );
+    }
+
+    #[test]
+    fn month_name_survives_hostile_unvalidated_month() {
+        // Date fields are pub; a directly-constructed month
+        // outside 1..=12 must not underflow/index-panic in
+        // month_name()/pretty() (display paths).
+        for month in [0, 13, u32::MAX] {
+            let d = Date { year: 2026, month, day: 1 };
+            assert_eq!(d.month_name(), "Unknown");
+            assert!(d.pretty().contains("Unk"), "{}", d.pretty());
+        }
+        assert_eq!(Date::new(2026, 12, 15).unwrap().month_name(), "December");
     }
 }
