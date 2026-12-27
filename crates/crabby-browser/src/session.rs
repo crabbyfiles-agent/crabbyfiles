@@ -4,6 +4,7 @@
 //! restore-on-launch. No rendering or network here — a tab is
 //! navigation state only until the web engine exists.
 
+use crate::library::{bounded_query_prefix, contains_ascii_ci};
 use crate::url::InternalPage;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -549,14 +550,31 @@ impl Session {
     /// Tab search: indices whose title or URL contains `query`
     /// (case-insensitive). Empty query matches every tab.
     pub fn search_tabs(&self, query: &str) -> Vec<usize> {
-        let q = query.trim().to_lowercase();
+        // Bounded scan like the manager/agent searches:
+        // only the first MAX_QUERY_SCAN_BYTES bytes of the
+        // phrase are looked at (trimmed, then lowercased),
+        // so a hostile phrase is not copied whole and
+        // substring-scanned against every tab. Phrases
+        // inside the bound match exactly as before; ASCII
+        // title/URL pairs also skip the per-tab lowercase
+        // allocations the old spelling paid for all 200
+        // tabs.
+        let q = bounded_query_prefix(query).trim().to_lowercase();
         self.tabs
             .iter()
             .enumerate()
             .filter(|(_, t)| {
-                q.is_empty()
-                    || t.title().to_lowercase().contains(&q)
-                    || t.current.url.to_lowercase().contains(&q)
+                if q.is_empty() {
+                    return true;
+                }
+                let field_matches = |field: &str| {
+                    if field.is_ascii() && q.is_ascii() {
+                        contains_ascii_ci(field, &q)
+                    } else {
+                        field.to_lowercase().contains(&q)
+                    }
+                };
+                field_matches(t.title()) || field_matches(&t.current.url)
             })
             .map(|(i, _)| i)
             .collect()
@@ -1820,5 +1838,20 @@ mod tests {
         );
         assert_eq!(z.get("https://example.com/"), Some(2.0));
         assert_eq!(z.get("http://[::1]/"), Some(2.0));
+    }
+
+    #[test]
+    fn chief1341_search_tabs_bounded_phrase_equivalent() {
+        let mut s = Session::new();
+        s.open_tab(entry("https://rust.example/"), false);
+        s.open_tab(entry("https://news.example/"), false);
+        assert_eq!(s.search_tabs("RUST").len(), 1);
+        assert_eq!(s.search_tabs("  rust.example  ").len(), 1);
+        assert_eq!(s.search_tabs("").len(), s.tabs().len());
+        assert!(s.search_tabs(&"x".repeat(100_000)).is_empty());
+        // Past the scan bound the phrase is its bounded
+        // prefix: leading padding beyond it hides the text.
+        let padded = format!("{}rust", " ".repeat(9_000));
+        assert_eq!(s.search_tabs(&padded).len(), s.tabs().len());
     }
 }

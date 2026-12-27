@@ -585,25 +585,55 @@ struct Scored {
     dedup_key: Option<String>,
 }
 
-/// Tier at which a candidate matches the query, with its
-/// sanitised title/subtitle and folded title, or `None` for
-/// no match / unusable title. Used for visible candidates
-/// and to decide whether a suppressed candidate counts at
-/// all (only query-matching suppressed items are counted).
-/// The folded subtitle rides along when matching already
-/// paid for it, so the caller does not fold it a second
-/// time for dedup; `None` means it was never needed.
+/// What one candidate amounts to for one query, decided
+/// in a single pass. The caller used to re-derive the
+/// invalid case from a bare `None` -- re-running
+/// `valid_id` and re-sanitising (allocating) the title
+/// for every non-matching visible candidate, plus a
+/// `valid_id` re-check on the match path that could
+/// never fire -- so the verdict now carries the answer.
+enum CandidateVerdict {
+    /// Matches at this tier, with sanitised title/subtitle
+    /// and folded title. The folded subtitle rides along
+    /// when matching already paid for it, so the caller
+    /// does not fold it a second time for dedup; `None`
+    /// means it was never needed.
+    Match(Tier, String, String, String, Option<String>),
+    /// Valid id and title, but no match (or not a browse
+    /// row): never counted anywhere.
+    NoMatch,
+    /// Invalid id or unusable title: counted as
+    /// `invalid_skipped` when the candidate is visible.
+    Invalid,
+    /// A query token folds away entirely, so nothing can
+    /// match and validity was never examined (examining
+    /// it for private/suppressed candidates would be new
+    /// work on a degenerate query): the caller checks
+    /// validity once, only for visible candidates, as it
+    /// always did on this path.
+    EmptyFold,
+}
+
+/// Tier at which a candidate matches the query. Used for
+/// visible candidates and to decide whether a suppressed
+/// candidate counts at all (only query-matching
+/// suppressed items are counted).
 fn candidate_tier(
     cand: &Candidate,
     browse: bool,
     has_empty_fold: bool,
     query_fold: &str,
     tokens_fold: &[String],
-) -> Option<(Tier, String, String, String, Option<String>)> {
-    if has_empty_fold || !valid_id(&cand.id) {
-        return None;
+) -> CandidateVerdict {
+    if has_empty_fold {
+        return CandidateVerdict::EmptyFold;
     }
-    let title = sanitize_label(&cand.title, MAX_FED_LABEL_CHARS)?;
+    if !valid_id(&cand.id) {
+        return CandidateVerdict::Invalid;
+    }
+    let Some(title) = sanitize_label(&cand.title, MAX_FED_LABEL_CHARS) else {
+        return CandidateVerdict::Invalid;
+    };
     let subtitle = sanitize_label(&cand.subtitle, MAX_FED_LABEL_CHARS).unwrap_or_default();
     let title_f = fold(&title);
     let mut subtitle_f: Option<String> = None;
@@ -612,7 +642,7 @@ fn candidate_tier(
         if cand.pinned || cand.source == Source::Recent {
             Tier::Browse
         } else {
-            return None;
+            return CandidateVerdict::NoMatch;
         }
     } else if title_f == query_fold {
         Tier::Exact
@@ -642,7 +672,7 @@ fn candidate_tier(
                     {
                         Tier::Keyword
                     } else {
-                        return None;
+                        return CandidateVerdict::NoMatch;
                     }
                 }
             };
@@ -650,7 +680,7 @@ fn candidate_tier(
         }
         worst.unwrap_or(Tier::Keyword)
     };
-    Some((tier, title, subtitle, title_f, subtitle_f))
+    CandidateVerdict::Match(tier, title, subtitle, title_f, subtitle_f)
 }
 
 /// Build the federation plan. Deterministic: same inputs,
@@ -692,19 +722,35 @@ pub fn plan_federation(
         // opted-out candidates are counted only when they
         // would have matched this query, so the counts never
         // leak how many such items exist in total.
-        let Some((tier, title, subtitle, title_f, subtitle_f)) =
-            candidate_tier(cand, browse, has_empty_fold, &query_fold, &tokens_fold)
-        else {
-            if !cand.private && policy.suppression(cand.source).is_none() {
-                // Only visible candidates count as invalid;
-                // a withheld item's shape is not reported.
-                if !valid_id(&cand.id) || sanitize_label(&cand.title, MAX_FED_LABEL_CHARS).is_none()
-                {
-                    invalid_skipped += 1;
+        let (tier, title, subtitle, title_f, subtitle_f) =
+            match candidate_tier(cand, browse, has_empty_fold, &query_fold, &tokens_fold) {
+                CandidateVerdict::Match(tier, title, subtitle, title_f, subtitle_f) => {
+                    (tier, title, subtitle, title_f, subtitle_f)
                 }
-            }
-            continue;
-        };
+                CandidateVerdict::NoMatch => continue,
+                CandidateVerdict::Invalid => {
+                    // Only visible candidates count as
+                    // invalid; a withheld item's shape is
+                    // not reported.
+                    if !cand.private && policy.suppression(cand.source).is_none() {
+                        invalid_skipped += 1;
+                    }
+                    continue;
+                }
+                CandidateVerdict::EmptyFold => {
+                    // Validity was not examined above; check
+                    // it once here, visible candidates only,
+                    // exactly as the old re-check did.
+                    if !cand.private
+                        && policy.suppression(cand.source).is_none()
+                        && (!valid_id(&cand.id)
+                            || sanitize_label(&cand.title, MAX_FED_LABEL_CHARS).is_none())
+                    {
+                        invalid_skipped += 1;
+                    }
+                    continue;
+                }
+            };
         if cand.private {
             suppressed_private += 1;
             continue;
@@ -713,10 +759,8 @@ pub fn plan_federation(
             suppressed_by_policy += 1;
             continue;
         }
-        if !valid_id(&cand.id) {
-            invalid_skipped += 1;
-            continue;
-        }
+        // No valid_id re-check here: a Match verdict already
+        // established it, so the old check could never fire.
         seen_per_source[cand.source.index()] += 1;
         if seen_per_source[cand.source.index()] > MAX_CANDIDATES_PER_SOURCE {
             truncated_candidates += 1;
@@ -1932,5 +1976,97 @@ mod chief1241_lane2_tests {
         let p2 = plan("report quarterly", &cands);
         assert!(!p2.flat.is_empty());
         assert!(p2.flat.iter().all(|r| r.tier == Tier::Keyword));
+    }
+}
+
+#[cfg(test)]
+mod chief1341_lane2_tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_372_330;
+
+    fn cand(source: Source, id: &str, title: &str) -> Candidate {
+        Candidate::new(source, id, title)
+    }
+
+    fn plan(q: &str, cands: &[Candidate]) -> FederationPlan {
+        plan_federation(q, cands, &PrivacyPolicy::default(), Caps::default(), NOW)
+    }
+
+    #[test]
+    fn invalid_counting_decided_once_per_candidate() {
+        // Visible invalid id / unusable title count;
+        // visible valid non-matches do not; a withheld
+        // (private or suppressed) invalid candidate is
+        // neither invalid-counted nor suppression-counted,
+        // because it never matched.
+        let mut private_invalid = cand(Source::Files, "bad\nid", "Terminal");
+        private_invalid.private = true;
+        let mut private_match = cand(Source::Files, "secret", "Terminal");
+        private_match.private = true;
+        let p = plan(
+            "terminal",
+            &[
+                cand(Source::Apps, "bad\nid", "Terminal"),
+                cand(Source::Apps, "empty-title", "\u{200b}\u{feff}"),
+                cand(Source::Apps, "valid-nomatch", "Calculator"),
+                cand(Source::Apps, "valid-match", "Terminal"),
+                private_invalid,
+                private_match,
+            ],
+        );
+        assert_eq!(p.invalid_skipped, 2);
+        assert_eq!(p.suppressed_private, 1);
+        assert_eq!(p.flat.len(), 1);
+        assert_eq!(p.flat[0].id, "valid-match");
+
+        // Suppressed source: invalid shape stays unreported.
+        let policy = PrivacyPolicy::default().disable(Source::Files);
+        let p = plan_federation(
+            "terminal",
+            &[
+                cand(Source::Files, "bad\nid", "Terminal"),
+                cand(Source::Files, "ok", "Terminal"),
+            ],
+            &policy,
+            Caps::default(),
+            NOW,
+        );
+        assert_eq!(p.invalid_skipped, 0);
+        assert_eq!(p.suppressed_by_policy, 1);
+        assert!(p.flat.is_empty());
+
+        // Browse: an invalid pinned row counts invalid; a
+        // valid non-browse row is a plain no-match.
+        let mut pinned_invalid = cand(Source::Apps, "bad\nid", "Files");
+        pinned_invalid.pinned = true;
+        let p = plan(
+            "",
+            &[pinned_invalid, cand(Source::Apps, "plain", "Calculator")],
+        );
+        assert_eq!(p.invalid_skipped, 1);
+        assert!(p.flat.is_empty());
+    }
+
+    #[test]
+    fn empty_fold_query_still_counts_visible_invalid_only() {
+        // A combining-mark-only token folds away: nothing
+        // matches, but visible invalid candidates still
+        // count exactly as the old re-check counted them,
+        // and withheld ones still do not.
+        let mut private_invalid = cand(Source::Files, "bad\nid", "Terminal");
+        private_invalid.private = true;
+        let p = plan(
+            "\u{301}",
+            &[
+                cand(Source::Apps, "bad\nid", "Terminal"),
+                cand(Source::Apps, "empty-title", "\u{200b}\u{feff}"),
+                cand(Source::Apps, "valid", "Terminal"),
+                private_invalid,
+            ],
+        );
+        assert_eq!(p.invalid_skipped, 2);
+        assert_eq!(p.suppressed_private, 0);
+        assert!(p.flat.is_empty());
     }
 }
