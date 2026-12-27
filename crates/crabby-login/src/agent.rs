@@ -442,8 +442,9 @@ fn strip_identity_parenthetical(text: &str, marker: &str) -> String {
 /// in the detail — including a wrong/non-current account
 /// or session the announcement happens to name. Identity
 /// scans are bounded to the readout caps (512 users /
-/// 128 sessions) and identities are sanitised wide, with
-/// fragment handling when even that truncates them.
+/// 128 sessions) plus the selected entry beyond them
+/// (matching shell), and identities are sanitised wide,
+/// with fragment handling when even that truncates them.
 fn announcement_for_agent(controller: &GreeterController) -> String {
     let wide = shell::sanitize_display_text(&controller.announcement, 2048);
     let mut stripped = strip_identity_parenthetical(&wide, "Signing in as ");
@@ -459,6 +460,14 @@ fn announcement_for_agent(controller: &GreeterController) -> String {
             },
         ));
     }
+    if controller.selected_user >= 512 {
+        if let Some(user) = controller.users.get(controller.selected_user) {
+            identities.push((
+                shell::sanitize_display_text(&user.username, 2048),
+                "selected user",
+            ));
+        }
+    }
     for (index, session) in controller.sessions.iter().take(128).enumerate() {
         identities.push((
             shell::sanitize_display_text(&session.id, 2048),
@@ -468,6 +477,14 @@ fn announcement_for_agent(controller: &GreeterController) -> String {
                 "another session"
             },
         ));
+    }
+    if controller.selected_session >= 128 {
+        if let Some(session) = controller.sessions.get(controller.selected_session) {
+            identities.push((
+                shell::sanitize_display_text(&session.id, 2048),
+                "selected session",
+            ));
+        }
     }
     // Longest first, so a fragment of a long identity is
     // judged before a shorter identity it contains.
@@ -1740,18 +1757,17 @@ mod login_depth2_tests {
             "\"password\": \"[redacted]\""
         );
         // `username=` redacts via the consumer extra key
-        // in the shell wrapper. Pinned foundation gap: a
-        // quoted XML attribute value is not consumed as a
-        // credential value and survives today.
+        // in the shell wrapper; a quoted XML attribute
+        // value is consumed as a credential value by the
+        // foundation.
         assert!(!redact_secrets("username=alice").contains("alice"));
-        assert!(redact_secrets("<password value=\"hunter2\"/>").contains("hunter2"));
+        assert!(!redact_secrets("<password value=\"hunter2\"/>").contains("hunter2"));
         // Spoof-split keys are judged after sanitising:
-        // zero-width splits are joined by the sanitiser.
+        // zero-width splits are joined by the sanitiser
+        // and combining marks inside the key are folded
+        // by the foundation.
         assert!(!capped_redacted("pass\u{200b}word=hunter2", 80).contains("hunter2"));
-        // Pinned foundation gap: a combining mark inside
-        // the key is neither stripped nor folded by the
-        // foundation, so this split spelling survives.
-        assert!(capped_redacted("pa\u{301}ssword=hunter2", 80).contains("hunter2"));
+        assert!(!capped_redacted("pa\u{301}ssword=hunter2", 80).contains("hunter2"));
     }
 
     #[test]
@@ -2037,19 +2053,14 @@ mod login_residual_tests {
             assert_eq!(redact_secrets(label), label, "{label:?}");
         }
         // `user name =` / `User Id=` redact via consumer
-        // extra keys. Pinned foundation semantics: bare
-        // `user=` / `uid=` are innocent shapes there
-        // (`uid=1000` survives by design); known usernames
-        // are still stripped consumer-side from
-        // announcements.
-        for input in ["user=alicex", "uid=1000"] {
+        // extra keys, and bare `user=` is an identity key
+        // in the foundation. `uid=1000` remains an
+        // innocent numeric shape by design.
+        for input in ["user name = alicex", "User Id=alicex", "user=alicex"] {
             let out = redact_secrets(input);
-            assert!(
-                out.contains("alicex") || out.contains("1000"),
-                "{input:?} -> {out:?}"
-            );
-            assert!(!out.contains("hunter2x"), "{input:?} -> {out:?}");
+            assert!(!out.contains("alicex"), "{input:?} -> {out:?}");
         }
+        assert_eq!(redact_secrets("uid=1000"), "uid=1000");
         assert_eq!(capped_redacted("Alice\u{2026}", 80), "Alice\u{2026}");
         assert!(capped_redacted(&"Z".repeat(200), 80).starts_with("ZZZZ"));
     }
@@ -2231,6 +2242,61 @@ mod login_redact_migration_tests {
             !status.detail.contains("bobx") && !status.detail.contains("kde-x11"),
             "{:?}",
             status.detail
+        );
+    }
+
+    #[test]
+    fn announcement_selected_beyond_cap_stripped() {
+        // Selected identity beyond the 512/128 readout
+        // caps is still stripped, matching shell.
+        let mut users: Vec<LoginUser> = (0..512)
+            .map(|i| {
+                LoginUser::new(
+                    &format!("user{i}"),
+                    "U",
+                    1000 + i as u32,
+                    "/bin/bash",
+                    "",
+                    false,
+                )
+            })
+            .collect();
+        users.push(LoginUser::new(
+            "selectedx",
+            "Sel",
+            2000,
+            "/bin/bash",
+            "",
+            false,
+        ));
+        let mut sessions: Vec<DesktopSession> = (0..128)
+            .map(|i| DesktopSession {
+                id: format!("sess{i}"),
+                name: "S".into(),
+                kind: SessionKind::Wayland,
+                exec: "/usr/bin/s".into(),
+                source: "/x".into(),
+            })
+            .collect();
+        sessions.push(DesktopSession {
+            id: "selected-sess".into(),
+            name: "Sel".into(),
+            kind: SessionKind::Wayland,
+            exec: "/usr/bin/s".into(),
+            source: "/x".into(),
+        });
+        let mut controller = GreeterController::new(users, sessions, "s".into(), "s".into());
+        controller.selected_user = 512;
+        controller.selected_session = 128;
+        controller.announcement = "Failed for selectedx on selected-sess.".into();
+        let detail = announcement_for_agent(&controller);
+        assert!(
+            !detail.contains("selectedx") && !detail.contains("selected-sess"),
+            "{detail:?}"
+        );
+        assert!(
+            detail.contains("selected user") && detail.contains("selected session"),
+            "{detail:?}"
         );
     }
 
