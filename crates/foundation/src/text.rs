@@ -78,6 +78,15 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Hex decoding for test fixtures: two digits per byte, panicking
+/// on malformed input exactly as the local test helpers did.
+pub fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
 /// Strict boolean spelling: only `true` / `false`.
 pub fn parse_bool(s: &str) -> Option<bool> {
     match s {
@@ -147,7 +156,7 @@ mod tests {
     use super::{
         bounded_field, escape_field, escape_pipe_comma_field, escape_pipe_field, hex_encode,
         one_of_field, parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_u64_field,
-        parse_u64_field, unescape_field,
+        parse_u64_field, unescape_field, unhex,
     };
 
     #[test]
@@ -188,6 +197,12 @@ mod tests {
     fn hex_encode_lowercase() {
         assert_eq!(hex_encode(&[]), "");
         assert_eq!(hex_encode(&[0x00, 0xab, 0xff]), "00abff");
+    }
+
+    #[test]
+    fn unhex_decodes_pairs() {
+        assert_eq!(unhex(""), Vec::<u8>::new());
+        assert_eq!(unhex("00abFF"), vec![0x00, 0xab, 0xff]);
     }
 
     #[test]
