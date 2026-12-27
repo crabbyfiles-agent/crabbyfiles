@@ -7508,35 +7508,10 @@ impl BoundedOutput {
 
 #[allow(dead_code)]
 fn drain_capped<R: std::io::Read + Send + 'static>(
-    mut pipe: R,
+    pipe: R,
     cap: usize,
 ) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut kept = Vec::new();
-        let mut truncated = false;
-        let mut chunk = [0u8; 8192];
-        loop {
-            match pipe.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let room = cap.saturating_sub(kept.len());
-                    if room > 0 {
-                        kept.extend_from_slice(&chunk[..n.min(room)]);
-                    }
-                    if n > room {
-                        truncated = true;
-                    }
-                    // Keep draining past the cap: a spewing child
-                    // must never block on a full pipe (deadlock /
-                    // false timeout).
-                }
-                Err(_) => break,
-            }
-        }
-        let _ = tx.send((kept, truncated));
-    });
-    rx
+    foundation::fs::drain_capped(pipe, cap)
 }
 
 /// Run a tool with pinned PATH and a scrubbed environment
