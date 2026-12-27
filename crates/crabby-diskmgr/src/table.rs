@@ -389,6 +389,29 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
                 "GPT last usable LBA {last_usable} reaches the backup header at LBA {alternate_lba}"
             ));
         }
+        // The protective entry covers LBA 1 through the backup
+        // header, so its count equals the alternate LBA in the
+        // disk's own sector units. A saturated 0xffffffff count
+        // is also accepted: some writers always saturate, and
+        // it cannot be distinguished from a >2^32-sector disk
+        // at parse time.
+        // A count describing a different disk size is the
+        // signature of a header planted at the other sector
+        // offset: it must warn (parser warnings block planning
+        // downstream) even when it is the only header present.
+        if protective_count == 1 {
+            if let Some(p) = mbr_parts.iter().find(|p| p.type_name == "GPT protective") {
+                let count = p.last_lba.saturating_sub(p.first_lba) + 1;
+                let expected = alternate_lba.min(0xffff_ffff);
+                if count != expected && count != 0xffff_ffff {
+                    warnings.push(format!(
+                        "GPT protective MBR entry count {count} does not cover through \
+                         the alternate LBA {alternate_lba} (expected {expected}); \
+                         protective/alternate geometry is incoherent"
+                    ));
+                }
+            }
+        }
         if !shape_ok {
             warnings.push(format!(
                 "GPT entry shape refused (count={num} entry_size={entry_size})"
@@ -422,6 +445,15 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
                 warnings.push(format!(
                     "GPT entry array reaches the backup header at LBA {alternate_lba}"
                 ));
+            }
+            if alternate_lba > entry_sectors {
+                let backup_entries_lba = alternate_lba - entry_sectors;
+                if last_usable >= backup_entries_lba && last_usable < alternate_lba {
+                    warnings.push(format!(
+                        "GPT last usable LBA {last_usable} reaches the backup entry \
+                         array starting at LBA {backup_entries_lba}"
+                    ));
+                }
             }
         }
         let entries_crc_ok = match (shape_ok, start, end) {
@@ -676,9 +708,38 @@ enum BackupCheck {
     Unknown,
 }
 
+/// Read `len` bytes at `offset`; `None` on seek/read error.
+/// A short vec means EOF before `len` bytes.
+fn read_at(f: &mut std::fs::File, offset: u64, len: usize) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    let mut out = vec![0u8; len];
+    let mut n = 0;
+    while n < len {
+        match f.read(&mut out[n..]) {
+            Ok(0) => break,
+            Ok(m) => n += m,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    out.truncate(n);
+    Some(out)
+}
+
 /// Read the claimed backup header sector and cross-check it
 /// against the primary candidate. Read-only and bounded: one
-/// sector at a checked offset.
+/// header sector plus the backup entry array (shape-capped).
+///
+/// Verified means the whole backup side agrees, not just the
+/// header's identity fields: revision, header size, reserved
+/// bytes and sector tail, my/alternate LBA, usable range,
+/// disk GUID, entry shape and stored entries CRC must match
+/// the primary, the backup entry array must sit immediately
+/// before the backup header, and its CRC must verify. A
+/// spliced backup header (array pointing at the primary side,
+/// zeroed backup array, different usable range) is
+/// Contradicted, not verified on signature/GUID/CRC alone.
 fn probe_backup_header(
     f: &mut std::fs::File,
     buf: &[u8],
@@ -686,7 +747,6 @@ fn probe_backup_header(
     alternate_lba: u64,
     disk_bytes: Option<u64>,
 ) -> BackupCheck {
-    use std::io::{Read, Seek, SeekFrom};
     if alternate_lba <= 1 {
         return BackupCheck::Contradicted;
     }
@@ -696,207 +756,157 @@ fn probe_backup_header(
     if disk_bytes.is_some_and(|bytes| offset.saturating_add(sector as u64) > bytes) {
         return BackupCheck::Unknown;
     }
-    if buf.len() < sector + 72 || buf[sector + 56..sector + 72].iter().all(|b| *b == 0) {
+    if buf.len() < sector + 92 {
+        // No complete primary header to bind the backup to.
+        return BackupCheck::Unknown;
+    }
+    let p = &buf[sector..sector + 92];
+    if p[56..72].iter().all(|b| *b == 0) {
         // No primary disk GUID to bind the backup to.
         return BackupCheck::Unknown;
     }
-    if f.seek(SeekFrom::Start(offset)).is_err() {
+    let p_u64 = |a: usize| u64::from_le_bytes(p[a..a + 8].try_into().unwrap());
+    let p_u32 = |a: usize| u32::from_le_bytes(p[a..a + 4].try_into().unwrap());
+    let (first_usable, last_usable) = (p_u64(40), p_u64(48));
+    let (num, entry_size) = (p_u32(80) as usize, p_u32(84) as usize);
+    let stored_ecrc = p_u32(88);
+    let shape_sane = num > 0
+        && num <= 4096
+        && (128..=4096).contains(&entry_size)
+        && entry_size.is_power_of_two();
+    if !shape_sane {
+        return BackupCheck::Contradicted;
+    }
+    let entry_sectors = (num as u64)
+        .saturating_mul(entry_size as u64)
+        .div_ceil(sector as u64);
+    let Some(backup_entries_lba) = alternate_lba.checked_sub(entry_sectors) else {
+        return BackupCheck::Contradicted;
+    };
+    if backup_entries_lba <= last_usable {
+        // The canonical backup array would overlap the usable
+        // range: the claimed geometry is incoherent.
+        return BackupCheck::Contradicted;
+    }
+    let Some(tail) = read_at(f, offset, sector) else {
         return BackupCheck::Unknown;
-    }
-    let mut tail = vec![0u8; sector];
-    let mut n = 0;
-    while n < tail.len() {
-        match f.read(&mut tail[n..]) {
-            Ok(0) => break,
-            Ok(m) => n += m,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return BackupCheck::Unknown,
-        }
-    }
-    if n < 92 {
+    };
+    if tail.len() < 8 {
         return BackupCheck::Unknown;
     }
     if &tail[0..8] != b"EFI PART" {
         return BackupCheck::Contradicted;
     }
+    if tail.len() < 92 {
+        return BackupCheck::Unknown;
+    }
     let u64_at = |a: usize| u64::from_le_bytes(tail[a..a + 8].try_into().unwrap());
-    let header_size = u32::from_le_bytes(tail[12..16].try_into().unwrap()) as usize;
-    let crc_ok = (92..=sector).contains(&header_size) && n >= header_size && {
+    let u32_at = |a: usize| u32::from_le_bytes(tail[a..a + 4].try_into().unwrap());
+    let header_size = u32_at(12) as usize;
+    if !(92..=sector).contains(&header_size) {
+        return BackupCheck::Contradicted;
+    }
+    if tail.len() < header_size {
+        return BackupCheck::Unknown;
+    }
+    let crc_ok = {
         let mut hdr = tail[..header_size].to_vec();
         let stored = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
         hdr[16..20].copy_from_slice(&[0; 4]);
         crc32(&hdr) == stored
     };
-    if u64_at(24) == alternate_lba
+    let fields_agree = u32_at(8) == 0x0001_0000
+        && tail[20..24].iter().all(|b| *b == 0)
+        && u64_at(24) == alternate_lba
         && u64_at(32) == 1
-        && tail[56..72] == buf[sector + 56..sector + 72]
-        && crc_ok
-    {
-        BackupCheck::Verified
-    } else {
-        BackupCheck::Contradicted
+        && u64_at(40) == first_usable
+        && u64_at(48) == last_usable
+        && tail[56..72] == p[56..72]
+        && u64_at(72) == backup_entries_lba
+        && u32_at(80) as usize == num
+        && u32_at(84) as usize == entry_size
+        && u32_at(88) == stored_ecrc
+        && crc_ok;
+    if !fields_agree {
+        return BackupCheck::Contradicted;
     }
+    if tail.len() < sector {
+        // Header agrees but the reserved sector tail could not
+        // be read: unverified, not verified.
+        return BackupCheck::Unknown;
+    }
+    if tail[header_size..sector].iter().any(|b| *b != 0) {
+        return BackupCheck::Contradicted;
+    }
+    // The backup entry array itself must CRC to the stored
+    // value both headers claim. Bounded by the shape caps
+    // above (at most 4096 entries of 4096 bytes).
+    let Some(entry_bytes) = num.checked_mul(entry_size) else {
+        return BackupCheck::Contradicted;
+    };
+    let Some(array_offset) = backup_entries_lba.checked_mul(sector as u64) else {
+        return BackupCheck::Contradicted;
+    };
+    if disk_bytes.is_some_and(|bytes| array_offset.saturating_add(entry_bytes as u64) > bytes) {
+        return BackupCheck::Unknown;
+    }
+    let Some(array) = read_at(f, array_offset, entry_bytes) else {
+        return BackupCheck::Unknown;
+    };
+    if array.len() < entry_bytes {
+        return BackupCheck::Unknown;
+    }
+    if crc32(&array) != stored_ecrc {
+        return BackupCheck::Contradicted;
+    }
+    BackupCheck::Verified
 }
 
-/// Trust score for one sector-size candidate. CRC32 is
-/// forgeable and a stale header from a previous geometry keeps
-/// perfectly valid CRCs, so CRC agreement is deliberately a
-/// minor term: protective-MBR geometry, alternate/backup LBA
-/// against the actual image/disk size, a verified backup
-/// header, and canonical header/entry geometry each outweigh
-/// both CRCs together. A GPT candidate with no protective MBR
-/// entry is spec-invalid and cannot outscore a clean MBR table
-/// on CRCs alone.
-fn probe_candidate_score(
-    buf: &[u8],
-    table: &PartitionTable,
-    sector: usize,
-    disk_bytes: Option<u64>,
-    backup: BackupCheck,
-) -> i32 {
-    let mut score: i32 = -8 * table.warnings.len().min(5) as i32;
-    let total_sectors = disk_bytes
-        .map(|bytes| bytes / sector as u64)
-        .filter(|t| *t > 0);
-    if table.kind == "MBR" {
-        score += 20;
-        if let Some(total) = total_sectors {
-            if table.partitions.iter().any(|p| p.last_lba >= total) {
-                score -= 20;
-            } else if !table.partitions.is_empty() {
-                score += 10;
-            }
-        }
-        return score;
-    }
-    let protective = protective_mbr_entries(buf);
-    match protective.as_slice() {
-        [] => score -= 200,
-        [(first, _)] => {
-            score += 40;
-            if *first == 1 {
-                score += 10;
-            }
-        }
-        _ => score -= 20,
-    }
-    let Some(geo) = table.gpt_geometry else {
-        return score - 50;
-    };
-    if let (Some(total), [(_, count)]) = (total_sectors, protective.as_slice()) {
-        let expected = total.saturating_sub(1).min(0xffff_ffff);
-        if *count == expected {
-            score += 60;
-        } else if count.saturating_add(1) > total && geo.alternate_lba >= total {
-            // Protective count and alternate LBA both describe
-            // a disk larger than the supplied bytes: a truncated
-            // extract, not evidence against this geometry.
-        } else {
-            score -= 60;
-        }
-    }
-    if let Some(total) = total_sectors {
-        if geo.alternate_lba == total.saturating_sub(1) {
-            score += 60;
-        } else if geo.alternate_lba < total.saturating_sub(1) {
-            // Backup header claimed inside the image/disk but
-            // not at its end: stale geometry or a grown disk.
-            score -= 40;
-        }
-        // Alternate beyond the supplied bytes: truncated
-        // extract or shrunk disk; neutral, the verified-
-        // geometry bonuses above are what discriminate.
-    }
-    score += match backup {
-        BackupCheck::Verified => 50,
-        BackupCheck::Contradicted => -30,
-        BackupCheck::Unknown => 0,
-    };
-    let shape_sane = geo.entry_count > 0
-        && (128..=4096).contains(&geo.entry_size)
-        && geo.entry_size.is_power_of_two();
-    if shape_sane {
-        score += 5;
-        let entry_sectors = (geo.entry_count as u64)
-            .saturating_mul(geo.entry_size as u64)
-            .div_ceil(sector as u64);
-        if geo.entries_lba == 2 {
-            score += 10;
-        }
-        if geo.first_usable_lba == geo.entries_lba.saturating_add(entry_sectors) {
-            score += 10;
-        }
-        if geo.alternate_lba > entry_sectors
-            && geo.last_usable_lba == geo.alternate_lba - entry_sectors - 1
-        {
-            score += 10;
-        }
-    }
-    if buf.len() >= sector + 92 {
-        let h = &buf[sector..];
-        if u32::from_le_bytes(h[8..12].try_into().unwrap()) == 0x0001_0000 {
-            score += 5;
-        }
-        if u32::from_le_bytes(h[12..16].try_into().unwrap()) == 92 {
-            score += 5;
-        }
-        if u64::from_le_bytes(h[24..32].try_into().unwrap()) == 1 {
-            score += 10;
-        }
-    }
-    if table.disk_guid.is_some() {
-        score += 5;
-    }
-    if table.header_crc_ok == Some(true) {
-        score += 15;
-    }
-    if table.entries_crc_ok == Some(true) {
-        score += 15;
-    }
-    if let Some(total) = total_sectors {
-        if table.partitions.iter().any(|p| p.last_lba >= total) {
-            score -= 20;
-        } else if !table.partitions.is_empty() {
-            score += 5;
-        }
-    }
-    score
-}
-
-/// Whether a GPT candidate's geometry cross-validates strongly
-/// enough that it could be the real table, independent of the
-/// incidental score terms (CRCs, warnings, partition count).
-/// A stale header fails at least one check: no protective MBR
-/// entry, a protective count or alternate LBA describing a
-/// different disk size than the supplied bytes, a contradicted
-/// backup header, or incoherent entry geometry. A candidate
-/// whose alternate LBA and protective count both describe a
-/// disk larger than the supplied bytes is a truncated extract
-/// and stays plausible: nothing in the bytes refutes it.
+/// Sector-size evidence for one GPT candidate: the checks
+/// that tie the header to the disk's actual LBA units,
+/// independent of incidental damage (CRCs, revision, GUID,
+/// backup contents, hybrid mirroring) that a planted header
+/// at the other offset can cause on the real side.
 ///
-/// Two plausible candidates are genuinely ambiguous even when
-/// their scores differ — a damaged entries CRC or an extra
-/// warning on the real side must not let a dual-geometry image
-/// be planned in the wrong LBA units — so plausibility, not
-/// an exact score tie, is the ambiguity test.
-fn probe_candidate_plausible(
+/// The load-bearing check is protective-count/alternate
+/// coherence: the protective entry covers LBA 1 through the
+/// backup header, so its count equals the alternate LBA in
+/// the disk's own units. A header planted at the other
+/// sector offset claims an alternate roughly 8x or 1/8x the
+/// protective count and fails this even on a truncated
+/// extract where both alternates lie beyond the supplied
+/// bytes. A saturated 0xffffffff count is accepted for
+/// either candidate (some writers always saturate); dual
+/// headers on such a disk are then both core-coherent and
+/// refused as ambiguous rather than guessed. Canonical entry geometry
+/// (array at LBA 2, last usable pinned by the alternate LBA
+/// and entry shape, alternate not inside the supplied disk)
+/// completes the core. `require_protective` distinguishes
+/// the exactly-one-protective requirement from the
+/// protective-absent shape used only to detect a complete
+/// GPT hiding behind an empty MBR candidate.
+fn probe_candidate_core(
     buf: &[u8],
     table: &PartitionTable,
     sector: usize,
     disk_bytes: Option<u64>,
-    backup: BackupCheck,
+    require_protective: bool,
 ) -> bool {
-    if table.kind == "MBR" || backup == BackupCheck::Contradicted {
+    if table.kind == "MBR" {
         return false;
     }
     let Some(geo) = table.gpt_geometry else {
         return false;
     };
     let protective = protective_mbr_entries(buf);
-    let [(first, count)] = protective.as_slice() else {
-        return false;
-    };
-    if *first != 1 {
+    if require_protective {
+        let [(first, count)] = protective.as_slice() else {
+            return false;
+        };
+        if *first != 1 || (*count != geo.alternate_lba.min(0xffff_ffff) && *count != 0xffff_ffff) {
+            return false;
+        }
+    } else if !protective.is_empty() {
         return false;
     }
     // Header claims LBA1 as itself.
@@ -905,21 +915,27 @@ fn probe_candidate_plausible(
     {
         return false;
     }
-    // Coherent entry geometry with room for the backup array
-    // before the alternate header.
     if geo.entry_count == 0
+        || geo.entry_count > 4096
         || !(128..=4096).contains(&geo.entry_size)
         || !geo.entry_size.is_power_of_two()
-        || geo.entries_lba < 2
+        || geo.entries_lba != 2
     {
         return false;
     }
     let entry_sectors = (geo.entry_count as u64)
         .saturating_mul(geo.entry_size as u64)
         .div_ceil(sector as u64);
+    // First usable clears the primary array; last usable is
+    // pinned immediately before the backup array, which sits
+    // immediately before the alternate header.
     if geo.first_usable_lba < geo.entries_lba.saturating_add(entry_sectors)
         || geo.first_usable_lba > geo.last_usable_lba
-        || geo.alternate_lba <= geo.last_usable_lba.saturating_add(entry_sectors)
+        || geo
+            .alternate_lba
+            .checked_sub(entry_sectors)
+            .and_then(|v| v.checked_sub(1))
+            != Some(geo.last_usable_lba)
     {
         return false;
     }
@@ -933,20 +949,143 @@ fn probe_candidate_plausible(
             // at their end: stale geometry or a grown disk.
             return false;
         }
-        let expected = last.min(0xffff_ffff);
-        if geo.alternate_lba == last {
-            // Full-size geometry: the protective count, in
-            // this candidate's LBA units, must describe the
-            // same disk (saturating at 0xffffffff).
-            if *count != expected {
-                return false;
-            }
-        } else if *count < expected {
-            // Alternate beyond the supplied bytes but the
-            // protective count describes a smaller disk than
-            // supplied: incoherent, not a truncated extract.
+        if geo.alternate_lba == last && disk_bytes.is_some_and(|bytes| bytes % sector as u64 != 0) {
+            // The claimed final sector is only partially
+            // present; a real disk size is a sector multiple.
             return false;
         }
+        // Alternate beyond the supplied bytes is a truncated
+        // extract: the protective count, already required to
+        // equal the alternate LBA, is what discriminates.
+    }
+    true
+}
+
+/// Whether a GPT candidate fully cross-validates: core
+/// sector-size evidence plus the secondary structure a
+/// planted or spliced header typically gets wrong — exactly
+/// one non-bootable protective entry, clean or mirroring
+/// hybrid legacy entries (no ghost slots, no legacy range
+/// mirroring nothing), canonical header identity fields,
+/// partition ranges inside the usable range without overlap
+/// and with unique GUIDs, and a backup side that is not
+/// contradicted (and actually verified when the alternate
+/// LBA is the known final sector). Header/entries CRC
+/// mismatches alone do not defeat plausibility: a damaged
+/// real table must not lose to a CRC-valid stale header.
+fn probe_candidate_plausible(
+    buf: &[u8],
+    table: &PartitionTable,
+    sector: usize,
+    disk_bytes: Option<u64>,
+    backup: BackupCheck,
+) -> bool {
+    probe_candidate_plausible_inner(buf, table, sector, disk_bytes, backup, true)
+}
+
+fn probe_candidate_plausible_inner(
+    buf: &[u8],
+    table: &PartitionTable,
+    sector: usize,
+    disk_bytes: Option<u64>,
+    backup: BackupCheck,
+    require_protective: bool,
+) -> bool {
+    if !probe_candidate_core(buf, table, sector, disk_bytes, require_protective)
+        || backup == BackupCheck::Contradicted
+    {
+        return false;
+    }
+    let Some(geo) = table.gpt_geometry else {
+        return false;
+    };
+    if let Some(total) = disk_bytes
+        .map(|bytes| bytes / sector as u64)
+        .filter(|t| *t > 0)
+    {
+        if geo.alternate_lba == total - 1 && backup != BackupCheck::Verified {
+            // Full-size geometry whose backup side could not
+            // be verified is not plausible, however clean the
+            // primary header looks.
+            return false;
+        }
+    }
+    if buf.len() < 512.max(sector + 92) {
+        return false;
+    }
+    // Raw MBR slots: the protective entry is not bootable,
+    // empty slots are clean, and every hybrid legacy entry
+    // mirrors a GPT partition range in this candidate's
+    // units without overlapping another legacy entry.
+    let mut legacy_ranges: Vec<(u64, u64)> = Vec::new();
+    for i in 0..4 {
+        let e = &buf[446 + i * 16..446 + (i + 1) * 16];
+        let ty = e[4];
+        if ty == 0 {
+            if e.iter().any(|b| *b != 0) {
+                return false;
+            }
+            continue;
+        }
+        if ty == 0xee {
+            if !require_protective || e[0] != 0 {
+                return false;
+            }
+            continue;
+        }
+        if e[0] != 0 && e[0] != 0x80 {
+            return false;
+        }
+        let first = u32::from_le_bytes(e[8..12].try_into().unwrap()) as u64;
+        let count = u32::from_le_bytes(e[12..16].try_into().unwrap()) as u64;
+        if first == 0 || count == 0 {
+            return false;
+        }
+        let last = first + count - 1;
+        if legacy_ranges.iter().any(|&(f, l)| first <= l && f <= last) {
+            return false;
+        }
+        legacy_ranges.push((first, last));
+        let mirrored = table.partitions.iter().any(|p| {
+            first == p.first_lba
+                && (last == p.last_lba || (last >= (1u64 << 32) - 2 && p.last_lba > last))
+        });
+        if !mirrored {
+            return false;
+        }
+    }
+    // Header identity fields and reserved tail.
+    let h = &buf[sector..];
+    let header_size = u32::from_le_bytes(h[12..16].try_into().unwrap()) as usize;
+    if u32::from_le_bytes(h[8..12].try_into().unwrap()) != 0x0001_0000
+        || !(92..=sector).contains(&header_size)
+        || h[20..24].iter().any(|b| *b != 0)
+        || h[56..72].iter().all(|b| *b == 0)
+    {
+        return false;
+    }
+    let tail_end = (sector + sector).min(buf.len());
+    if sector + header_size < tail_end
+        && buf[sector + header_size..tail_end].iter().any(|b| *b != 0)
+    {
+        return false;
+    }
+    // Partition ranges inside the usable range, identified
+    // and non-overlapping.
+    let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(table.partitions.len());
+    for p in &table.partitions {
+        if p.unique_guid.is_none()
+            || p.first_lba < geo.first_usable_lba
+            || p.last_lba > geo.last_usable_lba
+            || p.first_lba > p.last_lba
+        {
+            return false;
+        }
+        ranges.push((p.first_lba, p.last_lba));
+    }
+    ranges.sort_unstable();
+    if ranges.windows(2).any(|w| w[1].0 <= w[0].1) {
+        return false;
     }
     true
 }
@@ -964,14 +1103,19 @@ pub fn probe_partition_table(path: &str) -> Result<PartitionTable, String> {
 /// (byte 512 inside a 4Kn LBA0, byte 4096 inside a 512-sector
 /// entry array or partition) with CRCs that verify, because
 /// CRC32 is forgeable and stale headers keep valid CRCs.
-/// Candidates are therefore cross-validated — protective-MBR
-/// geometry, alternate/backup LBA against the image/disk size,
-/// the backup header itself, canonical entry geometry and
-/// header fields — before CRC agreement counts for anything
-/// (see `probe_candidate_score`). Two GPT candidates that
-/// both cross-validate plausibly are refused as ambiguous
-/// rather than guessed, even when incidental score terms
-/// (CRCs, warnings) differ between them.
+/// Candidates are therefore cross-validated in two tiers
+/// (see `probe_candidate_core` / `probe_candidate_plausible`):
+/// core sector-size evidence — exactly one protective entry
+/// whose count equals the alternate LBA in the candidate's
+/// own units, canonical entry geometry, alternate LBA not
+/// inside the supplied disk — decides between two GPT
+/// headers, and full plausibility additionally requires the
+/// hybrid/backup/identity structure to agree. CRC agreement
+/// never decides: exactly one core-coherent candidate wins
+/// despite secondary damage, both or neither core-coherent
+/// is refused as ambiguous rather than guessed, and a GPT
+/// candidate without exactly one protective entry never
+/// outranks a real MBR table.
 pub fn probe_partition_table_with_sector_size(
     path: &str,
 ) -> Result<(PartitionTable, usize), String> {
@@ -1035,8 +1179,16 @@ pub fn probe_partition_table_with_sector_size(
     // 4Kn disks place the GPT header at LBA1 = byte 4096;
     // trying only 512-byte sectors reports "no signature" for
     // a valid protective-MBR/GPT disk. Both offsets are tried
-    // and cross-validated; neither wins by position or CRC.
-    let mut candidates: Vec<(PartitionTable, usize, i32, bool)> = Vec::new();
+    // and cross-validated; neither wins by position, CRC, or
+    // an incidental score.
+    struct Candidate {
+        table: PartitionTable,
+        sector: usize,
+        core: bool,
+        plausible: bool,
+        backup: BackupCheck,
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
     for sector in [512usize, 4096] {
         if let Some(t) = parse_partition_table(&buf, sector) {
             let backup = match t.gpt_geometry {
@@ -1045,37 +1197,123 @@ pub fn probe_partition_table_with_sector_size(
                 }
                 _ => BackupCheck::Unknown,
             };
-            let score = probe_candidate_score(&buf, &t, sector, disk_bytes, backup);
+            let core = probe_candidate_core(&buf, &t, sector, disk_bytes, true);
             let plausible = probe_candidate_plausible(&buf, &t, sector, disk_bytes, backup);
-            candidates.push((t, sector, score, plausible));
+            candidates.push(Candidate {
+                table: t,
+                sector,
+                core,
+                plausible,
+                backup,
+            });
         }
     }
-    if candidates.len() == 2 {
-        let both_gpt = candidates.iter().all(|(t, _, _, _)| t.kind != "MBR");
-        // Dual-plausible geometry is ambiguous regardless of
-        // the score gap: incidental terms (a damaged CRC, an
-        // extra warning) must not decide the LBA units. The
-        // exact-tie refusal is kept for candidates that are
-        // equally (un)convincing without either being
-        // plausible.
-        if both_gpt
-            && (candidates.iter().all(|(_, _, _, plausible)| *plausible)
-                || candidates[0].2 == candidates[1].2)
-        {
-            return Err(format!(
-                "ambiguous partition table in {path}: GPT headers at both 512- and \
-                 4096-byte sector offsets cross-validate plausibly; refusing to guess \
-                 the sector size"
-            ));
+    let mut chosen = if candidates.len() == 2 {
+        let b = candidates.pop().unwrap();
+        let a = candidates.pop().unwrap();
+        let a_gpt = a.table.kind != "MBR";
+        let b_gpt = b.table.kind != "MBR";
+        if a_gpt && b_gpt {
+            // Exactly one core-coherent candidate wins, however
+            // much secondary damage it carries: the other
+            // header's alternate LBA disagrees with the
+            // protective count in its own units, so it is the
+            // stale/planted one. Both core-coherent (saturated
+            // protective count on a huge disk, or a fully
+            // crafted second geometry) and neither
+            // core-coherent (duplicate/missing protective
+            // entry, grown disk plus planted header, ...) are
+            // genuinely ambiguous: refuse rather than guess
+            // the LBA units from CRCs or warning counts.
+            match (a.core, b.core) {
+                (true, false) => a,
+                (false, true) => b,
+                (both, _) => {
+                    return Err(format!(
+                        "ambiguous partition table in {path}: GPT headers at both 512- and \
+                         4096-byte sector offsets {} core geometry \
+                         (protective count/alternate LBA coherence); refusing to guess \
+                         the sector size",
+                        if both {
+                            "both cross-validate"
+                        } else {
+                            "neither cross-validates"
+                        }
+                    ));
+                }
+            }
+        } else if a_gpt != b_gpt {
+            let (gpt, mbr) = if a_gpt { (a, b) } else { (b, a) };
+            if gpt.core {
+                gpt
+            } else if mbr.table.partitions.is_empty()
+                && probe_candidate_plausible_inner(
+                    &buf, &gpt.table, gpt.sector, disk_bytes, gpt.backup, false,
+                )
+            {
+                // A GPT that fully cross-validates except for
+                // the missing protective entry (backup verified
+                // at full size; beyond the bytes on a truncated
+                // extract),
+                // against an empty MBR: returning the empty
+                // MBR would hide the GPT, returning the GPT
+                // would trust a spec-invalid layout.
+                return Err(format!(
+                    "ambiguous partition table in {path}: complete GPT at the {}-byte \
+                     sector offset has no protective MBR entry and the MBR candidate \
+                     is empty; refusing to guess the sector size",
+                    gpt.sector
+                ));
+            } else {
+                // A GPT candidate without exactly one protective
+                // entry is spec-invalid and never outranks a
+                // real MBR table, however valid its CRCs are.
+                mbr
+            }
+        } else {
+            // Plain MBR parses at both offsets; MBR LBA units
+            // are 512-byte sectors by definition.
+            if a.sector == 512 {
+                a
+            } else {
+                b
+            }
         }
-        if candidates[1].2 > candidates[0].2 {
-            candidates.swap(0, 1);
+    } else if let Some(c) = candidates.pop() {
+        if c.table.kind != "MBR" {
+            // Exactly one protective entry is a requirement,
+            // not a preference: a sole GPT header with zero or
+            // duplicate protective entries is refused. Other
+            // sole-candidate damage (grown disk, contradicted
+            // backup, incoherent protective/alternate geometry)
+            // is returned for diagnosis with warnings, which
+            // block planning downstream.
+            let protective_count = protective_mbr_entries(&buf).len();
+            if protective_count != 1 {
+                return Err(format!(
+                    "refusing partition table in {path}: GPT header at the {}-byte \
+                     sector offset has {protective_count} protective MBR entries; \
+                     exactly one is required",
+                    c.sector
+                ));
+            }
         }
+        c
+    } else {
+        return Err(format!("no MBR/GPT signature in first {n} bytes of {path}"));
+    };
+    if chosen.table.kind != "MBR" && !chosen.plausible && chosen.table.warnings.is_empty() {
+        // Never hand back a warning-free table that failed
+        // full cross-validation (e.g. a contradicted backup
+        // side the parser cannot see): parser warnings are
+        // the planning blocker downstream.
+        chosen.table.warnings.push(
+            "GPT geometry does not fully cross-validate against the protective MBR, \
+             alternate/backup LBA and hybrid entries; manual review before planning"
+                .into(),
+        );
     }
-    if let Some((table, sector, _, _)) = candidates.into_iter().next() {
-        return Ok((table, sector));
-    }
-    Err(format!("no MBR/GPT signature in first {n} bytes of {path}"))
+    Ok((chosen.table, chosen.sector))
 }
 
 // ---------- fstab ----------
@@ -2761,8 +2999,19 @@ mod depth2_tests {
     fn probe_prefers_crc_valid_sector_size() {
         // Real 512-sector GPT with a 2-entry array; a planted
         // signature at byte 4096 (the 4Kn header offset) must
-        // not win over CRC-valid geometry.
+        // not win over coherent geometry. The shared fixture's
+        // header is completed to a core-coherent truncated
+        // extract: protective count == alternate LBA, my-LBA
+        // 1, revision 1.0, nonzero GUIDs, last usable pinned
+        // by the alternate LBA (2 entries = 1 entry sector).
         let mut img = super::tests::gpt_image();
+        img[446 + 12..446 + 16].copy_from_slice(&100000u32.to_le_bytes());
+        img[512 + 8..512 + 12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        img[512 + 24..512 + 32].copy_from_slice(&1u64.to_le_bytes());
+        img[512 + 32..512 + 40].copy_from_slice(&100000u64.to_le_bytes());
+        img[512 + 48..512 + 56].copy_from_slice(&99998u64.to_le_bytes());
+        img[512 + 56..512 + 72].copy_from_slice(&[0x11; 16]);
+        img[1024 + 16..1024 + 32].copy_from_slice(&[0x22; 16]);
         img[512 + 80..512 + 84].copy_from_slice(&2u32.to_le_bytes());
         let ecrc = crc32(&img[1024..1024 + 256]);
         img[512 + 88..512 + 92].copy_from_slice(&ecrc.to_le_bytes());
@@ -3039,10 +3288,10 @@ mod remy_table_tests {
     #[test]
     fn probe_equally_valid_gpt_headers_refused_ambiguous() {
         // Truncated extract carrying canonical, CRC-valid GPT
-        // headers at both sector offsets, with all size-based
-        // geometry beyond the supplied bytes: nothing
-        // cross-validates one over the other, so probe refuses
-        // instead of guessing.
+        // headers at both sector offsets, with a saturated
+        // protective count that discriminates neither
+        // alternate LBA: both geometries cross-validate, so
+        // probe refuses instead of guessing.
         let mut img = vec![0u8; 64 * 1024];
         img[446 + 4] = 0xee;
         img[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
@@ -3079,14 +3328,12 @@ mod remy_table_tests {
 
     #[test]
     fn probe_dual_geometry_ambiguous_despite_score_gap() {
-        // Both geometries cross-validate (canonical, protective
-        // count and alternate LBA describe a larger disk than
-        // the truncated extract, backup beyond the bytes), but
-        // incidental score terms differ: one side's entries CRC
-        // is damaged. Refusing only on an exact score tie would
-        // guess the other sector size and plan in wrong LBA
-        // units, so dual-plausible geometry is ambiguous
-        // regardless of the score gap.
+        // Both geometries cross-validate (saturated
+        // protective count discriminates neither alternate
+        // LBA), but incidental terms differ: one side's
+        // entries CRC is damaged. Guessing by CRC/score would
+        // plan in possibly wrong LBA units, so dual-core
+        // geometry is ambiguous regardless of the CRC gap.
         let mut img = vec![0u8; 64 * 1024];
         img[446 + 4] = 0xee;
         img[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
@@ -3117,9 +3364,9 @@ mod remy_table_tests {
             (256, 511),
             0x11,
         );
-        // Damage the 512-side entries CRC (partition name byte)
-        // and give the 4096 side an extra warning-free shape:
-        // scores now differ, geometry plausibility does not.
+        // Damage the 512-side entries CRC (partition name
+        // byte): CRC agreement now differs, core geometry
+        // coherence does not.
         img[1024 + 56] = b'A';
         assert_eq!(
             parse_partition_table(&img, 512).unwrap().entries_crc_ok,
@@ -3131,5 +3378,434 @@ mod remy_table_tests {
         );
         let err = probe_image(&img, "dual-geometry").unwrap_err();
         assert!(err.contains("ambiguous"), "{err}");
+    }
+
+    #[test]
+    fn probe_truncated_extract_planted_other_sector_does_not_block_real() {
+        // Truncated head extract of a 4Kn disk: the protective
+        // count (2499) equals the real alternate LBA in 4096
+        // units, but not the planted 512 header's alternate
+        // (19999). Count/alternate coherence in the candidate's
+        // own units discriminates even though both alternates
+        // are beyond the supplied bytes.
+        let mut img = clean_gpt_image(4096, 2500);
+        img.truncate(64 * 1024);
+        write_gpt_side(
+            &mut img,
+            512,
+            1024,
+            1,
+            19999,
+            2,
+            4,
+            19996,
+            (2048, 4095),
+            0x44,
+        );
+        let (t, sector) = probe_image(&img, "trunc-planted512").unwrap();
+        assert_eq!(sector, 4096);
+        assert_eq!(t.partitions[0].first_lba, 256);
+
+        // Vice versa: truncated 512-sector extract, planted
+        // 4096 header whose alternate (2499) does not match
+        // the protective count (19999).
+        let mut img = clean_gpt_image(512, 20000);
+        img.truncate(64 * 1024);
+        write_gpt_side(&mut img, 4096, 8192, 1, 2499, 2, 3, 2497, (256, 511), 0x33);
+        let (t, sector) = probe_image(&img, "trunc-planted4096").unwrap();
+        assert_eq!(sector, 512);
+        assert_eq!(t.partitions[0].first_lba, 2048);
+    }
+
+    #[test]
+    fn probe_grown_disk_planted_other_sector_refused_not_wrong_units() {
+        // Grown 4Kn disk (alternate no longer at the end) plus
+        // a planted 512 header claiming the new end: neither
+        // geometry cross-validates (real alternate is stale,
+        // planted alternate disagrees with the protective
+        // count), so probe must refuse rather than let the
+        // planted header win on score and plan in 512 units.
+        let mut img = clean_gpt_image(4096, 2500);
+        img.resize(3000 * 4096, 0);
+        write_gpt_side(
+            &mut img,
+            512,
+            1024,
+            1,
+            23999,
+            2,
+            4,
+            23996,
+            (2048, 4095),
+            0x44,
+        );
+        write_gpt_side(
+            &mut img,
+            23999 * 512,
+            23997 * 512,
+            23999,
+            1,
+            23997,
+            4,
+            23996,
+            (2048, 4095),
+            0x44,
+        );
+        let err = probe_image(&img, "grown4096-planted512").unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+
+        // Vice versa: grown 512 disk, planted 4096 header.
+        let mut img = clean_gpt_image(512, 20000);
+        img.resize(24000 * 512, 0);
+        write_gpt_side(&mut img, 4096, 8192, 1, 2999, 2, 3, 2997, (256, 511), 0x33);
+        write_gpt_side(
+            &mut img,
+            2999 * 4096,
+            2998 * 4096,
+            2999,
+            1,
+            2998,
+            3,
+            2997,
+            (256, 511),
+            0x33,
+        );
+        let err = probe_image(&img, "grown512-planted4096").unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+    }
+
+    #[test]
+    fn probe_core_real_wins_despite_secondary_damage_over_planted() {
+        // Real 4Kn geometry is size-coherent (protective count
+        // == alternate == last LBA) but carries secondary
+        // damage: zero disk GUID, wrong revision, nonzero
+        // reserved byte, non-canonical header size/first
+        // usable, both CRCs broken. The planted 512 header is
+        // clean and CRC-valid but its alternate disagrees with
+        // the protective count. Score must not let the planted
+        // header win in wrong LBA units.
+        let mut img = clean_gpt_image(4096, 2500);
+        write_gpt_side(
+            &mut img,
+            512,
+            1024,
+            1,
+            19999,
+            2,
+            4,
+            19996,
+            (2048, 4095),
+            0x44,
+        );
+        write_gpt_side(
+            &mut img,
+            19999 * 512,
+            19997 * 512,
+            19999,
+            1,
+            19997,
+            4,
+            19996,
+            (2048, 4095),
+            0x44,
+        );
+        img[8192 + 56] = b'A'; // real entries CRC damage
+        img[4096 + 8] = 0; // revision damage
+        img[4096 + 12..4096 + 16].copy_from_slice(&128u32.to_le_bytes());
+        img[4096 + 20] = 1; // reserved byte
+        img[4096 + 40..4096 + 48].copy_from_slice(&100u64.to_le_bytes());
+        img[4096 + 56..4096 + 72].copy_from_slice(&[0; 16]); // disk GUID
+        let (t, sector) = probe_image(&img, "core-damaged4096").unwrap();
+        assert_eq!(sector, 4096);
+        assert_eq!(t.partitions[0].first_lba, 256);
+        assert!(!t.warnings.is_empty(), "damage must stay visible");
+    }
+
+    #[test]
+    fn probe_duplicate_or_missing_protective_dual_gpt_refused() {
+        // Two protective entries: exactly-one fails for both
+        // candidates, so neither may win on score.
+        let mut img = clean_gpt_image(512, 20000);
+        img[462 + 4] = 0xee;
+        img[462 + 8..462 + 12].copy_from_slice(&1u32.to_le_bytes());
+        img[462 + 12..462 + 16].copy_from_slice(&19999u32.to_le_bytes());
+        write_gpt_side(&mut img, 4096, 8192, 1, 2499, 2, 3, 2497, (256, 511), 0x33);
+        write_gpt_side(
+            &mut img,
+            2499 * 4096,
+            2498 * 4096,
+            2499,
+            1,
+            2498,
+            3,
+            2497,
+            (256, 511),
+            0x33,
+        );
+        img[1024 + 56] = b'A'; // damage the real entries CRC
+        let err = probe_image(&img, "duplicate-ee-dual").unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+
+        // No protective entry, GPT headers at both offsets:
+        // neither is spec-valid, refuse instead of guessing.
+        let mut img = vec![0u8; 512 * 20000];
+        img[510] = 0x55;
+        img[511] = 0xaa;
+        write_gpt_side(
+            &mut img,
+            512,
+            1024,
+            1,
+            19999,
+            2,
+            4,
+            19996,
+            (2048, 4095),
+            0x11,
+        );
+        write_gpt_side(&mut img, 4096, 8192, 1, 2499, 2, 3, 2497, (256, 511), 0x33);
+        write_gpt_side(
+            &mut img,
+            2499 * 4096,
+            2498 * 4096,
+            2499,
+            1,
+            2498,
+            3,
+            2497,
+            (256, 511),
+            0x33,
+        );
+        write_gpt_side(
+            &mut img,
+            19999 * 512,
+            19997 * 512,
+            19999,
+            1,
+            19997,
+            4,
+            19996,
+            (2048, 4095),
+            0x11,
+        );
+        let err = probe_image(&img, "no-ee-dual").unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+    }
+
+    #[test]
+    fn probe_missing_protective_perfect_gpt_vs_empty_mbr_refused() {
+        // A complete, backup-verified 4Kn GPT whose protective
+        // entry was zeroed, against an empty MBR candidate:
+        // returning the empty MBR hides the GPT, returning the
+        // GPT trusts a spec-invalid layout. Refuse.
+        let mut img = clean_gpt_image(4096, 2500);
+        img[446..462].copy_from_slice(&[0; 16]);
+        let err = probe_image(&img, "no-ee-empty-mbr").unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+        assert!(err.contains("protective"), "{err}");
+
+        // Same shape as a truncated head extract, where the
+        // backup side is beyond the supplied bytes and cannot
+        // be verified: still ambiguous, not an empty MBR.
+        let mut img = clean_gpt_image(4096, 2500);
+        img.truncate(64 * 1024);
+        img[446..462].copy_from_slice(&[0; 16]);
+        let err = probe_image(&img, "no-ee-empty-mbr-trunc").unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+        assert!(err.contains("protective"), "{err}");
+    }
+
+    #[test]
+    fn probe_sole_duplicate_protective_refused_and_sole_planted_warns() {
+        // Sole GPT candidate with two protective entries is
+        // not a legit layout; exactly-one is a requirement,
+        // not a score term.
+        let mut img = clean_gpt_image(512, 20000);
+        img[462 + 4] = 0xee;
+        img[462 + 8..462 + 12].copy_from_slice(&1u32.to_le_bytes());
+        img[462 + 12..462 + 16].copy_from_slice(&19999u32.to_le_bytes());
+        let err = probe_image(&img, "duplicate-ee-sole").unwrap_err();
+        assert!(err.contains("exactly one"), "{err}");
+
+        // Sole planted 512 header inside a 4Kn disk whose real
+        // header signature is destroyed: the table may be
+        // returned for diagnosis, but never warning-free —
+        // the protective count (2499) does not cover through
+        // the claimed alternate LBA (19999), and parser
+        // warnings are planning blockers downstream.
+        let mut img = clean_gpt_image(4096, 2500);
+        write_gpt_side(
+            &mut img,
+            512,
+            1024,
+            1,
+            19999,
+            2,
+            4,
+            19996,
+            (2048, 4095),
+            0x44,
+        );
+        img[4096] = 0; // destroy the real header signature
+        let (t, sector) = probe_image(&img, "sole-planted512").unwrap();
+        assert_eq!(sector, 512);
+        assert!(
+            t.warnings
+                .iter()
+                .any(|w| w.contains("protective") && w.contains("alternate")),
+            "{:?}",
+            t.warnings
+        );
+    }
+
+    #[test]
+    fn backup_header_geometry_must_fully_agree() {
+        // A backup header whose LBA/GUID/CRC fields agree but
+        // whose entry array location is spliced (points at the
+        // primary array) is not a verified backup.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-diskmgr-backup-geo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("img");
+
+        let mut img = clean_gpt_image(512, 20000);
+        let bh = 19999 * 512;
+        img[bh + 72..bh + 80].copy_from_slice(&2u64.to_le_bytes());
+        fix_header_crc(&mut img, bh);
+        std::fs::write(&path, &img).unwrap();
+        let mut f = std::fs::File::open(&path).unwrap();
+        assert_eq!(
+            probe_backup_header(&mut f, &img, 512, 19999, Some(img.len() as u64)),
+            BackupCheck::Contradicted
+        );
+
+        // Backup header intact but backup entry array zeroed:
+        // the array CRC must be checked, not just the header.
+        let mut img = clean_gpt_image(512, 20000);
+        let ba = 19997 * 512;
+        img[ba..ba + ENTRY_BYTES].copy_from_slice(&[0; ENTRY_BYTES]);
+        std::fs::write(&path, &img).unwrap();
+        let mut f = std::fs::File::open(&path).unwrap();
+        assert_eq!(
+            probe_backup_header(&mut f, &img, 512, 19999, Some(img.len() as u64)),
+            BackupCheck::Contradicted
+        );
+
+        // The clean image still verifies.
+        let img = clean_gpt_image(512, 20000);
+        std::fs::write(&path, &img).unwrap();
+        let mut f = std::fs::File::open(&path).unwrap();
+        assert_eq!(
+            probe_backup_header(&mut f, &img, 512, 19999, Some(img.len() as u64)),
+            BackupCheck::Verified
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plausible_requires_hybrid_mirror_partition_bounds_and_identity() {
+        let img = clean_gpt_image(512, 20000);
+        let table = parse_partition_table(&img, 512).unwrap();
+        assert!(probe_candidate_plausible(
+            &img,
+            &table,
+            512,
+            Some(img.len() as u64),
+            BackupCheck::Verified
+        ));
+
+        // Hybrid legacy entry mirroring no GPT partition.
+        let mut hybrid = img.clone();
+        hybrid[462 + 4] = 0x83;
+        hybrid[462 + 8..462 + 12].copy_from_slice(&100u32.to_le_bytes());
+        hybrid[462 + 12..462 + 16].copy_from_slice(&100u32.to_le_bytes());
+        let table = parse_partition_table(&hybrid, 512).unwrap();
+        assert_eq!(table.kind, "hybrid");
+        assert!(!probe_candidate_plausible(
+            &hybrid,
+            &table,
+            512,
+            Some(hybrid.len() as u64),
+            BackupCheck::Verified
+        ));
+
+        // Partition range escaping the usable range.
+        let mut table = parse_partition_table(&img, 512).unwrap();
+        table.partitions[0].last_lba = table.gpt_geometry.unwrap().last_usable_lba + 1;
+        assert!(!probe_candidate_plausible(
+            &img,
+            &table,
+            512,
+            Some(img.len() as u64),
+            BackupCheck::Verified
+        ));
+
+        // Full-size geometry with a zero disk GUID and an
+        // unverifiable backup is not plausible.
+        let mut zero_guid = img.clone();
+        zero_guid[512 + 56..512 + 72].copy_from_slice(&[0; 16]);
+        let mut table = parse_partition_table(&zero_guid, 512).unwrap();
+        table.disk_guid = None;
+        assert!(!probe_candidate_plausible(
+            &zero_guid,
+            &table,
+            512,
+            Some(zero_guid.len() as u64),
+            BackupCheck::Unknown
+        ));
+
+        // Non-canonical entry-array / last-usable geometry:
+        // the backup array must sit immediately before the
+        // alternate header, so last usable is pinned by the
+        // alternate LBA and entry shape.
+        let mut table = parse_partition_table(&img, 512).unwrap();
+        table.gpt_geometry.as_mut().unwrap().entries_lba = 10;
+        assert!(!probe_candidate_plausible(
+            &img,
+            &table,
+            512,
+            Some(img.len() as u64),
+            BackupCheck::Verified
+        ));
+        let mut table = parse_partition_table(&img, 512).unwrap();
+        table.gpt_geometry.as_mut().unwrap().last_usable_lba -= 10;
+        assert!(!probe_candidate_plausible(
+            &img,
+            &table,
+            512,
+            Some(img.len() as u64),
+            BackupCheck::Verified
+        ));
+    }
+
+    #[test]
+    fn probe_legit_clean_truncated_and_hybrid_images_still_win() {
+        for (sector, total, first) in [(512usize, 20000usize, 2048u64), (4096, 2500, 256)] {
+            let img = clean_gpt_image(sector, total);
+            let (t, got) = probe_image(&img, &format!("clean{sector}")).unwrap();
+            assert_eq!(got, sector);
+            assert_eq!(t.partitions[0].first_lba, first);
+            assert!(t.warnings.is_empty(), "{:?}", t.warnings);
+
+            // Truncated head extract: alternate/backup beyond
+            // the supplied bytes, protective count coherent
+            // with the alternate LBA.
+            let (t, got) = probe_image(&img[..64 * 1024], &format!("trunc{sector}")).unwrap();
+            assert_eq!(got, sector);
+            assert_eq!(t.partitions[0].first_lba, first);
+        }
+
+        // Hybrid MBR whose legacy entry mirrors the GPT
+        // partition: legit, warning-free, correct units.
+        let mut img = clean_gpt_image(512, 20000);
+        img[462] = 0x80;
+        img[462 + 4] = 0x83;
+        img[462 + 8..462 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        img[462 + 12..462 + 16].copy_from_slice(&2048u32.to_le_bytes());
+        let (t, sector) = probe_image(&img, "hybrid-mirror").unwrap();
+        assert_eq!(sector, 512);
+        assert_eq!(t.kind, "hybrid");
+        assert!(t.warnings.is_empty(), "{:?}", t.warnings);
     }
 }
