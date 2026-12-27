@@ -91,6 +91,22 @@ pub(crate) fn euid() -> u32 {
     unsafe { geteuid() }
 }
 
+/// `access(2)` probe: `mode` is R_OK=4/W_OK=2/X_OK=1 bits.
+/// Group class, ACLs, and read-only mounts decide the answer,
+/// where raw mode bits cannot.
+#[cfg(unix)]
+fn unix_access(path: &Path, mode: i32) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    extern "C" {
+        fn access(pathname: *const std::ffi::c_char, mode: i32) -> i32;
+    }
+    let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: cpath is a valid NUL-terminated string.
+    unsafe { access(cpath.as_ptr(), mode) == 0 }
+}
+
 fn split_parent_file(path: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
     let file = path.file_name()?.to_os_string();
     let parent = match path.parent() {
@@ -258,6 +274,7 @@ mod fdio {
                     ))
                 }
             };
+            let mut created = false;
             if create && name != ".." {
                 let cname = c_name(name)?;
                 // SAFETY: as open_at. EEXIST is fine: the
@@ -269,6 +286,8 @@ mod fdio {
                     if err.raw_os_error() != Some(17) {
                         return Err(err);
                     }
+                } else {
+                    created = true;
                 }
             }
             cur = open_at(
@@ -277,6 +296,13 @@ mod fdio {
                 O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
                 0,
             )?;
+            if created {
+                // Exact mode regardless of umask: mkdirat(0o700)
+                // under umask 0777 minted a 0000 directory the
+                // save then could not use (fallback parity).
+                use std::os::unix::fs::PermissionsExt as _;
+                cur.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+            }
             check_dir_trusted(&cur)?;
         }
         Ok(cur)
@@ -993,8 +1019,134 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
 // whole (possibly truncated-in-the-head) value replaced, and
 // text beyond the head never reaches the output.
 
+fn percent_decode_key(raw: &str) -> String {
+    // Bounded repeated decoding: `pass%77ord`, `%70assword`, and
+    // double-encoded spellings must match the plain key, while a
+    // hostile key cannot make decoding unbounded.
+    let mut cur = raw.to_string();
+    for _ in 0..3 {
+        let bytes = cur.as_bytes();
+        let mut out = String::with_capacity(cur.len());
+        let mut i = 0;
+        let mut changed = false;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit()
+            {
+                let hex = &cur[i + 1..i + 3];
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    if v.is_ascii_graphic() {
+                        out.push(v as char);
+                        i += 3;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            let ch_len = cur[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&cur[i..i + ch_len]);
+            i += ch_len;
+        }
+        cur = out;
+        if !changed {
+            break;
+        }
+    }
+    cur
+}
+
 fn secret_key_name(raw: &str) -> bool {
-    let key: String = raw
+    let decoded = percent_decode_key(raw);
+    let key: String = decoded
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';'
+            )
+        })
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    // Suffix matching: `x-api-key`, `auth_token`, `csrf-token`,
+    // `aws_secret_access_key`, `proxy-authorization` are the
+    // same secret keys with a prefix, not new vocabulary.
+    const KEYS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "pwd",
+        "pass",
+        "token",
+        "secret",
+        "apikey",
+        "authorization",
+        "auth",
+        "credential",
+        "credentials",
+        "privatekey",
+        "accesskey",
+        "secretkey",
+        "session",
+        "sessionid",
+        "cookie",
+        "bearer",
+        "response",
+    ];
+    KEYS.iter().any(|k| key == *k || key.ends_with(k))
+}
+
+fn scheme_word(token: &str) -> bool {
+    matches!(
+        token
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ':'))
+            .to_ascii_lowercase()
+            .as_str(),
+        "bearer"
+            | "basic"
+            | "digest"
+            | "negotiate"
+            | "ntlm"
+            | "token"
+            | "apikey"
+            | "api-key"
+            | "oauth"
+            | "hoba"
+            | "mutual"
+            | "aws4-hmac-sha256"
+    )
+}
+
+/// Position of the first unescaped `q` in `s` (a backslash-escaped
+/// quote is value content, not the closing quote).
+fn unescaped_quote_pos(s: &str, q: char) -> Option<usize> {
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == q {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// A token that is exactly a secret key (optionally punctuated,
+/// e.g. `password:` or `"token"`): its value is the next token.
+fn bare_secret_key(token: &str) -> bool {
+    // Exact key only: suffix matching here would treat a value
+    // ending in `secret` as a key and keep it verbatim while
+    // redacting the following token.
+    let t = token.trim_end_matches([':', '=']);
+    if t.contains('=') {
+        return false;
+    }
+    let decoded = percent_decode_key(t);
+    let key: String = decoded
         .trim_matches(|c: char| {
             matches!(
                 c,
@@ -1009,8 +1161,9 @@ fn secret_key_name(raw: &str) -> bool {
         key.as_str(),
         "password"
             | "passwd"
-            | "pwd"
             | "passphrase"
+            | "pwd"
+            | "pass"
             | "token"
             | "accesstoken"
             | "refreshtoken"
@@ -1019,6 +1172,7 @@ fn secret_key_name(raw: &str) -> bool {
             | "clientsecret"
             | "apikey"
             | "authorization"
+            | "proxyauthorization"
             | "auth"
             | "credential"
             | "credentials"
@@ -1028,15 +1182,9 @@ fn secret_key_name(raw: &str) -> bool {
             | "session"
             | "sessionid"
             | "cookie"
+            | "setcookie"
             | "bearer"
     )
-}
-
-/// A token that is exactly a secret key (optionally punctuated,
-/// e.g. `password:` or `"token"`): its value is the next token.
-fn bare_secret_key(token: &str) -> bool {
-    let t = token.trim_end_matches([':', '=']);
-    !t.contains('=') && secret_key_name(t)
 }
 
 fn credential_shaped(token: &str) -> bool {
@@ -1060,7 +1208,6 @@ fn credential_shaped(token: &str) -> bool {
                 || t.starts_with("sk-proj-")))
         || (t.len() > 40
             && t.starts_with("eyJ")
-            && t.matches('.').count() == 2
             && t.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
 }
@@ -1073,65 +1220,101 @@ fn redact_token(token: &str) -> (String, bool) {
     if credential_shaped(token) {
         return ("[redacted]".into(), false);
     }
-    // URL userinfo: scheme://user:pass@host
-    if let Some(scheme_end) = token.find("://") {
-        let rest = &token[scheme_end + 3..];
-        if let Some(at) = rest.find('@') {
-            if rest[..at].contains(':') {
+    // URL userinfo: scheme://user:pass@host (also schemeless
+    // //user:pass@host and percent-encoded colon). The LAST `@`
+    // bounds the authority: a password containing `@` must not
+    // leave its tail visible as a fake host.
+    let authority = token
+        .find("://")
+        .map(|i| i + 3)
+        .or_else(|| token.starts_with("//").then_some(2));
+    if let Some(auth_start) = authority {
+        let rest = &token[auth_start..];
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let auth = &rest[..auth_end];
+        if let Some(at) = auth.rfind('@') {
+            let userinfo = &auth[..at];
+            if userinfo.contains(':') || userinfo.to_ascii_lowercase().contains("%3a") {
                 return (
-                    format!("{}://[redacted]{}", &token[..scheme_end], &rest[at..]),
+                    format!("{}[redacted]{}", &token[..auth_start], &rest[at..]),
                     false,
                 );
             }
         }
     }
-    // key=value / key:value / key%3Dvalue, possibly embedded in a
-    // path or query segment (`/opt/token=.../app`, `?token=...&x=1`).
-    let sep = token
-        .find('=')
-        .map(|i| (i, 1))
-        .or_else(|| token.to_ascii_lowercase().find("%3d").map(|i| (i, 3)))
-        .or_else(|| token.find(':').map(|i| (i, 1)));
-    if let Some((at, sep_len)) = sep {
-        let key_part = &token[..at];
+    // key=value / key:value / key%3Dvalue / key%3Avalue, possibly
+    // embedded in a path or query segment (`/opt/token=.../app`,
+    // `?token=...&x=1`), with an attached quoted key
+    // (`{"password":"..."}`). Every separator candidate is
+    // tried: `x:password=...` must not stop at the first colon.
+    let lower = token.to_ascii_lowercase();
+    let mut seps: Vec<(usize, usize)> = Vec::new();
+    for (i, c) in token.char_indices() {
+        if c == '=' || c == ':' {
+            seps.push((i, 1));
+        }
+    }
+    for pat in ["%3d", "%3a"] {
+        let mut from = 0;
+        while let Some(rel) = lower[from..].find(pat) {
+            seps.push((from + rel, 3));
+            from += rel + 3;
+        }
+    }
+    seps.sort_unstable();
+    for (at, sep_len) in seps {
+        let key_part = token[..at].trim_end_matches(['"', '\'', '`']);
         let key = key_part
             .rsplit(['/', '\\', ';', ',', '&', '?', '#', '[', '(', '{', '"', '\''])
             .next()
             .unwrap_or(key_part);
-        if secret_key_name(key) {
-            let value_start = at + sep_len;
-            let value = &token[value_start..];
-            // The value ends at a structural delimiter; the rest
-            // of the token (path/query continuation) is kept.
-            let value_len = value
-                .find(['/', ';', ',', '&', ']', ')', '}'])
-                .unwrap_or(value.len());
-            let (raw_value, suffix) = value.split_at(value_len);
-            if raw_value.is_empty() {
-                // `password:` is a bare key: keep the key and
-                // redact the next token, rather than minting a
-                // marker value (`Authorization: Bearer ...`
-                // must keep its scheme word readable).
-                if token[at..].starts_with(':') {
-                    return (token.to_string(), true);
-                }
-                return (format!("{}[redacted]{suffix}", &token[..value_start]), true);
-            }
-            // `Authorization: Bearer` / `key=Bearer`: the scheme
-            // word is not the secret; the next token is.
-            let scheme_word = raw_value
-                .trim_matches(|c: char| matches!(c, '"' | '\''))
-                .to_ascii_lowercase();
-            let next_is_secret = matches!(scheme_word.as_str(), "bearer" | "basic")
-                || (raw_value.starts_with(['"', '\''])
-                    && !raw_value[1..].contains(raw_value.chars().next().unwrap()));
-            return (
-                format!("{}[redacted]{suffix}", &token[..value_start]),
-                next_is_secret,
-            );
+        if !secret_key_name(key) {
+            continue;
         }
+        let value_start = at + sep_len;
+        let value = &token[value_start..];
+        // A quoted value runs to its unescaped closing quote:
+        // structural delimiters and escaped quotes inside it are
+        // value content, never the end of the secret.
+        let (raw_value, suffix, quoted_open) =
+            match value.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+                Some(q) => match unescaped_quote_pos(&value[q.len_utf8()..], q) {
+                    Some(end) => {
+                        let split = q.len_utf8() + end + q.len_utf8();
+                        (&value[..split], &value[split..], false)
+                    }
+                    None => (value, "", true),
+                },
+                None => {
+                    let value_len = value
+                        .find(['/', ';', ',', '&', ']', ')', '}'])
+                        .unwrap_or(value.len());
+                    let (raw, suffix) = value.split_at(value_len);
+                    (raw, suffix, false)
+                }
+            };
+        if raw_value.is_empty() {
+            // `password:` is a bare key: keep the key and
+            // redact the next token, rather than minting a
+            // marker value (`Authorization: Bearer ...`
+            // must keep its scheme word readable).
+            if token[at..].starts_with(':') {
+                return (token.to_string(), true);
+            }
+            return (format!("{}[redacted]{suffix}", &token[..value_start]), true);
+        }
+        // `Authorization: Bearer` / `key=Basic`: the scheme
+        // word is not the secret; the next token is. An
+        // unterminated quoted value likewise continues.
+        let next_is_secret = scheme_word(raw_value) || quoted_open;
+        return (
+            format!("{}[redacted]{suffix}", &token[..value_start]),
+            next_is_secret,
+        );
     }
-    if bare_secret_key(token) {
+    if bare_secret_key(token) || scheme_word(token) {
+        // Bare `Basic SECRET` / `Digest ...`: the scheme word
+        // itself chains to the credential token.
         return (token.to_string(), true);
     }
     (token.to_string(), false)
@@ -1140,16 +1323,69 @@ fn redact_token(token: &str) -> (String, bool) {
 /// Replace secret values in free text with `[redacted]`,
 /// preserving whitespace layout. A bare secret key redacts the
 /// next token too: `password: hunter2` must not leak `hunter2`,
-/// and `Authorization: Bearer hunter2` must not leak it either
+/// and `Authorization: Basic hunter2` must not leak it either
 /// (the scheme word chains the redaction to the real value).
 pub(crate) fn redact_secret_tokens(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+    // Strip control/format chars BEFORE matching: deleting them
+    // after redaction reassembled `pass\u{1}word=...` into a
+    // readable `password=...` the redactor never saw. Encoded
+    // separators (`\u003d`, `&#61;`) and `key%20value` are
+    // normalised for the same reason.
+    let mut cleaned: String = text
+        .chars()
+        .filter(|c| c.is_whitespace() || (!c.is_control() && !crate::is_identity_format_char(*c)))
+        .collect();
+    for (from, to) in [
+        ("\\u003d", "="),
+        ("\\u003D", "="),
+        ("\\u003a", ":"),
+        ("\\u003A", ":"),
+        ("&#61;", "="),
+        ("&#x3d;", "="),
+        ("&#x3D;", "="),
+        ("&#58;", ":"),
+    ] {
+        cleaned = cleaned.replace(from, to);
+    }
+    // `bearer%20SECRET` / `password%20SECRET`: the encoded space
+    // is the key/value separator a downstream decoder would see.
+    {
+        let lower = cleaned.to_ascii_lowercase();
+        let mut out = String::with_capacity(cleaned.len());
+        let mut rest = cleaned.as_str();
+        let mut rest_lower = lower.as_str();
+        while let Some(pos) = rest_lower.find("%20") {
+            let before = &rest[..pos];
+            let word = before
+                .rsplit(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '&' | ';' | ','))
+                .next()
+                .unwrap_or(before);
+            out.push_str(before);
+            if secret_key_name(word) || scheme_word(word) {
+                out.push(' ');
+            } else {
+                out.push_str(&rest[pos..pos + 3]);
+            }
+            rest = &rest[pos + 3..];
+            rest_lower = &rest_lower[pos + 3..];
+        }
+        out.push_str(rest);
+        cleaned = out;
+    }
+    let mut out = String::with_capacity(cleaned.len());
     let mut redact_next = false;
+    // Cookie/Set-Cookie values are pair lists: every pair on the
+    // line is credential material, not just the first token.
+    let mut redact_line_rest = false;
     let mut quote: Option<char> = None;
-    let mut rest = text;
+    let mut rest = cleaned.as_str();
     while !rest.is_empty() {
         let ws_len = rest.len() - rest.trim_start().len();
-        out.push_str(&rest[..ws_len]);
+        let ws = &rest[..ws_len];
+        if ws.contains('\n') {
+            redact_line_rest = false;
+        }
+        out.push_str(ws);
         rest = &rest[ws_len..];
         if rest.is_empty() {
             break;
@@ -1158,8 +1394,9 @@ pub(crate) fn redact_secret_tokens(text: &str) -> String {
         let (token, tail) = rest.split_at(tok_len);
         rest = tail;
         if let Some(q) = quote {
-            // Continuation of a quoted secret value.
-            match token.find(q) {
+            // Continuation of a quoted secret value; an escaped
+            // quote does not close it.
+            match unescaped_quote_pos(token, q) {
                 Some(end) => {
                     out.push_str("[redacted]");
                     out.push_str(&token[end + q.len_utf8()..]);
@@ -1169,52 +1406,109 @@ pub(crate) fn redact_secret_tokens(text: &str) -> String {
             }
             continue;
         }
+        if redact_line_rest {
+            out.push_str("[redacted]");
+            continue;
+        }
         if redact_next {
+            // A separator spelled as its own token (`password =
+            // SECRET`, `password -> SECRET`) is not the value.
+            if matches!(token, "=" | ":" | "->" | "=>" | ":=") {
+                out.push_str(token);
+                continue;
+            }
             redact_next = false;
-            if bare_secret_key(token) {
-                // `Authorization: Bearer SECRET`: the scheme word
-                // is itself a bare key for the real value.
+            if bare_secret_key(token) || scheme_word(token) {
+                // `Authorization: Basic SECRET`: the scheme word
+                // chains to the real credential.
                 out.push_str(token);
                 redact_next = true;
                 continue;
             }
             if let Some(q) = token.chars().next().filter(|c| matches!(c, '"' | '\'')) {
-                if !token[q.len_utf8()..].contains(q) {
+                if unescaped_quote_pos(&token[q.len_utf8()..], q).is_none() {
                     quote = Some(q);
                 }
             }
             out.push_str("[redacted]");
             continue;
         }
+        let key_word = token.trim_end_matches([':', '=']);
+        if secret_key_name(key_word)
+            && matches!(
+                key_word
+                    .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '[' | '(' | '{'))
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "cookie" | "set-cookie"
+            )
+        {
+            redact_line_rest = true;
+        }
         let (replacement, next) = redact_token(token);
         if next {
-            // A quoted value opened in this token and not closed
-            // continues into following tokens.
-            if let Some(eq) = token.find('=') {
-                if let Some(q) = token[eq + 1..]
-                    .chars()
-                    .next()
-                    .filter(|c| matches!(c, '"' | '\''))
-                {
-                    if !token[eq + 1 + q.len_utf8()..].contains(q) {
-                        quote = Some(q);
+            // A quoted value opened in this token (after `=` or
+            // `:`) and not closed continues into following
+            // tokens.
+            for sep in ['=', ':'] {
+                if let Some(eq) = token.find(sep) {
+                    if let Some(q) = token[eq + 1..]
+                        .chars()
+                        .next()
+                        .filter(|c| matches!(c, '"' | '\''))
+                    {
+                        if unescaped_quote_pos(&token[eq + 1 + q.len_utf8()..], q).is_none() {
+                            quote = Some(q);
+                        }
                     }
                 }
             }
         }
         out.push_str(&replacement);
-        redact_next = next && quote.is_none();
+        redact_next = next && quote.is_none() && !redact_line_rest;
     }
     out
 }
 
 /// Redact a bounded head of `text` sized for an output that will
 /// be capped at `max_chars`: redaction always precedes the cap,
-/// and the scan itself stays bounded on hostile input.
-pub(crate) fn redact_before_cap(text: &str, max_chars: usize) -> String {
+/// and the scan itself stays bounded on hostile input. A
+/// construct unterminated at the scan boundary (URL userinfo
+/// whose `@` lies past the head, a long JWT segment) is treated
+/// as secret-to-end: enlarging the window only moves the leak.
+pub fn redact_before_cap(text: &str, max_chars: usize) -> String {
     let budget = max_chars.saturating_mul(4).saturating_add(1024);
     let head: String = text.chars().take(budget).collect();
-    redact_secret_tokens(&head)
+    let truncated = head.chars().count() < text.chars().count();
+    let mut redacted = redact_secret_tokens(&head);
+    if truncated {
+        // Tail guard on the last token of the scanned head.
+        let tail_start = redacted
+            .rfind(char::is_whitespace)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let tail = &redacted[tail_start..];
+        let authority = tail
+            .find("://")
+            .map(|i| i + 3)
+            .or_else(|| tail.starts_with("//").then_some(2));
+        if let Some(auth_start) = authority {
+            let auth = &tail[auth_start..];
+            if !auth.contains('@')
+                && (auth.contains(':') || auth.to_ascii_lowercase().contains("%3a"))
+                && !auth.contains('/')
+            {
+                redacted.truncate(tail_start + auth_start);
+                redacted.push_str("[redacted]");
+                return redacted;
+            }
+        }
+        if tail.starts_with("eyJ") && tail.len() > 40 {
+            redacted.truncate(tail_start);
+            redacted.push_str("[redacted]");
+        }
+    }
+    redacted
 }
 
 // ------------------------------------------------------------------ i18n
@@ -1953,6 +2247,14 @@ pub fn audit_preflight(
     anchor_seq: u64,
     anchor_hash: &str,
 ) -> Result<(), String> {
+    // Component/filename length: a >255-byte name passes a
+    // not-found read, then save fails ENAMETOOLONG after the
+    // mutation. Refuse it in preflight.
+    for comp in path.components() {
+        if comp.as_os_str().len() > 255 {
+            return Err("audit path component exceeds 255 bytes; changes are disabled".into());
+        }
+    }
     // Parent chain trust (path-based view; fdio re-checks at
     // save time in the pinned directory). A bare file name has
     // the current directory as its parent: skipping the checks
@@ -2029,19 +2331,32 @@ pub fn audit_preflight(
                 Ok(m) if m.is_dir() => {
                     #[cfg(unix)]
                     {
-                        use std::os::unix::fs::MetadataExt as _;
-                        let writable = if euid() == 0 {
-                            true
-                        } else if m.uid() == euid() {
-                            m.mode() & 0o200 != 0
-                        } else {
-                            m.mode() & 0o002 != 0
-                        };
-                        if !writable {
+                        // access(W_OK|X_OK), not mode bits alone:
+                        // write without search (0200/0600) cannot
+                        // create/rename entries, group class and
+                        // ACLs decide real writability, and a
+                        // read-only mount fails W_OK. Mode-bit
+                        // probing passed all three, so the
+                        // mutation ran and the audit save failed.
+                        if !unix_access(probe, 0o3) {
                             return Err(format!(
-                                "audit parent {} is not writable; changes are disabled",
+                                "audit parent {} is not writable/searchable; changes are disabled",
                                 probe.display()
                             ));
+                        }
+                        // Every existing ancestor needs search.
+                        let mut anc = probe.parent();
+                        while let Some(a) = anc {
+                            if !a.as_os_str().is_empty()
+                                && std::fs::metadata(a).is_ok_and(|am| am.is_dir())
+                                && !unix_access(a, 0o1)
+                            {
+                                return Err(format!(
+                                    "audit ancestor {} is not searchable; changes are disabled",
+                                    a.display()
+                                ));
+                            }
+                            anc = a.parent();
                         }
                     }
                     break;
@@ -2084,6 +2399,14 @@ pub fn audit_preflight(
         || p_anchor_hash != anchor_hash
     {
         return Err("audit log would not round-trip exactly; changes are disabled".into());
+    }
+    // A read-only existing log: rename-over fails on Windows
+    // and a 0400 log is a deliberate no-write state elsewhere;
+    // either way the mutation must not run unaudited.
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.is_file() && meta.permissions().readonly() {
+            return Err("existing audit log is read-only; changes are disabled".into());
+        }
     }
     // Existing destination must pass save's identity checks
     // (hardlink / group-world access / foreign owner), or the
@@ -4088,5 +4411,132 @@ mod firewall_depth2_bundle_tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(result.is_err(), "read-only parent passed preflight");
+    }
+}
+
+#[cfg(test)]
+mod remy_mustfix_bundle_tests {
+    use super::*;
+
+    fn secret() -> String {
+        ["hunter", "2secret", "value"].concat()
+    }
+
+    #[test]
+    fn redactor_corpus_no_leaks() {
+        let s = secret();
+        let cases = [
+            format!("Authorization: Basic {s}"),
+            format!("Proxy-Authorization: Basic {s}"),
+            format!("Basic {s}"),
+            format!("Digest username=\"u\", response={s}"),
+            format!("password = {s}"),
+            format!("password: {s}"),
+            format!("password -> {s}"),
+            format!("{{\"password\":\"{s} tailword\"}}"),
+            format!("\"password\":{s}"),
+            format!("x:password={s}"),
+            format!("x=password:{s}"),
+            format!("password:={s}"),
+            format!("token=\"{s};tailword\""),
+            format!("https://user:{s}@example.com/x"),
+            format!("https://user%3A{s}@example.com/x"),
+            format!("//user:{s}@example.com/x"),
+            format!("x-api-key={s}"),
+            format!("auth_token={s}"),
+            format!("csrf-token={s}"),
+            format!("aws_secret_access_key={s}"),
+            format!("pass={s}"),
+            format!("Cookie: a=1; session={s}"),
+            format!("token%3A{s}"),
+            format!("%70assword={s}"),
+            format!("pass%77ord={s}"),
+            format!("bearer%20{s}"),
+            format!("password\\u003d{s}"),
+            format!("password&#61;{s}"),
+            format!("pass\u{1}word={s}"),
+            format!("--password {s}"),
+            format!("password {s}"),
+            format!("bearer={s}"),
+            format!("bearer: {s}"),
+        ];
+        for case in cases {
+            let out = redact_secret_tokens(&case);
+            assert!(!out.contains(&s), "leaked in {case:?} -> {out:?}");
+            assert!(!out.contains("tailword"), "tail leaked {case:?} -> {out:?}");
+        }
+    }
+
+    #[test]
+    fn redact_before_cap_straddle_sweep() {
+        let s = secret();
+        let jwt = format!(
+            "eyJ{}.{}.{}",
+            "a".repeat(40),
+            "b".repeat(40),
+            "c".repeat(20)
+        );
+        for pad in (0..=96).step_by(8) {
+            let out = redact_before_cap(
+                &format!("{} https://user:{s}@example.com", "x".repeat(pad)),
+                64,
+            );
+            assert!(!out.contains(&s), "pad {pad}: {out:?}");
+            assert!(!out.contains(&s[..8]), "pad {pad}: {out:?}");
+            let out = redact_before_cap(&format!("{} {jwt}", "x".repeat(pad)), 64);
+            assert!(!out.contains(&jwt[..24]), "jwt pad {pad}: {out:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_access_readonly_and_long_name() {
+        if euid() == 0 {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!("cfw-remy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let chmod = |p: &Path, mode: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        // Write without search cannot create/rename entries.
+        for mode in [0o200, 0o600] {
+            chmod(&root, mode);
+            let result = audit_preflight(&root.join("audit.log"), &[], 0, 0, "genesis");
+            chmod(&root, 0o700);
+            assert!(result.is_err(), "parent mode {mode:o} passed preflight");
+        }
+        // Ancestor without search.
+        let a = root.join("a");
+        let b = a.join("b");
+        std::fs::create_dir_all(&b).unwrap();
+        chmod(&b, 0o700);
+        chmod(&a, 0o600);
+        let result = audit_preflight(&b.join("audit.log"), &[], 0, 0, "genesis");
+        chmod(&a, 0o700);
+        assert!(result.is_err(), "no-search ancestor passed preflight");
+        // Read-only existing log.
+        let path = root.join("audit.log");
+        save_audit(&path, &[]).unwrap();
+        chmod(&path, 0o400);
+        let result = audit_preflight(&path, &[], 0, 0, "genesis");
+        chmod(&path, 0o600);
+        assert!(result.is_err(), "read-only log passed preflight");
+        // Over-long component, including under a missing parent.
+        let long = "a".repeat(256);
+        assert!(audit_preflight(&root.join(&long), &[], 0, 0, "genesis").is_err());
+        assert!(audit_preflight(&root.join("missing").join(&long), &[], 0, 0, "genesis").is_err());
+        // Missing nested parent: created dirs get exact 0700.
+        let nested = root.join("new1").join("new2").join("audit.log");
+        save_audit(&nested, &[]).unwrap();
+        let mode = std::fs::metadata(root.join("new1"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

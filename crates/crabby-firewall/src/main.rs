@@ -2981,7 +2981,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         "Type to search · Up/Down select · Ctrl+N new rule · Delete removes (asks first) · F5 refresh"
             .to_string()
     } else {
-        app.status.clone()
+        clean(&app.status)
     };
     text.draw(
         p,
@@ -3999,10 +3999,21 @@ fn clean(s: &str) -> String {
 }
 
 fn clean_capped(s: &str, max_chars: usize) -> String {
+    // Redact before cap (bundle parity): display text is
+    // untrusted backend/rule text and may carry a credential;
+    // capping first leaked its prefix. Confirmation exactness
+    // (`clean(f) == f`) then refuses secret-shaped plans
+    // instead of showing a redacted command and running the
+    // exact one.
+    // Preserve the bounded-scan marker: redaction strips
+    // control/format chars, so a hostile flood would otherwise
+    // collapse to "" with no sign anything was withheld.
+    let mut truncated = s.chars().take(16385).count() > 16384;
+    let redacted = crabby_firewall::bundle::redact_before_cap(s, max_chars);
+    let s = redacted.as_str();
     let mut out = String::new();
     let mut kept = 0usize;
     let mut examined = 0usize;
-    let mut truncated = false;
     for c in s.chars() {
         examined += 1;
         if examined > 16384 {
@@ -5895,6 +5906,24 @@ mod control_token_tests {
                 crabby_suite_ui::control_token_with(at(200), nominal),
                 nominal * 2.0
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod remy_mustfix_main_tests {
+    use super::*;
+
+    #[test]
+    fn clean_redacts_before_cap() {
+        let secret = ["hunter", "2secret", "value"].concat();
+        let out = clean(&format!("token={secret}"));
+        assert!(!out.contains(&secret), "{out:?}");
+        assert!(out.contains("[redacted]"), "{out:?}");
+        for pad in (0..=96).step_by(8) {
+            let out = clean_capped(&format!("{} token={secret}", "x".repeat(pad)), 64);
+            assert!(!out.contains(&secret), "pad {pad}: {out:?}");
+            assert!(!out.contains(&secret[..8]), "pad {pad}: {out:?}");
         }
     }
 }
