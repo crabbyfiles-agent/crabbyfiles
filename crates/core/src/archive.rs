@@ -164,6 +164,28 @@ const fn make_table() -> [u32; 256] {
 }
 const CRC_TABLE: [u32; 256] = make_table();
 
+/// Slicing-by-8 tables: `CRC_TABLES[k]` is the base table
+/// advanced by `k` extra zero bytes, so one step consumes
+/// eight bytes. Streaming writers CRC every byte they copy
+/// (a >4 GiB ZIP entry included), where the byte-at-a-time
+/// loop is the bottleneck; the result is bit-identical.
+const fn make_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
+    tables[0] = make_table();
+    let mut k = 1;
+    while k < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let c = tables[k - 1][i];
+            tables[k][i] = (c >> 8) ^ tables[0][(c & 0xFF) as usize];
+            i += 1;
+        }
+        k += 1;
+    }
+    tables
+}
+const CRC_TABLES: [[u32; 256]; 8] = make_tables();
+
 pub fn crc32(data: &[u8]) -> u32 {
     crc32_update(0xFFFF_FFFF, data) ^ 0xFFFF_FFFF
 }
@@ -173,7 +195,19 @@ pub fn crc32(data: &[u8]) -> u32 {
 /// [`crc32`] does); used to CRC streamed data without holding
 /// it all in memory.
 pub(crate) fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
-    for &b in data {
+    let mut chunks = data.chunks_exact(8);
+    for chunk in &mut chunks {
+        let v = crc ^ u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+        crc = CRC_TABLES[7][(v & 0xFF) as usize]
+            ^ CRC_TABLES[6][((v >> 8) & 0xFF) as usize]
+            ^ CRC_TABLES[5][((v >> 16) & 0xFF) as usize]
+            ^ CRC_TABLES[4][(v >> 24) as usize]
+            ^ CRC_TABLES[3][chunk[4] as usize]
+            ^ CRC_TABLES[2][chunk[5] as usize]
+            ^ CRC_TABLES[1][chunk[6] as usize]
+            ^ CRC_TABLES[0][chunk[7] as usize];
+    }
+    for &b in chunks.remainder() {
         crc = CRC_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
     crc
@@ -2741,6 +2775,64 @@ pub fn write_zip_file(path: &Path, files: &[(&str, &[u8])], compress: bool) -> R
     Ok(())
 }
 
+/// Stream a 7z archive of `entries` — `(archive name, source
+/// path)` pairs, directories stored as directory entries (no
+/// recursion: list children explicitly) and regular files
+/// copied from disk in bounded chunks — into the seekable
+/// `sink`, returning it positioned at the end of the archive.
+/// Neither a whole source file nor the whole archive is held
+/// in memory; only per-entry metadata is retained for the
+/// trailing header (see
+/// [`crate::sevenzip::SevenZipStreamWriter`]).
+///
+/// Honest limits, i.e. why this is not a drop-in replacement
+/// for the whole-archive LZMA creation path
+/// (`SevenZipWriter::finish_with_coder`): the streaming writer
+/// is stored-only (Copy coder), because core's LZMA/Deflate
+/// encoders take a whole slice and cannot code a stream
+/// incrementally without buffering the solid folder. Choosing
+/// this path trades compression ratio for bounded memory.
+/// The sink must be seekable so the signature header can be
+/// patched at the end, entry names are refused when unsafe or
+/// duplicated, a source that changes size while streaming is
+/// refused by name, and on any error the partial output must
+/// be discarded — callers wanting atomicity write to a temp
+/// sibling and rename on success.
+pub fn write_sevenzip_stream<W: io::Write + io::Seek>(
+    sink: W,
+    entries: &[(&str, &Path)],
+) -> io::Result<W> {
+    let mut writer = crate::sevenzip::SevenZipStreamWriter::new(sink);
+    for (name, source) in entries {
+        let meta = fs::metadata(source).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("7z entry {name:?}: cannot stat {}: {e}", source.display()),
+            )
+        })?;
+        if meta.is_dir() {
+            writer.add_dir_with_mtime(name, meta.modified().ok().and_then(system_time_to_unix))?;
+        } else {
+            // Regular files stream from disk; anything else
+            // (FIFO, device, socket) is refused by name there.
+            writer.add_file_from_path(name, source)?;
+        }
+    }
+    writer.finish()
+}
+
+/// [`write_sevenzip_stream`] into a new/truncated file at
+/// `path`, mirroring [`write_zip_file`]'s shape for the 7z
+/// format. Same stored-only limit; on error a partial file
+/// may remain at `path` (write to a temp sibling and rename
+/// if that matters).
+pub fn write_sevenzip_file(path: &Path, entries: &[(&str, &Path)]) -> Result<()> {
+    let file = fs::File::create(path)?;
+    let mut sink = write_sevenzip_stream(file, entries)?;
+    io::Write::flush(&mut sink)?;
+    Ok(())
+}
+
 // ---------- format dispatch (ZIP / TAR / gzip / xz / bzip2 / zstd / 7z) ----------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4658,5 +4750,348 @@ mod chief1741_tests {
         let entries = list_zip(&zip).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(read_zip_entry(&zip, &entries[0]).unwrap(), b"fine");
+    }
+}
+
+#[cfg(test)]
+mod chief1911_tests {
+    use super::*;
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-archive-test-{}-{}",
+            std::process::id(),
+            tag
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// CRC-32 of `n` zero bytes without materializing them:
+    /// advancing the running state by one zero byte is a
+    /// GF(2)-linear map on the 32-bit state (the table is
+    /// linear in the low byte), so binary exponentiation of
+    /// its basis images gives the exact CRC in O(log n) maps.
+    fn chief1911_crc32_of_zeros(n: u64) -> u32 {
+        let apply = |cols: &[u32; 32], mut v: u32| -> u32 {
+            let mut out = 0u32;
+            while v != 0 {
+                out ^= cols[v.trailing_zeros() as usize];
+                v &= v - 1;
+            }
+            out
+        };
+        // One-zero-byte operator, as images of the basis states.
+        let mut op = [0u32; 32];
+        for (i, col) in op.iter_mut().enumerate() {
+            *col = crc32_update(1u32 << i, &[0]);
+        }
+        let mut state = 0xFFFF_FFFFu32;
+        let mut k = n;
+        while k != 0 {
+            if k & 1 == 1 {
+                state = apply(&op, state);
+            }
+            k >>= 1;
+            if k != 0 {
+                // Square the operator: op := op ∘ op.
+                let prev = op;
+                for col in op.iter_mut() {
+                    *col = apply(&prev, *col);
+                }
+            }
+        }
+        state ^ 0xFFFF_FFFF
+    }
+
+    #[test]
+    fn chief1911_zip64_streaming_over_4gib_tail_proof() {
+        // The exponentiated CRC agrees with the direct CRC on
+        // materializable zero runs before it is trusted at
+        // 4 GiB scale.
+        for n in [0u64, 1, 1000, 65_537] {
+            assert_eq!(
+                chief1911_crc32_of_zeros(n),
+                crc32(&vec![0u8; n as usize]),
+                "zeros crc at {n}"
+            );
+        }
+
+        /// Generated reader: `remaining` zero bytes, never
+        /// allocated as a whole.
+        struct ZeroReader {
+            remaining: u64,
+        }
+        impl io::Read for ZeroReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.remaining.min(buf.len() as u64) as usize;
+                buf[..n].fill(0);
+                self.remaining -= n as u64;
+                Ok(n)
+            }
+        }
+        /// Counting sink retaining only a head window and a
+        /// bounded rolling tail; the 4 GiB payload is counted
+        /// and discarded, never stored.
+        struct HeadTailSink {
+            total: u64,
+            head: Vec<u8>,
+            tail: Vec<u8>,
+        }
+        impl io::Write for HeadTailSink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.total += buf.len() as u64;
+                if self.head.len() < 256 {
+                    let take = (256 - self.head.len()).min(buf.len());
+                    self.head.extend_from_slice(&buf[..take]);
+                }
+                if buf.len() >= 4096 {
+                    self.tail.clear();
+                    self.tail.extend_from_slice(&buf[buf.len() - 4096..]);
+                } else {
+                    self.tail.extend_from_slice(buf);
+                    if self.tail.len() > 8192 {
+                        let drop = self.tail.len() - 4096;
+                        self.tail.drain(..drop);
+                    }
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // One stored entry crossing 4 GiB (both classic size
+        // fields saturate), then a small entry whose local
+        // offset alone saturates, so the central directory
+        // offset saturates too and the ZIP64 EOCD record +
+        // locator must be emitted. Stored, not deflated: the
+        // uncompressed-only saturation pattern (deflated entry
+        // over 4 GiB, compressed under) shares the same
+        // per-field branches but would need 4 GiB of DEFLATE
+        // work in a debug test.
+        let big: u64 = (1u64 << 32) + 12_345;
+        let sink = HeadTailSink {
+            total: 0,
+            head: Vec::new(),
+            tail: Vec::new(),
+        };
+        let mut w = ZipStreamWriter::new(sink);
+        let stored = w
+            .add_file_reader("big.bin", &mut ZeroReader { remaining: big }, false, None)
+            .unwrap();
+        assert_eq!(stored, big);
+        let stored = w
+            .add_file_reader("after.txt", &mut &b"hello"[..], false, None)
+            .unwrap();
+        assert_eq!(stored, 5);
+        let sink = w.finish().unwrap();
+
+        // Exact expected layout (no mtimes, so no UT extras;
+        // local extra is the 20-byte zeroed ZIP64 field).
+        let local1_len: u64 = 30 + 7 + 20;
+        let desc1_off = local1_len + big;
+        let local2_off = desc1_off + 24;
+        let local2_len: u64 = 30 + 9 + 20;
+        let desc2_off = local2_off + local2_len + 5;
+        let cd_off = desc2_off + 24;
+        let central1_len: u64 = 46 + 7 + (4 + 16);
+        let central2_len: u64 = 46 + 9 + (4 + 8);
+        let cd_size = central1_len + central2_len;
+        let record_off = cd_off + cd_size;
+        let total = record_off + 56 + 20 + 22;
+        assert!(cd_off > 0xFFFF_FFFF, "cd offset must saturate");
+        assert_eq!(sink.total, total);
+        // Bounded retention: head + tail windows only.
+        assert!(sink.head.len() <= 256 && sink.tail.len() <= 8192);
+
+        let tail_base = sink.total - sink.tail.len() as u64;
+        let at = |abs: u64| -> usize {
+            usize::try_from(abs - tail_base).expect("offset inside retained tail")
+        };
+        let tail = &sink.tail;
+        let t16 = |abs: u64| u16::from_le_bytes(tail[at(abs)..at(abs) + 2].try_into().unwrap());
+        let t32 = |abs: u64| u32::from_le_bytes(tail[at(abs)..at(abs) + 4].try_into().unwrap());
+        let t64 = |abs: u64| u64::from_le_bytes(tail[at(abs)..at(abs) + 8].try_into().unwrap());
+        let big_crc = chief1911_crc32_of_zeros(big);
+
+        // Local header 1 (head window): version 45, descriptor
+        // + UTF-8 flags, stored, zero CRC/sizes, zeroed ZIP64
+        // extra licensing the 8-byte descriptor fields.
+        let head = &sink.head;
+        assert_eq!(&head[0..4], b"PK\x03\x04");
+        assert_eq!(u16::from_le_bytes(head[4..6].try_into().unwrap()), 45);
+        assert_eq!(u16::from_le_bytes(head[6..8].try_into().unwrap()), 0x0808);
+        assert_eq!(u16::from_le_bytes(head[8..10].try_into().unwrap()), 0);
+        assert_eq!(&head[14..26], &[0u8; 12]);
+        assert_eq!(&head[30..37], b"big.bin");
+        assert_eq!(u16::from_le_bytes(head[37..39].try_into().unwrap()), 0x0001);
+        assert_eq!(u16::from_le_bytes(head[39..41].try_into().unwrap()), 16);
+        assert_eq!(&head[41..57], &[0u8; 16]);
+
+        // Data descriptor 1: signature, exact CRC, 8-byte
+        // compressed == uncompressed == big.
+        assert_eq!(&tail[at(desc1_off)..at(desc1_off) + 4], b"PK\x07\x08");
+        assert_eq!(t32(desc1_off + 4), big_crc);
+        assert_eq!(t64(desc1_off + 8), big);
+        assert_eq!(t64(desc1_off + 16), big);
+
+        // Local header 2 + descriptor 2 at their exact
+        // over-4-GiB offsets.
+        assert_eq!(&tail[at(local2_off)..at(local2_off) + 4], b"PK\x03\x04");
+        assert_eq!(
+            &tail[at(local2_off) + 30..at(local2_off) + 39],
+            b"after.txt"
+        );
+        assert_eq!(&tail[at(desc2_off)..at(desc2_off) + 4], b"PK\x07\x08");
+        assert_eq!(t32(desc2_off + 4), crc32(b"hello"));
+        assert_eq!(t64(desc2_off + 8), 5);
+        assert_eq!(t64(desc2_off + 16), 5);
+
+        // Central entry 1: classic sizes saturated, offset 0
+        // unsaturated, ZIP64 extra carries uncompressed then
+        // compressed (spec order), each exactly `big`.
+        let c1 = cd_off;
+        assert_eq!(&tail[at(c1)..at(c1) + 4], b"PK\x01\x02");
+        assert_eq!(t16(c1 + 4), 45); // version made by
+        assert_eq!(t16(c1 + 6), 45); // version needed
+        assert_eq!(t16(c1 + 8), 0x0808);
+        assert_eq!(t16(c1 + 10), 0); // stored
+        assert_eq!(t32(c1 + 16), big_crc);
+        assert_eq!(t32(c1 + 20), 0xFFFF_FFFF); // compressed saturated
+        assert_eq!(t32(c1 + 24), 0xFFFF_FFFF); // uncompressed saturated
+        assert_eq!(t16(c1 + 28), 7); // name len
+        assert_eq!(t16(c1 + 30), 20); // extra len
+        assert_eq!(t32(c1 + 42), 0); // local offset fits
+        assert_eq!(&tail[at(c1) + 46..at(c1) + 53], b"big.bin");
+        let x1 = c1 + 46 + 7;
+        assert_eq!(t16(x1), 0x0001);
+        assert_eq!(t16(x1 + 2), 16);
+        assert_eq!(t64(x1 + 4), big); // uncompressed
+        assert_eq!(t64(x1 + 12), big); // compressed
+
+        // Central entry 2: sizes fit, only the local offset
+        // saturates, so the ZIP64 extra is the offset alone.
+        let c2 = cd_off + central1_len;
+        assert_eq!(&tail[at(c2)..at(c2) + 4], b"PK\x01\x02");
+        assert_eq!(t32(c2 + 16), crc32(b"hello"));
+        assert_eq!(t32(c2 + 20), 5);
+        assert_eq!(t32(c2 + 24), 5);
+        assert_eq!(t16(c2 + 28), 9);
+        assert_eq!(t16(c2 + 30), 12);
+        assert_eq!(t32(c2 + 42), 0xFFFF_FFFF); // offset saturated
+        assert_eq!(&tail[at(c2) + 46..at(c2) + 55], b"after.txt");
+        let x2 = c2 + 46 + 9;
+        assert_eq!(t16(x2), 0x0001);
+        assert_eq!(t16(x2 + 2), 8);
+        assert_eq!(t64(x2 + 4), local2_off);
+
+        // ZIP64 EOCD record: exact count / cd size / cd offset.
+        let r = record_off;
+        assert_eq!(&tail[at(r)..at(r) + 4], b"PK\x06\x06");
+        assert_eq!(t64(r + 4), 44); // record size - 12
+        assert_eq!(t16(r + 12), 45);
+        assert_eq!(t16(r + 14), 45);
+        assert_eq!(t32(r + 16), 0); // disk
+        assert_eq!(t32(r + 20), 0); // cd disk
+        assert_eq!(t64(r + 24), 2); // entries this disk
+        assert_eq!(t64(r + 32), 2); // entries total
+        assert_eq!(t64(r + 40), cd_size);
+        assert_eq!(t64(r + 48), cd_off);
+
+        // ZIP64 locator: points exactly at the record.
+        let l = record_off + 56;
+        assert_eq!(&tail[at(l)..at(l) + 4], b"PK\x06\x07");
+        assert_eq!(t32(l + 4), 0); // disk with record
+        assert_eq!(t64(l + 8), record_off);
+        assert_eq!(t32(l + 16), 1); // total disks
+
+        // Classic EOCD: only the cd offset saturates; count
+        // and cd size stay exact, forcing readers onto the
+        // ZIP64 path for the offset alone.
+        let e = l + 20;
+        assert_eq!(e + 22, total);
+        assert_eq!(&tail[at(e)..at(e) + 4], b"PK\x05\x06");
+        assert_eq!(t16(e + 4), 0);
+        assert_eq!(t16(e + 6), 0);
+        assert_eq!(t16(e + 8), 2);
+        assert_eq!(t16(e + 10), 2);
+        assert_eq!(t32(e + 12), cd_size as u32);
+        assert_eq!(t32(e + 16), 0xFFFF_FFFF);
+        assert_eq!(t16(e + 20), 0); // comment len
+    }
+
+    #[test]
+    fn chief1911_sevenzip_stream_creation_roundtrip() {
+        let dir = tempdir("chief1911-7z-stream");
+        let docs = dir.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let readme = b"streamed seven zip ".repeat(500);
+        let readme_path = docs.join("readme.txt");
+        fs::write(&readme_path, &readme).unwrap();
+        let empty_path = dir.join("empty.txt");
+        fs::write(&empty_path, b"").unwrap();
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let data_path = dir.join("data.bin");
+        fs::write(&data_path, &data).unwrap();
+
+        let entries: Vec<(&str, &Path)> = vec![
+            ("docs", &docs),
+            ("docs/readme.txt", &readme_path),
+            ("empty.txt", &empty_path),
+            ("data.bin", &data_path),
+        ];
+        let cursor = write_sevenzip_stream(io::Cursor::new(Vec::new()), &entries).unwrap();
+        let bytes = cursor.into_inner();
+        assert_eq!(detect_format(&bytes), Some(ArchiveFormat::SevenZip));
+        let listed = list_archive(&bytes).unwrap();
+        assert_eq!(listed.len(), 4);
+        let by_name = |name: &str| {
+            listed
+                .iter()
+                .position(|e| e.name == name)
+                .unwrap_or_else(|| panic!("{name} not listed: {listed:?}"))
+        };
+        assert!(listed[by_name("docs")].is_dir);
+        assert_eq!(listed[by_name("docs/readme.txt")].size, readme.len() as u64);
+        assert_eq!(listed[by_name("empty.txt")].size, 0);
+        assert_eq!(listed[by_name("data.bin")].size, data.len() as u64);
+        assert_eq!(
+            read_archive_entry(&bytes, by_name("docs/readme.txt")).unwrap(),
+            readme
+        );
+        assert_eq!(
+            read_archive_entry(&bytes, by_name("empty.txt")).unwrap(),
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            read_archive_entry(&bytes, by_name("data.bin")).unwrap(),
+            data
+        );
+
+        // The file-shaped wrapper produces the same listing.
+        let dest = dir.join("out.7z");
+        write_sevenzip_file(&dest, &entries).unwrap();
+        let file_bytes = fs::read(&dest).unwrap();
+        assert_eq!(list_archive(&file_bytes).unwrap().len(), 4);
+
+        // Refusals name the entry and do not silently archive:
+        // duplicate names, unsafe names, missing sources.
+        let dup: Vec<(&str, &Path)> = vec![("data.bin", &data_path), ("data.bin", &data_path)];
+        let err = write_sevenzip_stream(io::Cursor::new(Vec::new()), &dup).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("duplicate"), "{err}");
+        let unsafe_name: Vec<(&str, &Path)> = vec![("../evil.txt", &data_path)];
+        let err = write_sevenzip_stream(io::Cursor::new(Vec::new()), &unsafe_name).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let missing_path = dir.join("nope.bin");
+        let missing: Vec<(&str, &Path)> = vec![("nope.bin", &missing_path)];
+        let err = write_sevenzip_stream(io::Cursor::new(Vec::new()), &missing).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("nope.bin"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
