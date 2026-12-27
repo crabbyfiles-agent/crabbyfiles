@@ -1039,12 +1039,7 @@ fn crc32(data: &[u8]) -> u32 {
 }
 
 fn adler32(data: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for &byte in data {
-        a = (a + byte as u32) % 65521;
-        b = (b + a) % 65521;
-    }
-    (b << 16) | a
+    foundation::checksum::adler32(data)
 }
 
 #[cfg(test)]
