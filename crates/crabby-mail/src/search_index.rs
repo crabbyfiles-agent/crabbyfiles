@@ -85,18 +85,29 @@ impl IndexField {
 /// `from:alice`, `from:example` and `from:alice@example.com`
 /// (parsed as three ANDed terms) all find the message.
 pub fn tokenize(text: &str) -> Vec<String> {
+    // A token is truncated to its first 64 lowercased chars
+    // (the rest of the run is still consumed as one token).
+    // Counting the running length and simply not pushing past
+    // the cap preserves that exactly -- including a lowercase
+    // expansion straddling the cap -- without rescanning and
+    // reallocating the token for every character past it,
+    // which a hostile mega-token (a 65k-char body with no
+    // separators, an unbounded subject) made per-char work.
+    const MAX_TOKEN_CHARS: usize = 64;
     let mut out = Vec::new();
     let mut cur = String::new();
+    let mut cur_chars = 0usize;
     for ch in text.chars() {
         if ch.is_alphanumeric() {
             for lower in ch.to_lowercase() {
-                cur.push(lower);
-            }
-            if cur.chars().count() > 64 {
-                cur = cur.chars().take(64).collect();
+                if cur_chars < MAX_TOKEN_CHARS {
+                    cur.push(lower);
+                    cur_chars += 1;
+                }
             }
         } else if !cur.is_empty() {
             out.push(std::mem::take(&mut cur));
+            cur_chars = 0;
         }
     }
     if !cur.is_empty() {
@@ -298,21 +309,26 @@ impl SearchIndex {
                 (term, docs.len())
             })
             .collect();
-        hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-        hits.into_iter()
-            .take(limit.min(50))
-            .map(|(term, _)| term.clone())
-            .collect()
+        // Select the capped top set before sorting instead of
+        // fully sorting every prefix match; the comparator is
+        // a total order (terms are unique), so the selected
+        // set and its order are exactly the sorted prefix.
+        let cap = limit.min(50);
+        let by_rank =
+            |a: &(&String, usize), b: &(&String, usize)| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0));
+        if hits.len() > cap {
+            hits.select_nth_unstable_by(cap - 1, by_rank);
+            hits.truncate(cap);
+        }
+        hits.sort_by(by_rank);
+        hits.into_iter().map(|(term, _)| term.clone()).collect()
     }
 
-    fn postings_for(&self, term: &str, field: Option<IndexField>) -> Vec<&Posting> {
-        match self.postings.get(term) {
-            None => Vec::new(),
-            Some(list) => list
-                .iter()
-                .filter(|p| field.is_none() || field == Some(p.field))
-                .collect(),
-        }
+    /// The posting list for `term` (empty when absent);
+    /// callers filter by field inline instead of collecting a
+    /// fresh `Vec` of references per lookup.
+    fn postings_for(&self, term: &str) -> &[Posting] {
+        self.postings.get(term).map_or(&[], Vec::as_slice)
     }
 
     /// Run a parsed query. Groups are ORed, clauses inside a
@@ -368,14 +384,24 @@ impl SearchIndex {
                 }
             })
             .collect();
-        hits.sort_by(|a, b| {
+        // Select the limited top set before sorting instead
+        // of fully sorting every hit (a filter-only or
+        // negated query can match the whole 200k index for a
+        // 1,000-hit cap). The comparator is a total order
+        // (message ids are unique), so the selected set and
+        // its order are exactly the sorted prefix.
+        let by_rank = |a: &SearchHit, b: &SearchHit| {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| b.date_unix.cmp(&a.date_unix))
                 .then_with(|| a.message_id.cmp(&b.message_id))
-        });
-        hits.truncate(limit);
+        };
+        if hits.len() > limit {
+            hits.select_nth_unstable_by(limit - 1, by_rank);
+            hits.truncate(limit);
+        }
+        hits.sort_by(by_rank);
         hits
     }
 
@@ -401,7 +427,11 @@ impl SearchIndex {
         let mut out: HashMap<MessageId, (f64, HashSet<IndexField>)> = HashMap::new();
         match &clause.kind {
             ClauseKind::Term { field, term } => {
-                for posting in self.postings_for(term, *field) {
+                for posting in self
+                    .postings_for(term)
+                    .iter()
+                    .filter(|p| field.is_none() || *field == Some(p.field))
+                {
                     let tf = posting.positions.len() as f64;
                     let score = posting.field.weight() * (1.0 + tf.ln());
                     let entry = out
@@ -415,32 +445,57 @@ impl SearchIndex {
                 if terms.is_empty() {
                     return out;
                 }
-                // Candidates contain the first term; adjacency of
-                // the rest (consecutive positions, same field)
-                // earns the phrase bonus. A doc with all terms
-                // scattered still matches, at plain term score.
-                let mut per_doc: HashMap<MessageId, Vec<(IndexField, Vec<u32>)>> = HashMap::new();
-                for term in terms {
-                    for posting in self.postings_for(term, *field) {
+                // Gather each candidate doc's postings for the
+                // phrase terms once, borrowed (term index,
+                // field, positions). Adjacency of the terms
+                // (consecutive positions, same field) earns the
+                // phrase bonus; a doc with all terms scattered
+                // still matches, at plain term score; a doc
+                // missing a term does not match.
+                //
+                // The previous form re-derived both answers
+                // per candidate doc by rescanning every phrase
+                // term's whole posting list for every field
+                // (`phrase_is_adjacent` / `doc_has_all_terms`):
+                // a common phrase over D matching docs cost
+                // O(D^2 x terms x fields) posting visits plus
+                // a positions clone and hash sets per doc, so
+                // `"quarterly report"` over a large mailbox
+                // hung the search box. Everything needed is
+                // already in the gathered postings; judging a
+                // doc from them is bounded by its own entries
+                // (at most terms x fields, positions capped at
+                // MAX_POSITIONS_PER_POSTING).
+                let mut per_doc: HashMap<&str, Vec<(usize, IndexField, &[u32])>> = HashMap::new();
+                for (term_idx, term) in terms.iter().enumerate() {
+                    for posting in self
+                        .postings_for(term)
+                        .iter()
+                        .filter(|p| field.is_none() || *field == Some(p.field))
+                    {
                         per_doc
-                            .entry(posting.message_id.clone())
+                            .entry(posting.message_id.as_str())
                             .or_default()
-                            .push((posting.field, posting.positions.clone()));
+                            .push((term_idx, posting.field, &posting.positions));
                     }
                 }
                 for (id, postings) in per_doc {
                     let mut score = 0.0;
                     let mut fields = HashSet::new();
-                    for (f, positions) in &postings {
+                    for (_, f, positions) in &postings {
                         score += f.weight() * (1.0 + (positions.len() as f64).ln());
                         fields.insert(*f);
                     }
-                    if self.phrase_is_adjacent(&id, terms, *field) {
-                        score *= 2.0;
-                    } else if !self.doc_has_all_terms(&id, terms, *field) {
-                        continue;
+                    match phrase_verdict(&postings, terms.len()) {
+                        // Adjacent (or a one-term phrase, which
+                        // the old code also doubled): bonus.
+                        Some(true) => score *= 2.0,
+                        // All terms present but scattered.
+                        Some(false) => {}
+                        // A term is missing: no match.
+                        None => continue,
                     }
-                    out.insert(id, (score, fields));
+                    out.insert(id.to_string(), (score, fields));
                 }
             }
             ClauseKind::Filter(filter) => {
@@ -453,54 +508,85 @@ impl SearchIndex {
         }
         out
     }
+}
 
-    fn doc_has_all_terms(&self, id: &str, terms: &[String], field: Option<IndexField>) -> bool {
-        terms.iter().all(|term| {
-            self.postings_for(term, field)
-                .iter()
-                .any(|p| p.message_id == id)
-        })
-    }
-
-    fn phrase_is_adjacent(&self, id: &str, terms: &[String], field: Option<IndexField>) -> bool {
-        if terms.len() < 2 {
-            return self.doc_has_all_terms(id, terms, field);
+/// Judge one doc's gathered phrase postings: `None` when a
+/// phrase term is absent from the doc (in the clause's field,
+/// already filtered by the caller), `Some(true)` when the
+/// terms occur adjacently in order within one field (a
+/// one-term phrase counts as adjacent, preserving the old
+/// scoring), `Some(false)` when all terms are present but
+/// scattered. Duplicate phrase terms are judged by index, so
+/// `"alpha alpha"` needs two consecutive `alpha` positions
+/// for the bonus but only one `alpha` posting to match at
+/// all -- exactly the old `doc_has_all_terms` semantics.
+/// Positions within a posting are ascending (pushed in token
+/// order in `add_message`, capped), so membership is a
+/// binary search.
+fn phrase_verdict(postings: &[(usize, IndexField, &[u32])], term_count: usize) -> Option<bool> {
+    // Small phrases (the real search-box case) judge by
+    // linear scans over the doc's own few entries; a hostile
+    // many-term phrase (the query cap still allows ~1,000
+    // one-char terms) goes through hash indexes so judging
+    // stays linear in the doc's entries instead of
+    // terms x entries.
+    if term_count > 8 {
+        let mut by_term_field: HashMap<(usize, IndexField), Vec<&[u32]>> = HashMap::new();
+        let mut present: HashSet<usize> = HashSet::new();
+        for (term_idx, field, positions) in postings {
+            present.insert(*term_idx);
+            by_term_field
+                .entry((*term_idx, *field))
+                .or_default()
+                .push(positions);
         }
-        // For each field, collect position sets per term.
-        let fields: Vec<IndexField> = match field {
-            Some(f) => vec![f],
-            None => vec![
-                IndexField::Subject,
-                IndexField::From,
-                IndexField::To,
-                IndexField::Label,
-                IndexField::Attachment,
-                IndexField::Body,
-            ],
-        };
-        for f in fields {
-            let sets: Vec<HashSet<u32>> = terms
-                .iter()
-                .map(|term| {
-                    self.postings_for(term, Some(f))
-                        .into_iter()
-                        .filter(|p| p.message_id == id)
-                        .flat_map(|p| p.positions.iter().copied())
-                        .collect()
+        if present.len() < term_count {
+            return None;
+        }
+        if term_count < 2 {
+            return Some(true);
+        }
+        let adjacent = postings
+            .iter()
+            .filter(|(term_idx, _, _)| *term_idx == 0)
+            .any(|(_, field, starts)| {
+                starts.iter().any(|start| {
+                    (1..term_count).all(|i| {
+                        by_term_field.get(&(i, *field)).is_some_and(|lists| {
+                            lists.iter().any(|positions| {
+                                start
+                                    .checked_add(i as u32)
+                                    .is_some_and(|want| positions.binary_search(&want).is_ok())
+                            })
+                        })
+                    })
                 })
-                .collect();
-            if sets.iter().any(|s| s.is_empty()) {
-                continue;
-            }
-            if sets[0]
-                .iter()
-                .any(|start| (1..terms.len()).all(|i| sets[i].contains(&(start + i as u32))))
-            {
-                return true;
-            }
-        }
-        false
+            });
+        return Some(adjacent);
     }
+    if !(0..term_count).all(|i| postings.iter().any(|(term_idx, _, _)| *term_idx == i)) {
+        return None;
+    }
+    if term_count < 2 {
+        return Some(true);
+    }
+    let adjacent = postings
+        .iter()
+        .filter(|(term_idx, _, _)| *term_idx == 0)
+        .any(|(_, field, starts)| {
+            starts.iter().any(|start| {
+                (1..term_count).all(|i| {
+                    postings.iter().any(|(term_idx, f, positions)| {
+                        *term_idx == i
+                            && f == field
+                            && start
+                                .checked_add(i as u32)
+                                .is_some_and(|want| positions.binary_search(&want).is_ok())
+                    })
+                })
+            })
+        });
+    Some(adjacent)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1053,5 +1139,147 @@ mod tests {
         assert_eq!(previews[1].matched_count, 0);
         assert!(!previews[2].problems.is_empty());
         assert_eq!(previews[2].matched_count, 0);
+    }
+    #[test]
+    fn tokenize_truncates_mega_token_without_splitting_it() {
+        // First 64 lowercased chars kept, the rest of the run
+        // consumed as the same token, next token intact.
+        let long = format!("{} tail", "Ab".repeat(5_000));
+        let tokens = tokenize(&long);
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens[0], "ab".repeat(32));
+        assert_eq!(tokens[1], "tail");
+        // A lowercase expansion straddling the cap keeps only
+        // the chars that fit ('\u{130}' lowercases to two).
+        let straddle = format!("{}\u{130}bbb", "a".repeat(63));
+        assert_eq!(tokenize(&straddle), vec![format!("{}i", "a".repeat(63))]);
+        // Exactly at the cap is untouched.
+        assert_eq!(tokenize(&"x".repeat(64)), vec!["x".repeat(64)]);
+    }
+
+    #[test]
+    fn phrase_semantics_scattered_cross_field_and_repeated_terms() {
+        let adjacent = msg("adj", "a@x.example", "alpha beta", "gamma", 100);
+        let scattered = msg("scat", "a@x.example", "alpha gamma beta", "gamma", 200);
+        // Terms split across fields: present, never adjacent.
+        let cross = msg("cross", "a@x.example", "alpha", "beta gamma", 300);
+        let missing = msg("miss", "a@x.example", "Hi", "alpha gamma", 400);
+        let index = SearchIndex::build(&[adjacent, scattered, cross, missing]);
+        let hits = index.search_text("\"alpha beta\"", 10).unwrap();
+        let ids: Vec<&str> = hits.iter().map(|h| h.message_id.as_str()).collect();
+        assert_eq!(ids.len(), 3, "missing-term doc excluded: {ids:?}");
+        assert_eq!(ids[0], "adj", "adjacent phrase earns the bonus");
+        assert!(ids.contains(&"scat") && ids.contains(&"cross"));
+        let score = |id: &str| hits.iter().find(|h| h.message_id == id).unwrap().score;
+        // Same subject tf for adj/scat: adjacency exactly doubles.
+        assert!((score("adj") - 2.0 * score("scat")).abs() < 1e-9);
+        // Field-restricted phrase judges only that field: the
+        // cross-field doc has no subject beta, so it drops out.
+        let hits = index.search_text("subject:\"alpha beta\"", 10).unwrap();
+        let ids: Vec<&str> = hits.iter().map(|h| h.message_id.as_str()).collect();
+        assert_eq!(ids, vec!["adj", "scat"], "cross-field doc excluded");
+        // Repeated term: bonus needs consecutive repeats, but a
+        // single occurrence still matches (has-all-terms).
+        let twice = msg("twice", "a@x.example", "Hi", "alpha alpha", 100);
+        let once = msg("once", "a@x.example", "Hi", "alpha beta alpha", 200);
+        let single = msg("single", "a@x.example", "Hi", "alpha", 300);
+        let index = SearchIndex::build(&[twice, once, single]);
+        let hits = index.search_text("\"alpha alpha\"", 10).unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].message_id, "twice");
+        // Many-term phrase (hash-index path) still judges order.
+        let ordered = msg(
+            "ord",
+            "a@x.example",
+            "Hi",
+            "t0 t1 t2 t3 t4 t5 t6 t7 t8 t9",
+            100,
+        );
+        let shuffled = msg(
+            "shuf",
+            "a@x.example",
+            "Hi",
+            "t9 t8 t7 t6 t5 t4 t3 t2 t1 t0",
+            200,
+        );
+        let index = SearchIndex::build(&[ordered, shuffled]);
+        let hits = index
+            .search_text("\"t0 t1 t2 t3 t4 t5 t6 t7 t8 t9\"", 10)
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].message_id, "ord");
+        assert!(hits[0].score > hits[1].score);
+    }
+
+    #[test]
+    fn phrase_and_top_limit_at_scale() {
+        // 20,000 docs carrying the same phrase: the old
+        // per-doc posting-list rescan was quadratic in this
+        // count. Every tenth doc has the terms scattered
+        // instead, so adjacency must still separate them, and
+        // the limited result must be the exact top set.
+        let mut messages = Vec::new();
+        for i in 0..20_000i64 {
+            let body = if i % 10 == 0 {
+                "quarterly figures and a report"
+            } else {
+                "the quarterly report is ready"
+            };
+            messages.push(msg(
+                &format!("m{i:05}"),
+                "alice@example.com",
+                "Update",
+                body,
+                1_700_000_000 + i,
+            ));
+        }
+        let index = SearchIndex::build(&messages);
+        let hits = index.search_text("\"quarterly report\"", 1_000).unwrap();
+        assert_eq!(hits.len(), 1_000);
+        // Adjacent docs outscore scattered ones, newest first
+        // among equals: m19999 down, skipping scattered
+        // multiples of ten.
+        let expected: Vec<String> = (0..20_000i64)
+            .rev()
+            .filter(|i| i % 10 != 0)
+            .take(1_000)
+            .map(|i| format!("m{i:05}"))
+            .collect();
+        let ids: Vec<String> = hits.iter().map(|h| h.message_id.clone()).collect();
+        assert_eq!(ids, expected);
+        // A plain term over the same corpus: exact top-limit
+        // selection under score ties broken by date then id.
+        let hits = index.search_text("quarterly", 5).unwrap();
+        let ids: Vec<&str> = hits.iter().map(|h| h.message_id.as_str()).collect();
+        assert_eq!(ids, vec!["m19999", "m19998", "m19997", "m19996", "m19995"]);
+    }
+
+    #[test]
+    fn suggest_selects_exact_top_cap() {
+        // 200 prefix-matching terms with cycling doc counts;
+        // the cap-50 selection must match a full sort,
+        // including alphabetical tie-breaking.
+        let mut messages = Vec::new();
+        for i in 0..200usize {
+            // Term preNNN appears in (i % 7) + 1 docs.
+            for copy in 0..(i % 7) + 1 {
+                messages.push(msg(
+                    &format!("s{i}-{copy}"),
+                    "a@x.example",
+                    &format!("pre{i:03}"),
+                    "body",
+                    100,
+                ));
+            }
+        }
+        let index = SearchIndex::build(&messages);
+        let got = index.suggest("pre", 50);
+        let mut expected: Vec<(usize, String)> = (0..200usize)
+            .map(|i| ((i % 7) + 1, format!("pre{i:03}")))
+            .collect();
+        expected.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let expected: Vec<String> = expected.into_iter().take(50).map(|(_, t)| t).collect();
+        assert_eq!(got, expected);
+        assert_eq!(index.suggest("pre", 3), expected[..3].to_vec());
     }
 }

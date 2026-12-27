@@ -572,6 +572,19 @@ pub fn fold_line(line: &str, out: &mut String) {
     }
 }
 
+/// UTF-8 sequence length implied by a leading byte.
+pub fn utf8_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first >> 5 == 0b110 {
+        2
+    } else if first >> 4 == 0b1110 {
+        3
+    } else {
+        4
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -579,7 +592,7 @@ mod tests {
         canonical_u64_len20_option, canonical_u64_option, canonical_usize_option, escape_field,
         escape_pipe_comma_field, escape_pipe_field, fold_line, hex_encode, is_format_char,
         one_of_field, parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
-        parse_trimmed_canonical_u64_field, parse_u64_field, unescape_field, unhex,
+        parse_trimmed_canonical_u64_field, parse_u64_field, unescape_field, unhex, utf8_len,
         valid_record_text, valid_record_text_short, valid_store_text, valid_store_text_short,
         yes_no_field,
     };
@@ -973,5 +986,19 @@ mod tests {
     fn unknown_escape_is_refused() {
         assert!(unescape_field("bad \\q").is_err());
         assert!(unescape_field("trailing \\").is_err());
+    }
+
+    #[test]
+    fn utf8_len_leading_byte_classes() {
+        assert_eq!(utf8_len(0x00), 1);
+        assert_eq!(utf8_len(0x7f), 1);
+        assert_eq!(utf8_len(0xc2), 2);
+        assert_eq!(utf8_len(0xdf), 2);
+        assert_eq!(utf8_len(0xe0), 3);
+        assert_eq!(utf8_len(0xef), 3);
+        assert_eq!(utf8_len(0xf0), 4);
+        assert_eq!(utf8_len(0xff), 4);
+        // Continuation/invalid leads fall through to 4, as in the copies.
+        assert_eq!(utf8_len(0x80), 4);
     }
 }

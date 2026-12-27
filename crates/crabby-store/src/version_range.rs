@@ -1048,6 +1048,21 @@ pub fn signed_range_blockers(
     installed: &[(String, Version)],
 ) -> Vec<String> {
     let mut blockers = Vec::new();
+    // First-match installed index, built only when a
+    // required relation exists: each required relation
+    // otherwise rescanned the whole caller-sized installed
+    // set. Per-relation error precedence (unreadable /
+    // empty range before the installed lookup) and
+    // first-match semantics are unchanged.
+    let installed_order = if entry
+        .range_relations
+        .iter()
+        .any(|rel| rel.kind == RelationKind::Required)
+    {
+        crate::folded_installed_order(installed)
+    } else {
+        Vec::new()
+    };
     for rel in &entry.range_relations {
         if rel.kind != RelationKind::Required {
             continue;
@@ -1068,14 +1083,14 @@ pub fn signed_range_blockers(
             ));
             continue;
         }
-        match installed.iter().find(|(id, _)| id.eq_ignore_ascii_case(&rel.dependency)) {
+        match crate::installed_first_match(installed, &installed_order, &rel.dependency) {
             None => blockers.push(format!(
                 "{} requires {} {}, which is not installed; install it first (or resolve the set together)",
                 entry.app_id,
                 rel.dependency,
                 range.canonical()
             )),
-            Some((_, have)) if !range.matches(have) => blockers.push(format!(
+            Some(have) if !range.matches(have) => blockers.push(format!(
                 "{} requires {} {}, but v{have} is installed; update it first",
                 entry.app_id,
                 rel.dependency,

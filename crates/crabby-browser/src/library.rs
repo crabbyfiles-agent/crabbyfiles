@@ -21,34 +21,50 @@ pub fn clean_display_text(text: &str, max_chars: usize) -> String {
     // ZWJ/ZWNJ are kept (emoji sequences, Persian/Arabic
     // orthography); the invisible format characters around
     // them are spoofing surface and go.
-    let cleaned: String = text
-        .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{ad}'
-                        | '\u{61c}'
-                        | '\u{180e}'
-                        | '\u{200b}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{2064}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{feff}'
-                )
-        })
-        .collect();
-    // Trim before capping so leading padding cannot eat the
-    // whole budget and erase real text.
-    cleaned
-        .trim()
-        .chars()
-        .take(max_chars)
-        .collect::<String>()
-        .trim_end()
-        .to_string()
+    // One pass, one allocation. This runs per row on bulk
+    // paths (profile restore, bookmark/history import), so
+    // the old collect-then-trim-then-collect-then-copy
+    // spelling paid three allocations and three scans per
+    // title. Semantics are the old ones exactly: drop the
+    // filtered characters, trim, cap at `max_chars` chars,
+    // trim the end again. Trimming before capping keeps
+    // leading padding from eating the whole budget.
+    // Trailing whitespace within the cap is truncated back
+    // off at the end, which is what trim_end after the
+    // cap did.
+    let mut out = String::new();
+    let mut end = 0usize; // byte len of `out` past its last non-ws char
+    let mut kept = 0usize; // chars taken so far, whitespace included
+    for c in text.chars().filter(|c| {
+        !c.is_control()
+            && !matches!(
+                c,
+                '\u{ad}'
+                    | '\u{61c}'
+                    | '\u{180e}'
+                    | '\u{200b}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}'
+            )
+    }) {
+        if kept >= max_chars {
+            break;
+        }
+        if c.is_whitespace() && out.is_empty() {
+            continue;
+        }
+        out.push(c);
+        kept += 1;
+        if !c.is_whitespace() {
+            end = out.len();
+        }
+    }
+    out.truncate(end);
+    out
 }
 
 /// A URL safe to store in history/bookmarks/downloads: http,
@@ -88,6 +104,38 @@ pub(crate) fn query_tokens(query: &str) -> Vec<String> {
         .collect()
 }
 
+/// ASCII case-insensitive substring search for an
+/// already-lowercased ASCII `token` in an ASCII `field`,
+/// without allocating. A field with no uppercase (stored
+/// URLs, most filenames) defers to `str::contains`, whose
+/// Two-Way search is linear even on crafted repeats; the
+/// window scan is only used for short tokens, where its
+/// constant factor is bounded by the token length, and a
+/// long token against a mixed-case field pays one
+/// lowercase copy instead of a quadratic window scan.
+fn contains_ascii_ci(field: &str, token: &str) -> bool {
+    debug_assert!(field.is_ascii() && token.is_ascii());
+    if token.is_empty() {
+        return true;
+    }
+    if token.len() > field.len() || token.bytes().any(|b| b.is_ascii_uppercase()) {
+        // A lowercased field never contains an uppercase
+        // ASCII byte, so such a token cannot match.
+        return false;
+    }
+    if !field.bytes().any(|b| b.is_ascii_uppercase()) {
+        return field.contains(token);
+    }
+    if token.len() <= 32 {
+        field
+            .as_bytes()
+            .windows(token.len())
+            .any(|w| w.eq_ignore_ascii_case(token.as_bytes()))
+    } else {
+        field.to_ascii_lowercase().contains(token)
+    }
+}
+
 pub(crate) fn matches_tokens<'a>(
     fields: impl IntoIterator<Item = &'a str>,
     tokens: &[String],
@@ -95,10 +143,75 @@ pub(crate) fn matches_tokens<'a>(
     if tokens.is_empty() {
         return true;
     }
-    let hay: Vec<String> = fields.into_iter().map(|f| f.to_lowercase()).collect();
-    tokens
-        .iter()
-        .all(|t| hay.iter().any(|f| f.contains(t.as_str())))
+    // Token-AND across fields, exactly as before (every
+    // token must appear in some field's Unicode-lowercased
+    // text), but fields are visited once, a token already
+    // matched is never searched for again, and the scan
+    // stops as soon as every token has matched -- the old
+    // spelling lowercased and allocated every field of
+    // every row up front (title + URL per history/bookmark
+    // row, every snapshot paragraph per reading-list row)
+    // even when the first field settled the query.
+    // `query_tokens` caps at 16 tokens; the mask covers
+    // that with room to spare and wider inputs fall back
+    // to a matched-flag vector.
+    if tokens.len() > 32 {
+        let mut matched = vec![false; tokens.len()];
+        let mut remaining = tokens.len();
+        for field in fields {
+            if field.is_ascii() {
+                for (i, token) in tokens.iter().enumerate() {
+                    if !matched[i] && token.is_ascii() && contains_ascii_ci(field, token) {
+                        matched[i] = true;
+                        remaining -= 1;
+                    }
+                }
+            } else {
+                let lowered = field.to_lowercase();
+                for (i, token) in tokens.iter().enumerate() {
+                    if !matched[i] && lowered.contains(token.as_str()) {
+                        matched[i] = true;
+                        remaining -= 1;
+                    }
+                }
+            }
+            if remaining == 0 {
+                return true;
+            }
+        }
+        return false;
+    }
+    let full: u32 = if tokens.len() == 32 {
+        u32::MAX
+    } else {
+        (1u32 << tokens.len()) - 1
+    };
+    let mut matched: u32 = 0;
+    for field in fields {
+        if field.is_ascii() {
+            // A lowercased ASCII field is ASCII, so a
+            // non-ASCII token cannot match it.
+            for (i, token) in tokens.iter().enumerate() {
+                if matched & (1u32 << i) == 0 && token.is_ascii() && contains_ascii_ci(field, token)
+                {
+                    matched |= 1u32 << i;
+                }
+            }
+        } else {
+            // Exact Unicode lowering, final-sigma and all,
+            // once per non-ASCII field actually reached.
+            let lowered = field.to_lowercase();
+            for (i, token) in tokens.iter().enumerate() {
+                if matched & (1u32 << i) == 0 && lowered.contains(token.as_str()) {
+                    matched |= 1u32 << i;
+                }
+            }
+        }
+        if matched == full {
+            return true;
+        }
+    }
+    false
 }
 
 /// Host of a stored URL for grouping/forgetting, bracket-aware
@@ -757,12 +870,17 @@ impl Bookmarks {
     }
 
     pub fn folders(&self) -> Vec<String> {
+        // Dedupe on borrowed folder names and clone only
+        // the unique survivors: the old spelling cloned
+        // every bookmark's folder (10,000 at the cap) into
+        // the set, duplicates included.
         self.items
             .iter()
-            .map(|b| b.folder.clone())
+            .map(|b| b.folder.as_str())
             .filter(|f| !f.is_empty())
             .collect::<BTreeSet<_>>()
             .into_iter()
+            .map(str::to_string)
             .collect()
     }
 
@@ -819,13 +937,17 @@ impl Bookmarks {
              CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Bookmarks</TITLE>\n\
              <H1>Bookmarks</H1>\n<DL><p>\n",
         );
+        // Written straight into `out`: a `format!` temp plus
+        // two escaped-field Strings per bookmark was three
+        // allocations a row at the 10,000 cap.
         let line = |out: &mut String, b: &Bookmark, indent: &str| {
-            out.push_str(&format!(
-                "{indent}<DT><A HREF=\"{}\" ADD_DATE=\"{}\">{}</A>\n",
-                html_escape(&b.url),
-                b.added,
-                html_escape(&b.title),
-            ));
+            use std::fmt::Write as _;
+            out.push_str(indent);
+            out.push_str("<DT><A HREF=\"");
+            html_escape_into(out, &b.url);
+            let _ = write!(out, "\" ADD_DATE=\"{}\">", b.added);
+            html_escape_into(out, &b.title);
+            out.push_str("</A>\n");
         };
         for b in self.items.iter().filter(|b| b.folder.is_empty()) {
             line(&mut out, b, "    ");
@@ -845,10 +967,9 @@ impl Bookmarks {
             }
         }
         for folder in folders {
-            out.push_str(&format!(
-                "    <DT><H3>{}</H3>\n    <DL><p>\n",
-                html_escape(folder)
-            ));
+            out.push_str("    <DT><H3>");
+            html_escape_into(&mut out, folder);
+            out.push_str("</H3>\n    <DL><p>\n");
             for b in &by_folder[folder] {
                 line(&mut out, b, "        ");
             }
@@ -1124,12 +1245,29 @@ pub(crate) fn parse_netscape_links(html: &str) -> Vec<ImportedLink> {
     links
 }
 
+/// Append `s` HTML-escaped to `out` in one pass. The
+/// chained-`replace` spelling scanned and allocated five
+/// times per field, which bulk export paid per bookmark.
+pub(crate) fn html_escape_into(out: &mut String, s: &str) {
+    let mut rest = s;
+    while let Some(at) = rest.find(['&', '<', '>', '"', '\'']) {
+        out.push_str(&rest[..at]);
+        out.push_str(match &rest[at..at + 1] {
+            "&" => "&amp;",
+            "<" => "&lt;",
+            ">" => "&gt;",
+            "\"" => "&quot;",
+            _ => "&#39;",
+        });
+        rest = &rest[at + 1..];
+    }
+    out.push_str(rest);
+}
+
 pub fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+    let mut out = String::with_capacity(s.len());
+    html_escape_into(&mut out, s);
+    out
 }
 
 /// Single-pass entity decoding: named entities plus decimal
@@ -1946,6 +2084,16 @@ impl Downloads {
             .iter()
             .filter(|d| d.state == DownloadState::Active)
             .count()
+    }
+
+    /// Whether any download is active, stopping at the
+    /// first one. The toolbar badge asks this every frame
+    /// and only ever needed `active_count() > 0`, which
+    /// scanned all 1,000 rows at the cap per frame; rows
+    /// are newest-first, so an active download is normally
+    /// found in the first few.
+    pub fn has_active(&self) -> bool {
+        self.items.iter().any(|d| d.state == DownloadState::Active)
     }
 
     fn get_mut(&mut self, id: u64) -> Option<&mut Download> {
@@ -3042,5 +3190,185 @@ mod tests {
         let id = restored.start("https://example.com/after.bin", None, 9_999);
         assert_eq!(id, before_next);
         assert_eq!(restored.get(id).unwrap().filename, "after.bin");
+    }
+
+    #[test]
+    fn chief1211_bulk_scan_helpers_match_naive_spellings() {
+        // matches_tokens: the allocation-free ASCII path,
+        // the exact Unicode fallback, the long-token path,
+        // and the >32-token fallback must all agree with
+        // lowercasing every field and substring-checking.
+        let naive = |fields: &[&str], tokens: &[String]| {
+            let hay: Vec<String> = fields.iter().map(|f| f.to_lowercase()).collect();
+            tokens
+                .iter()
+                .all(|t| hay.iter().any(|f| f.contains(t.as_str())))
+        };
+        let long_token = "a".repeat(40);
+        let cases: Vec<(Vec<&str>, Vec<String>)> = vec![
+            (
+                vec!["Rust Async", "https://rust-lang.org/"],
+                vec!["rust".into(), "async".into()],
+            ),
+            (vec!["Rust Async"], vec!["RUST".into()]),
+            (
+                vec!["plain lowercase"],
+                vec!["lower".into(), "missing".into()],
+            ),
+            (vec!["ΣΣ final sigma ς"], vec!["σς".into()]),
+            (
+                vec!["Straße İSTANBUL"],
+                vec!["straße".into(), "i\u{307}stanbul".into()],
+            ),
+            (vec!["\u{212a}elvin"], vec!["kelvin".into()]),
+            (vec!["ascii only"], vec!["ß".into()]),
+            (vec![""], vec!["".into()]),
+            (vec!["short"], vec!["muchlongertoken".into()]),
+            (
+                vec!["MixedCaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA tail"],
+                vec![long_token.clone()],
+            ),
+            (
+                vec!["MixedCaseAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA tail"],
+                vec![long_token],
+            ),
+            (
+                vec!["one two three"],
+                (0..40).map(|i| format!("tok{i}")).collect(),
+            ),
+            (vec!["tok0 tok1 tok2"], vec!["tok0".into(), "tok2".into()]),
+        ];
+        for (fields, tokens) in &cases {
+            assert_eq!(
+                matches_tokens(fields.iter().copied(), tokens),
+                naive(fields, tokens),
+                "fields={fields:?} tokens={tokens:?}"
+            );
+        }
+        // Every token matched by an early field: later
+        // fields are never needed (reading-list snapshot
+        // paragraphs rely on this to stay unscanned).
+        assert!(matches_tokens(
+            ["rust async", "unrelated"].into_iter(),
+            &query_tokens("rust async")
+        ));
+
+        // clean_display_text: one-pass spelling against
+        // the old collect/trim/cap/trim_end pipeline.
+        let naive_clean = |text: &str, max: usize| {
+            let cleaned: String = text
+                .chars()
+                .filter(|c| {
+                    !c.is_control()
+                        && !matches!(
+                            c,
+                            '\u{ad}'
+                                | '\u{61c}'
+                                | '\u{180e}'
+                                | '\u{200b}'
+                                | '\u{200e}'
+                                | '\u{200f}'
+                                | '\u{202a}'..='\u{202e}'
+                                | '\u{2060}'..='\u{2064}'
+                                | '\u{2066}'..='\u{2069}'
+                                | '\u{feff}'
+                        )
+                })
+                .collect();
+            cleaned
+                .trim()
+                .chars()
+                .take(max)
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        };
+        for text in [
+            "  hello   world  ",
+            "\u{a0}\u{2003}pad\u{a0}ded\u{2003}",
+            "a\u{202e}b\u{200b}c",
+            "   ",
+            "",
+            "word",
+            "ab cd ef",
+            "\t\n x \r\n y \t",
+            "é\u{301} combining marks here",
+        ] {
+            for max in [0, 1, 2, 3, 5, 512] {
+                assert_eq!(
+                    clean_display_text(text, max),
+                    naive_clean(text, max),
+                    "text={text:?} max={max}"
+                );
+            }
+        }
+
+        // html_escape: single pass, same output, and the
+        // into-buffer spelling appends without clearing.
+        assert_eq!(
+            html_escape("<a href=\"x\">&'</a>"),
+            "&lt;a href=&quot;x&quot;&gt;&amp;&#39;&lt;/a&gt;"
+        );
+        assert_eq!(html_escape("plain"), "plain");
+        let mut buf = String::from("pre:");
+        html_escape_into(&mut buf, "<&>");
+        assert_eq!(buf, "pre:&lt;&amp;&gt;");
+
+        // folders(): unique, sorted, empties dropped.
+        let mut b = Bookmarks::new();
+        for i in 0..50 {
+            b.add(
+                &format!("t{i}"),
+                &format!("https://example.com/{i}"),
+                ["zeta", "alpha", "zeta", ""][i % 4],
+                i as u64,
+            );
+        }
+        assert_eq!(b.folders(), vec!["alpha".to_string(), "zeta".to_string()]);
+        let exported = b.export_html();
+        assert!(exported.contains("<H3>zeta</H3>"));
+        assert_eq!(exported.matches("<DT><A ").count(), 50);
+    }
+
+    #[test]
+    fn chief1211_has_active_and_large_library_search() {
+        // has_active agrees with active_count > 0 across
+        // transitions, including when the only active row
+        // is the oldest (last scanned) of a full list.
+        let mut d = Downloads::new();
+        assert!(!d.has_active());
+        for i in 0..MAX_DOWNLOADS {
+            d.start(&format!("https://example.com/f{i}.bin"), Some(10), i as u64);
+        }
+        assert!(d.has_active());
+        assert_eq!(d.active_count(), MAX_DOWNLOADS);
+        for id in 1..=MAX_DOWNLOADS as u64 {
+            assert!(d.pause(id));
+        }
+        assert!(!d.has_active());
+        assert_eq!(d.active_count(), 0);
+        assert!(d.resume(1));
+        assert!(d.has_active());
+        assert_eq!(d.active_count(), 1);
+        assert!(d.cancel(1));
+        assert!(!d.has_active());
+
+        // Large-N token search over a full history: exact
+        // hit counts for match-all, match-one, match-none.
+        let mut h = History::new();
+        h.restore(
+            (0..5_000)
+                .map(|i| HistoryEntry {
+                    url: format!("https://example.com/page{i}"),
+                    title: format!("Page {i} Rust"),
+                    last_visited: 1_700_000_000 + i as u64,
+                    visit_count: 1,
+                })
+                .collect(),
+        );
+        assert_eq!(h.len(), 5_000);
+        assert_eq!(h.search("rust example").len(), 5_000);
+        assert_eq!(h.search("page4999").len(), 1);
+        assert_eq!(h.search("rust missingtoken").len(), 0);
     }
 }

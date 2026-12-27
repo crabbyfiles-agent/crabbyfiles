@@ -973,15 +973,7 @@ impl<'a> JsonParser<'a> {
 }
 
 fn utf8_len(lead: u8) -> usize {
-    if lead < 0x80 {
-        1
-    } else if lead >> 5 == 0b110 {
-        2
-    } else if lead >> 4 == 0b1110 {
-        3
-    } else {
-        4
-    }
+    foundation::text::utf8_len(lead)
 }
 
 fn prompt_has_word(lower: &str, words: &[&str]) -> bool {
