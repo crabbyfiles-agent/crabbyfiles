@@ -1248,9 +1248,10 @@ fn enml_to_markdown(
             "note {title:?}: ENML over {MAX_ENML_BYTES} bytes, truncated"
         ));
     }
-    let content = &content[..content.len().min(MAX_ENML_BYTES)];
-    // Truncation may split a UTF-8 char; back off to a boundary.
-    let mut end = content.len();
+    // Truncation may split a UTF-8 char; back off to a boundary
+    // *before* slicing — slicing at the raw byte cap first
+    // panics when a multibyte char straddles it.
+    let mut end = content.len().min(MAX_ENML_BYTES);
     while end > 0 && !content.is_char_boundary(end) {
         end -= 1;
     }
@@ -2563,6 +2564,36 @@ mod tests {
         assert!(warnings[0].contains("b.png"), "{warnings:?}");
         // No dangling en-media reference for the skipped resource.
         assert!(!enex.contains(&md5_hex(b"BBBB")), "{enex}");
+    }
+
+    #[test]
+    fn enml_truncation_never_splits_a_multibyte_char() {
+        // Place a 2-byte char so it straddles the byte cap:
+        // it starts at MAX_ENML_BYTES - 1, so slicing at the
+        // cap itself would land inside it and panic.
+        let prefix = "<en-note><div>";
+        let filler = MAX_ENML_BYTES - 1 - prefix.len();
+        let mut content = String::with_capacity(MAX_ENML_BYTES + 32);
+        content.push_str(prefix);
+        content.extend(std::iter::repeat_n('a', filler));
+        content.push('é');
+        content.push_str("</div></en-note>");
+        assert!(content.len() > MAX_ENML_BYTES);
+        assert!(!content.is_char_boundary(MAX_ENML_BYTES));
+
+        let mut warnings = Vec::new();
+        let body = enml_to_markdown(&content, &[], &mut warnings, "big");
+        // Truncation is named; the now-unclosed markup also
+        // degrades to plain text with its own named warning.
+        assert!(
+            warnings.iter().any(|w| w.contains("truncated")),
+            "{warnings:?}"
+        );
+        // The straddling char is dropped whole, never half-kept,
+        // and the kept text survives up to the cap.
+        assert!(!body.contains('é'));
+        assert!(body.len() <= MAX_ENML_BYTES, "{}", body.len());
+        assert!(body.starts_with("aaaa"), "{}", &body[..16.min(body.len())]);
     }
 
     #[test]
