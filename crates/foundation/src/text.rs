@@ -395,6 +395,53 @@ pub fn valid_record_text_short(t: &str, w: &str, m: usize) -> Result<(), String>
     Ok(())
 }
 
+/// Store recorded-text guard variant the store record models
+/// share: refuse empty/padded, over-long, control/format/
+/// separator, credential-shaped, and URL-credential text,
+/// with its plain-lowercase marker scan preserved verbatim.
+pub fn valid_store_text(text: &str, what: &str, max: usize) -> Result<(), String> {
+    if text.trim().is_empty() || text.trim() != text {
+        return Err(format!("{what} is empty or padded"));
+    }
+    if text.chars().count() > max {
+        return Err(format!("{what} over {max} chars; refusing"));
+    }
+    if text
+        .chars()
+        .any(|c| c.is_control() || is_format_char(c) || c == '|' || c == ';')
+    {
+        return Err(format!("{what} holds control or separator characters"));
+    }
+    let lower = text.to_ascii_lowercase();
+    for marker in [
+        "password=",
+        "password:",
+        "token=",
+        "secret=",
+        "api_key=",
+        "apikey=",
+        "private key",
+        "bearer ",
+    ] {
+        if lower.contains(marker) {
+            return Err(format!(
+                "{what} carries credential-shaped material; refusing to store secrets"
+            ));
+        }
+    }
+    // URL userinfo (scheme://user:pass@host) is credential-shaped.
+    if let Some(pos) = lower.find("://") {
+        let rest = &lower[pos + 3..];
+        let authority = rest.split('/').next().unwrap_or("");
+        if authority.contains('@') {
+            return Err(format!(
+                "{what} carries URL credentials; refusing to store secrets"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// RFC 5545 folding at 75 octets, UTF-8 boundary safe.
 pub fn fold_line(line: &str, out: &mut String) {
     let mut rest = line;
@@ -429,7 +476,8 @@ mod tests {
         bounded_field, escape_field, escape_pipe_comma_field, escape_pipe_field, fold_line,
         hex_encode, is_format_char, one_of_field, parse_bool, parse_canonical_u64_field,
         parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
-        unescape_field, unhex, valid_record_text, valid_record_text_short, yes_no_field,
+        unescape_field, unhex, valid_record_text, valid_record_text_short, valid_store_text,
+        yes_no_field,
     };
 
     #[test]
@@ -684,6 +732,41 @@ mod tests {
             valid_record_text_short("//user%40host/path", "label", 64),
             Err("label carries URL credentials; refusing".to_string())
         );
+    }
+
+    #[test]
+    fn valid_store_text_separator_guard() {
+        assert_eq!(valid_store_text("plain label", "label", 32), Ok(()));
+        assert_eq!(
+            valid_store_text(" padded", "label", 32),
+            Err("label is empty or padded".to_string())
+        );
+        assert_eq!(
+            valid_store_text("toolong", "label", 3),
+            Err("label over 3 chars; refusing".to_string())
+        );
+        for bad in ["a|b", "a;b", "a\tb", "a\u{200b}b", "a\u{fffe}b"] {
+            assert_eq!(
+                valid_store_text(bad, "label", 32),
+                Err("label holds control or separator characters".to_string()),
+                "{bad:?}"
+            );
+        }
+        for bad in ["password=x", "Bearer abc", "a private key"] {
+            assert_eq!(
+                valid_store_text(bad, "label", 64),
+                Err(
+                    "label carries credential-shaped material; refusing to store secrets"
+                        .to_string()
+                ),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            valid_store_text("https://user@host/path", "label", 64),
+            Err("label carries URL credentials; refusing to store secrets".to_string())
+        );
+        assert_eq!(valid_store_text("https://host/path", "label", 64), Ok(()));
     }
 
     #[test]
