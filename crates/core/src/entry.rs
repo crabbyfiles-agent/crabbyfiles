@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 /// Coarse file classification used for icons, grouping, and type sorting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -669,10 +669,7 @@ pub fn format_date_utc(unix: i64) -> String {
 }
 
 pub fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    foundation::time::now_unix()
 }
 
 #[cfg(test)]
