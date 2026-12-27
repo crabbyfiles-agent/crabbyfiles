@@ -1189,7 +1189,8 @@ impl Provider for ClipboardProvider {
         // building a probe item per entry allocated an id,
         // title clone, subtitle, and keyword list for every
         // non-matching entry on every keystroke.
-        let query_tokens = crate::model::tokenize_query(query);
+        // Folded once per query, not once per entry per field.
+        let query_tokens = crate::model::prepare_tokens(&crate::model::tokenize_query(query));
         // A non-ASCII body token needs the entry prefix
         // folded; fold once per entry into one buffer
         // reused across entries (exactly `to_lowercase()`,
@@ -1250,12 +1251,16 @@ impl Provider for ClipboardProvider {
             // Subtitle and keywords are the probe item's,
             // as statics: the kind set is closed, so no
             // per-entry format/lowercase allocation.
-            let title_match = crate::model::score_fields(
-                &query_tokens,
-                Category::Clipboard,
+            let probe_keywords = ["copy", "paste", clipboard_kind_keyword(entry.kind)];
+            let mut fields = crate::model::PreparedFields::new(
                 &entry.title,
                 clipboard_probe_subtitle(entry.kind, entry.pinned),
-                &["copy", "paste", clipboard_kind_keyword(entry.kind)],
+                &probe_keywords,
+            );
+            let title_match = crate::model::score_fields_prepared(
+                &query_tokens,
+                Category::Clipboard,
+                &mut fields,
             )
             .is_some();
             if body_match || title_match {
