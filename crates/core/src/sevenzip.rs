@@ -12,7 +12,12 @@
 //! time carry it in the FilesInfo MTime property (FILETIME);
 //! entries without one leave the property's defined-bit clear
 //! rather than fabricating an epoch. No encryption, no anti
-//! items.
+//! items. [`SevenZipStreamWriter`] is the streaming counterpart
+//! for inputs too large to buffer: entries are copied from
+//! readers in bounded chunks into a Copy-coded solid folder
+//! (stored only — core's LZMA encoder takes a whole slice, so
+//! it cannot code a stream incrementally), with only per-entry
+//! metadata retained until the trailing header is written.
 //!
 //! Supported:
 //! - Signature header and next-header CRC-32 verification
@@ -57,13 +62,13 @@
 //! file holding the target text, never as a symlink.
 
 use std::collections::HashSet;
-#[cfg(any(unix, test))]
 use std::fs;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::archive::{
-    crc32, create_contained_dir, inflate_capped, prepare_dest, safe_join, write_contained_file,
-    ArchiveError, ExtractionBudget, ExtractionReport, MtimeRestorer, Result,
+    crc32, crc32_update, create_contained_dir, inflate_capped, prepare_dest, safe_join,
+    write_contained_file, ArchiveError, ExtractionBudget, ExtractionReport, MtimeRestorer, Result,
 };
 use crate::lzma::{decode_lzma, decode_lzma2, encode_lzma, LzmaProps};
 
@@ -1768,6 +1773,571 @@ impl SevenZipWriter {
     }
 }
 
+// ---------- streaming writer ----------
+
+/// Per-entry metadata retained by [`SevenZipStreamWriter`] until
+/// the trailing header is written. Entry *data* is never
+/// retained; this is name/size/CRC/mtime only, like
+/// [`crate::archive::ZipStreamWriter`]'s central-directory state.
+struct StreamEntryMeta {
+    name: String,
+    is_dir: bool,
+    /// Unpacked size; 0 for directories and empty files.
+    size: u64,
+    /// `Some` only for non-empty files (the ones with a stream);
+    /// directories and empty files are empty-stream entries.
+    crc: Option<u32>,
+    mtime: Option<i64>,
+}
+
+/// Read, retrying on `Interrupted` (a signal is not an error).
+fn read_retry(reader: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+/// Normalize an entry name the way [`SevenZipWriter`] does
+/// (backslashes to `/`, a directory's trailing `/` stripped),
+/// then refuse by name anything extraction would refuse: empty
+/// or absolute names, drive prefixes, empty/`.`/`..`
+/// components, and — via [`safe_join`], the extraction rules —
+/// reserved device names, `:` (alternate data streams),
+/// `<>\"|?*`/control characters, and trailing dot/space
+/// components. A file name ending in `/` is refused too: the
+/// reader would list it as a directory. Names over the
+/// reader's 65536 UTF-16-unit cap are refused up front rather
+/// than written unreadable.
+fn normalize_stream_name(name: &str, dir: bool) -> io::Result<String> {
+    let refuse = |why: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("7z entry name {name:?} refused: {why}"),
+        )
+    };
+    let normalized = name.replace('\\', "/");
+    let trimmed = if dir {
+        normalized.trim_end_matches('/')
+    } else {
+        normalized.as_str()
+    };
+    if trimmed.is_empty() {
+        return Err(refuse("empty name"));
+    }
+    if !dir && trimmed.ends_with('/') {
+        return Err(refuse("file name ends with '/'"));
+    }
+    if trimmed.starts_with('/') {
+        return Err(refuse("absolute path"));
+    }
+    for component in trimmed.split('/') {
+        if component.is_empty() {
+            return Err(refuse("empty path component"));
+        }
+        if component == "." || component == ".." {
+            return Err(refuse("dot path component"));
+        }
+    }
+    if safe_join(Path::new("."), trimmed).is_err() {
+        return Err(refuse("unsafe path component"));
+    }
+    if trimmed.encode_utf16().count() > 1 << 16 {
+        return Err(refuse("name exceeds 65536 UTF-16 units"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Streaming 7z writer: entries are copied from readers to the
+/// sink in bounded (64 KiB) chunks as they are added, so
+/// neither a whole file nor the whole archive is held in
+/// memory — only per-entry metadata (name/size/CRC/mtime) is
+/// retained for the trailing header, which is itself built in
+/// memory at [`finish`](Self::finish) at a size proportional
+/// to the entry count and names, never to the data.
+///
+/// The sink must be seekable, as with 7-Zip, libarchive, and
+/// py7zr: the 32-byte signature header precedes the packed
+/// data but carries the packed size and the trailing header's
+/// size/CRC, which exist only once every entry has streamed.
+/// The first entry writes a zeroed placeholder at the sink's
+/// current position; `finish` appends the header, seeks back
+/// to patch the signature header, and leaves the cursor at
+/// the end of the archive. Bytes already in the sink after
+/// that point are not truncated (the caller owns the sink —
+/// write to a temp file and rename on success).
+///
+/// Layout mirrors [`SevenZipWriter`] with the Copy coder: one
+/// solid folder holding every non-empty file in entry order
+/// (substream sizes/CRCs when it holds more than one), plain
+/// header, UTF-16LE names, MTime and Windows attributes as
+/// there. Stored only: core's LZMA/Deflate encoders take a
+/// whole slice, so they cannot code a stream incrementally
+/// without buffering the folder, which is what this writer
+/// exists to avoid. For the same entries the output is
+/// byte-identical to `SevenZipWriter::finish(false)`.
+///
+/// Each file declares its size up front (from metadata, in
+/// the usual case). A reader that ends early or has more data
+/// after the declared size — the file changed while archiving
+/// — is refused by name rather than silently archiving a
+/// different byte count than declared.
+///
+/// Failure rules, mirroring `ZipStreamWriter`: a refused name,
+/// duplicate name, entry-count/size overflow, or a
+/// stat/open failure in
+/// [`add_file_from_path`](Self::add_file_from_path) writes
+/// nothing for that entry and does not poison the writer.
+/// Any I/O error or size mismatch once an entry has started
+/// streaming poisons it — partial packed data is already on
+/// the sink — so further adds and `finish` refuse with
+/// `InvalidData` and the output must be discarded.
+pub struct SevenZipStreamWriter<W: Write + Seek> {
+    inner: W,
+    /// Sink position of the signature header, recorded when
+    /// the placeholder is written on the first entry (or at
+    /// `finish` for an empty archive).
+    base: Option<u64>,
+    entries: Vec<StreamEntryMeta>,
+    names: HashSet<String>,
+    /// Packed bytes written so far (Copy folder, so also the
+    /// unpacked folder size).
+    packed_len: u64,
+    /// Running CRC-32 state over the packed bytes, in
+    /// [`crc32_update`] form (seeded `0xFFFF_FFFF`, XORed at
+    /// the end). For Copy this is both the pack CRC and the
+    /// folder unpack CRC.
+    packed_crc: u32,
+    failed: bool,
+}
+
+impl<W: Write + Seek> SevenZipStreamWriter<W> {
+    pub fn new(inner: W) -> Self {
+        Self {
+            inner,
+            base: None,
+            entries: Vec::new(),
+            names: HashSet::new(),
+            packed_len: 0,
+            packed_crc: 0xFFFF_FFFF,
+            failed: false,
+        }
+    }
+
+    pub fn get_ref(&self) -> &W {
+        &self.inner
+    }
+
+    /// The inner writer, without writing the header or patching
+    /// the signature header (the result is a truncated archive;
+    /// `finish` is the normal way out).
+    pub fn into_inner(self) -> W {
+        self.inner
+    }
+
+    fn check_usable(&self) -> io::Result<()> {
+        if self.failed {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "7z stream writer already failed; archive is incomplete",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Refuse a duplicate name or an entry count past the
+    /// reader's cap, before anything is written for the entry.
+    fn check_new_entry(&self, name: &str) -> io::Result<()> {
+        if self.names.contains(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("7z entry name {name:?} refused: duplicate entry name"),
+            ));
+        }
+        if self.entries.len() as u64 >= MAX_FILES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("7z entry name {name:?} refused: entry count exceeds {MAX_FILES}"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Write the 32-byte signature-header placeholder at the
+    /// sink's current position, once. An I/O error here
+    /// poisons the writer: the placeholder may be partial.
+    fn ensure_started(&mut self) -> io::Result<()> {
+        if self.base.is_some() {
+            return Ok(());
+        }
+        let result = (|| {
+            let base = self.inner.stream_position()?;
+            self.inner.write_all(&[0u8; 32])?;
+            Ok::<u64, io::Error>(base)
+        })();
+        match result {
+            Ok(base) => {
+                self.base = Some(base);
+                Ok(())
+            }
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+
+    pub fn add_dir(&mut self, name: &str) -> io::Result<()> {
+        self.add_dir_with_mtime(name, None)
+    }
+
+    /// Directory entry carrying its source modification time
+    /// (Unix seconds), as in
+    /// [`SevenZipWriter::add_dir_with_mtime`].
+    pub fn add_dir_with_mtime(&mut self, name: &str, modified_unix: Option<i64>) -> io::Result<()> {
+        self.check_usable()?;
+        let name = normalize_stream_name(name, true)?;
+        self.check_new_entry(&name)?;
+        self.ensure_started()?;
+        self.names.insert(name.clone());
+        self.entries.push(StreamEntryMeta {
+            name,
+            is_dir: true,
+            size: 0,
+            crc: None,
+            mtime: modified_unix,
+        });
+        Ok(())
+    }
+
+    /// Stream one file entry: exactly `declared_size` bytes are
+    /// copied from `reader` in 64 KiB chunks, CRC'd
+    /// incrementally, and counted. A reader that ends early or
+    /// yields more after `declared_size` bytes is an
+    /// `InvalidData` size-mismatch refusal naming the entry;
+    /// either mismatch, or any reader/sink I/O error, poisons
+    /// the writer (see the type docs). Returns the byte count
+    /// archived (always `declared_size` on success). A declared
+    /// size that would overflow the packed total is refused
+    /// before the reader is touched and does not poison.
+    pub fn add_file_reader(
+        &mut self,
+        name: &str,
+        declared_size: u64,
+        reader: &mut dyn Read,
+        modified_unix: Option<i64>,
+    ) -> io::Result<u64> {
+        self.check_usable()?;
+        let name = normalize_stream_name(name, false)?;
+        self.check_new_entry(&name)?;
+        if self.packed_len.checked_add(declared_size).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "7z entry {name:?} refused: declared size {declared_size} \
+                     overflows the archive packed size {}",
+                    self.packed_len
+                ),
+            ));
+        }
+        let crc = match self.stream_entry(&name, declared_size, reader) {
+            Ok(crc) => crc,
+            Err(e) => {
+                self.failed = true;
+                return Err(e);
+            }
+        };
+        self.names.insert(name.clone());
+        self.entries.push(StreamEntryMeta {
+            name,
+            is_dir: false,
+            size: declared_size,
+            crc,
+            mtime: modified_unix,
+        });
+        Ok(declared_size)
+    }
+
+    /// The streaming half of [`Self::add_file_reader`]; any
+    /// error leaves partial packed data on the sink, so the
+    /// caller poisons the writer.
+    fn stream_entry(
+        &mut self,
+        name: &str,
+        declared_size: u64,
+        reader: &mut dyn Read,
+    ) -> io::Result<Option<u32>> {
+        self.ensure_started()?;
+        let mut remaining = declared_size;
+        let mut entry_crc = 0xFFFF_FFFFu32;
+        let mut buf = [0u8; 64 * 1024];
+        while remaining > 0 {
+            let want = remaining.min(buf.len() as u64) as usize;
+            let n = read_retry(reader, &mut buf[..want])?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "7z entry {name:?} size mismatch: declared \
+                         {declared_size} bytes, reader ended after {}",
+                        declared_size - remaining
+                    ),
+                ));
+            }
+            self.inner.write_all(&buf[..n])?;
+            entry_crc = crc32_update(entry_crc, &buf[..n]);
+            self.packed_crc = crc32_update(self.packed_crc, &buf[..n]);
+            // Bounded by the caller's overflow pre-check:
+            // packed_len + remaining never exceeds the checked
+            // total.
+            self.packed_len += n as u64;
+            remaining -= n as u64;
+        }
+        // One probe byte: more data than declared means the
+        // source grew (or the declared size was wrong), and
+        // archiving only the declared prefix would silently
+        // truncate it. The probe byte is consumed; the writer
+        // is poisoned either way on mismatch.
+        let mut probe = [0u8; 1];
+        if read_retry(reader, &mut probe)? > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "7z entry {name:?} size mismatch: reader has more \
+                     data after the declared {declared_size} bytes"
+                ),
+            ));
+        }
+        Ok((declared_size > 0).then_some(entry_crc ^ 0xFFFF_FFFF))
+    }
+
+    /// [`Self::add_file_reader`] for an in-memory slice.
+    pub fn add_file(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        modified_unix: Option<i64>,
+    ) -> io::Result<()> {
+        let mut slice = data;
+        self.add_file_reader(name, data.len() as u64, &mut slice, modified_unix)?;
+        Ok(())
+    }
+
+    /// Stream a regular file from disk: the declared size and
+    /// modification time come from its metadata, so a file
+    /// that grows or shrinks between sizing and reading is
+    /// caught by the size-mismatch refusal. Symlinks are
+    /// followed (the target's content is archived under
+    /// `name`); anything that is not a regular file is
+    /// refused by name. Stat/open failures write nothing and
+    /// do not poison the writer.
+    pub fn add_file_from_path(&mut self, name: &str, path: &Path) -> io::Result<u64> {
+        self.check_usable()?;
+        let name = normalize_stream_name(name, false)?;
+        self.check_new_entry(&name)?;
+        let meta = fs::metadata(path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("7z entry {name:?}: cannot stat {}: {e}", path.display()),
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "7z entry {name:?} refused: {} is not a regular file",
+                    path.display()
+                ),
+            ));
+        }
+        let mtime = meta.modified().ok().and_then(system_time_unix);
+        let mut file = fs::File::open(path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("7z entry {name:?}: cannot open {}: {e}", path.display()),
+            )
+        })?;
+        self.add_file_reader(&name, meta.len(), &mut file, mtime)
+    }
+
+    /// Append the trailing header, patch the signature header
+    /// with the packed size and the header's size/CRC, flush,
+    /// and return the inner writer positioned at the end of
+    /// the archive. On a poisoned writer this refuses without
+    /// writing; on an I/O error the archive is incomplete and
+    /// must be discarded.
+    pub fn finish(mut self) -> io::Result<W> {
+        self.check_usable()?;
+        self.ensure_started()?;
+        let base = self.base.expect("ensure_started set base");
+        let header = self.build_header();
+        let end = base
+            .checked_add(32)
+            .and_then(|v| v.checked_add(self.packed_len))
+            .and_then(|v| v.checked_add(header.len() as u64))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "7z archive size overflows the sink position",
+                )
+            })?;
+        self.inner.write_all(&header)?;
+        // Signature header: signature, version 0.4, CRC of the
+        // 20-byte start header, then next-header offset (the
+        // packed size), size, and CRC.
+        let mut start = [0u8; 20];
+        start[0..8].copy_from_slice(&self.packed_len.to_le_bytes());
+        start[8..16].copy_from_slice(&(header.len() as u64).to_le_bytes());
+        start[16..20].copy_from_slice(&crc32(&header).to_le_bytes());
+        let mut signature = [0u8; 32];
+        signature[..6].copy_from_slice(&SIGNATURE);
+        signature[6..8].copy_from_slice(&[0, 4]);
+        signature[8..12].copy_from_slice(&crc32(&start).to_le_bytes());
+        signature[12..32].copy_from_slice(&start);
+        self.inner.seek(SeekFrom::Start(base))?;
+        self.inner.write_all(&signature)?;
+        self.inner.seek(SeekFrom::Start(end))?;
+        self.inner.flush()?;
+        Ok(self.inner)
+    }
+
+    /// The trailing plain header, mirroring
+    /// [`SevenZipWriter`]'s layout for the Copy coder from the
+    /// retained metadata alone.
+    fn build_header(&self) -> Vec<u8> {
+        let stream_files: Vec<&StreamEntryMeta> =
+            self.entries.iter().filter(|e| e.crc.is_some()).collect();
+        let packed_crc = self.packed_crc ^ 0xFFFF_FFFF;
+        let mut header = vec![K_HEADER];
+        if !stream_files.is_empty() {
+            header.push(K_MAIN_STREAMS_INFO);
+            // PackInfo: one packed stream at offset 0, with its CRC.
+            header.push(K_PACK_INFO);
+            push_vint(&mut header, 0);
+            push_vint(&mut header, 1);
+            header.push(K_SIZE);
+            push_vint(&mut header, self.packed_len);
+            header.push(K_CRC);
+            header.push(1); // all digests defined
+            header.extend_from_slice(&packed_crc.to_le_bytes());
+            header.push(K_END);
+            // UnpackInfo: one folder, one Copy coder, folder CRC
+            // (Copy, so the unpack CRC is the packed CRC).
+            header.push(K_UNPACK_INFO);
+            header.push(K_FOLDER);
+            push_vint(&mut header, 1);
+            header.push(0); // folder data inline, not external
+            push_vint(&mut header, 1); // coders in folder
+            header.push(1); // coder id length, no properties
+            header.push(0x00); // Copy
+            header.push(K_CODERS_UNPACK_SIZE);
+            push_vint(&mut header, self.packed_len);
+            header.push(K_CRC);
+            header.push(1);
+            header.extend_from_slice(&packed_crc.to_le_bytes());
+            header.push(K_END);
+            // SubStreamsInfo only when the folder holds more than
+            // one file, as in the buffered writer.
+            if stream_files.len() > 1 {
+                header.push(K_SUB_STREAMS_INFO);
+                header.push(K_NUM_UNPACK_STREAM);
+                push_vint(&mut header, stream_files.len() as u64);
+                header.push(K_SIZE);
+                for entry in &stream_files[..stream_files.len() - 1] {
+                    push_vint(&mut header, entry.size);
+                }
+                header.push(K_CRC);
+                header.push(1);
+                for entry in &stream_files {
+                    header.extend_from_slice(&entry.crc.expect("stream file").to_le_bytes());
+                }
+                header.push(K_END);
+            }
+            header.push(K_END); // main streams info
+        }
+
+        // FilesInfo.
+        header.push(K_FILES_INFO);
+        push_vint(&mut header, self.entries.len() as u64);
+        let empty_stream: Vec<bool> = self.entries.iter().map(|e| e.crc.is_none()).collect();
+        if empty_stream.iter().any(|&b| b) {
+            let mut payload = Vec::new();
+            push_bitset(&mut payload, &empty_stream);
+            push_property(&mut header, K_EMPTY_STREAM, &payload);
+            // Among empty-stream entries: 1 = empty file, 0 = directory.
+            let empty_file: Vec<bool> = self
+                .entries
+                .iter()
+                .filter(|e| e.crc.is_none())
+                .map(|e| !e.is_dir)
+                .collect();
+            let mut payload = Vec::new();
+            push_bitset(&mut payload, &empty_file);
+            push_property(&mut header, K_EMPTY_FILE, &payload);
+        }
+        let mut names = vec![0u8]; // names inline, not external
+        for entry in &self.entries {
+            for unit in entry.name.encode_utf16() {
+                names.extend_from_slice(&unit.to_le_bytes());
+            }
+            names.extend_from_slice(&[0, 0]);
+        }
+        push_property(&mut header, K_NAME, &names);
+        // MTime property, only when at least one entry has a
+        // representable time (as in the buffered writer).
+        let filetimes: Vec<Option<u64>> = self
+            .entries
+            .iter()
+            .map(|e| e.mtime.and_then(unix_to_filetime))
+            .collect();
+        if filetimes.iter().any(|t| t.is_some()) {
+            let mut payload = Vec::new();
+            if filetimes.iter().all(|t| t.is_some()) {
+                payload.push(1); // all defined
+            } else {
+                payload.push(0);
+                push_bitset(
+                    &mut payload,
+                    &filetimes.iter().map(|t| t.is_some()).collect::<Vec<_>>(),
+                );
+            }
+            payload.push(0); // times inline, not external
+            for ticks in filetimes.iter().flatten() {
+                payload.extend_from_slice(&ticks.to_le_bytes());
+            }
+            push_property(&mut header, K_MTIME, &payload);
+        }
+        let mut attribs = vec![1u8, 0]; // all defined, inline
+        for entry in &self.entries {
+            // Unix mode in the high 16 bits + 0x8000 marker, as
+            // the buffered writer (and libarchive) writes.
+            let attrib: u32 = if entry.is_dir {
+                (0o40755 << 16) | 0x8010 // directory
+            } else {
+                (0o100644 << 16) | 0x8020 // archive
+            };
+            attribs.extend_from_slice(&attrib.to_le_bytes());
+        }
+        push_property(&mut header, K_WIN_ATTRIB, &attribs);
+        header.push(K_END); // files info
+        header.push(K_END); // header
+        header
+    }
+}
+
+/// Whole Unix seconds for a filesystem timestamp (sub-second
+/// precision is dropped; the MTime property is written from
+/// whole seconds everywhere in this module).
+fn system_time_unix(time: std::time::SystemTime) -> Option<i64> {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).ok(),
+        Err(e) => i64::try_from(e.duration().as_secs()).ok().map(|s| -s),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2727,6 +3297,342 @@ mod tests {
         let written = extract_7z_with_password(&data, &dest, Some(password)).unwrap();
         assert_eq!(written.len(), 3);
         assert_eq!(fs::read(dest.join("dir/data.bin")).unwrap(), bin);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1841_stream_roundtrip_multi_entry() {
+        // Files, a directory, and an empty file streamed through
+        // the reader API, then listed/read back through the
+        // existing reader; the bytes must also match the
+        // buffered writer's Copy output for the same entries
+        // (the layout third-party readers already accept).
+        let hello = b"hello streamed 7z\n".repeat(40);
+        let bin: Vec<u8> = (0..5000u32).map(|i| (i * 17 + i / 13) as u8).collect();
+        let mut writer = SevenZipStreamWriter::new(io::Cursor::new(Vec::new()));
+        writer
+            .add_dir_with_mtime("docs/", Some(1_700_000_000))
+            .unwrap();
+        let mut hello_reader: &[u8] = &hello;
+        assert_eq!(
+            writer
+                .add_file_reader(
+                    "docs/hello.txt",
+                    hello.len() as u64,
+                    &mut hello_reader,
+                    Some(1_700_000_100),
+                )
+                .unwrap(),
+            hello.len() as u64
+        );
+        writer.add_file("empty.txt", b"", None).unwrap();
+        writer
+            .add_file("docs/data.bin", &bin, Some(1_700_000_200))
+            .unwrap();
+        let streamed = writer.finish().unwrap().into_inner();
+
+        let mut buffered = SevenZipWriter::new();
+        buffered.add_dir_with_mtime("docs", Some(1_700_000_000));
+        buffered.add_file_with_mtime("docs/hello.txt", &hello, Some(1_700_000_100));
+        buffered.add_file_with_mtime("empty.txt", b"", None);
+        buffered.add_file_with_mtime("docs/data.bin", &bin, Some(1_700_000_200));
+        assert_eq!(streamed, buffered.finish(false));
+
+        let entries = list_7z(&streamed).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["docs", "docs/hello.txt", "empty.txt", "docs/data.bin"]
+        );
+        assert!(entries[0].is_dir);
+        assert_eq!(entries[0].mtime_unix, Some(1_700_000_000));
+        assert_eq!(entries[1].size, hello.len() as u64);
+        assert_eq!(entries[1].crc32, Some(crc32(&hello)));
+        assert_eq!(entries[1].method, "Copy");
+        assert!(entries[1].solid);
+        assert_eq!(entries[2].size, 0);
+        assert!(!entries[2].is_dir);
+        assert_eq!(entries[2].mtime_unix, None);
+        assert_eq!(entries[3].crc32, Some(crc32(&bin)));
+        assert_eq!(read_7z_entry(&streamed, &entries[1]).unwrap(), hello);
+        assert_eq!(read_7z_entry(&streamed, &entries[2]).unwrap(), b"");
+        assert_eq!(read_7z_entry(&streamed, &entries[3]).unwrap(), bin);
+
+        // An archive of only empty-stream entries (and an empty
+        // archive) has no packed data; the placeholder is still
+        // patched and the reader accepts both.
+        let mut writer = SevenZipStreamWriter::new(io::Cursor::new(Vec::new()));
+        writer.add_dir("only-dir").unwrap();
+        writer.add_file("only-empty", b"", None).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let entries = list_7z(&bytes).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].is_dir && !entries[1].is_dir);
+        let bytes = SevenZipStreamWriter::new(io::Cursor::new(Vec::new()))
+            .finish()
+            .unwrap()
+            .into_inner();
+        assert!(is_7z(&bytes));
+        assert_eq!(list_7z(&bytes).unwrap().len(), 0);
+    }
+
+    /// Reader that never returns more than `cap` bytes per call,
+    /// forcing the writer's chunk loop to iterate.
+    struct CappedReader<'a> {
+        data: &'a [u8],
+        cap: usize,
+    }
+
+    impl Read for CappedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.cap).min(self.data.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn chief1841_stream_large_entry_in_chunks() {
+        // >1 MiB patterned entry delivered in 997-byte reads,
+        // followed by a small entry so substream offsets after a
+        // large stream are exercised too.
+        let big: Vec<u8> = (0..(1024 * 1024 + 12_345u32))
+            .map(|i| ((i * 31 + i / 7) % 251) as u8)
+            .collect();
+        let tail = b"after the big one".to_vec();
+        let mut writer = SevenZipStreamWriter::new(io::Cursor::new(Vec::new()));
+        let mut reader = CappedReader {
+            data: &big,
+            cap: 997,
+        };
+        assert_eq!(
+            writer
+                .add_file_reader("big.bin", big.len() as u64, &mut reader, None)
+                .unwrap(),
+            big.len() as u64
+        );
+        writer.add_file("tail.txt", &tail, None).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        // Stored: archive is the data plus header overhead only.
+        assert!(bytes.len() > big.len() && bytes.len() < big.len() + 4096);
+        let entries = list_7z(&bytes).unwrap();
+        assert_eq!(entries[0].size, big.len() as u64);
+        assert_eq!(entries[0].crc32, Some(crc32(&big)));
+        assert_eq!(read_7z_entry(&bytes, &entries[0]).unwrap(), big);
+        assert_eq!(read_7z_entry(&bytes, &entries[1]).unwrap(), tail);
+    }
+
+    #[test]
+    fn chief1841_stream_size_mismatch_refused() {
+        // Shorter than declared: refused by name, writer poisoned.
+        let mut writer = SevenZipStreamWriter::new(io::Cursor::new(Vec::new()));
+        let mut short: &[u8] = b"four";
+        let err = writer
+            .add_file_reader("short.txt", 10, &mut short, None)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("short.txt"), "{err}");
+        assert!(err.to_string().contains("declared 10"), "{err}");
+        assert!(writer.add_dir("later").is_err());
+        assert!(writer.finish().is_err());
+
+        // Longer than declared: refused by name, writer poisoned,
+        // even though the declared prefix was written cleanly.
+        let mut writer = SevenZipStreamWriter::new(io::Cursor::new(Vec::new()));
+        let mut long: &[u8] = b"five!";
+        let err = writer
+            .add_file_reader("long.txt", 2, &mut long, None)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("long.txt"), "{err}");
+        assert!(err.to_string().contains("more data"), "{err}");
+        assert!(writer.add_file("later.txt", b"x", None).is_err());
+        assert!(writer.finish().is_err());
+
+        // Declared empty but the reader has a byte: same refusal.
+        let mut writer = SevenZipStreamWriter::new(io::Cursor::new(Vec::new()));
+        let mut one: &[u8] = b"x";
+        let err = writer
+            .add_file_reader("not-empty.txt", 0, &mut one, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("not-empty.txt"), "{err}");
+        assert!(writer.finish().is_err());
+    }
+
+    #[test]
+    fn chief1841_stream_unsafe_and_duplicate_names_refused() {
+        let mut writer = SevenZipStreamWriter::new(io::Cursor::new(Vec::new()));
+        for bad in [
+            "",
+            "/abs.txt",
+            "../evil.txt",
+            "a/../b.txt",
+            "a/./b.txt",
+            "a//b.txt",
+            "C:/win.txt",
+            "C:\\win.txt",
+            "dir/file.txt/",
+            "trailing. /x.txt",
+            "CON.txt",
+            "a:b.txt",
+        ] {
+            let err = writer.add_file(bad, b"x", None).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{bad:?}");
+            assert!(err.to_string().contains("refused"), "{bad:?}: {err}");
+        }
+        assert!(writer.add_dir("..").is_err());
+        // Refusals wrote nothing and did not poison the writer.
+        assert_eq!(writer.get_ref().position(), 0);
+        assert!(writer.get_ref().get_ref().is_empty());
+
+        writer.add_file("a/b.txt", b"one", None).unwrap();
+        // Duplicate after normalization (backslash form, and a
+        // directory colliding with the file's parent name added
+        // as a file) is refused without poisoning.
+        let err = writer.add_file("a\\b.txt", b"two", None).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+        writer.add_dir("a").unwrap();
+        let err = writer.add_file("a", b"x", None).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+        let bytes = writer.finish().unwrap().into_inner();
+        let entries = list_7z(&bytes).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a/b.txt", "a"]);
+        assert_eq!(read_7z_entry(&bytes, &entries[0]).unwrap(), b"one");
+    }
+
+    #[test]
+    fn chief1841_stream_overflow_refused_without_poison() {
+        let mut writer = SevenZipStreamWriter::new(io::Cursor::new(Vec::new()));
+        writer.add_file("first.txt", b"data", None).unwrap();
+        // Declared size that overflows the packed total is
+        // refused before the reader is touched.
+        let mut reader: &[u8] = b"";
+        let err = writer
+            .add_file_reader("huge.bin", u64::MAX, &mut reader, None)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("huge.bin"), "{err}");
+        assert!(err.to_string().contains("overflows"), "{err}");
+        // Not poisoned: the archive still finishes with the
+        // first entry intact.
+        let bytes = writer.finish().unwrap().into_inner();
+        let entries = list_7z(&bytes).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(read_7z_entry(&bytes, &entries[0]).unwrap(), b"data");
+    }
+
+    /// Sink that accepts `budget` bytes total, then fails every
+    /// write; seeks delegate to the inner cursor.
+    struct FailAfter {
+        inner: io::Cursor<Vec<u8>>,
+        budget: usize,
+    }
+
+    impl Write for FailAfter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.budget == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "injected sink failure",
+                ));
+            }
+            let n = buf.len().min(self.budget);
+            self.budget -= n;
+            self.inner.write(&buf[..n])
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl Seek for FailAfter {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    /// Reader that yields its bytes, then fails instead of EOF.
+    struct FailReader<'a> {
+        data: &'a [u8],
+    }
+
+    impl Read for FailReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.data.is_empty() {
+                return Err(io::Error::other("injected reader failure"));
+            }
+            let n = buf.len().min(self.data.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn chief1841_stream_mid_entry_io_error_poisons() {
+        // Sink fails mid-entry (32-byte placeholder + 8 of 100
+        // content bytes fit the budget): the add errors, and
+        // every later use refuses instead of finishing a header
+        // that would not match the bytes on the sink.
+        let sink = FailAfter {
+            inner: io::Cursor::new(Vec::new()),
+            budget: 40,
+        };
+        let mut writer = SevenZipStreamWriter::new(sink);
+        let data = vec![7u8; 100];
+        let err = writer.add_file("big.bin", &data, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        let err = writer.add_dir("later").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("already failed"), "{err}");
+        assert!(writer.finish().is_err());
+
+        // Reader fails mid-entry: same poisoning.
+        let mut writer = SevenZipStreamWriter::new(io::Cursor::new(Vec::new()));
+        let mut reader = FailReader { data: b"partial" };
+        let err = writer
+            .add_file_reader("partial.bin", 100, &mut reader, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("injected reader failure"), "{err}");
+        assert!(writer.add_file("later.txt", b"x", None).is_err());
+        assert!(writer.finish().is_err());
+    }
+
+    #[test]
+    fn chief1841_stream_add_file_from_path() {
+        let dir = tempdir("chief1841-path");
+        let source = dir.join("source.bin");
+        let content: Vec<u8> = (0..70_000u32).map(|i| (i % 253) as u8).collect();
+        fs::write(&source, &content).unwrap();
+
+        let mut writer = SevenZipStreamWriter::new(io::Cursor::new(Vec::new()));
+        // Missing source and a directory source are refused by
+        // entry name without poisoning or writing anything.
+        let err = writer
+            .add_file_from_path("missing.bin", &dir.join("nope.bin"))
+            .unwrap_err();
+        assert!(err.to_string().contains("missing.bin"), "{err}");
+        let err = writer.add_file_from_path("dir.bin", &dir).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        assert!(writer.get_ref().get_ref().is_empty());
+
+        assert_eq!(
+            writer
+                .add_file_from_path("nested/source.bin", &source)
+                .unwrap(),
+            content.len() as u64
+        );
+        let bytes = writer.finish().unwrap().into_inner();
+        let entries = list_7z(&bytes).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "nested/source.bin");
+        assert_eq!(entries[0].size, content.len() as u64);
+        assert_eq!(entries[0].crc32, Some(crc32(&content)));
+        assert!(entries[0].mtime_unix.is_some());
+        assert_eq!(read_7z_entry(&bytes, &entries[0]).unwrap(), content);
         let _ = fs::remove_dir_all(&dir);
     }
 }
