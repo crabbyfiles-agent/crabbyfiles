@@ -889,6 +889,22 @@ fn marker_context_hits(
         "sig",
         "mfa",
         "cert",
+        "api",
+        "user",
+        "auth",
+        "key",
+        "refresh",
+        "private",
+        "cookie",
+        "nonce",
+        "--api",
+        "--user-key",
+        "--auth",
+        "--key",
+        "--refresh",
+        "--private",
+        "--cookie",
+        "--nonce",
         "--pw",
         "--jwt",
         "--sig",
@@ -922,11 +938,13 @@ fn marker_context_hits(
             continue;
         };
         let prefix = &tok[..marker_at];
+        let prefix_lower = prefix.to_ascii_lowercase();
         let assignment_value = (prefix.contains(['=', ':'])
-            || ((prefix.contains('/')
-                || prefix.to_ascii_lowercase().contains("%3a")
-                || prefix.to_ascii_lowercase().contains("%2f"))
-                && crate::unitfiles::glued_secret_key(prefix)))
+            || ((prefix.contains(['/', '\\'])
+                || ["%3a", "%2f", "%5c", "%252f", "%253a", "%255c"]
+                    .iter()
+                    .any(|sep| prefix_lower.contains(sep)))
+                && crate::unitfiles::slash_secret_key(prefix)))
             && prefix.chars().any(|c| c.is_ascii_alphabetic());
         let attached_p = prefix.len() >= 2
             && prefix.len() <= 4
@@ -941,6 +959,7 @@ fn marker_context_hits(
                     .to_ascii_lowercase();
                 CONTEXT_WORDS.contains(&prev.as_str())
                     || crate::unitfiles::glued_secret_key(&prev)
+                    || crate::unitfiles::slash_secret_key(&prev)
                     || prev.ends_with('=')
                     || prev.ends_with(':')
             });
@@ -1093,6 +1112,14 @@ fn probe_reasons(text: &str) -> ProbeReasons {
         "sig",
         "mfa",
         "cert",
+        "api",
+        "user",
+        "auth",
+        "key",
+        "refresh",
+        "private",
+        "cookie",
+        "nonce",
         "totp",
         "eyj",
         "ghp_",
@@ -1241,7 +1268,12 @@ fn repair_once(current: &str, reasons: &ProbeReasons) -> Option<String> {
 /// word is repaired to a marker. Shielded/hint/residue
 /// dirt is repaired token-targeted; anything unrepairable
 /// collapses to the whole-field marker rather than leak.
-fn verify_candidate_planted(candidate: &str, _original: &ProbeReasons, planted: bool) -> String {
+fn verify_candidate_planted(
+    candidate: &str,
+    _original: &ProbeReasons,
+    planted: bool,
+    original_planted_cred: bool,
+) -> String {
     let mut current = candidate.to_string();
     if planted {
         // Planted marker shielding a following token: repair
@@ -1267,6 +1299,7 @@ fn verify_candidate_planted(candidate: &str, _original: &ProbeReasons, planted: 
             // judgement; short keys match by segment below.
             let lower = t.to_ascii_lowercase();
             crate::unitfiles::glued_secret_key(t)
+                || crate::unitfiles::slash_secret_key(t)
                 || t.contains(['=', ':'])
                 || [
                     "bearer",
@@ -1326,6 +1359,7 @@ fn verify_candidate_planted(candidate: &str, _original: &ProbeReasons, planted: 
                                 | "cert"
                                 | "private"
                                 | "user"
+                                | "refresh"
                         )
                     })
         };
@@ -1336,6 +1370,7 @@ fn verify_candidate_planted(candidate: &str, _original: &ProbeReasons, planted: 
         // Whether the next bare token is shielded, and
         // whether repairing it keeps the chain alive.
         let mut trigger: Option<bool> = None;
+        let mut first_marker = true;
         for (idx, tok) in toks.iter().enumerate() {
             if tok.contains(REDACTED_MARKER) {
                 let prev_cred = last_non_marker.is_some_and(cred_prev);
@@ -1345,15 +1380,25 @@ fn verify_candidate_planted(candidate: &str, _original: &ProbeReasons, planted: 
                 // position too; a benign path prefix
                 // (`theme/[redacted] news`) is not.
                 let prefix = tok.split(REDACTED_MARKER).next().unwrap_or("");
-                let slash_cred = (prefix.contains('/')
-                    || prefix.to_ascii_lowercase().contains("%3a")
-                    || prefix.to_ascii_lowercase().contains("%2f"))
-                    && crate::unitfiles::glued_secret_key(prefix);
+                let prefix_lower = prefix.to_ascii_lowercase();
+                let slash_cred = (prefix.contains(['/', '\\'])
+                    || ["%3a", "%2f", "%5c", "%252f", "%253a", "%255c"]
+                        .iter()
+                        .any(|sep| prefix_lower.contains(sep)))
+                    && crate::unitfiles::slash_secret_key(prefix);
                 trigger = if prev_cred || tok.contains(['=', ':']) || slash_cred {
                     Some(prev_cred)
+                } else if first_marker && original_planted_cred {
+                    // Candidate collapsed to a bare marker
+                    // (`sid%3A[redacted] hunter2` -> `[redacted]
+                    // hunter2`), losing the credential prefix:
+                    // provenance from the original still
+                    // repairs the follower.
+                    Some(false)
                 } else {
                     None
                 };
+                first_marker = false;
                 continue;
             }
             if let Some(continuing) = trigger.take() {
@@ -1407,6 +1452,60 @@ fn verify_candidate_planted(candidate: &str, _original: &ProbeReasons, planted: 
     }
 }
 
+/// Was a marker in the original planted in credential
+/// position (exact/glued key on an assignment, slash,
+/// backslash or percent separator, or a credential word
+/// before it)? Provenance for candidates that collapse to
+/// a bare marker and lose the prefix.
+fn planted_marker_cred_context(text: &str) -> bool {
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    toks.iter().enumerate().any(|(idx, tok)| {
+        if !tok.contains(REDACTED_MARKER) {
+            return false;
+        }
+        let prefix = tok.split(REDACTED_MARKER).next().unwrap_or("");
+        let lower = prefix.to_ascii_lowercase();
+        let prefix_cred = (prefix.contains(['=', ':', '/', '\\'])
+            || ["%3a", "%2f", "%5c", "%252f", "%253a", "%255c"]
+                .iter()
+                .any(|sep| lower.contains(sep)))
+            && crate::unitfiles::slash_secret_key(prefix);
+        let prev_cred = idx > 0 && {
+            let prev = toks[idx - 1]
+                .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | ',' | ';'))
+                .to_ascii_lowercase();
+            crate::unitfiles::slash_secret_key(&prev)
+                || prev.ends_with(['=', ':'])
+                || [
+                    "bearer",
+                    "basic",
+                    "digest",
+                    "token",
+                    "password",
+                    "secret",
+                    "authorization",
+                    "cookie",
+                    "session",
+                    "api",
+                    "user",
+                    "auth",
+                    "key",
+                    "refresh",
+                    "private",
+                    "nonce",
+                    "sid",
+                    "csrf",
+                    "code",
+                    "pass",
+                    "backupcode",
+                    "phpsessid",
+                ]
+                .contains(&prev.as_str())
+        };
+        prefix_cred || prev_cred
+    })
+}
+
 /// Redact a field already cleaned and capped to exactly what
 /// will be retained/displayed, guaranteeing the retained
 /// region was actually scanned. Detection is uncapped (no
@@ -1436,6 +1535,7 @@ pub(crate) fn redact_retained(retained: &str) -> String {
         &redaction_candidate(retained),
         &original,
         retained.contains(REDACTED_MARKER),
+        planted_marker_cred_context(retained),
     )
 }
 
@@ -1488,7 +1588,12 @@ pub(crate) fn redact_display_capped(text: &str, cap: usize, exec: bool) -> Strin
     // Provenance from the scan window: was a marker context
     // planted in the original, or produced by redaction?
     let original = probe_reasons(&window);
-    let verified = verify_candidate_planted(&capped, &original, window.contains(REDACTED_MARKER));
+    let verified = verify_candidate_planted(
+        &capped,
+        &original,
+        window.contains(REDACTED_MARKER),
+        planted_marker_cred_context(&window),
+    );
     verified.chars().take(cap).collect()
 }
 
@@ -2956,6 +3061,47 @@ mod remy_1910_bundle_tests {
         assert_eq!(
             redact_display_text("the [redacted] file", 512),
             "the [redacted] file"
+        );
+    }
+
+    #[test]
+    fn remy_1952_shield_backslash_planted_double_pins() {
+        for shape in [
+            "theme=dark,mysid/hunter2",
+            "theme=dark&mysid/hunter2",
+            "theme=dark|mysid/hunter2",
+            "mysid\\hunter2",
+            "api\\hunter2",
+            "https://host\\mysid\\hunter2",
+            "mysid%5Chunter2",
+            "sid%3A[redacted] hunter2",
+            "password%3A[redacted] hunter2",
+            "api%3A[redacted] hunter2",
+            "sid%2F[redacted] hunter2",
+            "sid/[redacted] hunter2",
+            "password/[redacted] hunter2",
+            "token/[redacted] hunter2",
+            "sid\\[redacted] hunter2",
+            "mysid%252Fhunter2",
+            "api%252Fhunter2",
+            "mysid%255Chunter2",
+        ] {
+            let out = redact_display_text(shape, 512);
+            assert!(!out.contains("hunter2"), "{shape:?} -> {out:?}");
+            let out = redact_retained(shape);
+            assert!(!out.contains("hunter2"), "retained {shape:?} -> {out:?}");
+        }
+        assert_eq!(
+            redact_display_text("https://host/theme/dark", 512),
+            "https://host/theme/dark"
+        );
+        assert_eq!(
+            redact_display_text("the [redacted] file", 512),
+            "the [redacted] file"
+        );
+        assert_eq!(
+            redact_display_text("theme/[redacted] news", 512),
+            "theme/[redacted] news"
         );
     }
 }
