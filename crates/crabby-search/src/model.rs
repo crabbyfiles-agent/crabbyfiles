@@ -281,31 +281,55 @@ pub trait Provider: Send {
 /// Unicode normalisation: `cafe` finds `café` (composed or
 /// decomposed) and `strasse` finds `Straße`, while scripts
 /// without case/diacritics pass through lowercased only.
-fn fold_char(c: char, out: &mut Vec<char>) {
+fn fold_char(c: char, out: &mut impl FnMut(char)) {
     match c {
         // Combining diacritical marks: dropped, so decomposed
         // and composed spellings fold identically.
         '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}' | '\u{20d0}'..='\u{20ff}' => {}
-        'ß' | 'ẞ' => out.extend(['s', 's']),
-        // Greek final sigma is the same letter as sigma.
-        'ς' => out.push('σ'),
-        'æ' | 'Æ' => out.extend(['a', 'e']),
-        'œ' | 'Œ' => out.extend(['o', 'e']),
-        'ﬀ' => out.extend(['f', 'f']),
-        'ﬁ' => out.extend(['f', 'i']),
-        'ﬂ' => out.extend(['f', 'l']),
-        'ﬃ' => out.extend(['f', 'f', 'i']),
-        'ﬄ' => out.extend(['f', 'f', 'l']),
-        '‘' | '’' | 'ʼ' => out.push('\''),
-        '“' | '”' => out.push('"'),
-        '–' | '—' | '−' => out.push('-'),
-        '\u{00a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => {
-            out.push(' ')
+        'ß' | 'ẞ' => {
+            out('s');
+            out('s');
         }
+        // Greek final sigma is the same letter as sigma.
+        'ς' => out('σ'),
+        'æ' | 'Æ' => {
+            out('a');
+            out('e');
+        }
+        'œ' | 'Œ' => {
+            out('o');
+            out('e');
+        }
+        'ﬀ' => {
+            out('f');
+            out('f');
+        }
+        'ﬁ' => {
+            out('f');
+            out('i');
+        }
+        'ﬂ' => {
+            out('f');
+            out('l');
+        }
+        'ﬃ' => {
+            out('f');
+            out('f');
+            out('i');
+        }
+        'ﬄ' => {
+            out('f');
+            out('f');
+            out('l');
+        }
+        '‘' | '’' | 'ʼ' => out('\''),
+        '“' | '”' => out('"'),
+        '–' | '—' | '−' => out('-'),
+        '\u{00a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => out(' '),
         // Fullwidth ASCII.
         '\u{ff01}'..='\u{ff5e}' => {
             let ascii = char::from_u32(c as u32 - 0xfee0).unwrap_or(c);
-            out.extend(ascii.to_lowercase());
+            ascii.to_lowercase().for_each(&mut *out);
         }
         _ => {
             for lower in c.to_lowercase() {
@@ -317,7 +341,7 @@ fn fold_char(c: char, out: &mut Vec<char>) {
                 {
                     continue;
                 }
-                out.push(strip_diacritic(lower));
+                out(strip_diacritic(lower));
             }
         }
     }
@@ -444,7 +468,7 @@ impl PreparedQuery {
         }
         let mut folded = Vec::with_capacity(query.len().min(MAX_FUZZY_QUERY_CHARS));
         for c in query.chars() {
-            fold_char(c, &mut folded);
+            fold_char(c, &mut |ch| folded.push(ch));
         }
         if folded.is_empty() {
             // Empty query matches everything weakly; a query
@@ -469,7 +493,12 @@ impl PreparedQuery {
         if self.fixed.is_some() {
             return None;
         }
-        find_subslice_with_table(&field.folded, &self.folded, &self.lps)
+        find_subslice_with_table(
+            field.chars.iter().map(|c| c.folded),
+            field.chars.len(),
+            &self.folded,
+            &self.lps,
+        )
     }
 
     pub(crate) fn score(&self, field: &PreparedField) -> Option<(i32, Vec<usize>)> {
@@ -477,7 +506,7 @@ impl PreparedQuery {
             return fixed.map(|score| (score, Vec::new()));
         }
         let q = &self.folded;
-        let tl = &field.folded;
+        let tl = &field.chars;
         if q.len() > tl.len() {
             return None;
         }
@@ -492,7 +521,7 @@ impl PreparedQuery {
         for qc in q {
             let mut found = None;
             while ti < tl.len() {
-                if tl[ti] == *qc {
+                if tl[ti].folded == *qc {
                     found = Some(ti);
                     ti += 1;
                     break;
@@ -504,13 +533,13 @@ impl PreparedQuery {
             if prev_folded == Some(idx.wrapping_sub(1)) && idx > 0 {
                 score += 35; // consecutive run
             }
-            if is_boundary(&field.orig, field.map[idx]) {
+            if field.chars[idx].boundary() {
                 score += 30;
             }
             if idx == 0 {
                 score += 30;
             }
-            matched.push(field.map[idx]);
+            matched.push(field.chars[idx].orig_index());
             prev_folded = Some(idx);
         }
         // Penalize spread: tight matches beat scattered ones.
@@ -532,8 +561,10 @@ impl PreparedQuery {
     /// one KMP scan, not a containment scan plus a rescore.
     fn contiguous_score(&self, field: &PreparedField, start: usize) -> (i32, Vec<usize>) {
         let q = &self.folded;
-        let tl = &field.folded;
-        let mut matched: Vec<usize> = (start..start + q.len()).map(|i| field.map[i]).collect();
+        let tl = &field.chars;
+        let mut matched: Vec<usize> = (start..start + q.len())
+            .map(|i| field.chars[i].orig_index())
+            .collect();
         matched.dedup();
         let mut score = 600i32;
         if start == 0 {
@@ -541,7 +572,7 @@ impl PreparedQuery {
             if q.len() == tl.len() {
                 score += 400;
             }
-        } else if is_boundary(&field.orig, field.map[start]) {
+        } else if field.chars[start].boundary() {
             score += 200;
         }
         // Length penalty is capped: an exact/prefix hit in a
@@ -552,39 +583,69 @@ impl PreparedQuery {
     }
 }
 
-/// One searchable field folded once: original chars (for
-/// word-boundary checks), folded chars, and for each folded
-/// char the char index in the original string it came
-/// from. Highlight indices must address the original title
-/// even when folding expands (`ß` -> `ss`) or contracts
-/// (combining marks) a char; indexing the folded string
-/// directly highlighted the wrong letters (and could run
-/// past the title). Built in a single pass; the old code
-/// collected the original chars and then re-walked the
-/// string to fold it, per token per field.
+/// One folded char of a [`PreparedField`], packed into
+/// 8 bytes: the folded char plus the char index in the
+/// original string it came from, with the word-boundary
+/// flag for that original position in the index's top
+/// bit (indices are capped by [`MAX_FUZZY_TEXT_CHARS`],
+/// far below 2^31). The old layout kept three parallel
+/// `Vec`s per fold -- original chars (read only for
+/// boundary checks), folded chars, and a `usize` map --
+/// so every field scored on a keystroke paid three
+/// allocations and ~16 bytes per char; this is one
+/// allocation at 8 bytes per folded char, and the
+/// boundary answer is decided once while folding
+/// instead of re-derived from the original chars on
+/// every subsequence hit.
+#[derive(Clone, Copy)]
+struct PreparedChar {
+    folded: char,
+    /// Original char index | boundary << 31.
+    orig: u32,
+}
+
+impl PreparedChar {
+    fn orig_index(self) -> usize {
+        (self.orig & !(1 << 31)) as usize
+    }
+    fn boundary(self) -> bool {
+        self.orig & (1 << 31) != 0
+    }
+}
+
+/// One searchable field folded once: for each folded
+/// char, the char index in the original string it came
+/// from and whether that original position is a word
+/// boundary. Highlight indices must address the original
+/// title even when folding expands (`ß` -> `ss`) or
+/// contracts (combining marks) a char; indexing the
+/// folded string directly highlighted the wrong letters
+/// (and could run past the title). Built in a single
+/// pass into a single allocation (see [`PreparedChar`]).
 pub(crate) struct PreparedField {
-    orig: Vec<char>,
-    folded: Vec<char>,
-    map: Vec<usize>,
+    chars: Vec<PreparedChar>,
 }
 
 impl PreparedField {
     pub(crate) fn new(text: &str) -> Self {
         let cap = text.len().min(MAX_FUZZY_TEXT_CHARS);
-        let mut field = Self {
-            orig: Vec::with_capacity(cap),
-            folded: Vec::with_capacity(cap),
-            map: Vec::with_capacity(cap),
-        };
+        let mut chars = Vec::with_capacity(cap);
+        let mut prev: Option<char> = None;
         for (idx, c) in text.chars().take(MAX_FUZZY_TEXT_CHARS).enumerate() {
-            field.orig.push(c);
-            let before = field.folded.len();
-            fold_char(c, &mut field.folded);
-            for _ in before..field.folded.len() {
-                field.map.push(idx);
-            }
+            // Exactly the old `is_boundary(orig, idx)`:
+            // start of field, after a non-alphanumeric, or
+            // a camelCase hump. Every folded char from this
+            // original char (expansion included) carries
+            // the same answer, as the map-based check did.
+            let boundary = match prev {
+                None => true,
+                Some(p) => !p.is_alphanumeric() || (p.is_lowercase() && c.is_uppercase()),
+            };
+            let orig = idx as u32 | if boundary { 1 << 31 } else { 0 };
+            fold_char(c, &mut |folded| chars.push(PreparedChar { folded, orig }));
+            prev = Some(c);
         }
-        field
+        Self { chars }
     }
 }
 
@@ -602,21 +663,6 @@ impl PreparedField {
 /// [`PreparedField`] instead of paying both folds per call.
 pub fn fuzzy_score(query: &str, text: &str) -> Option<(i32, Vec<usize>)> {
     PreparedQuery::new(query).score(&PreparedField::new(text))
-}
-
-fn is_boundary(t: &[char], i: usize) -> bool {
-    if i == 0 {
-        return true;
-    }
-    let Some(&cur) = t.get(i) else {
-        return false;
-    };
-    let prev = t[i - 1];
-    if !prev.is_alphanumeric() {
-        return true;
-    }
-    // camelCase boundary
-    prev.is_lowercase() && cur.is_uppercase()
 }
 
 /// Knuth-Morris-Pratt failure table for `needle`, built
@@ -639,12 +685,17 @@ fn kmp_table(needle: &[char]) -> Vec<usize> {
 /// KMP substring search: linear even for adversarial
 /// inputs (`aaaa…b` in `aaaa…`), where the naive
 /// scan is quadratic.
-fn find_subslice_with_table(hay: &[char], needle: &[char], lps: &[usize]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > hay.len() {
+fn find_subslice_with_table(
+    hay: impl Iterator<Item = char>,
+    hay_len: usize,
+    needle: &[char],
+    lps: &[usize],
+) -> Option<usize> {
+    if needle.is_empty() || needle.len() > hay_len {
         return None;
     }
     let mut j = 0usize;
-    for (i, &c) in hay.iter().enumerate() {
+    for (i, c) in hay.enumerate() {
         while j > 0 && c != needle[j] {
             j = lps[j - 1];
         }
@@ -833,11 +884,13 @@ pub(crate) struct PreparedFields<'a, K: AsRef<str>> {
     title_prepared: Option<PreparedField>,
     subtitle_prepared: Option<PreparedField>,
     keywords_prepared: Vec<Option<PreparedField>>,
-    /// Pre-folded statics shared across many items (the
+    /// Pre-folded fields shared across queries/items (the
     /// clipboard probe subtitle/keywords are one of a
-    /// closed set of strings, yet were re-folded for every
-    /// entry on every keystroke). When set, the lazy slots
-    /// above stay empty and unallocated.
+    /// closed set of strings, and its entry titles are
+    /// folded once per snapshot; all were re-folded for
+    /// every entry on every keystroke). When set, the
+    /// lazy slots above stay empty and unallocated.
+    title_borrowed: Option<&'a PreparedField>,
     subtitle_borrowed: Option<&'a PreparedField>,
     keywords_borrowed: Option<&'a [PreparedField]>,
 }
@@ -853,12 +906,16 @@ impl<'a, K: AsRef<str>> PreparedFields<'a, K> {
             keywords_prepared: (0..keywords.len().min(MAX_KEYWORDS_SCORED))
                 .map(|_| None)
                 .collect(),
+            title_borrowed: None,
             subtitle_borrowed: None,
             keywords_borrowed: None,
         }
     }
 
     fn title(&mut self) -> &PreparedField {
+        if let Some(prepared) = self.title_borrowed {
+            return prepared;
+        }
         self.title_prepared
             .get_or_insert_with(|| PreparedField::new(self.title))
     }
@@ -888,21 +945,25 @@ impl<'a, K: AsRef<str>> PreparedFields<'a, K> {
 }
 
 impl<'a> PreparedFields<'a, &'static str> {
-    /// Fields whose subtitle/keywords are already folded
-    /// once by the caller and shared across items; only
-    /// the per-item title folds here (lazily, as before).
-    pub(crate) fn with_prepared_statics(
-        title: &'a str,
+    /// Fields already folded once by the caller and shared
+    /// across queries (clipboard entry titles, folded once
+    /// per snapshot, plus its probe statics): nothing
+    /// folds here at all. Scoring is identical to
+    /// [`PreparedFields::new`] over the same strings,
+    /// including field order, keyword cap, and highlights.
+    pub(crate) fn with_prepared_fields(
+        title: &'a PreparedField,
         subtitle: &'a PreparedField,
         keywords: &'a [PreparedField],
     ) -> Self {
         Self {
-            title,
+            title: "",
             subtitle: "",
             keywords: &[],
             title_prepared: None,
             subtitle_prepared: None,
             keywords_prepared: Vec::new(),
+            title_borrowed: Some(title),
             subtitle_borrowed: Some(subtitle),
             keywords_borrowed: Some(keywords),
         }
@@ -2979,12 +3040,257 @@ mod chief1241_lane2_tests {
             "-url",
         ] {
             let tokens = prepare_tokens(&tokenize_query(query));
-            let mut borrowed =
-                PreparedFields::with_prepared_statics("Quarterly report", &subtitle, &keywords);
+            let title = PreparedField::new("Quarterly report");
+            let mut borrowed = PreparedFields::with_prepared_fields(&title, &subtitle, &keywords);
             let mut lazy = PreparedFields::new(
                 "Quarterly report",
                 "Clipboard \u{b7} URL \u{b7} Pinned \u{b7} Enter copies",
                 &["copy", "paste", "url"],
+            );
+            assert_eq!(
+                score_fields_prepared(&tokens, Category::Clipboard, &mut borrowed),
+                score_fields_prepared(&tokens, Category::Clipboard, &mut lazy),
+                "query {query:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod chief1341_lane2_tests {
+    use super::*;
+
+    /// The pre-packing scorer as reference: three parallel
+    /// Vecs (original chars, folded chars, usize map),
+    /// boundary re-derived from the original chars, naive
+    /// contiguous search. The packed single-Vec
+    /// `PreparedField` must agree on every input.
+    fn reference_fuzzy(query: &str, text: &str) -> Option<(i32, Vec<usize>)> {
+        if query.chars().take(MAX_FUZZY_QUERY_CHARS + 1).count() > MAX_FUZZY_QUERY_CHARS {
+            return None;
+        }
+        let mut q = Vec::new();
+        for c in query.chars() {
+            fold_char(c, &mut |ch| q.push(ch));
+        }
+        if q.is_empty() {
+            return if query.is_empty() {
+                Some((0, Vec::new()))
+            } else {
+                None
+            };
+        }
+        let mut orig = Vec::new();
+        let mut folded = Vec::new();
+        let mut map = Vec::new();
+        for (idx, c) in text.chars().take(MAX_FUZZY_TEXT_CHARS).enumerate() {
+            orig.push(c);
+            let before = folded.len();
+            fold_char(c, &mut |ch| folded.push(ch));
+            for _ in before..folded.len() {
+                map.push(idx);
+            }
+        }
+        let boundary = |i: usize| {
+            if i == 0 {
+                return true;
+            }
+            let Some(&cur) = orig.get(i) else {
+                return false;
+            };
+            let prev = orig[i - 1];
+            !prev.is_alphanumeric() || (prev.is_lowercase() && cur.is_uppercase())
+        };
+        if q.len() > folded.len() {
+            return None;
+        }
+        if let Some(start) = folded.windows(q.len()).position(|w| w == q.as_slice()) {
+            let mut matched: Vec<usize> = (start..start + q.len()).map(|i| map[i]).collect();
+            matched.dedup();
+            let mut score = 600i32;
+            if start == 0 {
+                score += 400;
+                if q.len() == folded.len() {
+                    score += 400;
+                }
+            } else if boundary(map[start]) {
+                score += 200;
+            }
+            score -= ((folded.len() - q.len()) as i32).saturating_mul(2).min(500);
+            return Some((score.max(1), matched));
+        }
+        let mut score = 0i32;
+        let mut matched = Vec::new();
+        let mut ti = 0usize;
+        let mut prev_folded: Option<usize> = None;
+        for qc in &q {
+            let mut found = None;
+            while ti < folded.len() {
+                if folded[ti] == *qc {
+                    found = Some(ti);
+                    ti += 1;
+                    break;
+                }
+                ti += 1;
+            }
+            let idx = found?;
+            score += 40;
+            if prev_folded == Some(idx.wrapping_sub(1)) && idx > 0 {
+                score += 35;
+            }
+            if boundary(map[idx]) {
+                score += 30;
+            }
+            if idx == 0 {
+                score += 30;
+            }
+            matched.push(map[idx]);
+            prev_folded = Some(idx);
+        }
+        let span = matched.last().unwrap() - matched.first().unwrap() + 1;
+        score -= ((span - q.len().min(span)) as i32)
+            .saturating_mul(6)
+            .min(500);
+        score -= (matched.first().copied().unwrap_or(0) as i32)
+            .saturating_mul(4)
+            .min(200);
+        matched.dedup();
+        Some((score.max(1), matched))
+    }
+
+    #[test]
+    fn packed_prepared_field_equals_three_vec_reference() {
+        // One 8-byte entry per folded char, one allocation.
+        assert_eq!(std::mem::size_of::<PreparedChar>(), 8);
+        // Expansion/contraction/boundary packing, pinned:
+        // "a ßB" folds to a, space, s, s, b; both s chars
+        // address original index 2 and inherit its
+        // boundary (after a space), B is a camel hump.
+        let field = PreparedField::new("a ßB");
+        let packed: Vec<(char, usize, bool)> = field
+            .chars
+            .iter()
+            .map(|c| (c.folded, c.orig_index(), c.boundary()))
+            .collect();
+        assert_eq!(
+            packed,
+            vec![
+                ('a', 0, true),
+                (' ', 1, false),
+                ('s', 2, true),
+                ('s', 2, true),
+                ('b', 3, true),
+            ]
+        );
+        // A combining mark folds away and shifts nothing.
+        let field = PreparedField::new("e\u{301}x");
+        let packed: Vec<(char, usize)> = field
+            .chars
+            .iter()
+            .map(|c| (c.folded, c.orig_index()))
+            .collect();
+        assert_eq!(packed, vec![('e', 0), ('x', 2)]);
+
+        let texts = [
+            "",
+            "Quarterly Report.pdf",
+            "fooBarBaz",
+            "FOOBar",
+            "a1B2c3",
+            "under_score Name",
+            "Straße fest",
+            "a-ß",
+            "Cafe\u{301} menu",
+            "ﬀoo ﬁle ﬃsh",
+            "İstanbul guide",
+            "ΟΔΟΣ οδοσ",
+            "Ｆｉｌｅ Ｎａｍｅ",
+            "naïve—dash “quoted”",
+            "Æsop Œuvre",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaab",
+            "x",
+            "ß",
+            "e\u{301}",
+        ];
+        let queries = [
+            "",
+            "report",
+            "qrp",
+            "fbb",
+            "fb",
+            "a1b",
+            "usn",
+            "strasse",
+            "ss",
+            "cafe",
+            "ffoo",
+            "file",
+            "istanbul",
+            "οδοσ",
+            "file name",
+            "naive-dash",
+            "aesop",
+            "oeuvre",
+            "aaaaab",
+            "x",
+            "ß",
+            "\u{301}",
+            "zzzz",
+            "reportpdf",
+        ];
+        for text in texts {
+            for query in queries {
+                assert_eq!(
+                    fuzzy_score(query, text),
+                    reference_fuzzy(query, text),
+                    "query {query:?} text {text:?}"
+                );
+            }
+        }
+        // Caps: past MAX_FUZZY_TEXT_CHARS nothing matches,
+        // and an over-long query never matches its prefix.
+        let long_text = format!("{}zebra", "a".repeat(MAX_FUZZY_TEXT_CHARS));
+        assert_eq!(
+            fuzzy_score("zebra", &long_text),
+            reference_fuzzy("zebra", &long_text)
+        );
+        assert_eq!(fuzzy_score("zebra", &long_text), None);
+        let long_query = "a".repeat(MAX_FUZZY_QUERY_CHARS + 1);
+        assert_eq!(
+            fuzzy_score(&long_query, &"a".repeat(600)),
+            reference_fuzzy(&long_query, &"a".repeat(600))
+        );
+    }
+
+    #[test]
+    fn prepared_fields_all_borrowed_score_like_lazy() {
+        // Clipboard path: title folded once per snapshot,
+        // subtitle/keywords statics. Identical totals and
+        // highlights to folding everything per item,
+        // negations and phrases included.
+        let title = PreparedField::new("Straße Report");
+        let subtitle = PreparedField::new("Clipboard \u{b7} Text \u{b7} Enter copies");
+        let keywords = [
+            PreparedField::new("copy"),
+            PreparedField::new("paste"),
+            PreparedField::new("text"),
+        ];
+        for query in [
+            "strasse",
+            "report copy",
+            "\"enter copies\"",
+            "report -pinned",
+            "report -strasse",
+            "-text",
+            "srp",
+            "zzzz",
+        ] {
+            let tokens = prepare_tokens(&tokenize_query(query));
+            let mut borrowed = PreparedFields::with_prepared_fields(&title, &subtitle, &keywords);
+            let mut lazy = PreparedFields::new(
+                "Straße Report",
+                "Clipboard \u{b7} Text \u{b7} Enter copies",
+                &["copy", "paste", "text"],
             );
             assert_eq!(
                 score_fields_prepared(&tokens, Category::Clipboard, &mut borrowed),

@@ -44,6 +44,136 @@ version (currently 0.2.0, pre-release).
   band height, NaN/infinite points) and at 100k rows /
   5k groups.
 
+### Chief 1341 cycle 2026-12-27: Mail search index -- suggest range scan, removal run drain, negated clauses as exclusions
+
+- All in `crates/crabby-mail/src/search_index.rs`, semantics
+  preserved exactly (scores bit-identical, same ordering):
+- `suggest` no longer scans the whole vocabulary per
+  keystroke or builds a doc-id hash set per matching term:
+  postings are key-ordered (`BTreeMap`), so prefix matches
+  are one contiguous range, and a term's distinct-doc count
+  is its number of contiguous same-doc posting runs.
+- `remove_message` drains the doc's one contiguous posting
+  run per term instead of `retain`-scanning (and
+  string-comparing) the entire posting list of every
+  contributed term, tail included.
+- Negated clauses no longer materialize a candidate map of
+  the whole complement (every indexed doc cloned, each with
+  an empty field set) to intersect with the positives:
+  positives intersect first (smaller side iterated) and
+  negated clauses contribute a borrowed exclusion id set.
+  Only-negated groups still yield the zero-score complement,
+  built in one pass. Term-clause scoring also accumulates
+  under borrowed ids, cloning each doc id once instead of
+  once per posting.
+- Pinning tests: suggest range boundaries and distinct-doc
+  counting across fields/replacements/removals, removal of
+  first/middle/last runs with survivors' hits unchanged,
+  negated term/field/filter/phrase equivalence in either
+  clause position plus only-negated and OR-group cases,
+  and exact capped sets over a 20,000-doc corpus.
+
+### Chief 1341 cycle 2026-12-27: Search residuals -- packed PreparedField, clipboard titles folded once per snapshot, federation invalid verdicts decided once
+
+- `PreparedField` is one allocation instead of three:
+  the original-chars Vec (read only for word-boundary
+  checks), folded-chars Vec, and `usize` index map are
+  now a single Vec of 8-byte packed entries (folded
+  char, original char index, boundary flag decided
+  while folding), down from ~16 bytes per char across
+  three allocations per field scored. Scores and
+  highlight indices are unchanged, pinned against a
+  three-Vec reference scorer over expansion (ß,
+  ligatures), contraction (combining marks, İ),
+  camelCase/separator boundaries, sigma, fullwidth,
+  and the query/text caps.
+- Clipboard entry titles fold once per snapshot
+  instead of once per entry per keystroke: the
+  snapshot caches each title's `PreparedField`
+  (titles are at most 91 chars, snapshots at most
+  1,000 entries, and a store refresh rebuilds the
+  snapshot so the cache cannot go stale), and scoring
+  borrows it alongside the already-shared probe
+  subtitle/keywords. Title-only fuzzy hits and
+  repeated-query results are pinned unchanged.
+- Federation planning decides invalid candidates
+  once: `candidate_tier` returns a verdict
+  (match / no-match / invalid / empty-fold) instead of
+  a bare `None` the caller re-derived by re-running
+  `valid_id` and re-sanitising (allocating) the title
+  for every non-matching visible candidate, plus a
+  `valid_id` re-check on the match path that could
+  never fire. `invalid_skipped` / suppression counts
+  are unchanged across visible, private, suppressed,
+  browse, and empty-fold-query cases, pinned by tests.
+
+### Chief 1341 cycle 2026-12-27: Browser manager/agent search bounds -- query token/scan caps, windowed manager rows, early-stopping agent search
+
+- Retry of the blocked 1241 Browser lane, all in
+  `crates/crabby-browser`, semantics preserved inside the
+  new bounds (equivalence pinned by tests):
+- `query_tokens` already capped the token count at 16;
+  now the scanned query prefix is capped at 8,192 bytes
+  (char boundary) and each token at 1,024 chars before
+  lowercasing, so one huge whitespace-free token or
+  megabytes of leading whitespace is no longer copied
+  whole and substring-scanned against every field of
+  every row. The permissions manager, the one search
+  with no token cap at all, gets the same bounds with
+  its ASCII-only folding kept exact, and tab search
+  bounds its phrase the same way.
+- Windowed search for history/bookmarks/downloads,
+  reading list (filtered and sorted), and site
+  permissions: total match count plus only the painted
+  window (12/12/12/9/8 rows), so manager pages no longer
+  collect and string-clone/thumbnail every match on
+  every frame to show a dozen rows. Agent surfaces
+  (`list_bookmarks`, `list_reading_list`,
+  `search_history`, `list_site_permissions`) stop
+  scanning at `MAX_RESULTS` matches instead of
+  collecting all matches to take 200; the history audit
+  log counts query length with a bound.
+- Adjacent quadratic manager scans fixed exactly:
+  reading-list filter+sort composition uses a hash
+  keep-set instead of `Vec::contains` per item,
+  title/host sorts precompute lowercase keys instead of
+  allocating per comparison, and tag/host counting is
+  hash-based instead of a linear find per tag/host.
+  Permissions matching no longer builds a lowercased
+  haystack string per entry.
+
+### Chief 1341 cycle 2026-12-27: Store residuals -- wanted-ranges dedup indexed, droppable-parent substring semantics pinned
+
+- `plan_optional` wanted-ranges dedup is no longer a
+  linear scan: repeat wants for an already-included app
+  probe a per-app, per-kind hash index of raw range
+  texts instead of rescanning every range recorded for
+  that app (quadratic when many of the 4,096 capped
+  relations name one app). Semantics preserved exactly:
+  dedup key is (kind, raw range text), the first want's
+  reason is kept, the pinning want seeds the index, and
+  recorded order (the order soft-range misses are
+  reported in) is unchanged. Pinned at scale: 400 repeat
+  soft wants + 50 repeat required wants report each
+  missed soft range once, and 300 distinct soft ranges
+  are all recorded in order.
+- Droppable-parent attribution in `resolve_install_full`
+  is documented and test-pinned rather than changed:
+  blame for a blocker is substring matching over the
+  blocker text (a dependency id matches inside a longer
+  id, e.g. `li` inside `libx`, and inside
+  range/version/reason text; no token boundary), the
+  conflict site alone is anchored to the exact
+  `"<app> conflicts with "` prefix/suffix, and the
+  batch-resolver site matches the soft app's own id,
+  plain dependency ids, or declared conflict ids as
+  substrings. One drop per round, first match wins in
+  the documented orders, and a consumed blocker
+  surfaces in a later round if its cause survives the
+  drop. Tightening this would change which soft
+  inclusions drop versus which plans block, so the
+  current semantics are now explicit.
+
 ### Chief 1241 cycle 2026-12-27: Explorer grouping/filter residuals -- parse dedup, O(log groups) hit-testing, sigma candidates stop allocating
 
 - Residuals from the 1211 filter/grouping pass, all in
