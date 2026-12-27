@@ -1073,6 +1073,7 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
         "secret",
         "token",
         "bearer",
+        "basic",
         "psk",
         "pin",
         "otp",
@@ -1119,9 +1120,17 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                     j += 1;
                 }
             }
-            if *key == "bearer" {
-                // Bare `Bearer <token>`: whitespace is the separator.
-                if j == after_key {
+            if matches!(*key, "bearer" | "basic") {
+                // Bare `Bearer <token>` / `Basic <cred>`:
+                // whitespace is the separator, but `bearer=<token>`
+                // / `bearer: <token>` spellings assign too and
+                // previously leaked unmatched (Remy #1721).
+                if matches!(bytes.get(j), Some(b'=' | b':')) {
+                    j += 1;
+                    if bytes.get(j) == Some(&b'=') {
+                        j += 1;
+                    }
+                } else if j == after_key {
                     continue;
                 }
             } else {
@@ -1136,26 +1145,78 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
             while matches!(bytes.get(j), Some(b' ' | b'\t')) {
                 j += 1;
             }
-            // `Authorization: Bearer <token>`: mask the token, not
-            // the scheme word.
-            if field[j..]
-                .get(..6)
-                .is_some_and(|h| h.eq_ignore_ascii_case("bearer"))
-                && matches!(bytes.get(j + 6), Some(b' ' | b'\t'))
-            {
-                j += 6;
-                while matches!(bytes.get(j), Some(b' ' | b'\t')) {
+            // `Authorization: Bearer <token>` / `Basic <cred>`:
+            // mask the credential, not the scheme word. Only
+            // Bearer was skipped before, so a Basic credential
+            // leaked whole (Remy #1721). Digest-style schemes
+            // carry comma-separated params (response=..., nonce)
+            // past the first token, so their whole remainder of
+            // the line is masked.
+            let mut mask_to_eol = false;
+            if *key == "authorization" {
+                let scheme_start = j;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'-' | b'_'))
+                {
                     j += 1;
                 }
+                let scheme = &field[scheme_start..j];
+                let mut k = j;
+                while matches!(bytes.get(k), Some(b' ' | b'\t')) {
+                    k += 1;
+                }
+                // Only a known scheme word is preserved; an
+                // unknown first token may itself be the
+                // credential, so mask it and any remainder.
+                let known_scheme = [
+                    "basic",
+                    "bearer",
+                    "digest",
+                    "negotiate",
+                    "ntlm",
+                    "token",
+                    "apikey",
+                    "api-key",
+                    "hoba",
+                    "mutual",
+                    "oauth",
+                    "aws4-hmac-sha256",
+                ]
+                .iter()
+                .any(|h| scheme.eq_ignore_ascii_case(h));
+                if known_scheme && k > j && k < bytes.len() && !matches!(bytes[k], b',' | b';') {
+                    mask_to_eol = ["digest", "negotiate", "ntlm"]
+                        .iter()
+                        .any(|h| scheme.eq_ignore_ascii_case(h));
+                    j = k;
+                } else if k > j && k < bytes.len() && !matches!(bytes[k], b',' | b';') {
+                    mask_to_eol = true;
+                    j = scheme_start;
+                } else {
+                    // Single-token value: it is the credential.
+                    j = scheme_start;
+                }
             }
-            let (start, end) = if matches!(bytes.get(j), Some(b'"' | b'\'')) {
+            let (start, end) = if mask_to_eol {
+                let mut end = j;
+                while end < bytes.len() && bytes[end] != b'\n' {
+                    end += 1;
+                }
+                (j, end)
+            } else if matches!(bytes.get(j), Some(b'"' | b'\'')) {
                 let quote = bytes[j];
                 let start = j + 1;
                 let mut end = start;
+                // An escaped quote does not close the value:
+                // `password="a\"bsecret"` previously masked only
+                // up to the escape and leaked the remainder.
                 while end < bytes.len() && bytes[end] != quote {
+                    if bytes[end] == b'\\' {
+                        end += 1;
+                    }
                     end += 1;
                 }
-                (start, end)
+                (start, end.min(bytes.len()))
             } else {
                 let start = j;
                 let mut end = start;
@@ -1166,8 +1227,13 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                         b',' | b';' | b')' | b']' | b'}' | b'<' | b'>' | b'"' | b'\'' | b'`'
                     )
                 {
+                    // Escaped separator/space stays in the value.
+                    if bytes[end] == b'\\' {
+                        end += 1;
+                    }
                     end += 1;
                 }
+                let mut end = end.min(bytes.len());
                 // A sentence-final period is not part of the value.
                 if end > start && bytes[end - 1] == b'.' {
                     end -= 1;
@@ -2481,6 +2547,45 @@ mod reapply_tests {
         assert_eq!(tok.len(), 24);
         let out = redact_secret_shapes(&format!("note {tok} end"));
         assert!(!out.contains(tok), "{out}");
+    }
+
+    #[test]
+    fn auth_schemes_bearer_assignment_and_escaped_quotes() {
+        for (input, leaked) in [
+            // Basic credential after the scheme word.
+            ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+            ("Authorization=Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+            ("Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+            // Digest params past the first token.
+            (
+                "Authorization: Digest username=\"u\", response=\"respsecret\"",
+                "respsecret",
+            ),
+            // Unknown scheme: first token may be the credential.
+            ("Authorization: abcsecret trailing", "abcsecret"),
+            // bearer= / bearer: assignment spellings.
+            ("bearer=tokvalue9", "tokvalue9"),
+            ("bearer: tokvalue9", "tokvalue9"),
+            ("bearer = tokvalue9", "tokvalue9"),
+            // Escaped quote does not end the quoted value.
+            ("password=\"a\\\"bsecret\" tail", "bsecret"),
+            ("password='a\\'bsecret' tail", "bsecret"),
+            // Escaped space stays inside an unquoted value.
+            ("password=a\\ bsecret tail", "bsecret"),
+        ] {
+            let out = redact_secret_shapes(input);
+            assert!(!out.contains(leaked), "{input} -> {out}");
+            assert!(out.contains("[redacted]"), "{input} -> {out}");
+        }
+        // Scheme word stays visible, trailing prose preserved.
+        assert_eq!(
+            redact_secret_shapes("Authorization: Basic dXNlcjpwYXNz end"),
+            "Authorization: Basic [redacted] end"
+        );
+        assert_eq!(
+            redact_secret_shapes("Authorization: Bearer bearervalue1 end"),
+            "Authorization: Bearer [redacted] end"
+        );
     }
 
     #[test]
