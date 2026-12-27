@@ -1429,13 +1429,19 @@ impl Center {
         self.effective_focus_at(self.weekday, self.minute_of_day)
     }
 
-    /// Minutes until the effective focus mode next changes on
-    /// its own (schedule/quiet-hours boundary), and the mode
-    /// it changes to. `None` when a manual mode is pinned on
-    /// (it changes only when the user changes it) or when no
-    /// enabled window ever changes the mode within a week.
-    /// Lets the shell label "Focus until 17:00" and schedule
-    /// a wake-up instead of polling.
+    /// Wall-clock minutes until the effective focus mode next
+    /// changes on its own (schedule/quiet-hours boundary), and
+    /// the mode it changes to. `None` when a manual mode is
+    /// pinned on (it changes only when the user changes it)
+    /// or when no enabled window ever changes the mode within
+    /// a week. Lets the shell label "Focus until 17:00".
+    ///
+    /// This delta is in wall-clock minutes, NOT elapsed time:
+    /// across a DST transition the two differ by the shift
+    /// (a 22:00-07:00 quiet window is 9 wall hours but 8
+    /// elapsed hours on the spring-forward night, 10 at
+    /// fall-back), so a wake-up timer must use
+    /// [`Center::next_focus_transition_at`] instead.
     pub fn next_focus_transition(&self) -> Option<(u32, FocusMode)> {
         if self.focus != FocusMode::Off {
             return None;
@@ -1453,6 +1459,94 @@ impl Center {
             let mode = self.effective_focus_at(((t / 1440) % 7) as u8, (t % 1440) as u16);
             if mode != current {
                 return Some((delta, mode));
+            }
+        }
+        None
+    }
+
+    /// Exact Unix instant at which the effective focus mode
+    /// next changes on its own, and the mode it changes to:
+    /// the DST-correct counterpart of
+    /// [`Center::next_focus_transition`] for scheduling a
+    /// wake-up timer. Boundary wall times are converted
+    /// through `clock`, so a boundary inside the
+    /// spring-forward gap takes effect at the transition
+    /// instant itself, a boundary in the repeated fall-back
+    /// hour is honoured at both occurrences (the mode can
+    /// flip off, back on at the transition, and off again),
+    /// and elapsed time to the instant differs from the
+    /// wall-clock delta by the DST shift. `None` under the
+    /// same conditions as the wall-clock form, and for
+    /// instants outside the exactly-representable civil
+    /// range. The stored weekday/minute are ignored:
+    /// `now_unix` + `clock` are authoritative.
+    pub fn next_focus_transition_at(
+        &self,
+        now_unix: i64,
+        clock: &crate::tz::LocalClock,
+    ) -> Option<(i64, FocusMode)> {
+        if self.focus != FocusMode::Off {
+            return None;
+        }
+        // Keep every conversion below exact: outside this
+        // range (year 0 ..= 9999) checked arithmetic would
+        // start refusing candidates piecemeal, which could
+        // report a later boundary as the next change.
+        if !(-62_167_219_200..=253_402_300_799).contains(&now_unix) {
+            return None;
+        }
+        // Boundary wall minutes of every window that can be
+        // active. Invalid/disabled windows fail closed in
+        // `is_active`, so their boundaries change nothing.
+        let mut boundaries: Vec<u16> = Vec::new();
+        let quiet = &self.quiet_hours;
+        if quiet.enabled
+            && quiet.start_min < 1440
+            && quiet.end_min < 1440
+            && quiet.start_min != quiet.end_min
+        {
+            boundaries.push(quiet.start_min);
+            boundaries.push(quiet.end_min);
+        }
+        for s in self.schedules.schedules() {
+            if s.enabled && s.validate().is_ok() {
+                boundaries.push(s.start_min);
+                boundaries.push(s.end_min);
+            }
+        }
+        if boundaries.is_empty() {
+            return None;
+        }
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        let (weekday, minute) = clock.weekday_minute_at(now_unix);
+        let current = self.effective_focus_at(weekday, minute);
+        // The weekly wall pattern repeats every 7 wall days;
+        // 8 elapsed days of horizon covers that plus a DST
+        // shift either way, so a mode that ever changes is
+        // found and one that never does returns `None`.
+        let horizon = now_unix.saturating_add(8 * 86_400);
+        let mut candidates = clock.transitions_between(now_unix, horizon);
+        let first_day = clock.local_days_at(now_unix);
+        for day_offset in 0..=8i64 {
+            let day = first_day.saturating_add(day_offset);
+            for &boundary in &boundaries {
+                candidates.extend(clock.unix_instants_for_local(day, u32::from(boundary) * 60));
+            }
+        }
+        candidates.retain(|t| *t > now_unix && *t <= horizon);
+        candidates.sort_unstable();
+        candidates.dedup();
+        // The mode can only change at a candidate: between
+        // offset transitions local time advances continuously
+        // and crosses only boundary wall minutes, and at a
+        // transition the wall clock jumps (skipping or
+        // repeating minutes) exactly at that instant.
+        for t in candidates {
+            let (weekday, minute) = clock.weekday_minute_at(t);
+            let mode = self.effective_focus_at(weekday, minute);
+            if mode != current {
+                return Some((t, mode));
             }
         }
         None
@@ -3563,6 +3657,108 @@ mod tests {
         c.set_clock_from_unix(1_797_372_330, -300);
         assert_eq!((c.weekday, c.minute_of_day), (1, 17 * 60 + 5));
         assert_eq!(c.effective_focus(), FocusMode::Off);
+    }
+
+    #[test]
+    fn next_transition_at_is_dst_exact() {
+        use crate::schedule::FocusSchedule;
+        use crate::tz::{days_from_civil, LocalClock, TimeZone};
+        let clock =
+            LocalClock::Zone(TimeZone::from_posix_rule("EST5EDT,M3.2.0/2,M11.1.0/2").unwrap());
+        let mut c = Center::default();
+        c.quiet_hours = QuietHours {
+            start_min: 22 * 60,
+            end_min: 7 * 60,
+            enabled: true,
+        };
+        // Spring forward: Sat 2026-03-07 22:00 EST
+        // (= Mar 8 03:00Z) quiet ends Sun 07:00 EDT
+        // (= 11:00Z): 8 elapsed hours, not the 9 wall hours
+        // `next_focus_transition` reports. A wake-up timer
+        // built on the wall delta would fire an hour late.
+        let now = days_from_civil(2026, 3, 8) * 86_400 + 3 * 3600;
+        c.set_clock(now, &clock);
+        assert_eq!(c.next_focus_transition(), Some((540, FocusMode::Off)));
+        assert_eq!(
+            c.next_focus_transition_at(now, &clock),
+            Some((
+                days_from_civil(2026, 3, 8) * 86_400 + 11 * 3600,
+                FocusMode::Off
+            ))
+        );
+        // Fall back: Sat 2026-10-31 22:00 EDT (= Nov 1
+        // 02:00Z) quiet ends Sun 07:00 EST (= 12:00Z):
+        // 10 elapsed hours.
+        let now = days_from_civil(2026, 11, 1) * 86_400 + 2 * 3600;
+        assert_eq!(
+            c.next_focus_transition_at(now, &clock),
+            Some((
+                days_from_civil(2026, 11, 1) * 86_400 + 12 * 3600,
+                FocusMode::Off
+            ))
+        );
+        // Boundary inside the spring gap: a Sunday
+        // 00:00-02:30 DND window; 02:30 never occurs, so the
+        // mode flips at the 07:00Z transition instant when
+        // the wall clock jumps 02:00 EST -> 03:00 EDT.
+        let mut c = Center::default();
+        c.schedules
+            .add(FocusSchedule::new("Sun early", FocusMode::DoNotDisturb, 1 << 6, 0, 150).unwrap())
+            .unwrap();
+        let now = days_from_civil(2026, 3, 8) * 86_400 + 6 * 3600; // 01:00 EST
+        assert_eq!(
+            c.next_focus_transition_at(now, &clock),
+            Some((
+                days_from_civil(2026, 3, 8) * 86_400 + 7 * 3600,
+                FocusMode::Off
+            ))
+        );
+        // Repeated fall-back hour: quiet 00:00-01:30 flips
+        // off at 01:30 EDT (05:30Z), back on when the clock
+        // falls back to 01:00 EST (06:00Z), and off again at
+        // 01:30 EST (06:30Z). Each step must be found from
+        // the previous one.
+        let mut c = Center::default();
+        c.quiet_hours = QuietHours {
+            start_min: 0,
+            end_min: 90,
+            enabled: true,
+        };
+        let day = days_from_civil(2026, 11, 1) * 86_400;
+        assert_eq!(
+            c.next_focus_transition_at(day + 4 * 3600 + 1800, &clock), // 00:30 EDT
+            Some((day + 5 * 3600 + 1800, FocusMode::Off))
+        );
+        assert_eq!(
+            c.next_focus_transition_at(day + 5 * 3600 + 2700, &clock), // 01:45 EDT
+            Some((day + 6 * 3600, FocusMode::DoNotDisturb))
+        );
+        assert_eq!(
+            c.next_focus_transition_at(day + 6 * 3600 + 900, &clock), // 01:15 EST
+            Some((day + 6 * 3600 + 1800, FocusMode::Off))
+        );
+        // Fixed-offset parity and the `None` conditions.
+        let fixed = LocalClock::FixedOffsetMin(-300);
+        let mut c = Center::default();
+        c.schedules.add(FocusSchedule::work_focus()).unwrap();
+        // Wed 2026-12-16 16:30 EST = 21:30Z -> Off 17:00 EST.
+        let now = days_from_civil(2026, 12, 16) * 86_400 + 21 * 3600 + 1800;
+        assert_eq!(
+            c.next_focus_transition_at(now, &fixed),
+            Some((now + 1800, FocusMode::Off))
+        );
+        c.focus = FocusMode::Focus;
+        assert_eq!(c.next_focus_transition_at(now, &fixed), None);
+        assert_eq!(
+            Center::default().next_focus_transition_at(now, &fixed),
+            None
+        );
+        // Extreme instants refuse instead of panicking or
+        // saturating into a fabricated boundary.
+        let mut c = Center::default();
+        c.schedules.add(FocusSchedule::work_focus()).unwrap();
+        assert_eq!(c.next_focus_transition_at(i64::MAX, &clock), None);
+        assert_eq!(c.next_focus_transition_at(i64::MIN, &clock), None);
     }
 
     #[test]

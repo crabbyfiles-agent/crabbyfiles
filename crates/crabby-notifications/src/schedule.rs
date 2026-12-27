@@ -596,8 +596,12 @@ impl ScheduleSet {
             .collect()
     }
 
-    /// Minutes until `active_mode` next changes, and the mode
-    /// it changes to (`Off` = no window). Scans at most one
+    /// Wall-clock minutes until `active_mode` next changes,
+    /// and the mode it changes to (`Off` = no window). This
+    /// is not elapsed time across a DST transition; for a
+    /// wake-up instant use
+    /// `crate::model::Center::next_focus_transition_at`.
+    /// Scans at most one
     /// week minute-by-minute (10,080 steps of cheap checks),
     /// which stays correct for overnight spill and overlaps
     /// without boundary algebra. `None` when the mode never
