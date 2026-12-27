@@ -527,7 +527,12 @@ fn decode_xml_entities(raw: &str) -> String {
     while let Some(pos) = rest.find('&') {
         out.push_str(&rest[..pos]);
         let tail = &rest[pos..];
-        let Some(semi) = tail.find(';').filter(|n| *n <= 12) else {
+        // Only a ';' within 12 bytes can close an entity, so
+        // search just that window: scanning the whole tail
+        // for every '&' made a semicolon-free run of '&' in
+        // one in-cap plist string quadratic in its length.
+        let window = &tail.as_bytes()[..tail.len().min(13)];
+        let Some(semi) = window.iter().position(|b| *b == b';') else {
             out.push('&');
             rest = &tail[1..];
             continue;
@@ -1601,5 +1606,28 @@ mod search6_tests {
             "[Desktop Entry]\nType=Application\nName=X\nExec=x\nNotShowIn={fillers};GNOME;\n"
         );
         assert!(parse_desktop_entry(&text, Path::new("/tmp/x.desktop"), Some("GNOME")).is_none());
+    }
+
+    #[test]
+    fn chief0641_plist_entity_decode_stays_linear() {
+        // Regression: decode_xml_entities searched the whole
+        // remaining string for ';' on every '&' and only then
+        // discarded matches past 12 bytes, so a semicolon-free
+        // run of '&' inside one in-cap (256 KiB) Info.plist
+        // string was quadratic (200k '&' took ~11s optimized).
+        // It must decode in one linear pass, with entity
+        // semantics unchanged: known/numeric entities decode,
+        // unknown or over-long ones stay literal, and
+        // `&amp;lt;` stays the literal text `&lt;`.
+        assert_eq!(
+            decode_xml_entities("A&amp;B&#66;&#x43;&unknown;&amp;lt;&aaaaaaaaaaaa;"),
+            "A&BBC&unknown;&lt;&aaaaaaaaaaaa;"
+        );
+        let plist = format!(
+            "<plist><dict><key>CFBundleName</key><string>{}</string></dict></plist>",
+            "&".repeat(200_000)
+        );
+        let app = parse_info_plist(&plist, Path::new("/Applications/X.app")).unwrap();
+        assert_eq!(app.name, "&".repeat(256));
     }
 }
