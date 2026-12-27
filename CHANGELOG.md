@@ -6,6 +6,25 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1111 cycle 2026-12-27: Search query path folds without per-entry allocation
+
+- Manifest query no longer lowercases (and allocates)
+  every entry's relative path: ASCII paths match
+  allocation-free against the original spelling
+  (byte-wise ASCII folding, exactly `to_lowercase()`
+  for ASCII), and non-ASCII paths fold into one reused
+  buffer (whole-string folding only for paths
+  containing `Σ`, whose final-sigma form is
+  context-dependent). Exclusion matching likewise no
+  longer collects a parts `Vec` per entry (or per
+  root-context prefix): it reads folded components in
+  place through a borrowed view, and the anchored
+  match DP runs on stack rows for ordinary depths.
+  Match and ranking semantics are unchanged, pinned by
+  equivalence tests against the whole-path
+  `to_lowercase()` reference and joined-label
+  exclusion matching across the stack/heap boundary.
+
 ### Chief 1041 cycle 2026-12-27: Search entry labels fold once
 
 - Residual from the fold-once exclusion work: every
