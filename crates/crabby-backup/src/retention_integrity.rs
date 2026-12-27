@@ -180,20 +180,88 @@ fn parse_partial_name(name: &str) -> Option<(PartialKind, String)> {
     }
 }
 
-fn modified_unix_of(dir: &std::path::Path) -> Option<u64> {
-    fs::symlink_metadata(dir)
-        .ok()?
-        .modified()
+fn modified_unix_of(md: &fs::Metadata) -> Option<u64> {
+    md.modified()
         .ok()?
         .duration_since(UNIX_EPOCH)
         .ok()
         .map(|d| d.as_secs())
 }
 
+/// Identity of one real directory as observed by a scan:
+/// the platform file identity where std exposes one
+/// (device + inode on unix; std has no portable file id,
+/// so elsewhere this is unit) plus the directory mtime.
+/// Discard re-reads this immediately before removal and
+/// refuses anything it cannot re-verify as the same
+/// directory the scan judged (see
+/// [`discard_partial_snapshots`]).
+#[cfg(unix)]
+type FileIdentity = (u64, u64);
+#[cfg(not(unix))]
+type FileIdentity = ();
+
+#[cfg(unix)]
+fn file_identity(md: &fs::Metadata) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt;
+    (md.dev(), md.ino())
+}
+#[cfg(not(unix))]
+fn file_identity(_md: &fs::Metadata) -> FileIdentity {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirIdentity {
+    file: FileIdentity,
+    modified: Option<std::time::SystemTime>,
+}
+
+/// The identity of `path` when it is a real directory
+/// (never a symlink); `None` otherwise.
+fn real_dir_identity(path: &std::path::Path) -> Option<DirIdentity> {
+    let md = fs::symlink_metadata(path).ok()?;
+    (md.is_dir() && !md.file_type().is_symlink()).then(|| DirIdentity {
+        file: file_identity(&md),
+        modified: md.modified().ok(),
+    })
+}
+
+/// Re-verify, at removal time, that the partial about to
+/// be discarded is still the directory the scan judged:
+/// `snapshots/` itself is still the same real directory
+/// (file identity only -- deleting sibling partials
+/// legitimately moves its mtime), and the partial is
+/// still a real directory with the same file identity
+/// and mtime it had at scan time. Anything else -- a
+/// swapped-in directory or symlink, a directory whose
+/// entries changed since the scan, or an identity/mtime
+/// that could not be read then or now -- is not
+/// re-verified and must not be deleted on the scan's
+/// say-so.
+fn revalidate_discard_target(
+    snapshots_dir: &std::path::Path,
+    snapshots_identity: DirIdentity,
+    partial_dir: &std::path::Path,
+    scanned_identity: Option<DirIdentity>,
+) -> bool {
+    let Some(scanned) = scanned_identity else {
+        return false;
+    };
+    if scanned.modified.is_none() {
+        return false;
+    }
+    let Some(snapshots_now) = real_dir_identity(snapshots_dir) else {
+        return false;
+    };
+    if snapshots_now.file != snapshots_identity.file {
+        return false;
+    }
+    real_dir_identity(partial_dir) == Some(scanned)
+}
+
 /// Why a partial scan stopped before proving it had seen
 /// the whole `snapshots/` directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PartialTruncation {
+pub enum PartialTruncation {
     /// More partials exist than [`MAX_PARTIAL_SNAPSHOTS`]:
     /// proven, because the excess partial was examined.
     /// Discard re-runs clear the rest.
@@ -271,7 +339,7 @@ fn bounded_partial_entries(
 /// before. Use [`list_partial_snapshots_bounded`] when
 /// the caller must know whether the pass was truncated.
 pub fn list_partial_snapshots(job: &BackupJob) -> Vec<PartialSnapshot> {
-    list_partial_snapshots_inner(job, true).0
+    scan_partial_snapshots(job).partials
 }
 
 /// [`list_partial_snapshots`] plus whether the pass was
@@ -282,18 +350,63 @@ pub fn list_partial_snapshots(job: &BackupJob) -> Vec<PartialSnapshot> {
 /// holds no partials (partials past the cap, if any, are
 /// not listed).
 pub fn list_partial_snapshots_bounded(job: &BackupJob) -> (Vec<PartialSnapshot>, bool) {
-    let (partials, truncation) = list_partial_snapshots_inner(job, true);
-    (partials, truncation.is_some())
+    let scan = scan_partial_snapshots(job);
+    let truncated = scan.truncated();
+    (scan.partials, truncated)
 }
 
-/// `(partials, truncation)`. `count_checkpoints` streams a
-/// record count per partial for display; discard passes
-/// `false` -- it deletes by name/age/real-dir only and must
-/// not read (let alone parse) every checkpoint first.
+/// One bounded partial scan, whole: the partials found
+/// and why the scan stopped short of proving it saw the
+/// whole `snapshots/` directory, when it did. A caller
+/// that both reports and acts on a scan (the CLI
+/// `--partials` report lines and its exit code) takes
+/// both from this one pass, never a second scan that
+/// could disagree under a racing writer or pay the
+/// examined-entries cap twice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartialScan {
+    pub partials: Vec<PartialSnapshot>,
+    pub truncation: Option<PartialTruncation>,
+}
+
+impl PartialScan {
+    /// The scan stopped at a cap; partials past it, if
+    /// any, were not examined. Truncated counts as
+    /// not-clean even when no partial was found within
+    /// the cap.
+    pub fn truncated(&self) -> bool {
+        self.truncation.is_some()
+    }
+}
+
+/// The single bounded partial scan behind
+/// [`list_partial_snapshots`],
+/// [`list_partial_snapshots_bounded`] and
+/// [`partial_report_lines`]; see
+/// [`list_partial_snapshots`] for the cap semantics.
+pub fn scan_partial_snapshots(job: &BackupJob) -> PartialScan {
+    let (scanned, truncation) = list_partial_snapshots_inner(job, true);
+    PartialScan {
+        partials: scanned.into_iter().map(|(partial, _)| partial).collect(),
+        truncation,
+    }
+}
+
+/// `((partial, identity), truncation)`: each partial
+/// with the directory identity observed for it at scan
+/// time (`None` when it was not a real directory then),
+/// so discard can re-verify identity at removal time.
+/// `count_checkpoints` streams a record count per
+/// partial for display; discard passes `false` -- it
+/// deletes by name/age/real-dir only and must not read
+/// (let alone parse) every checkpoint first.
 fn list_partial_snapshots_inner(
     job: &BackupJob,
     count_checkpoints: bool,
-) -> (Vec<PartialSnapshot>, Option<PartialTruncation>) {
+) -> (
+    Vec<(PartialSnapshot, Option<DirIdentity>)>,
+    Option<PartialTruncation>,
+) {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(job.snapshots_dir()) else {
         return (out, None);
@@ -306,30 +419,47 @@ fn list_partial_snapshots_inner(
         MAX_PARTIAL_SCAN_ENTRIES,
     );
     for (name, dir) in kept {
-        let is_real_dir = fs::symlink_metadata(&dir)
+        // One stat per kept partial feeds the real-dir
+        // verdict, the mtime, and the identity discard
+        // later re-verifies, so the three cannot disagree
+        // with each other across separate stats.
+        let md = fs::symlink_metadata(&dir).ok();
+        let is_real_dir = md
+            .as_ref()
             .map(|m| m.is_dir() && !m.file_type().is_symlink())
             .unwrap_or(false);
+        let identity = if is_real_dir {
+            md.as_ref().map(|m| DirIdentity {
+                file: file_identity(m),
+                modified: m.modified().ok(),
+            })
+        } else {
+            None
+        };
         let (kind, snapshot_id) =
             parse_partial_name(&name).unwrap_or((PartialKind::Backup, String::new()));
-        out.push(PartialSnapshot {
-            has_manifest: is_real_dir
-                && fs::symlink_metadata(dir.join(MANIFEST_NAME))
-                    .map(|m| m.is_file() && !m.file_type().is_symlink())
-                    .unwrap_or(false),
-            checkpoint_files: if is_real_dir && count_checkpoints {
-                crate::resume::checkpoint_file_count(&dir)
-            } else {
-                None
+        out.push((
+            PartialSnapshot {
+                has_manifest: is_real_dir
+                    && fs::symlink_metadata(dir.join(MANIFEST_NAME))
+                        .map(|m| m.is_file() && !m.file_type().is_symlink())
+                        .unwrap_or(false),
+                checkpoint_files: if is_real_dir && count_checkpoints {
+                    crate::resume::checkpoint_file_count(&dir)
+                } else {
+                    None
+                },
+                modified_unix: md.as_ref().and_then(modified_unix_of),
+                name,
+                snapshot_id,
+                kind,
+                dir,
+                is_real_dir,
             },
-            modified_unix: modified_unix_of(&dir),
-            name,
-            snapshot_id,
-            kind,
-            dir,
-            is_real_dir,
-        });
+            identity,
+        ));
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out.sort_by(|a, b| a.0.name.cmp(&b.0.name));
     (out, truncation)
 }
 
@@ -383,6 +513,23 @@ impl DiscardPartialReport {
 /// proven (unreadable/future mtime) is refused while a
 /// minimum age is set. Chunks already ingested stay in the
 /// store for the resuming backup; nothing else is deleted.
+///
+/// Scan-to-removal race, narrowed: the scan runs under
+/// the job lock (a cooperating backup cannot be writing
+/// a partial meanwhile), and each partial's directory
+/// identity -- file identity where std exposes one,
+/// plus mtime -- is re-verified immediately before its
+/// removal, as is `snapshots/`' own identity; anything
+/// not re-verified as the directory the scan judged is
+/// refused, never deleted. The residual window is the
+/// gap between that final stat and the recursive
+/// removal itself, plus changes no directory stat can
+/// see (in-place file edits that move neither the
+/// directory mtime nor its identity, a swap inside the
+/// tree during removal, inode reuse with a forged
+/// mtime): a non-cooperating writer racing discard can
+/// still win those, which the lock and the age gate --
+/// not this re-check -- are the guard against.
 pub fn discard_partial_snapshots(
     job: &BackupJob,
     now_unix: u64,
@@ -391,16 +538,15 @@ pub fn discard_partial_snapshots(
     let _job_lock = JobLock::acquire_for_job(job, "discard-partial")?;
     // backup7: snapshots/ itself must be a real directory; a
     // symlinked snapshots/ would let discard delete partials in
-    // the target tree while lexical parent checks pass.
-    if fs::symlink_metadata(job.snapshots_dir())
-        .map(|m| m.file_type().is_symlink() || !m.is_dir())
-        .unwrap_or(true)
-    {
+    // the target tree while lexical parent checks pass. Its
+    // identity is kept so each removal re-verifies it is
+    // still the same directory, not a swapped-in one.
+    let Some(snapshots_identity) = real_dir_identity(&job.snapshots_dir()) else {
         return crate::invalid(format!(
             "snapshots directory {} is not a real directory; refusing to discard partials through it",
             job.snapshots_dir().display()
         ));
-    }
+    };
     let mut report = DiscardPartialReport::default();
     let (partials, truncation) = list_partial_snapshots_inner(job, false);
     report.truncated = truncation.is_some();
@@ -413,7 +559,7 @@ pub fn discard_partial_snapshots(
         )),
         None => {}
     }
-    for partial in partials {
+    for (partial, scanned_identity) in partials {
         let refuse = |report: &mut DiscardPartialReport, reason: &str| {
             report.refused.push(format!("{}: {reason}", partial.name));
         };
@@ -448,15 +594,18 @@ pub fn discard_partial_snapshots(
                 }
             }
         }
-        // Re-check immediately before removal: what was a real
-        // directory at listing must still be one now.
-        if fs::symlink_metadata(job.snapshots_dir())
-            .map(|m| m.file_type().is_symlink() || !m.is_dir())
-            .unwrap_or(true)
-            || fs::symlink_metadata(&partial.dir)
-                .map(|m| m.file_type().is_symlink() || !m.is_dir())
-                .unwrap_or(true)
-        {
+        // Re-verify identity immediately before removal:
+        // what the scan judged must still be that same
+        // real directory (same file identity and mtime,
+        // under the same snapshots/), or it is refused --
+        // a partial swapped or written since the scan is
+        // never deleted on the scan's say-so.
+        if !revalidate_discard_target(
+            &job.snapshots_dir(),
+            snapshots_identity,
+            &partial.dir,
+            scanned_identity,
+        ) {
             refuse(&mut report, "changed since listing; re-check");
             continue;
         }
@@ -801,7 +950,18 @@ fn bounded_rows<T>(
 /// count first; exact only when the scan was not
 /// truncated, which the next line names). Read-only.
 pub fn partial_report_lines(job: &BackupJob) -> Vec<String> {
-    let (partials, truncation) = list_partial_snapshots_inner(job, true);
+    partial_report_lines_for(job, &scan_partial_snapshots(job))
+}
+
+/// [`partial_report_lines`] for an already-computed
+/// scan, so a caller that also acts on the scan (CLI
+/// exit code, agent log) prints lines from the same
+/// single scan it judged, never a second scan that
+/// could disagree under a racing writer or pay the
+/// examined-entries cap twice.
+pub fn partial_report_lines_for(job: &BackupJob, scan: &PartialScan) -> Vec<String> {
+    let partials = &scan.partials;
+    let truncation = scan.truncation;
     let mut lines = vec![format!(
         "job {}: {} partial snapshot(s) found under {}",
         report_name(&job.id),
@@ -828,7 +988,7 @@ pub fn partial_report_lines(job: &BackupJob) -> Vec<String> {
         }
         return lines;
     }
-    bounded_rows(&mut lines, &partials, "partial(s)", |p| {
+    bounded_rows(&mut lines, partials, "partial(s)", |p| {
         let mut line = format!("partial {}", report_name(&p.summary()));
         if let Some(mtime) = p.modified_unix {
             line += &format!("; modified unix {mtime}");
@@ -1690,5 +1850,218 @@ mod tests {
         assert!(!report.is_sound());
         let lines = catalog_report_lines_for(&job, &report);
         assert!(lines.iter().any(|l| l.contains("scan error:")), "{lines:?}");
+    }
+
+    #[test]
+    fn partial_report_lines_for_is_the_single_scan_it_judged() {
+        let (_dir, job, _src) = fixture("partial-single-scan");
+        run_backup(&job, 1_700_000_000).unwrap();
+        // Empty catalog: lines from the scan equal the
+        // rescanning convenience wrapper, and the scan
+        // carries the exit-0 decision data (none found,
+        // not truncated).
+        let scan = scan_partial_snapshots(&job);
+        assert!(scan.partials.is_empty() && !scan.truncated());
+        assert_eq!(
+            partial_report_lines_for(&job, &scan),
+            partial_report_lines(&job)
+        );
+        // A partial appearing after the scan does not leak
+        // into that scan's report or decision: report and
+        // exit code judge the same pass, never a second
+        // scan that could disagree.
+        let partial = job.snapshots_dir().join(".partial-20231114-221320");
+        fs::create_dir_all(&partial).unwrap();
+        let lines = partial_report_lines_for(&job, &scan);
+        assert!(lines[0].contains("0 partial"), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "no interrupted backup or bundle-import partials"),
+            "{lines:?}"
+        );
+        // The reverse: a scan that found the partial keeps
+        // reporting (and exiting 1 on) it after it vanishes,
+        // while a fresh scan sees the empty catalog.
+        let scan = scan_partial_snapshots(&job);
+        assert_eq!(scan.partials.len(), 1);
+        assert_eq!(
+            partial_report_lines_for(&job, &scan),
+            partial_report_lines(&job)
+        );
+        fs::remove_dir_all(&partial).unwrap();
+        let lines = partial_report_lines_for(&job, &scan);
+        assert!(lines[0].contains("1 partial"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains(".partial-20231114-221320")),
+            "{lines:?}"
+        );
+        assert!(partial_report_lines(&job)[0].contains("0 partial"));
+        // The bounded wrapper is the same single scan,
+        // truncation flag included.
+        let (partials, truncated) = list_partial_snapshots_bounded(&job);
+        assert!(partials.is_empty() && !truncated);
+    }
+
+    #[test]
+    fn partial_report_lines_for_truncation_wording_is_exact() {
+        let (_dir, job, _src) = fixture("partial-truncation-lines");
+        // Scan-cap truncation with nothing found: exact
+        // cap wording, no clean-catalog claim, and the
+        // scan still counts truncated (the CLI exits 1).
+        let scan = PartialScan {
+            partials: Vec::new(),
+            truncation: Some(PartialTruncation::ScanCap),
+        };
+        assert!(scan.truncated());
+        assert_eq!(
+            partial_report_lines_for(&job, &scan),
+            vec![
+                format!(
+                    "job {}: 0 partial snapshot(s) found under {}",
+                    job.id,
+                    job.snapshots_dir().display()
+                ),
+                format!(
+                    "partial list truncated after examining {MAX_PARTIAL_SCAN_ENTRIES} snapshots/ entries; partials past the cap, if any, are not listed -- clear the over-cap catalog (see --catalog-check); discard re-runs alone may never reach a partial behind over-cap junk"
+                ),
+                "no partials found within the scanned entries; the scan did not prove the rest of the directory holds none"
+                    .to_string(),
+            ]
+        );
+        assert_eq!(MAX_PARTIAL_SCAN_ENTRIES, 100_000);
+        // Kept-cap truncation names the kept bound, not
+        // the examined-entries cap.
+        let scan = PartialScan {
+            partials: vec![PartialSnapshot {
+                name: ".partial-20231114-221320".into(),
+                snapshot_id: "20231114-221320".into(),
+                kind: PartialKind::Backup,
+                dir: job.snapshots_dir().join(".partial-20231114-221320"),
+                has_manifest: false,
+                is_real_dir: true,
+                modified_unix: None,
+                checkpoint_files: None,
+            }],
+            truncation: Some(PartialTruncation::KeptCap),
+        };
+        assert!(scan.truncated());
+        let lines = partial_report_lines_for(&job, &scan);
+        assert_eq!(
+            lines[1],
+            format!("partial list truncated at {MAX_PARTIAL_SNAPSHOTS}; more partials exist")
+        );
+        assert!(lines[0].contains("1 partial"), "{lines:?}");
+    }
+
+    #[test]
+    fn discard_revalidation_refuses_anything_not_the_scanned_directory() {
+        let (_dir, job, _src) = fixture("discard-revalidate");
+        run_backup(&job, 1_700_000_000).unwrap();
+        let partial = job.snapshots_dir().join(".partial-20231114-221320");
+        fs::create_dir_all(&partial).unwrap();
+        let snapshots_identity = real_dir_identity(&job.snapshots_dir()).unwrap();
+        let (scanned, truncation) = list_partial_snapshots_inner(&job, false);
+        assert!(truncation.is_none());
+        let (snapshot, identity) = &scanned[0];
+        assert_eq!(snapshot.name, ".partial-20231114-221320");
+        let identity = identity.expect("real partial carries an identity");
+        // Unchanged: re-verifies, so discard proceeds.
+        assert!(revalidate_discard_target(
+            &job.snapshots_dir(),
+            snapshots_identity,
+            &partial,
+            Some(identity),
+        ));
+        // No scanned identity, or an unreadable mtime at
+        // scan time: not re-verified, never deleted.
+        assert!(!revalidate_discard_target(
+            &job.snapshots_dir(),
+            snapshots_identity,
+            &partial,
+            None,
+        ));
+        assert!(!revalidate_discard_target(
+            &job.snapshots_dir(),
+            snapshots_identity,
+            &partial,
+            Some(DirIdentity {
+                modified: None,
+                ..identity
+            }),
+        ));
+        // A directory whose mtime moved since the scan
+        // (entries added/removed, or a swapped-in
+        // directory) is not the one the scan judged.
+        assert!(!revalidate_discard_target(
+            &job.snapshots_dir(),
+            snapshots_identity,
+            &partial,
+            Some(DirIdentity {
+                modified: Some(UNIX_EPOCH),
+                ..identity
+            }),
+        ));
+        // snapshots/ itself swapped since the scan (a
+        // different file identity; its mtime alone is not
+        // compared, since deleting sibling partials moves
+        // it): the partial under it is not re-verified
+        // either. Std exposes no file identity off unix,
+        // so there this half is the real-dir re-check
+        // exercised by the symlink case below.
+        #[cfg(unix)]
+        {
+            assert!(!revalidate_discard_target(
+                &job.snapshots_dir(),
+                DirIdentity {
+                    file: (
+                        snapshots_identity.file.0,
+                        snapshots_identity.file.1.wrapping_add(1),
+                    ),
+                    ..snapshots_identity
+                },
+                &partial,
+                Some(identity),
+            ));
+            assert!(!revalidate_discard_target(
+                &job.snapshots_dir(),
+                snapshots_identity,
+                &partial,
+                Some(DirIdentity {
+                    file: (identity.file.0, identity.file.1.wrapping_add(1)),
+                    ..identity
+                }),
+            ));
+        }
+        // The partial replaced by a symlink or removed
+        // outright after the scan: refused, target (if
+        // any) untouched.
+        fs::remove_dir_all(&partial).unwrap();
+        assert!(!revalidate_discard_target(
+            &job.snapshots_dir(),
+            snapshots_identity,
+            &partial,
+            Some(identity),
+        ));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(job.snapshots_dir(), &partial).unwrap();
+            assert!(!revalidate_discard_target(
+                &job.snapshots_dir(),
+                snapshots_identity,
+                &partial,
+                Some(identity),
+            ));
+            fs::remove_file(&partial).unwrap();
+        }
+        // End to end, an unchanged partial still discards
+        // through the revalidation gate.
+        fs::create_dir_all(&partial).unwrap();
+        let report = discard_partial_snapshots(&job, 1_700_100_000, 0).unwrap();
+        assert_eq!(
+            report.discarded,
+            vec![".partial-20231114-221320".to_string()]
+        );
+        assert!(!partial.exists());
     }
 }
