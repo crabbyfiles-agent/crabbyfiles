@@ -4849,12 +4849,7 @@ mod auth5_tests {
 mod auth6_tests {
     use super::*;
 
-    fn unhex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
+    use foundation::text::unhex;
 
     #[test]
     fn auth6_ed25519_torsion_and_off_curve_refused() {
@@ -4944,12 +4939,7 @@ mod auth7_tests {
 mod auth8_tests {
     use super::*;
 
-    fn unhex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
+    use foundation::text::unhex;
 
     #[test]
     fn auth8_rsa_exponent_shape_checked_before_bigint_work() {
