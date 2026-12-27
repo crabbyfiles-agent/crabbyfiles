@@ -21,12 +21,7 @@ pub const MAX_HEALTH_ROWS: usize = 500;
 pub const STALE_DAYS: i64 = 180;
 
 fn clean(s: &str, max: usize) -> String {
-    s.chars()
-        .filter(|c| !c.is_control())
-        .take(max)
-        .collect::<String>()
-        .trim()
-        .to_string()
+    foundation::text::clean_line(s, max)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
