@@ -143,8 +143,13 @@ fn capped_clean(s: &str, cap: usize) -> String {
     redact_capped_text(s, cap)
 }
 
+/// GUI display cap in chars; `gui_clean` may append one
+/// ellipsis marker past it, so cleaned text can be
+/// `GUI_TEXT_CAP + 1` chars.
+const GUI_TEXT_CAP: usize = 4096;
+
 fn gui_clean(s: &str) -> String {
-    capped_clean(s, 4096)
+    capped_clean(s, GUI_TEXT_CAP)
 }
 
 /// Sanitized, capped echo of a path/value in terminal output:
@@ -191,7 +196,13 @@ impl Text {
         let k = p.scale();
         let ds = size * k;
         let mut pen = x;
-        for ch in s.chars().take(4096) {
+        // Draw every cleaned char: `gui_clean` already caps
+        // at GUI_TEXT_CAP chars plus the ellipsis marker, and
+        // `width` measures that whole string. A take(cap)
+        // here dropped the marker (char cap + 1) while width
+        // still counted it, so truncation looked silent and
+        // right/center alignment was off by the marker.
+        for ch in s.chars() {
             let key = (ch, (ds * 16.0).round() as u32);
             let mut cache = self.cache.borrow_mut();
             if cache.len() >= 4096 && !cache.contains_key(&key) {
@@ -254,19 +265,24 @@ impl Text {
         out
     }
     fn fit(&self, s: &str, size: f32, max: f32) -> String {
-        // No room even for the ellipsis: draw nothing rather
-        // than an ellipsis overflowing its panel.
+        // No width at all: draw nothing. Any positive width
+        // with content, though, must not vanish silently:
+        // content that fits is returned whole (even when it
+        // is narrower than the ellipsis), and content that
+        // does not fit collapses to the ellipsis marker
+        // below, even if the marker itself overflows a
+        // sub-ellipsis panel.
         if !max.is_finite() || max <= 0.0 {
             return String::new();
         }
         let s = &gui_clean(s);
+        if s.is_empty() {
+            return String::new();
+        }
         // Incremental width with a char ceiling: re-measuring a
         // growing prefix per char is O(n^2) on a hostile label
         // (e.g. hundreds of thousands of zero-width chars).
         let ellipsis_w = self.width("…", size);
-        if max < ellipsis_w {
-            return String::new();
-        }
         let mut out = String::new();
         let mut w = 0.0f32;
         for ch in s.chars().take(512) {
@@ -316,7 +332,21 @@ impl Text {
             // to fit, not drawn overflowing the panel edge.
             let word = if self.width(&word, size) > max_w {
                 truncated = true;
-                self.fit(&word, size, max_w)
+                let fitted = self.fit(&word, size, max_w);
+                if fitted == "…" {
+                    // No content char fits beside the marker
+                    // at this width. With nothing wrapped yet
+                    // the marker alone is the result (never a
+                    // silent empty, never one ellipsis line
+                    // per word); with lines already wrapped,
+                    // stop and let the truncation marking
+                    // below put the marker on the last line.
+                    if cur.is_empty() && lines.is_empty() {
+                        return vec![fitted];
+                    }
+                    break;
+                }
+                fitted
             } else {
                 word
             };
@@ -354,6 +384,11 @@ impl Text {
                     *last = marked;
                 }
             }
+        }
+        if lines.is_empty() && s.chars().any(|c| !c.is_whitespace()) {
+            // Content existed but no word produced a line at
+            // this width: a lone marker, never silent empty.
+            return vec!["…".into()];
         }
         lines
     }
@@ -3806,12 +3841,14 @@ fn chord_allows(key: Key, m: Modifiers) -> bool {
 /// Committed text admitted into dialog fields: no control
 /// or bidi/format characters (a pasted label must not carry
 /// escapes/overrides into the field, the plan or the audit).
+/// Delegates to lib's `has_format_or_control` — the exact
+/// extended format set `sanitize_text`/`validate_label`
+/// enforce (Mongolian/Egyptian format controls, tag and
+/// variation-selector supplements, noncharacters, blank
+/// fillers, line/paragraph separators, ...) — rather than
+/// a local subset that drifts from it.
 fn input_char_ok(c: char) -> bool {
-    !c.is_control()
-        && !matches!(c,
-            '\u{00ad}' | '\u{061c}' | '\u{180b}'..='\u{180f}'
-            | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}')
+    !has_format_or_control(c)
 }
 
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
@@ -4075,8 +4112,10 @@ fn print_once(state: &RecoveryState) {
 
 /// One-shot report text. Every interpolated string is
 /// sanitized (including nominally-static provider/platform/
-/// status names) and capped, so scan-derived text cannot
-/// inject terminal escapes or flood the output.
+/// status names) and capped, and each composed line is
+/// re-cleaned whole, so scan-derived text cannot inject
+/// terminal escapes, flood the output, or split a
+/// credential across fields past the redactor.
 fn render_once(state: &RecoveryState) -> String {
     use std::fmt::Write as _;
     // echo_capped redacts before it caps; no pre-truncation
@@ -4158,7 +4197,22 @@ fn render_once(state: &RecoveryState) -> String {
         out,
         "Destructive actions are disabled; create stops at a gated plan."
     );
-    out
+    // Whole-line re-clean of the composed report: per-field
+    // cleaning cannot see a credential split across fields
+    // (a point label of `password` beside a provider id
+    // holding the secret composes into a spaced credential
+    // on one line; a label already redacted to
+    // `password=[redacted]` can likewise be continued by
+    // the next field). Running `echo_capped` over each
+    // composed line redacts those cross-field joins and
+    // caps the line as a whole. Field text was sanitized
+    // above, so composed lines contain no raw newlines to
+    // split on here.
+    let mut cleaned = String::new();
+    for line in out.lines() {
+        let _ = writeln!(cleaned, "{}", echo_capped(line));
+    }
+    cleaned
 }
 
 /// Refuse a render destination that would be written through a symlink:
@@ -6059,6 +6113,27 @@ mod recovery_depth2_tests {
     }
 
     #[test]
+    fn render_once_cross_field_credential_redacted() {
+        // Key in one field, secret in the next: per-field
+        // cleaning sees neither as a credential, but the
+        // composed line is a spaced credential and the
+        // whole-line re-clean must redact it.
+        let mut state = sample_state(now_unix());
+        state.points[0].label = "password".into();
+        state.points[0].provider_id = "hunter2secretvalue".into();
+        let out = render_once(&state);
+        assert!(!out.contains("hunter2"), "{out}");
+        // Marker continuation across fields: the label
+        // redacts per-field to `password=[redacted]`, and
+        // the provider field continues the secret.
+        state.points[0].label = "password=hunter2secretvalue".into();
+        state.points[0].provider_id = "continuationsecretvalue".into();
+        let out = render_once(&state);
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(!out.contains("continuationsecret"), "{out}");
+    }
+
+    #[test]
     fn residual_redaction_forms_before_cap() {
         // Spaced colon, percent-encoded and Digest forms
         // redact in GUI/status/echo sinks, including when
@@ -6251,6 +6326,17 @@ mod recovery_depth2_tests {
             );
             assert!(!fitted.contains("hunter2"), "{fitted}");
         }
+        // Cap plus marker: cleaned text is GUI_TEXT_CAP
+        // chars plus the ellipsis, and width measures that
+        // whole string — draw iterates all of it, so the
+        // marker is drawn, not dropped past the cap.
+        let cleaned = gui_clean(&"a".repeat(9000));
+        assert_eq!(cleaned.chars().count(), GUI_TEXT_CAP + 1);
+        assert!(cleaned.ends_with('…'));
+        assert_eq!(
+            text.width(&"a".repeat(9000), 13.0),
+            text.width(&cleaned, 13.0)
+        );
         let lines = text.wrap("password=hunter2secretvalue", 13.0, 100.0, 3);
         assert!(
             !lines.is_empty() && lines.iter().all(|l| !l.is_empty()),
@@ -6270,6 +6356,28 @@ mod recovery_depth2_tests {
         };
         assert_eq!(text.fit("hello", 13.0, 0.0), "");
         assert_eq!(text.fit("hello", 13.0, -5.0), "");
+        // Narrow positive width: content never vanishes
+        // silently. Sub-ellipsis width still yields the
+        // marker; content narrower than the marker that
+        // fits is kept whole; empty stays empty.
+        let ell = text.width("…", 13.0);
+        assert_eq!(text.fit("hello", 13.0, ell / 2.0), "…");
+        assert_eq!(text.fit("", 13.0, ell / 2.0), "");
+        assert_eq!(text.fit("i", 13.0, text.width("i", 13.0)), "i");
+        assert_eq!(
+            text.wrap("hello world", 13.0, ell / 2.0, 3),
+            vec!["…".to_string()]
+        );
+        // Width where no content char fits beside the
+        // marker collapses to one marker line, not one
+        // ellipsis line per word.
+        assert_eq!(
+            text.wrap("abcd efgh", 13.0, ell * 1.02, 3),
+            vec!["…".to_string()]
+        );
+        assert!(text.wrap("", 13.0, ell / 2.0, 3).is_empty());
+        assert!(text.wrap("   ", 13.0, ell / 2.0, 3).is_empty());
+        assert!(text.wrap("hello", 13.0, 0.0, 3).is_empty());
         let lines = text.wrap(&"word ".repeat(80), 13.0, 200.0, 2);
         assert_eq!(lines.len(), 2);
         assert!(lines[1].ends_with('…'), "{lines:?}");
@@ -6290,10 +6398,48 @@ mod recovery_depth2_tests {
             && r.y() >= 0.0
             && r.right() <= 700.0
             && r.bottom() <= 500.0));
-        // Input filter drops control/format chars.
+        // Input filter drops control/format chars, in exact
+        // parity with lib's extended format set (including
+        // ranges the old local subset missed).
         assert!(input_char_ok('a'));
         assert!(!input_char_ok('\u{1b}'));
         assert!(!input_char_ok('\u{202e}'));
         assert!(!input_char_ok('\n'));
+        for c in [
+            'a',
+            'é',
+            '…',
+            ' ',
+            '\u{1b}',
+            '\n',
+            '\u{034f}',
+            '\u{115f}',
+            '\u{17b4}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{fffe}',
+            '\u{1fffe}',
+            '\u{1d173}',
+            '\u{13430}',
+            '\u{fdd0}',
+            '\u{e0001}',
+            '\u{e0100}',
+        ] {
+            assert_eq!(input_char_ok(c), !has_format_or_control(c), "{c:?}");
+        }
+        for c in [
+            '\u{034f}',
+            '\u{2028}',
+            '\u{2800}',
+            '\u{ffa0}',
+            '\u{fffe}',
+            '\u{e0001}',
+        ] {
+            assert!(!input_char_ok(c), "{c:?}");
+        }
     }
 }
