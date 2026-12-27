@@ -7,7 +7,8 @@
 //! conditional and streaming PUT/MOVE/COPY/PROPPATCH/LOCK/UNLOCK and
 //! bounded recursive listing),
 //! and an FTP client (extended passive mode per RFC 2428 with
-//! classic PASV fallback, incl. recursive folder
+//! classic PASV fallback, streaming RETR to a writer via
+//! [`FtpClient::retr_to_writer`], incl. recursive folder
 //! upload/download/delete; FEAT discovery with RFC 3659 MLSD
 //! machine-readable listings preferred over locale-shaped LIST
 //! when the server advertises MLST, LIST as the fallback; RFC 3659
@@ -388,7 +389,8 @@ pub const MAX_HTTP_HEADERS: usize = 256;
 /// FTP listing transfer (MLSD/LIST): ~320 B/entry at the
 /// 100,000-entry walk budget.
 pub const MAX_FTP_LISTING_BYTES: u64 = 32 * 1024 * 1024;
-/// One FTP file transfer held in memory (SFTP precedent).
+/// Default cap for one FTP file transfer, buffered or streamed
+/// (SFTP precedent); streaming callers may set their own cap.
 pub const MAX_FTP_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 /// Whole multi-line FTP control reply (FEAT/MLST payloads).
 pub const MAX_FTP_REPLY_BYTES: u64 = 1024 * 1024;
@@ -2268,6 +2270,48 @@ pub struct FtpEntry {
     pub modified_unix: Option<i64>,
 }
 
+/// Copy one FTP data connection to `writer` in bounded chunks:
+/// the streaming core behind
+/// [`FtpClient::transfer_to_writer`], split out so short reads,
+/// the exact-cap boundary, cancellation, and writer failure
+/// are unit-testable over in-memory streams. Writes at most
+/// `cap` bytes; one probe byte past the cap proves the
+/// transfer is longer and fails it after the cap prefix.
+/// `progress(bytes_written, 0)` after each chunk, `false`
+/// cancels. Returns the bytes written.
+fn stream_ftp_data_to_writer(
+    reader: &mut dyn Read,
+    cap: u64,
+    writer: &mut dyn Write,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<u64> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut written: u64 = 0;
+    loop {
+        let remaining = cap - written;
+        // Read at most one byte past the cap so an over-cap
+        // transfer is detected without buffering it.
+        let want = if remaining >= buf.len() as u64 {
+            buf.len()
+        } else {
+            (remaining + 1) as usize
+        };
+        let n = read_retrying_interrupted(reader, &mut buf[..want])?;
+        if n == 0 {
+            return Ok(written);
+        }
+        if n as u64 > remaining {
+            writer.write_all(&buf[..remaining as usize])?;
+            return invalid(format!("ftp transfer exceeds {cap} byte cap"));
+        }
+        writer.write_all(&buf[..n])?;
+        written += n as u64;
+        if !progress(written, 0) {
+            return invalid(format!("ftp transfer cancelled after {written} bytes"));
+        }
+    }
+}
+
 pub struct FtpClient {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -2463,30 +2507,58 @@ impl FtpClient {
 
     /// Run a transfer command over a fresh passive data
     /// connection, refusing a transfer over `cap` bytes
-    /// (cut at cap+1, judged by bytes actually read).
+    /// (judged by bytes actually read). Buffered form of
+    /// [`FtpClient::transfer_to_writer`].
     fn transfer(&mut self, command: &str, cap: u64) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.transfer_to_writer(command, cap, &mut bytes, &mut |_, _| true)?;
+        Ok(bytes)
+    }
+
+    /// Streaming form of [`FtpClient::transfer`]: copy the data
+    /// connection to `writer` in bounded chunks, never holding
+    /// the transfer whole in memory, and return the bytes
+    /// written. At most `cap` bytes reach `writer`; a transfer
+    /// longer than `cap` writes exactly that prefix, then fails
+    /// with a byte-cap error. `progress(bytes_written, 0)` runs
+    /// after each chunk (total unknown, as in the recursive
+    /// walks); returning `false` cancels cooperatively after
+    /// that chunk. On cap/cancel/writer/read failure the data
+    /// connection is dropped and the final control reply is
+    /// drained best-effort, so the session stays usable for the
+    /// next item when the server answers; bytes already written
+    /// stay written, so callers discard or resume the partial
+    /// output themselves.
+    fn transfer_to_writer(
+        &mut self,
+        command: &str,
+        cap: u64,
+        writer: &mut dyn Write,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<u64> {
         let mut data = self.passive_connect()?;
         let (code, message) = self.command(command)?;
         if code != 150 && code != 125 {
             return Err(NetError::Ftp { code, message });
         }
-        let mut bytes = Vec::new();
-        Read::by_ref(&mut data)
-            .take(cap + 1)
-            .read_to_end(&mut bytes)?;
+        let result = stream_ftp_data_to_writer(&mut data, cap, writer, progress);
         drop(data);
-        if bytes.len() as u64 > cap {
-            // Drain the final reply so the session stays usable
-            // for the next item; a cap refusal is per-transfer,
-            // not a broken session.
-            let _ = self.read_reply();
-            return invalid(format!("ftp transfer exceeds {cap} byte cap"));
+        match result {
+            Ok(written) => {
+                let (code, message) = self.read_reply()?;
+                if code != 226 && code != 250 {
+                    return Err(NetError::Ftp { code, message });
+                }
+                Ok(written)
+            }
+            Err(e) => {
+                // Drain the final reply so the session stays
+                // usable for the next item; a cap/cancel/writer
+                // refusal is per-transfer, not a broken session.
+                let _ = self.read_reply();
+                Err(e)
+            }
         }
-        let (code, message) = self.read_reply()?;
-        if code != 226 && code != 250 {
-            return Err(NetError::Ftp { code, message });
-        }
-        Ok(bytes)
     }
 
     /// Probe FEAT once (RFC 2389) and cache the advertised feature
@@ -2629,6 +2701,41 @@ impl FtpClient {
     }
 
     fn retr_from_capped(&mut self, path: &str, offset: u64, cap: u64) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.retr_from_to_writer(path, offset, cap, &mut bytes, &mut |_, _| true)?;
+        Ok(bytes)
+    }
+
+    /// Stream `path` to `writer` in bounded chunks instead of
+    /// buffering it whole like [`FtpClient::retr`], capped at
+    /// [`MAX_FTP_FILE_BYTES`]. Returns the bytes written; see
+    /// [`FtpClient::retr_from_to_writer`] for cap, progress, and
+    /// cancellation semantics.
+    pub fn retr_to_writer(&mut self, path: &str, writer: &mut dyn Write) -> Result<u64> {
+        self.retr_from_to_writer(path, 0, MAX_FTP_FILE_BYTES, writer, &mut |_, _| true)
+    }
+
+    /// Streaming [`FtpClient::retr_from`]: download `path` from
+    /// byte `offset` (RFC 959 `REST` when `offset > 0`, refused
+    /// `REST` surfaced, never silently restarted from zero) to
+    /// `writer` in bounded chunks, writing at most `cap` bytes
+    /// and failing with a byte-cap error past that prefix.
+    /// `progress(bytes_written, 0)` runs after each chunk;
+    /// returning `false` cancels after that chunk with a
+    /// cancelled error. Writer and data-connection errors
+    /// surface as-is after the final control reply is drained
+    /// best-effort, keeping the session usable when the server
+    /// answers. Bytes already written stay written on any
+    /// failure, so the caller owns discarding/resuming the
+    /// partial output.
+    pub fn retr_from_to_writer(
+        &mut self,
+        path: &str,
+        offset: u64,
+        cap: u64,
+        writer: &mut dyn Write,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<u64> {
         if path.is_empty() || path.contains(['\r', '\n']) {
             return invalid(format!("bad ftp path: {path:?}"));
         }
@@ -2636,7 +2743,7 @@ impl FtpClient {
         if offset > 0 {
             self.expect(&format!("REST {offset}"), &[350])?;
         }
-        self.transfer(&format!("RETR {path}"), cap)
+        self.transfer_to_writer(&format!("RETR {path}"), cap, writer, progress)
     }
 
     /// Size of `path` in bytes via RFC 3659 `SIZE` (`213 <bytes>`),
@@ -4109,6 +4216,164 @@ mod tests {
         assert_eq!(ftp.stor_reader("up.bin", &mut reader).unwrap(), 4);
         assert_eq!(*uploaded.lock().unwrap(), vec![9, 8, 7, 6]);
         ftp.quit();
+    }
+
+    #[test]
+    fn chief1911_ftp_retr_to_writer_streams_with_progress_and_rest() {
+        let (port, _commands, _uploaded) = mock_ftp();
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        let mut out: Vec<u8> = Vec::new();
+        let mut seen: Vec<(u64, u64)> = Vec::new();
+        let written = ftp
+            .retr_from_to_writer(
+                "hello.txt",
+                0,
+                MAX_FTP_FILE_BYTES,
+                &mut out,
+                &mut |done, total| {
+                    seen.push((done, total));
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(written, 5);
+        assert_eq!(out, b"hello");
+        assert_eq!(seen, [(5, 0)]);
+        // Convenience form and the buffered API both still work
+        // on the same session.
+        let mut out2: Vec<u8> = Vec::new();
+        assert_eq!(ftp.retr_to_writer("hello.txt", &mut out2).unwrap(), 5);
+        assert_eq!(out2, b"hello");
+        assert_eq!(ftp.retr("hello.txt").unwrap(), b"hello");
+        ftp.quit();
+
+        // Streaming from a REST offset sends REST before RETR
+        // and streams only the tail.
+        let (port, commands) = mock_ftp_resume(true);
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        let mut tail: Vec<u8> = Vec::new();
+        let written = ftp
+            .retr_from_to_writer("/pub/Docs/a.txt", 2, 100, &mut tail, &mut |_, _| true)
+            .unwrap();
+        assert_eq!(written, 3);
+        assert_eq!(tail, b"pha");
+        ftp.quit();
+        let commands = commands.lock().unwrap();
+        let rest = commands
+            .iter()
+            .position(|c| c == "REST 2")
+            .expect("REST sent");
+        let retr = commands
+            .iter()
+            .position(|c| c == "RETR /pub/Docs/a.txt")
+            .expect("RETR sent");
+        assert!(rest < retr, "{commands:?}");
+    }
+
+    #[test]
+    fn chief1911_ftp_retr_cap_cancel_writer_error_keep_session() {
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "chief1911 writer boom",
+                ))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (port, _commands, _uploaded) = mock_ftp();
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        // Over cap: exactly the cap prefix reaches the writer.
+        let mut out: Vec<u8> = Vec::new();
+        let err = ftp
+            .retr_from_to_writer("hello.txt", 0, 4, &mut out, &mut |_, _| true)
+            .unwrap_err();
+        assert!(err.to_string().contains("byte cap"), "{err}");
+        assert_eq!(out, b"hell");
+        assert_eq!(ftp.retr("hello.txt").unwrap(), b"hello");
+        // Exact cap succeeds (probe byte sees EOF, not excess).
+        let mut out: Vec<u8> = Vec::new();
+        assert_eq!(
+            ftp.retr_from_to_writer("hello.txt", 0, 5, &mut out, &mut |_, _| true)
+                .unwrap(),
+            5
+        );
+        assert_eq!(out, b"hello");
+        // Cancel after the first chunk.
+        let mut out: Vec<u8> = Vec::new();
+        let err = ftp
+            .retr_from_to_writer("hello.txt", 0, 100, &mut out, &mut |_, _| false)
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert_eq!(out, b"hello");
+        assert_eq!(ftp.retr("hello.txt").unwrap(), b"hello");
+        // Writer failure surfaces and the session stays usable.
+        let err = ftp
+            .retr_from_to_writer("hello.txt", 0, 100, &mut FailingWriter, &mut |_, _| true)
+            .unwrap_err();
+        assert!(err.to_string().contains("chief1911 writer boom"), "{err}");
+        assert_eq!(ftp.retr("hello.txt").unwrap(), b"hello");
+        ftp.quit();
+    }
+
+    #[test]
+    fn chief1911_ftp_stream_core_short_reads_and_boundaries() {
+        // Reader yielding at most 2 bytes per call, with an
+        // Interrupted error sprinkled in: the core coalesces
+        // short reads and reports cumulative progress.
+        struct ShortReader {
+            data: Vec<u8>,
+            pos: usize,
+            interrupted: bool,
+        }
+        impl Read for ShortReader {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if !self.interrupted && self.pos == 4 {
+                    self.interrupted = true;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "again"));
+                }
+                let n = (self.data.len() - self.pos).min(out.len()).min(2);
+                out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        let data = b"123456789".to_vec();
+        let mut reader = ShortReader {
+            data: data.clone(),
+            pos: 0,
+            interrupted: false,
+        };
+        let mut out: Vec<u8> = Vec::new();
+        let mut seen: Vec<u64> = Vec::new();
+        let written = stream_ftp_data_to_writer(&mut reader, 9, &mut out, &mut |done, _| {
+            seen.push(done);
+            true
+        })
+        .unwrap();
+        assert_eq!(written, 9);
+        assert_eq!(out, data);
+        assert_eq!(seen, [2, 4, 6, 8, 9]);
+        // Cap 0 over a non-empty stream: nothing written, cap error.
+        let mut reader = io::Cursor::new(b"x".to_vec());
+        let mut out: Vec<u8> = Vec::new();
+        let err =
+            stream_ftp_data_to_writer(&mut reader, 0, &mut out, &mut |_, _| true).unwrap_err();
+        assert!(err.to_string().contains("byte cap"), "{err}");
+        assert!(out.is_empty());
+        // Empty stream at cap 0 is a clean zero.
+        let mut reader = io::Cursor::new(Vec::new());
+        let mut out: Vec<u8> = Vec::new();
+        assert_eq!(
+            stream_ftp_data_to_writer(&mut reader, 0, &mut out, &mut |_, _| true).unwrap(),
+            0
+        );
     }
 
     /// Drain a streamed body in fixed-size pieces, returning

@@ -26,9 +26,11 @@
 //! (a server that cannot do curve25519 + AES-128-GCM is rejected
 //! during negotiation), no certificates/agent/encrypted private keys
 //! (bcrypt KDF not implemented), no `ssh-rsa` (SHA-1) signatures,
-//! one channel per connection, and whole-file reads are buffered in
-//! memory by `read_file` (`write_file_reader` streams uploads in
-//! bounded chunks; `write_file` is its in-memory convenience form).
+//! one channel per connection. `read_file` buffers a whole file
+//! in memory; `read_file_to_writer` / `read_file_from_to_writer`
+//! stream downloads to a writer in bounded read-at-offset
+//! chunks, and `write_file_reader` streams uploads likewise
+//! (`write_file` is its in-memory convenience form).
 
 use foundation::aes::aes_gcm_decrypt;
 use foundation::aes::aes_gcm_encrypt;
@@ -1405,8 +1407,68 @@ const MAX_CHANNEL_PACKET: u32 = 32768;
 /// SFTP READ/WRITE chunk and pipeline depth for whole-file transfer.
 const IO_CHUNK: usize = 32768;
 const PIPELINE_DEPTH: usize = 16;
-/// Whole-file helpers refuse to buffer more than this.
+/// Whole-file helpers refuse to buffer more than this; it is
+/// also the default cap for streaming reads to a writer.
 const MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Streaming read-at-offset core behind
+/// [`SftpClient::read_file_from_to_writer`], split out so
+/// short reads, EOF, the exact-cap boundary, cancellation, and
+/// offset overflow are unit-testable without a server.
+/// `read_at(offset, want)` returns the DATA payload for one
+/// READ, or `None` on EOF status. Requests are one
+/// [`IO_CHUNK`] at increasing offsets (one probe byte past
+/// `cap` near the boundary); a short or empty payload is
+/// handled by continuing / stopping respectively, never by
+/// assuming the file ended at a short read. Writes at most
+/// `cap` bytes and returns the count written.
+fn stream_sftp_read_at(
+    offset: u64,
+    cap: u64,
+    writer: &mut dyn Write,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+    read_at: &mut dyn FnMut(u64, u32) -> Result<Option<Vec<u8>>>,
+) -> Result<u64> {
+    if offset.checked_add(cap).is_none() {
+        return Err(SftpError::Unsupported(format!(
+            "sftp read offset {offset} + cap {cap} overflows"
+        )));
+    }
+    let mut at = offset;
+    let mut written: u64 = 0;
+    loop {
+        let remaining = cap - written;
+        let want = if remaining >= IO_CHUNK as u64 {
+            IO_CHUNK as u32
+        } else {
+            // remaining < IO_CHUNK, so remaining + 1 fits u32;
+            // the probe byte proves an over-cap file.
+            (remaining + 1) as u32
+        };
+        let Some(data) = read_at(at, want)? else {
+            return Ok(written);
+        };
+        if data.is_empty() {
+            return Ok(written);
+        }
+        if data.len() as u64 > remaining {
+            writer.write_all(&data[..remaining as usize])?;
+            return Err(SftpError::Unsupported(format!(
+                "sftp read exceeds {cap} byte cap"
+            )));
+        }
+        writer.write_all(&data)?;
+        written += data.len() as u64;
+        at = at
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| SftpError::Unsupported(format!("sftp read offset {at} overflows")))?;
+        if !progress(written, 0) {
+            return Err(SftpError::Unsupported(format!(
+                "sftp read cancelled after {written} bytes"
+            )));
+        }
+    }
+}
 
 pub struct SftpClient {
     transport: Transport,
@@ -2053,6 +2115,81 @@ impl SftpClient {
         let result = self.read_handle_all(&handle);
         let _ = self.close_handle(&handle);
         result
+    }
+
+    /// Stream a whole file to `writer` in bounded chunks
+    /// instead of buffering it like [`SftpClient::read_file`],
+    /// capped at the whole-file ceiling. Returns the bytes
+    /// written; see [`SftpClient::read_file_from_to_writer`]
+    /// for cap, progress, and cancellation semantics.
+    pub fn read_file_to_writer(&mut self, path: &str, writer: &mut dyn Write) -> Result<u64> {
+        self.read_file_from_to_writer(path, 0, MAX_FILE_BYTES, writer, &mut |_, _| true)
+    }
+
+    /// Stream `path` starting at byte `offset` to `writer`:
+    /// sequential SFTP READs at increasing offsets (one
+    /// [`IO_CHUNK`] at a time, so memory stays bounded however
+    /// large the file), writing at most `cap` bytes and failing
+    /// with a byte-cap error past that prefix. A short DATA
+    /// reply is not EOF: reading continues at the next offset
+    /// until the server answers EOF status (an empty DATA reply
+    /// is also taken as EOF, so a misbehaving server cannot
+    /// spin the loop). `offset + cap` overflowing `u64` is
+    /// refused before the file is opened. `progress(written, 0)` runs after each chunk (total unknown);
+    /// returning `false` cancels after that chunk. The handle
+    /// is always closed and the first error wins over a close
+    /// error; bytes already written stay written on any
+    /// failure, so the caller owns discarding/resuming the
+    /// partial output.
+    pub fn read_file_from_to_writer(
+        &mut self,
+        path: &str,
+        offset: u64,
+        cap: u64,
+        writer: &mut dyn Write,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<u64> {
+        if offset.checked_add(cap).is_none() {
+            return Err(SftpError::Unsupported(format!(
+                "sftp read offset {offset} + cap {cap} overflows"
+            )));
+        }
+        let mut w = Writer::default();
+        w.text(path).u32(FXF_READ).u32(0); // empty attrs
+        let handle = self.expect_handle(fxp::OPEN, &w.finish(), "open")?;
+        let result = self.read_handle_to_writer(&handle, offset, cap, writer, progress);
+        let close = self.close_handle(&handle);
+        result.and_then(|written| close.map(|()| written))
+    }
+
+    fn read_handle_to_writer(
+        &mut self,
+        handle: &[u8],
+        offset: u64,
+        cap: u64,
+        writer: &mut dyn Write,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<u64> {
+        stream_sftp_read_at(offset, cap, writer, progress, &mut |at, want| {
+            let mut w = Writer::default();
+            w.string(handle).u64(at).u32(want);
+            let response = self.call(fxp::READ, &w.finish())?;
+            if let Some((code, message)) = Self::status_of(&response) {
+                if code == status::EOF {
+                    return Ok(None);
+                }
+                return Err(SftpError::Status { code, message });
+            }
+            if response.first() != Some(&fxp::DATA) {
+                return proto("unexpected response to read");
+            }
+            let mut r = Reader::new(&response[5..]);
+            let data = r.string()?.to_vec();
+            if data.len() > want as usize {
+                return proto("read returned more than requested");
+            }
+            Ok(Some(data))
+        })
     }
 
     fn read_handle_all(&mut self, handle: &[u8]) -> Result<Vec<u8>> {
@@ -3377,6 +3514,211 @@ mod tests {
             connect_mock(&server, &SftpAuth::PublicKeyEd25519(seed), &mut |_| true).unwrap();
         assert_eq!(client.read_file("hello.txt").unwrap(), b"hello sftp\n");
         client.disconnect();
+    }
+
+    #[test]
+    fn chief1911_sftp_read_to_writer_streams_from_offset() {
+        let server = spawn_mock(true);
+        let mut client = connect_mock(
+            &server,
+            &SftpAuth::Password("wonderland".into()),
+            &mut |_| true,
+        )
+        .unwrap();
+        // Whole file to a writer, larger than one IO_CHUNK, with
+        // cumulative progress; buffered read_file still agrees.
+        let mut out: Vec<u8> = Vec::new();
+        let mut seen: Vec<u64> = Vec::new();
+        let written = client
+            .read_file_from_to_writer(
+                "/home/alice/docs/big.bin",
+                0,
+                MAX_FILE_BYTES,
+                &mut out,
+                &mut |done, _| {
+                    seen.push(done);
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(written, 200_000);
+        assert_eq!(out.len(), 200_000);
+        assert!(out.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8));
+        assert!(seen.len() > 1, "chunked progress: {seen:?}");
+        assert_eq!(*seen.last().unwrap(), 200_000);
+        assert!(seen.windows(2).all(|w| w[0] < w[1]), "{seen:?}");
+        assert_eq!(client.read_file("/home/alice/docs/big.bin").unwrap(), out);
+        // Read at an offset: only the tail streams.
+        let mut tail: Vec<u8> = Vec::new();
+        let written = client
+            .read_file_from_to_writer("/home/alice/hello.txt", 6, 100, &mut tail, &mut |_, _| true)
+            .unwrap();
+        assert_eq!(written, 5);
+        assert_eq!(tail, b"sftp\n");
+        // Offset at/past EOF is a clean zero, not an error.
+        let mut none: Vec<u8> = Vec::new();
+        assert_eq!(
+            client
+                .read_file_from_to_writer(
+                    "/home/alice/hello.txt",
+                    11,
+                    100,
+                    &mut none,
+                    &mut |_, _| true,
+                )
+                .unwrap(),
+            0
+        );
+        assert!(none.is_empty());
+        // Convenience form.
+        let mut whole: Vec<u8> = Vec::new();
+        assert_eq!(
+            client
+                .read_file_to_writer("/home/alice/hello.txt", &mut whole)
+                .unwrap(),
+            11
+        );
+        assert_eq!(whole, b"hello sftp\n");
+        client.disconnect();
+    }
+
+    #[test]
+    fn chief1911_sftp_read_cap_cancel_overflow_and_writer_error() {
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "chief1911 writer boom",
+                ))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let server = spawn_mock(true);
+        let mut client = connect_mock(
+            &server,
+            &SftpAuth::Password("wonderland".into()),
+            &mut |_| true,
+        )
+        .unwrap();
+        // Over cap: exactly the cap prefix reaches the writer.
+        let mut out: Vec<u8> = Vec::new();
+        let err = client
+            .read_file_from_to_writer("/home/alice/hello.txt", 0, 4, &mut out, &mut |_, _| true)
+            .unwrap_err();
+        assert!(err.to_string().contains("byte cap"), "{err}");
+        assert_eq!(out, b"hell");
+        // Exact cap succeeds; the probe read sees EOF.
+        let mut out: Vec<u8> = Vec::new();
+        assert_eq!(
+            client
+                .read_file_from_to_writer("/home/alice/hello.txt", 0, 11, &mut out, &mut |_, _| {
+                    true
+                })
+                .unwrap(),
+            11
+        );
+        assert_eq!(out, b"hello sftp\n");
+        // Cancel after the first chunk; handle closed, session usable.
+        let mut out: Vec<u8> = Vec::new();
+        let err = client
+            .read_file_from_to_writer(
+                "/home/alice/docs/big.bin",
+                0,
+                MAX_FILE_BYTES,
+                &mut out,
+                &mut |_, _| false,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert_eq!(out.len(), IO_CHUNK);
+        assert_eq!(
+            client.read_file("/home/alice/hello.txt").unwrap(),
+            b"hello sftp\n"
+        );
+        // Offset + cap overflow refused before opening; usable after.
+        let mut out: Vec<u8> = Vec::new();
+        let err = client
+            .read_file_from_to_writer(
+                "/home/alice/hello.txt",
+                u64::MAX,
+                1,
+                &mut out,
+                &mut |_, _| true,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("overflows"), "{err}");
+        assert!(out.is_empty());
+        // Writer failure surfaces; session stays usable.
+        let err = client
+            .read_file_from_to_writer(
+                "/home/alice/hello.txt",
+                0,
+                100,
+                &mut FailingWriter,
+                &mut |_, _| true,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("chief1911 writer boom"), "{err}");
+        assert_eq!(
+            client.read_file("/home/alice/hello.txt").unwrap(),
+            b"hello sftp\n"
+        );
+        client.disconnect();
+    }
+
+    #[test]
+    fn chief1911_sftp_stream_core_short_reads_eof_and_overflow() {
+        // Server that returns at most 3 bytes per READ however
+        // much was asked, then EOF status: short reads must not
+        // be mistaken for EOF, and offsets must advance by the
+        // bytes actually returned.
+        let data: Vec<u8> = (0..10u8).collect();
+        let mut offsets: Vec<u64> = Vec::new();
+        let mut out: Vec<u8> = Vec::new();
+        let written = stream_sftp_read_at(2, 100, &mut out, &mut |_, _| true, &mut |at, want| {
+            offsets.push(at);
+            assert!(want > 3, "asks for more than the short reply");
+            let start = at as usize;
+            if start >= data.len() {
+                return Ok(None);
+            }
+            let end = (start + 3).min(data.len());
+            Ok(Some(data[start..end].to_vec()))
+        })
+        .unwrap();
+        assert_eq!(written, 8);
+        assert_eq!(out, data[2..]);
+        assert_eq!(offsets, [2, 5, 8, 10]);
+        // Empty DATA is EOF, not a spin.
+        let mut calls = 0;
+        let mut out: Vec<u8> = Vec::new();
+        let written = stream_sftp_read_at(0, 100, &mut out, &mut |_, _| true, &mut |_, _| {
+            calls += 1;
+            Ok(Some(Vec::new()))
+        })
+        .unwrap();
+        assert_eq!(written, 0);
+        assert_eq!(calls, 1);
+        // Overflow refused without ever calling read_at.
+        let mut out: Vec<u8> = Vec::new();
+        let err = stream_sftp_read_at(u64::MAX - 1, 2, &mut out, &mut |_, _| true, &mut |_, _| {
+            panic!("read_at must not be called on overflow")
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("overflows"), "{err}");
+        // Cap boundary at a nonzero offset: prefix written, then cap error.
+        let mut out: Vec<u8> = Vec::new();
+        let err = stream_sftp_read_at(5, 3, &mut out, &mut |_, _| true, &mut |at, want| {
+            let start = at as usize;
+            let end = (start + want as usize).min(data.len());
+            Ok(Some(data[start..end].to_vec()))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("byte cap"), "{err}");
+        assert_eq!(out, data[5..8]);
     }
 
     #[test]
