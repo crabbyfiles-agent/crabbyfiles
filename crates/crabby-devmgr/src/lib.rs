@@ -245,7 +245,7 @@ impl Device {
         // manufacturer/location/property quoting the serial must
         // not confirm it either.
         let redactor = device_redactor(self);
-        let redact = |f: &str| redactor.redact(&sanitize_untrusted(f, 512));
+        let redact = |f: &str| redact_capped(&redactor, f, 512);
         let fields = [
             redact(&self.id),
             redact(&self.name),
@@ -273,20 +273,17 @@ impl Device {
     /// Name/id/driver with serials, sensitive values and
     /// secret-shaped tokens masked, for labels/status/stdout.
     pub fn display_name(&self) -> String {
-        redact_device_field(self, &sanitize_untrusted(&self.name, 256))
+        redact_device_field_capped(self, &self.name, 256)
     }
     pub fn display_id(&self) -> String {
         redact_device_field(self, &self.id)
     }
     pub fn display_driver(&self) -> String {
-        redact_device_field(
-            self,
-            &sanitize_untrusted(self.driver.as_deref().unwrap_or("none"), 256),
-        )
+        redact_device_field_capped(self, self.driver.as_deref().unwrap_or("none"), 256)
     }
     pub fn summary(&self) -> String {
         let redactor = device_redactor(self);
-        let clean = |f: &str| redactor.redact(&sanitize_untrusted(f, 512));
+        let clean = |f: &str| redact_capped(&redactor, f, 512);
         format!(
             "{} [{}] {} — driver: {}",
             clean(&self.name),
@@ -305,7 +302,7 @@ impl Device {
 impl std::fmt::Debug for Device {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let redactor = device_redactor(self);
-        let clean = |v: &str| redactor.redact(&sanitize_untrusted(v, 256));
+        let clean = |v: &str| redact_capped(&redactor, v, 256);
         let opt = |v: &Option<String>| v.as_deref().map(&clean);
         let properties: Vec<(String, String)> = self
             .properties
@@ -323,10 +320,7 @@ impl std::fmt::Debug for Device {
             })
             .collect();
         f.debug_struct("Device")
-            .field(
-                "id",
-                &redactor.redact_id(&sanitize_untrusted(&self.id, 256)),
-            )
+            .field("id", &redact_id_capped(&redactor, &self.id, 256))
             .field("name", &clean(&self.name))
             .field("category", &self.category)
             .field("status", &self.status)
@@ -407,6 +401,52 @@ pub(crate) fn redact_bare_id(id: &str) -> String {
 }
 pub(crate) fn redact_bare_text(text: &str) -> String {
     crate::inventory::redact_secret_shapes(text)
+}
+
+/// Scan bound for redact-before-cap: capping to the display
+/// length first left a secret straddling the cap as a short
+/// prefix that neither shape nor assignment matching could
+/// recognize (Remy #1721). Redact a wider sanitized window,
+/// then cap the redacted result to the display length. A
+/// secret starting inside the display cap extends far enough
+/// into the scan window for assignment/shape/needle-boundary
+/// matching to mask it whole.
+pub(crate) const REDACT_SCAN_CAP: usize = 2048;
+
+pub(crate) fn redact_capped(
+    redactor: &crate::inventory::FieldRedactor,
+    field: &str,
+    cap: usize,
+) -> String {
+    sanitize_untrusted(
+        &redactor.redact(&sanitize_untrusted(field, REDACT_SCAN_CAP)),
+        cap,
+    )
+}
+
+pub(crate) fn redact_id_capped(
+    redactor: &crate::inventory::FieldRedactor,
+    id: &str,
+    cap: usize,
+) -> String {
+    sanitize_untrusted(
+        &redactor.redact_id(&sanitize_untrusted(id, REDACT_SCAN_CAP)),
+        cap,
+    )
+}
+
+pub(crate) fn redact_device_field_capped(d: &Device, field: &str, cap: usize) -> String {
+    if field == d.id {
+        return redact_id_capped(&device_redactor(d), field, cap);
+    }
+    redact_capped(&device_redactor(d), field, cap)
+}
+
+pub(crate) fn redact_bare_text_capped(text: &str, cap: usize) -> String {
+    sanitize_untrusted(
+        &redact_bare_text(&sanitize_untrusted(text, REDACT_SCAN_CAP)),
+        cap,
+    )
 }
 
 #[derive(Clone, Default)]
@@ -1575,11 +1615,11 @@ pub fn can_perform(device: &Device, action: Action) -> Result<(), String> {
     match action {
         Action::Enable if device.status != Status::Disabled => Err(format!(
             "{} is not disabled",
-            redact_device_field(device, &sanitize_untrusted(&device.name, 256))
+            redact_device_field_capped(device, &device.name, 256)
         )),
         Action::Disable if device.status == Status::Disabled => Err(format!(
             "{} is already disabled",
-            redact_device_field(device, &sanitize_untrusted(&device.name, 256))
+            redact_device_field_capped(device, &device.name, 256)
         )),
         Action::Disable
             if matches!(
@@ -1605,7 +1645,7 @@ pub fn can_perform(device: &Device, action: Action) -> Result<(), String> {
         }
         Action::Uninstall if !matches!(device.bus.as_str(), "pci" | "usb") => Err(format!(
             "uninstall is only supported for PCI/USB devices, not {} devices",
-            redact_device_field(device, &sanitize_untrusted(&device.bus, 64))
+            redact_device_field_capped(device, &device.bus, 64)
         )),
         Action::Enable
             if matches!(
@@ -1968,11 +2008,7 @@ fn linux_execute(device: Option<&Device>, action: Action) -> Result<String, Acti
     sysfs_write(
         &base.join(file),
         value,
-        &format!(
-            "{} {}",
-            action.label(),
-            sanitize_untrusted(&device.name, 256)
-        ),
+        &format!("{} {}", action.label(), device.display_name()),
     )
 }
 
@@ -2202,7 +2238,7 @@ impl DeviceManager {
             device_name: device_name.map(|n| {
                 cap_audit_field(&redact_bare_text(&crate::inventory::redact_win_field(
                     device_id.unwrap_or(""),
-                    &cap_audit_field(n),
+                    n,
                 )))
             }),
             // The result text embeds attempted ids/names; redact
@@ -2380,14 +2416,14 @@ impl DeviceManager {
                         identity: device.as_ref().map(device_identity),
                         device_name: device
                             .as_ref()
-                            .map(|d| redact_device_field(d, &sanitize_untrusted(&d.name, 256))),
+                            .map(|d| redact_device_field_capped(d, &d.name, 256)),
                         description: {
                             let raw = format!(
                                 "undo {} {}",
                                 action.label(),
                                 device
                                     .as_ref()
-                                    .map(|d| sanitize_untrusted(&d.name, 256))
+                                    .map(|d| redact_device_field_capped(d, &d.name, 256))
                                     .unwrap_or_else(|| "(global)".into())
                             );
                             cap_audit_field(&device.as_ref().map_or_else(
@@ -2791,14 +2827,14 @@ fn device_to_json_redacted(d: &Device, redactor: &crate::inventory::FieldRedacto
         .filter_map(|(k, v)| {
             // Sensitivity is judged on the full key, before capping.
             let sensitive = is_sensitive_property(k);
-            let k = redactor.redact(&sanitize_untrusted(k, 256));
+            let k = redact_capped(redactor, k, 256);
             if !seen.insert(k.clone()) {
                 return None;
             }
             let v = if sensitive {
                 "[redacted]".to_string()
             } else {
-                redactor.redact(&sanitize_untrusted(v, 512))
+                redact_capped(redactor, v, 512)
             };
             Some(format!("\"{}\":\"{}\"", json_escape(&k), json_escape(&v)))
         })
@@ -2815,22 +2851,18 @@ fn device_to_json_redacted(d: &Device, redactor: &crate::inventory::FieldRedacto
         "{{\"id\":\"{}\",\"name\":\"{}\",\"category\":\"{}\",\"status\":\"{}\",\
          \"manufacturer\":{},\"driver\":{},\"bus\":\"{}\",\"location\":\"{}\",\
          \"properties\":{{{}}}}}",
-        json_escape(&redactor.redact_id(&sanitize_untrusted(&d.id, 512))),
-        json_escape(&redactor.redact(&sanitize_untrusted(&d.name, 512))),
+        json_escape(&redact_id_capped(redactor, &d.id, 512)),
+        json_escape(&redact_capped(redactor, &d.name, 512)),
         d.category.label(),
         d.status.label(),
         json_opt(
             &d.manufacturer
                 .as_deref()
-                .map(|m| redactor.redact(&sanitize_untrusted(m, 512))),
+                .map(|m| redact_capped(redactor, m, 512)),
         ),
-        json_opt(
-            &d.driver
-                .as_deref()
-                .map(|m| redactor.redact(&sanitize_untrusted(m, 512))),
-        ),
-        json_escape(&redactor.redact(&sanitize_untrusted(&d.bus, 64))),
-        json_escape(&redactor.redact(&sanitize_untrusted(&d.location, 512))),
+        json_opt(&d.driver.as_deref().map(|m| redact_capped(redactor, m, 512)),),
+        json_escape(&redact_capped(redactor, &d.bus, 64)),
+        json_escape(&redact_capped(redactor, &d.location, 512)),
         props.join(",")
     )
 }
@@ -3503,7 +3535,7 @@ impl std::fmt::Debug for Args {
                 &self
                     .export
                     .as_deref()
-                    .map(|v| redact_bare_text(&sanitize_untrusted(v, 64))),
+                    .map(|v| redact_bare_text_capped(v, 64)),
             )
             .finish()
     }
@@ -5335,6 +5367,36 @@ mod depth_audit_tests {
         d.name = "Hub SECRET123".into();
         assert_eq!(d.display_name(), "[redacted]");
         assert!(!d.matches("SECRET123"));
+    }
+
+    #[test]
+    fn secret_straddling_display_cap_redacts_before_cap() {
+        // A long mixed token starting just before each display
+        // cap: capping first left a short prefix no shape rule
+        // recognized (Remy #1721).
+        let tok = "AbC123dEf456GhI789jKl012MnO345";
+        let prefix = &tok[..12];
+        let mut d = dev(vec![("Note".into(), format!("{} {tok}", "y".repeat(240)))]);
+        d.name = format!("{} {tok}", "x".repeat(240));
+        d.driver = Some(format!("{} {tok}", "z".repeat(240)));
+        for shown in [
+            d.display_name(),
+            d.display_driver(),
+            d.summary(),
+            format!("{d:?}"),
+            device_to_json(&d),
+        ] {
+            assert!(!shown.contains(prefix), "{shown}");
+        }
+        // Args export cap is 64.
+        let args = Args {
+            export: Some(format!("{} {tok}", "e".repeat(50))),
+            ..Args::default()
+        };
+        let shown = format!("{args:?}");
+        assert!(!shown.contains(prefix), "{shown}");
+        // Search haystack must not confirm the token prefix.
+        assert!(!d.matches(prefix));
     }
 
     #[test]
