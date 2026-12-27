@@ -875,7 +875,11 @@ impl ExecutionReport {
                 )
             })
             .count();
-        let total: usize = self.roots.iter().map(|r| r.indexed_after).sum();
+        // Saturating: pub indexed_after is unvalidated.
+        let total: usize = self
+            .roots
+            .iter()
+            .fold(0usize, |acc, r| acc.saturating_add(r.indexed_after));
         format!(
             "index execution: {} root(s), {} acted, {} entries indexed",
             self.roots.len(),
@@ -2402,6 +2406,26 @@ pub fn manifest_path_for_root(state_dir: &Path, label: &str, root: &Path) -> Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_saturates_extreme_indexed_counts() {
+        // Pub indexed_after is unvalidated; summary sum must
+        // clamp, not panic (debug) or wrap (release).
+        let root = |indexed_after| RootExecution {
+            label: "r".into(),
+            action: RootAction::Incremental,
+            added: 0,
+            changed: 0,
+            removed: 0,
+            purged: 0,
+            indexed_after,
+            note: String::new(),
+        };
+        let report = ExecutionReport {
+            roots: vec![root(usize::MAX), root(1)],
+        };
+        assert!(report.summary().contains(&usize::MAX.to_string()));
+    }
 
     fn temp_root(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
