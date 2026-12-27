@@ -241,32 +241,66 @@ pub fn page_results(results: &[ScoredItem], offset: usize, page_size: usize) -> 
     }
 }
 
-/// Bounded Levenshtein distance: returns `None` as soon as
-/// the distance provably exceeds `max`, so long words stay
-/// cheap. Operates on chars, case-insensitively.
-fn edit_distance_at_most(a: &str, b: &str, max: usize) -> Option<usize> {
-    let a: Vec<char> = a.chars().flat_map(|c| c.to_lowercase()).collect();
-    let b: Vec<char> = b.chars().flat_map(|c| c.to_lowercase()).collect();
+/// Char-wise lowercase fold, exactly the folding
+/// [`edit_distance_at_most`] has always applied
+/// (`Σ` folds to `σ` regardless of position; whole-string
+/// folding would produce final `ς` and change distances).
+fn fold_chars(s: &str) -> Vec<char> {
+    s.chars().flat_map(|c| c.to_lowercase()).collect()
+}
+
+/// Bounded Levenshtein distance over pre-folded chars:
+/// returns `None` as soon as the distance provably
+/// exceeds `max`, so long words stay cheap. Callers fold
+/// each term and vocabulary word once; folding both sides
+/// (two `Vec<char>` allocations) inside this call made
+/// suggestion search allocate per term x vocabulary word.
+/// DP rows live on the stack for folded words up to
+/// [`MAX_SUGGESTION_WORD_CHARS`] chars with maximal
+/// lowercase expansion, heap only past that.
+fn edit_distance_at_most(a: &[char], b: &[char], max: usize) -> Option<usize> {
     if a.len().abs_diff(b.len()) > max {
         return None;
     }
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut cur: Vec<usize> = vec![0; b.len() + 1];
-    for i in 1..=a.len() {
-        cur[0] = i;
-        let mut row_min = cur[0];
-        for j in 1..=b.len() {
-            let cost = usize::from(a[i - 1] != b[j - 1]);
-            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
-            row_min = row_min.min(cur[j]);
+    // 48 chars, each lowercasing to at most 3 chars.
+    const STACK_ROW: usize = MAX_SUGGESTION_WORD_CHARS * 3 + 1;
+    fn run(
+        a: &[char],
+        b: &[char],
+        max: usize,
+        prev: &mut [usize],
+        cur: &mut [usize],
+    ) -> Option<usize> {
+        for (j, cell) in prev.iter_mut().take(b.len() + 1).enumerate() {
+            *cell = j;
         }
-        if row_min > max {
-            return None;
+        let mut prev = &mut prev[..=b.len()];
+        let mut cur = &mut cur[..=b.len()];
+        for i in 1..=a.len() {
+            cur[0] = i;
+            let mut row_min = cur[0];
+            for j in 1..=b.len() {
+                let cost = usize::from(a[i - 1] != b[j - 1]);
+                cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+                row_min = row_min.min(cur[j]);
+            }
+            if row_min > max {
+                return None;
+            }
+            std::mem::swap(&mut prev, &mut cur);
         }
-        std::mem::swap(&mut prev, &mut cur);
+        let dist = prev[b.len()];
+        (dist <= max).then_some(dist)
     }
-    let dist = prev[b.len()];
-    (dist <= max).then_some(dist)
+    if b.len() < STACK_ROW {
+        let mut prev = [0usize; STACK_ROW];
+        let mut cur = [0usize; STACK_ROW];
+        run(a, b, max, &mut prev, &mut cur)
+    } else {
+        let mut prev = vec![0usize; b.len() + 1];
+        let mut cur = vec![0usize; b.len() + 1];
+        run(a, b, max, &mut prev, &mut cur)
+    }
 }
 
 /// A suggested corrected query, with the word it fixes.
@@ -297,16 +331,48 @@ pub fn suggest_corrections(raw_query: &str, candidate_titles: &[&str]) -> Vec<Su
     // the old quadratic scan).
     const MAX_VOCAB_WORDS: usize = 4_096;
     const MAX_TITLE_SCAN_CHARS: usize = 4_096;
-    let mut vocab: Vec<String> = Vec::new();
+    // Each vocabulary word is folded once, here: its
+    // char-wise fold for edit distance and its
+    // whole-string lowercase for the candidate sort key
+    // (the two differ for final sigma, and both spellings
+    // are historical semantics). Re-folding per term x
+    // word was the allocation hot spot.
+    struct VocabWord {
+        word: String,
+        folded: Vec<char>,
+        lower: String,
+    }
+    let mut vocab: Vec<VocabWord> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     'titles: for title in candidate_titles.iter().take(MAX_SUGGESTION_CANDIDATES) {
-        let scanned: String = title.chars().take(MAX_TITLE_SCAN_CHARS).collect();
-        for word in scanned.split(|c: char| !c.is_alphanumeric()) {
+        // Borrow the scanned prefix instead of collecting
+        // a fresh String per title.
+        let scan_end = title
+            .char_indices()
+            .nth(MAX_TITLE_SCAN_CHARS)
+            .map(|(i, _)| i)
+            .unwrap_or(title.len());
+        for word in title[..scan_end].split(|c: char| !c.is_alphanumeric()) {
             let n = word.chars().count();
-            if (3..=MAX_SUGGESTION_WORD_CHARS).contains(&n)
-                && seen.insert(word.to_ascii_lowercase())
-            {
-                vocab.push(word.to_string());
+            if !(3..=MAX_SUGGESTION_WORD_CHARS).contains(&n) {
+                continue;
+            }
+            // Dedup key is the ASCII fold; a word already
+            // ASCII-lowercase (the common case) checks the
+            // set borrowed, allocating only when kept.
+            let fresh = if word.bytes().any(|b| b.is_ascii_uppercase()) {
+                seen.insert(word.to_ascii_lowercase())
+            } else if seen.contains(word) {
+                false
+            } else {
+                seen.insert(word.to_string())
+            };
+            if fresh {
+                vocab.push(VocabWord {
+                    folded: fold_chars(word),
+                    lower: word.to_lowercase(),
+                    word: word.to_string(),
+                });
                 if vocab.len() >= MAX_VOCAB_WORDS {
                     break 'titles;
                 }
@@ -316,20 +382,26 @@ pub fn suggest_corrections(raw_query: &str, candidate_titles: &[&str]) -> Vec<Su
     let mut out: Vec<Suggestion> = Vec::new();
     let mut seen_terms: std::collections::HashSet<String> = std::collections::HashSet::new();
     for term in explanation.terms.iter().take(32) {
-        if !seen_terms.insert(term.to_ascii_lowercase()) {
-            continue;
-        }
-        let term_len = term.chars().count();
-        if term_len < 4 || term_len > MAX_SUGGESTION_WORD_CHARS {
+        // One ASCII fold per term serves both dedup and
+        // the vocabulary membership test.
+        let term_ascii = term.to_ascii_lowercase();
+        if seen_terms.contains(&term_ascii) {
             continue;
         }
         // `seen` already holds every vocab word ASCII-folded,
         // which is exactly the eq_ignore_ascii_case test
         // below it replaced (chief0941): rescanning the whole
         // vocab per term was quadratic in vocab x terms.
-        if seen.contains(&term.to_ascii_lowercase()) {
+        let in_vocab = seen.contains(&term_ascii);
+        seen_terms.insert(term_ascii);
+        let term_len = term.chars().count();
+        if term_len < 4 || term_len > MAX_SUGGESTION_WORD_CHARS {
+            continue;
+        }
+        if in_vocab {
             continue; // spelled as some real title spells it
         }
+        let term_folded = fold_chars(term);
         // Allow 1 edit for short words, 2 for longer ones
         // (a transposition like reprot/report costs 2).
         let max_dist = if term_len >= 6 { 2 } else { 1 };
@@ -340,13 +412,13 @@ pub fn suggest_corrections(raw_query: &str, candidate_titles: &[&str]) -> Vec<Su
         // take three, was the keystroke-path cost. The vocab
         // index tiebreak reproduces the old stable sort's
         // order among equal (distance, folded) pairs exactly.
-        let mut best: Vec<(usize, String, usize, &String)> = vocab
+        let mut best: Vec<(usize, &String, usize, &String)> = vocab
             .iter()
             .enumerate()
             .filter_map(|(i, w)| {
-                edit_distance_at_most(term, w, max_dist)
+                edit_distance_at_most(&term_folded, &w.folded, max_dist)
                     .filter(|d| *d > 0)
-                    .map(|d| (d, w.to_lowercase(), i, w))
+                    .map(|d| (d, &w.lower, i, &w.word))
             })
             .collect();
         if best.len() > 3 {
@@ -595,10 +667,13 @@ mod tests {
 
     #[test]
     fn edit_distance_is_bounded_and_case_insensitive() {
-        assert_eq!(edit_distance_at_most("Report", "report", 1), Some(0));
-        assert_eq!(edit_distance_at_most("reprot", "report", 2), Some(2));
-        assert_eq!(edit_distance_at_most("aaaa", "bbbb", 2), None);
-        assert_eq!(edit_distance_at_most("a", "abcdefghij", 2), None);
+        let dist = |a: &str, b: &str, max: usize| {
+            edit_distance_at_most(&fold_chars(a), &fold_chars(b), max)
+        };
+        assert_eq!(dist("Report", "report", 1), Some(0));
+        assert_eq!(dist("reprot", "report", 2), Some(2));
+        assert_eq!(dist("aaaa", "bbbb", 2), None);
+        assert_eq!(dist("a", "abcdefghij", 2), None);
     }
 }
 
@@ -659,5 +734,101 @@ mod resume2_tests {
         let s = suggest_corrections("=terminl", &["Terminal"]);
         assert_eq!(s.len(), 1, "{s:?}");
         assert_eq!(s[0].query, "=Terminal");
+    }
+}
+
+#[cfg(test)]
+mod chief1141_prefold_tests {
+    use super::*;
+
+    /// Reference distance: the pre-prefold implementation
+    /// (fold both sides inside the call, heap rows).
+    fn reference_distance(a: &str, b: &str, max: usize) -> Option<usize> {
+        let a: Vec<char> = a.chars().flat_map(|c| c.to_lowercase()).collect();
+        let b: Vec<char> = b.chars().flat_map(|c| c.to_lowercase()).collect();
+        if a.len().abs_diff(b.len()) > max {
+            return None;
+        }
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        let mut cur: Vec<usize> = vec![0; b.len() + 1];
+        for i in 1..=a.len() {
+            cur[0] = i;
+            let mut row_min = cur[0];
+            for j in 1..=b.len() {
+                let cost = usize::from(a[i - 1] != b[j - 1]);
+                cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+                row_min = row_min.min(cur[j]);
+            }
+            if row_min > max {
+                return None;
+            }
+            std::mem::swap(&mut prev, &mut cur);
+        }
+        let dist = prev[b.len()];
+        (dist <= max).then_some(dist)
+    }
+
+    #[test]
+    fn prefolder_distance_equals_reference_across_unicode() {
+        // Sigma (char-wise fold, never final form), sharp
+        // s, dotted capital I (expands), and words past
+        // the stack-row boundary all agree with the
+        // reference, at every bound.
+        let words = [
+            "report",
+            "Report",
+            "ΟΔΟΣ",
+            "οδος",
+            "οδοσ",
+            "straße",
+            "STRASSE",
+            "İstanbul",
+            "istanbul",
+            "Äpfel",
+            "apfel",
+            "",
+            "a",
+        ];
+        for a in words {
+            for b in words {
+                for max in [0usize, 1, 2, 5] {
+                    assert_eq!(
+                        edit_distance_at_most(&fold_chars(a), &fold_chars(b), max),
+                        reference_distance(a, b, max),
+                        "{a:?} vs {b:?} max {max}"
+                    );
+                }
+            }
+        }
+        // Folded length past the stack rows (heap path):
+        // 60 dotted capitals fold to 120 chars.
+        let long_a = "İ".repeat(60);
+        let long_b = "i\u{307}".repeat(59);
+        assert_eq!(
+            edit_distance_at_most(&fold_chars(&long_a), &fold_chars(&long_b), 2),
+            reference_distance(&long_a, &long_b, 2)
+        );
+    }
+
+    #[test]
+    fn suggestions_unchanged_for_unicode_and_duplicate_vocab() {
+        // Duplicate words in mixed case dedup exactly as
+        // before (ASCII fold key, first spelling kept),
+        // and a Greek typo corrects through the
+        // char-wise-folded vocabulary.
+        let titles = ["Report report REPORT Quarterly", "ΟΔΟΣ οδοσ"];
+        let s = suggest_corrections("reprot", &titles);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(s[0].correction, "Report");
+        // Already-spelled terms (any ASCII case) stay silent
+        // even when the term fold is reused for membership.
+        assert!(suggest_corrections("REPORT report", &titles).is_empty());
+        // Large vocabulary: 4k distinct words, suggestion
+        // still exact and bounded (no per-word refold).
+        let many: Vec<String> = (0..4_000).map(|i| format!("word{i} report")).collect();
+        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        let s = suggest_corrections("reprot", &refs);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(s[0].correction, "report");
     }
 }

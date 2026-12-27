@@ -2837,40 +2837,75 @@ impl UpdateOffer {
 /// entries are ignored); manifest entries for apps that are not
 /// installed are not updates and are skipped.
 pub fn check_updates(installed: &[(String, Version)], manifest: &Manifest) -> Vec<UpdateOffer> {
-    let mut offers = Vec::new();
-    // Case-insensitive identity: duplicate installed rows
-    // for one app yield one offer, and rows that disagree
-    // on the installed version are ambiguous facts that
-    // yield none (never a guess at which build is live).
-    let mut seen: Vec<(String, Version, bool)> = Vec::new();
-    for (app_id, version) in installed {
-        let key = app_id.to_ascii_lowercase();
-        if let Some((_, first, ambiguous)) = seen.iter_mut().find(|(k, _, _)| *k == key) {
-            if first != version {
-                *ambiguous = true;
-            }
-            continue;
-        }
-        seen.push((key, version.clone(), false));
+    // Both inputs are caller-sized here (a validated manifest
+    // caps entries at 1024, but this function does not
+    // validate, and `installed` has no cap at this layer), so
+    // the old shape was quadratic three ways: a `seen` Vec
+    // linearly probed (with a fresh lowercase allocation)
+    // twice per installed row, an `offers` scan per row, and
+    // `Manifest::entry` rescanning every manifest entry per
+    // row. Sorting borrowed indices by ASCII-folded app id
+    // makes grouping and lookup O((n + m) log (n + m)) with
+    // no per-row allocation. Semantics are preserved
+    // exactly: app identity is ASCII case-insensitive, the
+    // first row per app (by input order) supplies the
+    // spelling and version, rows disagreeing on the version
+    // are ambiguous and yield no offer, an ambiguous
+    // (case-variant duplicated) manifest entry yields none,
+    // and offers are sorted by app id as before (offer ids
+    // are unique case-insensitively, so generation order
+    // cannot affect the sorted result).
+    fn cmp_ascii_folded(a: &str, b: &str) -> std::cmp::Ordering {
+        a.bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
     }
-    for (app_id, version) in installed {
-        let key = app_id.to_ascii_lowercase();
-        let Some((_, first, ambiguous)) = seen.iter().find(|(k, _, _)| *k == key) else {
-            continue;
-        };
-        if *ambiguous || first != version {
-            continue;
+    let mut manifest_order: Vec<usize> = (0..manifest.entries.len()).collect();
+    manifest_order.sort_by(|&a, &b| {
+        cmp_ascii_folded(&manifest.entries[a].app_id, &manifest.entries[b].app_id)
+    });
+    let manifest_entry = |app_id: &str| -> Option<&ManifestEntry> {
+        let at = manifest_order
+            .binary_search_by(|&i| cmp_ascii_folded(&manifest.entries[i].app_id, app_id))
+            .ok()?;
+        // A case-variant duplicate is ambiguous and finds
+        // none, exactly as `Manifest::entry` refuses it.
+        let duplicated = [at.checked_sub(1), at.checked_add(1)]
+            .into_iter()
+            .flatten()
+            .filter_map(|j| manifest_order.get(j))
+            .any(|&i| manifest.entries[i].app_id.eq_ignore_ascii_case(app_id));
+        if duplicated {
+            None
+        } else {
+            Some(&manifest.entries[manifest_order[at]])
         }
-        // Only the first row per app reaches here; later
-        // identical rows were folded above, so mark the
-        // app consumed by clearing via offers check below.
-        if offers
-            .iter()
-            .any(|o: &UpdateOffer| o.app_id.eq_ignore_ascii_case(app_id))
+    };
+    let mut installed_order: Vec<usize> = (0..installed.len()).collect();
+    installed_order
+        .sort_by(|&a, &b| cmp_ascii_folded(&installed[a].0, &installed[b].0).then(a.cmp(&b)));
+    let mut offers = Vec::new();
+    let mut group_start = 0;
+    while group_start < installed_order.len() {
+        let first = installed_order[group_start];
+        let (app_id, version) = &installed[first];
+        let mut group_end = group_start + 1;
+        let mut ambiguous = false;
+        while group_end < installed_order.len()
+            && installed[installed_order[group_end]]
+                .0
+                .eq_ignore_ascii_case(app_id)
         {
+            if installed[installed_order[group_end]].1 != *version {
+                ambiguous = true;
+            }
+            group_end += 1;
+        }
+        group_start = group_end;
+        if ambiguous {
             continue;
         }
-        if let Some(entry) = manifest.entry(app_id) {
+        if let Some(entry) = manifest_entry(app_id) {
             // A yanked offered version is never an update,
             // however new: the publisher pulled that build.
             if entry.version > *version && !entry.offered_revoked() {
@@ -4516,6 +4551,179 @@ mod tests {
         // Downgrade in manifest is never offered.
         let installed = vec![("com.crabbyfiles.files".to_string(), v("0.2.0"))];
         assert!(check_updates(&installed, &m).is_empty());
+    }
+
+    #[test]
+    fn check_updates_matches_naive_reference_and_scales() {
+        // Naive reference: the pre-index algorithm verbatim in
+        // shape (seen-Vec probes, offers scan, linear
+        // `Manifest::entry`), so equivalence is pinned against
+        // the old semantics, not the new code's own logic.
+        fn naive(installed: &[(String, Version)], manifest: &Manifest) -> Vec<UpdateOffer> {
+            let mut offers = Vec::new();
+            let mut seen: Vec<(String, Version, bool)> = Vec::new();
+            for (app_id, version) in installed {
+                let key = app_id.to_ascii_lowercase();
+                if let Some((_, first, ambiguous)) = seen.iter_mut().find(|(k, _, _)| *k == key) {
+                    if first != version {
+                        *ambiguous = true;
+                    }
+                    continue;
+                }
+                seen.push((key, version.clone(), false));
+            }
+            for (app_id, version) in installed {
+                let key = app_id.to_ascii_lowercase();
+                let Some((_, first, ambiguous)) = seen.iter().find(|(k, _, _)| *k == key) else {
+                    continue;
+                };
+                if *ambiguous || first != version {
+                    continue;
+                }
+                if offers
+                    .iter()
+                    .any(|o: &UpdateOffer| o.app_id.eq_ignore_ascii_case(app_id))
+                {
+                    continue;
+                }
+                if let Some(entry) = manifest.entry(app_id) {
+                    if entry.version > *version && !entry.offered_revoked() {
+                        offers.push(UpdateOffer {
+                            app_id: app_id.clone(),
+                            installed: version.clone(),
+                            available: entry.version.clone(),
+                            size_bytes: entry.size_bytes,
+                            release_notes: entry.release_notes.clone(),
+                            delta_size_bytes: entry
+                                .deltas
+                                .iter()
+                                .filter(|d| &d.from_version == version)
+                                .map(|d| d.size_bytes)
+                                .filter(|n| delta::is_worthwhile(*n, entry.size_bytes))
+                                .min(),
+                            security_floor: entry.security_floor.clone(),
+                            installed_revocation: entry
+                                .revocation(version)
+                                .map(|r| r.reason.clone()),
+                        });
+                    }
+                }
+            }
+            offers.sort_by(|a, b| a.app_id.cmp(&b.app_id));
+            offers
+        }
+        fn entry(app_id: &str, version: &str) -> ManifestEntry {
+            ManifestEntry {
+                app_id: app_id.into(),
+                version: v(version),
+                size_bytes: 100_000,
+                sha256_hex: "a".repeat(64),
+                url: "artifacts/x.zip".into(),
+                release_notes: format!("notes for {app_id}"),
+                deltas: Vec::new(),
+                security_floor: None,
+                revoked: Vec::new(),
+                depends_on: Vec::new(),
+                conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
+            }
+        }
+        let mut m = demo_manifest();
+        m.entries = vec![
+            entry("com.example.Alpha", "2.0.0"),
+            entry("com.example.beta", "1.0.0"),
+            entry("COM.EXAMPLE.BETA", "3.0.0"), // ambiguous manifest pair
+            entry("com.example.gamma", "1.5.0"),
+            entry("com.example.delta", "0.9.0"),
+        ];
+        m.entries[0].deltas.push(DeltaEntry {
+            from_version: v("1.0.0"),
+            from_sha256_hex: "c".repeat(64),
+            size_bytes: 4_096,
+            sha256_hex: "d".repeat(64),
+            url: "artifacts/alpha.crabdlt".into(),
+        });
+        m.entries[0].revoked.push(RevokedVersion {
+            version: v("1.0.0"),
+            reason: "yanked".into(),
+        });
+        m.entries[3].revoked.push(RevokedVersion {
+            version: v("1.5.0"),
+            reason: "offer yanked".into(),
+        });
+        let cases: Vec<Vec<(String, Version)>> = vec![
+            vec![],
+            // Case-variant duplicates, agreeing: one offer,
+            // first spelling wins.
+            vec![
+                ("COM.EXAMPLE.ALPHA".into(), v("1.0.0")),
+                ("com.example.alpha".into(), v("1.0")),
+                ("com.example.Alpha".into(), v("1.0.0")),
+            ],
+            // Disagreeing duplicates (incl. semantic-equal
+            // spelling first): ambiguous, no offer.
+            vec![
+                ("com.example.alpha".into(), v("1.0")),
+                ("COM.EXAMPLE.ALPHA".into(), v("1.0.1")),
+            ],
+            vec![
+                ("com.example.alpha".into(), v("1.0.1")),
+                ("com.example.alpha".into(), v("1.0.1")),
+                ("com.example.alpha".into(), v("1.0.0")),
+            ],
+            // Ambiguous manifest entry, yanked offer,
+            // downgrade, unknown app, and a plain offer
+            // interleaved out of sorted order.
+            vec![
+                ("com.example.beta".into(), v("0.1.0")),
+                ("com.example.gamma".into(), v("1.0.0")),
+                ("com.example.delta".into(), v("1.0.0")),
+                ("com.example.unknown".into(), v("1.0.0")),
+                ("com.example.alpha".into(), v("1.0.0")),
+            ],
+            // Non-ASCII ids fold ASCII-only, never Unicode.
+            vec![
+                ("com.example.\u{130}stanbul".into(), v("1.0.0")),
+                ("com.example.alpha".into(), v("2.0.0")),
+            ],
+        ];
+        for installed in &cases {
+            assert_eq!(
+                check_updates(installed, &m),
+                naive(installed, &m),
+                "{installed:?}"
+            );
+        }
+        // Large N: 20,000 installed rows (half case-variant
+        // duplicates, a slice ambiguous) against 5,000
+        // manifest entries. The old shape probed ~10^8 rows
+        // here; the indexed one returns promptly. Exact
+        // expected shape is asserted, not just completion.
+        let mut big = demo_manifest();
+        big.entries = (0..5_000)
+            .map(|i| entry(&format!("com.example.app{i:05}"), "2.0.0"))
+            .collect();
+        let mut installed: Vec<(String, Version)> = Vec::new();
+        for i in 0..10_000 {
+            installed.push((format!("com.example.app{:05}", i % 5_000), v("1.0.0")));
+            installed.push((format!("COM.EXAMPLE.APP{:05}", i % 5_000), v("1.0.0")));
+        }
+        // Make app00042 ambiguous and app00043 already current.
+        installed.push(("com.example.app00042".into(), v("1.0.1")));
+        installed.retain(|(id, _)| !id.eq_ignore_ascii_case("com.example.app00043"));
+        installed.push(("com.example.app00043".into(), v("2.0.0")));
+        let offers = check_updates(&installed, &big);
+        assert_eq!(offers.len(), 5_000 - 2);
+        assert!(offers.iter().all(|o| o.available == v("2.0.0")));
+        assert!(!offers
+            .iter()
+            .any(|o| o.app_id.eq_ignore_ascii_case("com.example.app00042")));
+        assert!(!offers
+            .iter()
+            .any(|o| o.app_id.eq_ignore_ascii_case("com.example.app00043")));
+        assert!(offers.windows(2).all(|w| w[0].app_id < w[1].app_id));
+        // First spelling wins at scale too.
+        assert_eq!(offers[0].app_id, "com.example.app00000");
     }
 
     #[test]

@@ -581,13 +581,7 @@ fn canonical_u64(text: &str) -> Option<u64> {
     // Canonical decimal only: no sign, no leading zeros --
     // "+7"/"007" are not shapes the writer emits and must
     // not alias the same value.
-    if text.is_empty()
-        || !text.bytes().all(|b| b.is_ascii_digit())
-        || (text.len() > 1 && text.starts_with('0'))
-    {
-        return None;
-    }
-    text.parse().ok()
+    foundation::text::canonical_u64_option(text)
 }
 
 impl MergeJobs {
