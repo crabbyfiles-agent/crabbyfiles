@@ -850,23 +850,55 @@ impl Json {
                                 Some('b') => out.push('\u{0008}'),
                                 Some('f') => out.push('\u{000c}'),
                                 Some('u') => {
-                                    let hex: String = chars.iter().skip(*pos + 1).take(4).collect();
                                     // Hex digits only: from_str_radix
                                     // accepts a leading `+`, a spelling
                                     // JSON never emits (proof100).
-                                    if hex.len() != 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit())
-                                    {
+                                    let hex4 = |at: usize| -> Option<u32> {
+                                        let hex: String = chars.iter().skip(at).take(4).collect();
+                                        if hex.len() != 4
+                                            || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+                                        {
+                                            return None;
+                                        }
+                                        u32::from_str_radix(&hex, 16).ok()
+                                    };
+                                    let code = hex4(*pos + 1)
+                                        .ok_or("backup set import has a bad unicode escape")?;
+                                    if (0xD800..0xDC00).contains(&code) {
+                                        // High surrogate: standard JSON
+                                        // encoders (e.g. ensure_ascii)
+                                        // spell every non-BMP character
+                                        // as a surrogate pair, so a pair
+                                        // must decode to that character;
+                                        // a lone half refuses by name
+                                        // instead of becoming U+FFFD.
+                                        if chars.get(*pos + 5) != Some(&'\\')
+                                            || chars.get(*pos + 6) != Some(&'u')
+                                        {
+                                            return Err("backup set import unicode escape is a lone surrogate".into());
+                                        }
+                                        let low = hex4(*pos + 7)
+                                            .ok_or("backup set import has a bad unicode escape")?;
+                                        if !(0xDC00..0xE000).contains(&low) {
+                                            return Err("backup set import unicode escape is a lone surrogate".into());
+                                        }
+                                        let scalar =
+                                            0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                        out.push(char::from_u32(scalar).ok_or(
+                                            "backup set import unicode escape is not a character",
+                                        )?);
+                                        *pos += 10;
+                                    } else if (0xDC00..0xE000).contains(&code) {
                                         return Err(
-                                            "backup set import has a bad unicode escape".into()
+                                            "backup set import unicode escape is a lone surrogate"
+                                                .into(),
                                         );
+                                    } else {
+                                        out.push(char::from_u32(code).ok_or(
+                                            "backup set import unicode escape is not a character",
+                                        )?);
+                                        *pos += 4;
                                     }
-                                    let code = u32::from_str_radix(&hex, 16).map_err(|_| {
-                                        "backup set import has a bad unicode escape".to_string()
-                                    })?;
-                                    out.push(char::from_u32(code).ok_or(
-                                        "backup set import unicode escape is not a character",
-                                    )?);
-                                    *pos += 4;
                                 }
                                 _ => return Err("backup set import string has a bad escape".into()),
                             }
@@ -1149,6 +1181,32 @@ mod tests {
         assert!(BackupSet::import_json("{\"format\": true}").is_err());
         assert!(BackupSet::import_json(&format!("{json} junk")).is_err());
         assert!(BackupSet::parse_spec("S;J|~/Documents|/media/x?token=<redacted>").is_err());
+    }
+
+    #[test]
+    fn import_json_surrogate_pairs_decode_and_lone_halves_refuse() {
+        let json = BackupSets::demo()
+            .get("Home machines")
+            .unwrap()
+            .export_json()
+            .unwrap();
+        // A standard encoder spelling a non-BMP character as a
+        // surrogate pair imports as that character.
+        let paired = json.replace("Home machines", r"Home \ud83d\ude00");
+        let set = BackupSet::import_json(&paired).unwrap();
+        assert_eq!(set.name, "Home \u{1F600}");
+        // Lone halves, a high half followed by a non-low
+        // escape, and a truncated pair all refuse.
+        for bad in [
+            r"Home \ud83d",
+            r"Home \ude00",
+            r"Home \ud83d\u0041",
+            r"Home \ud83d\ude0",
+            r"Home \ud83dx",
+        ] {
+            let text = json.replace("Home machines", bad);
+            assert!(BackupSet::import_json(&text).is_err(), "name {bad:?}");
+        }
     }
 
     #[test]
