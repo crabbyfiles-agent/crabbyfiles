@@ -1879,11 +1879,7 @@ enum JsonValue {
 
 impl<'a> ClientDataParser<'a> {
     fn ws(&mut self) {
-        while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
-        {
-            self.pos += 1;
-        }
+        self.pos = foundation::text::skip_ws(self.bytes, self.pos);
     }
     fn peek(&mut self) -> PasskeyResult<u8> {
         self.ws();
