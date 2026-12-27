@@ -68,6 +68,320 @@ version (currently 0.2.0, pre-release).
   and path-component counting splits each word once.
   New `chief1441*` tests pin every changed path against
   reference implementations of the old algorithms.
+### Chief 1441 cycle 2026-12-27: Mail threading/MIME residuals -- deep-chain depth cap linear, encoded-word and QP scans bounded, base64 streaming
+
+- `threading::plan_threads` depth cap is one index-order
+  pass with maintained depths (re-parenting only shallows
+  the moved subtree, so the caps performed and their order
+  are identical) instead of recomputing all depths after
+  every cap, which was cubic on a deep reply chain;
+  `compute_depths` is memoized with the old bounded walk
+  kept as a cycle fallback. Children sort no longer clones
+  every node id, thread sort lower-cases each subject once
+  instead of per comparison, and a hostile References list
+  over 128 entries dedups through a hash set instead of a
+  quadratic scan (counts unchanged).
+- `normalize_thread_subject` strips stacked `Re:`/`[list]`
+  prefixes by slicing instead of copying the remaining
+  subject per prefix, and checks the trailing `(fwd)`
+  without lower-casing the whole subject;
+  `canonical_message_id` borrows when nothing needs
+  stripping, so an oversized header is refused without
+  first allocating a cleaned copy.
+- `decode_header_value` bounds its encoded-word delimiter
+  searches by the charset/encoding/payload caps it already
+  enforced, so a value full of unterminated `=?a?B?`
+  prefixes no longer rescans the tail per prefix;
+  `decode_quoted_printable` emits a non-padding space run
+  whole instead of rescanning it from every space;
+  `parse_id_list` keeps only the last 64 References ids in
+  a ring of slices instead of allocating every id named;
+  header value/folding caps and the display-text cap now
+  slice/truncate in place instead of collecting copies,
+  and `sanitize_display_text` stops at its cap instead of
+  scanning an invisible-character tail.
+- `base64_decode` decodes streaming in 4-symbol groups
+  with range-matched symbol values: no intermediate symbol
+  vector (up to 96 MiB on a maximal body) and no linear
+  alphabet scan per character, with identical strict
+  padding/trailing-bit refusals; `base64_encode`
+  pre-sizes its output.
+- Duplicate detection hashes bodies without allocating a
+  String per character and builds the formatted near-key
+  once per distinct (subject, sender, body) instead of
+  once per message, merging by that key exactly as before
+  (a `|` in a subject/sender that formats two tuples to
+  one key still merges them, in input order).
+### Chief 1441 cycle 2026-12-27: Store sidecar-book hardening -- decode byte caps, linear validate/findings/merge scans
+
+- Every sidecar-book `decode()` now refuses oversized
+  input by name (`"<book> file is too large"`) at the same
+  byte bound its file loader already enforced, before any
+  header/record scanning: addons, bundle-depth, bundles,
+  compat, app-detail, dev-responses,
+  developer-verification, download-history,
+  download-queue, editorial, family-approvals, gift
+  plans, parental, preorder, price-history,
+  ratings-histogram, region-pricing, reviews,
+  sandbox-grants, search-facets, sharing, storage-usage,
+  subscriptions, update-notes-diff, update-scheduling
+  and wishlist. Previously only the loader capped reads,
+  so a direct decode of unbounded text built (and
+  quadratically re-scanned) a huge book only to refuse it
+  in `validate()`. Exactly-at-bound input is unchanged
+  (still refused as malformed content, not by size).
+  Install/uninstall journal decodes likewise refuse over
+  their journal byte bounds by name, version-history
+  decode gains a named 16 KiB bound (`MAX_HISTORY_BYTES`,
+  64 records encode well under it), and addons decode
+  refuses ownership records past the bound during the
+  scan with `validate()`'s existing message.
+- Quadratic duplicate scans in `validate()` are now
+  seen-set lookups with identical error order/messages
+  (entry validation before the duplicate check,
+  first duplicate named with its own spelling):
+  bundle-depth (entries and owned items), dev-responses,
+  developer-verification, download-history,
+  family-approvals, ratings-histogram, region-pricing,
+  subscriptions, update-scheduling, preorder (offers,
+  duplicate-live reservations, reservation offer lookup)
+  and update-notes-diff. Install/uninstall journal
+  repeat-app checks use a folded-id set likewise.
+- Findings/diff/merge rescans are linear: family
+  approvals duplicate-pending facts are indexed once
+  (same line, same output position, first-match id
+  semantics kept), region-pricing findings group by
+  folded app id once (first-seen spelling/order kept),
+  update-notes added/removed/unchanged use folded note
+  key sets, and portability journal/history merge and
+  preview counts use identity key sets (duplicates
+  inside the incoming side still append exactly once).
+- 42 new `chief1441*` tests pin the oversized/at-bound
+  decode refusals, case-fold duplicate semantics,
+  findings grouping/order and merge dedup. No new
+  dependencies; `deps.rs`/`version_range.rs` untouched.
+### Chief 1441 cycle 2026-12-27: Browser per-frame/per-keystroke quadratics and unbounded candidate scans
+
+- `anim_clock`: a tick no longer scans retained animations
+  and snapshots linearly per walked element (quadratic at
+  the 20k-snapshot cap). First-match path indexes are built
+  once per tick and extended as entries are pushed; the
+  previous snapshot is borrowed for the transition diff
+  instead of cloned per element; seen-animation membership
+  borrows the path slice instead of cloning it into a tuple
+  key; `adopt_web_animations` dedups by pointer set instead
+  of rescanning adopted animations per offer, every tick.
+- `dom_arena`: descendant walks read child lists in place
+  (no per-node clone, no whole-tree vector for first-match
+  lookups); `get_element_by_id` and `query_selector` stop
+  at the first match in the same order
+  `query_selector_all` produces; selector dedup is hash
+  based with first-occurrence order, so broad selectors
+  are no longer quadratic in their result size.
+- `strip`: tab-payload membership goes through a small
+  `IdSet` (in-place scan up to 16 ids, hash set past that)
+  across drag/drop/keyboard/selection/tear-off paths;
+  group settle computes the remaining-member range in one
+  prefix pass instead of rescanning the strip per member;
+  group join/leave loops use a first-index map instead of
+  a strip scan per payload tab; `begin_multi` dedup and
+  selection prune are hash based; torn-URL validation is
+  one bounded pass with a prefix test instead of
+  count + rescan + whole-URL lowercase.
+- `favicon`: candidate discovery is an iterative preorder
+  walk (hostile DOM depth no longer recurses), keeps only
+  each URL's best score, and prunes past 512 distinct URLs
+  to the best 64 -- provably invisible to the final top-8
+  -- instead of collecting and sorting unbounded icon
+  links; scheme test reads prefix bytes, no whole-URL
+  lowercase.
+- `local_search`: result extraction finds anchors/closes
+  ASCII case-insensitively in place instead of lowercasing
+  the whole page, and caches the next `</a>` so nested or
+  unclosed anchors cannot rescan the tail per anchor;
+  entity decoding skips absent-needle passes (sequential
+  order, so double-decode semantics unchanged); host
+  block/boost tests stop formatting `.{rule}` per
+  comparison; URL normalization builds one buffer; merged
+  results reuse the host computed at insert; percent
+  encoding writes hex digits directly.
+- `css_anim`: keyframe `properties()` dedups by hash set
+  (first-seen order kept); the keyframe `!important` test
+  checks tail bytes case-insensitively instead of
+  lowercasing every declaration value.
+- Semantics preserved throughout, pinned by new
+  `chief1441*` tests in each touched module. Residuals
+  noted for later cycles: transition position lookup in
+  `anim_clock` still scans (removal shifts indices),
+  `strip` select-range position lookups, and the
+  engine/js hot paths were out of this bundle's scope.
+### Chief 1341 cycle 2026-12-27: Explorer grouping/filter residuals -- sigma neighbours probed once and cached, grouped-grid hit fast paths
+
+- Residuals from the 1241 pass, all in
+  `crates/core/src/grouping.rs`, semantics preserved exactly:
+- Sigma neighbours outside the static classification table no
+  longer force an allocating whole-name `to_lowercase()`
+  reference fold per candidate. The neighbour is classified
+  once by folding a tiny probe context (`"{c}Σ1A{c}Σ"`) with
+  std's own final-sigma rule -- the reference semantics
+  themselves -- and cached in the per-listing scratch (bounded
+  at 512 distinct neighbours; past the cap it is probed
+  exactly but not cached). Repeated candidates sharing a
+  modifier letter, titlecase digraph, Hebrew/Thai mark, kana,
+  or any other unlisted neighbour now fold in the reused
+  buffer like every other sigma candidate. The allocating
+  reference fold remains only as a fallback for a neighbour
+  even the probe cannot read (in practice only `Σ`/`σ`/`ς`
+  themselves, which the static table already classifies).
+  Pinned against the whole-string reference across the
+  neighbour battery in every sigma position, cache reuse and
+  cap, and 100k candidates carrying an unlisted neighbour.
+- `grouped_grid_hit` without precomputed tops: the general
+  case stays O(groups) -- that is a lower bound, since every
+  earlier segment's remainder modulo `cols` moves the band
+  tops, so repeated hit-testing should use
+  `grouped_grid_hit_with_tops` -- but the cases with a direct
+  formula are now sublinear: single-column grids and
+  nothing-visible grids binary-search direct-formula band
+  tops, and a point past an O(1) upper bound on total height
+  (clicks below the last group) returns `None` without
+  scanning. The remaining linear scan avoids the `div_ceil`
+  division for empty/single-row groups, with its cumulative
+  arithmetic order unchanged. All paths pinned against the
+  linear scan across layouts (collapsed groups, rows before
+  the first band, bands past the visible end, zero/negative
+  band height, NaN/infinite points) and at 100k rows /
+  5k groups.
+
+### Chief 1341 cycle 2026-12-27: Mail search index -- suggest range scan, removal run drain, negated clauses as exclusions
+
+- All in `crates/crabby-mail/src/search_index.rs`, semantics
+  preserved exactly (scores bit-identical, same ordering):
+- `suggest` no longer scans the whole vocabulary per
+  keystroke or builds a doc-id hash set per matching term:
+  postings are key-ordered (`BTreeMap`), so prefix matches
+  are one contiguous range, and a term's distinct-doc count
+  is its number of contiguous same-doc posting runs.
+- `remove_message` drains the doc's one contiguous posting
+  run per term instead of `retain`-scanning (and
+  string-comparing) the entire posting list of every
+  contributed term, tail included.
+- Negated clauses no longer materialize a candidate map of
+  the whole complement (every indexed doc cloned, each with
+  an empty field set) to intersect with the positives:
+  positives intersect first (smaller side iterated) and
+  negated clauses contribute a borrowed exclusion id set.
+  Only-negated groups still yield the zero-score complement,
+  built in one pass. Term-clause scoring also accumulates
+  under borrowed ids, cloning each doc id once instead of
+  once per posting.
+- Pinning tests: suggest range boundaries and distinct-doc
+  counting across fields/replacements/removals, removal of
+  first/middle/last runs with survivors' hits unchanged,
+  negated term/field/filter/phrase equivalence in either
+  clause position plus only-negated and OR-group cases,
+  and exact capped sets over a 20,000-doc corpus.
+
+### Chief 1341 cycle 2026-12-27: Search residuals -- packed PreparedField, clipboard titles folded once per snapshot, federation invalid verdicts decided once
+
+- `PreparedField` is one allocation instead of three:
+  the original-chars Vec (read only for word-boundary
+  checks), folded-chars Vec, and `usize` index map are
+  now a single Vec of 8-byte packed entries (folded
+  char, original char index, boundary flag decided
+  while folding), down from ~16 bytes per char across
+  three allocations per field scored. Scores and
+  highlight indices are unchanged, pinned against a
+  three-Vec reference scorer over expansion (ß,
+  ligatures), contraction (combining marks, İ),
+  camelCase/separator boundaries, sigma, fullwidth,
+  and the query/text caps.
+- Clipboard entry titles fold once per snapshot
+  instead of once per entry per keystroke: the
+  snapshot caches each title's `PreparedField`
+  (titles are at most 91 chars, snapshots at most
+  1,000 entries, and a store refresh rebuilds the
+  snapshot so the cache cannot go stale), and scoring
+  borrows it alongside the already-shared probe
+  subtitle/keywords. Title-only fuzzy hits and
+  repeated-query results are pinned unchanged.
+- Federation planning decides invalid candidates
+  once: `candidate_tier` returns a verdict
+  (match / no-match / invalid / empty-fold) instead of
+  a bare `None` the caller re-derived by re-running
+  `valid_id` and re-sanitising (allocating) the title
+  for every non-matching visible candidate, plus a
+  `valid_id` re-check on the match path that could
+  never fire. `invalid_skipped` / suppression counts
+  are unchanged across visible, private, suppressed,
+  browse, and empty-fold-query cases, pinned by tests.
+
+### Chief 1341 cycle 2026-12-27: Browser manager/agent search bounds -- query token/scan caps, windowed manager rows, early-stopping agent search
+
+- Retry of the blocked 1241 Browser lane, all in
+  `crates/crabby-browser`, semantics preserved inside the
+  new bounds (equivalence pinned by tests):
+- `query_tokens` already capped the token count at 16;
+  now the scanned query prefix is capped at 8,192 bytes
+  (char boundary) and each token at 1,024 chars before
+  lowercasing, so one huge whitespace-free token or
+  megabytes of leading whitespace is no longer copied
+  whole and substring-scanned against every field of
+  every row. The permissions manager, the one search
+  with no token cap at all, gets the same bounds with
+  its ASCII-only folding kept exact, and tab search
+  bounds its phrase the same way.
+- Windowed search for history/bookmarks/downloads,
+  reading list (filtered and sorted), and site
+  permissions: total match count plus only the painted
+  window (12/12/12/9/8 rows), so manager pages no longer
+  collect and string-clone/thumbnail every match on
+  every frame to show a dozen rows. Agent surfaces
+  (`list_bookmarks`, `list_reading_list`,
+  `search_history`, `list_site_permissions`) stop
+  scanning at `MAX_RESULTS` matches instead of
+  collecting all matches to take 200; the history audit
+  log counts query length with a bound.
+- Adjacent quadratic manager scans fixed exactly:
+  reading-list filter+sort composition uses a hash
+  keep-set instead of `Vec::contains` per item,
+  title/host sorts precompute lowercase keys instead of
+  allocating per comparison, and tag/host counting is
+  hash-based instead of a linear find per tag/host.
+  Permissions matching no longer builds a lowercased
+  haystack string per entry.
+
+### Chief 1341 cycle 2026-12-27: Store residuals -- wanted-ranges dedup indexed, droppable-parent substring semantics pinned
+
+- `plan_optional` wanted-ranges dedup is no longer a
+  linear scan: repeat wants for an already-included app
+  probe a per-app, per-kind hash index of raw range
+  texts instead of rescanning every range recorded for
+  that app (quadratic when many of the 4,096 capped
+  relations name one app). Semantics preserved exactly:
+  dedup key is (kind, raw range text), the first want's
+  reason is kept, the pinning want seeds the index, and
+  recorded order (the order soft-range misses are
+  reported in) is unchanged. Pinned at scale: 400 repeat
+  soft wants + 50 repeat required wants report each
+  missed soft range once, and 300 distinct soft ranges
+  are all recorded in order.
+- Droppable-parent attribution in `resolve_install_full`
+  is documented and test-pinned rather than changed:
+  blame for a blocker is substring matching over the
+  blocker text (a dependency id matches inside a longer
+  id, e.g. `li` inside `libx`, and inside
+  range/version/reason text; no token boundary), the
+  conflict site alone is anchored to the exact
+  `"<app> conflicts with "` prefix/suffix, and the
+  batch-resolver site matches the soft app's own id,
+  plain dependency ids, or declared conflict ids as
+  substrings. One drop per round, first match wins in
+  the documented orders, and a consumed blocker
+  surfaces in a later round if its cause survives the
+  drop. Tightening this would change which soft
+  inclusions drop versus which plans block, so the
+  current semantics are now explicit.
 
 ### Chief 1241 cycle 2026-12-27: Explorer grouping/filter residuals -- parse dedup, O(log groups) hit-testing, sigma candidates stop allocating
 

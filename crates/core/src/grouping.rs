@@ -1075,6 +1075,33 @@ pub fn grouped_grid_col(vi: usize, headers: &[GroupHeader], cols: usize) -> usiz
 /// Inverse of the grouped-grid layout: map a content y offset
 /// (scroll already added) to a header band or to the first display
 /// index of the cell row under it (add the column for the cell).
+///
+/// Without precomputed tops this is O(groups) in general, and
+/// that is a lower bound, not a missed trick: band `i` tops at
+/// `i * band_h + cell_h * sum_{j < i} ceil(seg_j / cols)`, and
+/// every earlier segment's remainder modulo `cols` moves that
+/// sum, so an exact answer for a point near a band boundary
+/// depends on every earlier header. Repeated hit-testing (mouse
+/// move) must use [`grouped_grid_hit_with_tops`], whose tops are
+/// computed once per layout. The cases where a direct formula
+/// does exist are sublinear here, for headers in display order
+/// (`at` non-decreasing, as [`grouped_visible_order`] emits and
+/// [`grouped_hit`] already assumes):
+///
+/// - `cols <= 1`: segment rows are the segment lengths, the sum
+///   telescopes to `min(at_i, visible) - min(at_0, visible)`, and
+///   the hit is a binary search over direct-formula band tops.
+/// - `visible_len == 0`: every segment is empty, band tops are
+///   `i * band_h`, binary search again (exact for any `at`).
+/// - A point past an O(1) upper bound on the total height
+///   (segment lengths sum to at most `visible_len`, so total
+///   cell rows are at most
+///   `(visible_len + groups * (cols - 1)) / cols`) is `None`
+///   without scanning: clicks below the last group of a huge
+///   folder no longer walk every band.
+///
+/// A negative or non-finite `band_h`/`cell_h`/`content_y` keeps
+/// the linear scan verbatim, as in [`grouped_hit`].
 pub fn grouped_grid_hit(
     content_y: f32,
     visible_len: usize,
@@ -1094,6 +1121,87 @@ pub fn grouped_grid_hit(
             GroupedHit::None
         };
     }
+    if band_h < 0.0 || !band_h.is_finite() || !cell_h.is_finite() || !content_y.is_finite() {
+        return grouped_grid_hit_linear(content_y, visible_len, headers, cols, cell_h, band_h);
+    }
+    let cols = cols.max(1);
+    if cols == 1 || visible_len == 0 {
+        // Direct-formula band tops (see above); segment `i` is
+        // `band_h + seg_i * cell_h` tall when `cols == 1` and
+        // `band_h` tall when nothing is visible.
+        let first_at = headers[0].at.min(visible_len);
+        let top = |i: usize| {
+            let rows_before = if cols == 1 {
+                headers[i].at.min(visible_len).saturating_sub(first_at)
+            } else {
+                0
+            };
+            i as f32 * band_h + rows_before as f32 * cell_h
+        };
+        let segment_h = |i: usize| {
+            band_h
+                + if cols == 1 {
+                    grouped_segment_len(i, visible_len, headers) as f32 * cell_h
+                } else {
+                    0.0
+                }
+        };
+        // First segment whose bottom is below the point, as in
+        // `grouped_grid_hit_with_tops`.
+        let (mut lo, mut hi) = (0usize, headers.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if content_y >= top(mid) + segment_h(mid) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == headers.len() {
+            return GroupedHit::None;
+        }
+        let pos = top(lo);
+        if content_y < pos + band_h {
+            return GroupedHit::Header(lo);
+        }
+        let seg = grouped_segment_len(lo, visible_len, headers);
+        let row = ((content_y - pos - band_h) / cell_h) as usize;
+        let vi = headers[lo].at + row * cols;
+        return if vi < visible_len && vi < headers[lo].at + seg {
+            GroupedHit::Row(vi)
+        } else {
+            GroupedHit::None
+        };
+    }
+    // O(1) below-content reject (see above). The bound is exact
+    // arithmetic on segment lengths; the slack covers the f32
+    // rounding the linear scan's cumulative `pos` can accumulate
+    // over `headers.len()` additions, so a point past the bound
+    // is past every segment bottom the scan would compute.
+    let max_rows =
+        (visible_len as u128 + headers.len() as u128 * (cols as u128 - 1)) / cols as u128;
+    let max_height = headers.len() as f64 * band_h as f64 + max_rows as f64 * cell_h as f64;
+    if content_y as f64 >= max_height * (1.0 + headers.len() as f64 * 1e-6) + 1.0 {
+        return GroupedHit::None;
+    }
+    grouped_grid_hit_linear(content_y, visible_len, headers, cols, cell_h, band_h)
+}
+
+/// The original linear grouped-grid hit scan, kept verbatim as
+/// the fallback for out-of-contract geometry and as the
+/// equivalence reference in tests. Segment row counts avoid the
+/// `div_ceil` division for the common empty / single-row group;
+/// the cumulative `pos` arithmetic order is unchanged, so band
+/// boundaries land exactly where they always have.
+fn grouped_grid_hit_linear(
+    content_y: f32,
+    visible_len: usize,
+    headers: &[GroupHeader],
+    cols: usize,
+    cell_h: f32,
+    band_h: f32,
+) -> GroupedHit {
+    let cols = cols.max(1);
     let mut pos = 0.0f32;
     for (hi, h) in headers.iter().enumerate() {
         if content_y < pos + band_h {
@@ -1101,10 +1209,17 @@ pub fn grouped_grid_hit(
         }
         pos += band_h;
         let seg = grouped_segment_len(hi, visible_len, headers);
-        let rows_h = grid_rows_for(seg, cols) as f32 * cell_h;
+        let rows = if seg == 0 {
+            0
+        } else if seg <= cols {
+            1
+        } else {
+            seg.div_ceil(cols)
+        };
+        let rows_h = rows as f32 * cell_h;
         if content_y < pos + rows_h {
             let row = ((content_y - pos) / cell_h) as usize;
-            let vi = h.at + row * cols.max(1);
+            let vi = h.at + row * cols;
             return if vi < visible_len && vi < h.at + seg {
                 GroupedHit::Row(vi)
             } else {
@@ -1833,13 +1948,21 @@ impl PreparedNamePattern {
                 // exactly as whole-string lowering would -- final
                 // sigma decided from context -- into the reused
                 // scratch, so a candidate entry allocates nothing.
-                // Only a name whose sigma context involves a
-                // neighbour `sigma_neighbor` cannot classify
-                // confidently falls back to the allocating
-                // whole-string reference fold, which decides
-                // final-sigma context exactly.
-                if fold_substring_name_exact(name, &mut scratch.folded) {
-                    scratch.folded.contains(folded.as_str())
+                // A neighbour the static table cannot classify is
+                // classified once by probing std's own final-sigma
+                // rule and cached in the scratch (see
+                // `sigma_neighbor_probed`), so repeated candidates
+                // sharing that neighbour neither re-probe nor fall
+                // back to the allocating whole-string reference
+                // fold; that fold remains only for a neighbour
+                // even the probe cannot read.
+                let NameScratch {
+                    folded: out,
+                    sigma_neighbors,
+                    ..
+                } = scratch;
+                if fold_substring_name_exact(name, out, sigma_neighbors) {
+                    out.contains(folded.as_str())
                 } else {
                     name.to_lowercase().contains(folded.as_str())
                 }
@@ -1864,28 +1987,28 @@ fn fold_substring_name(name: &str, out: &mut String) {
 /// How a neighbour character counts for the Unicode Final_Sigma
 /// condition: a cased letter, a case-ignorable character (skipped
 /// when looking for the nearest cased letter), or neither.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SigmaNeighbor {
     Cased,
     CaseIgnorable,
     Other,
 }
 
-/// Classify `c` for [`fold_substring_name_exact`], or `None` when
-/// this table cannot classify it confidently. std exposes no
-/// general-category / Cased / Case_Ignorable properties, and the
-/// crate takes no Unicode-table dependency, so this covers the
-/// scripts and marks that realistically neighbour a Greek sigma
-/// in a filename (ASCII, Latin, Greek, Cyrillic, Armenian,
-/// Georgian, Cherokee, fullwidth; combining diacriticals and the
+/// Classify `c` for [`fold_substring_name_exact`] from a static
+/// table, or `None` when the table cannot classify it
+/// confidently. std exposes no general-category / Cased /
+/// Case_Ignorable properties, and the crate takes no
+/// Unicode-table dependency, so this covers the scripts and
+/// marks that realistically neighbour a Greek sigma in a
+/// filename (ASCII, Latin, Greek, Cyrillic, Armenian, Georgian,
+/// Cherokee, fullwidth; combining diacriticals and the
 /// case-ignorable punctuation) and reports everything else as
-/// unknown. Unknown is safe, never wrong: the caller falls back
-/// to the allocating whole-string fold for that one name.
-/// Confident ranges are gated on `is_lowercase`/`is_uppercase`
-/// where a block mixes categories, so titlecase digraphs and
-/// modifier letters (Other_Lowercase/Other_Uppercase but not
-/// Cased, or Case_Ignorable) fall through to unknown instead of
-/// being misread as cased.
+/// unknown. Unknown is safe, never wrong:
+/// [`sigma_neighbor_probed`] then asks std itself, once per
+/// distinct neighbour, and caches the answer. Confident ranges
+/// are gated on `is_lowercase`/`is_uppercase` where a block
+/// mixes categories, so titlecase digraphs and modifier letters
+/// fall through to the probe instead of being misread as cased.
 fn sigma_neighbor(c: char) -> Option<SigmaNeighbor> {
     use SigmaNeighbor::*;
     // Case-ignorable punctuation/symbols and format characters:
@@ -1982,12 +2105,80 @@ fn sigma_neighbor(c: char) -> Option<SigmaNeighbor> {
     None
 }
 
+/// Distinct probed neighbours kept per listing scratch. Past
+/// the cap a neighbour is still probed exactly, just not
+/// cached, so a crafted listing with tens of thousands of
+/// distinct sigma neighbours cannot grow the cache without
+/// bound; real listings repeat a handful of neighbours.
+const SIGMA_NEIGHBOR_CACHE_CAP: usize = 512;
+
+/// Classify `c` exactly as std's whole-string final-sigma rule
+/// treats it, for neighbours the static [`sigma_neighbor`]
+/// table does not cover. The probe folds `"{c}Σ1A{c}Σ"` with
+/// `str::to_lowercase` -- the reference semantics themselves --
+/// and reads the two sigmas back:
+///
+/// - first sigma: preceded only by `c`, followed by a digit, so
+///   it is final `ς` exactly when `c` counts as cased;
+/// - second sigma: preceded by `A` then `c`, at end of string,
+///   so it is final exactly when `c` is cased or case-ignorable
+///   (skipped, leaving `A` as the nearest cased letter).
+///
+/// `(ς, ς)` is cased, `(σ, ς)` case-ignorable, `(σ, σ)` other;
+/// a character that is both cased and case-ignorable reads as
+/// cased, which is how the final-sigma scan must treat it (it
+/// satisfies the cased side with zero ignorables skipped). The
+/// only characters the probe cannot read are `Σ`/`σ`/`ς`
+/// themselves -- their own folding adds a third sigma variant
+/// to the output -- and the static table already classifies
+/// those, so `None` here is a belt-and-braces fallback, not an
+/// expected path. Results are cached in `cache` (bounded by
+/// [`SIGMA_NEIGHBOR_CACHE_CAP`]), so filtering a listing pays
+/// one small probe allocation per distinct unknown neighbour
+/// instead of an allocating whole-name reference fold per
+/// candidate that carries it.
+fn sigma_neighbor_probed(
+    c: char,
+    cache: &mut HashMap<char, SigmaNeighbor>,
+) -> Option<SigmaNeighbor> {
+    if let Some(class) = sigma_neighbor(c) {
+        return Some(class);
+    }
+    if let Some(&class) = cache.get(&c) {
+        return Some(class);
+    }
+    // "{c}Σ1A{c}Σ" on the stack: at most 4+2+1+1+4+2 bytes.
+    let mut buf = [0u8; 14];
+    let mut len = 0;
+    for ch in [c, '\u{03a3}', '1', 'A', c, '\u{03a3}'] {
+        len += ch.encode_utf8(&mut buf[len..]).len();
+    }
+    let probe = std::str::from_utf8(&buf[..len]).ok()?;
+    let folded = probe.to_lowercase();
+    let mut sigmas = folded
+        .chars()
+        .filter(|&x| x == '\u{03c3}' || x == '\u{03c2}');
+    let class = match (sigmas.next(), sigmas.next(), sigmas.next()) {
+        (Some('\u{03c2}'), Some('\u{03c2}'), None) => SigmaNeighbor::Cased,
+        (Some('\u{03c3}'), Some('\u{03c2}'), None) => SigmaNeighbor::CaseIgnorable,
+        (Some('\u{03c3}'), Some('\u{03c3}'), None) => SigmaNeighbor::Other,
+        _ => return None,
+    };
+    if cache.len() < SIGMA_NEIGHBOR_CACHE_CAP {
+        cache.insert(c, class);
+    }
+    Some(class)
+}
+
 /// Whether the nearest non-case-ignorable character in `chars`
-/// is cased. `None` when that character cannot be classified
-/// confidently (see [`sigma_neighbor`]).
-fn sigma_context_cased(chars: impl Iterator<Item = char>) -> Option<bool> {
+/// is cased. `None` only when that character cannot be
+/// classified even by probe (see [`sigma_neighbor_probed`]).
+fn sigma_context_cased(
+    chars: impl Iterator<Item = char>,
+    cache: &mut HashMap<char, SigmaNeighbor>,
+) -> Option<bool> {
     for c in chars {
-        match sigma_neighbor(c)? {
+        match sigma_neighbor_probed(c, cache)? {
             SigmaNeighbor::CaseIgnorable => {}
             SigmaNeighbor::Cased => return Some(true),
             SigmaNeighbor::Other => return Some(false),
@@ -2001,18 +2192,24 @@ fn sigma_context_cased(chars: impl Iterator<Item = char>) -> Option<bool> {
 /// letter and not followed by one, ignoring case-ignorable
 /// neighbours -- the Unicode Final_Sigma condition, the only
 /// context-sensitive unconditional lowercase mapping) instead of
-/// allocating `name.to_lowercase()`. Returns `false`, with `out`
-/// partially written, when a sigma's context involves a
-/// neighbour [`sigma_neighbor`] cannot classify; the caller then
+/// allocating `name.to_lowercase()`. Neighbours outside the
+/// static table are probed once and cached in `cache` (see
+/// [`sigma_neighbor_probed`]). Returns `false`, with `out`
+/// partially written, only when a sigma's context involves a
+/// neighbour even the probe cannot classify; the caller then
 /// uses the allocating reference fold for that name. Each
 /// context scan stops at the first non-ignorable character and
 /// `Σ` itself is cased, so total scanning stays O(name).
-fn fold_substring_name_exact(name: &str, out: &mut String) -> bool {
+fn fold_substring_name_exact(
+    name: &str,
+    out: &mut String,
+    cache: &mut HashMap<char, SigmaNeighbor>,
+) -> bool {
     out.clear();
     for (i, c) in name.char_indices() {
         if c == '\u{03a3}' {
-            let preceded = sigma_context_cased(name[..i].chars().rev());
-            let followed = sigma_context_cased(name[i + c.len_utf8()..].chars());
+            let preceded = sigma_context_cased(name[..i].chars().rev(), cache);
+            let followed = sigma_context_cased(name[i + c.len_utf8()..].chars(), cache);
             match (preceded, followed) {
                 (Some(true), Some(false)) => out.push('\u{03c2}'),
                 (Some(_), Some(_)) => out.push('\u{03c3}'),
@@ -2029,10 +2226,15 @@ fn fold_substring_name_exact(name: &str, out: &mut String) -> bool {
 
 /// Reused per-listing scratch for name matching: capacities grow to
 /// the longest name seen, then filtering allocates nothing per entry.
+/// `sigma_neighbors` caches probed final-sigma neighbour classes
+/// (bounded, see [`SIGMA_NEIGHBOR_CACHE_CAP`]); it stays empty --
+/// and unallocated -- unless a sigma candidate carries a neighbour
+/// outside the static table.
 #[derive(Default)]
 struct NameScratch {
     folded: String,
     chars: Vec<char>,
+    sigma_neighbors: HashMap<char, SigmaNeighbor>,
 }
 
 /// One bit per [`Kind`] variant, for O(1) kind membership.
@@ -2175,9 +2377,9 @@ impl EntryFilter {
     /// pattern is folded once, the name scratch is reused, kind
     /// membership is a bitmask test, and a large extension list
     /// becomes a hash set, so a large listing allocates nothing
-    /// per entry (outside the unclassifiable-sigma-context
-    /// fallback in `PreparedNamePattern::matches`) and
-    /// membership is O(1).
+    /// per entry (a sigma neighbour outside the static table is
+    /// probed once per distinct character and cached in the
+    /// scratch) and membership is O(1).
     pub fn apply(&self, entries: &[Entry], offset_minutes: i32) -> Vec<usize> {
         let prepared = PreparedFilter::new(self, true);
         let mut scratch = NameScratch::default();
@@ -3759,6 +3961,144 @@ mod tests {
     }
 
     #[test]
+    fn grouped_grid_hit_fast_paths_match_linear_reference() {
+        // `grouped_grid_hit` without tops: the cols<=1 and
+        // visible==0 binary searches and the below-content
+        // bound must agree with the linear scan on every layout
+        // shape, and the general case is that scan.
+        let mk = |ats: &[usize]| -> Vec<GroupHeader> {
+            ats.iter()
+                .enumerate()
+                .map(|(i, &at)| GroupHeader {
+                    at,
+                    id: format!("g{i}"),
+                    label: format!("g{i}"),
+                    count: 0,
+                    total_size: 0,
+                    folder_count: 0,
+                    collapsed: false,
+                })
+                .collect()
+        };
+        let layouts: Vec<Vec<GroupHeader>> = vec![
+            mk(&[0]),
+            mk(&[0, 0, 0]),
+            mk(&[0, 5, 5, 7]),
+            mk(&[3, 3, 10]),
+            mk(&[0, 1, 2, 3, 100]),
+            mk(&[0, 100, 100, 101]),
+        ];
+        for headers in &layouts {
+            for visible in [0usize, 1, 7, 10, 100, 101] {
+                for cols in [0usize, 1, 2, 4, 6, 200] {
+                    for (cell_h, band_h) in
+                        [(100.0f32, 26.0f32), (110.0, 30.0), (10.0, 0.0), (7.5, 2.5)]
+                    {
+                        let total =
+                            grouped_grid_content_height(visible, headers, cols, cell_h, band_h);
+                        let mut y = 0.0f32;
+                        while y < total + 50.0 {
+                            assert_eq!(
+                                grouped_grid_hit(y, visible, headers, cols, cell_h, band_h),
+                                grouped_grid_hit_linear(y, visible, headers, cols, cell_h, band_h),
+                                "y {y} visible {visible} cols {cols} headers {headers:?} \
+                                 cell {cell_h} band {band_h}"
+                            );
+                            y += 0.53;
+                        }
+                        // Below-content bound path and out-of-contract
+                        // points keep the linear result.
+                        for y in [total, total + 1.0, 1e6, 1e9] {
+                            assert_eq!(
+                                grouped_grid_hit(y, visible, headers, cols, cell_h, band_h),
+                                grouped_grid_hit_linear(y, visible, headers, cols, cell_h, band_h),
+                                "below y {y} visible {visible} cols {cols} headers {headers:?}"
+                            );
+                        }
+                        assert_eq!(
+                            grouped_grid_hit(-1.0, visible, headers, cols, cell_h, band_h),
+                            GroupedHit::None
+                        );
+                        assert_eq!(
+                            grouped_grid_hit(f32::NAN, visible, headers, cols, cell_h, band_h),
+                            GroupedHit::None
+                        );
+                        assert_eq!(
+                            grouped_grid_hit(f32::INFINITY, visible, headers, cols, cell_h, band_h),
+                            GroupedHit::None
+                        );
+                    }
+                }
+            }
+        }
+        // Negative band height keeps the linear semantics.
+        let headers = mk(&[0, 5, 5, 7]);
+        for cols in [1usize, 4] {
+            let mut y = 0.0f32;
+            while y < 200.0 {
+                assert_eq!(
+                    grouped_grid_hit(y, 7, &headers, cols, 100.0, -4.0),
+                    grouped_grid_hit_linear(y, 7, &headers, cols, 100.0, -4.0),
+                    "negative band y {y} cols {cols}"
+                );
+                y += 0.53;
+            }
+        }
+        // 100k rows / 5k groups, single column: sampled band and
+        // row hits through the binary search agree with the scan
+        // and with the precomputed-tops path.
+        let visible = 100_000usize;
+        let headers: Vec<GroupHeader> = (0..5_000)
+            .map(|i| GroupHeader {
+                at: i * 20,
+                id: format!("ext{i}"),
+                label: format!("ext{i}"),
+                count: 20,
+                total_size: 0,
+                folder_count: 0,
+                collapsed: false,
+            })
+            .collect();
+        let (cell_h, band_h) = (110.0f32, 30.0f32);
+        let tops = grouped_grid_header_tops(visible, &headers, 1, cell_h, band_h);
+        for &hi in &[0usize, 1, 2_500, 4_999] {
+            for y in [tops[hi] + band_h / 2.0, tops[hi] + band_h + cell_h / 2.0] {
+                assert_eq!(
+                    grouped_grid_hit(y, visible, &headers, 1, cell_h, band_h),
+                    grouped_grid_hit_linear(y, visible, &headers, 1, cell_h, band_h),
+                    "cols1 y {y} hi {hi}"
+                );
+                assert_eq!(
+                    grouped_grid_hit(y, visible, &headers, 1, cell_h, band_h),
+                    grouped_grid_hit_with_tops(y, visible, &headers, &tops, 1, cell_h, band_h),
+                    "cols1 tops y {y} hi {hi}"
+                );
+            }
+        }
+        // Nothing visible in 5k groups: bands only, binary search.
+        assert_eq!(
+            grouped_grid_hit(
+                4_999.0 * band_h + band_h / 2.0,
+                0,
+                &headers,
+                6,
+                cell_h,
+                band_h
+            ),
+            GroupedHit::Header(4_999)
+        );
+        assert_eq!(
+            grouped_grid_hit(5_000.0 * band_h, 0, &headers, 6, cell_h, band_h),
+            GroupedHit::None
+        );
+        // Far below a 5k-group grid: bound reject, no scan.
+        assert_eq!(
+            grouped_grid_hit(1e9, visible, &headers, 6, cell_h, band_h),
+            GroupedHit::None
+        );
+    }
+
+    #[test]
     fn parse_filter_query_dedup_and_case_at_scale() {
         // First-occurrence order and ASCII-lowercased storage,
         // exactly as the linear dedup produced, across repeated
@@ -3820,10 +4160,12 @@ mod tests {
 
     #[test]
     fn filter_sigma_neighbor_battery_and_100k_candidates() {
-        // Every neighbour class the exact fold claims to classify,
-        // plus unclassifiable neighbours that must take the
-        // allocating fallback, pinned against the whole-string
-        // reference in each sigma position.
+        // Every neighbour class the static table claims to
+        // classify, plus neighbours outside it (modifier
+        // letters, titlecase digraphs, Hebrew/Thai marks,
+        // Arabic, Devanagari, kana, emoji) that the probe must
+        // classify exactly as std does, pinned against the
+        // whole-string reference in each sigma position.
         let neighbors = [
             'a',
             'Z',
@@ -3870,6 +4212,12 @@ mod tests {
             '\u{1d165}',
             '\u{302e}',
             'あ',
+            'ع',
+            '\u{93e}',
+            '\u{e31}',
+            '\u{1d2c}',
+            '\u{104d8}',
+            '😀',
         ];
         let mut names: Vec<String> = Vec::new();
         for c in neighbors {
@@ -3893,16 +4241,79 @@ mod tests {
                 .collect();
             assert_eq!(filter.apply(&entries, 0), expected, "pattern {pattern:?}");
         }
-        // The exact fold itself: confident contexts fold in the
-        // reused buffer, unclassifiable ones report false so the
-        // caller allocates the reference fold.
+        // The exact fold itself: static-table contexts fold in
+        // the reused buffer and cache nothing; a neighbour
+        // outside the table is probed once, cached, and then
+        // folds exactly with no further probing -- no allocating
+        // whole-name reference fold on either path.
         let mut buf = String::new();
+        let mut cache: HashMap<char, SigmaNeighbor> = HashMap::new();
         for name in ["ΟΔΟΣ", "ΟΔΟΣ.txt", "ΑΣ'Α", "ΑΣ\u{301}", "ΣΣ", "ΑΣ:Α"] {
-            assert!(fold_substring_name_exact(name, &mut buf), "{name:?}");
+            assert!(
+                fold_substring_name_exact(name, &mut buf, &mut cache),
+                "{name:?}"
+            );
             assert_eq!(buf, name.to_lowercase(), "{name:?}");
         }
-        assert!(!fold_substring_name_exact("ΑΣʰΑ", &mut buf));
-        assert!(!fold_substring_name_exact("ʰΣ", &mut buf));
+        assert!(cache.is_empty(), "static neighbours are not cached");
+        // Probed classes, as std's final-sigma rule treats them:
+        // modifier letter and Hebrew mark are case-ignorable,
+        // Roman numeral and titlecase digraph are cased, kana
+        // and the musical combining mark are neither.
+        assert_eq!(
+            sigma_neighbor_probed('ʰ', &mut cache),
+            Some(SigmaNeighbor::CaseIgnorable)
+        );
+        assert_eq!(
+            sigma_neighbor_probed('\u{5b0}', &mut cache),
+            Some(SigmaNeighbor::CaseIgnorable)
+        );
+        assert_eq!(
+            sigma_neighbor_probed('Ⅰ', &mut cache),
+            Some(SigmaNeighbor::Cased)
+        );
+        assert_eq!(
+            sigma_neighbor_probed('ǅ', &mut cache),
+            Some(SigmaNeighbor::Cased)
+        );
+        assert_eq!(
+            sigma_neighbor_probed('あ', &mut cache),
+            Some(SigmaNeighbor::Other)
+        );
+        assert_eq!(
+            sigma_neighbor_probed('\u{1d165}', &mut cache),
+            Some(SigmaNeighbor::Other)
+        );
+        assert_eq!(cache.len(), 6);
+        for name in ["ΑΣʰΑ", "ʰΣ", "ΑΣʰ", "ΑΣあΑ", "あΑΣ", "ΑΣⅠ", "ⅠΣ"] {
+            assert!(
+                fold_substring_name_exact(name, &mut buf, &mut cache),
+                "{name:?}"
+            );
+            assert_eq!(buf, name.to_lowercase(), "{name:?}");
+        }
+        assert_eq!(cache.len(), 6, "cached neighbours are not re-probed");
+        // Single-entry `matches` (fresh scratch, so it probes)
+        // agrees with the reference too.
+        let final_sigma = EntryFilter {
+            name_pattern: Some("ας".to_string()),
+            ..EntryFilter::default()
+        };
+        assert!(final_sigma.matches(&entry("ΑΣʰ", false, 1, 0), 0));
+        assert!(!final_sigma.matches(&entry("ΑΣʰΑ", false, 1, 0), 0));
+        // The cache is bounded: hundreds of distinct unknown
+        // neighbours fold exactly and stop growing it at the cap.
+        let mut cache: HashMap<char, SigmaNeighbor> = HashMap::new();
+        for u in 0x3041..0x3041 + 600 {
+            let c = char::from_u32(u).unwrap();
+            let name = format!("ΑΣ{c}");
+            assert!(
+                fold_substring_name_exact(&name, &mut buf, &mut cache),
+                "{name:?}"
+            );
+            assert_eq!(buf, name.to_lowercase(), "{name:?}");
+        }
+        assert_eq!(cache.len(), SIGMA_NEIGHBOR_CACHE_CAP);
         // 100k sigma candidates: final-sigma names match `οδος`
         // and not `οδοσ`, medial-sigma names match `σ`.
         let entries: Vec<Entry> = (0..100_000)
@@ -3932,6 +4343,33 @@ mod tests {
             by_pattern("σ"),
             (1..100_000).step_by(10).collect::<Vec<_>>()
         );
+        // 100k candidates whose sigma neighbour is outside the
+        // static table: one probe for `ʰ`, then every candidate
+        // folds in the reused scratch. Final-sigma names (sigma
+        // before the ignorable `ʰ`, then `-`) match `οδος`/`ς`;
+        // medial names (cased letter after `ʰ`) match `σ` only.
+        let entries: Vec<Entry> = (0..100_000)
+            .map(|i| {
+                if i % 2 == 0 {
+                    entry(&format!("ΟΔΟΣʰ-{i}.txt"), false, 1, 0)
+                } else {
+                    entry(&format!("ΟΣʰΑ-{i}.txt"), false, 1, 0)
+                }
+            })
+            .collect();
+        let by_pattern = |pattern: &str| {
+            EntryFilter {
+                name_pattern: Some(pattern.to_string()),
+                ..EntryFilter::default()
+            }
+            .apply(&entries, 0)
+        };
+        assert_eq!(
+            by_pattern("οδος"),
+            (0..100_000).step_by(2).collect::<Vec<_>>()
+        );
+        assert!(by_pattern("οδοσ").is_empty());
+        assert_eq!(by_pattern("σ"), (1..100_000).step_by(2).collect::<Vec<_>>());
     }
 
     #[test]

@@ -91,17 +91,105 @@ pub fn storable_url(url: &str, allow_internal: bool) -> Option<String> {
     }
 }
 
+/// Bounds on a manager/agent search query. The token count
+/// was already capped at 16; the scan and each token were
+/// not, so one huge whitespace-free token (or megabytes of
+/// leading whitespace) was lowercased/copied whole and then
+/// substring-scanned against every field of every row.
+pub(crate) const MAX_QUERY_TOKENS: usize = 16;
+pub(crate) const MAX_QUERY_TOKEN_CHARS: usize = 1_024;
+pub(crate) const MAX_QUERY_SCAN_BYTES: usize = 8_192;
+
+/// The prefix of `query` a search may look at: at most
+/// [`MAX_QUERY_SCAN_BYTES`] bytes, cut on a char boundary.
+/// Queries inside the bound (every typed manager query and
+/// the extension-history subset, capped at 1,024 chars) are
+/// seen whole, exactly as before.
+pub(crate) fn bounded_query_prefix(query: &str) -> &str {
+    if query.len() <= MAX_QUERY_SCAN_BYTES {
+        return query;
+    }
+    let mut end = MAX_QUERY_SCAN_BYTES;
+    while !query.is_char_boundary(end) {
+        end -= 1;
+    }
+    &query[..end]
+}
+
 /// Split a manager/agent search query into lowercase tokens.
 /// Search is token-AND across fields (every token must appear
 /// somewhere in title/URL/folder/tags/note), so "rust async"
-/// finds a page titled "Async" on rust-lang.org. Tokens are
-/// capped so a hostile query cannot make search quadratic.
+/// finds a page titled "Async" on rust-lang.org. At most
+/// [`MAX_QUERY_TOKENS`] tokens are kept, each truncated to
+/// [`MAX_QUERY_TOKEN_CHARS`] chars before lowercasing, and
+/// only the first [`MAX_QUERY_SCAN_BYTES`] bytes of the
+/// query are scanned, so a hostile query cannot make search
+/// quadratic or allocate without limit. Inside those bounds
+/// the tokens are exactly the old ones.
 pub(crate) fn query_tokens(query: &str) -> Vec<String> {
-    query
+    bounded_query_prefix(query)
         .split_whitespace()
-        .take(16)
-        .map(|t| t.to_lowercase())
+        .take(MAX_QUERY_TOKENS)
+        .map(|t| {
+            t.chars()
+                .take(MAX_QUERY_TOKEN_CHARS)
+                .collect::<String>()
+                .to_lowercase()
+        })
         .collect()
+}
+
+/// [`query_tokens`] with ASCII-only lowercasing, for the
+/// permissions manager, whose haystack (origin/kind/
+/// decision) has always been ASCII-lowercased: a non-ASCII
+/// token must stay unfolded there or it would start
+/// matching origins it never matched before. Same bounds.
+pub(crate) fn query_tokens_ascii(query: &str) -> Vec<String> {
+    bounded_query_prefix(query)
+        .split_whitespace()
+        .take(MAX_QUERY_TOKENS)
+        .map(|t| {
+            t.chars()
+                .take(MAX_QUERY_TOKEN_CHARS)
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .collect()
+}
+
+/// One bounded pass over a collection search: count every
+/// match, but only collect the `offset..offset + limit`
+/// window. Manager pages show at most a dozen rows yet
+/// display the total match count, and previously collected
+/// (then string-cloned) every match on every frame to do
+/// it. `count_all == false` stops scanning once the window
+/// is full -- the agent surfaces, which return at most
+/// `MAX_RESULTS` rows and never report a total -- and the
+/// returned count is then only the matches seen so far,
+/// so callers in that mode must not present it as a total.
+/// Window contents and (in count-all mode) the total are
+/// exactly `search(..)` sliced and measured.
+pub(crate) fn search_window<'a, T>(
+    items: impl IntoIterator<Item = &'a T>,
+    mut matches: impl FnMut(&T) -> bool,
+    offset: usize,
+    limit: usize,
+    count_all: bool,
+) -> (usize, Vec<&'a T>) {
+    let mut total = 0usize;
+    let mut window = Vec::with_capacity(limit.min(256));
+    for item in items {
+        if !count_all && window.len() >= limit {
+            break;
+        }
+        if matches(item) {
+            if total >= offset && window.len() < limit {
+                window.push(item);
+            }
+            total += 1;
+        }
+    }
+    (total, window)
 }
 
 /// ASCII case-insensitive substring search for an
@@ -113,7 +201,7 @@ pub(crate) fn query_tokens(query: &str) -> Vec<String> {
 /// constant factor is bounded by the token length, and a
 /// long token against a mixed-case field pays one
 /// lowercase copy instead of a quadratic window scan.
-fn contains_ascii_ci(field: &str, token: &str) -> bool {
+pub(crate) fn contains_ascii_ci(field: &str, token: &str) -> bool {
     debug_assert!(field.is_ascii() && token.is_ascii());
     if token.is_empty() {
         return true;
@@ -420,11 +508,42 @@ impl History {
     /// Token-AND search over title and URL; empty query
     /// returns everything, most recent first.
     pub fn search(&self, query: &str) -> Vec<&HistoryEntry> {
+        self.search_limited(query, usize::MAX)
+    }
+
+    /// [`Self::search`] windowed: the total match count
+    /// plus only the `offset..offset + limit` matches, so
+    /// the history manager clones strings for the rows it
+    /// paints, not for all 5,000 matches.
+    pub fn search_window(
+        &self,
+        query: &str,
+        offset: usize,
+        limit: usize,
+    ) -> (usize, Vec<&HistoryEntry>) {
         let tokens = query_tokens(query);
-        self.entries
-            .iter()
-            .filter(|e| matches_tokens([e.title.as_str(), e.url.as_str()], &tokens))
-            .collect()
+        search_window(
+            &self.entries,
+            |e| matches_tokens([e.title.as_str(), e.url.as_str()], &tokens),
+            offset,
+            limit,
+            true,
+        )
+    }
+
+    /// The first `limit` matches of [`Self::search`],
+    /// stopping the scan once they are found (the agent
+    /// surface returns at most `MAX_RESULTS` rows).
+    pub fn search_limited(&self, query: &str, limit: usize) -> Vec<&HistoryEntry> {
+        let tokens = query_tokens(query);
+        search_window(
+            &self.entries,
+            |e| matches_tokens([e.title.as_str(), e.url.as_str()], &tokens),
+            0,
+            limit,
+            false,
+        )
+        .1
     }
 
     /// Most-visited first (ties broken by recency) — start-page tiles.
@@ -890,16 +1009,50 @@ impl Bookmarks {
 
     /// Token-AND search over title, URL and folder.
     pub fn search(&self, query: &str) -> Vec<&Bookmark> {
+        self.search_limited(query, usize::MAX)
+    }
+
+    /// [`Self::search`] windowed: total match count plus
+    /// only the `offset..offset + limit` matches (see
+    /// [`History::search_window`]).
+    pub fn search_window(
+        &self,
+        query: &str,
+        offset: usize,
+        limit: usize,
+    ) -> (usize, Vec<&Bookmark>) {
         let tokens = query_tokens(query);
-        self.items
-            .iter()
-            .filter(|b| {
+        search_window(
+            &self.items,
+            |b| {
                 matches_tokens(
                     [b.title.as_str(), b.url.as_str(), b.folder.as_str()],
                     &tokens,
                 )
-            })
-            .collect()
+            },
+            offset,
+            limit,
+            true,
+        )
+    }
+
+    /// The first `limit` matches of [`Self::search`],
+    /// stopping the scan once they are found.
+    pub fn search_limited(&self, query: &str, limit: usize) -> Vec<&Bookmark> {
+        let tokens = query_tokens(query);
+        search_window(
+            &self.items,
+            |b| {
+                matches_tokens(
+                    [b.title.as_str(), b.url.as_str(), b.folder.as_str()],
+                    &tokens,
+                )
+            },
+            0,
+            limit,
+            false,
+        )
+        .1
     }
 
     /// Replace contents from a loaded profile.
@@ -2165,16 +2318,50 @@ impl Downloads {
     /// Token-AND search over filename, source URL and state
     /// label, so "complete pdf" narrows by both.
     pub fn search(&self, query: &str) -> Vec<&Download> {
+        self.search_limited(query, usize::MAX)
+    }
+
+    /// [`Self::search`] windowed: total match count plus
+    /// only the `offset..offset + limit` matches (see
+    /// [`History::search_window`]).
+    pub fn search_window(
+        &self,
+        query: &str,
+        offset: usize,
+        limit: usize,
+    ) -> (usize, Vec<&Download>) {
         let tokens = query_tokens(query);
-        self.items
-            .iter()
-            .filter(|d| {
+        search_window(
+            &self.items,
+            |d| {
                 matches_tokens(
                     [d.filename.as_str(), d.source_url.as_str(), d.state.label()],
                     &tokens,
                 )
-            })
-            .collect()
+            },
+            offset,
+            limit,
+            true,
+        )
+    }
+
+    /// The first `limit` matches of [`Self::search`],
+    /// stopping the scan once they are found.
+    pub fn search_limited(&self, query: &str, limit: usize) -> Vec<&Download> {
+        let tokens = query_tokens(query);
+        search_window(
+            &self.items,
+            |d| {
+                matches_tokens(
+                    [d.filename.as_str(), d.source_url.as_str(), d.state.label()],
+                    &tokens,
+                )
+            },
+            0,
+            limit,
+            false,
+        )
+        .1
     }
     pub fn clear_finished(&mut self) -> usize {
         let before = self.items.len();
@@ -3370,5 +3557,118 @@ mod tests {
         assert_eq!(h.search("rust example").len(), 5_000);
         assert_eq!(h.search("page4999").len(), 1);
         assert_eq!(h.search("rust missingtoken").len(), 0);
+    }
+
+    #[test]
+    fn chief1341_query_tokens_bounded_and_windowed_search_equivalent() {
+        // Representative queries: tokens exactly as the old
+        // split_whitespace().take(16).to_lowercase() spelling.
+        for query in [
+            "",
+            "   ",
+            "rust async",
+            "  RUST\tAsync\n",
+            "Ärger ΣΣ ς",
+            "one",
+        ] {
+            let naive: Vec<String> = query
+                .split_whitespace()
+                .take(16)
+                .map(|t| t.to_lowercase())
+                .collect();
+            assert_eq!(query_tokens(query), naive, "query={query:?}");
+        }
+        // Count cap (pre-existing) still pinned.
+        let many = (0..40)
+            .map(|i| format!("t{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(query_tokens(&many).len(), MAX_QUERY_TOKENS);
+        // Token-length cap: one huge token is truncated to
+        // MAX_QUERY_TOKEN_CHARS chars before lowercasing,
+        // not copied whole.
+        let huge = "A".repeat(100_000);
+        let tokens = query_tokens(&huge);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].chars().count(), MAX_QUERY_TOKEN_CHARS);
+        assert!(tokens[0].chars().all(|c| c == 'a'));
+        // Scan cap: only the first MAX_QUERY_SCAN_BYTES
+        // bytes are looked at, cut on a char boundary.
+        let padded = format!("{}rust", " ".repeat(MAX_QUERY_SCAN_BYTES + 10));
+        assert!(query_tokens(&padded).is_empty());
+        let multibyte = "é".repeat(MAX_QUERY_SCAN_BYTES);
+        let tokens = query_tokens(&multibyte);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].chars().count(), MAX_QUERY_TOKEN_CHARS);
+        // ASCII variant keeps non-ASCII unfolded, same caps.
+        assert_eq!(query_tokens_ascii("ÄBC def"), vec!["Äbc", "def"]);
+        assert_eq!(query_tokens_ascii(&huge)[0].len(), MAX_QUERY_TOKEN_CHARS);
+
+        // Windowed/limited search equals search() sliced,
+        // for all three manager collections.
+        let mut h = History::new();
+        for i in 0..30 {
+            h.record(
+                &format!("https://example.com/p{i}"),
+                &format!("Rust page {i}"),
+                1_700_000_000 + i,
+            );
+        }
+        h.record("https://other.example/", "Cooking", 1_700_000_100);
+        let mut b = Bookmarks::new();
+        for i in 0..30 {
+            b.add(
+                &format!("Rust mark {i}"),
+                &format!("https://example.com/b{i}"),
+                "reading",
+                i,
+            );
+        }
+        b.add("Cooking", "https://other.example/", "", 100);
+        let mut d = Downloads::new();
+        for i in 0..30 {
+            d.start(&format!("https://example.com/rust{i}.pdf"), Some(10), i);
+        }
+        d.start("https://other.example/cooking.pdf", Some(10), 100);
+
+        for query in ["", "rust", "RUST example", "cooking", "missing"] {
+            let all = h.search(query);
+            for (offset, limit) in [(0, 0), (0, 1), (0, 12), (5, 10), (29, 12), (100, 5)] {
+                let (total, window) = h.search_window(query, offset, limit);
+                assert_eq!(total, all.len(), "history {query:?}");
+                let want: Vec<_> = all.iter().skip(offset).take(limit).collect();
+                assert_eq!(window.iter().collect::<Vec<_>>(), want);
+            }
+            assert_eq!(h.search_limited(query, 7), all[..all.len().min(7)].to_vec());
+            assert!(h.search_limited(query, 0).is_empty());
+
+            let all = b.search(query);
+            let (total, window) = b.search_window(query, 3, 9);
+            assert_eq!(total, all.len(), "bookmarks {query:?}");
+            assert_eq!(window, all[3.min(all.len())..all.len().min(12)].to_vec());
+            assert_eq!(b.search_limited(query, 7), all[..all.len().min(7)].to_vec());
+
+            let all = d.search(query);
+            let (total, window) = d.search_window(query, 3, 9);
+            assert_eq!(total, all.len(), "downloads {query:?}");
+            // Download has no PartialEq; compare ids.
+            assert_eq!(
+                window.iter().map(|x| x.id).collect::<Vec<_>>(),
+                all[3.min(all.len())..all.len().min(12)]
+                    .iter()
+                    .map(|x| x.id)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                d.search_limited(query, 7)
+                    .iter()
+                    .map(|x| x.id)
+                    .collect::<Vec<_>>(),
+                all[..all.len().min(7)]
+                    .iter()
+                    .map(|x| x.id)
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 }

@@ -593,6 +593,14 @@ struct ClipboardEntrySnapshot {
     id: u64,
     text: String,
     title: String,
+    /// `title` folded once when the snapshot is built:
+    /// titles are at most 91 chars and a snapshot holds at
+    /// most MAX_CLIPBOARD_SNAPSHOT entries, while scoring
+    /// used to re-fold every scanned entry's title on
+    /// every keystroke. A store refresh rebuilds the whole
+    /// snapshot, so this can never go stale against
+    /// `title`.
+    title_prepared: crate::model::PreparedField,
     kind: crabby_clipboard::EntryKind,
     pinned: bool,
     created_unix: Option<i64>,
@@ -615,10 +623,12 @@ fn snapshot_entry(entry: &crabby_clipboard::Entry) -> Option<ClipboardEntrySnaps
     if entry.text.len() > MAX_CLIPBOARD_ENTRY_BYTES || clipboard_entry_is_sensitive(entry) {
         return None;
     }
+    let title = entry.preview();
     Some(ClipboardEntrySnapshot {
         id: entry.id,
         text: entry.text.clone(),
-        title: entry.preview(),
+        title_prepared: crate::model::PreparedField::new(&title),
+        title,
         kind: entry.kind,
         pinned: entry.pinned,
         created_unix: Some(entry.created_unix),
@@ -1288,10 +1298,13 @@ impl Provider for ClipboardProvider {
             // Subtitle and keywords are the probe item's,
             // as statics folded once per query (above): the
             // kind set is closed, so no per-entry format,
-            // lowercase, or fold allocation.
+            // lowercase, or fold allocation. The title is
+            // the snapshot's own fold, built once per
+            // snapshot instead of once per entry per
+            // keystroke.
             let (probe_subtitle, probe_keywords) = probe_statics.get(entry.kind, entry.pinned);
-            let mut fields = crate::model::PreparedFields::with_prepared_statics(
-                &entry.title,
+            let mut fields = crate::model::PreparedFields::with_prepared_fields(
+                &entry.title_prepared,
                 probe_subtitle,
                 probe_keywords,
             );
@@ -3275,10 +3288,9 @@ mod chief1241_lane2_tests {
                     "zzzz",
                 ] {
                     let tokens = crate::model::prepare_tokens(&crate::model::tokenize_query(query));
-                    let mut borrowed = crate::model::PreparedFields::with_prepared_statics(
-                        "some entry title",
-                        subtitle,
-                        keywords,
+                    let title = crate::model::PreparedField::new("some entry title");
+                    let mut borrowed = crate::model::PreparedFields::with_prepared_fields(
+                        &title, subtitle, keywords,
                     );
                     let probe_keywords = ["copy", "paste", clipboard_kind_keyword(kind)];
                     let mut lazy = crate::model::PreparedFields::new(
@@ -3334,5 +3346,45 @@ mod chief1241_lane2_tests {
         // Body matching still answers multi-token queries
         // over the whole snapshot, capped as before.
         assert_eq!(provider.items("unique entry").len(), 100);
+    }
+}
+
+#[cfg(test)]
+mod chief1341_lane2_tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_title_fold_cached_per_snapshot_scores_like_fresh() {
+        // The snapshot's cached title fold must score
+        // exactly like folding the title fresh, for every
+        // entry and query shape (expansion included).
+        let provider = ClipboardProvider::injected(vec![
+            "Quarterly report draft".into(),
+            "Straße fest notes".into(),
+            "fooBarBaz snippet".into(),
+        ]);
+        let state = provider.state.borrow();
+        assert_eq!(state.entries.len(), 3);
+        for entry in &state.entries {
+            for query in ["quarterly", "qtrly", "strasse", "fbb", "zzzz", ""] {
+                let prepared = crate::model::PreparedQuery::new(query);
+                assert_eq!(
+                    prepared.score(&entry.title_prepared),
+                    prepared.score(&crate::model::PreparedField::new(&entry.title)),
+                    "title {:?} query {query:?}",
+                    entry.title
+                );
+            }
+        }
+        drop(state);
+        // Title-only hits (no contiguous body match) still
+        // surface through the cached fold, identically on
+        // repeated keystrokes.
+        for query in ["qtrly", "strasse", "fbb"] {
+            let first: Vec<String> = provider.items(query).iter().map(|i| i.id.clone()).collect();
+            let second: Vec<String> = provider.items(query).iter().map(|i| i.id.clone()).collect();
+            assert_eq!(first.len(), 1, "query {query:?}");
+            assert_eq!(first, second, "query {query:?}");
+        }
     }
 }

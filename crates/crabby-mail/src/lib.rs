@@ -3661,7 +3661,10 @@ fn is_invisible_format(c: char) -> bool {
 }
 
 pub fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(
+        raw.len()
+            .min(max_chars.saturating_mul(4).saturating_add(max_chars)),
+    );
     let mut kept = 0usize;
     let mut last_space = true; // also trims leading space
     for c in raw.chars() {
@@ -3681,8 +3684,17 @@ pub fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
         out.push(c);
         kept += 1;
         last_space = false;
+        if kept >= max_chars {
+            // The cap is reached: anything left could only
+            // add a trailing space (trimmed below) or break
+            // on the next kept character, so a hostile tail
+            // of invisible/space characters is never scanned.
+            break;
+        }
     }
-    out.trim_end().to_string()
+    let end = out.trim_end().len();
+    out.truncate(end);
+    out
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5454,6 +5466,15 @@ pub struct Header {
     pub value: String,
 }
 
+/// The first `n` chars of `s` as a slice (never splitting
+/// a scalar), without collecting into a new String.
+fn take_chars(s: &str, n: usize) -> &str {
+    match s.char_indices().nth(n) {
+        Some((index, _)) => &s[..index],
+        None => s,
+    }
+}
+
 /// Split a raw message/part into unfolded headers and body.
 /// Continuation lines (starting with space/tab) fold into the
 /// previous header. Header names are lowercased.
@@ -5491,13 +5512,8 @@ pub fn parse_headers(raw: &str) -> (Vec<Header>, &str) {
             if last.value.len() < 64 * 1024 {
                 last.value.push(' ');
                 let room = 64 * 1024 - last.value.len();
-                last.value.push_str(
-                    &line
-                        .trim_matches([' ', '\t'])
-                        .chars()
-                        .take(room)
-                        .collect::<String>(),
-                );
+                last.value
+                    .push_str(take_chars(line.trim_matches([' ', '\t']), room));
             }
         } else if let Some(colon) = line.find(':') {
             // No whitespace before the colon: `Subject : x`
@@ -5517,11 +5533,8 @@ pub fn parse_headers(raw: &str) -> (Vec<Header>, &str) {
             }
             headers.push(Header {
                 name: name.to_ascii_lowercase(),
-                value: line[colon + 1..]
-                    .trim_matches([' ', '\t'])
-                    .chars()
-                    .take(64 * 1024)
-                    .collect(),
+                value: take_chars(line[colon + 1..].trim_matches([' ', '\t']), 64 * 1024)
+                    .to_string(),
             });
         } else {
             // Not a header line: treat the remainder as body.
@@ -5565,14 +5578,33 @@ pub fn get_header<'a>(headers: &'a [Header], name: &str) -> Option<&'a str> {
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+fn base64_value(ch: char) -> Option<u8> {
+    match ch {
+        'A'..='Z' => Some(ch as u8 - b'A'),
+        'a'..='z' => Some(ch as u8 - b'a' + 26),
+        '0'..='9' => Some(ch as u8 - b'0' + 52),
+        '+' => Some(62),
+        '/' => Some(63),
+        _ => None,
+    }
+}
+
 pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     // Strict shape: padding only as a 1-2 char tail, total
     // length (sans whitespace) a multiple of 4 or an unpadded
     // 2/3-char tail, never a lone trailing char, and no data
     // after padding. Import callers fall back to raw bytes on
     // None; the strict re-fetch path surfaces it as an error.
-    let mut vals: Vec<u8> = Vec::new();
+    // Decoded streaming in 4-symbol groups: no intermediate
+    // symbol vector (which reached 96 MiB on a maximal body)
+    // and no linear alphabet scan per character. A late
+    // refusal discards the partial output, as before.
+    let mut out: Vec<u8> = Vec::new();
+    let mut group = [0u8; 4];
+    let mut group_len = 0usize;
+    let mut symbols = 0usize;
     let mut padding = 0usize;
+    let mut last_val = 0u8;
     for ch in input.chars() {
         if matches!(ch, ' ' | '\t' | '\r' | '\n') {
             continue;
@@ -5587,42 +5619,49 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
         if padding > 0 {
             return None;
         }
-        let v = B64.iter().position(|&b| b as char == ch)? as u8;
-        vals.push(v);
-        if vals.len() > 96 * 1024 * 1024 {
+        let v = base64_value(ch)?;
+        symbols += 1;
+        if symbols > 96 * 1024 * 1024 {
             return None;
         }
+        last_val = v;
+        group[group_len] = v;
+        group_len += 1;
+        if group_len == 4 {
+            let n = group.iter().fold(0u32, |acc, &v| (acc << 6) | v as u32);
+            out.push((n >> 16) as u8);
+            out.push((n >> 8) as u8);
+            out.push(n as u8);
+            group_len = 0;
+        }
     }
-    if vals.len() % 4 == 1 {
+    if symbols % 4 == 1 {
         return None;
     }
-    if padding > 0 && (vals.len() + padding) % 4 != 0 {
+    if padding > 0 && (symbols + padding) % 4 != 0 {
         return None;
     }
     // Canonical trailing bits: the unused low bits of the last
     // symbol must be zero, else two encodings claim one payload.
-    if let Some(&last) = vals.last() {
-        let unused_mask = match (vals.len() % 4, padding) {
-            (2, _) => 0x0f,
-            (3, _) => 0x03,
+    if symbols > 0 {
+        let unused_mask = match symbols % 4 {
+            2 => 0x0f,
+            3 => 0x03,
             _ => 0,
         };
-        if last & unused_mask != 0 {
+        if last_val & unused_mask != 0 {
             return None;
         }
     }
-    let mut out = Vec::with_capacity(vals.len() * 3 / 4 + 3);
-    for chunk in vals.chunks(4) {
-        if chunk.len() < 2 {
-            return None;
-        }
-        let n = chunk.iter().fold(0u32, |acc, &v| (acc << 6) | v as u32) << (6 * (4 - chunk.len()));
+    if group_len > 0 {
+        // 2 or 3 symbols (1 is refused above).
+        let n = group[..group_len]
+            .iter()
+            .fold(0u32, |acc, &v| (acc << 6) | v as u32)
+            << (6 * (4 - group_len));
         out.push((n >> 16) as u8);
-        if chunk.len() > 2 {
+        if group_len > 2 {
             out.push((n >> 8) as u8);
-        }
-        if chunk.len() > 3 {
-            out.push(n as u8);
         }
     }
     Some(out)
@@ -5653,7 +5692,7 @@ pub fn base64_decoded_len(input: &str) -> Option<u64> {
         if padding > 0 {
             return None;
         }
-        last_val = Some(B64.iter().position(|&b| b as char == ch)? as u8);
+        last_val = Some(base64_value(ch)?);
         chars += 1;
     }
     if chars % 4 == 1 || (padding > 0 && (chars + padding) % 4 != 0) {
@@ -5673,7 +5712,7 @@ pub fn base64_decoded_len(input: &str) -> Option<u64> {
 }
 
 pub fn base64_encode(data: &[u8]) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let n = chunk.iter().fold(0u32, |acc, &b| (acc << 8) | b as u32) << (8 * (3 - chunk.len()));
         for i in 0..4 {
@@ -5708,6 +5747,12 @@ pub fn decode_quoted_printable(input: &str, header_q: bool) -> Vec<u8> {
                 i = j;
                 continue;
             }
+            // Not padding: the whole run is data. Emit it at
+            // once instead of rescanning the run from every
+            // space in it (quadratic on a long space run).
+            out.extend_from_slice(&bytes[i..j]);
+            i = j;
+            continue;
         }
         match bytes[i] {
             b'=' => {
@@ -5729,8 +5774,25 @@ pub fn decode_quoted_printable(input: &str, header_q: bool) -> Vec<u8> {
                 {
                     i = j + 2;
                 } else if i + 2 < bytes.len() {
-                    let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-                    if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    // Same acceptance as the previous
+                    // `u8::from_str_radix` on the pair,
+                    // including its optional leading `+`
+                    // (`=+f` decodes to 0x0f), without the
+                    // UTF-8/parse round-trip per escape.
+                    let hex_val = |b: u8| match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        _ => None,
+                    };
+                    let decoded = match (bytes[i + 1], bytes[i + 2]) {
+                        (b'+', lo) => hex_val(lo),
+                        (hi, lo) => match (hex_val(hi), hex_val(lo)) {
+                            (Some(hi), Some(lo)) => Some(hi * 16 + lo),
+                            _ => None,
+                        },
+                    };
+                    if let Some(v) = decoded {
                         out.push(v);
                         i += 3;
                     } else {
@@ -6434,7 +6496,10 @@ pub fn decode_charset(bytes: &[u8], charset: &str) -> String {
 /// fall back to lossy UTF-8 / Latin-1 mapping; adjacent encoded
 /// words separated only by whitespace join without the space.
 pub fn decode_header_value(value: &str) -> String {
-    let mut out = String::new();
+    if !value.contains("=?") {
+        return take_chars(value, 64 * 1024).to_string();
+    }
+    let mut out = String::with_capacity(value.len().min(64 * 1024));
     let mut rest = value;
     let mut last_was_encoded = false;
     let mut encoded_words = 0usize;
@@ -6454,13 +6519,28 @@ pub fn decode_header_value(value: &str) -> String {
         }
         let after = &rest[start + 2..];
         let parsed = (|| -> Option<(String, usize)> {
-            let q1 = after.find('?')?;
+            // Bounded searches: a charset over 64 bytes, an
+            // encoding other than one byte, or a payload over
+            // 4096 bytes is refused below anyway, so scanning
+            // past those bounds for the delimiter only lets a
+            // value full of unterminated `=?a?B?` prefixes
+            // rescan the whole tail per prefix (quadratic).
+            let q1 = after.as_bytes()[..after.len().min(65)]
+                .iter()
+                .position(|&b| b == b'?')?;
             let charset = &after[..q1];
             let after = &after[q1 + 1..];
-            let q2 = after.find('?')?;
+            if after.as_bytes().get(1) != Some(&b'?') {
+                return None;
+            }
+            let q2 = 1usize;
             let encoding = &after[..q2];
             let after = &after[q2 + 1..];
-            let end = after.find("?=")?;
+            let end = after
+                .as_bytes()
+                .windows(2)
+                .take(4097)
+                .position(|w| w == b"?=")?;
             let payload = &after[..end];
             // RFC 2047: charset is a token (optional *language),
             // encoding one letter, payload has no spaces and an
@@ -6535,10 +6615,16 @@ pub fn decode_header_value(value: &str) -> String {
             break;
         }
     }
-    out.chars().take(64 * 1024).collect()
+    let end = take_chars(&out, 64 * 1024).len();
+    out.truncate(end);
+    out
 }
 
 fn strip_angle_id(raw: &str) -> Option<String> {
+    strip_angle_id_ref(raw).map(str::to_string)
+}
+
+fn strip_angle_id_ref(raw: &str) -> Option<&str> {
     let raw = raw.trim();
     // Message-IDs can appear amid comments / extra text; take
     // the first <...> when present.
@@ -6553,7 +6639,7 @@ fn strip_angle_id(raw: &str) -> Option<String> {
     {
         None
     } else {
-        Some(inner.to_string())
+        Some(inner)
     }
 }
 
@@ -6561,11 +6647,20 @@ fn parse_id_list(raw: &str) -> Vec<String> {
     // References can be long; keep the most recent
     // MAX_REFERENCES (the tail is the nearest ancestors,
     // which threading needs most).
-    let mut ids: Vec<String> = raw.split_whitespace().filter_map(strip_angle_id).collect();
-    if ids.len() > MAX_REFERENCES {
-        ids.drain(..ids.len() - MAX_REFERENCES);
+    // Keep only the tail in a bounded ring of slices:
+    // a hostile References value naming thousands of ids
+    // allocates only for the MAX_REFERENCES kept.
+    let mut kept: std::collections::VecDeque<&str> =
+        std::collections::VecDeque::with_capacity(MAX_REFERENCES);
+    for token in raw.split_whitespace() {
+        if let Some(id) = strip_angle_id_ref(token) {
+            if kept.len() == MAX_REFERENCES {
+                kept.pop_front();
+            }
+            kept.push_back(id);
+        }
     }
-    ids
+    kept.into_iter().map(str::to_string).collect()
 }
 
 /// `text/plain; charset="utf-8"; boundary=abc` ->
@@ -6627,7 +6722,7 @@ fn strip_mime_comments(raw: &str) -> String {
 }
 
 fn parse_content_type(raw: &str) -> (String, Vec<(String, String)>) {
-    let raw = strip_mime_comments(&raw.chars().take(16 * 1024).collect::<String>());
+    let raw = strip_mime_comments(take_chars(raw, 16 * 1024));
     let raw = raw.as_str();
     // Split on ';' outside quotes.
     let mut segments: Vec<String> = Vec::new();
@@ -17478,5 +17573,115 @@ mod address_list_corpus_912_tests {
         // and folds is empty, not a hang.
         assert!(emails(&",;\r\n ".repeat(10_000)).is_empty());
         assert!(emails(&"\u{0},".repeat(10_000)).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod chief1441_tests {
+    use super::*;
+
+    #[test]
+    fn chief1441_base64_streaming_exact() {
+        for (input, expected) in [
+            ("", &b""[..]),
+            ("QQ==", b"A"),
+            ("QUE=", b"AA"),
+            ("QUFB", b"AAA"),
+            ("QQ", b"A"),
+            ("QUE", b"AA"),
+            (" Q U\nF B\r\n", b"AAA"),
+            ("+/+/", &[0xfb, 0xff, 0xbf]),
+        ] {
+            assert_eq!(base64_decode(input).unwrap(), expected, "{input:?}");
+            assert_eq!(
+                base64_decoded_len(input),
+                Some(expected.len() as u64),
+                "{input:?}"
+            );
+        }
+        // Padding shape, data after padding, lone tail,
+        // non-canonical trailing bits, non-alphabet bytes.
+        for bad in [
+            "Q", "QQ=Q", "QQ===", "QQ==QQ", "QR==", "QUF=", "QUFB=", "Q*==", "éé==",
+        ] {
+            assert!(base64_decode(bad).is_none(), "{bad:?}");
+            assert_eq!(base64_decoded_len(bad), None, "{bad:?}");
+        }
+        // Round-trip across group boundaries.
+        let data: Vec<u8> = (0..=255u8).collect();
+        assert_eq!(base64_decode(&base64_encode(&data)).unwrap(), data);
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"A"), "QQ==");
+    }
+
+    #[test]
+    fn chief1441_quoted_printable_runs_and_escapes_exact() {
+        // Long space run before data is data, emitted whole.
+        let run = format!("{}x", " ".repeat(10_000));
+        assert_eq!(decode_quoted_printable(&run, false), run.as_bytes());
+        // Transport padding before a break / at end is dropped.
+        assert_eq!(
+            decode_quoted_printable("a   \nb  ", false),
+            b"a\nb".to_vec()
+        );
+        assert_eq!(
+            decode_quoted_printable("a\t\t\r\nb", false),
+            b"a\r\nb".to_vec()
+        );
+        // Escapes: hex both cases, the historical `=+f`
+        // acceptance, and literal fallbacks.
+        assert_eq!(decode_quoted_printable("=41=4a=4A", false), b"AJJ".to_vec());
+        assert_eq!(decode_quoted_printable("=+f", false), vec![0x0f]);
+        assert_eq!(decode_quoted_printable("=ZZ", false), b"=ZZ".to_vec());
+        assert_eq!(decode_quoted_printable("=4", false), b"=4".to_vec());
+        assert_eq!(decode_quoted_printable("a_b", true), b"a b".to_vec());
+        assert_eq!(decode_quoted_printable("a_b", false), b"a_b".to_vec());
+    }
+
+    #[test]
+    fn chief1441_encoded_word_bounds_exact() {
+        assert_eq!(decode_header_value("=?utf-8?B?SGVsbG8=?="), "Hello");
+        assert_eq!(decode_header_value("=?utf-8?Q?caf=C3=A9?="), "café");
+        // Unterminated prefixes stay literal and do not
+        // swallow a later valid word.
+        let hostile = format!("{}=?utf-8?Q?ok?=", "=?a?B?".repeat(2_000));
+        let decoded = decode_header_value(&hostile);
+        assert!(
+            decoded.ends_with("ok"),
+            "{}",
+            &decoded[decoded.len() - 20..]
+        );
+        assert!(decoded.starts_with("=?a?B?"));
+        // Oversized charset / payload stay literal.
+        let big_charset = format!("=?{}?Q?x?=", "a".repeat(65));
+        assert_eq!(decode_header_value(&big_charset), big_charset);
+        let big_payload = format!("=?utf-8?Q?{}?=", "a".repeat(4_097));
+        assert_eq!(decode_header_value(&big_payload), big_payload);
+        // No encoded word: capped at 64K chars, scalar-safe.
+        let plain = "é".repeat(70_000);
+        assert_eq!(decode_header_value(&plain).chars().count(), 64 * 1024);
+    }
+
+    #[test]
+    fn chief1441_references_tail_and_header_caps_exact() {
+        let raw: Vec<String> = (0..500).map(|i| format!("<r{i}@example.com>")).collect();
+        let ids = parse_id_list(&raw.join(" "));
+        assert_eq!(ids.len(), MAX_REFERENCES);
+        assert_eq!(ids.first().unwrap(), "r436@example.com");
+        assert_eq!(ids.last().unwrap(), "r499@example.com");
+        // Invalid tokens do not consume ring slots.
+        let ids = parse_id_list("<a@example.com> ju\u{1}nk <b@example.com>");
+        assert_eq!(ids, ["a@example.com", "b@example.com"]);
+        // Folded header value cap counts chars, as before:
+        // multibyte folding is kept whole up to the char cap.
+        let folded = format!("Subject: x\r\n {}\r\n\r\nbody", "é".repeat(70_000));
+        let (headers, _) = parse_headers(&folded);
+        assert_eq!(headers[0].value.chars().count(), 64 * 1024);
+        // Sanitize cap: invisible tail after the cap is
+        // not scanned into the output, spaces collapse.
+        assert_eq!(sanitize_display_text("a  b\u{200b}c", 10), "a bc");
+        let capped = format!("{}{}", "x".repeat(10), "\u{200b}".repeat(100_000));
+        assert_eq!(sanitize_display_text(&capped, 10), "x".repeat(10));
+        assert_eq!(sanitize_display_text("hello world", 0), "");
     }
 }
