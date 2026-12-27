@@ -6,6 +6,34 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1141 cycle 2026-12-27: Backup --partials single scan, discard re-verifies identity
+
+- Residual from the bounded partial/catalog scans
+  (#2018/#2032 and the catalog single-scan follow-up):
+  the CLI `--partials` path scanned `snapshots/` twice
+  -- once bounded for the exit code, once inside
+  `partial_report_lines` for the report -- paying the
+  100,000 examined-entries cap twice and letting the
+  report and the exit code disagree under a racing
+  writer. One `scan_partial_snapshots` pass now feeds
+  both (`partial_report_lines_for`, mirroring
+  `catalog_report_lines_for`), with output, cap
+  wording, and exit codes (including truncated-scan
+  exit 1 with nothing found) unchanged; the cap
+  semantics are untouched (every examined entry
+  counts -- dot, junk, unreadable -- and nothing is
+  pulled past the cap). The scan-to-action race in
+  `--discard-partials` is narrowed the same way: each
+  partial's directory identity (file identity where
+  std exposes one, plus mtime, from the scan's single
+  stat) and `snapshots/`' own identity are
+  re-verified immediately before removal, and
+  anything not re-verified as the directory the scan
+  judged is refused, never deleted. The residual
+  window (final stat to recursive removal, in-place
+  edits no directory stat can see) is documented on
+  `discard_partial_snapshots`.
+
 ### Chief 1141 cycle 2026-12-27: Browser extension-history dangling referrers fixed, search bounded
 
 - Bug: persisted extension history refuses to load whole

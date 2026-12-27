@@ -13035,14 +13035,18 @@ fn main() {
             }
         };
         if args.partials.is_some() {
+            // One scan feeds both the report lines and
+            // the exit code, so the two cannot disagree
+            // under a racing writer (and the
+            // examined-entries cap is paid once).
             // Truncated counts as not-clean even when no
             // partial was found within the scan cap:
             // partials past it, if any, were not listed.
-            let (partials, truncated) = list_partial_snapshots_bounded(&job);
-            for line in partial_report_lines(&job) {
+            let scan = scan_partial_snapshots(&job);
+            for line in partial_report_lines_for(&job, &scan) {
                 println!("{line}");
             }
-            if !partials.is_empty() || truncated {
+            if !scan.partials.is_empty() || scan.truncated() {
                 std::process::exit(1);
             }
             return;

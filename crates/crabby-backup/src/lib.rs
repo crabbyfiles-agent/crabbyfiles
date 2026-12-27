@@ -272,8 +272,9 @@ pub use retention::{
 pub use retention_integrity::{
     catalog_consistency, catalog_report_lines, catalog_report_lines_for, discard_partial_snapshots,
     discard_report_lines, job_shell_from_dir, list_partial_snapshots,
-    list_partial_snapshots_bounded, partial_report_lines, CatalogReport, DiscardPartialReport,
-    PartialKind, PartialSnapshot, MAX_CATALOG_REPORT_ROWS,
+    list_partial_snapshots_bounded, partial_report_lines, partial_report_lines_for,
+    scan_partial_snapshots, CatalogReport, DiscardPartialReport, PartialKind, PartialScan,
+    PartialSnapshot, PartialTruncation, MAX_CATALOG_REPORT_ROWS,
 };
 pub mod service;
 pub mod signing;
