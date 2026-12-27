@@ -77,6 +77,11 @@ const MAX_ATTRS_PER_ELEMENT: usize = 64;
 const MAX_ATTR_BYTES: usize = 16 * 1024;
 const MAX_TITLE_BYTES: usize = 4_096;
 const MAX_TAGS_PER_NOTE: usize = 256;
+/// Most existing names read from the attachment folder before
+/// an import. The folder is caller-chosen and can hold anything;
+/// collecting it unbounded (then scanning it per resource) let
+/// a huge folder exhaust memory/time before the first note.
+const MAX_ATTACHMENT_DIR_ENTRIES: usize = 200_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnexError {
@@ -1441,7 +1446,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
             )));
         }
         let mut resources: Vec<EnexResource> = Vec::new();
-        let mut used_names: Vec<String> = Vec::new();
+        let mut used_names: HashSet<String> = HashSet::new();
         for (idx, res) in resource_nodes.iter().enumerate() {
             let mime = match res.first("mime") {
                 Some(n) => {
@@ -1490,7 +1495,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
                     format!("attachment-{}.{}", idx + 1, ext.replace('+', "-"))
                 });
             let file_name = dedupe_file_name(&safe_file_name(&raw_name), &used_names);
-            used_names.push(file_name.clone());
+            used_names.insert(file_name.clone());
             resources.push(EnexResource {
                 sha256_hex: sha256_hex(&bytes),
                 md5_hex: md5_hex(&bytes),
@@ -1586,6 +1591,29 @@ fn rewrite_attachment_embeds(body: &str, renames: &[(String, String)]) -> String
     out
 }
 
+/// Names already in `attachment_dir`, capped at `cap` entries:
+/// over the cap the import refuses before touching the store,
+/// rather than collecting (and then scanning) an unbounded
+/// directory listing. An unreadable folder reads as empty, as
+/// before: the first write then surfaces the real I/O error.
+fn taken_attachment_names(attachment_dir: &Path, cap: usize) -> Result<HashSet<String>, EnexError> {
+    let mut taken = HashSet::new();
+    let Ok(entries) = std::fs::read_dir(attachment_dir) else {
+        return Ok(taken);
+    };
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        if taken.len() >= cap {
+            return Err(EnexError::TooLarge(format!(
+                "attachment folder {} has more than {cap} entries; refusing to import into it",
+                attachment_dir.display()
+            )));
+        }
+        taken.insert(entry.file_name().to_string_lossy().into_owned());
+    }
+    Ok(taken)
+}
+
 /// Parse `text` and import every note into `store`, writing
 /// resource bytes under `attachment_dir` — the store's
 /// `attachments/` folder, matching the `attachments/<name>`
@@ -1607,14 +1635,7 @@ pub fn import_enex_to_dir(
     let parsed = parse_enex(text)?;
     std::fs::create_dir_all(attachment_dir)
         .map_err(|e| EnexError::Io(format!("create {}: {e}", attachment_dir.display())))?;
-    let mut taken: Vec<String> = std::fs::read_dir(attachment_dir)
-        .map(|entries| {
-            entries
-                .filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut taken = taken_attachment_names(attachment_dir, MAX_ATTACHMENT_DIR_ENTRIES)?;
     let mut report = EnexImportReport {
         warnings: parsed.warnings,
         ..Default::default()
@@ -1625,7 +1646,7 @@ pub fn import_enex_to_dir(
         let mut renames: Vec<(String, String)> = Vec::new();
         for res in &note.resources {
             let final_name = dedupe_file_name(&res.file_name, &taken);
-            taken.push(final_name.clone());
+            taken.insert(final_name.clone());
             let path = attachment_dir.join(&final_name);
             write_new_private(&path, &res.bytes).map_err(|e| {
                 EnexError::Io(format!(
@@ -2223,6 +2244,24 @@ mod tests {
         assert_eq!(note.attachments[0].mime, "image/png");
         assert!(note.reminder.is_some());
         assert!(store.notebooks.iter().any(|n| n.name == "Evernote"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn taken_attachment_names_refuses_over_cap_folder() {
+        let dir = std::env::temp_dir().join(format!("crabby-enex-cap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.png", "b.png", "c.png"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        assert_eq!(taken_attachment_names(&dir, 3).unwrap().len(), 3);
+        let err = taken_attachment_names(&dir, 2).unwrap_err();
+        assert!(matches!(err, EnexError::TooLarge(_)), "{err}");
+        // Missing folder still reads as empty (write surfaces it).
+        assert!(taken_attachment_names(&dir.join("nope"), 2)
+            .unwrap()
+            .is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

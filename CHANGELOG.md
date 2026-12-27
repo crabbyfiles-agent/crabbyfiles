@@ -20,6 +20,31 @@ version (currently 0.2.0, pre-release).
   over-long-pattern collapse, first-match order),
   pinned by equivalence tests against the one-shot
   `exclusion_for` path.
+### Chief 1011 cycle 2026-12-27: Browser bookmark lookups indexed
+
+- `Bookmarks` now keeps URL/id hash indexes in sync with its
+  item list, so `add`/`contains`/`get`/`rename`/`set_folder`
+  are O(1) instead of linear scans; bookmark import and
+  apply-import-plan no longer rescan the whole list per row
+  (quadratic at the 10k bookmark cap). Dedup-in-place,
+  ordering, first-match, cap, and refusal semantics are
+  unchanged and pinned by new tests, including at the cap.
+### Chief 1011 cycle 2026-12-27: Backup snapshot listing scan bound
+
+- `list_snapshots` now examines at most
+  `MAX_SNAPSHOT_SCAN_ENTRIES` (100,000, matching the
+  crate's other catalog caps) entries of `snapshots/` per
+  listing, counting dot-prefixed partials, junk, and
+  unreadable entries. Retention was already bounded to
+  `MAX_LISTED_SNAPSHOTS` names (#2001), but the scan
+  itself walked every entry, so a hostile/corrupt
+  snapshots folder with millions of entries made every
+  GUI refresh, retention pass, and daemon tick pay for
+  all of them. Past the cap the scan truncates in OS
+  directory order (documented on `list_snapshots`: an
+  over-cap catalog is a bounded view, a snapshot past the
+  cap may be omitted); below both caps listing behavior
+  is unchanged, pinned by at/over-cap unit tests.
 
 ### Chief 0941 cycle 2026-12-27: Backup catalog search streams manifests
 
