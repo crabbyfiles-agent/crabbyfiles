@@ -3588,6 +3588,31 @@ pub fn parse_imap_label_identity(label: &str) -> Option<(String, Option<u64>, u6
 /// single MIME part (see `protocol::refetch_attachment_with_client`)
 /// and saved without ever entering the local store.
 pub const MAX_STORED_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+/// Largest *claimed* attachment size accepted at ingest from
+/// untrusted metadata (JMAP `size`, store-file JSON, TNEF
+/// `PR_ATTACH_SIZE`). This matches the largest message this
+/// client handles on any path (`interop::MAX_IMPORT_BYTES`,
+/// `outbox_planner::MAX_OUTBOX_MESSAGE_BYTES`, both 256 MiB;
+/// fetched/refetched mail is capped far lower at 64 MiB), so a
+/// larger claim cannot describe an attachment this client
+/// could ever import, fetch, or save: it is hostile or corrupt
+/// metadata. Such claims are clamped, not refused, matching
+/// the store loader's existing style (invalid MIME sections
+/// dropped, oversized bodies demoted to metadata-only, content
+/// types truncated): the message still loads, but the stored
+/// size that display, audit, retention, quota, search, and
+/// sieve decisions read is bounded. Sizes measured from bytes
+/// actually in hand (MIME decode, re-fetch) are not claims and
+/// are not clamped here. Downstream totals still saturate as
+/// defense in depth against directly constructed values.
+pub const MAX_CLAIMED_ATTACHMENT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Clamp an untrusted claimed attachment size to
+/// [`MAX_CLAIMED_ATTACHMENT_BYTES`]; normal sizes pass through
+/// untouched.
+pub fn cap_claimed_attachment_bytes(claimed: u64) -> u64 {
+    claimed.min(MAX_CLAIMED_ATTACHMENT_BYTES)
+}
 /// Leap-2 hostile-input bounds. A single imported/synced message
 /// must never be able to force unbounded allocation, however it
 /// is nested or however many parts/headers it claims.
@@ -7247,10 +7272,16 @@ fn collect_parts(
                             budget.stored_attachment_bytes += att.data.len();
                             Attachment::with_data(&name, &att.content_type, att.data)
                         } else {
+                            // declared_size may be a bare
+                            // PR_ATTACH_SIZE claim with no data
+                            // behind it: cap it at ingest like
+                            // other claimed sizes.
                             Attachment::metadata(
                                 &name,
                                 &att.content_type,
-                                att.declared_size.max(att.data.len() as u64),
+                                cap_claimed_attachment_bytes(
+                                    att.declared_size.max(att.data.len() as u64),
+                                ),
                             )
                         };
                         attachments.push(stored);
@@ -8902,7 +8933,12 @@ fn attachment_from_json(a: &Json) -> Attachment {
             .take(128)
             .filter(|c| !c.is_control())
             .collect(),
-        size_bytes: a.get("size_bytes").and_then(Json::as_u64).unwrap_or(0),
+        // Claimed size is untrusted metadata, capped at
+        // ingest like the section/encoding re-validation
+        // above; see MAX_CLAIMED_ATTACHMENT_BYTES.
+        size_bytes: cap_claimed_attachment_bytes(
+            a.get("size_bytes").and_then(Json::as_u64).unwrap_or(0),
+        ),
         data: a
             .get("data_b64")
             .and_then(Json::as_str)
@@ -12444,6 +12480,35 @@ mod tests {
         assert_eq!(att.mime_section.as_deref(), Some("2.1"));
         assert_eq!(att.transfer_encoding.as_deref(), Some("base64"));
         assert!(!att.has_data(), "oversized body stays metadata only");
+    }
+
+    #[test]
+    fn hostile_store_attachment_size_is_capped_at_ingest() {
+        // A store file's claimed size_bytes is untrusted
+        // metadata: a multi-terabyte claim must not be stored
+        // verbatim to poison display/audit/retention totals,
+        // while normal and exactly-at-cap sizes pass through.
+        let att = |size: f64| {
+            attachment_from_json(&Json::Obj(vec![
+                ("filename".into(), Json::Str("big.pdf".into())),
+                ("content_type".into(), Json::Str("application/pdf".into())),
+                ("size_bytes".into(), Json::Num(size)),
+            ]))
+        };
+        assert_eq!(att(12_345.0).size_bytes, 12_345);
+        assert_eq!(
+            att(MAX_CLAIMED_ATTACHMENT_BYTES as f64).size_bytes,
+            MAX_CLAIMED_ATTACHMENT_BYTES
+        );
+        assert_eq!(
+            att(9_000_000_000_000.0).size_bytes,
+            MAX_CLAIMED_ATTACHMENT_BYTES
+        );
+        assert_eq!(
+            cap_claimed_attachment_bytes(u64::MAX),
+            MAX_CLAIMED_ATTACHMENT_BYTES
+        );
+        assert_eq!(cap_claimed_attachment_bytes(0), 0);
     }
 
     #[test]

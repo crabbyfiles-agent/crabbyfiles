@@ -815,7 +815,12 @@ fn message_from_jmap(
                         a.get("type")
                             .and_then(Json::as_str)
                             .unwrap_or("application/octet-stream"),
-                        a.get("size").and_then(Json::as_u64).unwrap_or(0),
+                        // Server-claimed size is untrusted
+                        // metadata, capped at ingest; see
+                        // MAX_CLAIMED_ATTACHMENT_BYTES.
+                        crate::cap_claimed_attachment_bytes(
+                            a.get("size").and_then(Json::as_u64).unwrap_or(0),
+                        ),
                     )
                 })
                 .collect()
@@ -3070,6 +3075,23 @@ mod tests {
       "htmlBody":[{"partId":"2","type":"text/html"}],
       "bodyValues":{"1":{"value":"hi there\nbody","isTruncated":false},
                     "2":{"value":"<p>hi there</p>","isTruncated":false}}}"#;
+
+    #[test]
+    fn hostile_jmap_attachment_size_is_capped_at_ingest() {
+        // A server's claimed attachment `size` is untrusted
+        // metadata: a multi-terabyte claim must not be stored
+        // verbatim, while a normal size passes through.
+        let hostile = EMAIL_1.replace("\"size\":42", "\"size\":9000000000000");
+        let obj = crate::parse_json(&hostile).unwrap();
+        let msg = message_from_jmap("acc", "inbox", &obj, 1_700_000_000).unwrap();
+        assert_eq!(
+            msg.attachments[0].size_bytes,
+            crate::MAX_CLAIMED_ATTACHMENT_BYTES
+        );
+        let obj = crate::parse_json(EMAIL_1).unwrap();
+        let msg = message_from_jmap("acc", "inbox", &obj, 1_700_000_000).unwrap();
+        assert_eq!(msg.attachments[0].size_bytes, 42);
+    }
 
     #[test]
     fn discovery_redirects_https_only_and_pins_api() {
