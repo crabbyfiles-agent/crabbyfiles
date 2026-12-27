@@ -84,6 +84,11 @@ impl UninstallTxn {
         out
     }
     pub fn decode(text: &str) -> Result<Self, String> {
+        // Refuse oversized input by name before scanning:
+        // the journal loader caps reads at the same bound.
+        if text.len() as u64 > MAX_JOURNAL_BYTES {
+            return Err("uninstall journal is too large".into());
+        }
         // Canonical shape only, exactly as encode() writes it:
         // LF endings, a trailing newline, no blank lines, and
         // header / started-unix / fingerprint / removals in
@@ -115,6 +120,10 @@ impl UninstallTxn {
             .ok_or("uninstall journal missing fingerprint")?
             .to_string();
         let mut removals: Vec<(String, Version)> = Vec::new();
+        // Folded-id set instead of rescanning every prior
+        // removal per line (quadratic on a crafted journal);
+        // first-repeat error and order are unchanged.
+        let mut seen_apps: std::collections::HashSet<String> = std::collections::HashSet::new();
         for line in lines {
             let fields: Vec<&str> = line.split('\t').collect();
             match fields.as_slice() {
@@ -125,7 +134,7 @@ impl UninstallTxn {
                     // Case-insensitive: app ids become directory
                     // names, and case variants are one app on
                     // case-insensitive filesystems.
-                    if removals.iter().any(|(a, _)| a.eq_ignore_ascii_case(app)) {
+                    if !seen_apps.insert(app.to_ascii_lowercase()) {
                         return Err(format!("uninstall journal repeats {app:?}"));
                     }
                     let version = Version::parse(version)
@@ -912,5 +921,20 @@ mod tests {
         .is_err());
         assert!(home.join("install/app.a/1.0.0/artifact.bin").exists());
         let _ = fs::remove_dir_all(home);
+    }
+    #[test]
+    fn chief1441_journal_decode_oversized_and_repeat() {
+        let over = "x".repeat(MAX_JOURNAL_BYTES as usize + 1);
+        assert_eq!(
+            UninstallTxn::decode(&over).unwrap_err(),
+            "uninstall journal is too large"
+        );
+        let text = format!(
+            "{HEADER}\nstarted-unix\t1\nfingerprint\t{}\n\
+             remove\tcom.example.a\t1.0.0\n\
+             remove\tCOM.EXAMPLE.A\t2.0.0\n",
+            "b".repeat(64)
+        );
+        assert!(UninstallTxn::decode(&text).unwrap_err().contains("repeats"));
     }
 }

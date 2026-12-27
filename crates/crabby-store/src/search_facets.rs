@@ -480,6 +480,14 @@ impl SearchFacetsBook {
         out
     }
     pub fn decode(text: &str) -> Result<SearchFacetsBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("search-facets file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-search-facets v1") {
             return Err("search facets file has an unknown header".into());
@@ -785,5 +793,18 @@ mod tests {
             assert!(save_search_facets(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        let over = "x".repeat(MAX_BYTES + 1);
+        assert_eq!(
+            SearchFacetsBook::decode(&over).unwrap_err(),
+            "search-facets file is too large"
+        );
+        let at = "x".repeat(MAX_BYTES);
+        assert_ne!(
+            SearchFacetsBook::decode(&at).unwrap_err(),
+            "search-facets file is too large"
+        );
     }
 }

@@ -79,7 +79,7 @@ pub const MAX_MANIFEST_QUERY_CHARS: usize = 1_024;
 
 fn valid_rel_path(rel: &str) -> bool {
     !rel.is_empty()
-        && rel.chars().count() <= MAX_REL_PATH_CHARS
+        && !crate::char_count_exceeds(rel, MAX_REL_PATH_CHARS)
         && !rel.starts_with('/')
         // Backslash is a separator on Windows: `a\..\evil`
         // and drive-spelled `C:/evil` are not relative paths.
@@ -554,7 +554,7 @@ fn scan_root_with_pending_cap(
                     child_label,
                 ));
             } else if meta.is_file() {
-                if child_rel.chars().count() > MAX_REL_PATH_CHARS {
+                if crate::char_count_exceeds(&child_rel, MAX_REL_PATH_CHARS) {
                     report.record_error(&child_rel);
                     continue;
                 }
@@ -1486,7 +1486,7 @@ pub fn query_manifests(
     // Query length cap, refused whole: truncating a long
     // query would silently drop constraints and widen the
     // result set.
-    if query.chars().count() > MAX_MANIFEST_QUERY_CHARS {
+    if crate::char_count_exceeds(query, MAX_MANIFEST_QUERY_CHARS) {
         return Vec::new();
     }
     let limit = limit.clamp(1, MAX_QUERY_RESULTS);
@@ -1502,7 +1502,7 @@ pub fn query_manifests(
         if let Some(e) = tok.strip_prefix("ext:") {
             let e = e.trim_start_matches('.').to_lowercase();
             if e.is_empty()
-                || e.chars().count() > 16
+                || crate::char_count_exceeds(&e, 16)
                 || !e.chars().all(|c| c.is_ascii_alphanumeric())
                 || ext.is_some()
             {
