@@ -11,10 +11,11 @@
 //! apply, trashed notes are never counted or edited, and
 //! nothing is deleted by any function here.
 
-use crate::links::{backlinks, broken_links, orphan_notes, parse_wiki_links};
+use crate::links::{broken_links, orphan_notes, parse_wiki_links};
 use crate::markdown::checklist;
 use crate::model::{Id, Store};
-use std::collections::BTreeMap;
+use crate::search::fold_case;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const MAX_HEALTH_ROWS: usize = 500;
 pub const STALE_DAYS: i64 = 180;
@@ -327,16 +328,60 @@ impl HubNote {
 }
 
 /// Most-linked notes (inbound + outbound), ties by title.
+///
+/// One pass over the vault: build the folded-title index once,
+/// parse each live body once, and credit each distinct resolved
+/// target once per source note. Calling `backlinks` per note
+/// instead rebuilt the title index and reparsed every body for
+/// every note -- O(notes * vault) even for a top-3 query, on a
+/// store that may hold 200_000 notes. Semantics match
+/// `backlinks`: trashed notes neither appear nor count as
+/// sources, ambiguous titles get no inbound credit, repeat
+/// mentions from one source count once, and self-links (by id)
+/// do not count. Positions, not ids, key the counts so rows
+/// sharing an id keep their separate tallies.
 pub fn hub_notes(store: &Store, limit: usize) -> Vec<HubNote> {
+    let mut by_title: HashMap<String, Vec<usize>> = HashMap::new();
+    for (pos, note) in store.notes.iter().enumerate() {
+        if !note.trashed {
+            by_title
+                .entry(fold_case(note.display_title().trim()))
+                .or_default()
+                .push(pos);
+        }
+    }
+    let mut inbound = vec![0usize; store.notes.len()];
+    let mut outbound = vec![0usize; store.notes.len()];
+    for (pos, note) in store.notes.iter().enumerate() {
+        if note.trashed {
+            continue;
+        }
+        let links = parse_wiki_links(&note.body);
+        outbound[pos] = links.len();
+        let mut targets: HashSet<usize> = HashSet::new();
+        for link in &links {
+            if let Some(positions) = by_title.get(&fold_case(link.target.trim())) {
+                if positions.len() == 1 {
+                    targets.insert(positions[0]);
+                }
+            }
+        }
+        for target in targets {
+            if store.notes[target].id != note.id {
+                inbound[target] += 1;
+            }
+        }
+    }
     let mut hubs: Vec<HubNote> = store
         .notes
         .iter()
-        .filter(|n| !n.trashed)
-        .map(|n| HubNote {
+        .enumerate()
+        .filter(|(_, n)| !n.trashed)
+        .map(|(pos, n)| HubNote {
             note_id: n.id,
             title: clean(n.display_title(), 160),
-            inbound: backlinks(store, n.id).len(),
-            outbound: parse_wiki_links(&n.body).len(),
+            inbound: inbound[pos],
+            outbound: outbound[pos],
         })
         .filter(|h| h.inbound + h.outbound > 0)
         .collect();
@@ -454,6 +499,71 @@ mod tests {
         let rollup = checklist_rollup(&store, now);
         assert!(rollup.items_done <= rollup.items_total);
         assert!(rollup.reminders_overdue <= rollup.reminders_pending);
+    }
+
+    #[test]
+    fn hub_notes_counts_distinct_sources_once_and_skips_ambiguous_and_trashed() {
+        let mut store = demo_store(0);
+        let template = store.notes[0].clone();
+        store.notes.clear();
+        // (id, title, body, archived, trashed)
+        for (id, title, body, archived, trashed) in [
+            (
+                1,
+                "Alpha",
+                "[[Beta]] [[Beta]] [[Alpha]] [[Missing]]",
+                false,
+                false,
+            ),
+            (2, "Beta", "[[Alpha]]", false, false),
+            (3, "Gamma", "[[Alpha]] [[Dup]]", true, false),
+            (4, "Dup", "", false, false),
+            (5, "Dup", "[[Alpha]]", false, false),
+            (6, "Trashed", "[[Alpha]] [[Beta]]", false, true),
+        ] {
+            let mut note = template.clone();
+            note.id = id;
+            note.title = title.into();
+            note.body = body.into();
+            note.archived = archived;
+            note.trashed = trashed;
+            store.notes.push(note);
+        }
+        let got: Vec<(Id, usize, usize)> = hub_notes(&store, 10)
+            .iter()
+            .map(|h| (h.note_id, h.inbound, h.outbound))
+            .collect();
+        // Alpha: inbound from Beta + archived Gamma + Dup#5 (the
+        // trashed source and the self-link do not count), 4 links
+        // out. Beta: Alpha counts once despite two mentions.
+        // Ambiguous "Dup" gets no inbound; Dup#4 (0 + 0) is absent.
+        assert_eq!(got, vec![(1, 3, 4), (2, 1, 1), (3, 0, 2), (5, 0, 1)]);
+    }
+
+    #[test]
+    fn hub_notes_large_vault_is_single_pass() {
+        // Regression: hub_notes used to call backlinks() once per
+        // note, and each call rebuilt the title index and reparsed
+        // every body in the vault -- O(notes * vault) for a top-3
+        // query, on a store that may hold 200_000 notes. A ring of
+        // 4_000 notes made that 16M body parses; one pass over the
+        // vault answers it directly.
+        let mut store = demo_store(0);
+        let template = store.notes[0].clone();
+        store.notes.clear();
+        let n = 4_000usize;
+        for i in 0..n {
+            let mut note = template.clone();
+            note.id = (i + 1) as Id;
+            note.title = format!("Note {i}");
+            note.body = format!("[[Note {}]] {}", (i + 1) % n, "padding ".repeat(32));
+            note.archived = false;
+            note.trashed = false;
+            store.notes.push(note);
+        }
+        let hubs = hub_notes(&store, 3);
+        assert_eq!(hubs.len(), 3);
+        assert!(hubs.iter().all(|h| h.inbound == 1 && h.outbound == 1));
     }
 
     #[test]
