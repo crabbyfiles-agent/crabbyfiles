@@ -37,6 +37,7 @@ use crabby_suite_ui::{
 use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text};
+use crabby_lock::encode_png_argb;
 use crabby_lock::live::{
     discover_users, mpris_control, mpris_refresh, mpris_set_volume, read_battery, read_network,
     read_notifications, request_system_lock, session_bus, Connection, MprisPlayer,
@@ -51,7 +52,7 @@ use crabby_lock::model::{
     UnavailableAuthenticator, UserAccount, SHAKE_DURATION_MS,
 };
 use crabby_lock::persist::{default_path, LockPrefs};
-use crabby_lock::{encode_png_argb, sanitize_display_text};
+use crabby_lock::shell::sanitize_redacted;
 use crabby_suite_ui::{app_palette, app_palette_with_accent, load_shared_accent, AccentChoice};
 
 /// Enforced idle seconds -> policy minutes (lock7):
@@ -68,7 +69,10 @@ use crabby_suite_ui::{app_palette, app_palette_with_accent, load_shared_accent, 
 /// apply — never a raw draw of an unbounded string.
 /// `fallback` stands in when nothing printable remains.
 fn display_text(raw: &str, max_chars: usize, fallback: &str) -> String {
-    let clean = sanitize_display_text(raw, max_chars);
+    // Redact-before-cap (depth2): sanitise wide, redact
+    // secret-shaped values, then cap — a secret straddling
+    // the cap is never drawn in part.
+    let clean = sanitize_redacted(raw, max_chars);
     if clean.is_empty() {
         fallback.to_string()
     } else {
@@ -196,7 +200,7 @@ use crabby_lock::time::{
     OffsetSource,
 };
 use foundation::{Color, Point, Rect};
-use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
+use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
 use render::framebuffer::{DamageRect, DamageSet};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
@@ -338,7 +342,7 @@ fn env_accent(raw: Option<std::ffi::OsString>) -> Result<Option<AccentChoice>, S
                 .map_err(|_| "CRABBY_LOCK_ACCENT is not valid UTF-8".to_string())?;
             AccentChoice::from_name(&v)
                 .map(Some)
-                .ok_or_else(|| format!("unknown CRABBY_LOCK_ACCENT {v:?} (coral|teal|navy)"))
+                .ok_or_else(|| "unknown CRABBY_LOCK_ACCENT (coral|teal|navy)".to_string())
         }
     }
 }
@@ -355,9 +359,7 @@ fn env_ui_state(raw: Option<std::ffi::OsString>) -> Result<Option<UiState>, Stri
                 "error" => Ok(Some(UiState::Error)),
                 "loading" => Ok(Some(UiState::Loading)),
                 "dialog" => Ok(Some(UiState::Dialog)),
-                _ => Err(format!(
-                    "unknown CRABBY_LOCK_STATE {v:?} (empty|error|loading|dialog)"
-                )),
+                _ => Err("unknown CRABBY_LOCK_STATE (empty|error|loading|dialog)".to_string()),
             }
         }
     }
@@ -365,11 +367,15 @@ fn env_ui_state(raw: Option<std::ffi::OsString>) -> Result<Option<UiState>, Stri
 
 fn parse_render_size(s: &str) -> Option<(u32, u32)> {
     let (w, h) = s.split_once('x')?;
-    if w.is_empty()
-        || h.is_empty()
-        || !w.bytes().all(|b| b.is_ascii_digit())
-        || !h.bytes().all(|b| b.is_ascii_digit())
-    {
+    // Canonical decimal only (depth2, parity with argv
+    // numbers): no leading zeros, no unbounded digit runs.
+    let canonical = |v: &str| {
+        !v.is_empty()
+            && v.len() <= 4
+            && v.bytes().all(|b| b.is_ascii_digit())
+            && (v == "0" || !v.starts_with('0'))
+    };
+    if !canonical(w) || !canonical(h) {
         return None;
     }
     let (w, h) = (w.parse().ok()?, h.parse().ok()?);
@@ -387,7 +393,7 @@ fn env_render_size(raw: Option<std::ffi::OsString>) -> Result<Option<(u32, u32)>
                 .into_string()
                 .map_err(|_| "CRABBY_LOCK_RENDER_SIZE is not valid UTF-8".to_string())?;
             parse_render_size(&v).map(Some).ok_or_else(|| {
-                format!("invalid CRABBY_LOCK_RENDER_SIZE {v:?} (WxH, 1000x720..3840x2160)")
+                "invalid CRABBY_LOCK_RENDER_SIZE (WxH, 1000x720..3840x2160)".to_string()
             })
         }
     }
@@ -413,6 +419,19 @@ struct Layout {
 }
 
 fn layout_content(w: f32, h: f32) -> Layout {
+    // Forged/degenerate geometry (depth2): NaN/inf/negative
+    // or absurd sizes clamp to a finite frame instead of
+    // propagating inf into rects, hits and damage.
+    let w = if w.is_finite() {
+        w.clamp(0.0, 16384.0)
+    } else {
+        0.0
+    };
+    let h = if h.is_finite() {
+        h.clamp(0.0, 16384.0)
+    } else {
+        0.0
+    };
     let sidebar_w = if w >= breakpoint::SIDEBAR_W {
         crabby_suite_ui::density_metrics()
             .sidebar_w
@@ -426,7 +445,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
         *r = Rect::new(
             space_token(16.0),
             124.0 + i as f32 * row_pitch::NAV,
-            sidebar_w - space_token(32.0),
+            (sidebar_w - space_token(32.0)).max(0.0),
             control_token(42.0),
         );
     }
@@ -446,7 +465,12 @@ fn layout_content(w: f32, h: f32) -> Layout {
         Rect::new(tx + 128.0, 20.0, 64.0, control_token(36.0)),
     ];
     let accent_btn = Rect::new(tx - 36.0 - space_token(12.0), 20.0, 36.0, 36.0);
-    let status_bar = Rect::new(content_x, h - 36.0 - space_token(12.0), content_w, 36.0);
+    let status_bar = Rect::new(
+        content_x,
+        (h - 36.0 - space_token(12.0)).max(0.0),
+        content_w,
+        36.0,
+    );
     let avail_h = (h - 68.0 - space_token(12.0) - 36.0 - space_token(12.0)).max(420.0);
     let panel_h = avail_h.min(panel_size::PANEL_MAX_H);
     let panel_y = 68.0 + (avail_h - panel_h) / 2.0;
@@ -541,6 +565,19 @@ struct App {
     /// only where they are actually visible, never through
     /// the modal dialog covering them.
     dialog_rect: Option<Rect>,
+    /// Press-release activation (depth2): the hit id armed
+    /// on MouseDown and when. Activation happens only on a
+    /// MouseUp over the same target; drag-off, chord,
+    /// focus/resize and stale presses cancel.
+    pressed: Option<(String, Instant)>,
+    /// Two-step confirm for the system-lock (power) action
+    /// (depth2): (armed at, generation). A second activation
+    /// executes only after a dwell, before expiry, and only
+    /// if no transition bumped the generation meanwhile.
+    power_confirm: Option<(Instant, u64)>,
+    /// Bumped on every hit-invalidating transition; binds
+    /// press/power-confirm state to the frame that armed it.
+    generation: u64,
 }
 
 impl App {
@@ -801,6 +838,9 @@ impl App {
             feed_generation: 0,
             preview_cache: None,
             dialog_rect: None,
+            pressed: None,
+            power_confirm: None,
+            generation: 0,
         };
         if !app.demo {
             app.refresh_media();
@@ -835,12 +875,16 @@ impl App {
             app.policy.privacy = enforced.preview_mode.notification_privacy();
             app.policy.show_media_controls = enforced.media_controls_on_lock;
         }
-        app.controller.policy = enforced.lockout_policy();
+        app.controller.set_lockout_policy(enforced.lockout_policy());
         // Media collected before prefs/enforced policy were
         // applied must not linger under a hide-media policy
         // (lock8): player identity/metadata is media data.
         app.purge_hidden_media();
         if let Some(reason) = app.controller.family_blocked_reason(now) {
+            // Gate reason is file-derived text (depth2):
+            // sanitise/redact/cap before retaining it in
+            // status/announcement state.
+            let reason = sanitize_redacted(&reason, 160);
             app.status = format!("Family limits: {reason}");
             app.controller.announcement =
                 format!("{reason} This window does not lock your session.");
@@ -910,6 +954,23 @@ impl App {
     fn invalidate_hits(&mut self) {
         self.hits.clear();
         self.dialog_rect = None;
+        // Transition (depth2): armed press/power-confirm
+        // state belongs to the old frame/identity and must
+        // not execute against the new one.
+        self.pressed = None;
+        self.power_confirm = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Focus loss / resize (depth2): a typed credential and
+    /// any armed press/confirm do not survive the surface
+    /// losing focus or changing geometry under the typist.
+    fn surface_transition_wipe(&mut self) {
+        self.controller.entry_clear();
+        self.entry_idle = None;
+        self.shake_started = None;
+        self.caps_lock = false;
+        self.invalidate_hits();
     }
 
     fn seed(&mut self, seed: SeedState, now: i64) {
@@ -981,6 +1042,14 @@ impl App {
     /// second roll is tracked by the caller.
     fn tick(&mut self) -> bool {
         let mut changed = false;
+        if self
+            .power_confirm
+            .is_some_and(|(armed, _)| armed.elapsed() > Duration::from_secs(6))
+        {
+            self.power_confirm = None;
+            self.status = "System lock confirmation expired; nothing was sent.".into();
+            changed = true;
+        }
         // Entry idle wipe (lock6).
         let entry_len = self.controller.entry.len();
         if entry_len == 0 {
@@ -1081,7 +1150,20 @@ impl App {
         if self.controller.configured_methods() != Some(methods) {
             self.controller.set_configured_methods(methods);
         }
-        self.controller.policy = enforced.lockout_policy();
+        // Install through the sanitising setter (depth-2)
+        // only on an actual change: it wipes the entry and
+        // relocks, so an unchanged enforced policy must be
+        // a no-op, and the comparison is against the
+        // sanitised form the setter stores.
+        let want = enforced.lockout_policy();
+        let cap = want.max_secs.clamp(5, 86_400);
+        let cur = self.controller.policy;
+        if cur.free_attempts != want.free_attempts.min(20)
+            || cur.base_secs != want.base_secs.clamp(5, cap)
+            || cur.max_secs != cap
+        {
+            self.controller.set_lockout_policy(want);
+        }
         if enforced.from_file {
             self.policy.idle_minutes = if enforced.idle_timeout_secs == 0 {
                 None
@@ -1182,7 +1264,7 @@ impl App {
                 Err(e) => {
                     self.media = None;
                     self.mpris_bus = None;
-                    self.media_source = format!("MPRIS unavailable: {e}");
+                    self.media_source = sanitize_redacted(&format!("MPRIS unavailable: {e}"), 160);
                     if bus_before.is_some() {
                         self.invalidate_hits();
                     }
@@ -1218,7 +1300,7 @@ impl App {
                 self.dbus = None;
                 self.media = None;
                 self.mpris_bus = None;
-                self.media_source = format!("MPRIS unavailable: {e}");
+                self.media_source = sanitize_redacted(&format!("MPRIS unavailable: {e}"), 160);
             }
         }
         // Player identity changed (lock8): transport hits
@@ -1285,7 +1367,7 @@ impl App {
                 self.status = format!("Sent {method} to the MPRIS player.");
                 self.refresh_media();
             }
-            Err(e) => self.status = format!("MPRIS {method} failed: {e}"),
+            Err(e) => self.status = sanitize_redacted(&format!("MPRIS {method} failed: {e}"), 160),
         }
     }
 
@@ -1336,53 +1418,101 @@ impl App {
                 self.status = format!("MPRIS volume request sent ({next}%).");
                 self.refresh_media();
             }
-            Err(e) => self.status = format!("MPRIS volume failed: {e}"),
+            Err(e) => self.status = sanitize_redacted(&format!("MPRIS volume failed: {e}"), 160),
         }
     }
 
-    fn click(&mut self, pt: Point) {
-        if let Some(id) = self.hits.hit(pt).map(str::to_string) {
-            // The unlocked dialog is modal: hits registered
-            // for the panels beneath it must not activate
-            // (policy toggles behind it would persist).
-            // Post-unlock settings must be reachable (lock4):
-            // policy/a11y/theme/lock-request hits are the
-            // settings surface the unlocked state exists for;
-            // entry/user/unlock hits stay modal-blocked.
-            let settings_id = matches!(
-                id.as_str(),
-                "relock"
-                    | "lock-request"
-                    | "privacy-cycle"
-                    | "idle-prev"
-                    | "idle-next"
-                    | "toggle-suspend"
-                    | "toggle-lid"
-                    | "grace-cycle"
-                    | "toggle-media"
-                    | "toggle-switching"
-                    | "a11y-large"
-                    | "a11y-contrast"
-                    | "a11y-motion"
-                    | "a11y-announce"
-                    | "accent"
-                    | "refresh"
-            ) || id.starts_with("theme:");
-            if self.controller.phase != LockPhase::Locked && !settings_id {
-                return;
-            }
-            // Modal geometry (lock8): a settings control
-            // covered by the unlocked dialog is not visible,
-            // so a click through the dialog must not toggle
-            // it; settings outside the dialog stay reachable.
-            if self.controller.phase != LockPhase::Locked
-                && id != "relock"
-                && self.dialog_rect.is_some_and(|r| r.contains(pt))
-            {
-                return;
-            }
+    /// Hit id activatable at `pt` under the modal gates, or
+    /// None. Shared by press and release so both ends of a
+    /// click are judged against the same rules.
+    fn clickable_id(&self, pt: Point) -> Option<String> {
+        let id = self.hits.hit(pt)?.to_string();
+        // The unlocked dialog is modal: hits registered
+        // for the panels beneath it must not activate
+        // (policy toggles behind it would persist).
+        // Post-unlock settings must be reachable (lock4):
+        // policy/a11y/theme/lock-request hits are the
+        // settings surface the unlocked state exists for;
+        // entry/user/unlock hits stay modal-blocked.
+        let settings_id = matches!(
+            id.as_str(),
+            "relock"
+                | "lock-request"
+                | "privacy-cycle"
+                | "idle-prev"
+                | "idle-next"
+                | "toggle-suspend"
+                | "toggle-lid"
+                | "grace-cycle"
+                | "toggle-media"
+                | "toggle-switching"
+                | "a11y-large"
+                | "a11y-contrast"
+                | "a11y-motion"
+                | "a11y-announce"
+                | "accent"
+                | "refresh"
+        ) || id.starts_with("theme:");
+        if self.controller.phase != LockPhase::Locked && !settings_id {
+            return None;
+        }
+        // Modal geometry (lock8): a settings control
+        // covered by the unlocked dialog is not visible,
+        // so a click through the dialog must not toggle
+        // it; settings outside the dialog stay reachable.
+        // `relock` is the dialog's own button, exempt only
+        // inside the dialog rect that contains it.
+        if self.controller.phase != LockPhase::Locked
+            && id != "relock"
+            && self.dialog_rect.is_some_and(|r| r.contains(pt))
+        {
+            return None;
+        }
+        if id == "relock"
+            && self.controller.phase != LockPhase::Locked
+            && self.dialog_rect.is_some_and(|r| !r.contains(pt))
+        {
+            // A stale/forged relock hit outside the drawn
+            // dialog must not act as the dialog button.
+            return None;
+        }
+        Some(id)
+    }
+
+    /// MouseDown (depth2): arm only, never activate. A
+    /// chorded press (ctrl/alt/meta) arms nothing.
+    fn press(&mut self, pt: Point, modifiers: Modifiers) {
+        self.pressed = None;
+        if modifiers.ctrl || modifiers.alt || modifiers.meta {
+            return;
+        }
+        if let Some(id) = self.clickable_id(pt) {
+            self.pressed = Some((id, Instant::now()));
+        }
+    }
+
+    /// MouseUp (depth2): activate only when press and
+    /// release land on the same target, unchorded, and the
+    /// press is not stale. Drag-off cancels.
+    fn release(&mut self, pt: Point, modifiers: Modifiers) {
+        let Some((id, at)) = self.pressed.take() else {
+            return;
+        };
+        if modifiers.ctrl || modifiers.alt || modifiers.meta {
+            return;
+        }
+        if at.elapsed() > Duration::from_secs(10) {
+            return;
+        }
+        if self.clickable_id(pt).as_deref() == Some(id.as_str()) {
             self.activate(&id);
         }
+    }
+
+    /// Press+release at one point (tests / synthetic clicks).
+    fn click(&mut self, pt: Point) {
+        self.press(pt, Modifiers::NONE);
+        self.release(pt, Modifiers::NONE);
     }
 
     /// Route a text/paste event (lock4): an overlong paste
@@ -1418,6 +1548,18 @@ impl App {
             return;
         }
         let now = self.time.now_unix();
+        // Multi-character text is a paste: route it through
+        // the atomic model path (depth-2) so no partial
+        // paste can ever be submitted as a different
+        // credential.
+        if count > 1 {
+            if !self.controller.entry_push_str_at(text, now) {
+                self.status =
+                    "Entry contained a character that cannot be entered; entry cleared, nothing submitted."
+                        .into();
+            }
+            return;
+        }
         for c in text.chars().take(max) {
             if !self.controller.entry_push_at(c, now) {
                 // A refused character must not silently
@@ -1439,7 +1581,10 @@ impl App {
                 ) {
                     self.status = "Entry refused while locked out.".into();
                 } else if let Some(reason) = self.controller.family_blocked_reason(now) {
-                    self.status = format!("Entry refused: family limits ({reason}).");
+                    self.status = format!(
+                        "Entry refused: family limits ({}).",
+                        sanitize_redacted(&reason, 120)
+                    );
                 } else if let Some(reason) = self.controller.method_refusal() {
                     self.status = format!("Entry refused: {reason}");
                 } else if self.controller.current_user().is_none() {
@@ -1531,7 +1676,7 @@ impl App {
                 "Already unlocked. This window does not lock your session.".into()
             }
             SubmitResult::FamilyBlocked { reason } => {
-                format!("Family limits: {reason}")
+                format!("Family limits: {}", sanitize_redacted(&reason, 160))
             }
             SubmitResult::MethodNotConfigured => self
                 .controller
@@ -1555,6 +1700,11 @@ impl App {
             self.controller.entry.kind(),
             self.controller.entry.len(),
         );
+        if id != "lock-request" {
+            // Intervening action (depth2): an armed power
+            // confirm does not survive other interactions.
+            self.power_confirm = None;
+        }
         self.activate_inner(id);
         // Clear-on-transition (lock8): entry edits restart
         // the idle window; phase/user/kind changes drop the
@@ -1730,7 +1880,8 @@ impl App {
             }
             match d {
                 "back" => {
-                    self.controller.entry_backspace();
+                    let now = self.time.now_unix();
+                    self.controller.entry_backspace_at(now);
                 }
                 "clear" => self.controller.entry_clear(),
                 // Exact single digit only (lock8): a forged
@@ -1748,7 +1899,10 @@ impl App {
                         ) {
                             self.status = "Entry refused while locked out.".into();
                         } else if let Some(reason) = self.controller.family_blocked_reason(now) {
-                            self.status = format!("Entry refused: family limits ({reason}).");
+                            self.status = format!(
+                                "Entry refused: family limits ({}).",
+                                sanitize_redacted(&reason, 120)
+                            );
                         } else if let Some(reason) = self.controller.method_refusal() {
                             self.status = format!("Entry refused: {reason}");
                         } else if self.controller.current_user().is_none() {
@@ -1800,15 +1954,37 @@ impl App {
                 };
             }
             "lock-request" => {
-                if self.demo {
-                    self.status =
-                        "Demo: logind lock request not sent. Run live to request a system lock."
-                            .into();
-                } else {
-                    self.status = match request_system_lock() {
-                        Ok(msg) => msg,
-                        Err(e) => e,
-                    };
+                // Power action (depth2): two-step confirm
+                // with dwell + generation binding. First
+                // activation only arms; a second executes
+                // only after 350ms (not a double-click), within
+                // 6s, and with no intervening transition.
+                match self.power_confirm {
+                    Some((armed, gen)) if gen == self.generation => {
+                        if armed.elapsed() < Duration::from_millis(350) {
+                            self.status =
+                                "Confirm system lock: release and click again to confirm.".into();
+                        } else if armed.elapsed() > Duration::from_secs(6) {
+                            self.power_confirm = Some((Instant::now(), self.generation));
+                            self.status =
+                                "Confirm system lock: click again within 6 seconds.".into();
+                        } else {
+                            self.power_confirm = None;
+                            self.status = if self.demo {
+                                "Demo: logind lock request not sent. Run live to request a system lock."
+                                    .into()
+                            } else {
+                                match request_system_lock() {
+                                    Ok(msg) => sanitize_redacted(&msg, 160),
+                                    Err(e) => sanitize_redacted(&e, 160),
+                                }
+                            };
+                        }
+                    }
+                    _ => {
+                        self.power_confirm = Some((Instant::now(), self.generation));
+                        self.status = "Confirm system lock: click again within 6 seconds.".into();
+                    }
                 }
             }
             "kind-toggle" if self.auth_chkpwd => {
@@ -1885,6 +2061,20 @@ impl App {
 /// field. Drawn after the card, before any text, at low alpha
 /// so contrast of the clock/avatar/field is preserved in
 /// Light, Dark and Glass. Pure painter shapes, no images.
+/// Exact row hits (depth2): register a hit only when the
+/// control rect lies fully inside its card/frame bounds.
+/// A control clipped by a short/narrow panel must not stay
+/// clickable where it is not visibly drawn.
+fn push_hit_inside(app: &mut App, rect: Rect, id: impl Into<String>, bounds: Rect) {
+    if rect.x() >= bounds.x() - 0.5
+        && rect.y() >= bounds.y() - 0.5
+        && rect.right() <= bounds.right() + 0.5
+        && rect.bottom() <= bounds.bottom() + 0.5
+    {
+        app.hits.push(rect, id.into());
+    }
+}
+
 fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
     let inset = Rect::new(
         card.x() + 1.0,
@@ -2080,6 +2270,11 @@ fn draw_clipped(
         UiState::Empty | UiState::Error | UiState::Loading
     ) {
         draw_state(app, text, &mut p, &l);
+        // Overlay is modal (depth2): controls drawn beneath
+        // the state card must not stay clickable through it.
+        // The card itself has no actions (cancel-only by
+        // construction: nothing to activate).
+        app.hits.clear();
     }
     if app.controller.phase != LockPhase::Locked || app.ui_state == UiState::Dialog {
         draw_unlocked_dialog(app, text, &mut p, w, h, &pal);
@@ -2232,7 +2427,12 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
     p.border(pill_r, radius_token(22.0), stroke::HAIRLINE, app_pal.line);
     p.circle(l.accent_btn.center(), 10.0, accent_fill(app));
     p.circle_border(l.accent_btn.center(), 10.0, stroke::RING, app_pal.line);
-    app.hits.push(l.accent_btn, "accent");
+    push_hit_inside(
+        app,
+        l.accent_btn,
+        "accent",
+        Rect::new(l.content_x, 0.0, l.content_w, 68.0),
+    );
     for (i, name) in ["Light", "Dark", "Glass"].into_iter().enumerate() {
         let r = l.theme_btns[i];
         let kind = [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i];
@@ -2259,7 +2459,12 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             },
             active,
         );
-        app.hits.push(r, format!("theme:{}", name.to_lowercase()));
+        push_hit_inside(
+            app,
+            r,
+            format!("theme:{}", name.to_lowercase()),
+            Rect::new(l.content_x, 0.0, l.content_w, 68.0),
+        );
     }
     let r = l.refresh_btn;
     let fade = app.hover_fades.fade(
@@ -2278,7 +2483,12 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         app_pal.ink,
         false,
     );
-    app.hits.push(r, "refresh");
+    push_hit_inside(
+        app,
+        r,
+        "refresh",
+        Rect::new(l.content_x, 0.0, l.content_w, 68.0),
+    );
 }
 
 fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal) {
@@ -2482,7 +2692,7 @@ fn draw_lock_panel(
         toggle.contains(app.hover),
         type_token(12.0),
     );
-    app.hits.push(toggle, "hour12");
+    push_hit_inside(app, toggle, "hour12", card);
 
     // Clock and date.
     let now = app.time.now_unix();
@@ -2606,14 +2816,18 @@ fn draw_lock_panel(
     p.circle_border(Point::new(lx, ly - 5.0), 7.0, stroke::CHECK, pal.muted);
     p.rounded_rect(Rect::new(lx - 9.0, ly - 5.0, 18.0, 15.0), 3.0, pal.muted);
     p.circle(Point::new(lx, ly + 2.0), 2.6, pal.paper);
-    let entry = &app.controller.entry;
-    if entry.is_empty() {
+    let entry_kind = app.controller.entry.kind();
+    let entry_empty = app.controller.entry.is_empty();
+    let entry_len = app.controller.entry.len();
+    if entry_empty {
         text.draw_center(
             p,
-            &if app.controller.method_refusal().is_some() {
+            &if app.controller.current_user().is_none() {
+                "No user available".to_string()
+            } else if app.controller.method_refusal().is_some() {
                 "Sign-in unavailable".to_string()
             } else {
-                format!("Enter {}", entry.kind().label())
+                format!("Enter {}", entry_kind.label())
             },
             cx + 14.0,
             field.y() + 31.0,
@@ -2624,7 +2838,7 @@ fn draw_lock_panel(
     } else {
         // Masked dots are drawn shapes: the UI font has no
         // bullet glyph, and shapes scale cleanly.
-        let dots = entry.len().min(24);
+        let dots = entry_len.min(24);
         let spacing = 18.0;
         let start = cx + 14.0 - (dots as f32 - 1.0) * spacing / 2.0;
         for i in 0..dots {
@@ -2636,30 +2850,30 @@ fn draw_lock_panel(
         }
     }
     let caps_chip = draw_caps_chip(text, p, field, app.caps_lock, pal);
-    app.hits.push(caps_chip, "caps-toggle");
+    push_hit_inside(app, caps_chip, "caps-toggle", card);
     // Kind switch + demo reject toggle. The switch is only
     // offered when the other kind is actually configured
     // (demo is unrestricted); otherwise the label states
     // the configured method instead of inviting entry the
     // policy would refuse.
     let kind_btn = Rect::new(cx - 180.0, yy(318.0), 176.0, control_token(34.0));
-    if app.controller.method_allowed(entry.kind().other()) && !app.auth_chkpwd {
+    if app.controller.method_allowed(entry_kind.other()) && !app.auth_chkpwd {
         chrome::button(
             text,
             p,
             kind_btn,
-            &format!("Use {} instead", entry.kind().other().label()),
+            &format!("Use {} instead", entry_kind.other().label()),
             Btn::Normal,
             pal,
             kind_btn.contains(app.hover),
             type_token(13.0),
         );
-        app.hits.push(kind_btn, "kind-toggle");
+        push_hit_inside(app, kind_btn, "kind-toggle", card);
     } else {
         let label = match app.controller.configured_methods() {
             Some(m) if !m.any_collectable() => "No sign-in method configured".to_string(),
             _ if app.auth_chkpwd => "Password entry only (unix_chkpwd)".to_string(),
-            _ => format!("Sign-in method: {} only", entry.kind().label()),
+            _ => format!("Sign-in method: {} only", entry_kind.label()),
         };
         text.draw_center(
             p,
@@ -2691,7 +2905,7 @@ fn draw_lock_panel(
             r.contains(app.hover),
             type_token(13.0),
         );
-        app.hits.push(r, "reject-toggle");
+        push_hit_inside(app, r, "reject-toggle", card);
     } else {
         text.draw(
             p,
@@ -2708,7 +2922,7 @@ fn draw_lock_panel(
     }
     // Announcement line (screen-reader text, shown when enabled).
     if app.a11y.announcements {
-        let announcement = match caps_lock_hint(app.caps_lock, entry.kind()) {
+        let announcement = match caps_lock_hint(app.caps_lock, entry_kind) {
             Some(hint) => format!(
                 "{} · {hint}.",
                 display_text(&app.controller.announcement, 160, "")
@@ -2725,7 +2939,7 @@ fn draw_lock_panel(
 
     // PIN pad or password keyboard hint.
     let pad_y = yy(380.0);
-    if entry.kind() == CredentialKind::Pin {
+    if entry_kind == CredentialKind::Pin {
         let labels = [
             "1", "2", "3", "4", "5", "6", "7", "8", "9", "Clear", "0", "Back",
         ];
@@ -2757,7 +2971,7 @@ fn draw_lock_panel(
                 "Back" => "pin:back".to_string(),
                 d => format!("pin:{d}"),
             };
-            app.hits.push(r, id);
+            push_hit_inside(app, r, id, card);
         }
     } else {
         let panel = Rect::new(
@@ -2837,11 +3051,16 @@ fn draw_lock_panel(
             },
             type_token(16.0),
         );
-        app.hits.push(unlock, "unlock");
+        push_hit_inside(app, unlock, "unlock", card);
     }
 
-    // User switching row.
+    // User switching row. Content-fit (depth2): on a short
+    // panel the row would paint and hit outside the card;
+    // omit it (Tab switching still works) instead.
     let uy = yy(708.0 - 68.0);
+    if uy + control_token(34.0) > y + h {
+        return;
+    }
     text.draw(
         p,
         "Switch user",
@@ -2929,7 +3148,7 @@ fn draw_lock_panel(
             },
         );
         if app.policy.allow_user_switching && !selected {
-            app.hits.push(r, format!("user:{i}"));
+            push_hit_inside(app, r, format!("user:{i}"), card);
         }
         ux += bw + space_token(8.0);
     }
@@ -3019,7 +3238,7 @@ fn draw_side_cards(
         priv_btn.contains(app.hover),
         type_token(12.5),
     );
-    app.hits.push(priv_btn, "privacy-cycle");
+    push_hit_inside(app, priv_btn, "privacy-cycle", card);
     if app.policy.privacy == NotificationPrivacy::HideAll {
         text.draw_center(
             p,
@@ -3047,6 +3266,10 @@ fn draw_side_cards(
             p,
             if app.demo {
                 "No sample notifications."
+            } else if app.notifications_source.contains("unavailable")
+                || app.notifications_source.contains("unreadable")
+            {
+                "Notifications could not be read (see source)."
             } else {
                 "No unread notifications in Crabby Shell history."
             },
@@ -3170,7 +3393,11 @@ fn draw_side_cards(
     } else if app.media.is_none() {
         text.draw(
             p,
-            "No media player found. Start a player and it will appear here (MPRIS).",
+            if app.media_source.contains("unavailable") {
+                "Media source unavailable (see source label above)."
+            } else {
+                "No media player found. Start a player and it will appear here (MPRIS)."
+            },
             x + space_token(20.0),
             media_y + 68.0,
             type_token(13.5),
@@ -3287,7 +3514,7 @@ fn draw_side_cards(
                     }
                 }
             }
-            app.hits.push(r, id);
+            push_hit_inside(app, r, id, card);
             bx += 52.0 + space_token(8.0);
         }
         // Volume.
@@ -3338,8 +3565,8 @@ fn draw_side_cards(
             stroke::GLYPH_BOLD,
             pal.ink,
         );
-        app.hits.push(minus, "vol-down");
-        app.hits.push(plus, "vol-up");
+        push_hit_inside(app, minus, "vol-down", card);
+        push_hit_inside(app, plus, "vol-up", card);
         text.draw_center(
             p,
             &match media.volume {
@@ -3484,7 +3711,9 @@ fn draw_side_cards(
         text,
         p,
         lock_btn,
-        if app.demo && col_w < 300.0 {
+        if app.power_confirm.is_some() {
+            "Confirm system lock"
+        } else if app.demo && col_w < 300.0 {
             "Request system lock (demo)"
         } else if app.demo {
             "Request system lock (demo: not sent)"
@@ -3496,7 +3725,9 @@ fn draw_side_cards(
         lock_btn.contains(app.hover),
         type_token(12.5),
     );
-    app.hits.push(lock_btn, "lock-request");
+    if lock_btn.right() <= x + w && lock_btn.bottom() <= sy + sh {
+        app.hits.push(lock_btn, "lock-request");
+    }
     text.draw(
         p,
         "Agent API: read-only, no unlock action.",
@@ -3554,8 +3785,10 @@ fn draw_side_cards(
         stroke::GLYPH_BOLD,
         pal.ink,
     );
-    app.hits.push(minus, "idle-prev");
-    app.hits.push(plus, "idle-next");
+    if plus.right() <= x + w && plus.bottom() <= sy + sh {
+        app.hits.push(minus, "idle-prev");
+        app.hits.push(plus, "idle-next");
+    }
     text.draw_center(
         p,
         &app.policy.idle_label(),
@@ -3596,10 +3829,10 @@ fn draw_side_cards(
             on,
             pal,
         );
-        app.hits.push(
-            Rect::new(px + col_w - 52.0, ry + 2.0, 52.0, control_token(28.0)),
-            id,
-        );
+        let switch_rect = Rect::new(px + col_w - 52.0, ry + 2.0, 52.0, control_token(28.0));
+        if switch_rect.right() <= x + w && switch_rect.bottom() <= sy + sh {
+            app.hits.push(switch_rect, id);
+        }
         ry += row_pitch::TOGGLE * sc;
     }
     text.draw(
@@ -3623,7 +3856,9 @@ fn draw_side_cards(
         grace.contains(app.hover),
         type_token(12.5),
     );
-    app.hits.push(grace, "grace-cycle");
+    if grace.right() <= x + w && grace.bottom() <= sy + sh {
+        app.hits.push(grace, "grace-cycle");
+    }
 
     // Accessibility row across the bottom of the card.
     let ay = sy + sh - 70.0 * sc;
@@ -3667,6 +3902,12 @@ fn draw_side_cards(
     ] {
         let bw = text.width(label, type_token(12.5)) + a11y_pad;
         let r = Rect::new(ax, ay + 22.0, bw, control_token(34.0));
+        if r.right() > x + w - space_token(12.0) || r.bottom() > sy + sh {
+            // Exact row hits (depth2): a button that does
+            // not fit the card is neither drawn nor hit.
+            ax += bw + space_token(10.0);
+            continue;
+        }
         // Surface + centred label directly: chrome::button's
         // internal fit truncates these labels at laptop widths
         // even though the measured width fits.
@@ -3733,11 +3974,19 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
         Rect::new(0.0, 0.0, w, h),
         Color::BLACK.with_alpha(scrim_alpha::LIGHT),
     );
+    // Content-fit (depth2): both dimensions clamp inside
+    // the frame; a clipped dialog keeps its one action
+    // (Lock again) fully inside and drops body lines that
+    // no longer fit instead of painting/hitting off-frame.
+    let w = if w.is_finite() { w.max(0.0) } else { 0.0 };
+    let h = if h.is_finite() { h.max(0.0) } else { 0.0 };
     let dw = dialog::UNLOCKED
         .width
-        .min(w - space_token(dialog::EDGE_MARGIN));
-    let dh = dialog::UNLOCKED.height;
-    let r = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+        .min((w - space_token(dialog::EDGE_MARGIN)).max(0.0));
+    let dh = dialog::UNLOCKED
+        .height
+        .min((h - space_token(dialog::EDGE_MARGIN)).max(0.0));
+    let r = Rect::new(((w - dw) / 2.0).max(0.0), ((h - dh) / 2.0).max(0.0), dw, dh);
     app.dialog_rect = Some(r);
     p.shadow(
         r,
@@ -3761,11 +4010,15 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
     let verified = app.controller.phase == LockPhase::UnlockedVerified;
     text.draw_bold(
         p,
-        if verified {
-            "Verified by unix_chkpwd"
-        } else {
-            "Demo unlock accepted"
-        },
+        &text.fit(
+            if verified {
+                "Verified by unix_chkpwd"
+            } else {
+                "Demo unlock accepted"
+            },
+            type_token(20.0),
+            (dw - space_token(112.0)).max(40.0),
+        ),
         r.x() + space_token(96.0),
         r.y() + 52.0,
         type_token(20.0),
@@ -3793,33 +4046,40 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
         ]
     };
     for (i, line) in lines.iter().enumerate() {
+        let ly = r.y() + 82.0 + i as f32 * 20.0;
+        if ly > r.bottom() - 42.0 - space_token(24.0) {
+            break;
+        }
         text.draw(
             p,
-            line,
+            &text.fit(line, type_token(13.5), (dw - space_token(112.0)).max(40.0)),
             r.x() + space_token(96.0),
-            r.y() + 82.0 + i as f32 * 20.0,
+            ly,
             type_token(13.5),
             Color::WHITE.with_alpha(ink_alpha::BODY),
         );
     }
+    let relock_w = 150.0f32.min((dw - space_token(32.0)).max(0.0));
     let relock = Rect::new(
-        r.x() + dw - space_token(16.0) - 150.0,
-        r.y() + dh - 42.0 - space_token(16.0),
-        150.0,
-        control_token(42.0),
+        r.x() + dw - space_token(16.0) - relock_w,
+        (r.y() + dh - 42.0 - space_token(16.0)).max(r.y()),
+        relock_w,
+        control_token(42.0).min(dh.max(0.0)),
     );
     // Opaque accent button on the navy dialog.
     p.rounded_rect(relock, radius_token(9.0), pal.accent);
     text.draw_center(
         p,
         "Lock again",
-        relock.x() + 75.0,
+        relock.x() + relock_w / 2.0,
         relock.y() + 27.0,
         type_token(15.0),
         pal.on_accent,
         true,
     );
-    app.hits.push(relock, "relock");
+    if relock_w >= 80.0 && relock.height() >= 24.0 {
+        app.hits.push(relock, "relock");
+    }
 }
 
 // ---------- args + main ----------
@@ -3879,6 +4139,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     }
     while let Some(arg) = it.next() {
         count += 1;
+        if count > 32 {
+            return Err("too many arguments".into());
+        }
         let (key, inline) = match arg.split_once('=') {
             Some((k, v)) => (k.to_string(), Some(v.to_string())),
             None => (arg.clone(), None),
@@ -3941,10 +4204,14 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             "--theme" => {
                 dup(a.theme.is_some(), "--theme")?;
                 let v = value(&mut it, "--theme", false)?;
-                a.theme = Some(
-                    chrome::theme_from_str(&v)
-                        .ok_or_else(|| "unknown theme (light|dark|glass)".to_string())?,
-                );
+                // Canonical spelling only (depth2): no
+                // case-folded aliases for explicit config.
+                a.theme = Some(match v.as_str() {
+                    "light" => ThemeKind::Light,
+                    "dark" => ThemeKind::Dark,
+                    "glass" => ThemeKind::Glass,
+                    _ => return Err("unknown theme (light|dark|glass)".into()),
+                });
             }
             "--render" => {
                 dup(a.render.is_some(), "--render")?;
@@ -4217,6 +4484,11 @@ fn render_path_from_env(
 ) -> Result<Option<std::path::PathBuf>, String> {
     // Relative env path = cwd-relative truncation target
     // (lock4); explicit CLI --render may stay relative.
+    if v.as_ref()
+        .is_some_and(|v| v.to_str().is_some_and(|s| !s.is_empty() && s.trim() != s))
+    {
+        return Err("CRABBY_LOCK_RENDER must be an absolute path".into());
+    }
     match v.filter(|v| !v.is_empty()).map(std::path::PathBuf::from) {
         Some(p) if !p.is_absolute() => Err("CRABBY_LOCK_RENDER must be an absolute path".into()),
         other => Ok(other),
@@ -4229,6 +4501,12 @@ fn render_path_from_env(
 fn prefs_path_from_env(
     v: Option<std::ffi::OsString>,
 ) -> Result<Option<std::path::PathBuf>, String> {
+    if v.as_ref().is_some_and(|v| {
+        v.to_str()
+            .is_some_and(|s| !s.trim().is_empty() && s.trim() != s)
+    }) {
+        return Err("CRABBY_LOCK_PREFS must be an absolute path".into());
+    }
     match v
         .filter(|v| !v.is_empty() && v.to_str().map_or(true, |s| !s.trim().is_empty()))
         .map(std::path::PathBuf::from)
@@ -4283,11 +4561,12 @@ fn framebuffer_geometry(w: u32, h: u32, scale: f32) -> (u32, u32, f32) {
 fn theme_from_env(v: Option<std::ffi::OsString>) -> Result<Option<ThemeKind>, String> {
     match v {
         None => Ok(None),
-        Some(v) => v
-            .to_str()
-            .and_then(chrome::theme_from_str)
-            .map(Some)
-            .ok_or_else(|| "CRABBY_LOCK_THEME must be light|dark|glass".to_string()),
+        Some(v) => match v.to_str() {
+            Some("light") => Ok(Some(ThemeKind::Light)),
+            Some("dark") => Ok(Some(ThemeKind::Dark)),
+            Some("glass") => Ok(Some(ThemeKind::Glass)),
+            _ => Err("CRABBY_LOCK_THEME must be light|dark|glass".to_string()),
+        },
     }
 }
 
@@ -4468,8 +4747,8 @@ fn main() {
         if hover_animating && app.controller.phase == LockPhase::Locked {
             for pt in [hover_prev, app.hover] {
                 damage.add_rect(DamageRect::new(
-                    (pt.x - 280.0) as i32,
-                    (pt.y - 48.0) as i32,
+                    (pt.x - 280.0).clamp(-32768.0, 32768.0) as i32,
+                    (pt.y - 48.0).clamp(-32768.0, 32768.0) as i32,
                     560,
                     96,
                 ));
@@ -4489,10 +4768,29 @@ fn main() {
                 break;
             }
             Some(Event::Resize { width, height }) => {
-                w = width;
-                h = height;
-                // Hit geometry is for the old size (lock8).
-                app.invalidate_hits();
+                if width != w || height != h {
+                    w = width;
+                    h = height;
+                    // Geometry transition (depth2): hit
+                    // geometry is for the old size and a
+                    // typed credential does not survive the
+                    // surface changing under the typist.
+                    app.surface_transition_wipe();
+                }
+                pending.request_full();
+            }
+            Some(Event::Focus(false)) => {
+                // Focus loss (depth2): wipe the entry and
+                // cancel armed press/confirm state.
+                app.surface_transition_wipe();
+                pending.request_full();
+            }
+            Some(Event::PointerLeave) => {
+                app.pressed = None;
+            }
+            Some(Event::ScaleChanged { .. }) => {
+                app.pressed = None;
+                app.power_confirm = None;
                 pending.request_full();
             }
             Some(Event::MouseMove { x, y, .. }) => {
@@ -4505,8 +4803,8 @@ fn main() {
                 if app.controller.phase == LockPhase::Locked {
                     for pt in [old, app.hover] {
                         damage.add_rect(DamageRect::new(
-                            (pt.x - 280.0) as i32,
-                            (pt.y - 48.0) as i32,
+                            (pt.x - 280.0).clamp(-32768.0, 32768.0) as i32,
+                            (pt.y - 48.0).clamp(-32768.0, 32768.0) as i32,
                             560,
                             96,
                         ));
@@ -4518,52 +4816,94 @@ fn main() {
                 x,
                 y,
                 button: MouseButton::Left,
-                ..
+                modifiers,
             }) => {
-                app.click(Point::new(x as f32, y as f32));
+                // Press arms only (depth2); release on the
+                // same target activates.
+                app.press(Point::new(x as f32, y as f32), modifiers);
                 pending.request_full();
+            }
+            Some(Event::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers,
+            }) => {
+                app.release(Point::new(x as f32, y as f32), modifiers);
+                pending.request_full();
+            }
+            Some(Event::MouseDown { .. }) | Some(Event::MouseUp { .. }) => {
+                // Non-left buttons never arm or activate.
+                app.pressed = None;
+            }
+            Some(Event::Wheel { .. }) => {
+                // No scrollable surface: wheel deltas (finite
+                // or forged) move nothing and arm nothing.
             }
             Some(Event::Text(s)) => {
                 app.handle_text(&s);
                 pending.request_full();
             }
             Some(Event::Key {
-                key, pressed: true, ..
+                key,
+                pressed: true,
+                modifiers,
             }) => {
-                match key {
-                    PKey::Backspace => {
-                        if app.controller.phase == LockPhase::Locked {
-                            app.controller.entry_backspace();
-                            // Editing activity (lock8): same-
-                            // length retype gets a fresh idle
-                            // window, not the old deadline.
-                            app.entry_idle = None;
+                // Chord guard (depth2): Ctrl/Alt/Meta chords
+                // (Ctrl+Enter, Alt+Tab, Cmd+Escape…) are not
+                // lock-screen keys and must not submit,
+                // switch user or clear/relock.
+                if !(modifiers.ctrl || modifiers.alt || modifiers.meta) {
+                    match key {
+                        PKey::Backspace => {
+                            if app.controller.phase == LockPhase::Locked {
+                                app.controller.entry_backspace();
+                                // Editing activity (lock8): same-
+                                // length retype gets a fresh idle
+                                // window, not the old deadline.
+                                app.entry_idle = None;
+                            }
                         }
-                    }
-                    PKey::Enter => {
-                        if app.controller.phase == LockPhase::Locked {
-                            app.submit();
+                        PKey::Enter => {
+                            if app.controller.phase == LockPhase::Locked {
+                                app.submit();
+                            }
                         }
-                    }
-                    PKey::Escape => {
-                        if app.controller.phase != LockPhase::Locked {
-                            app.activate("relock");
-                        } else {
-                            app.controller.entry_clear();
-                            app.entry_idle = None;
-                            app.shake_started = None;
+                        PKey::Escape => {
+                            if app.controller.phase != LockPhase::Locked {
+                                app.activate("relock");
+                            } else {
+                                let had_entry = !app.controller.entry.is_empty();
+                                app.controller.entry_clear();
+                                app.entry_idle = None;
+                                app.shake_started = None;
+                                app.pressed = None;
+                                app.power_confirm = None;
+                                if had_entry {
+                                    app.controller.announcement =
+                                        "Entry cleared. Type to enter again.".into();
+                                    app.status = "Entry cleared; nothing was submitted.".into();
+                                }
+                            }
                         }
-                    }
-                    PKey::Tab => {
-                        if app.controller.phase == LockPhase::Locked
-                            && app.policy.allow_user_switching
-                        {
-                            let next = app.controller.selected.saturating_add(1)
-                                % app.controller.users.len().max(1);
-                            app.activate(&format!("user:{next}"));
+                        PKey::Tab => {
+                            if app.controller.phase == LockPhase::Locked
+                                && app.policy.allow_user_switching
+                                && !app.controller.users.is_empty()
+                            {
+                                // Shift+Tab steps backwards (exact
+                                // direction, not forward alias).
+                                let len = app.controller.users.len();
+                                let next = if modifiers.shift {
+                                    (app.controller.selected % len + len - 1) % len
+                                } else {
+                                    app.controller.selected.saturating_add(1) % len
+                                };
+                                app.activate(&format!("user:{next}"));
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
                 pending.request_full();
             }
@@ -5798,5 +6138,179 @@ mod lock8_tests {
         app.refresh_media();
         assert!(app.media.is_none());
         assert!(app.mpris_bus.is_none());
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    fn demo_app(seed: SeedState) -> App {
+        App::new(
+            ThemeKind::Light,
+            true,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            seed,
+            None,
+        )
+    }
+
+    #[test]
+    fn press_release_same_target_only() {
+        let mut app = demo_app(SeedState::Locked);
+        app.hits.push(Rect::new(0.0, 0.0, 50.0, 50.0), "pin:1");
+        app.hits.push(Rect::new(100.0, 0.0, 50.0, 50.0), "pin:2");
+        // Press alone enters nothing.
+        app.press(Point::new(10.0, 10.0), Modifiers::NONE);
+        assert_eq!(app.controller.entry.len(), 0);
+        // Drag-off release on another target cancels.
+        app.release(Point::new(110.0, 10.0), Modifiers::NONE);
+        assert_eq!(app.controller.entry.len(), 0);
+        // Same-target release activates exactly once.
+        app.press(Point::new(10.0, 10.0), Modifiers::NONE);
+        app.release(Point::new(20.0, 20.0), Modifiers::NONE);
+        assert_eq!(app.controller.entry.len(), 1);
+        // Chorded press/release never activates.
+        let chord = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        app.press(Point::new(10.0, 10.0), chord);
+        app.release(Point::new(10.0, 10.0), Modifiers::NONE);
+        assert_eq!(app.controller.entry.len(), 1);
+        app.press(Point::new(10.0, 10.0), Modifiers::NONE);
+        app.release(Point::new(10.0, 10.0), chord);
+        assert_eq!(app.controller.entry.len(), 1);
+        // Stale press does not activate.
+        app.pressed = Some((
+            "pin:1".into(),
+            Instant::now()
+                .checked_sub(Duration::from_secs(11))
+                .unwrap_or_else(Instant::now),
+        ));
+        app.release(Point::new(10.0, 10.0), Modifiers::NONE);
+        assert_eq!(app.controller.entry.len(), 1);
+    }
+
+    #[test]
+    fn power_confirm_dwell_generation_and_intervening_action() {
+        let mut app = demo_app(SeedState::Locked);
+        // First activation only arms.
+        app.activate("lock-request");
+        assert!(app.power_confirm.is_some());
+        assert!(app.status.contains("Confirm system lock"), "{}", app.status);
+        // Immediate second activation is inside the dwell:
+        // still armed, not executed.
+        app.activate("lock-request");
+        assert!(app.power_confirm.is_some());
+        assert!(!app.status.contains("not sent"), "{}", app.status);
+        // After dwell, same generation: executes (demo: not sent).
+        app.power_confirm = Some((
+            Instant::now()
+                .checked_sub(Duration::from_millis(400))
+                .unwrap_or_else(Instant::now),
+            app.generation,
+        ));
+        app.activate("lock-request");
+        assert!(app.power_confirm.is_none());
+        assert!(app.status.contains("not sent"), "{}", app.status);
+        // Generation bump (transition) disarms.
+        app.activate("lock-request");
+        assert!(app.power_confirm.is_some());
+        app.invalidate_hits();
+        assert!(app.power_confirm.is_none());
+        // Intervening action disarms.
+        app.activate("lock-request");
+        app.activate("hour12");
+        assert!(app.power_confirm.is_none());
+        // Expired confirm re-arms instead of executing.
+        app.power_confirm = Some((
+            Instant::now()
+                .checked_sub(Duration::from_secs(7))
+                .unwrap_or_else(Instant::now),
+            app.generation,
+        ));
+        app.activate("lock-request");
+        assert!(app.power_confirm.is_some());
+        assert!(!app.status.contains("not sent"), "{}", app.status);
+        // Tick expires an armed confirm honestly.
+        app.power_confirm = Some((
+            Instant::now()
+                .checked_sub(Duration::from_secs(7))
+                .unwrap_or_else(Instant::now),
+            app.generation,
+        ));
+        assert!(app.tick());
+        assert!(app.power_confirm.is_none());
+        assert!(app.status.contains("expired"), "{}", app.status);
+    }
+
+    #[test]
+    fn focus_resize_wipe_entry_and_armed_state() {
+        let mut app = demo_app(SeedState::Pin);
+        assert!(!app.controller.entry.is_empty());
+        app.caps_lock = true;
+        app.pressed = Some(("unlock".into(), Instant::now()));
+        app.power_confirm = Some((Instant::now(), app.generation));
+        app.surface_transition_wipe();
+        assert!(app.controller.entry.is_empty());
+        assert!(!app.caps_lock);
+        assert!(app.pressed.is_none());
+        assert!(app.power_confirm.is_none());
+        assert!(app.hits.is_empty());
+    }
+
+    #[test]
+    fn env_and_argv_canonical_and_never_echo_values() {
+        assert_eq!(parse_render_size("01000x0720"), None);
+        assert_eq!(parse_render_size("10000x720"), None);
+        assert_eq!(parse_render_size("1000x720"), Some((1000, 720)));
+        for err in [
+            env_accent(Some("secretvalue".into())).unwrap_err(),
+            env_ui_state(Some("secretvalue".into())).unwrap_err(),
+            env_render_size(Some("secretvalue".into())).unwrap_err(),
+            theme_from_env(Some("Dark".into())).unwrap_err(),
+        ] {
+            assert!(!err.contains("secretvalue"), "{err}");
+        }
+        assert!(parse_args(vec!["--theme".into(), "Dark".into()]).is_err());
+        assert!(parse_args(vec!["--theme".into(), "dark".into()]).is_ok());
+        assert!(parse_args(vec!["--demo".into(); 33]).is_err());
+        assert!(render_path_from_env(Some("/tmp/x.png ".into())).is_err());
+        assert!(prefs_path_from_env(Some(" /tmp/x".into())).is_err());
+    }
+
+    #[test]
+    fn layout_degenerate_geometry_stays_finite() {
+        for (w, h) in [
+            (f32::NAN, f32::NAN),
+            (f32::INFINITY, -50.0),
+            (-100.0, 1.0e30),
+            (0.0, 0.0),
+        ] {
+            let l = layout_content(w, h);
+            for v in [
+                l.content_x,
+                l.content_w,
+                l.panel_y,
+                l.panel_h,
+                l.status_bar.x(),
+                l.status_bar.y(),
+                l.refresh_btn.x(),
+            ] {
+                assert!(v.is_finite(), "{w}x{h} -> {v}");
+            }
+            assert!(l.nav.iter().all(|r| r.width() >= 0.0));
+        }
+    }
+
+    #[test]
+    fn display_text_redacts_before_cap() {
+        let out = display_text("note password=hunter2hunter2", 20, "");
+        assert!(!out.contains("hunter"), "{out}");
+        assert_eq!(display_text("Secret Track", 48, "?"), "Secret Track");
     }
 }

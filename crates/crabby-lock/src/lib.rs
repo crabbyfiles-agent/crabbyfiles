@@ -22,6 +22,14 @@
 //! action is available; the OS owns the real lock surface. See
 //! `docs/LOCK_SCREEN.md` for the Wayland ext-session-lock, X11,
 //! Windows and macOS paths and the remaining gaps.
+//!
+//! AGENT BOUNDARY: an agent must be handed only
+//! [`agent::AgentApi`] (read-only, no unlock/credential/power
+//! action, secret-shape-redacted output). The crate root and
+//! the `model`/`shell`/`live`/`persist` modules are the
+//! trusted host surface — they include the controller, the
+//! secure-entry authenticator and system-lock/media controls
+//! — and are not agent-safe merely because they are public.
 
 pub mod agent;
 pub mod live;
@@ -32,8 +40,9 @@ pub use crabby_auth::time;
 pub use crabby_suite_ui::png;
 
 pub use agent::{
-    ActionInfo, AgentApi, AgentPermissions, AuditEntry, LockSnapshot, MAX_AUDIT_ENTRIES,
-    MAX_NOTIFICATION_COUNT,
+    ActionInfo, AgentApi, AgentPermissions, AuditEntry, LockSnapshot, MAX_AGENT_DIAGNOSTICS,
+    MAX_AGENT_TREE_NODES, MAX_AUDIT_ENTRIES, MAX_FAILED_ATTEMPTS_REPORTED,
+    MAX_LOCKOUT_REMAINING_SECS, MAX_NOTIFICATION_COUNT,
 };
 pub use live::{
     chkpwd_verdict, discover_users as discover_live_users, extract_mpris, mpris_control,
@@ -93,6 +102,10 @@ mod tests {
         assert_eq!(unix_secs(UNIX_EPOCH), 0);
         assert_eq!(unix_secs(UNIX_EPOCH + Duration::from_secs(1_000)), 1_000);
         assert_eq!(unix_secs(UNIX_EPOCH - Duration::from_secs(1_000)), -1_000);
+        // Sub-second pre-epoch times truncate toward zero,
+        // never wrap or round away from the epoch.
+        assert_eq!(unix_secs(UNIX_EPOCH - Duration::from_millis(500)), 0);
+        assert_eq!(unix_secs(UNIX_EPOCH - Duration::from_millis(1_500)), -1);
         // At the i64 boundary in either direction: exact,
         // never wrapped to the opposite sign. (Past it,
         // `unix_secs` saturates; `SystemTime` arithmetic

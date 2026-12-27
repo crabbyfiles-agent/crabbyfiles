@@ -1437,6 +1437,45 @@ fn wipe_spare(bytes: &mut Vec<u8>) {
     std::hint::black_box(bytes);
 }
 
+/// One character class rule for every credential collection
+/// path (typed, pasted, secure buffer): a paste must not be
+/// able to mint a credential containing a character typing
+/// would have refused, or vice versa.
+fn credential_char_ok(kind: CredentialKind, c: char) -> bool {
+    match kind {
+        CredentialKind::Pin => c.is_ascii_digit(),
+        // Parity with login SecureEntry / CredentialEntry:
+        // one shared format-spoof set, not a narrower
+        // hand list a lock-only password could slip past.
+        // crabby_auth::is_format_spoof is a superset of
+        // proof16's invisible-char list (soft hyphen, ALM,
+        // MVS, variation selectors, CGJ, Khmer inherent,
+        // tags), so this keeps both contracts.
+        CredentialKind::Password => {
+            !c.is_control()
+                && !crabby_auth::is_format_spoof(c)
+                // Tag chars past the shared set's U+E007F end
+                // (proof23 explicit list) stay refused too.
+                && !matches!(c, '\u{1d17b}'..='\u{1d182}' | '\u{e0080}'..='\u{e00ff}')
+                // Depth-2: the rest of the display sanitiser's
+                // strip set (lock8) is refused here too. A
+                // private-use / noncharacter / Egyptian-joiner
+                // character renders blank or as tofu, so a
+                // pasted password containing one is a different
+                // credential from the one the user can see or
+                // retype; the masked dots must not hide that.
+                && !matches!(
+                    c,
+                    '\u{13440}'
+                        | '\u{fdd0}'..='\u{fdef}'
+                        | '\u{e000}'..='\u{f8ff}'
+                        | '\u{f0000}'..='\u{ffffd}'
+                        | '\u{100000}'..='\u{10fffd}'
+                )
+        }
+    }
+}
+
 /// Capped credential buffer used ONLY when a real backend is
 /// explicitly enabled (`--auth=unix-chkpwd`). In every other mode
 /// the controller never constructs one and typed characters are
@@ -1472,24 +1511,7 @@ impl SecureEntry {
     /// the length-only entry. Returns false (storing nothing) for
     /// a wrong class or a full field.
     pub fn push(&mut self, kind: CredentialKind, c: char) -> bool {
-        let ok = match kind {
-            CredentialKind::Pin => c.is_ascii_digit(),
-            // Parity with login SecureEntry / CredentialEntry:
-            // one shared format-spoof set, not a narrower
-            // hand list a lock-only password could slip past.
-            // crabby_auth::is_format_spoof is a superset of
-            // proof16's invisible-char list (soft hyphen, ALM,
-            // MVS, variation selectors, CGJ, Khmer inherent,
-            // tags), so this keeps both contracts.
-            CredentialKind::Password => {
-                !c.is_control()
-                    && !crabby_auth::is_format_spoof(c)
-                    // Tag chars past the shared set's U+E007F end
-                    // (proof23 explicit list) stay refused too.
-                    && !matches!(c, '\u{1d17b}'..='\u{1d182}' | '\u{e0080}'..='\u{e00ff}')
-            }
-        };
-        if !ok || self.chars >= kind.max_len() {
+        if !credential_char_ok(kind, c) || self.chars >= kind.max_len() {
             return false;
         }
         let mut buf = [0u8; 4];
@@ -1499,6 +1521,34 @@ impl SecureEntry {
         // outlive the extend into the wiped-on-clear buffer.
         wipe_bytes(&mut buf);
         self.chars += 1;
+        true
+    }
+    /// Accept a pasted string atomically: either every
+    /// character is stored or none is. A paste that is
+    /// overlong (past the remaining cap) or contains a
+    /// character typing would refuse stores nothing and
+    /// leaves any existing entry untouched — it is never
+    /// truncated into a different, submittable credential.
+    /// The scan stops at the first character past the cap,
+    /// so a multi-megabyte paste is not walked whole.
+    pub fn push_str(&mut self, kind: CredentialKind, text: &str) -> bool {
+        let remaining = kind.max_len().saturating_sub(self.chars);
+        let mut count = 0usize;
+        for c in text.chars() {
+            count += 1;
+            if count > remaining || !credential_char_ok(kind, c) {
+                return false;
+            }
+        }
+        if count == 0 {
+            return false;
+        }
+        // Pre-validated above: every push succeeds, so the
+        // buffer never holds a partial paste.
+        for c in text.chars() {
+            let stored = self.push(kind, c);
+            debug_assert!(stored);
+        }
         true
     }
     pub fn backspace(&mut self) -> bool {
@@ -1905,6 +1955,30 @@ impl LockController {
         self.configured_methods
     }
 
+    /// Install a lockout policy (depth-2). Parity with the
+    /// other policy setters: any entry in progress is wiped
+    /// and the phase relocks, so an unlock or a parked
+    /// secret granted under the old throttling never stands
+    /// under the new one. The stored policy is the sanitised
+    /// form `LockoutPolicy::delay_after` would enforce
+    /// anyway (free allowance capped, delay floor/cap
+    /// clamped), so a hostile or buggy policy value cannot
+    /// be read back as if it were the enforced one. Existing
+    /// per-user lockout state is preserved: installing a
+    /// policy never shortens a lockout already running or
+    /// resets a failure count.
+    pub fn set_lockout_policy(&mut self, policy: LockoutPolicy) {
+        self.entry_clear();
+        self.phase = LockPhase::Locked;
+        let cap = policy.max_secs.clamp(5, 86_400);
+        self.policy = LockoutPolicy {
+            free_attempts: policy.free_attempts.min(20),
+            base_secs: policy.base_secs.clamp(5, cap),
+            max_secs: cap,
+        };
+        self.announcement = self.locked_announcement();
+    }
+
     /// Is `kind` collectable under the installed methods?
     /// Unrestricted (demo/preview) controllers allow both.
     pub fn method_allowed(&self, kind: CredentialKind) -> bool {
@@ -2041,6 +2115,46 @@ impl LockController {
         self.entry_push_inner(c, Some(now_unix))
     }
 
+    /// Route a pasted string atomically (depth-2): either
+    /// the whole paste is collected under exactly the gates
+    /// and character rules typing uses, or nothing is and
+    /// any entry already typed is wiped. A paste looped
+    /// through `entry_push_at` by a caller that ignores a
+    /// `false` would otherwise submit the truncated prefix
+    /// as if it were the pasted credential — a different
+    /// credential minted by the cap. Overlong pastes are
+    /// refused after scanning at most the remaining cap
+    /// plus one character, never walked whole. An empty
+    /// paste is a no-op returning `false` and does not
+    /// clear an entry in progress.
+    pub fn entry_push_str_at(&mut self, text: &str, now_unix: i64) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let kind = self.entry.kind();
+        let remaining = kind.max_len().saturating_sub(self.entry.len());
+        let mut count = 0usize;
+        for c in text.chars() {
+            count += 1;
+            if count > remaining || !credential_char_ok(kind, c) {
+                self.entry_clear();
+                return false;
+            }
+        }
+        // Pre-validated for class and cap; the per-character
+        // path re-runs every collection gate (lockout,
+        // family block, identity, method). Any refusal
+        // mid-paste wipes the partial paste whole rather
+        // than leaving a truncated credential submittable.
+        for c in text.chars() {
+            if !self.entry_push_inner(c, Some(now_unix)) {
+                self.entry_clear();
+                return false;
+            }
+        }
+        true
+    }
+
     fn entry_push_inner(&mut self, c: char, now_unix: Option<i64>) -> bool {
         // Mirror/secure desync (direct `entry.clear()` /
         // `set_kind` on the public mirror): wipe both and
@@ -2156,6 +2270,22 @@ impl LockController {
         }
     }
     pub fn entry_backspace(&mut self) -> bool {
+        self.entry_backspace_inner(None)
+    }
+
+    /// `entry_backspace` with the current time: a parked
+    /// entry is wiped whole, not merely shortened, when a
+    /// lockout or family block has begun since it was typed
+    /// (depth-2). Without `now` those two gates cannot run,
+    /// exactly as with `entry_push`; callers in secure mode
+    /// should use this form so backspacing during a block
+    /// cannot keep a shortened secret parked for whoever is
+    /// at the screen when the block lifts.
+    pub fn entry_backspace_at(&mut self, now_unix: i64) -> bool {
+        self.entry_backspace_inner(Some(now_unix))
+    }
+
+    fn entry_backspace_inner(&mut self, now_unix: Option<i64>) -> bool {
         // Fail closed on desync/drift (lock8), as push and
         // submit do: editing a secret whose mirror was
         // cleared directly left the residue unbound, and
@@ -2170,6 +2300,40 @@ impl LockController {
         if self.entry_binding.is_some() && !self.entry_binding_matches() {
             self.entry_clear();
             return false;
+        }
+        // Depth-2: every state in which collection/submit
+        // would wipe the entry also wipes on backspace
+        // instead of editing the parked secret in place —
+        // unlocked, nobody/ambiguous/over-cap identity, a
+        // secure entry for a sample/signed-out/PIN field, an
+        // untrackable lockout identity, or an unconfigured
+        // method. An empty entry has nothing to wipe and
+        // simply reports no removal, so ordinary backspace
+        // on an empty field stays a quiet no-op.
+        if !self.entry.is_empty() {
+            let refused = match self.current_user() {
+                None => true,
+                Some(user) => {
+                    self.phase != LockPhase::Locked
+                        || !Self::identity_within_caps(self.users.len(), user)
+                        || user.id.is_empty()
+                        || self.users.iter().filter(|u| u.id == user.id).count() > 1
+                        || (self.secure_entry.is_some()
+                            && (user.sample
+                                || !user.signed_in
+                                || self.entry.kind() == CredentialKind::Pin))
+                        || !self.lockout_trackable(&user.id)
+                        || !self.method_allowed(self.entry.kind())
+                        || now_unix.is_some_and(|now| {
+                            self.lockout_state(&user.id).remaining_secs(now) > 0
+                                || self.family_blocked_reason(now).is_some()
+                        })
+                }
+            };
+            if refused {
+                self.entry_clear();
+                return false;
+            }
         }
         if let Some(secure) = &mut self.secure_entry {
             secure.backspace();
@@ -2571,6 +2735,16 @@ impl LockController {
             self.entry_clear();
             return SubmitResult::NoUserSelected;
         };
+        // Over-cap identity refuses before the id is cloned
+        // (depth-2, parity with submit_with): `users` is a
+        // public field, so the selected id may have been
+        // inflated to megabytes after construction and a
+        // clone-first submit would copy it on every call.
+        if !Self::identity_within_caps(self.users.len(), user) {
+            self.entry_clear();
+            self.announcement = "Unlock unavailable: the account list is inconsistent.".into();
+            return SubmitResult::BackendUnavailable;
+        }
         let (user_id, sample, signed_in) = (user.id.clone(), user.sample, user.signed_in);
         if self.phase != LockPhase::Locked {
             self.entry_clear();
@@ -2594,14 +2768,6 @@ impl LockController {
                  The real backend verifies a password for a signed-in user only."
                     .into()
             };
-            return SubmitResult::BackendUnavailable;
-        }
-        if self
-            .current_user()
-            .is_some_and(|u| !Self::identity_within_caps(self.users.len(), u))
-        {
-            self.entry_clear();
-            self.announcement = "Unlock unavailable: the account list is inconsistent.".into();
             return SubmitResult::BackendUnavailable;
         }
         // Duplicate/empty ids (lock4): construction never
@@ -5871,5 +6037,177 @@ mod lock8_tests {
             c.announcement
         );
         assert!(c.announcement.starts_with("Locked."), "{}", c.announcement);
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    fn real(id: &str, name: &str) -> UserAccount {
+        UserAccount::new(id, name, "Signed in", true)
+    }
+    fn secure_len(c: &LockController) -> usize {
+        c.secure_entry.as_ref().map(|e| e.char_len()).unwrap_or(0)
+    }
+    struct RejectSecure;
+    impl SecureAuthenticator for RejectSecure {
+        fn verify_secure(&mut self, _ctx: &AuthContext<'_>, _secret: &[u8]) -> AuthOutcome {
+            AuthOutcome::Rejected
+        }
+        fn backend_label(&self) -> &'static str {
+            "depth2 reject"
+        }
+    }
+
+    #[test]
+    fn depth2_paste_is_atomic_never_truncated() {
+        let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
+        c.enable_secure_entry();
+        // Exactly at the cap collects whole.
+        assert!(c.entry_push_str_at(&"x".repeat(128), 0));
+        assert_eq!(secure_len(&c), 128);
+        assert_eq!(c.entry.len(), 128);
+        c.entry_clear();
+        // Typed prefix + overlong paste: refused whole and
+        // wiped, never truncated into a submittable prefix.
+        for ch in "abc".chars() {
+            assert!(c.entry_push_at(ch, 0));
+        }
+        assert!(!c.entry_push_str_at(&"y".repeat(126), 0));
+        assert_eq!(secure_len(&c), 0);
+        assert_eq!(c.entry.len(), 0);
+        // An invalid character mid-paste refuses whole.
+        assert!(c.entry_push_at('a', 0));
+        assert!(!c.entry_push_str_at("ok\u{202e}no", 0));
+        assert_eq!(secure_len(&c), 0);
+        // Empty paste is a no-op and keeps the entry.
+        assert!(c.entry_push_at('a', 0));
+        assert!(!c.entry_push_str_at("", 0));
+        assert_eq!(secure_len(&c), 1);
+        // PIN paste with a letter refuses whole (length-only).
+        let mut pin = LockController::new(vec![real("alice", "Alice")], CredentialKind::Pin);
+        assert!(!pin.entry_push_str_at("12a4", 0));
+        assert_eq!(pin.entry.len(), 0);
+        assert!(pin.entry_push_str_at("1234", 0));
+        assert_eq!(pin.entry.len(), 4);
+        assert!(!pin.entry_push_str_at("567890123", 0), "past PIN cap");
+        assert_eq!(pin.entry.len(), 0, "overlong paste wiped, not truncated");
+    }
+
+    #[test]
+    fn depth2_secure_entry_push_str_and_invisible_refusals() {
+        let mut e = SecureEntry::new();
+        assert!(e.push_str(CredentialKind::Password, "hunter2"));
+        assert_eq!(e.char_len(), 7);
+        // Refusals store nothing and keep the existing entry.
+        assert!(!e.push_str(CredentialKind::Password, &"y".repeat(122)));
+        assert!(!e.push_str(CredentialKind::Password, "bad\u{200b}paste"));
+        assert!(!e.push_str(CredentialKind::Password, ""));
+        assert_eq!(e.char_len(), 7);
+        // Display-stripped invisibles typing must refuse too:
+        // private-use planes, noncharacters, Egyptian joiner.
+        for c in [
+            '\u{e000}',
+            '\u{f8ff}',
+            '\u{fdd0}',
+            '\u{13440}',
+            '\u{10fffd}',
+        ] {
+            let mut e = SecureEntry::new();
+            assert!(!e.push(CredentialKind::Password, c), "{c:?} accepted");
+            assert_eq!(e.char_len(), 0);
+        }
+        // Debug is identical empty or full: no length, no content.
+        let empty = format!("{:?}", SecureEntry::new());
+        let mut full = SecureEntry::new();
+        assert!(full.push_str(CredentialKind::Password, "hunter2"));
+        assert_eq!(empty, format!("{full:?}"));
+        assert!(!empty.contains("hunter2"));
+    }
+
+    #[test]
+    fn depth2_backspace_gates_wipe_parked_secret() {
+        let typed = || {
+            let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
+            c.enable_secure_entry();
+            for ch in "hunter2".chars() {
+                assert!(c.entry_push_at(ch, 0));
+            }
+            c
+        };
+        // Ordinary backspace still edits.
+        let mut c = typed();
+        assert!(c.entry_backspace_at(0));
+        assert_eq!(secure_len(&c), 6);
+        // Phase flipped directly: wipe, do not edit.
+        let mut c = typed();
+        c.phase = LockPhase::UnlockedVerified;
+        assert!(!c.entry_backspace());
+        assert_eq!(secure_len(&c), 0);
+        // Row flipped to sample: wipe, do not edit.
+        let mut c = typed();
+        c.users[0].sample = true;
+        assert!(!c.entry_backspace());
+        assert_eq!(secure_len(&c), 0);
+        // Duplicate identity appeared: wipe, do not edit.
+        let mut c = typed();
+        c.users.push(real("alice", "Alice Two"));
+        assert!(!c.entry_backspace());
+        assert_eq!(secure_len(&c), 0);
+        // Nobody selected any more: wipe, do not edit.
+        let mut c = typed();
+        c.users.clear();
+        assert!(!c.entry_backspace());
+        assert_eq!(secure_len(&c), 0);
+        // Lockout window re-entered by a backwards clock
+        // step: backspace_at wipes whole instead of keeping
+        // a shortened secret parked through the block.
+        let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
+        c.enable_secure_entry();
+        for _ in 0..4 {
+            assert!(c.entry_push_at('x', 0));
+            assert!(matches!(
+                c.submit_secure(&mut RejectSecure, 0),
+                SubmitResult::Rejected { .. }
+            ));
+        }
+        assert!(c.current_lockout().remaining_secs(0) > 0);
+        // Paste during the lockout collects nothing.
+        assert!(!c.entry_push_str_at("hunter2", 0));
+        assert_eq!(secure_len(&c), 0);
+        // After expiry a secret can be typed; stepping the
+        // clock back into the window wipes it on backspace.
+        for ch in "hunter2".chars() {
+            assert!(c.entry_push_at(ch, 10_000));
+        }
+        assert!(!c.entry_backspace_at(0));
+        assert_eq!(secure_len(&c), 0);
+        assert_eq!(c.entry.len(), 0);
+    }
+
+    #[test]
+    fn depth2_set_lockout_policy_sanitises_and_preserves_state() {
+        let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
+        c.enable_secure_entry();
+        assert!(c.entry_push_at('x', 0));
+        assert!(matches!(
+            c.submit_secure(&mut RejectSecure, 0),
+            SubmitResult::Rejected { failures: 1, .. }
+        ));
+        assert!(c.entry_push_at('y', 0));
+        c.set_lockout_policy(LockoutPolicy {
+            free_attempts: u32::MAX,
+            base_secs: -5,
+            max_secs: 1,
+        });
+        // Entry wiped, phase locked, stored policy is the
+        // enforced (clamped) form, failure count preserved.
+        assert_eq!(secure_len(&c), 0);
+        assert_eq!(c.phase, LockPhase::Locked);
+        assert_eq!(c.policy.free_attempts, 20);
+        assert_eq!(c.policy.base_secs, 5);
+        assert_eq!(c.policy.max_secs, 5);
+        assert_eq!(c.current_lockout().consecutive_failures(), 1);
     }
 }

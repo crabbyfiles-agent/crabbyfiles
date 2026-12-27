@@ -136,6 +136,105 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// Redact secret-shaped values from already-sanitised text
+/// (depth2): `password=…`, `token: …`, `Bearer …` and URL
+/// userinfo (`scheme://user:pass@host`) become `[hidden]`.
+/// Runs on the wide sanitised form *before* the display cap
+/// (see `sanitize_redacted`), so a secret straddling the cap
+/// is never shown in part, and an invisible-character split
+/// (`pass\u{200b}word=…`) is joined by sanitising first and
+/// only then matched. Bare words (`Password entry only`,
+/// `Secret Track`) are not values and pass through.
+pub fn redact_display_secrets(text: &str) -> String {
+    const KEYS: [&str; 18] = [
+        "password",
+        "passwd",
+        "pwd",
+        "passcode",
+        "pin",
+        "token",
+        "secret",
+        "api-key",
+        "api_key",
+        "apikey",
+        "access-token",
+        "access_token",
+        "refresh-token",
+        "refresh_token",
+        "client-secret",
+        "private-key",
+        "otp",
+        "authorization",
+    ];
+    let mut out = String::with_capacity(text.len().min(4096));
+    let mut redact_next = false;
+    for (i, word) in text.split(' ').enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if redact_next {
+            out.push_str("[hidden]");
+            redact_next = false;
+            continue;
+        }
+        if word.eq_ignore_ascii_case("bearer") {
+            out.push_str(word);
+            redact_next = true;
+            continue;
+        }
+        if let Some(scheme) = word.find("://") {
+            let rest = &word[scheme + 3..];
+            if let Some(at) = rest.find('@') {
+                if at > 0 && !rest[at + 1..].is_empty() {
+                    out.push_str(&word[..scheme + 3]);
+                    out.push_str("[hidden]@");
+                    out.push_str(&rest[at + 1..]);
+                    continue;
+                }
+            }
+        }
+        let sep = word.find(['=', ':']);
+        if let Some(sep) = sep {
+            let key = word[..sep]
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                .to_ascii_lowercase();
+            if KEYS.contains(&key.as_str()) {
+                out.push_str(&word[..=sep]);
+                if sep + 1 < word.len() {
+                    out.push_str("[hidden]");
+                } else {
+                    // `password:` with the value as the next
+                    // word: that word is the secret.
+                    redact_next = true;
+                }
+                continue;
+            }
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+/// Hostile display text pipeline (depth2): sanitise wide,
+/// redact secrets, then cap. Capping first (the old order)
+/// could show the first half of a secret that straddled the
+/// cap; redacting first on an 8x-wide sanitised form means
+/// the cap only ever cuts already-redacted text.
+pub fn sanitize_redacted(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    // Wide cap: 8x the display cap, itself bounded so a
+    // forged huge cap cannot force a huge allocation
+    // (the sanitiser scan is already bounded).
+    let wide_cap = max_chars
+        .saturating_mul(8)
+        .min(2048)
+        .max(max_chars.min(2048));
+    let wide = sanitize_display_text(text, wide_cap);
+    sanitize_display_text(&redact_display_secrets(&wide), max_chars)
+}
+
 /// True when `text` is already a safe single-line label.
 /// The length check counts at most `max_chars + 1`
 /// characters, so a hostile megabyte label is rejected
@@ -143,6 +242,7 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
 pub fn is_clean_label(text: &str, max_chars: usize) -> bool {
     text.chars().take(max_chars.saturating_add(1)).count() <= max_chars
         && sanitize_display_text(text, max_chars) == text
+        && redact_display_secrets(text) == text
 }
 
 /// Disambiguated label for `users[idx]` (lock6): sanitised
@@ -154,7 +254,7 @@ pub fn is_clean_label(text: &str, max_chars: usize) -> bool {
 /// unique; length stays within `max_chars` by truncating
 /// the base, never the suffix.
 fn base_user_label(users: &[crate::model::UserAccount], idx: usize, max_chars: usize) -> String {
-    let label = sanitize_display_text(&users[idx].display_name, max_chars);
+    let label = sanitize_redacted(&users[idx].display_name, max_chars);
     if label.trim().is_empty() {
         // The positional fallback obeys the same cap as a
         // real name (lock8): a tiny cap or a huge index must
@@ -381,9 +481,9 @@ impl AccessNode {
         // Fields are public, so a forged/restored node may
         // carry unsanitised text: sanitise at announcement
         // time too, not only at tree construction.
-        let label = sanitize_display_text(&self.label, MAX_LABEL_CHARS);
-        let value = sanitize_display_text(&self.value, MAX_LABEL_CHARS);
-        let detail = sanitize_display_text(&self.detail, MAX_LABEL_CHARS * 2);
+        let label = sanitize_redacted(&self.label, MAX_LABEL_CHARS);
+        let value = sanitize_redacted(&self.value, MAX_LABEL_CHARS);
+        let detail = sanitize_redacted(&self.detail, MAX_LABEL_CHARS * 2);
         // Forged nodes may sanitise to empty fields: never
         // announce dangling separators (", button, ").
         let mut parts: Vec<String> = Vec::new();
@@ -418,9 +518,9 @@ fn node(
     AccessNode {
         id,
         role,
-        label: sanitize_display_text(&label, MAX_LABEL_CHARS),
-        value: sanitize_display_text(&value, MAX_LABEL_CHARS),
-        detail: sanitize_display_text(&detail, MAX_LABEL_CHARS * 2),
+        label: sanitize_redacted(&label, MAX_LABEL_CHARS),
+        value: sanitize_redacted(&value, MAX_LABEL_CHARS),
+        detail: sanitize_redacted(&detail, MAX_LABEL_CHARS * 2),
         enabled,
         focusable,
     }
@@ -487,7 +587,7 @@ pub fn accessibility_tree(
         },
         // Sanitise by reference: the announcement may be
         // hostile-length, so never clone it in full first.
-        sanitize_display_text(&controller.announcement, MAX_LABEL_CHARS * 2),
+        sanitize_redacted(&controller.announcement, MAX_LABEL_CHARS * 2),
         true,
         false,
     )];
@@ -844,7 +944,7 @@ pub fn diagnose(
     // each label is bounded by the sanitize cap.
     let mut seen_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (i, user) in controller.users.iter().take(MAX_DIAGNOSE_USERS).enumerate() {
-        let label = sanitize_display_text(&user.display_name, MAX_LABEL_CHARS);
+        let label = sanitize_redacted(&user.display_name, MAX_LABEL_CHARS);
         let label = if label.trim().is_empty() {
             format!("User {}", i + 1)
         } else {
@@ -1729,5 +1829,54 @@ mod lock8_tests {
         assert!(found.iter().any(|d| d.code == "entry-parked"));
         assert!(!is_healthy(&found));
         assert!(!format!("{found:?}").contains("1234"));
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    #[test]
+    fn redact_before_cap_never_shows_partial_secret() {
+        // Secret straddling the cap: capped-first would show
+        // "note password=hunt"; redact-first shows none of it.
+        let out = sanitize_redacted("note password=hunter2hunter2 end", 24);
+        assert!(!out.contains("hunter"), "{out}");
+        assert!(out.chars().count() <= 24, "{out}");
+        // Invisible split joins during wide sanitise, then
+        // the joined key is matched and redacted.
+        let out = sanitize_redacted("pass\u{200b}word=hunter2", 80);
+        assert_eq!(out, "password=[hidden]");
+        // Value as the next word, Bearer, and URL userinfo.
+        assert_eq!(
+            sanitize_redacted("token: abc123 Bearer xyz789", 80),
+            "token: [hidden] Bearer [hidden]"
+        );
+        assert_eq!(
+            sanitize_redacted("see https://user:pw@host.example/x", 80),
+            "see https://[hidden]@host.example/x"
+        );
+        // Bare words are not values: normal labels unchanged.
+        for clean in ["Password entry only", "Secret Track", "Auth: unix_chkpwd"] {
+            assert_eq!(sanitize_redacted(clean, 80), clean);
+            assert!(is_clean_label(clean, 80), "{clean}");
+        }
+        assert!(!is_clean_label("password=hunter2", 80));
+    }
+
+    #[test]
+    fn forged_node_announcement_redacts_secrets() {
+        let node = AccessNode {
+            id: "x".into(),
+            role: AccessRole::Status,
+            label: "token=abc123".into(),
+            value: String::new(),
+            detail: "pin: 1234".into(),
+            enabled: true,
+            focusable: false,
+        };
+        let ann = node.announcement();
+        assert!(!ann.contains("abc123"), "{ann}");
+        assert!(!ann.contains("1234"), "{ann}");
     }
 }

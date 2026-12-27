@@ -1057,45 +1057,115 @@ fn percent_decode_key(raw: &str) -> String {
     cur
 }
 
-fn secret_key_name(raw: &str) -> bool {
+fn key_segments(raw: &str) -> Vec<String> {
     let decoded = percent_decode_key(raw);
-    let key: String = decoded
-        .trim_matches(|c: char| {
-            matches!(
-                c,
-                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';'
-            )
-        })
-        .chars()
-        .filter(|c| *c != '-' && *c != '_')
-        .collect::<String>()
-        .to_ascii_lowercase();
+    let trimmed = decoded.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';'
+        )
+    });
+    let mut segments: Vec<String> = Vec::new();
+    // Normalise plural/digit suffixes per segment:
+    // `passwords`, `token2`, `password123`, `apiKeys` are the
+    // same secret keys, not new vocabulary.
+    let normalize = |seg: &str| -> String {
+        let lower = seg.to_ascii_lowercase();
+        let trimmed = lower.trim_end_matches(|c: char| c.is_ascii_digit());
+        let trimmed = if trimmed.ends_with('s')
+            && matches!(
+                &trimmed[..trimmed.len() - 1],
+                "password"
+                    | "token"
+                    | "key"
+                    | "credential"
+                    | "secret"
+                    | "session"
+                    | "cookie"
+                    | "auth"
+                    | "passwd"
+                    | "passphrase"
+            ) {
+            &trimmed[..trimmed.len() - 1]
+        } else {
+            trimmed
+        };
+        trimmed.to_string()
+    };
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in trimmed.chars() {
+        if c.is_ascii_alphanumeric() {
+            // CamelCase compound keys (`passwordHash`,
+            // `apiKeyId`) segment like `password_hash`.
+            if c.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+                segments.push(normalize(&cur));
+                cur = String::new();
+            }
+            prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+            cur.push(c);
+        } else {
+            if !cur.is_empty() {
+                segments.push(normalize(&cur));
+                cur = String::new();
+            }
+            prev_lower = false;
+        }
+    }
+    if !cur.is_empty() {
+        segments.push(normalize(&cur));
+    }
+    segments
+}
+
+const SECRET_KEYS: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "pwd",
+    "pass",
+    "token",
+    "secret",
+    "apikey",
+    "authorization",
+    "auth",
+    "credential",
+    "credentials",
+    "privatekey",
+    "accesskey",
+    "secretkey",
+    "session",
+    "sessionid",
+    "cookie",
+    "bearer",
+    "response",
+    "otp",
+    "pin",
+    "clientid",
+];
+
+fn secret_key_name(raw: &str) -> bool {
+    let segments = key_segments(raw);
+    let key: String = segments.concat();
     // Suffix matching: `x-api-key`, `auth_token`, `csrf-token`,
     // `aws_secret_access_key`, `proxy-authorization` are the
     // same secret keys with a prefix, not new vocabulary.
-    const KEYS: &[&str] = &[
-        "password",
-        "passwd",
-        "passphrase",
-        "pwd",
-        "pass",
-        "token",
-        "secret",
-        "apikey",
-        "authorization",
-        "auth",
-        "credential",
-        "credentials",
-        "privatekey",
-        "accesskey",
-        "secretkey",
-        "session",
-        "sessionid",
-        "cookie",
-        "bearer",
-        "response",
-    ];
-    KEYS.iter().any(|k| key == *k || key.ends_with(k))
+    if SECRET_KEYS.iter().any(|k| key == *k || key.ends_with(k)) {
+        return true;
+    }
+    // Compound keys with a qualifier after the secret segment
+    // (`token_value`, `password_hash`, `api_key_id`,
+    // `private_key_pem`, `auth_code`) are the same secret key:
+    // any contiguous segment run spelling a known key counts.
+    // Segment boundaries keep `author`/`passage`/`secretary`
+    // (single segments merely containing a key) innocent.
+    (0..segments.len()).any(|i| {
+        let mut joined = String::new();
+        (i..segments.len()).any(|j| {
+            joined.push_str(&segments[j]);
+            SECRET_KEYS.contains(&joined.as_str())
+        })
+    })
 }
 
 fn scheme_word(token: &str) -> bool {
@@ -1138,53 +1208,40 @@ fn unescaped_quote_pos(s: &str, q: char) -> Option<usize> {
 /// A token that is exactly a secret key (optionally punctuated,
 /// e.g. `password:` or `"token"`): its value is the next token.
 fn bare_secret_key(token: &str) -> bool {
-    // Exact key only: suffix matching here would treat a value
-    // ending in `secret` as a key and keep it verbatim while
+    // Segmented compound keys count (`x-api-key`, `auth_token`,
+    // `aws_secret_access_key`, `token_value`): their value is
+    // the next token just like a bare `password`. Arbitrary
+    // suffix matching does not: a value merely ending in
+    // `secret` (`mysecret`) is one segment, not a key, and
+    // treating it as one would keep it verbatim while
     // redacting the following token.
     let t = token.trim_end_matches([':', '=']);
     if t.contains('=') {
         return false;
     }
-    let decoded = percent_decode_key(t);
-    let key: String = decoded
-        .trim_matches(|c: char| {
-            matches!(
-                c,
-                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';'
-            )
-        })
-        .chars()
-        .filter(|c| *c != '-' && *c != '_')
-        .collect::<String>()
-        .to_ascii_lowercase();
-    matches!(
-        key.as_str(),
-        "password"
-            | "passwd"
-            | "passphrase"
-            | "pwd"
-            | "pass"
-            | "token"
-            | "accesstoken"
+    let segments = key_segments(t);
+    if segments.is_empty() {
+        return false;
+    }
+    let joined: String = segments.concat();
+    if matches!(
+        joined.as_str(),
+        "accesstoken"
             | "refreshtoken"
             | "idtoken"
-            | "secret"
             | "clientsecret"
-            | "apikey"
-            | "authorization"
             | "proxyauthorization"
-            | "auth"
-            | "credential"
-            | "credentials"
-            | "privatekey"
-            | "accesskey"
-            | "secretkey"
-            | "session"
-            | "sessionid"
-            | "cookie"
             | "setcookie"
-            | "bearer"
-    )
+    ) {
+        return true;
+    }
+    (0..segments.len()).any(|i| {
+        let mut run = String::new();
+        (i..segments.len()).any(|j| {
+            run.push_str(&segments[j]);
+            SECRET_KEYS.contains(&run.as_str())
+        })
+    })
 }
 
 fn credential_shaped(token: &str) -> bool {
@@ -1212,6 +1269,30 @@ fn credential_shaped(token: &str) -> bool {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
 }
 
+/// The suffix after a secret value inside one token. A secret
+/// may itself contain the delimiter that ended the value
+/// (`password=SECRET/TAIL`, `password=SECRET;TAIL`), so the
+/// suffix is secret continuation until proven structural:
+/// closing punctuation, a quoted structural continuation
+/// (`,"user":"alice"`), or a known-innocent query pair
+/// (`&next=home`) survives; everything else is dropped rather
+/// than echoed as a fake path/query tail.
+fn safe_value_suffix(suffix: &str, _quoted: bool) -> String {
+    // Only closing punctuation survives. A structural-looking
+    // continuation (`,"user":"..."`, `&next=...`) is
+    // indistinguishable from secret continuation carrying the
+    // credential in the next pair's value, so it is dropped
+    // rather than echoed.
+    if suffix
+        .chars()
+        .all(|c| matches!(c, ']' | ')' | '}' | '>' | ',' | '.' | ';' | ':' | '!' | '?'))
+    {
+        suffix.to_string()
+    } else {
+        String::new()
+    }
+}
+
 /// Redact one whitespace-delimited token. Returns the replacement
 /// and whether the following token is also a secret value (bare
 /// key, empty `key=` value, `Authorization: Bearer`, or a quoted
@@ -1227,16 +1308,40 @@ fn redact_token(token: &str) -> (String, bool) {
     let authority = token
         .find("://")
         .map(|i| i + 3)
-        .or_else(|| token.starts_with("//").then_some(2));
+        .or_else(|| token.find("//").map(|i| i + 2));
     if let Some(auth_start) = authority {
         let rest = &token[auth_start..];
-        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let auth = &rest[..auth_end];
-        if let Some(at) = auth.rfind('@') {
-            let userinfo = &auth[..at];
+        // The LAST `@` in the token bounds the authority even
+        // when the password contains `/`, `?` or `#`: ending
+        // at the first delimiter left the password tail
+        // visible as a fake host/path.
+        if let Some(at) = rest.rfind('@') {
+            let userinfo = &rest[..at];
             if userinfo.contains(':') || userinfo.to_ascii_lowercase().contains("%3a") {
                 return (
                     format!("{}[redacted]{}", &token[..auth_start], &rest[at..]),
+                    false,
+                );
+            }
+        }
+    }
+    // Bare `user:pass@host` with no scheme slashes.
+    if let Some(at) = token.rfind('@') {
+        let before = &token[..at];
+        if let Some(colon) = before.rfind(':') {
+            let user_start = before[..colon]
+                .rfind(|c: char| matches!(c, '/' | '(' | '[' | '{' | '"' | '\'' | '=' | ','))
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let user = &before[user_start..colon];
+            if !user.is_empty()
+                && user
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                && colon + 1 < at
+            {
+                return (
+                    format!("{}[redacted]{}", &token[..user_start], &token[at..]),
                     false,
                 );
             }
@@ -1254,16 +1359,28 @@ fn redact_token(token: &str) -> (String, bool) {
             seps.push((i, 1));
         }
     }
-    for pat in ["%3d", "%3a"] {
+    for pat in ["%253d", "%253a", "%3d", "%3a"] {
         let mut from = 0;
         while let Some(rel) = lower[from..].find(pat) {
-            seps.push((from + rel, 3));
-            from += rel + 3;
+            seps.push((from + rel, pat.len()));
+            from += rel + pat.len();
         }
     }
-    seps.sort_unstable();
+    for pat in [":=->", ":->", ":=", "=>", "->", "::", "==", "~>", "=:"] {
+        let mut from = 0;
+        while let Some(rel) = token[from..].find(pat) {
+            seps.push((from + rel, pat.len()));
+            from += rel + pat.len();
+        }
+    }
+    // Longest separator first at each position: `password:=Bearer`
+    // must consume the compound separator, or the scheme word is
+    // swallowed as the value and the credential after it leaks.
+    seps.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     for (at, sep_len) in seps {
-        let key_part = token[..at].trim_end_matches(['"', '\'', '`']);
+        let key_part = token[..at].trim_end_matches([
+            '"', '\'', '`', '/', '\\', ';', ',', '&', '?', '#', '[', '(', '{',
+        ]);
         let key = key_part
             .rsplit(['/', '\\', ';', ',', '&', '?', '#', '[', '(', '{', '"', '\''])
             .next()
@@ -1271,26 +1388,42 @@ fn redact_token(token: &str) -> (String, bool) {
         if !secret_key_name(key) {
             continue;
         }
-        let value_start = at + sep_len;
+        let mut value_start = at + sep_len;
+        // Separator runs (`password:==Bearer`, `password=>=Bearer`)
+        // are one compound separator: consuming only the first
+        // character leaves `=Bearer` as the value, the scheme
+        // chain never fires, and the credential token leaks.
+        while value_start < token.len() {
+            if matches!(
+                token.as_bytes()[value_start],
+                b':' | b'=' | b'>' | b'~' | b'|'
+            ) {
+                value_start += 1;
+            } else if token[value_start..].starts_with("->") {
+                value_start += 2;
+            } else {
+                break;
+            }
+        }
         let value = &token[value_start..];
         // A quoted value runs to its unescaped closing quote:
         // structural delimiters and escaped quotes inside it are
         // value content, never the end of the secret.
-        let (raw_value, suffix, quoted_open) =
+        let (raw_value, suffix, quoted_open, quoted) =
             match value.chars().next().filter(|c| matches!(c, '"' | '\'')) {
                 Some(q) => match unescaped_quote_pos(&value[q.len_utf8()..], q) {
                     Some(end) => {
                         let split = q.len_utf8() + end + q.len_utf8();
-                        (&value[..split], &value[split..], false)
+                        (&value[..split], &value[split..], false, true)
                     }
-                    None => (value, "", true),
+                    None => (value, "", true, true),
                 },
                 None => {
                     let value_len = value
-                        .find(['/', ';', ',', '&', ']', ')', '}'])
+                        .find(['/', '\\', ';', ',', '&', '?', '#', '|', '<', ']', ')', '}'])
                         .unwrap_or(value.len());
                     let (raw, suffix) = value.split_at(value_len);
-                    (raw, suffix, false)
+                    (raw, suffix, false, false)
                 }
             };
         if raw_value.is_empty() {
@@ -1301,16 +1434,82 @@ fn redact_token(token: &str) -> (String, bool) {
             if token[at..].starts_with(':') {
                 return (token.to_string(), true);
             }
-            return (format!("{}[redacted]{suffix}", &token[..value_start]), true);
+            return (
+                format!(
+                    "{}[redacted]{}",
+                    &token[..value_start],
+                    safe_value_suffix(suffix, quoted)
+                ),
+                true,
+            );
         }
         // `Authorization: Bearer` / `key=Basic`: the scheme
         // word is not the secret; the next token is. An
         // unterminated quoted value likewise continues.
         let next_is_secret = scheme_word(raw_value) || quoted_open;
         return (
-            format!("{}[redacted]{suffix}", &token[..value_start]),
+            format!(
+                "{}[redacted]{}",
+                &token[..value_start],
+                safe_value_suffix(suffix, quoted)
+            ),
             next_is_secret,
         );
+    }
+    // Glued delimiter after a secret segment
+    // (`password>SECRET`, `token-SECRET`, `foo_password_SECRET`):
+    // the remainder is the value unless it is only qualifier
+    // vocabulary (`x-api-key`, `token_value` stay bare keys).
+    const QUALIFIERS: &[&str] = &[
+        "value",
+        "hash",
+        "id",
+        "pem",
+        "code",
+        "key",
+        "token",
+        "secret",
+        "auth",
+        "credential",
+        "session",
+        "cookie",
+        "bearer",
+        "response",
+        "access",
+        "refresh",
+        "client",
+        "private",
+        "api",
+        "x",
+        "aws",
+        "csrf",
+        "proxy",
+        "set",
+    ];
+    for (idx, c) in token.char_indices() {
+        if !matches!(c, '>' | '|' | '/' | '.' | '-' | '_') || idx == 0 {
+            continue;
+        }
+        let (key, rest) = (&token[..idx], &token[idx + c.len_utf8()..]);
+        if rest.is_empty() || !secret_key_name(key) {
+            continue;
+        }
+        let rest_segments = key_segments(rest);
+        if !rest_segments.is_empty()
+            && rest_segments
+                .iter()
+                .all(|seg| QUALIFIERS.contains(&seg.as_str()))
+        {
+            continue;
+        }
+        return (format!("{key}{c}[redacted]"), false);
+    }
+    // `BearerSECRET` glued scheme+credential.
+    let lower_token = token.to_ascii_lowercase();
+    if (lower_token.starts_with("bearer") && token.len() > 10)
+        || (lower_token.starts_with("basic") && token.len() > 9)
+    {
+        return ("[redacted]".into(), false);
     }
     if bare_secret_key(token) || scheme_word(token) {
         // Bare `Basic SECRET` / `Digest ...`: the scheme word
@@ -1344,6 +1543,15 @@ pub(crate) fn redact_secret_tokens(text: &str) -> String {
         ("&#x3d;", "="),
         ("&#x3D;", "="),
         ("&#58;", ":"),
+        ("&#x3a;", ":"),
+        ("&#x3A;", ":"),
+        ("&#061;", "="),
+        ("&#x003d;", "="),
+        ("&#x003D;", "="),
+        ("&equals;", "="),
+        ("&colon;", ":"),
+        ("\u{ff1d}", "="),
+        ("\u{ff1a}", ":"),
     ] {
         cleaned = cleaned.replace(from, to);
     }
@@ -1399,7 +1607,9 @@ pub(crate) fn redact_secret_tokens(text: &str) -> String {
             match unescaped_quote_pos(token, q) {
                 Some(end) => {
                     out.push_str("[redacted]");
-                    out.push_str(&token[end + q.len_utf8()..]);
+                    // A tail glued to the closing quote is
+                    // secret continuation, not structure.
+                    out.push_str(&safe_value_suffix(&token[end + q.len_utf8()..], true));
                     quote = None;
                 }
                 None => out.push_str("[redacted]"),
@@ -1412,8 +1622,26 @@ pub(crate) fn redact_secret_tokens(text: &str) -> String {
         }
         if redact_next {
             // A separator spelled as its own token (`password =
-            // SECRET`, `password -> SECRET`) is not the value.
-            if matches!(token, "=" | ":" | "->" | "=>" | ":=") {
+            // SECRET`, `password -> SECRET`, `password =: SECRET`,
+            // `password %3D SECRET`) is not the value.
+            let decoded_sep = percent_decode_key(token);
+            if (!token.is_empty()
+                && token.len() <= 4
+                && token
+                    .chars()
+                    .all(|c| matches!(c, '=' | ':' | '>' | '~' | '|' | '-')))
+                || matches!(decoded_sep.as_str(), "=" | ":")
+            {
+                out.push_str(token);
+                continue;
+            }
+            // A separator glued to the scheme word
+            // (`password =Bearer SECRET`) must still chain:
+            // consuming `=Bearer` as the value leaks SECRET.
+            let stripped = token.trim_start_matches(['=', ':', '>', '~', '|']);
+            let stripped = stripped.strip_prefix("->").unwrap_or(stripped);
+            if stripped.len() < token.len() && (bare_secret_key(stripped) || scheme_word(stripped))
+            {
                 out.push_str(token);
                 continue;
             }
@@ -1433,33 +1661,32 @@ pub(crate) fn redact_secret_tokens(text: &str) -> String {
             out.push_str("[redacted]");
             continue;
         }
-        let key_word = token.trim_end_matches([':', '=']);
-        if secret_key_name(key_word)
-            && matches!(
-                key_word
-                    .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '[' | '(' | '{'))
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "cookie" | "set-cookie"
-            )
+        let key_word = token
+            .split(['=', ':'])
+            .next()
+            .unwrap_or(token)
+            .trim_end_matches([':', '=']);
+        // Any key ending in a cookie segment (`Cookie=`,
+        // `X-Cookie:`) opens pair-list mode for the line.
+        if key_segments(key_word)
+            .last()
+            .is_some_and(|seg| seg == "cookie")
         {
+            redact_line_rest = true;
+        }
+        // PEM private-key block body is credential material.
+        if token == "-----BEGIN" {
             redact_line_rest = true;
         }
         let (replacement, next) = redact_token(token);
         if next {
-            // A quoted value opened in this token (after `=` or
-            // `:`) and not closed continues into following
-            // tokens.
-            for sep in ['=', ':'] {
-                if let Some(eq) = token.find(sep) {
-                    if let Some(q) = token[eq + 1..]
-                        .chars()
-                        .next()
-                        .filter(|c| matches!(c, '"' | '\''))
-                    {
-                        if unescaped_quote_pos(&token[eq + 1 + q.len_utf8()..], q).is_none() {
-                            quote = Some(q);
-                        }
+            // A quoted value opened in this token (after any
+            // separator spelling, compound included) and not
+            // closed continues into following tokens.
+            for q in ['"', '\''] {
+                if let Some(open) = token.find(q) {
+                    if unescaped_quote_pos(&token[open + q.len_utf8()..], q).is_none() {
+                        quote = Some(q);
                     }
                 }
             }
@@ -1478,37 +1705,111 @@ pub(crate) fn redact_secret_tokens(text: &str) -> String {
 /// as secret-to-end: enlarging the window only moves the leak.
 pub fn redact_before_cap(text: &str, max_chars: usize) -> String {
     let budget = max_chars.saturating_mul(4).saturating_add(1024);
-    let head: String = text.chars().take(budget).collect();
+    let mut head: String = text.chars().take(budget).collect();
     let truncated = head.chars().count() < text.chars().count();
-    let mut redacted = redact_secret_tokens(&head);
     if truncated {
-        // Tail guard on the last token of the scanned head.
-        let tail_start = redacted
+        // Tail guard on the final, incomplete token of the
+        // scanned head. Two leak shapes:
+        //  * Shrinkage: redacting an earlier long secret to
+        //    `[redacted]` pulls this token inside the output
+        //    cap even though it started past the cap, so a
+        //    fragment the cap would have excluded is shown.
+        //  * Unterminated construct: URL userinfo whose real
+        //    `@` lies past the head (the fragment after an
+        //    in-secret `@`/`/` reads as a fake host/path), a
+        //    credential-shape fragment, an open quote, or a
+        //    value whose bare key/scheme/Cookie/Digest context
+        //    sits in the preceding tokens.
+        // A final token starting past the cap is dropped (or
+        // redacted when secret-shaped): it is incomplete, and
+        // only shrinkage could have shown it. A suspicious
+        // final token starting inside the cap is redacted to
+        // its safe prefix.
+        let tail_start = head
             .rfind(char::is_whitespace)
-            .map(|i| i + 1)
+            .map(|i| i + head[i..].chars().next().map_or(1, char::len_utf8))
             .unwrap_or(0);
-        let tail = &redacted[tail_start..];
-        let authority = tail
-            .find("://")
-            .map(|i| i + 3)
-            .or_else(|| tail.starts_with("//").then_some(2));
-        if let Some(auth_start) = authority {
-            let auth = &tail[auth_start..];
-            if !auth.contains('@')
-                && (auth.contains(':') || auth.to_ascii_lowercase().contains("%3a"))
-                && !auth.contains('/')
-            {
-                redacted.truncate(tail_start + auth_start);
-                redacted.push_str("[redacted]");
-                return redacted;
+        let tail = head[tail_start..].to_string();
+        if !tail.is_empty() {
+            let tail_start_chars = head[..tail_start].chars().count();
+            let prefix = &head[..tail_start];
+            let line_prefix = prefix.rsplit('\n').next().unwrap_or(prefix);
+            let prev_tokens: Vec<&str> = line_prefix.split_whitespace().collect();
+            let context_secret = prev_tokens
+                .last()
+                .is_some_and(|t| bare_secret_key(t) || scheme_word(t))
+                || prev_tokens.iter().any(|t| {
+                    matches!(
+                        t.trim_end_matches([':', '=']).to_ascii_lowercase().as_str(),
+                        "cookie" | "set-cookie" | "digest" | "negotiate" | "ntlm"
+                    )
+                })
+                || (line_prefix.matches('"').count() % 2 == 1
+                    && prev_tokens.iter().any(|t| secret_key_name(t)));
+            let authority = tail
+                .find("://")
+                .map(|i| i + 3)
+                .or_else(|| tail.starts_with("//").then_some(2));
+            let url_userinfo = authority.is_some_and(|auth_start| {
+                let auth = &tail[auth_start..];
+                auth.contains(':') || auth.to_ascii_lowercase().contains("%3a")
+            });
+            let lower_tail = tail.to_ascii_lowercase();
+            let credential_fragment = [
+                "eyj",
+                "ghp_",
+                "gho_",
+                "github_pat_",
+                "akia",
+                "sk-ant-",
+                "sk-proj-",
+                "xoxb-",
+                "xoxp-",
+            ]
+            .iter()
+            .any(|pat| lower_tail.contains(pat))
+                || (tail.len() >= 24
+                    && tail.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/')
+                    })
+                    && tail.bytes().any(|b| b.is_ascii_digit())
+                    && tail.bytes().any(|b| b.is_ascii_alphabetic()));
+            let bare_userinfo = !tail.contains("://")
+                && tail.split_once(':').is_some_and(|(user, rest)| {
+                    !user.is_empty()
+                        && user
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                        && (rest.contains('@') || rest.contains('/'))
+                });
+            let suspicious = context_secret
+                || url_userinfo
+                || credential_fragment
+                || bare_userinfo
+                || redact_token(&tail).0 != tail;
+            // The final token is incomplete by construction:
+            // always drop/redact it, even when it starts
+            // inside the cap (a huge token's head is exactly
+            // where a glued secret sits).
+            let _ = tail_start_chars;
+            if true {
+                head.truncate(tail_start);
+                if suspicious {
+                    if let Some(auth_start) = authority.filter(|_| url_userinfo) {
+                        head.push_str(&tail[..auth_start]);
+                    } else if context_secret || credential_fragment || bare_userinfo {
+                        // Whole-token secret: no safe prefix.
+                    } else {
+                        head.push_str(&redact_token(&tail).0);
+                    }
+                    if !head.ends_with("[redacted]") {
+                        head.push_str("[redacted]");
+                    }
+                }
             }
         }
-        if tail.starts_with("eyJ") && tail.len() > 40 {
-            redacted.truncate(tail_start);
-            redacted.push_str("[redacted]");
-        }
     }
-    redacted
+    redact_secret_tokens(&head)
 }
 
 // ------------------------------------------------------------------ i18n
@@ -4243,9 +4544,11 @@ mod firewall_depth2_bundle_tests {
             redact_secret_tokens("see https://user:hunter2@example.com/x"),
             "see https://[redacted]@example.com/x"
         );
+        // A `/tail` after a secret value is secret
+        // continuation, not a proven path suffix: dropped.
         assert_eq!(
             redact_secret_tokens("/opt/token=hunter2/app"),
-            "/opt/token=[redacted]/app"
+            "/opt/token=[redacted]"
         );
     }
 
@@ -4485,6 +4788,99 @@ mod remy_mustfix_bundle_tests {
             assert!(!out.contains(&s[..8]), "pad {pad}: {out:?}");
             let out = redact_before_cap(&format!("{} {jwt}", "x".repeat(pad)), 64);
             assert!(!out.contains(&jwt[..24]), "jwt pad {pad}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn redactor_suffix_compound_separator_and_shrinkage() {
+        let s = secret();
+        let tail = "tailsecretvalue";
+        let cases = [
+            // Suffix after a value delimiter is secret
+            // continuation, not a fake path/query tail.
+            format!("password={s}/{tail}"),
+            format!("password={s};{tail}"),
+            format!("password={s},{tail}"),
+            format!("password={s}&{tail}"),
+            format!("password={s}&{tail}=1"),
+            format!("password={s}?{tail}"),
+            format!("password={s}#{tail}"),
+            format!("password={s}|{tail}"),
+            format!("password=\"{s}\"{tail}"),
+            format!("password=\"{s}\",{tail}"),
+            // Compound keys, bare and assigned.
+            format!("token_value={s}"),
+            format!("password_hash={s}"),
+            format!("api_key_id={s}"),
+            format!("private_key_pem={s}"),
+            format!("passwordHash={s}"),
+            format!("x-api-key {s}"),
+            format!("auth_token {s}"),
+            format!("aws_secret_access_key {s}"),
+            format!("token_value {s}"),
+            // Compound separators, attached and spaced: the
+            // scheme word must still chain to the credential.
+            format!("password:={s}"),
+            format!("password=>{s}"),
+            format!("password->{s}"),
+            format!("password::Bearer {s}"),
+            format!("password:=Bearer {s}"),
+            format!("password=>Bearer {s}"),
+            format!("password:==Bearer {s}"),
+            format!("password =: {s}"),
+            format!("password = > {s}"),
+            format!("password %3D {s}"),
+            format!("password =Bearer {s}"),
+            format!("password/=Bearer {s}"),
+            format!("password;=Bearer {s}"),
+            // Audit residuals: suffix pair values, glued
+            // delimiters, encoded separators, plural/digit
+            // keys, cookie compounds, URL authority tails.
+            format!("password=\"abc\",user={s}"),
+            format!("token=abc&next={s}"),
+            format!("password:-> {s}"),
+            format!("password:=->Bearer {s}"),
+            format!("password>{s}"),
+            format!("token-{s}"),
+            format!("foo_password_{s}"),
+            format!("password\u{ff1d}{s}"),
+            format!("password&equals;{s}"),
+            format!("passwords={s}"),
+            format!("token2={s}"),
+            format!("Cookie=session=abc other={s}"),
+            format!("X-Cookie: a=abc b={s}"),
+            format!("https://user:pa/{s}@example.com"),
+            format!("user:{s}@example.com"),
+            format!("otp={s}"),
+        ];
+        for case in cases {
+            let out = redact_secret_tokens(&case);
+            assert!(!out.contains(&s), "leaked in {case:?} -> {out:?}");
+            assert!(!out.contains(tail), "tail leaked in {case:?} -> {out:?}");
+        }
+        // Structural suffixes are dropped: the next pair's
+        // value is indistinguishable from secret continuation.
+        assert_eq!(
+            redact_secret_tokens(&format!("token={s}&next=home")),
+            "token=[redacted]"
+        );
+        // Shrinkage second straddle: redacting the first long
+        // secret pulls a second, scan-truncated construct
+        // inside the cap; its fragment must not show.
+        let first = "a".repeat(900);
+        for second in [
+            format!("https://user:{s}/{tail}/{}", "b".repeat(600)),
+            format!("https://user:{s}@{tail}/{}", "b".repeat(600)),
+            format!("alice:{s}/{tail}/{}", "b".repeat(600)),
+            format!("eyJ{}", "c".repeat(600)),
+            format!("Bearer {s}{}", "d".repeat(600)),
+        ] {
+            let text = format!("password={first} {second}");
+            let out = redact_before_cap(&text, 64);
+            let capped: String = out.chars().take(64).collect();
+            assert!(!capped.contains(&s[..8]), "shrinkage leak: {capped:?}");
+            assert!(!capped.contains(tail), "shrinkage tail leak: {capped:?}");
+            assert!(!capped.contains("eyJ"), "shrinkage jwt leak: {capped:?}");
         }
     }
 
