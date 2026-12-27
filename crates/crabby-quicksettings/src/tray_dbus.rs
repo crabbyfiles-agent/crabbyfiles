@@ -376,11 +376,17 @@ pub fn prop_pairs(v: &Value) -> Vec<(String, Value)> {
         "disposition",
         "accessible-desc",
     ];
-    let mut out: Vec<(String, Value)> = Vec::new();
-    let mut poisoned: Vec<String> = Vec::new();
+    // Tombstone slots + index: position scan and remove(i)
+    // per property were quadratic over the 8192-item scan.
+    // `live` tracks the old `out.len()` exactly, including
+    // the cap break, so pass/break timing is unchanged.
+    let mut out: Vec<Option<(String, Value)>> = Vec::new();
+    let mut live = 0usize;
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut poisoned: std::collections::HashSet<String> = std::collections::HashSet::new();
     for pass in 0..2 {
         for item in items.iter().take(8192) {
-            if out.len() >= MAX_PROPS {
+            if live >= MAX_PROPS {
                 break;
             }
             if let Value::DictEntry(k, val) = item {
@@ -388,7 +394,7 @@ pub fn prop_pairs(v: &Value) -> Vec<(String, Value)> {
                     if (pass == 0) != KNOWN.contains(&key) {
                         continue;
                     }
-                    if key.len() > 128 || poisoned.iter().any(|k| k == key) {
+                    if key.len() > 128 || poisoned.contains(key) {
                         continue;
                     }
                     let inner = if PIXMAP_KEYS.contains(&key) {
@@ -407,19 +413,25 @@ pub fn prop_pairs(v: &Value) -> Vec<(String, Value)> {
                             other => bounded_clone(other, 0),
                         }
                     };
-                    match out.iter().position(|(k, _)| k == key) {
-                        Some(i) if out[i].1 == inner => {}
-                        Some(i) => {
-                            out.remove(i);
-                            poisoned.push(key.to_string());
+                    match index.get(key) {
+                        Some(&i) if out[i].as_ref().is_some_and(|(_, v)| *v == inner) => {}
+                        Some(&i) => {
+                            out[i] = None;
+                            live -= 1;
+                            index.remove(key);
+                            poisoned.insert(key.to_string());
                         }
-                        None => out.push((key.to_string(), inner)),
+                        None => {
+                            index.insert(key.to_string(), out.len());
+                            out.push(Some((key.to_string(), inner)));
+                            live += 1;
+                        }
                     }
                 }
             }
         }
     }
-    out
+    out.into_iter().flatten().collect()
 }
 
 /// Parse a `Properties.GetAll` reply body for an SNI item.

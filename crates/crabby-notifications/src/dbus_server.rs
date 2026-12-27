@@ -1090,12 +1090,12 @@ impl NotificationServer {
                 // and are refused whole, like duplicate
                 // consumed hints. Keys are compared after the
                 // 128-char bound, so truncation twins count.
-                let mut seen_keys: Vec<&str> = Vec::new();
+                let mut seen_keys: std::collections::HashSet<&str> =
+                    std::collections::HashSet::new();
                 for pair in out.chunks_exact(2) {
-                    if pair[0].is_empty() || seen_keys.contains(&pair[0].as_str()) {
+                    if pair[0].is_empty() || !seen_keys.insert(pair[0].as_str()) {
                         return invalid_args("Notify action keys must be non-empty and unique");
                     }
-                    seen_keys.push(pair[0].as_str());
                 }
                 out
             }

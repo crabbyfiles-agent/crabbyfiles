@@ -436,20 +436,34 @@ impl AgentApi {
         // provenance proves it was once issued, not that it is
         // still permitted. Bodies here are proven-issued, so
         // center-bounded; each digest body lowercases once.
+        // Permission verdicts cached per distinct app id
+        // (the lookup rescans the permission table and
+        // re-folds the id per item), and digest needles
+        // folded/formatted once instead of per digest item
+        // per permission row. Verdicts are the same
+        // `permission()` answers, computed once each.
+        let mut verdicts: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+        let mut digest_needles: Option<Vec<String>> = None;
         let blocked = snapshot.iter().any(|item| {
-            if self
-                .center
-                .permission(&item.app_id)
-                .is_some_and(|perm| !perm.allowed || !perm.keep_history)
-            {
+            let app_blocked = *verdicts.entry(item.app_id.as_str()).or_insert_with(|| {
+                self.center
+                    .permission(&item.app_id)
+                    .is_some_and(|perm| !perm.allowed || !perm.keep_history)
+            });
+            if app_blocked {
                 return true;
             }
             if item.app_id == crate::model::DIGEST_APP_ID {
-                let body = item.body.to_lowercase();
-                return self.center.permissions.iter().any(|perm| {
-                    (!perm.allowed || !perm.keep_history)
-                        && body.contains(&format!("({})", perm.app_id.to_lowercase()))
+                let needles = digest_needles.get_or_insert_with(|| {
+                    self.center
+                        .permissions
+                        .iter()
+                        .filter(|perm| !perm.allowed || !perm.keep_history)
+                        .map(|perm| format!("({})", perm.app_id.to_lowercase()))
+                        .collect()
                 });
+                let body = item.body.to_lowercase();
+                return needles.iter().any(|needle| body.contains(needle.as_str()));
             }
             false
         });
@@ -463,12 +477,15 @@ impl AgentApi {
             );
             return Err("restore refused: app is blocked or history is off".into());
         }
+        // One effective instant for both expiry checks
+        // (was a wall-clock read per item).
+        let effective = Self::effective_now(now);
         if snapshot
             .iter()
-            .any(|item| item.transient || item.is_expired(Self::effective_now(now)))
+            .any(|item| item.transient || item.is_expired(effective))
         {
             self.issued_snapshots
-                .retain(|n| !n.transient && !n.is_expired(Self::effective_now(now)));
+                .retain(|n| !n.transient && !n.is_expired(effective));
             self.log(
                 now,
                 "restore_items",

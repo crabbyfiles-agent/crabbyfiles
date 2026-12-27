@@ -2732,16 +2732,23 @@ impl Center {
     /// Like [`Center::expire_due`] but returns the expired ids,
     /// so the D-Bus server can emit `NotificationClosed` per id.
     pub fn expire_due_ids(&mut self, now_unix: i64) -> Vec<u64> {
+        // Partition in one pass: remove(i) per expired item
+        // plus a digest rescan per id were both quadratic at
+        // the item cap. Survivor and closed order are the
+        // original item order, as before.
         let mut closed: Vec<Notification> = Vec::new();
-        let mut i = 0;
-        while i < self.items.len() {
-            if self.items[i].is_expired(now_unix) {
-                let n = self.items.remove(i);
-                self.digest.remove(n.id);
+        let mut kept: Vec<Notification> = Vec::with_capacity(self.items.len());
+        for n in std::mem::take(&mut self.items) {
+            if n.is_expired(now_unix) {
                 closed.push(n);
             } else {
-                i += 1;
+                kept.push(n);
             }
+        }
+        self.items = kept;
+        if !closed.is_empty() {
+            let closed_ids: std::collections::HashSet<u64> = closed.iter().map(|n| n.id).collect();
+            self.digest.remove_ids(&closed_ids);
         }
         let ids: Vec<u64> = closed.iter().map(|n| n.id).collect();
         self.record_closed_block(closed, now_unix, CloseReason::Expired);
@@ -2828,7 +2835,31 @@ impl Center {
         if q.is_empty() {
             return self.items.iter().collect();
         }
-        fn bounded_contains(field: &str, q: &str, max_chars: usize) -> bool {
+        // KMP failure table for the ASCII-folded query,
+        // built once per search: the window rescan was
+        // field x query on crafted near-match text
+        // ("aaaa...ab" against "aaab"), per field per item.
+        let q_folded: Vec<u8> = q.bytes().map(|b| b.to_ascii_lowercase()).collect();
+        let mut fail = vec![0usize; q_folded.len()];
+        {
+            let mut k = 0usize;
+            for i in 1..q_folded.len() {
+                while k > 0 && q_folded[i] != q_folded[k] {
+                    k = fail[k - 1];
+                }
+                if q_folded[i] == q_folded[k] {
+                    k += 1;
+                }
+                fail[i] = k;
+            }
+        }
+        fn bounded_contains(
+            field: &str,
+            q: &str,
+            q_folded: &[u8],
+            fail: &[usize],
+            max_chars: usize,
+        ) -> bool {
             // Byte end of the bounded char window.
             let end = field
                 .char_indices()
@@ -2840,10 +2871,23 @@ impl Center {
                 // Allocation-free: lowercasing every field of
                 // every item per search allocated ~4 strings
                 // per item at the cap.
-                let (f, q) = (field.as_bytes(), q.as_bytes());
-                !q.is_empty()
-                    && f.len() >= q.len()
-                    && f.windows(q.len()).any(|w| w.eq_ignore_ascii_case(q))
+                if q_folded.is_empty() || field.len() < q_folded.len() {
+                    return false;
+                }
+                let mut k = 0usize;
+                for b in field.bytes() {
+                    let b = b.to_ascii_lowercase();
+                    while k > 0 && b != q_folded[k] {
+                        k = fail[k - 1];
+                    }
+                    if b == q_folded[k] {
+                        k += 1;
+                        if k == q_folded.len() {
+                            return true;
+                        }
+                    }
+                }
+                false
             } else {
                 field.to_lowercase().contains(q)
             }
@@ -2851,10 +2895,10 @@ impl Center {
         self.items
             .iter()
             .filter(|n| {
-                bounded_contains(&n.app_id, &q, 128)
-                    || bounded_contains(&n.app_name, &q, 128)
-                    || bounded_contains(&n.title, &q, MAX_TITLE_CHARS + 64)
-                    || bounded_contains(&n.body, &q, MAX_BODY_CHARS + 64)
+                bounded_contains(&n.app_id, &q, &q_folded, &fail, 128)
+                    || bounded_contains(&n.app_name, &q, &q_folded, &fail, 128)
+                    || bounded_contains(&n.title, &q, &q_folded, &fail, MAX_TITLE_CHARS + 64)
+                    || bounded_contains(&n.body, &q, &q_folded, &fail, MAX_BODY_CHARS + 64)
             })
             .collect()
     }
@@ -4617,5 +4661,25 @@ mod depth_hardening_tests {
         // generated with a wrapped/huge generated_unix.
         assert!(c.take_due_digest(i64::MAX, true).is_none());
         assert_eq!(c.digest_status(i64::MAX).queued, 0);
+    }
+}
+
+#[cfg(test)]
+mod lane4_tests {
+    use super::*;
+
+    #[test]
+    fn lane4_search_near_match_and_case_unchanged() {
+        let mut c = Center::default();
+        let body = format!("{}b tail", "a".repeat(500));
+        let _ = c.post(
+            NewNotification::new("mail", "Mail", "Near match", &body),
+            1_800_000_000,
+        );
+        // KMP path: long near-match prefix, real hit at the end.
+        assert_eq!(c.search(&format!("{}b", "a".repeat(60))).len(), 1);
+        assert!(c.search(&format!("{}c", "a".repeat(60))).is_empty());
+        assert_eq!(c.search("NEAR MATCH").len(), 1);
+        assert!(c.search("near  match").is_empty());
     }
 }

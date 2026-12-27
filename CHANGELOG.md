@@ -6,6 +6,60 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1611 cycle 2026-12-27 lane 4: Launcher/QuickSettings/Notifications -- quadratic scans, repeated folds, unbounded-input guards
+
+- Launcher: search folds/splits each app once (word lists,
+  acronym, category labels, pinned set hoisted out of the
+  per-token loop; tiers skip when they cannot raise the
+  score; tiebreak folded once, not per comparison);
+  `recent`/`frequent`/`suggested`/`pinned_apps` resolve ids
+  through a first-match index instead of a linear `get` per
+  row; name sorts decorate with the folded key;
+  `categories_present` is a single pass. Discovery dedup
+  (desktop id, Start Menu id, parser key sets, desktop-list
+  tokens) uses sets -- the desktop scan previously rebuilt
+  the candidate id (slugify + format) for every entry
+  already discovered, per file. Prefs apply/serialize/
+  deserialize and agent sanitize maintain membership sets
+  instead of rescanning pins/usage/groups; group-name folds
+  are hoisted; `escape` is one pass; acronym/slugify count
+  incrementally; length guards scan at most cap+1 chars.
+- Launcher launch validation: wrapper scan is memoised by
+  (argv offset, depth) -- a crafted argv of nothing but
+  wrapper names re-scanned every suffix at every depth
+  (exponential in the depth cap); flag/operand/secret/env/
+  shell/interpreter probes compare ASCII case-insensitively
+  in place instead of lowercasing every argument (and
+  formatting `name=` per probe). Refusal decisions are
+  unchanged, including glued/case forms (`fish -C`, `awk -F`).
+- QuickSettings: tray menu and D-Bus property dedup are
+  indexed with tombstones (input is unbounded before the
+  cap; position scan + `remove(i)` per entry was
+  quadratic), poison/identical-duplicate rules and order
+  unchanged; tray sync restores pins in one pass and checks
+  the selected key in place instead of two display sorts
+  plus a formatted key per item; store duplicate-key check
+  is a set and lines stream instead of collecting every
+  slice; rfkill/pactl channel dedup is set-based, hard-line
+  check is one pass, pactl percent padding is verified
+  without formatting.
+- Notifications: digest cap enforcement computes an evict
+  set in linear passes (selection pinned against the old
+  remove-in-loop algorithm by a reference test), digest
+  merge/summarize are id/app indexed; batch expiry
+  partitions items and drops digest ids in one pass;
+  inbox search ASCII path is KMP (window rescan was
+  field x query on near-match text); agent restore caches
+  permission verdicts per app and folds digest needles
+  once; ClearAll/ClearHistory dialog counts use an id set
+  in one pass; assorted dedup sets (D-Bus action keys,
+  persisted actions) and single-fold permission indexing.
+- Semantics preserved throughout; new `lane4_tests` pin
+  search tiers/tiebreaks, wrapper/secret decisions, digest
+  cap selection against a reference implementation, tray
+  poison order/pin restore, and near-match search. No new
+  dependencies.
+
 ### Chief 1441 cycle 2026-12-27 lane 2: Search residuals -- bounded length guards, fold-free validators, indexed unit lookup
 
 - Length guards no longer scan hostile input whole

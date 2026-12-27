@@ -252,21 +252,13 @@ impl App {
     /// preserving user pins by service+path.
     fn sync_tray(&mut self) {
         if let Some(live) = &self.tray_live {
-            let pins: Vec<(String, String)> = self
-                .tray
-                .ordered()
-                .iter()
-                .filter(|i| i.pinned)
-                .map(|i| (i.service.clone(), i.path.clone()))
-                .collect();
+            let pins = self.tray.pinned_keys();
             self.tray = live.registry.clone();
-            for (service, path) in pins {
-                self.tray.set_pinned(&service, &path, true);
-            }
+            self.tray.restore_pins(&pins);
             if self
                 .selected_tray
                 .as_ref()
-                .is_some_and(|k| !self.tray.ordered().iter().any(|i| &i.key() == k))
+                .is_some_and(|k| !self.tray.contains_key(k))
             {
                 self.selected_tray = self.tray.ordered().first().map(|i| i.key());
             }
