@@ -515,15 +515,27 @@ impl Provider for IndexedFilesProvider {
         if query.is_empty() {
             // Most recently modified first, bounded: the empty
             // overlay is recents/suggestions, not a file dump.
-            let mut recent: Vec<_> = self.index.entries().iter().collect();
-            recent.sort_by(|a, b| {
-                b.modified_unix
-                    .cmp(&a.modified_unix)
-                    .then_with(|| a.path.cmp(&b.path))
-            });
+            // Select the top 50 instead of fully sorting up to
+            // the overlay index cap (60k entries) on every
+            // empty-query call (chief0941); the entry index
+            // tiebreak reproduces the old stable sort exactly.
+            let mut recent: Vec<_> = self.index.entries().iter().enumerate().collect();
+            let by_recency =
+                |a: &(usize, &crabby_core::IndexedEntry),
+                 b: &(usize, &crabby_core::IndexedEntry)| {
+                    b.1.modified_unix
+                        .cmp(&a.1.modified_unix)
+                        .then_with(|| a.1.path.cmp(&b.1.path))
+                        .then(a.0.cmp(&b.0))
+                };
+            if recent.len() > 50 {
+                recent.select_nth_unstable_by(50, by_recency);
+                recent.truncate(50);
+            }
+            recent.sort_by(by_recency);
             return recent
                 .into_iter()
-                .take(50)
+                .map(|(_, e)| e)
                 .enumerate()
                 .map(|(i, e)| {
                     self.entry_item(
@@ -560,23 +572,42 @@ impl Provider for IndexedFilesProvider {
         // rank below every real substring/operator hit.
         let parsed = crabby_core::parse_query(query);
         if !parsed.has_operators() && items.len() < 200 && query.split_whitespace().count() <= 8 {
-            let mut fuzzy: Vec<(i32, &crabby_core::IndexedEntry)> = self
+            // Tokens split once, scores summed without a
+            // per-entry Vec, and only the retained top-k
+            // selected instead of fully sorting every fuzzy
+            // match in a 60k-entry index (chief0941). The
+            // entry index tiebreak reproduces the old stable
+            // sort exactly.
+            let tokens: Vec<&str> = query.split_whitespace().take(8).collect();
+            let keep = 200 - items.len();
+            let mut fuzzy: Vec<(i32, usize, &crabby_core::IndexedEntry)> = self
                 .index
                 .entries()
                 .iter()
-                .filter(|e| !seen.contains(e.path.as_ref()))
-                .filter_map(|e| {
+                .enumerate()
+                .filter(|(_, e)| !seen.contains(e.path.as_ref()))
+                .filter_map(|(i, e)| {
                     let name = e.name();
-                    query
-                        .split_whitespace()
-                        .take(8)
-                        .map(|t| fuzzy_score(t, &name).map(|(s, _)| s))
-                        .collect::<Option<Vec<_>>>()
-                        .map(|scores| (scores.iter().sum::<i32>() / 2 - 100, e))
+                    let mut total: i32 = 0;
+                    for t in &tokens {
+                        total += fuzzy_score(t, &name)?.0;
+                    }
+                    Some((total / 2 - 100, i, e))
                 })
                 .collect();
-            fuzzy.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
-            for (score, e) in fuzzy.into_iter().take(200 - items.len()) {
+            let by_score =
+                |a: &(i32, usize, &crabby_core::IndexedEntry),
+                 b: &(i32, usize, &crabby_core::IndexedEntry)| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| a.2.path.cmp(&b.2.path))
+                        .then(a.1.cmp(&b.1))
+                };
+            if fuzzy.len() > keep {
+                fuzzy.select_nth_unstable_by(keep, by_score);
+                fuzzy.truncate(keep);
+            }
+            fuzzy.sort_by(by_score);
+            for (score, _, e) in fuzzy {
                 seen.insert(e.path.to_path_buf());
                 items.push(self.entry_item(
                     &e.path,
@@ -677,11 +708,9 @@ impl SavedSearchStore {
     /// Most recently run first, then name.
     pub fn list(&self) -> Vec<&SavedSearch> {
         let mut out: Vec<&SavedSearch> = self.searches.iter().collect();
-        out.sort_by(|a, b| {
-            b.last_run_unix
-                .cmp(&a.last_run_unix)
-                .then_with(|| saved_name_key(&a.name).cmp(&saved_name_key(&b.name)))
-        });
+        // Cached key: the folded name is computed once per
+        // entry, not once per comparison (chief0941).
+        out.sort_by_cached_key(|s| (std::cmp::Reverse(s.last_run_unix), saved_name_key(&s.name)));
         out
     }
     pub fn get(&self, name: &str) -> Option<&SavedSearch> {

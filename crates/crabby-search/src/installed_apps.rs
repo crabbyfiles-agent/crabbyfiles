@@ -995,10 +995,12 @@ pub fn scan_installed_apps_with_env(
             }
         }
     }
+    // Cached key (chief0941): fold each of up to
+    // MAX_INSTALLED_APPS names once, not per comparison.
     scanner
         .report
         .apps
-        .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        .sort_by_cached_key(|a| a.name.to_lowercase());
     scanner.report
 }
 

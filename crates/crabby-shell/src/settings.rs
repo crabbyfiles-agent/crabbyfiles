@@ -1937,7 +1937,8 @@ pub fn snapshot() -> Snapshot {
             }
         }
     }
-    autostart.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    // Cached key (chief0941): fold once per entry, not per comparison.
+    autostart.sort_by_cached_key(|a| a.name.to_lowercase());
     let autostart_system_count = sorted_dir_names(Path::new("/etc/xdg/autostart"))
         .iter()
         .filter(|f| f.ends_with(".desktop"))

@@ -675,6 +675,88 @@ fn within_days(ts: i64, days: u32, now: i64) -> bool {
         && ts >= now.saturating_sub(i64::from(days).saturating_mul(DAY_SECS))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RootKind {
+    Relative,
+    Posix,
+    Unc,
+    Drive,
+}
+
+fn classify_root(s: &str) -> RootKind {
+    let b = s.as_bytes();
+    if (s.starts_with("//") && !s.starts_with("///")) || s.starts_with("\\\\") {
+        RootKind::Unc
+    } else if b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && matches!(b[2], b'/' | b'\\')
+    {
+        RootKind::Drive
+    } else if s.starts_with(['/', '\\']) {
+        RootKind::Posix
+    } else {
+        RootKind::Relative
+    }
+}
+
+fn normalize_parts(s: &str, root: RootKind) -> Vec<String> {
+    // `..` may not pop past the floor: UNC server/share
+    // are identity, and a relative path's leading `..`
+    // is preserved so `../etc` never collapses to `etc`
+    // and escapes its prefix. POSIX/drive roots floor
+    // at the root itself, as the OS resolves them.
+    let floor = if root == RootKind::Unc { 2 } else { 0 };
+    let mut parts: Vec<String> = Vec::new();
+    for part in s.replace('\\', "/").split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.len() > floor && parts.last().is_some_and(|p| p != "..") {
+                    parts.pop();
+                } else if root == RootKind::Relative {
+                    parts.push("..".to_string());
+                }
+            }
+            _ => parts.push(part.to_ascii_lowercase()),
+        }
+    }
+    parts
+}
+
+/// A `PathUnder` prefix classified and normalized once at
+/// prepare time (chief0941): evaluation used to redo this
+/// allocation-heavy normalization for every entry.
+struct PreparedPrefix {
+    root: RootKind,
+    parts: Vec<String>,
+}
+
+impl PreparedPrefix {
+    fn new(prefix: &str) -> Self {
+        let root = classify_root(prefix);
+        Self {
+            root,
+            parts: normalize_parts(prefix, root),
+        }
+    }
+
+    fn contains(&self, path: &str) -> bool {
+        if classify_root(path) != self.root {
+            return false;
+        }
+        // An empty prefix under an absolute/UNC root is that
+        // root itself: everything under the same root kind is
+        // under it. A relative prefix with no components
+        // ("." / "") matches nothing.
+        if self.parts.is_empty() {
+            return self.root != RootKind::Relative;
+        }
+        let path_parts = normalize_parts(path, self.root);
+        path_parts.len() >= self.parts.len() && path_parts[..self.parts.len()] == self.parts[..]
+    }
+}
+
 fn path_under(path: &str, prefix: &str) -> bool {
     // Lexically resolve `.`/`..` components before comparing:
     // `/home/u/../etc` is not under `/home/u`, however it is
@@ -685,66 +767,9 @@ fn path_under(path: &str, prefix: &str) -> bool {
     // UNC (`//server/share`) and drive (`C:/...`) paths with
     // identical components are different places, and judging
     // them "under" each other leaks scope across roots.
-    #[derive(PartialEq, Eq)]
-    enum Root {
-        Relative,
-        Posix,
-        Unc,
-        Drive,
-    }
-    fn classify(s: &str) -> Root {
-        let b = s.as_bytes();
-        if (s.starts_with("//") && !s.starts_with("///")) || s.starts_with("\\\\") {
-            Root::Unc
-        } else if b.len() >= 3
-            && b[0].is_ascii_alphabetic()
-            && b[1] == b':'
-            && matches!(b[2], b'/' | b'\\')
-        {
-            Root::Drive
-        } else if s.starts_with(['/', '\\']) {
-            Root::Posix
-        } else {
-            Root::Relative
-        }
-    }
-    fn normalize(s: &str, root: &Root) -> Vec<String> {
-        // `..` may not pop past the floor: UNC server/share
-        // are identity, and a relative path's leading `..`
-        // is preserved so `../etc` never collapses to `etc`
-        // and escapes its prefix. POSIX/drive roots floor
-        // at the root itself, as the OS resolves them.
-        let floor = if *root == Root::Unc { 2 } else { 0 };
-        let mut parts: Vec<String> = Vec::new();
-        for part in s.replace('\\', "/").split('/') {
-            match part {
-                "" | "." => {}
-                ".." => {
-                    if parts.len() > floor && parts.last().is_some_and(|p| p != "..") {
-                        parts.pop();
-                    } else if *root == Root::Relative {
-                        parts.push("..".to_string());
-                    }
-                }
-                _ => parts.push(part.to_ascii_lowercase()),
-            }
-        }
-        parts
-    }
-    if classify(path) != classify(prefix) {
-        return false;
-    }
-    let root = classify(path);
-    let (path_parts, prefix_parts) = (normalize(path, &root), normalize(prefix, &root));
-    // An empty prefix under an absolute/UNC root is that
-    // root itself: everything under the same root kind is
-    // under it. A relative prefix with no components
-    // ("." / "") matches nothing.
-    if prefix_parts.is_empty() {
-        return classify(prefix) != Root::Relative;
-    }
-    path_parts.len() >= prefix_parts.len() && path_parts[..prefix_parts.len()] == prefix_parts[..]
+    PreparedPrefix::new(prefix).contains(path)
 }
+
 /// Criterion with its needle normalized once. Evaluation used
 /// to re-lowercase the needle (and the entry fields) for every
 /// entry x criterion pair: up to 16k entries x 32 criteria of
@@ -760,7 +785,7 @@ enum Prepared {
     ModifiedBefore(i64),
     CreatedWithinDays(u32),
     PathContains(String),
-    PathUnder(String),
+    PathUnder(PreparedPrefix),
     Tag(String),
     Hidden(bool),
     ContentContains(String),
@@ -783,20 +808,74 @@ fn prepare(c: &Criterion) -> Prepared {
         Criterion::ModifiedBefore(t) => Prepared::ModifiedBefore(*t),
         Criterion::CreatedWithinDays(d) => Prepared::CreatedWithinDays(*d),
         Criterion::PathContains(v) => Prepared::PathContains(lower(v)),
-        Criterion::PathUnder(v) => Prepared::PathUnder(v.trim().to_string()),
+        Criterion::PathUnder(v) => Prepared::PathUnder(PreparedPrefix::new(v.trim())),
         Criterion::Tag(v) => Prepared::Tag(v.trim().to_string()),
         Criterion::Hidden(b) => Prepared::Hidden(*b),
         Criterion::ContentContains(v) => Prepared::ContentContains(lower(v)),
     }
 }
 
-fn prepared_matches(c: &Prepared, e: &FileEntry, now: i64) -> bool {
+/// Entry fields folded once per entry, lazily (chief0941):
+/// with up to MAX_CRITERIA criteria, re-lowercasing the
+/// name/path/content excerpt (and re-deriving the extension
+/// and sensitivity verdict) for every criterion multiplied
+/// allocations by the criterion count for identical results.
+struct FoldedEntry<'a> {
+    entry: &'a FileEntry,
+    name: Option<String>,
+    path: Option<String>,
+    content: Option<Option<String>>,
+    extension: Option<String>,
+    sensitive: Option<bool>,
+}
+
+impl<'a> FoldedEntry<'a> {
+    fn new(entry: &'a FileEntry) -> Self {
+        Self {
+            entry,
+            name: None,
+            path: None,
+            content: None,
+            extension: None,
+            sensitive: None,
+        }
+    }
+    fn name(&mut self) -> &str {
+        self.name
+            .get_or_insert_with(|| self.entry.name.to_ascii_lowercase())
+    }
+    fn path(&mut self) -> &str {
+        self.path
+            .get_or_insert_with(|| self.entry.path.to_ascii_lowercase())
+    }
+    fn content(&mut self) -> Option<&str> {
+        self.content
+            .get_or_insert_with(|| {
+                self.entry
+                    .content_excerpt
+                    .as_ref()
+                    .map(|x| x.to_ascii_lowercase())
+            })
+            .as_deref()
+    }
+    fn extension(&mut self) -> &str {
+        self.extension.get_or_insert_with(|| self.entry.extension())
+    }
+    fn sensitive(&mut self) -> bool {
+        *self
+            .sensitive
+            .get_or_insert_with(|| crabby_agent_types::is_sensitive_file_name(&self.entry.path))
+    }
+}
+
+fn prepared_matches(c: &Prepared, folded: &mut FoldedEntry<'_>, now: i64) -> bool {
+    let e = folded.entry;
     match c {
-        Prepared::NameContains(v) => e.name.to_ascii_lowercase().contains(v.as_str()),
-        Prepared::NameStartsWith(v) => e.name.to_ascii_lowercase().starts_with(v.as_str()),
+        Prepared::NameContains(v) => folded.name().contains(v.as_str()),
+        Prepared::NameStartsWith(v) => folded.name().starts_with(v.as_str()),
         Prepared::ExtensionIn(exts) => {
-            let ext = e.extension();
-            !ext.is_empty() && exts.iter().any(|x| x == &ext)
+            let ext = folded.extension();
+            !ext.is_empty() && exts.iter().any(|x| x == ext)
         }
         Prepared::KindIn(kinds) => kinds.contains(&e.kind),
         Prepared::SizeAtLeast(n) => e.size_bytes >= *n,
@@ -804,8 +883,8 @@ fn prepared_matches(c: &Prepared, e: &FileEntry, now: i64) -> bool {
         Prepared::ModifiedWithinDays(d) => within_days(e.modified_unix, *d, now),
         Prepared::ModifiedBefore(t) => e.modified_unix < *t,
         Prepared::CreatedWithinDays(d) => e.created_unix.is_some_and(|ts| within_days(ts, *d, now)),
-        Prepared::PathContains(v) => e.path.to_ascii_lowercase().contains(v.as_str()),
-        Prepared::PathUnder(v) => path_under(&e.path, v),
+        Prepared::PathContains(v) => folded.path().contains(v.as_str()),
+        Prepared::PathUnder(prefix) => prefix.contains(&e.path),
         Prepared::Tag(v) => e.tags.iter().any(|t| t.trim().eq_ignore_ascii_case(v)),
         Prepared::Hidden(want) => e.hidden == *want,
         // Content matching is a snippet oracle: a match
@@ -815,10 +894,7 @@ fn prepared_matches(c: &Prepared, e: &FileEntry, now: i64) -> bool {
         // excerpt must never satisfy a content criterion,
         // however the caller obtained it.
         Prepared::ContentContains(v) => {
-            !crabby_agent_types::is_sensitive_file_name(&e.path)
-                && e.content_excerpt
-                    .as_ref()
-                    .is_some_and(|x| x.to_ascii_lowercase().contains(v.as_str()))
+            !folded.sensitive() && folded.content().is_some_and(|x| x.contains(v.as_str()))
         }
     }
 }
@@ -858,8 +934,9 @@ pub fn evaluate_smart_folder(
             continue;
         }
         let mut mask: u64 = 0;
+        let mut folded = FoldedEntry::new(e);
         for (i, c) in prepared.iter().enumerate() {
-            if prepared_matches(c, e, now) {
+            if prepared_matches(c, &mut folded, now) {
                 mask |= 1u64 << i;
             }
         }
@@ -884,21 +961,26 @@ pub fn evaluate_smart_folder(
     counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     result.counts_by_kind = counts;
 
-    matched.sort_by(|(a, _), (b, _)| {
-        let primary = match folder.sort {
-            SmartSort::ModifiedDesc => b.modified_unix.cmp(&a.modified_unix),
-            SmartSort::CreatedDesc => b
-                .created_unix
-                .unwrap_or(i64::MIN)
-                .cmp(&a.created_unix.unwrap_or(i64::MIN)),
-            SmartSort::SizeDesc => b.size_bytes.cmp(&a.size_bytes),
-            SmartSort::NameAsc => a
-                .name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase()),
-        };
-        primary.then_with(|| a.path.cmp(&b.path))
-    });
+    // NameAsc folds each name once (cached key), not once
+    // per comparison (chief0941); the other orders compare
+    // plain scalars. All keep the path tiebreak, and both
+    // sorts are stable, so ordering is unchanged.
+    if folder.sort == SmartSort::NameAsc {
+        matched.sort_by_cached_key(|(e, _)| (e.name.to_ascii_lowercase(), e.path.clone()));
+    } else {
+        matched.sort_by(|(a, _), (b, _)| {
+            let primary = match folder.sort {
+                SmartSort::ModifiedDesc => b.modified_unix.cmp(&a.modified_unix),
+                SmartSort::CreatedDesc => b
+                    .created_unix
+                    .unwrap_or(i64::MIN)
+                    .cmp(&a.created_unix.unwrap_or(i64::MIN)),
+                SmartSort::SizeDesc => b.size_bytes.cmp(&a.size_bytes),
+                SmartSort::NameAsc => std::cmp::Ordering::Equal,
+            };
+            primary.then_with(|| a.path.cmp(&b.path))
+        });
+    }
     result.matches = matched
         .into_iter()
         .take(folder.limit)
@@ -1300,6 +1382,40 @@ mod tests {
         folder.sort = SmartSort::ModifiedDesc;
         let r = evaluate_smart_folder(&folder, &entries, NOW);
         assert_eq!(r.matches[0].name, "c.txt");
+    }
+
+    #[test]
+    fn chief0941_max_size_evaluation_folds_fields_once() {
+        // Regression (chief0941): evaluation re-lowercased the
+        // entry name/path/content for every criterion and
+        // re-normalized the PathUnder prefix for every entry:
+        // MAX_ENTRIES x MAX_CRITERIA allocations per open.
+        // Semantics must stay identical at the caps.
+        let mut criteria: Vec<Criterion> = (0..8)
+            .map(|i| Criterion::NameContains(format!("report{i}")))
+            .collect();
+        criteria.extend((0..8).map(|i| Criterion::PathContains(format!("docs{i}"))));
+        criteria.extend((0..8).map(|i| Criterion::ContentContains(format!("needle{i}"))));
+        criteria.extend((0..8).map(|_| Criterion::PathUnder("/home/u".into())));
+        // PathUnder duplicates would fail validation; vary them.
+        for (i, c) in criteria.iter_mut().skip(24).enumerate() {
+            *c = Criterion::PathUnder(format!("/home{}", "/u".repeat(i + 1)));
+        }
+        assert_eq!(criteria.len(), MAX_CRITERIA);
+        let mut folder = SmartFolder::new("Fold once", criteria);
+        folder.match_mode = MatchMode::Any;
+        folder.sort = SmartSort::NameAsc;
+        let entries: Vec<FileEntry> = (0..MAX_ENTRIES)
+            .map(|i| {
+                let mut e = entry(&format!("/home/u/docs0/Report0-{i:05}.txt"), 10, 0);
+                e.content_excerpt = Some("Needle0 in a haystack".into());
+                e
+            })
+            .collect();
+        let r = evaluate_smart_folder(&folder, &entries, NOW);
+        assert!(r.valid, "{:?}", r.errors);
+        assert_eq!(r.matched_total, MAX_ENTRIES);
+        assert_eq!(r.matches[0].name, "Report0-00000.txt");
     }
 
     #[test]
