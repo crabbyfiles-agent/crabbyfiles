@@ -4878,7 +4878,10 @@ fn parse_import(
     state: &mut CssParseState,
 ) -> Option<CssImport> {
     let rest = trim_css(after_name);
-    let (href, mut rest) = if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("url(") {
+    let (href, mut rest) = if rest
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("url("))
+    {
         let inner = &rest[4..];
         let close = find_paren_close(&format!("({inner}"))?;
         // `close` indexes the synthetic '('; the real close
@@ -4903,8 +4906,9 @@ fn parse_import(
     let mut supports: Option<String> = None;
     loop {
         rest = trim_css(rest);
-        if rest.len() >= 5
-            && rest[..5].eq_ignore_ascii_case("layer")
+        if rest
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("layer"))
             && (rest.len() == 5 || rest[5..].starts_with(['(', ' ', '\t', '\n', COMMENT_SENTINEL]))
             && layer.is_none()
         {
@@ -4921,8 +4925,9 @@ fn parse_import(
                 layer = Some(path);
                 rest = after;
             }
-        } else if rest.len() >= 9
-            && rest[..9].eq_ignore_ascii_case("supports(")
+        } else if rest
+            .get(..9)
+            .is_some_and(|p| p.eq_ignore_ascii_case("supports("))
             && supports.is_none()
         {
             let after = &rest[8..];
@@ -8042,7 +8047,9 @@ fn substitute_vars(
         }
         let is_var = (b == b'v' || b == b'V')
             && value[i..].len() >= 4
-            && value[i + 1..i + 3].eq_ignore_ascii_case("ar")
+            && value
+                .get(i + 1..i + 3)
+                .is_some_and(|p| p.eq_ignore_ascii_case("ar"))
             && bytes[i + 3] == b'('
             && !out
                 .chars()
@@ -25351,6 +25358,30 @@ mod tests {
         assert_eq!(doc.root.count_tag("script"), 0);
         assert!(doc.plain_text().contains("tail"));
         assert!(!doc.plain_text().contains("leaked"));
+    }
+
+    #[test]
+    fn hostile_multibyte_css_import_and_var_do_not_panic() {
+        // Fixed-width byte slices (`rest[..4]` for `url(`,
+        // `rest[..5]`/`rest[..9]` for `layer`/`supports(`,
+        // `value[i + 1..i + 3]` for `var(`) panicked when the
+        // cut landed inside a multibyte char: `€` is 3 bytes,
+        // so each of these hostile inputs split one.
+        assert!(parse_css("@import €€;").imports.is_empty());
+        let sheet = parse_css("@import \"x.css\" €€;");
+        assert_eq!(sheet.imports.len(), 1);
+        assert_eq!(sheet.imports[0].href, "x.css");
+        assert_eq!(
+            substitute_vars("v€x", &mut |_| None, 0).as_deref(),
+            Some("v€x")
+        );
+        // The ASCII forms the slices were probing for still parse.
+        let sheet = parse_css("@import url(x.css) layer(base) supports(display: flex) screen;");
+        assert_eq!(sheet.imports.len(), 1);
+        assert_eq!(sheet.imports[0].href, "x.css");
+        assert_eq!(sheet.imports[0].layer, Some(vec!["base".to_string()]));
+        assert!(sheet.imports[0].supports.is_some());
+        assert_eq!(sheet.imports[0].media.as_deref(), Some("screen"));
     }
 
     #[test]
