@@ -855,6 +855,12 @@ pub fn fold_char(c: char) -> char {
         'ω' | 'Ω' => 'w',
         '\u{201c}' | '\u{201d}' | '\u{201e}' => '"',
         '\u{2018}' | '\u{2019}' | '\u{201a}' => '\'',
+        // Modifier letters that look like apostrophes are
+        // alphanumeric, so without folding they break the
+        // separator walk instead of joining it.
+        '\u{02b9}' | '\u{02bb}' | '\u{02bc}' | '\u{02bd}' => '\'',
+        '\u{02c6}' => '^',
+        '\u{02dc}' => '~',
         _ => c,
     };
     c.to_lowercase().next().unwrap_or(c)
@@ -2221,6 +2227,34 @@ fn skip_blank(norm: &[Norm], mut pos: usize) -> usize {
     pos
 }
 
+/// End (past `>`) of a simple HTML/XML tag at `pos`
+/// (`<code>`, `</b>`, `<br/>`), bounded so a stray `<`
+/// in prose is never walked far. Attribute values are
+/// not parsed: a `>` inside a quoted attribute ends the
+/// tag early, which only leaves more text to judge.
+fn html_tag_end(norm: &[Norm], pos: usize) -> Option<usize> {
+    if norm.get(pos).map(|n| n.ch) != Some('<') {
+        return None;
+    }
+    let mut j = pos + 1;
+    if norm.get(j).map(|n| n.ch) == Some('/') {
+        j += 1;
+    }
+    // Tag name must start with a letter (`<3`, `< 5` are
+    // prose, not markup).
+    if !norm.get(j).map(|n| n.ch.is_alphabetic()).unwrap_or(false) {
+        return None;
+    }
+    while j < norm.len() && j - pos <= 64 {
+        match norm[j].ch {
+            '>' => return Some(j + 1),
+            '\n' | '<' => return None,
+            _ => j += 1,
+        }
+    }
+    None
+}
+
 /// Parse the value after a key phrase ending at
 /// `phrase_end`. Returns the span to replace.
 fn parse_key_value(
@@ -2230,8 +2264,48 @@ fn parse_key_value(
     quoted_key: bool,
 ) -> Option<(usize, usize, usize)> {
     let mut pos = skip_spaces(norm, phrase_end);
+    let mut wrapper_sep = false;
+    // Closing markup of a tagged key (`<b>password</b>: …`):
+    // skip the tag only when an explicit separator or a
+    // credential-shaped value follows it, so prose like
+    // `password <b>field</b> required` is untouched here.
+    if let Some(tag_end) = html_tag_end(norm, pos) {
+        let after = skip_spaces(norm, tag_end);
+        // Tagged prose (`password <b>field</b> required`):
+        // the `<` buried-separator path would otherwise
+        // eat the tag opener as a separator.
+        if peek_word(norm, after)
+            .map(|(_, _, w)| is_stopword(&w))
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        if matches!(
+            norm.get(after).map(|n| n.ch),
+            Some('=') | Some(':') | Some('|')
+        ) || (after < norm.len()
+            && norm[after].ch.is_alphanumeric()
+            && credential_shaped_token(norm, after))
+        {
+            if norm.get(after).map(|n| n.ch.is_alphanumeric()) == Some(true) {
+                // Implicit tagged value (`password
+                // <code>SECRET</code>`): the tag is the
+                // separator, not a value opener.
+                wrapper_sep = true;
+            }
+            pos = after;
+        }
+    }
     // Closing quote of a quoted/JSON key, or a stray quote
     // directly before an explicit separator (`password": …`).
+    // A spaced quote separator (`password " SECRET`,
+    // backtick/curly-quote spellings fold to the same chars)
+    // is also a separator when a secret-ish, non-stopword
+    // value follows: without this the implicit-pair path
+    // judged the quote as a value opener whose content
+    // starts with a space and leaked the secret. Prose
+    // (`password "field" required`, `password "rotation"
+    // policy`) keeps the stopword gate.
     if pos < norm.len() && matches!(norm[pos].ch, '"' | '\'' | '`') {
         let after = skip_spaces(norm, pos + 1);
         if quoted_key
@@ -2241,6 +2315,16 @@ fn parse_key_value(
             )
         {
             pos = after;
+        } else if after > pos + 1
+            && after < norm.len()
+            && norm[after].ch.is_alphanumeric()
+            && peek_word(norm, after)
+                .map(|(_, _, w)| !is_stopword(&w) && !is_stopword_digit_word(&w))
+                .unwrap_or(false)
+            && (credential_shaped_token(norm, after) || secret_ish_value(norm, after, class.kind))
+        {
+            pos = after;
+            wrapper_sep = true;
         }
     }
     // Explicit separator: `=`/`:`/`=>`/`->`, plus any
@@ -2253,7 +2337,9 @@ fn parse_key_value(
     // survive.
     let identity_sep_ok =
         !class.identity || matches!(norm.get(pos).map(|n| n.ch), Some('=') | Some(':'));
-    let explicit = if identity_sep_ok
+    let explicit = if wrapper_sep {
+        true
+    } else if identity_sep_ok
         && (starts_with_norm(norm, pos, "=>") || starts_with_norm(norm, pos, "->"))
     {
         pos += 2;
@@ -2321,6 +2407,46 @@ fn parse_key_value(
             let next = skip_blank(norm, pos);
             if next < norm.len() && matches!(norm[next].ch, '=' | ':' | ';' | '|') {
                 pos = next + 1;
+            } else if next < norm.len() && norm[next].ch == '>' && {
+                // `>` is only the YAML folded-block
+                // marker (`password: >\n  SECRET`) when a
+                // newline or a credential-shaped value
+                // follows; `password: > required` and
+                // `password: > 5 attempts` are prose.
+                let after = skip_blank(norm, next + 1);
+                norm[next + 1..after].iter().any(|n| n.ch == '\n')
+                    || (after < norm.len()
+                        && norm[after].ch.is_alphanumeric()
+                        && credential_shaped_token(norm, after))
+            } {
+                pos = next + 1;
+            } else if let Some(tag_end) = html_tag_end(norm, next) {
+                // Markup wrapper around the value
+                // (`password: <code>SECRET</code>`); tagged
+                // prose after an explicit separator
+                // (`password: <code>field</code> required`)
+                // keeps the stopword gate.
+                let after = skip_spaces(norm, tag_end);
+                if peek_word(norm, after)
+                    .map(|(_, _, w)| is_stopword(&w))
+                    .unwrap_or(false)
+                {
+                    return None;
+                }
+                pos = tag_end;
+            } else if next + 2 < norm.len()
+                && matches!(norm[next].ch, '`' | '~')
+                && norm[next + 1].ch == norm[next].ch
+                && norm[next + 2].ch == norm[next].ch
+            {
+                // Markdown fence after the separator
+                // (`password:\n```\nSECRET\n```): skip the
+                // fence line; the value starts on the next.
+                let mut j = next;
+                while j < norm.len() && norm[j].ch != '\n' {
+                    j += 1;
+                }
+                pos = j;
             } else {
                 pos = next;
                 break;
@@ -4463,6 +4589,48 @@ mod tests {
         let benign = format!("{}sk-abc", "a".repeat(600));
         assert!(redact(&benign).contains("sk-abc"));
         assert!(!contains_secret(&benign));
+    }
+
+    #[test]
+    fn spaced_quote_fence_markup_wrappers() {
+        // Spaced quote separator between key and value
+        // (backtick/curly/fullwidth/modifier spellings fold
+        // to the same quote chars), markdown fence and
+        // YAML folded block after the separator, and HTML
+        // markup wrapping key or value all leaked.
+        let cases: Vec<String> = vec![
+            format!("password ` {SECRET}"),
+            format!("password \u{201c} {SECRET}"),
+            format!("password \u{2018} {SECRET}"),
+            format!("password \u{ff02} {SECRET}"),
+            format!("password \u{02bc} {SECRET}"),
+            format!("token \u{201d} {SECRET}"),
+            format!("password:\n```\n{SECRET}\n```"),
+            format!("password:\n~~~\n{SECRET}\n~~~"),
+            format!("password: >\n  {SECRET}"),
+            format!("password: <code>{SECRET}</code>"),
+            format!("<b>password</b>: {SECRET}"),
+            format!("password</span> = {SECRET}"),
+            format!("password <code>{SECRET}</code>"),
+        ];
+        for case in &cases {
+            let out = redact(case);
+            assert!(!out.contains(SECRET), "leaked: {case:?} -> {out:?}");
+            assert!(contains_secret(case), "contains_secret missed: {case:?}");
+        }
+        // Benign neighbours keep the stopword/prose gates.
+        for benign in [
+            "the `password` field is required",
+            "use `password` as the label",
+            "password \u{201c}field\u{201d} is required",
+            "password \u{2018}rotation\u{2019} policy",
+            "password <b>field</b> required",
+            "password: > required",
+            "password: > 5 attempts",
+        ] {
+            assert_eq!(redact(benign), benign, "benign changed: {benign:?}");
+            assert!(!contains_secret(benign), "benign flagged: {benign:?}");
+        }
     }
 
     #[test]
