@@ -551,37 +551,46 @@ fn xml_elem_text(xml: &str, elem: &XmlElem, has_children: bool) -> Option<String
     }
     let inner = &xml[elem.inner.0..elem.inner.1];
     let mut out = String::with_capacity(inner.len());
-    let mut rest = inner;
-    // Sequential scan: whichever of comment/CDATA opens first
-    // owns its content. Searching for CDATA first let a
-    // "<![CDATA[" spelled inside a comment mint message text
-    // (and leak the comment tail) instead of being comment data.
-    loop {
-        let comment_at = rest.find("<!--");
-        let cdata_at = rest.find("<![CDATA[");
-        if let Some(d) = cdata_at.filter(|&d| comment_at.is_none_or(|c| d < c)) {
-            out.push_str(&xml_unescape(&rest[..d]));
-            let after = &rest[d + 9..];
-            let end = after.find("]]>")?;
+    // Single linear scan: searching for both `<!--` and
+    // `<![CDATA[` from the current position on every segment
+    // rescanned the tail each time, so comment-dense text
+    // (no CDATA anywhere) was quadratic. Whichever opener
+    // comes first still owns its content: a `<![CDATA[`
+    // spelled inside a comment is comment data, and a
+    // `<!--` inside CDATA is literal text.
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    let mut text_start = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if inner[i..].starts_with("<!--") {
+            out.push_str(&xml_unescape(&inner[text_start..i]));
+            let after = i + 4;
+            let end = inner[after..].find("-->")? + after;
+            i = end + 3;
+            text_start = i;
+        } else if inner[i..].starts_with("<![CDATA[") {
+            out.push_str(&xml_unescape(&inner[text_start..i]));
+            let after = i + 9;
+            let end = inner[after..].find("]]>")? + after;
             // CDATA is literal text: entities are NOT decoded
             // (that falsified the message); only bad chars are
             // sanitized.
             out.extend(
-                after[..end]
+                inner[after..end]
                     .chars()
                     .map(|c| if xml_bad_char(c) { '\u{fffd}' } else { c }),
             );
-            rest = &after[end + 3..];
-        } else if let Some(c) = comment_at {
-            out.push_str(&xml_unescape(&rest[..c]));
-            let after = &rest[c + 4..];
-            let end = after.find("-->")?;
-            rest = &after[end + 3..];
+            i = end + 3;
+            text_start = i;
         } else {
-            out.push_str(&xml_unescape(rest));
-            break;
+            i += 1;
         }
     }
+    out.push_str(&xml_unescape(&inner[text_start..]));
     Some(out)
 }
 
@@ -1941,5 +1950,42 @@ mod depth2_tests {
         assert_eq!(parse_iso8601_epoch("2026-12-15T21:33:33-0000"), None);
         assert!(parse_iso8601_epoch("2026-12-15T21:33:33+00:00").is_some());
         assert_eq!(parse_iso8601_epoch("2026-12-15T21:33:33"), None);
+    }
+}
+
+#[cfg(test)]
+mod mustfix_tests {
+    use super::*;
+
+    fn text(inner: &str) -> Option<String> {
+        let xml = format!("<Data>{inner}</Data>");
+        let elem = XmlElem {
+            name: "Data".into(),
+            attrs: Vec::new(),
+            parent: None,
+            inner: (6, 6 + inner.len()),
+            self_closing: false,
+        };
+        xml_elem_text(&xml, &elem, false)
+    }
+
+    #[test]
+    fn xml_elem_text_comment_cdata_ownership_linear_scan() {
+        // CDATA spelled inside a comment is comment data.
+        assert_eq!(text("a<!-- <![CDATA[secret]]> -->b").as_deref(), Some("ab"));
+        // Comment spelled inside CDATA is literal text.
+        assert_eq!(
+            text("a<![CDATA[<!--x-->]]>b").as_deref(),
+            Some("a<!--x-->b")
+        );
+        // Comment-dense text with no CDATA anywhere (the old
+        // two-search loop rescanned the tail per comment).
+        let dense = "<!--x-->y".repeat(20_000);
+        assert_eq!(text(&dense).as_deref(), Some("y".repeat(20_000).as_str()));
+        // Unterminated comment/CDATA still refuse.
+        assert_eq!(text("a<!-- never closed"), None);
+        assert_eq!(text("a<![CDATA[never closed"), None);
+        // Stray '<' is literal text, entities still decode.
+        assert_eq!(text("a &lt; b < c").as_deref(), Some("a < b < c"));
     }
 }

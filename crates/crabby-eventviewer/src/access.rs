@@ -83,7 +83,10 @@ impl Node {
 /// defused so untrusted content cannot spoof node state that
 /// [`Node::describe`] appends itself.
 fn clean_field(s: &str, cap: usize) -> String {
-    let flat: String = crate::sanitize_log_text(s, cap)
+    // Redact before cap: a11y labels are a display sink, and
+    // capping first leaked the prefix of a quoted credential
+    // straddling the cap (provider/message/query alike).
+    let flat: String = crate::correlation::redact_capped(s, cap)
         .chars()
         .map(|c| {
             if matches!(c, '\n' | '\r' | '\t') {
@@ -423,5 +426,25 @@ mod depth2_tests {
         let dbg = format!("{n:?}");
         assert!(!dbg.contains("SECRETVALUE"), "{dbg}");
         assert!(dbg.contains("label_chars"), "{dbg}");
+    }
+}
+
+#[cfg(test)]
+mod mustfix_tests {
+    use super::*;
+    use crate::sample_events;
+
+    #[test]
+    fn event_label_redacts_quoted_secret_straddling_cap() {
+        let mut e = sample_events().remove(0);
+        e.provider = "svc password=hunter2secret".into();
+        e.message = format!(
+            "{} password=\"SECRETSTRADDLE{}\"",
+            "m ".repeat(240),
+            "x".repeat(400)
+        );
+        let label = event_label(&e);
+        assert!(!label.contains("hunter2secret"), "{label}");
+        assert!(!label.contains("SECRETSTRADDLE"), "{label}");
     }
 }

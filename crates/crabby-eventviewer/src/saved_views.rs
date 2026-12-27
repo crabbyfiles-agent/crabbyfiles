@@ -179,7 +179,10 @@ impl SavedView {
     /// the summary is always exactly one clean line.
     pub fn summary(&self) -> String {
         fn clean(s: &str, cap: usize) -> String {
-            crate::sanitize_log_text(s, cap)
+            // Redact before cap: name/query/provider are
+            // display/agent sinks and the query is often the
+            // secret being searched for.
+            crate::correlation::redact_capped(s, cap)
                 .chars()
                 .map(|c| {
                     if matches!(c, '\n' | '\r' | '\t') {
