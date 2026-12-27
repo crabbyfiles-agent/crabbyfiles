@@ -11578,6 +11578,11 @@ struct Ctx<'a> {
     viewport_h: f32,
     /// Fragment anchors (unzoomed y), first occurrence wins.
     anchors: Vec<(String, f32)>,
+    /// Names already in `anchors`, so recording each element's
+    /// anchor is O(1) instead of a scan of every anchor so
+    /// far (a page with N id-bearing elements laid out in
+    /// O(N^2) string compares). Mirrors `element_offsets_seen`.
+    anchors_seen: std::collections::HashSet<String>,
     /// Element border-box tops by DOM path (unzoomed y).
     element_offsets: Vec<(Vec<usize>, f32)>,
     element_offsets_seen: std::collections::HashSet<Vec<usize>>,
@@ -11972,6 +11977,7 @@ fn layout_document_inner(
         viewport_w: width,
         viewport_h: height_vp,
         anchors: Vec::new(),
+        anchors_seen: std::collections::HashSet::new(),
         element_offsets: Vec::new(),
         element_offsets_seen: std::collections::HashSet::new(),
         element_rects: Vec::new(),
@@ -12285,7 +12291,11 @@ impl Ctx<'_> {
             }
         });
         if let Some(name) = name {
-            if !self.anchors.iter().any(|(existing, _)| existing == name) {
+            // Borrowed probe first: duplicates allocate nothing,
+            // and a new anchor pays one extra owned copy for the
+            // seen-set in exchange for O(1) recording.
+            if !self.anchors_seen.contains(name) {
+                self.anchors_seen.insert(name.to_string());
                 self.anchors.push((name.to_string(), y.max(0.0)));
             }
         }
@@ -25610,6 +25620,43 @@ mod tests {
         assert!(layout.anchor_y("legacy").is_some());
         assert!(layout.anchor_y("with%20space").is_some());
         assert!(layout.anchor_y("missing").is_none());
+    }
+
+    #[test]
+    fn fragment_anchors_many_ids_keep_order_and_first_wins() {
+        // Recording is backed by a seen-set (was a linear scan
+        // per element, O(N^2) on id-heavy pages); order and
+        // first-occurrence-wins must be unchanged at scale,
+        // including duplicates of the first and last anchors
+        // appearing after every distinct anchor.
+        let n = 2_000usize;
+        let mut html = String::from("<html><head><style>body{margin:0}</style></head><body>");
+        for i in 0..n {
+            html.push_str(&format!("<div id=\"anchor-{i}\">x</div>"));
+        }
+        html.push_str("<div id=\"anchor-0\">dup-first</div>");
+        html.push_str(&format!("<div id=\"anchor-{}\">dup-last</div>", n - 1));
+        html.push_str("<p><a name=\"legacy-tail\">tail</a></p>");
+        html.push_str("</body></html>");
+        let (_doc, layout) = laid_out(&html, "https://example.com/");
+        let names: Vec<&str> = layout
+            .anchors
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let mut expected: Vec<String> = (0..n).map(|i| format!("anchor-{i}")).collect();
+        expected.push("legacy-tail".to_string());
+        assert_eq!(names, expected);
+        // Duplicates did not move the recorded offsets: each
+        // anchor's y is non-decreasing in document order and
+        // the first anchor stays at the top.
+        assert_eq!(layout.anchors[0].1, 0.0);
+        assert!(
+            layout.anchors.windows(2).all(|w| w[0].1 <= w[1].1),
+            "anchor offsets out of document order"
+        );
+        assert_eq!(layout.anchor_y("anchor-0"), Some(0.0));
+        assert!(layout.anchor_y(&format!("anchor-{}", n - 1)).is_some());
     }
 
     fn fill_radii(layout: &Layout, color: CssColor) -> CornerRadii {
