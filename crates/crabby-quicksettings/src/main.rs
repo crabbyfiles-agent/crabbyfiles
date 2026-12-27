@@ -527,11 +527,28 @@ impl App {
             return;
         }
         if let Some(cell) = id.strip_prefix("cal:") {
-            let parts: Vec<i64> = cell.split('-').filter_map(|s| s.parse().ok()).collect();
+            // Strict: every segment must parse (filter_map
+            // silently dropped junk, aliasing cal:2026-x-1-15
+            // to Jan 15) and the date must exist; month 0/13
+            // stored verbatim panicked the next draw on
+            // MONTHS[(month - 1)].
+            let parts: Vec<&str> = cell.split('-').collect();
             if parts.len() == 3 {
-                self.selected_day = (parts[0], parts[1] as u32, parts[2] as u32);
-                self.cal_year = parts[0];
-                self.cal_month = parts[1] as u32;
+                if let (Ok(year), Ok(month), Ok(day)) = (
+                    parts[0].parse::<i64>(),
+                    parts[1].parse::<u32>(),
+                    parts[2].parse::<u32>(),
+                ) {
+                    if (1..=9999).contains(&year)
+                        && (1..=12).contains(&month)
+                        && day >= 1
+                        && day <= crabby_quicksettings::days_in_month(year, month)
+                    {
+                        self.selected_day = (year, month, day);
+                        self.cal_year = year;
+                        self.cal_month = month;
+                    }
+                }
             }
             return;
         }
@@ -2296,7 +2313,7 @@ fn draw_calendar(
 
     // Month header + navigation.
     let my = y + 138.0;
-    let title = format!("{} {}", MONTHS[(app.cal_month - 1) as usize], app.cal_year);
+    let title = format!("{} {}", MONTHS.get(app.cal_month.wrapping_sub(1) as usize).copied().unwrap_or("Unknown"), app.cal_year);
     text.draw_bold(p, &title, x + 28.0, my + 8.0, 19.0, pal.ink);
     for (label, id, dx) in [
         ("<", "cal-prev", -168.0),
@@ -2392,7 +2409,7 @@ fn draw_calendar(
         &format!(
             "{}, {} {} {}",
             WEEKDAYS[sel_wd as usize],
-            MONTHS[(sm - 1) as usize],
+            MONTHS.get(sm.wrapping_sub(1) as usize).copied().unwrap_or("Unknown"),
             sd,
             sy
         ),
@@ -3127,5 +3144,32 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn hostile_cal_hit_id_is_inert() {
+        // cal: ids are an input surface; month 0/13 used to be
+        // stored verbatim and panic the next draw on
+        // MONTHS[(month - 1)], and filter_map parsing silently
+        // dropped junk segments (cal:2026-x-1-15 aliased Jan 15).
+        let mut app = demo();
+        let before = app.selected_day;
+        for bad in [
+            "cal:2026-0-1",
+            "cal:2026-13-1",
+            "cal:2026-2-31",
+            "cal:2026-12-0",
+            "cal:2026-x-1-15",
+            "cal:2026-12-15-junk",
+            "cal:0-12-15",
+            "cal:10000-12-15",
+        ] {
+            app.activate(bad);
+            assert_eq!(app.selected_day, before, "{bad}");
+            assert_eq!((app.cal_year, app.cal_month), (2026, 12), "{bad}");
+        }
+        app.activate("cal:2027-1-31");
+        assert_eq!(app.selected_day, (2027, 1, 31));
+        assert_eq!((app.cal_year, app.cal_month), (2027, 1));
     }
 }
