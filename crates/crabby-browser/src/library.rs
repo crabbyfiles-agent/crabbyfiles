@@ -4,7 +4,7 @@
 //! the shell renders them as internal pages. Timestamps are Unix
 //! seconds supplied by the caller so the models stay testable.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Bounds so a hostile page, import file, agent call or corrupt
 /// profile cannot grow the library (and the profile file on
@@ -323,6 +323,14 @@ pub struct Bookmark {
 pub struct Bookmarks {
     items: Vec<Bookmark>,
     next_id: u64,
+    /// URL/id -> position in `items`, kept in sync by every
+    /// mutator below. Without them `add`/`contains` scan the
+    /// whole list, so bulk paths that add or probe per row
+    /// (bookmark import, apply-import-plan) are quadratic at
+    /// the 10k cap. First position wins, matching the old
+    /// linear `find` semantics if a duplicate ever existed.
+    url_index: HashMap<String, usize>,
+    id_index: HashMap<u64, usize>,
 }
 
 impl Bookmarks {
@@ -330,6 +338,20 @@ impl Bookmarks {
         Self {
             items: Vec::new(),
             next_id: 1,
+            url_index: HashMap::new(),
+            id_index: HashMap::new(),
+        }
+    }
+
+    /// Rebuild both indexes from `items` after a mutation
+    /// that shifts positions (retain/restore). Those paths
+    /// are already O(n); point lookups stay O(1).
+    fn rebuild_index(&mut self) {
+        self.url_index.clear();
+        self.id_index.clear();
+        for (index, b) in self.items.iter().enumerate() {
+            self.url_index.entry(b.url.clone()).or_insert(index);
+            self.id_index.entry(b.id).or_insert(index);
         }
     }
 
@@ -344,7 +366,8 @@ impl Bookmarks {
         };
         let title = clean_display_text(title, MAX_TITLE_CHARS);
         let folder = clean_display_text(folder, 128);
-        if let Some(existing) = self.items.iter_mut().find(|b| b.url == url) {
+        if let Some(&index) = self.url_index.get(&url) {
+            let existing = &mut self.items[index];
             if !title.is_empty() {
                 existing.title = title;
             }
@@ -356,6 +379,8 @@ impl Bookmarks {
         }
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
+        self.url_index.insert(url.clone(), self.items.len());
+        self.id_index.insert(id, self.items.len());
         self.items.push(Bookmark {
             id,
             title: if title.is_empty() { url.clone() } else { title },
@@ -366,11 +391,22 @@ impl Bookmarks {
         true
     }
 
+    /// The bookmark stored for `url` (normalized the same
+    /// way as [`Self::add`]/[`Self::contains`]), if any.
+    pub fn get(&self, url: &str) -> Option<&Bookmark> {
+        let normalized = storable_url(url, true)?;
+        self.url_index
+            .get(&normalized)
+            .map(|&index| &self.items[index])
+    }
+
     pub fn contains(&self, url: &str) -> bool {
-        match storable_url(url, true) {
-            Some(normalized) => self.items.iter().any(|b| b.url == normalized),
-            None => false,
-        }
+        self.get(url).is_some()
+    }
+
+    /// Whether a bookmark with this id is stored.
+    pub fn contains_id(&self, id: u64) -> bool {
+        self.id_index.contains_key(&id)
     }
 
     /// Star-button behavior. Returns true if now bookmarked.
@@ -378,6 +414,7 @@ impl Bookmarks {
         if self.contains(url) {
             let normalized = storable_url(url, true).unwrap_or_default();
             self.items.retain(|b| b.url != normalized);
+            self.rebuild_index();
             false
         } else {
             // Report the truth: a refused add (script URL,
@@ -390,7 +427,11 @@ impl Bookmarks {
     pub fn remove(&mut self, id: u64) -> bool {
         let before = self.items.len();
         self.items.retain(|b| b.id != id);
-        self.items.len() != before
+        let removed = self.items.len() != before;
+        if removed {
+            self.rebuild_index();
+        }
+        removed
     }
 
     pub fn rename(&mut self, id: u64, title: &str) -> bool {
@@ -400,18 +441,18 @@ impl Bookmarks {
         if title.is_empty() {
             return false;
         }
-        match self.items.iter_mut().find(|b| b.id == id) {
-            Some(b) => {
-                b.title = title;
+        match self.id_index.get(&id) {
+            Some(&index) => {
+                self.items[index].title = title;
                 true
             }
             None => false,
         }
     }
     pub fn set_folder(&mut self, id: u64, folder: &str) -> bool {
-        match self.items.iter_mut().find(|b| b.id == id) {
-            Some(b) => {
-                b.folder = clean_display_text(folder, 128);
+        match self.id_index.get(&id) {
+            Some(&index) => {
+                self.items[index].folder = clean_display_text(folder, 128);
                 true
             }
             _ => false,
@@ -476,6 +517,7 @@ impl Bookmarks {
             b.id = (i + 1) as u64;
         }
         self.next_id = self.items.len() as u64 + 1;
+        self.rebuild_index();
     }
 
     /// Netscape bookmark-file export (the format every browser
@@ -543,15 +585,9 @@ impl Bookmarks {
             // An ungrouped re-import must not wipe a folder the
             // user already filed the bookmark under.
             let folder = if link.folder.is_empty() {
-                match storable_url(&link.url, true) {
-                    Some(normalized) => self
-                        .items
-                        .iter()
-                        .find(|b| b.url == normalized)
-                        .map(|b| b.folder.clone())
-                        .unwrap_or_default(),
-                    None => String::new(),
-                }
+                self.get(&link.url)
+                    .map(|b| b.folder.clone())
+                    .unwrap_or_default()
             } else {
                 link.folder.clone()
             };
@@ -2021,6 +2057,113 @@ mod tests {
         assert_eq!(d.get(id).unwrap().state, DownloadState::Active);
         assert!(d.hold_paused(id, 10_000));
         assert_eq!(d.get(id).unwrap().received_bytes, 100);
+    }
+
+    #[test]
+    fn chief1011_bookmark_index_sync_order_and_dedup() {
+        // Indexed add/contains/get/rename/set_folder must
+        // keep the old linear-scan semantics exactly: dedup
+        // updates in place (order unchanged), removals shift
+        // positions without breaking later lookups, and a
+        // toggled-off URL re-adds at the end.
+        let mut b = Bookmarks::new();
+        assert!(b.add("A", "https://a.example/", "F1", 1));
+        assert!(b.add("B", "https://b.example/", "F2", 2));
+        assert!(b.add("C", "https://c.example/", "", 3));
+        assert!(!b.add("B2", "https://b.example/", "F3", 4));
+        assert_eq!(b.len(), 3);
+        let urls: Vec<&str> = b.items().iter().map(|x| x.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://a.example/",
+                "https://b.example/",
+                "https://c.example/"
+            ]
+        );
+        assert_eq!(b.get("https://B.example/").unwrap().title, "B2");
+        assert_eq!(b.get("https://b.example/").unwrap().folder, "F3");
+        assert!(b.contains("https://c.example/"));
+        assert!(!b.contains("https://missing.example/"));
+        assert!(!b.contains("javascript:alert(1)"));
+        assert!(b.get("javascript:alert(1)").is_none());
+
+        // Remove the head: positions shift, lookups must not.
+        let a_id = b.items()[0].id;
+        let c_id = b.items()[2].id;
+        assert!(b.remove(a_id));
+        assert!(!b.contains_id(a_id));
+        assert!(b.contains_id(c_id));
+        assert!(!b.contains("https://a.example/"));
+        assert!(!b.add("B3", "https://b.example/", "F3", 5));
+        assert_eq!(b.len(), 2);
+        assert_eq!(b.items()[0].title, "B3");
+        assert!(b.rename(c_id, "C2"));
+        assert!(b.set_folder(c_id, "F9"));
+        assert_eq!(b.get("https://c.example/").unwrap().title, "C2");
+        assert_eq!(b.get("https://c.example/").unwrap().folder, "F9");
+        assert!(!b.rename(a_id, "ghost"));
+        assert!(!b.set_folder(a_id, "ghost"));
+
+        // Toggle off then back on: appended, not resurrected
+        // at its old position.
+        assert!(!b.toggle("B3", "https://b.example/", 6));
+        assert!(!b.contains("https://b.example/"));
+        assert!(b.toggle("B4", "https://b.example/", 7));
+        let urls: Vec<&str> = b.items().iter().map(|x| x.url.as_str()).collect();
+        assert_eq!(urls, ["https://c.example/", "https://b.example/"]);
+
+        // Restore dedupes first-wins and renumbers; the
+        // index must follow the restored order/ids.
+        let mk = |id: u64, title: &str, url: &str| Bookmark {
+            id,
+            title: title.to_string(),
+            url: url.to_string(),
+            folder: String::new(),
+            added: 1,
+        };
+        b.restore(vec![
+            mk(9, "First", "https://x.example/"),
+            mk(9, "Dupe", "https://x.example/"),
+            mk(9, "Y", "https://y.example/"),
+            mk(9, "Bad", "javascript:alert(1)"),
+        ]);
+        assert_eq!(b.len(), 2);
+        assert_eq!(b.get("https://x.example/").unwrap().title, "First");
+        assert_eq!(b.items()[0].id, 1);
+        assert_eq!(b.items()[1].id, 2);
+        assert!(!b.add("X2", "https://x.example/", "", 8));
+        assert_eq!(b.len(), 2);
+        assert!(b.rename(2, "Y2"));
+        assert_eq!(b.get("https://y.example/").unwrap().title, "Y2");
+    }
+
+    #[test]
+    fn chief1011_bookmark_cap_unchanged_at_10k() {
+        // At the cap a new URL is refused but updating an
+        // existing one still works (pre-index semantics).
+        let mut b = Bookmarks::new();
+        b.restore(
+            (0..=MAX_BOOKMARKS)
+                .map(|i| Bookmark {
+                    id: 0,
+                    title: format!("T{i}"),
+                    url: format!("https://e{i}.example/"),
+                    folder: String::new(),
+                    added: 1,
+                })
+                .collect(),
+        );
+        assert_eq!(b.len(), MAX_BOOKMARKS);
+        assert!(!b.add("New", "https://new.example/", "", 2));
+        assert_eq!(b.len(), MAX_BOOKMARKS);
+        assert!(!b.contains("https://new.example/"));
+        let last = format!("https://e{}.example/", MAX_BOOKMARKS - 1);
+        assert!(b.contains(&last));
+        assert!(!b.add("Last2", &last, "F", 3));
+        assert_eq!(b.len(), MAX_BOOKMARKS);
+        assert_eq!(b.get(&last).unwrap().title, "Last2");
+        assert_eq!(b.items()[MAX_BOOKMARKS - 1].url, last);
     }
 
     #[test]

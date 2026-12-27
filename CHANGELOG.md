@@ -6,6 +6,16 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1011 cycle 2026-12-27: Browser bookmark lookups indexed
+
+- `Bookmarks` now keeps URL/id hash indexes in sync with its
+  item list, so `add`/`contains`/`get`/`rename`/`set_folder`
+  are O(1) instead of linear scans; bookmark import and
+  apply-import-plan no longer rescan the whole list per row
+  (quadratic at the 10k bookmark cap). Dedup-in-place,
+  ordering, first-match, cap, and refusal semantics are
+  unchanged and pinned by new tests, including at the cap.
+
 ### Chief 0941 cycle 2026-12-27: Backup catalog search streams manifests
 
 - Catalog refresh and cross-job search no longer load every
