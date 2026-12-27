@@ -368,7 +368,7 @@ impl DownloadHistoryBook {
             .filter(|e| newest.saturating_sub(e.day) > self.retention_days)
             .collect();
         let mut lines = vec![format!("Download-history plan for {:?}: {} completed, {} MB recorded, {} failed, {} cancelled.",
-            self.account, completed.len(), completed.iter().map(|e| e.size_mb).sum::<u64>(),
+            self.account, completed.len(), completed.iter().fold(0u64, |acc, e| acc.saturating_add(e.size_mb)),
             self.entries.iter().filter(|e| e.result == "failed").count(),
             self.entries.iter().filter(|e| e.result == "cancelled").count())];
         for e in prunable {
@@ -559,6 +559,30 @@ mod tests {
             book.apply_record("crabby-notes|1.4.0|21000|48|completed|yes")
                 .is_err(),
             "duplicate"
+        );
+    }
+    #[test]
+    fn plan_total_saturates_on_huge_recorded_sizes() {
+        // Entries are public fields; a book built without
+        // `validate` can hold sizes whose sum overflows u64.
+        // The plan total must saturate, not panic or wrap.
+        let rec = |app: &str| DownloadRecord {
+            app: app.into(),
+            version: "1.0.0".into(),
+            day: 1,
+            size_mb: u64::MAX,
+            result: "completed".into(),
+            verified: true,
+        };
+        let book = DownloadHistoryBook {
+            account: "local".into(),
+            retention_days: 365,
+            entries: vec![rec("app-a"), rec("app-b")],
+        };
+        let plan = book.plan().join("\n");
+        assert!(
+            plan.contains(&format!("{} MB recorded", u64::MAX)),
+            "{plan}"
         );
     }
     #[test]
