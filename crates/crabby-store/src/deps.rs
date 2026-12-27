@@ -168,37 +168,53 @@ pub fn relations_from_manifest(manifest: &Manifest) -> Vec<AppRelations> {
 /// dependency the stricter (higher) minimum is kept, and an
 /// absent minimum never overrides a stated one.
 pub fn merge_relations(signed: &[AppRelations], caller: &[AppRelations]) -> Vec<AppRelations> {
+    // Indexed fold: neither slice is capped at this layer,
+    // and the old shape rescanned every merged row per
+    // input row, every merged dependency per input
+    // dependency, and every merged conflict per input
+    // conflict. Row/dep/conflict indexes (exact,
+    // case-sensitive identity, as before) make the merge
+    // linear in total rows + edges on average, preserving
+    // first-seen order of rows, dependencies, and
+    // conflicts and the stricter-minimum rule.
     let mut merged: Vec<AppRelations> = Vec::new();
+    let mut row_index: HashMap<String, usize> = HashMap::new();
+    let mut dep_indexes: Vec<HashMap<String, usize>> = Vec::new();
+    let mut conflict_indexes: Vec<HashSet<String>> = Vec::new();
     for row in signed.iter().chain(caller.iter()) {
-        let idx = match merged.iter().position(|r| r.app_id == row.app_id) {
-            Some(i) => i,
+        let idx = match row_index.get(row.app_id.as_str()) {
+            Some(&i) => i,
             None => {
+                row_index.insert(row.app_id.clone(), merged.len());
                 merged.push(AppRelations {
                     app_id: row.app_id.clone(),
                     depends_on: Vec::new(),
                     conflicts_with: Vec::new(),
                 });
+                dep_indexes.push(HashMap::new());
+                conflict_indexes.push(HashSet::new());
                 merged.len() - 1
             }
         };
         for dep in &row.depends_on {
-            match merged[idx]
-                .depends_on
-                .iter_mut()
-                .find(|d| d.app_id == dep.app_id)
-            {
-                Some(existing) => {
+            match dep_indexes[idx].get(dep.app_id.as_str()) {
+                Some(&d) => {
+                    let existing = &mut merged[idx].depends_on[d];
                     if let Some(min) = &dep.min_version {
                         if existing.min_version.as_ref().is_none_or(|cur| min > cur) {
                             existing.min_version = Some(min.clone());
                         }
                     }
                 }
-                None => merged[idx].depends_on.push(dep.clone()),
+                None => {
+                    dep_indexes[idx].insert(dep.app_id.clone(), merged[idx].depends_on.len());
+                    merged[idx].depends_on.push(dep.clone());
+                }
             }
         }
         for conflict in &row.conflicts_with {
-            if !merged[idx].conflicts_with.contains(conflict) {
+            if !conflict_indexes[idx].contains(conflict.as_str()) {
+                conflict_indexes[idx].insert(conflict.clone());
                 merged[idx].conflicts_with.push(conflict.clone());
             }
         }
@@ -218,8 +234,18 @@ pub fn signed_install_blockers(
     installed: &[(String, Version)],
 ) -> Vec<String> {
     let mut blockers = Vec::new();
+    // First-match installed index, built only when a plain
+    // relation will consult it: each dependency/conflict
+    // otherwise rescanned the whole caller-sized installed
+    // set. First-match (not ambiguous-refusing) semantics
+    // and blocker order are unchanged.
+    let installed_order = if entry.depends_on.is_empty() && entry.conflicts_with.is_empty() {
+        Vec::new()
+    } else {
+        crate::folded_installed_order(installed)
+    };
     for dep in &entry.depends_on {
-        match installed.iter().find(|(id, _)| id.eq_ignore_ascii_case(&dep.app_id)) {
+        match crate::installed_first_match(installed, &installed_order, &dep.app_id) {
             None => blockers.push(match &dep.min_version {
                 Some(min) => format!(
                     "{} requires {} v{min} or newer, which is not installed; install it first (or resolve the set together)",
@@ -230,7 +256,7 @@ pub fn signed_install_blockers(
                     entry.app_id, dep.app_id
                 ),
             }),
-            Some((_, have)) => {
+            Some(have) => {
                 if let Some(min) = &dep.min_version {
                     if have < min {
                         blockers.push(format!(
@@ -243,10 +269,7 @@ pub fn signed_install_blockers(
         }
     }
     for conflict in &entry.conflicts_with {
-        if installed
-            .iter()
-            .any(|(id, _)| id.eq_ignore_ascii_case(conflict))
-        {
+        if crate::installed_first_match(installed, &installed_order, conflict).is_some() {
             blockers.push(format!(
                 "{} conflicts with installed {conflict}; uninstall it first (nothing is removed automatically)",
                 entry.app_id
@@ -731,9 +754,19 @@ pub fn merge_ranged_relations(
     signed: &[RangedRelation],
     caller: &[RangedRelation],
 ) -> Vec<RangedRelation> {
+    // Borrowed-key dedup set instead of a `contains`
+    // rescan per relation (neither slice is capped here):
+    // exact-duplicate folding and first-seen order are
+    // unchanged.
     let mut merged: Vec<RangedRelation> = Vec::new();
+    let mut seen: BTreeSet<(&str, &str, RelationKind, &str)> = BTreeSet::new();
     for rel in signed.iter().chain(caller.iter()) {
-        if !merged.contains(rel) {
+        if seen.insert((
+            rel.app_id.as_str(),
+            rel.dependency.as_str(),
+            rel.kind,
+            rel.range.as_str(),
+        )) {
             merged.push(rel.clone());
         }
     }
@@ -2970,5 +3003,195 @@ mod tests {
             "{:?}",
             plan.blockers
         );
+    }
+
+    #[test]
+    fn merge_relations_indexed_fold_preserves_order_and_minimums() {
+        let signed = vec![
+            rel("app", &[("lib", Some("1.0.0")), ("util", None)], &["old"]),
+            rel("solo", &[("core", None)], &[]),
+        ];
+        let caller = vec![
+            // Stricter minimum wins, absent minimum never
+            // overrides, new dep/conflict append in order.
+            rel(
+                "app",
+                &[
+                    ("lib", Some("2.0.0")),
+                    ("util", Some("1.5.0")),
+                    ("core", None),
+                ],
+                &["old", "new"],
+            ),
+            rel("app", &[("lib", None)], &[]),
+            // Identity is exact/case-sensitive here: `App`
+            // is its own row, never folded into `app`.
+            rel("App", &[("other", None)], &[]),
+            rel("solo", &[("core", Some("3.0.0"))], &[]),
+        ];
+        let merged = merge_relations(&signed, &caller);
+        let ids: Vec<&str> = merged.iter().map(|r| r.app_id.as_str()).collect();
+        assert_eq!(ids, ["app", "solo", "App"]);
+        let app = &merged[0];
+        let deps: Vec<(&str, Option<Version>)> = app
+            .depends_on
+            .iter()
+            .map(|d| (d.app_id.as_str(), d.min_version.clone()))
+            .collect();
+        assert_eq!(
+            deps,
+            [
+                ("lib", Some(v("2.0.0"))),
+                ("util", Some(v("1.5.0"))),
+                ("core", None),
+            ]
+        );
+        assert_eq!(app.conflicts_with, ["old", "new"]);
+        assert_eq!(merged[1].depends_on[0].min_version, Some(v("3.0.0")));
+        // Large N: 20,000 signed rows re-declared by the
+        // caller with a raised minimum and an extra dep.
+        let signed: Vec<AppRelations> = (0..20_000)
+            .map(|i| {
+                rel(
+                    &format!("app{i:05}"),
+                    &[(&format!("lib{i:05}"), Some("1.0.0"))],
+                    &[&format!("old{i:05}")],
+                )
+            })
+            .collect();
+        let caller: Vec<AppRelations> = (0..20_000)
+            .map(|i| {
+                rel(
+                    &format!("app{i:05}"),
+                    &[(&format!("lib{i:05}"), Some("2.0.0")), ("core", None)],
+                    &[&format!("old{i:05}")],
+                )
+            })
+            .collect();
+        let merged = merge_relations(&signed, &caller);
+        assert_eq!(merged.len(), 20_000);
+        assert!(merged.iter().all(|r| {
+            r.depends_on.len() == 2
+                && r.depends_on[0].min_version == Some(v("2.0.0"))
+                && r.depends_on[1].app_id == "core"
+                && r.conflicts_with.len() == 1
+        }));
+        assert_eq!(merged[19_999].app_id, "app19999");
+    }
+
+    #[test]
+    fn merge_ranged_relations_dedups_exactly_and_scales() {
+        let ranged = |app: &str, dep: &str, kind: RelationKind, range: &str| RangedRelation {
+            app_id: app.into(),
+            dependency: dep.into(),
+            kind,
+            range: range.into(),
+        };
+        let signed = vec![
+            ranged("app", "lib", RelationKind::Required, "^1.0.0"),
+            ranged("app", "lib", RelationKind::Recommended, "^1.0.0"),
+            ranged("app", "lib", RelationKind::Required, "^2.0.0"),
+        ];
+        let caller = vec![
+            ranged("app", "lib", RelationKind::Required, "^1.0.0"),
+            ranged("App", "lib", RelationKind::Required, "^1.0.0"),
+        ];
+        let merged = merge_ranged_relations(&signed, &caller);
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[3].app_id, "App");
+        // Large N: every caller row an exact duplicate.
+        let signed: Vec<RangedRelation> = (0..20_000)
+            .map(|i| {
+                ranged(
+                    &format!("app{i:05}"),
+                    "lib",
+                    RelationKind::Required,
+                    "^1.0.0",
+                )
+            })
+            .collect();
+        let merged = merge_ranged_relations(&signed, &signed.clone());
+        assert_eq!(merged.len(), 20_000);
+        assert_eq!(merged[0].app_id, "app00000");
+        assert_eq!(merged[19_999].app_id, "app19999");
+    }
+
+    #[test]
+    fn signed_install_blockers_first_match_order_and_scale() {
+        let mut e = entry("app", "1.0.0", 10);
+        e.depends_on = vec![
+            Dependency {
+                app_id: "lib".into(),
+                min_version: Some(v("2.0.0")),
+            },
+            Dependency {
+                app_id: "missing".into(),
+                min_version: None,
+            },
+        ];
+        e.conflicts_with = vec!["old".into(), "absent".into()];
+        e.range_relations = vec![crate::version_range::SignedRangeRelation::new(
+            "tool",
+            RelationKind::Required,
+            "^1.0.0",
+        )
+        .unwrap()];
+        // First installed record wins: the satisfying
+        // case-variant duplicate must not mask the
+        // too-old first record. Blocker order is deps,
+        // then conflicts, then ranged relations.
+        let installed = vec![
+            ("LIB".into(), v("1.0.0")),
+            ("lib".into(), v("3.0.0")),
+            ("OLD".into(), v("1.0.0")),
+            ("tool".into(), v("2.0.0")),
+        ];
+        let blockers = signed_install_blockers(&e, &installed);
+        assert_eq!(blockers.len(), 4, "{blockers:?}");
+        assert!(
+            blockers[0].contains("lib v2.0.0 or newer, but v1.0.0"),
+            "{blockers:?}"
+        );
+        assert!(blockers[1].contains("requires missing"), "{blockers:?}");
+        assert!(
+            blockers[2].contains("conflicts with installed old"),
+            "{blockers:?}"
+        );
+        assert!(blockers[3].contains("requires tool"), "{blockers:?}");
+        // Satisfying first record: only the missing dep.
+        let installed = vec![
+            ("lib".into(), v("3.0.0")),
+            ("LIB".into(), v("1.0.0")),
+            ("tool".into(), v("1.5.0")),
+        ];
+        let blockers = signed_install_blockers(&e, &installed);
+        assert_eq!(blockers.len(), 1, "{blockers:?}");
+        assert!(blockers[0].contains("missing"));
+        // Large N: 2,000 deps + 2,000 conflicts against
+        // 20,000 installed rows, all clear; then 2,000
+        // missing deps named in declaration order.
+        let installed: Vec<(String, Version)> = (0..20_000)
+            .map(|i| (format!("app{i:05}"), v("1.0.0")))
+            .collect();
+        let mut e = entry("app", "1.0.0", 10);
+        e.depends_on = (0..2_000)
+            .map(|i| Dependency {
+                app_id: format!("APP{i:05}"),
+                min_version: Some(v("1.0.0")),
+            })
+            .collect();
+        e.conflicts_with = (0..2_000).map(|i| format!("ghost{i:05}")).collect();
+        assert!(signed_install_blockers(&e, &installed).is_empty());
+        e.depends_on = (0..2_000)
+            .map(|i| Dependency {
+                app_id: format!("missing{i:05}"),
+                min_version: None,
+            })
+            .collect();
+        e.conflicts_with.clear();
+        let blockers = signed_install_blockers(&e, &installed);
+        assert_eq!(blockers.len(), 2_000);
+        assert!(blockers[0].contains("missing00000"));
+        assert!(blockers[1_999].contains("missing01999"));
     }
 }
