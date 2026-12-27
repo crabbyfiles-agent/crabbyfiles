@@ -132,7 +132,12 @@ impl DuplicatePlan {
     }
 
     pub fn reclaimable_bytes(&self) -> u64 {
-        self.groups.iter().map(|g| g.reclaimable_bytes()).sum()
+        // Saturating: per-group totals already saturate, and
+        // unvalidated pub group sizes must not panic the plan
+        // total (a display/report figure).
+        self.groups
+            .iter()
+            .fold(0u64, |acc, g| acc.saturating_add(g.reclaimable_bytes()))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -675,6 +680,26 @@ mod tests {
             assert_eq!(KeepRule::from_label(rule.label()), Some(rule));
         }
         assert_eq!(KeepRule::from_label("bogus"), None);
+    }
+
+    #[test]
+    fn plan_reclaimable_saturates_across_groups() {
+        // Per-group reclaimable saturates, but the plan total
+        // must too: two groups with unvalidated pub sizes near
+        // u64::MAX must not panic the report.
+        let group = |keep: &str, remove: &str| PlanGroup {
+            size: u64::MAX,
+            sha256_hex: "00".into(),
+            keep: PathBuf::from(keep),
+            remove: vec![PathBuf::from(remove)],
+            protected: Vec::new(),
+        };
+        let plan = DuplicatePlan {
+            rule: KeepRule::Newest,
+            groups: vec![group("a/keep", "a/dup"), group("b/keep", "b/dup")],
+        };
+        assert_eq!(plan.reclaimable_bytes(), u64::MAX);
+        assert_eq!(reclaimable_report(&plan).reclaimable_bytes, u64::MAX);
     }
 
     #[test]
