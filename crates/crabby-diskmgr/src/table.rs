@@ -10,8 +10,8 @@ pub struct TablePartition {
     /// byte formatted like `"0x83"`. Empty only for hand-built
     /// fixtures that do not know it.
     pub raw_type: String,
-    /// GPT attribute bits (bit 0 required, 1 hidden, 2
-    /// no-automount); 0 for MBR.
+    /// GPT attribute bits (bit 0 required, 1 no-block-IO, 2
+    /// legacy-BIOS-bootable; bits 48..63 type-specific); 0 for MBR.
     pub attributes: u64,
     pub first_lba: u64,
     pub last_lba: u64,
@@ -166,6 +166,7 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
     let mut protective = false;
     let mut protective_count = 0usize;
     let mut bootable_count = 0usize;
+    let mut extended_count = 0usize;
     for i in 0..4 {
         let e = &data[446 + i * 16..446 + (i + 1) * 16];
         let ty = e[4];
@@ -200,6 +201,15 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
         }
         if e[0] == 0x80 {
             bootable_count += 1;
+        }
+        if matches!(ty, 0x05 | 0x0f | 0x85) {
+            extended_count += 1;
+            if e[0] == 0x80 {
+                mbr_warnings.push(format!(
+                    "MBR extended entry {} is marked bootable; the container itself is not bootable",
+                    i + 1
+                ));
+            }
         }
         if ty == 0xee && first != 1 {
             mbr_warnings.push(format!(
@@ -252,7 +262,20 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
     if bootable_count > 1 {
         mbr_warnings.push(format!("{bootable_count} MBR entries marked bootable"));
     }
+    if extended_count > 1 {
+        mbr_warnings.push(format!(
+            "{extended_count} MBR extended entries; exactly one logical container is expected"
+        ));
+    }
     let hdr_off = sector_size;
+    if data.len() >= hdr_off + 8
+        && data.len() < hdr_off + 92
+        && &data[hdr_off..hdr_off + 8] == b"EFI PART"
+    {
+        // A GPT signature with a truncated header is not a plain
+        // MBR disk; presenting the MBR side alone would hide it.
+        return None;
+    }
     if data.len() >= hdr_off + 92 && &data[hdr_off..hdr_off + 8] == b"EFI PART" {
         let h = &data[hdr_off..];
         let header_size = u32::from_le_bytes(h[12..16].try_into().unwrap()) as usize;
@@ -280,8 +303,8 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
         if h[56..72].iter().all(|&b| b == 0) {
             warnings.push("GPT disk GUID is all zero".into());
         }
-        let header_crc_ok =
-            if (92..=sector_size).contains(&header_size) && data.len() >= hdr_off + header_size {
+        let header_crc_ok = if (92..=sector_size).contains(&header_size) {
+            if data.len() >= hdr_off + header_size {
                 let mut hdr = h[..header_size].to_vec();
                 hdr[16..20].copy_from_slice(&[0; 4]);
                 let ok = crc32(&hdr) == stored_crc;
@@ -290,11 +313,29 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
                 }
                 Some(ok)
             } else {
-                warnings.push(format!(
-                    "GPT header size {header_size} out of range; CRC not trusted"
-                ));
-                Some(false)
-            };
+                // Truncated supplied bytes: CRC is unknown, not a
+                // proven mismatch.
+                warnings.push("GPT header truncated in supplied bytes; header CRC unknown".into());
+                None
+            }
+        } else {
+            warnings.push(format!(
+                "GPT header size {header_size} out of range; CRC not trusted"
+            ));
+            Some(false)
+        };
+        if (92..=sector_size).contains(&header_size) {
+            let tail_end = (hdr_off + sector_size).min(data.len());
+            if hdr_off + header_size < tail_end
+                && data[hdr_off + header_size..tail_end]
+                    .iter()
+                    .any(|b| *b != 0)
+            {
+                warnings.push(
+                    "GPT header sector has nonzero bytes past the header (reserved tail)".into(),
+                );
+            }
+        }
         let first_usable = u64::from_le_bytes(h[40..48].try_into().unwrap());
         let last_usable = u64::from_le_bytes(h[48..56].try_into().unwrap());
         if first_usable > last_usable {
@@ -340,21 +381,30 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
             (Some(s), Some(n)) => s.checked_add(n),
             _ => None,
         };
-        if let Some(s) = start {
-            if s < hdr_off + sector_size {
-                warnings.push("GPT entry array overlaps MBR/header sectors".into());
-            }
+        let entries_overlap_header = start.is_some_and(|s| s < hdr_off + sector_size);
+        if entries_overlap_header {
+            warnings.push("GPT entry array overlaps MBR/header sectors".into());
         }
-        if shape_ok && entries_lba <= last_usable {
+        if shape_ok && num > 0 {
             let entry_sectors = (num as u64)
                 .saturating_mul(entry_size as u64)
                 .div_ceil(sector_size as u64);
             let entries_end = entries_lba.saturating_add(entry_sectors).saturating_sub(1);
-            if entries_end >= first_usable {
+            if entries_lba > last_usable {
+                warnings.push(format!(
+                    "GPT entry array at LBA {entries_lba} is past the last usable LBA {last_usable}"
+                ));
+            } else if entries_end >= first_usable {
                 warnings.push("GPT entry array overlaps the usable partition range".into());
+            }
+            if alternate_lba != 0 && entries_end >= alternate_lba {
+                warnings.push(format!(
+                    "GPT entry array reaches the backup header at LBA {alternate_lba}"
+                ));
             }
         }
         let entries_crc_ok = match (shape_ok, start, end) {
+            (true, _, _) if entries_overlap_header => None,
             (true, Some(s), Some(e)) if data.len() >= e => {
                 let ok = crc32(&data[s..e]) == stored_ecrc;
                 if !ok {
@@ -369,7 +419,10 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
             _ => None,
         };
         let mut parts = Vec::new();
-        if shape_ok {
+        let mut entry_tail_nonzero = 0usize;
+        // An array overlapping the MBR/header would parse header
+        // bytes as partitions; refuse it instead of fabricating.
+        if shape_ok && !entries_overlap_header {
             if let Some(start) = start {
                 for i in 0..num {
                     let Some(off) = i.checked_mul(entry_size).and_then(|o| start.checked_add(o))
@@ -380,6 +433,12 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
                         break;
                     }
                     let e = &data[off..off + 128];
+                    if entry_size > 128 {
+                        let tail_end = off.saturating_add(entry_size).min(data.len());
+                        if data[off + 128..tail_end].iter().any(|b| *b != 0) {
+                            entry_tail_nonzero += 1;
+                        }
+                    }
                     if e[0..16].iter().all(|&b| b == 0) {
                         // Ghost entry (proof143): unused type GUID
                         // with data elsewhere is not a clean slot.
@@ -448,22 +507,73 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
                         attributes: attrs,
                         first_lba,
                         last_lba,
-                        name: crate::sanitize_untrusted(&String::from_utf16_lossy(&name_units), 36),
-                        unique_guid: Some(guid_str(&e[16..32])),
-                        bootable: false,
+                        name: crate::redact_path_secrets(&crate::sanitize_untrusted(
+                            &String::from_utf16_lossy(&name_units),
+                            36,
+                        )),
+                        // All-zero is "no GUID", not an identity.
+                        unique_guid: (!e[16..32].iter().all(|&b| b == 0))
+                            .then(|| guid_str(&e[16..32])),
+                        // Attribute bit 2: legacy BIOS bootable.
+                        bootable: attrs & 0b100 != 0,
                     });
                 }
             }
         }
+        if entry_tail_nonzero > 0 {
+            warnings.push(format!(
+                "GPT entry padding past 128 bytes is nonzero in {entry_tail_nonzero} entr{}",
+                if entry_tail_nonzero == 1 { "y" } else { "ies" }
+            ));
+        }
         warnings.extend(overlap_warnings(&parts, "GPT"));
-        let mut seen_guids: Vec<&str> = Vec::new();
+        // A unique GUID claimed by two entries identifies neither:
+        // poison it on both, like duplicate serials/mounts.
+        let mut guid_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
         for part in &parts {
-            if let Some(g) = part.unique_guid.as_deref() {
-                if seen_guids.contains(&g) {
-                    warnings.push(format!("GPT duplicate unique GUID {g}"));
-                } else {
-                    seen_guids.push(g);
-                }
+            if let Some(g) = &part.unique_guid {
+                *guid_counts.entry(g.clone()).or_default() += 1;
+            }
+        }
+        let mut duplicate_guid_entries = 0usize;
+        for part in &mut parts {
+            if part
+                .unique_guid
+                .as_ref()
+                .is_some_and(|g| guid_counts.get(g).is_some_and(|c| *c > 1))
+            {
+                part.unique_guid = None;
+                duplicate_guid_entries += 1;
+            }
+        }
+        if duplicate_guid_entries > 0 {
+            warnings.push(format!(
+                "GPT duplicate unique GUID on {duplicate_guid_entries} entries; GUID identity not trusted"
+            ));
+        }
+        // Hybrid MBR side: legacy entries must mirror a GPT
+        // partition range (allowing 32-bit saturation at the
+        // top of the MBR-addressable space), and must not
+        // overlap each other. The protective entry overlaps
+        // everything by design and is excluded.
+        let legacy: Vec<TablePartition> = mbr_parts
+            .iter()
+            .filter(|p| p.type_name != "GPT protective")
+            .cloned()
+            .collect();
+        warnings.extend(overlap_warnings(&legacy, "hybrid MBR"));
+        for m in &legacy {
+            let mirrored = parts.iter().any(|p| {
+                m.first_lba == p.first_lba
+                    && (m.last_lba == p.last_lba
+                        || (m.last_lba >= (1u64 << 32) - 2 && p.last_lba > m.last_lba))
+            });
+            if !mirrored {
+                warnings.push(format!(
+                    "hybrid MBR entry #{} range {}..{} does not mirror any GPT partition",
+                    m.index, m.first_lba, m.last_lba
+                ));
             }
         }
         let hybrid = mbr_parts.iter().any(|p| p.type_name != "GPT protective");
@@ -472,7 +582,7 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
         }
         return Some(PartitionTable {
             kind: if hybrid { "hybrid" } else { "GPT" },
-            disk_guid: Some(guid_str(&h[56..72])),
+            disk_guid: (!h[56..72].iter().all(|&b| b == 0)).then(|| guid_str(&h[56..72])),
             gpt_geometry: Some(GptGeometry {
                 entry_count: num as u32,
                 entry_size: entry_size as u32,
@@ -555,6 +665,7 @@ pub fn probe_partition_table_with_sector_size(
         match f.read(&mut buf[n..]) {
             Ok(0) => break,
             Ok(m) => n += m,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(format!("read {path}: {e}")),
         }
     }
@@ -569,10 +680,24 @@ pub fn probe_partition_table_with_sector_size(
     } else {
         [512, 4096]
     };
+    // Sector size is ambiguous from bytes alone (a crafted or
+    // leftover header can sit at the other offset, e.g. inside a
+    // 512-sector entry array). Prefer the candidate whose GPT
+    // CRCs actually verify; fall back to the order above.
+    let mut candidates: Vec<(PartitionTable, usize)> = Vec::new();
     for sector in order {
         if let Some(t) = parse_partition_table(&buf, sector) {
-            return Ok((t, sector));
+            candidates.push((t, sector));
         }
+    }
+    let crc_score = |t: &PartitionTable| {
+        u8::from(t.header_crc_ok == Some(true)) + u8::from(t.entries_crc_ok == Some(true))
+    };
+    if candidates.len() == 2 && crc_score(&candidates[1].0) > crc_score(&candidates[0].0) {
+        candidates.swap(0, 1);
+    }
+    if let Some(found) = candidates.into_iter().next() {
+        return Ok(found);
     }
     Err(format!("no MBR/GPT signature in first {n} bytes of {path}"))
 }
@@ -2083,5 +2208,201 @@ mod depth_tests {
             "{:?}",
             t.warnings
         );
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    #[test]
+    fn zero_and_duplicate_guids_are_not_identities() {
+        // Fixture disk/unique GUIDs are all zero: no identity.
+        let t = parse_partition_table(&super::tests::gpt_image(), 512).unwrap();
+        assert_eq!(t.disk_guid, None);
+        assert_eq!(t.partitions[0].unique_guid, None);
+        // Same unique GUID on two entries poisons both.
+        let mut img = super::tests::gpt_image();
+        let guid = [7u8; 16];
+        img[1024 + 16..1024 + 32].copy_from_slice(&guid);
+        let e2 = 1024 + 128;
+        let type_guid = img[1024..1024 + 16].to_vec();
+        img[e2..e2 + 16].copy_from_slice(&type_guid);
+        img[e2 + 16..e2 + 32].copy_from_slice(&guid);
+        img[e2 + 32..e2 + 40].copy_from_slice(&8192u64.to_le_bytes());
+        img[e2 + 40..e2 + 48].copy_from_slice(&16383u64.to_le_bytes());
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert_eq!(t.partitions.len(), 2);
+        assert!(t.partitions.iter().all(|p| p.unique_guid.is_none()));
+        assert!(
+            t.warnings
+                .iter()
+                .any(|w| w.contains("duplicate unique GUID")),
+            "{:?}",
+            t.warnings
+        );
+    }
+
+    #[test]
+    fn gpt_legacy_bootable_attribute_bit() {
+        let mut img = super::tests::gpt_image();
+        img[1024 + 48] = 0b100; // legacy BIOS bootable
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert!(t.partitions[0].bootable);
+        img[1024 + 48] = 0b010; // no-block-IO is not bootable
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert!(!t.partitions[0].bootable);
+    }
+
+    #[test]
+    fn gpt_entry_array_overlapping_header_refused() {
+        let mut img = super::tests::gpt_image();
+        img[512 + 72..512 + 80].copy_from_slice(&1u64.to_le_bytes());
+        let t = parse_partition_table(&img, 512).unwrap();
+        // Header bytes must not be fabricated into partitions.
+        assert!(t.partitions.is_empty(), "{:?}", t.partitions);
+        assert_eq!(t.entries_crc_ok, None);
+        assert!(
+            t.warnings.iter().any(|w| w.contains("overlaps MBR/header")),
+            "{:?}",
+            t.warnings
+        );
+        // Array past the usable range is named as such.
+        let mut img = super::tests::gpt_image();
+        img[512 + 48..512 + 56].copy_from_slice(&100u64.to_le_bytes());
+        img[512 + 32..512 + 40].copy_from_slice(&1000u64.to_le_bytes());
+        img[512 + 72..512 + 80].copy_from_slice(&200u64.to_le_bytes());
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert!(
+            t.warnings
+                .iter()
+                .any(|w| w.contains("past the last usable")),
+            "{:?}",
+            t.warnings
+        );
+    }
+
+    #[test]
+    fn hybrid_mbr_must_mirror_gpt_and_extended_rules() {
+        // Legacy entry pointing nowhere in the GPT.
+        let mut img = super::tests::gpt_image();
+        img[462 + 4] = 0x83;
+        img[462 + 8..462 + 12].copy_from_slice(&9999u32.to_le_bytes());
+        img[462 + 12..462 + 16].copy_from_slice(&100u32.to_le_bytes());
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert_eq!(t.kind, "hybrid");
+        assert!(
+            t.warnings.iter().any(|w| w.contains("does not mirror")),
+            "{:?}",
+            t.warnings
+        );
+        // Exact mirror of the GPT partition (2048..4095): clean.
+        let mut img = super::tests::gpt_image();
+        img[462 + 4] = 0x83;
+        img[462 + 8..462 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        img[462 + 12..462 + 16].copy_from_slice(&2048u32.to_le_bytes());
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert!(
+            !t.warnings.iter().any(|w| w.contains("does not mirror")),
+            "{:?}",
+            t.warnings
+        );
+        // Two extended containers, one bootable.
+        let mut img = vec![0u8; 512];
+        img[510] = 0x55;
+        img[511] = 0xaa;
+        img[446] = 0x80;
+        img[446 + 4] = 0x0f;
+        img[446 + 8..446 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&4096u32.to_le_bytes());
+        img[462 + 4] = 0x05;
+        img[462 + 8..462 + 12].copy_from_slice(&8192u32.to_le_bytes());
+        img[462 + 12..462 + 16].copy_from_slice(&4096u32.to_le_bytes());
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert!(
+            t.warnings.iter().any(|w| w.contains("extended entries")),
+            "{:?}",
+            t.warnings
+        );
+        assert!(
+            t.warnings
+                .iter()
+                .any(|w| w.contains("extended entry 1 is marked bootable")),
+            "{:?}",
+            t.warnings
+        );
+    }
+
+    #[test]
+    fn truncated_gpt_header_and_crc_unknown() {
+        // Signature present, header truncated: not a plain MBR.
+        let img = super::tests::gpt_image();
+        assert!(parse_partition_table(&img[..512 + 50], 512).is_none());
+        // Header size valid but supplied bytes end inside it:
+        // CRC unknown (None), not a proven mismatch.
+        let mut img = super::tests::gpt_image();
+        img[512 + 12..512 + 16].copy_from_slice(&512u32.to_le_bytes());
+        let t = parse_partition_table(&img[..512 + 200], 512).unwrap();
+        assert_eq!(t.header_crc_ok, None);
+        assert!(
+            t.warnings.iter().any(|w| w.contains("header truncated")),
+            "{:?}",
+            t.warnings
+        );
+    }
+
+    #[test]
+    fn gpt_name_redacted_and_reserved_tails_warn() {
+        let mut img = super::tests::gpt_image();
+        for (i, u) in "password=hunter2".encode_utf16().enumerate() {
+            img[1024 + 56 + i * 2..1024 + 58 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        img[512 + 100] = 1; // nonzero past the 92-byte header
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert!(
+            !t.partitions[0].name.contains("hunter2"),
+            "{}",
+            t.partitions[0].name
+        );
+        assert!(
+            t.warnings.iter().any(|w| w.contains("reserved tail")),
+            "{:?}",
+            t.warnings
+        );
+        // Entry padding past 128 bytes (entry_size 256).
+        let mut img = super::tests::gpt_image();
+        img[512 + 84..512 + 88].copy_from_slice(&256u32.to_le_bytes());
+        img[1024 + 200] = 9;
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert!(
+            t.warnings.iter().any(|w| w.contains("entry padding")),
+            "{:?}",
+            t.warnings
+        );
+    }
+
+    #[test]
+    fn probe_prefers_crc_valid_sector_size() {
+        // Real 512-sector GPT with a 2-entry array; a planted
+        // signature at byte 4096 (the 4Kn header offset) must
+        // not win over CRC-valid geometry.
+        let mut img = super::tests::gpt_image();
+        img[512 + 80..512 + 84].copy_from_slice(&2u32.to_le_bytes());
+        let ecrc = crc32(&img[1024..1024 + 256]);
+        img[512 + 88..512 + 92].copy_from_slice(&ecrc.to_le_bytes());
+        img[512 + 16..512 + 20].copy_from_slice(&[0; 4]);
+        let hcrc = crc32(&img[512..512 + 92]);
+        img[512 + 16..512 + 20].copy_from_slice(&hcrc.to_le_bytes());
+        img[4096..4104].copy_from_slice(b"EFI PART");
+        let dir =
+            std::env::temp_dir().join(format!("crabby-diskmgr-depth2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("img");
+        std::fs::write(&path, &img).unwrap();
+        let (t, sector) = probe_partition_table_with_sector_size(path.to_str().unwrap()).unwrap();
+        assert_eq!(sector, 512);
+        assert_eq!(t.partitions.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

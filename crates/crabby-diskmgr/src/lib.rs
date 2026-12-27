@@ -38,14 +38,15 @@ pub use health::{
 };
 pub use opplan::{
     align_down, align_up, alignment_sectors, analyze_layout, analyze_layout_with_options,
-    bytes_for_sectors, cross_check_table_vs_disk, plan_create, plan_create_with_options,
-    plan_delete, plan_matches_table, plan_resize, sector_size_valid, sectors_for_bytes,
-    table_fingerprint, table_partition, AlignmentIssue, CreateRequest, CrossCheckEntry,
-    CrossCheckReport, DeleteRequest, Fragmentation, FreeGap, GapPosition, LayoutAnalysis,
-    LayoutOptions, MatchStatus, OperationPlan, OutOfBounds, OutOfBoundsKind, PartitionFlags,
-    PartitionOverlap, PlanIssue, PlanKind, PlanStep, PlanStepKind, PreviewKind, PreviewRange,
-    ReservedRegion, ResizeRequest, SectorRange, TableKind, TableLimits, UsedRange,
-    DEFAULT_ALIGNMENT_BYTES, GPT_DEFAULT_ENTRY_COUNT, GPT_ENTRY_BYTES, GPT_MAX_NAME_UTF16_UNITS,
+    bind_plan_to_disk, bytes_for_sectors, cross_check_table_vs_disk, disk_identity_fingerprint,
+    plan_create, plan_create_with_options, plan_delete, plan_fingerprint, plan_matches_disk,
+    plan_matches_table, plan_resize, sector_size_valid, sectors_for_bytes, table_fingerprint,
+    table_partition, AlignmentIssue, CreateRequest, CrossCheckEntry, CrossCheckReport,
+    DeleteRequest, Fragmentation, FreeGap, GapPosition, LayoutAnalysis, LayoutOptions, MatchStatus,
+    OperationPlan, OutOfBounds, OutOfBoundsKind, PartitionFlags, PartitionOverlap, PlanIssue,
+    PlanKind, PlanStep, PlanStepKind, PreviewKind, PreviewRange, ReservedRegion, ResizeRequest,
+    SectorRange, TableKind, TableLimits, UsedRange, DEFAULT_ALIGNMENT_BYTES,
+    GPT_DEFAULT_ENTRY_COUNT, GPT_ENTRY_BYTES, GPT_MAX_NAME_UTF16_UNITS,
     MBR_MAX_ADDRESSABLE_SECTORS, MBR_MAX_PRIMARY_PARTITIONS,
 };
 pub use table::{
@@ -114,7 +115,7 @@ impl DiskKind {
 /// them, and the block layer's completed-I/O counters
 /// (`/sys/block/<dev>/stat`). A device can be failing SMART while
 /// these look fine, so nothing here ever claims "Healthy".
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct HealthSignals {
     /// Kernel device/controller state, e.g. `running` (SCSI) or
     /// `live` (NVMe). `None` when sysfs exposes no state file
@@ -140,7 +141,10 @@ impl HealthSignals {
         let state = self.device_state.as_deref()?;
         match state {
             "running" | "live" => None,
-            other => Some(format!("kernel reports device state {other:?}")),
+            other => Some(format!(
+                "kernel reports device state {:?}",
+                display_safe(other)
+            )),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -155,13 +159,13 @@ impl HealthSignals {
     pub fn summary(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         if let Some(s) = &self.device_state {
-            parts.push(format!("state {s}"));
+            parts.push(format!("state {}", display_safe(s)));
         }
         if let Some(f) = &self.firmware {
-            parts.push(format!("firmware {f}"));
+            parts.push(format!("firmware {}", display_safe(f)));
         }
         if let Some(t) = &self.transport {
-            parts.push(format!("transport {t}"));
+            parts.push(format!("transport {}", display_safe(t)));
         }
         if let (Some(r), Some(w)) = (self.reads_completed, self.writes_completed) {
             parts.push(format!("{r} reads / {w} writes completed"));
@@ -264,26 +268,45 @@ pub(crate) fn clean_block_source(source: &str) -> bool {
 /// purpose: mount options are retained in public structs/Debug
 /// and printed by CLI modes, so a missed key leaks a secret.
 pub(crate) fn secret_option_key(key: &str) -> bool {
-    // Percent-encoded spellings (`p%61ssword`) must not evade.
-    let raw = key.as_bytes();
-    let mut decoded = String::with_capacity(key.len());
-    let mut i = 0;
-    while i < raw.len() {
-        let hex = |b: u8| (b as char).to_digit(16);
-        if raw[i] == b'%'
-            && i + 2 < raw.len()
-            && hex(raw[i + 1]).is_some()
-            && hex(raw[i + 2]).is_some()
-        {
-            let v = (hex(raw[i + 1]).unwrap() * 16 + hex(raw[i + 2]).unwrap()) as u8;
-            decoded.push(v as char);
-            i += 3;
-        } else {
-            decoded.push(raw[i] as char);
-            i += 1;
+    // Percent-encoded spellings (`p%61ssword`, and double-encoded
+    // `p%2561ssword`) must not evade: decode repeatedly, then drop
+    // format/control/space/quote characters a writer could splice
+    // into the key (`pass\u{200b}word`) before matching.
+    let mut decoded = key.to_string();
+    for _ in 0..3 {
+        let raw = decoded.as_bytes();
+        let mut next = String::with_capacity(decoded.len());
+        let mut changed = false;
+        let mut i = 0;
+        while i < raw.len() {
+            let hex = |b: u8| (b as char).to_digit(16);
+            if raw[i] == b'%'
+                && i + 2 < raw.len()
+                && hex(raw[i + 1]).is_some()
+                && hex(raw[i + 2]).is_some()
+            {
+                let v = (hex(raw[i + 1]).unwrap() * 16 + hex(raw[i + 2]).unwrap()) as u8;
+                next.push(v as char);
+                i += 3;
+                changed = true;
+            } else {
+                // Byte-wise copy is safe for detection: non-ASCII
+                // bytes become Latin-1 chars and are filtered out
+                // below; only the ASCII key shape matters.
+                next.push(raw[i] as char);
+                i += 1;
+            }
+        }
+        decoded = next;
+        if !changed {
+            break;
         }
     }
-    let k = decoded.to_ascii_lowercase();
+    let k: String = decoded
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .collect::<String>()
+        .to_ascii_lowercase();
     [
         "password",
         "passwd",
@@ -315,9 +338,204 @@ pub(crate) fn secret_option_key(key: &str) -> bool {
         "psk",
         "private",
         "identityfile",
+        "login",
+        "domain",
+        "certificate",
+        "ticket",
+        "principal",
+        "account",
+        "seed",
+        "mnemonic",
     ]
     .iter()
     .any(|needle| k.contains(needle))
+}
+
+/// A bare secret key word (`password`, `--token`, `"secret":`)
+/// whose value is the following token, as helper stderr and
+/// audit details echo credentials (`password: hunter2`).
+fn bare_secret_key(token: &str) -> bool {
+    let core = token
+        .trim_matches(|c| {
+            matches!(
+                c,
+                '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | ':' | '='
+            )
+        })
+        .trim_start_matches('-');
+    matches!(
+        core.to_ascii_lowercase().as_str(),
+        "password"
+            | "passwd"
+            | "passphrase"
+            | "pass"
+            | "pwd"
+            | "secret"
+            | "token"
+            | "credential"
+            | "credentials"
+            | "api_key"
+            | "apikey"
+            | "access_key"
+            | "private_key"
+            | "auth"
+            | "key"
+            | "username"
+            | "user"
+            | "bearer"
+            | "session"
+            | "cookie"
+            | "signature"
+            | "jwt"
+            | "otp"
+            | "pin"
+            | "bindpw"
+            | "oauth"
+            | "psk"
+            | "identityfile"
+            | "login"
+            | "domain"
+            | "certificate"
+            | "ticket"
+            | "principal"
+            | "account"
+            | "seed"
+            | "mnemonic"
+    )
+}
+
+/// Redact a `key=value` / `key:value` token when either separator
+/// introduces a secret key. Choosing only the first `=` leaked
+/// `password:hunter=tail` (the "key" became `password:hunter`);
+/// choosing only the earliest separator leaked
+/// `note:password=hunter`. The earliest separator whose key is
+/// secret-shaped wins, so no value fragment survives.
+fn redact_kv_token(token: &str) -> Option<String> {
+    let mut seps: Vec<(usize, char)> = token
+        .char_indices()
+        .filter(|(_, c)| matches!(c, '=' | ':'))
+        .collect();
+    seps.sort_by_key(|(i, _)| *i);
+    for (i, sep) in seps {
+        let key = &token[..i];
+        if secret_option_key(key)
+            || matches!(key.to_ascii_lowercase().as_str(), "comment" | "x-comment")
+        {
+            return Some(format!("{key}{sep}***"));
+        }
+    }
+    None
+}
+
+/// Percent-encoded separator (`password%3Dsecret`, double-encoded
+/// `password%253Dsecret`) must not evade key detection.
+fn redact_encoded_kv(token: &str) -> Option<String> {
+    let lower = token.to_ascii_lowercase();
+    for enc in ["%253d", "%253a", "%3d", "%3a"] {
+        if let Some(i) = lower.find(enc) {
+            let k = &token[..i];
+            if secret_option_key(k) {
+                return Some(format!("{k}***"));
+            }
+        }
+    }
+    None
+}
+
+/// Whether a value is credential-shaped regardless of its key
+/// (`url=https://user:pass@host`, `proxy=//user:pass@host`,
+/// `remote=user:pass@host`).
+fn value_has_userinfo(value: &str) -> bool {
+    let authority = if let Some(i) = value.find("://") {
+        &value[i + 3..]
+    } else if let Some(rest) = value.strip_prefix("//") {
+        rest
+    } else {
+        value
+    };
+    let authority = authority.split('/').next().unwrap_or(authority);
+    match authority.rfind('@') {
+        Some(at) => authority[..at].contains(':'),
+        None => false,
+    }
+}
+
+/// Redact secret-shaped tokens in free text (subprocess output,
+/// audit details, error strings, Debug output), preserving the
+/// whitespace layout. A bare secret key redacts the next token
+/// too: `password: hunter2` must not leak `hunter2`.
+pub(crate) fn redact_secret_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut redact_next = false;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let ws_len = rest.len() - rest.trim_start().len();
+        if ws_len > 0 {
+            out.push_str(&rest[..ws_len]);
+            rest = &rest[ws_len..];
+            continue;
+        }
+        let token_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token = &rest[..token_len];
+        rest = &rest[token_len..];
+        if redact_next {
+            // Keep trailing punctuation so the sentence shape
+            // survives; a redacted token that is itself a bare
+            // secret key keeps the state for its own value.
+            let trail_start = token
+                .rfind(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '@'))
+                .map(|i| i + token[i..].chars().next().unwrap().len_utf8())
+                .unwrap_or(0);
+            out.push_str("***");
+            out.push_str(&token[trail_start..]);
+            redact_next = bare_secret_key(token);
+            continue;
+        }
+        if bare_secret_key(token) {
+            out.push_str(token);
+            redact_next = true;
+            continue;
+        }
+        // `password:` / `password=` with the value in the next
+        // token, and any other secret kv / userinfo / path shape.
+        let trimmed =
+            token.trim_end_matches(|c| matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}'));
+        let empty_secret_value = trimmed.ends_with(['=', ':'])
+            && redact_kv_token(&trimmed[..trimmed.len() - 1]).is_none()
+            && redact_kv_token(trimmed).is_some();
+        out.push_str(&redact_mount_source(token));
+        redact_next = empty_secret_value;
+    }
+    out
+}
+
+/// Redact + escape a string for display/Debug/error sinks: secret
+/// shapes are removed and control/format characters cannot spoof
+/// a line or impersonate another identity.
+pub(crate) fn display_safe(s: &str) -> String {
+    // Cap before allocating redacted/escaped copies: a hostile
+    // megabyte-long label must not mint a megabyte display string.
+    let (head, truncated) = match s.char_indices().nth(4096) {
+        Some((i, _)) => (&s[..i], true),
+        None => (s, false),
+    };
+    let mut out = escape_mount_display(&redact_secret_tokens(&redact_mount_source(head)));
+    if truncated {
+        out.push_str("…[truncated]");
+    }
+    out
+}
+
+fn debug_redacted(s: &str) -> String {
+    redact_secret_tokens(&redact_mount_source(s))
+}
+
+fn debug_redacted_opt(v: &Option<String>) -> Option<String> {
+    v.as_deref().map(debug_redacted)
+}
+
+fn debug_redacted_list(items: &[String]) -> Vec<String> {
+    items.iter().map(|s| debug_redacted(s)).collect()
 }
 
 /// Redact secret-looking `key=value` / `key:value` mount options.
@@ -380,12 +598,26 @@ pub(crate) fn redact_mount_options(s: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut in_secret_tail = false;
     for t in s.split(',') {
-        let kv = t.split_once('=').or_else(|| t.split_once(':'));
-        if let Some((k, _)) = kv {
-            if secret_option_key(k)
-                || matches!(k.to_ascii_lowercase().as_str(), "comment" | "x-comment")
-            {
-                let sep = if t.contains('=') { '=' } else { ':' };
+        // Bare secret key (`password,hunter2`): the next fragment
+        // is its value. Credential-shaped values redact whatever
+        // the key (`url=https://user:pass@host`).
+        if bare_secret_key(t) {
+            out.push(format!("{t}=***"));
+            in_secret_tail = true;
+            continue;
+        }
+        if let Some(redacted) = redact_kv_token(t).or_else(|| redact_encoded_kv(t)) {
+            out.push(redacted);
+            in_secret_tail = true;
+            continue;
+        }
+        if let Some((k, v)) = t.split_once('=').or_else(|| t.split_once(':')) {
+            if value_has_userinfo(v) {
+                let sep = if t[..t.len() - v.len()].ends_with('=') {
+                    '='
+                } else {
+                    ':'
+                };
                 out.push(format!("{k}{sep}***"));
                 in_secret_tail = true;
                 continue;
@@ -460,13 +692,9 @@ pub(crate) fn redact_mount_source(source: &str) -> String {
                     .map(|j| param_start + j)
                     .unwrap_or(s.len());
                 let param = &s[param_start..param_end];
-                let kv = param.split_once('=').or_else(|| param.split_once(':'));
-                if let Some((k, _)) = kv {
-                    if secret_option_key(k) {
-                        let sep = if param.contains('=') { '=' } else { ':' };
-                        s = format!("{}{k}{sep}***", &s[..param_start]);
-                        break;
-                    }
+                if let Some(redacted) = redact_kv_token(param) {
+                    s = format!("{}{redacted}", &s[..param_start]);
+                    break;
                 }
             }
             i += 1;
@@ -486,28 +714,15 @@ pub(crate) fn redact_path_secrets(path: &str) -> String {
             // userinfo-shaped segment (`alice:secret@host`) must
             // not evade: decode %3D/%3A for detection, and any
             // `x:y@` segment is credential-shaped.
-            let lower = seg.to_ascii_lowercase();
-            for enc in ["%3d", "%3a"] {
-                if let Some(i) = lower.find(enc) {
-                    let k = &seg[..i];
-                    if secret_option_key(k) {
-                        return format!("{k}***");
-                    }
-                }
+            if let Some(redacted) = redact_encoded_kv(seg) {
+                return redacted;
             }
             if let Some(at) = seg.rfind('@') {
                 if seg[..at].contains(':') {
                     return format!("***{}", &seg[at..]);
                 }
             }
-            let kv = seg.split_once('=').or_else(|| seg.split_once(':'));
-            match kv {
-                Some((k, _)) if secret_option_key(k) => {
-                    let sep = if seg.contains('=') { '=' } else { ':' };
-                    format!("{k}{sep}***")
-                }
-                _ => seg.to_string(),
-            }
+            redact_kv_token(seg).unwrap_or_else(|| seg.to_string())
         })
         .collect::<Vec<_>>()
         .join("/")
@@ -518,6 +733,9 @@ pub fn parse_block_stat(text: &str) -> Option<(u64, u64, u64)> {
     // one line, ASCII-space column padding, optional one
     // trailing LF; tab/NBSP/CR/trailing space/second line
     // mint nothing.
+    if text.len() > 4096 {
+        return None;
+    }
     let text = text.strip_suffix('\n').unwrap_or(text);
     if text.is_empty() || text.ends_with(' ') || text.chars().any(|c| c != ' ' && c.is_whitespace())
     {
@@ -563,7 +781,7 @@ pub fn health_signals_from_parts(
 /// NVMe health logs are not read (they need privileged ioctls), so
 /// the best this tool can honestly show is real kernel signals
 /// ([`Health::Signals`]) or `Unknown` with the reason.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Health {
     Unknown(String),
     Signals(HealthSignals),
@@ -572,7 +790,7 @@ pub enum Health {
 impl Health {
     pub fn label(&self) -> String {
         match self {
-            Health::Unknown(why) => format!("Health unknown ({why})"),
+            Health::Unknown(why) => format!("Health unknown ({})", display_safe(why)),
             Health::Signals(s) => match s.attention() {
                 Some(why) => format!(
                     "Needs attention: {why} (kernel signals; SMART/NVMe health log not read)"
@@ -636,11 +854,13 @@ fn pct(part: u64, whole: u64) -> f32 {
     if whole == 0 {
         0.0
     } else {
-        (part as f64 / whole as f64 * 100.0) as f32
+        // Inconsistent usage (free/available above total, from a
+        // hostile or buggy source) must not mint >100% bars.
+        ((part as f64 / whole as f64 * 100.0) as f32).clamp(0.0, 100.0)
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Partition {
     /// Kernel name, e.g. `nvme0n1p2`, `sda1`, `vdc1`.
     pub name: String,
@@ -663,7 +883,16 @@ pub struct Partition {
 
 impl Partition {
     pub fn device_path(&self) -> String {
-        format!("/dev/{}", self.name)
+        // Never mint an escaping path from a hostile name
+        // (`../../etc`): only a plain block-device spelling gets
+        // the `/dev/` prefix; anything else stays the bare name
+        // and every execution path refuses it as implausible.
+        let candidate = format!("/dev/{}", self.name);
+        if clean_block_source(&candidate) {
+            candidate
+        } else {
+            self.name.clone()
+        }
     }
     pub fn is_mounted(&self) -> bool {
         !self.mount_points.is_empty()
@@ -673,13 +902,15 @@ impl Partition {
     }
     pub fn display_name(&self) -> String {
         match &self.label {
-            Some(l) if !l.is_empty() => format!("{} ({})", l, self.name),
-            _ => self.name.clone(),
+            Some(l) if !l.is_empty() => {
+                format!("{} ({})", display_safe(l), display_safe(&self.name))
+            }
+            _ => display_safe(&self.name),
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Disk {
     /// Kernel name, e.g. `nvme0n1`, `sda`, `vdc`, `dm-1`.
     pub name: String,
@@ -713,16 +944,25 @@ impl Disk {
             // device than the snapshot named. Fall back to the
             // kernel name rather than minting an escaping path.
             Some(n) if clean_mapper_name(n) => format!("/dev/mapper/{n}"),
-            _ => format!("/dev/{}", self.name),
+            _ => {
+                let candidate = format!("/dev/{}", self.name);
+                if clean_block_source(&candidate) {
+                    candidate
+                } else {
+                    self.name.clone()
+                }
+            }
         }
     }
     pub fn display_name(&self) -> String {
         if let Some(m) = &self.mapper_name {
-            return format!("{m} ({})", self.name);
+            return format!("{} ({})", display_safe(m), display_safe(&self.name));
         }
         match &self.model {
-            Some(m) if !m.is_empty() => format!("{m} ({})", self.name),
-            _ => self.name.clone(),
+            Some(m) if !m.is_empty() => {
+                format!("{} ({})", display_safe(m), display_safe(&self.name))
+            }
+            _ => display_safe(&self.name),
         }
     }
     pub fn media_label(&self) -> &'static str {
@@ -750,7 +990,7 @@ impl Disk {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Volume {
     /// Mount source as reported, e.g. `/dev/mapper/rv`, `overlay`.
     pub source: String,
@@ -772,6 +1012,140 @@ impl Volume {
     }
 }
 
+// Manual Debug impls: derived Debug would print hand-built
+// labels/models/mount options/sources verbatim, so a secret-shaped
+// field (`password=...` in a label, credential mount options)
+// would leak into logs. Field names/order match the derives;
+// only secret-shaped values are redacted.
+impl std::fmt::Debug for HealthSignals {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HealthSignals")
+            .field("device_state", &debug_redacted_opt(&self.device_state))
+            .field("firmware", &debug_redacted_opt(&self.firmware))
+            .field("transport", &debug_redacted_opt(&self.transport))
+            .field("reads_completed", &self.reads_completed)
+            .field("writes_completed", &self.writes_completed)
+            .field("io_in_progress", &self.io_in_progress)
+            .finish()
+    }
+}
+impl std::fmt::Debug for Health {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Health::Unknown(why) => f
+                .debug_tuple("Unknown")
+                .field(&debug_redacted(why))
+                .finish(),
+            Health::Signals(sig) => f.debug_tuple("Signals").field(sig).finish(),
+        }
+    }
+}
+impl std::fmt::Debug for Partition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Partition")
+            .field("name", &debug_redacted(&self.name))
+            .field("parent", &debug_redacted(&self.parent))
+            .field("number", &self.number)
+            .field("size_bytes", &self.size_bytes)
+            .field("start_sector", &self.start_sector)
+            .field("filesystem", &debug_redacted_opt(&self.filesystem))
+            .field("label", &debug_redacted_opt(&self.label))
+            .field("uuid", &debug_redacted_opt(&self.uuid))
+            .field("mount_points", &debug_redacted_list(&self.mount_points))
+            .field("usage", &self.usage)
+            .field("read_only", &self.read_only)
+            .finish()
+    }
+}
+impl std::fmt::Debug for Disk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Disk")
+            .field("name", &debug_redacted(&self.name))
+            .field("kind", &self.kind)
+            .field("model", &debug_redacted_opt(&self.model))
+            .field("vendor", &debug_redacted_opt(&self.vendor))
+            .field("mapper_name", &debug_redacted_opt(&self.mapper_name))
+            .field("size_bytes", &self.size_bytes)
+            .field("removable", &self.removable)
+            .field("read_only", &self.read_only)
+            .field("rotational", &self.rotational)
+            .field("partitions", &self.partitions)
+            .field("mount_points", &debug_redacted_list(&self.mount_points))
+            .field("filesystem", &debug_redacted_opt(&self.filesystem))
+            .field("label", &debug_redacted_opt(&self.label))
+            .field("uuid", &debug_redacted_opt(&self.uuid))
+            .field("usage", &self.usage)
+            .field("health", &self.health)
+            .finish()
+    }
+}
+impl std::fmt::Debug for Volume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Volume")
+            .field("source", &debug_redacted(&self.source))
+            .field("mount_point", &debug_redacted(&self.mount_point))
+            .field("filesystem", &debug_redacted(&self.filesystem))
+            .field(
+                "options",
+                &redact_secret_tokens(&redact_mount_options(&self.options)),
+            )
+            .field("read_only", &self.read_only)
+            .field("usage", &self.usage)
+            .finish()
+    }
+}
+impl std::fmt::Debug for DiskSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskSnapshot")
+            .field("captured_at", &self.captured_at)
+            .field("disks", &self.disks)
+            .field("volumes", &self.volumes)
+            .field(
+                "shadowed_mount_points",
+                &debug_redacted_list(&self.shadowed_mount_points),
+            )
+            .field("note", &debug_redacted(&self.note))
+            .field("warnings", &debug_redacted_list(&self.warnings))
+            .finish()
+    }
+}
+impl std::fmt::Debug for ProcPartition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcPartition")
+            .field("major", &self.major)
+            .field("minor", &self.minor)
+            .field("size_bytes", &self.size_bytes)
+            .field("name", &debug_redacted(&self.name))
+            .finish()
+    }
+}
+impl std::fmt::Debug for RawDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawDevice")
+            .field("name", &debug_redacted(&self.name))
+            .field("size_bytes", &self.size_bytes)
+            .field("model", &debug_redacted_opt(&self.model))
+            .field("vendor", &debug_redacted_opt(&self.vendor))
+            .field("mapper_name", &debug_redacted_opt(&self.mapper_name))
+            .field("removable", &self.removable)
+            .field("read_only", &self.read_only)
+            .field("rotational", &self.rotational)
+            .field("health_signals", &self.health_signals)
+            .field("partitions", &self.partitions)
+            .finish()
+    }
+}
+impl std::fmt::Debug for RawPartition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawPartition")
+            .field("name", &debug_redacted(&self.name))
+            .field("size_bytes", &self.size_bytes)
+            .field("start_sector", &self.start_sector)
+            .field("read_only", &self.read_only)
+            .finish()
+    }
+}
+
 /// Warning prefix marking a snapshot whose mount knowledge is
 /// incomplete (mount table unreadable, truncated, over the line
 /// cap, or containing records that could not be parsed). Such a
@@ -781,7 +1155,7 @@ impl Volume {
 /// every existing constructor/host) is unchanged.
 pub const MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX: &str = "mount-knowledge-incomplete:";
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct DiskSnapshot {
     /// Unix seconds when this snapshot was captured (0 = unknown,
     /// e.g. a hand-built fixture). See `freshness_label`.
@@ -813,9 +1187,22 @@ impl DiskSnapshot {
     }
     /// Mark mount knowledge incomplete (idempotent per reason).
     pub fn mark_mount_knowledge_incomplete(&mut self, reason: &str) {
+        // Reasons can carry hostile names/paths: redact, escape
+        // and cap them, and cap the warning list itself so a
+        // flood of distinct reasons cannot grow the snapshot
+        // (or its JSON) without bound. The incomplete marker
+        // itself is never dropped by the cap.
+        let reason: String = display_safe(reason).chars().take(512).collect();
         let warning = format!("{MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX} {reason}");
-        if !self.warnings.contains(&warning) {
+        if self.warnings.contains(&warning) {
+            return;
+        }
+        if self.warnings.len() < 128 {
             self.warnings.push(warning);
+        } else if self.mount_knowledge_complete() {
+            self.warnings.push(format!(
+                "{MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX} further warnings suppressed"
+            ));
         }
     }
     pub fn freshness_label(&self, now: i64, max_age_secs: i64) -> String {
@@ -825,36 +1212,53 @@ impl DiskSnapshot {
         // Device-mapper/loop devices usually re-present space that is
         // already counted on a physical/virtual disk; only sum the
         // underlying disks to avoid double counting.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         self.disks
             .iter()
             .filter(|d| {
                 matches!(
                     d.kind,
                     DiskKind::Physical | DiskKind::Virtual | DiskKind::PersistentMemory
-                )
+                ) && seen.insert(d.name.as_str())
             })
             .fold(0u64, |a, d| a.saturating_add(d.size_bytes))
     }
     pub fn partition_count(&self) -> usize {
-        self.disks.iter().map(|d| d.partitions.len()).sum()
+        self.disks
+            .iter()
+            .fold(0usize, |a, d| a.saturating_add(d.partitions.len()))
     }
     pub fn mounted_volume_count(&self) -> usize {
         self.volumes.len()
     }
     /// Usage of the volume mounted at `path`, if present.
     pub fn usage_at(&self, path: &str) -> Option<Usage> {
-        self.volumes
-            .iter()
-            .find(|v| v.mount_point == path)
-            .and_then(|v| v.usage)
+        // Duplicate mount points are ambiguous (stacked layers
+        // have different usage): never first-wins.
+        let mut hits = self.volumes.iter().filter(|v| v.mount_point == path);
+        match (hits.next(), hits.next()) {
+            (Some(v), None) => v.usage,
+            _ => None,
+        }
     }
     pub fn find_disk(&self, id: &str) -> Option<&Disk> {
-        self.disks.iter().find(|d| d.name == id)
+        // A duplicated kernel name names no single disk.
+        let mut hits = self.disks.iter().filter(|d| d.name == id);
+        match (hits.next(), hits.next()) {
+            (Some(d), None) => Some(d),
+            _ => None,
+        }
     }
     pub fn find_partition(&self, id: &str) -> Option<(&Disk, &Partition)> {
-        self.disks
+        let mut hits = self
+            .disks
             .iter()
-            .find_map(|d| d.partitions.iter().find(|p| p.name == id).map(|p| (d, p)))
+            .flat_map(|d| d.partitions.iter().map(move |p| (d, p)))
+            .filter(|(_, p)| p.name == id);
+        match (hits.next(), hits.next()) {
+            (Some(hit), None) => Some(hit),
+            _ => None,
+        }
     }
 }
 
@@ -1034,13 +1438,15 @@ pub fn escape_mount_display(s: &str) -> String {
     out
 }
 
-/// Join mount points for display, escaped (see above).
+/// Join mount points for display, escaped and secret-redacted
+/// (see above), capped so a hostile mount list cannot mint an
+/// unbounded display string.
 pub fn display_mounts(mounts: &[String]) -> String {
-    mounts
-        .iter()
-        .map(|m| escape_mount_display(m))
-        .collect::<Vec<_>>()
-        .join(", ")
+    let mut out: Vec<String> = mounts.iter().take(64).map(|m| display_safe(m)).collect();
+    if mounts.len() > 64 {
+        out.push(format!("… and {} more", mounts.len() - 64));
+    }
+    out.join(", ")
 }
 
 /// Mount points whose unmount/format must always be refused.
@@ -1049,6 +1455,31 @@ pub fn display_mounts(mounts: &[String]) -> String {
 /// just as much as the parent mount. Removable-media locations
 /// are the exception and are never system mounts.
 pub fn is_system_mount(path: &str) -> bool {
+    // Fail closed on spellings that cannot be a plain absolute
+    // mount point: empty, relative (`home/alice`), drive-relative
+    // (`C:Windows`), UNC/device paths (`\\server\share`,
+    // `\\?\C:\Windows`), and control/format-spoof characters
+    // (tab/newline are legal in a mount point and stay allowed).
+    // A hand-built volume with such a mount point must never read
+    // as a removable data mount.
+    if path.is_empty()
+        || path.starts_with("\\\\")
+        || path
+            .chars()
+            .any(|c| (c.is_control() && !matches!(c, '\t' | '\n')) || is_format_spoof(c))
+    {
+        return true;
+    }
+    {
+        let b = path.as_bytes();
+        let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+        if !drive && !path.starts_with('/') {
+            return true;
+        }
+        if drive && b.len() > 2 && !matches!(b[2], b'/' | b'\\') {
+            return true;
+        }
+    }
     if path.split('/').any(|c| c == "." || c == "..") {
         return true;
     }
@@ -1159,37 +1590,45 @@ pub fn is_windows_system_mount(path: &str) -> bool {
 }
 
 pub fn is_pseudo_fs(fs: &str) -> bool {
-    matches!(
-        fs,
-        "proc"
-            | "sysfs"
-            | "devtmpfs"
-            | "devpts"
-            | "cgroup"
-            | "cgroup2"
-            | "pstore"
-            | "securityfs"
-            | "debugfs"
-            | "tracefs"
-            | "configfs"
-            | "fusectl"
-            | "mqueue"
-            | "hugetlbfs"
-            | "binfmt_misc"
-            | "autofs"
-            | "bpf"
-            | "nsfs"
-            | "ramfs"
-            | "efivarfs"
-            | "selinuxfs"
-            | "rpc_pipefs"
-            | "fuse.portal"
-    )
+    // Kernel fstype names are lowercase; a case variant in a
+    // hand-built volume is the same pseudo filesystem, not a
+    // data volume to probe or offer for unmount.
+    [
+        "proc",
+        "sysfs",
+        "devtmpfs",
+        "devpts",
+        "cgroup",
+        "cgroup2",
+        "pstore",
+        "securityfs",
+        "debugfs",
+        "tracefs",
+        "configfs",
+        "fusectl",
+        "mqueue",
+        "hugetlbfs",
+        "binfmt_misc",
+        "autofs",
+        "bpf",
+        "nsfs",
+        "ramfs",
+        "efivarfs",
+        "selinuxfs",
+        "smackfs",
+        "rpc_pipefs",
+        "nfsd",
+        "resctrl",
+        "xenfs",
+        "fuse.portal",
+    ]
+    .iter()
+    .any(|p| fs.eq_ignore_ascii_case(p))
 }
 
 // ---------- parsers (pure, unit-tested) ----------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProcPartition {
     pub major: u32,
     pub minor: u32,
@@ -1199,23 +1638,62 @@ pub struct ProcPartition {
 
 /// Parse `/proc/partitions`. `#blocks` is in 1 KiB units.
 pub fn parse_proc_partitions(text: &str) -> Vec<ProcPartition> {
+    parse_proc_partitions_checked(text).0
+}
+
+/// Like [`parse_proc_partitions`], plus whether the table was
+/// read completely: `false` on a missing final newline (a
+/// truncated last record), interior blank lines, more than 8192
+/// records, duplicate names/ids, or any non-header row that
+/// could not be parsed. A skipped row could be the partition
+/// holding a system mount, so skipping is never "absent".
+pub fn parse_proc_partitions_checked(text: &str) -> (Vec<ProcPartition>, bool) {
     let mut out: Vec<ProcPartition> = Vec::new();
+    let mut complete = !text.is_empty() && text.ends_with('\n');
+    let mut header_seen = false;
+    let mut seen_records = 0usize;
     // Hash dedupe: a linear scan per row is quadratic on a
     // crafted 8192-row file.
     let mut seen_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut seen_ids: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
-    for line in text.split('\n').take(8192) {
+    let mut lines = text.split('\n').peekable();
+    let mut idx = 0usize;
+    while let Some(line) = lines.next() {
+        let is_last = lines.peek().is_none();
+        let cur = idx;
+        idx += 1;
+        if line.is_empty() {
+            // The final empty segment is the trailing newline;
+            // one blank line after the kernel header is kernel
+            // shape. Any other blank line is a lost record.
+            if !(is_last && text.ends_with('\n')) && !(cur == 1 && header_seen) {
+                complete = false;
+            }
+            continue;
+        }
+        if cur == 0 && line == "major minor  #blocks  name" {
+            header_seen = true;
+            continue;
+        }
+        seen_records += 1;
+        if seen_records > 8192 {
+            complete = false;
+            break;
+        }
         if line.len() > 4096 {
+            complete = false;
             continue;
         }
         // Kernel shape only (proof168): ASCII spaces (leading
         // padding is the kernel's column alignment), no tab/
         // NBSP/CR/trailing padding.
         if line.ends_with(' ') || line.chars().any(|c| c != ' ' && c.is_whitespace()) {
+            complete = false;
             continue;
         }
         let f: Vec<&str> = line.split(' ').filter(|x| !x.is_empty()).collect();
         if f.len() != 4 {
+            complete = false;
             continue;
         }
         let (Some(major), Some(minor), Some(blocks)) = (
@@ -1223,9 +1701,11 @@ pub fn parse_proc_partitions(text: &str) -> Vec<ProcPartition> {
             canonical_u64(f[1]).and_then(|v| u32::try_from(v).ok()),
             canonical_u64(f[2]),
         ) else {
-            continue; // header line / non-canonical
+            complete = false;
+            continue;
         };
         let Some(size_bytes) = blocks.checked_mul(1024) else {
+            complete = false;
             continue;
         };
         if (major, minor) == (0, 0)
@@ -1233,6 +1713,7 @@ pub fn parse_proc_partitions(text: &str) -> Vec<ProcPartition> {
             || seen_names.contains(f[3])
             || seen_ids.contains(&(major, minor))
         {
+            complete = false;
             continue;
         }
         seen_names.insert(f[3]);
@@ -1244,7 +1725,10 @@ pub fn parse_proc_partitions(text: &str) -> Vec<ProcPartition> {
             name: f[3].to_string(),
         });
     }
-    out
+    if seen_records == 0 && !header_seen {
+        complete = false;
+    }
+    (out, complete)
 }
 
 /// `/proc/mounts` escapes space/tab/newline/backslash as octal.
@@ -1311,12 +1795,17 @@ pub fn parse_proc_mounts(text: &str) -> Vec<Volume> {
 /// target a system mount, so skipping is never "unmounted").
 pub fn parse_proc_mounts_checked(text: &str) -> (Vec<Volume>, bool) {
     let mut out = Vec::new();
-    let mut complete = true;
-    let mut lines = text.split('\n');
-    // One trailing empty segment is the final newline, not a record.
+    // A missing final newline means the last record may be
+    // truncated (`/hom` for `/home`); an interior blank line is
+    // a lost record. Both are incomplete, never "unmounted".
+    let mut complete = !text.is_empty() && text.ends_with('\n');
+    let mut lines = text.split('\n').peekable();
     let mut seen = 0usize;
-    for line in lines.by_ref() {
+    while let Some(line) = lines.next() {
         if line.is_empty() {
+            if !(lines.peek().is_none() && text.ends_with('\n')) {
+                complete = false;
+            }
             continue;
         }
         seen += 1;
@@ -1328,7 +1817,8 @@ pub fn parse_proc_mounts_checked(text: &str) -> (Vec<Volume>, bool) {
         // leading/trailing padding, tab/NBSP/CR mint no record.
         // (Escaped \011/\012 inside a field are fine: they are
         // backslash sequences in the record, decoded below.)
-        if line.starts_with(' ')
+        if line.len() > 16384
+            || line.starts_with(' ')
             || line.ends_with(' ')
             || line.contains("  ")
             || line.chars().any(|c| c != ' ' && c.is_whitespace())
@@ -1337,8 +1827,7 @@ pub fn parse_proc_mounts_checked(text: &str) -> (Vec<Volume>, bool) {
             continue;
         }
         let f: Vec<&str> = line.split(' ').collect();
-        if line.len() > 16384
-            || f.len() != 6
+        if f.len() != 6
             || f[2].len() > 64
             || f[3].len() > 4096
             || f[3].split(',').count() > 128
@@ -1454,7 +1943,7 @@ pub fn sample_disks() -> DiskSnapshot {
 
 /// Raw per-device facts gathered from sysfs, kept separate from
 /// assembly so assembly is unit-testable without a real machine.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct RawDevice {
     pub name: String,
     pub size_bytes: u64,
@@ -1469,7 +1958,7 @@ pub struct RawDevice {
     pub partitions: Vec<RawPartition>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct RawPartition {
     pub name: String,
     pub size_bytes: u64,
@@ -1477,9 +1966,76 @@ pub struct RawPartition {
     pub read_only: bool,
 }
 
+fn push_capped_warning(warnings: &mut Vec<String>, warning: String) {
+    let warning = match warning.char_indices().nth(640) {
+        Some((i, _)) => format!("{}…[truncated]", &warning[..i]),
+        None => warning,
+    };
+    if warnings.contains(&warning) {
+        return;
+    }
+    if warnings.len() < 128 {
+        warnings.push(warning);
+    } else if !warnings
+        .iter()
+        .any(|w| w.starts_with(MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX))
+    {
+        warnings.push(format!(
+            "{MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX} further warnings suppressed"
+        ));
+    }
+}
+
+/// udev escapes label bytes as `\xNN` in `/dev/disk/by-label/`
+/// names (a space is `\x20`, a slash `\x2f`); a mount source
+/// naming that path carries the escaped spelling.
+fn decode_udev_escape(s: &str) -> Option<String> {
+    if !s.contains('\\') {
+        return Some(s.to_string());
+    }
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if i + 3 >= bytes.len() || bytes[i + 1] != b'x' {
+                return None;
+            }
+            let hi = (bytes[i + 2] as char).to_digit(16)?;
+            let lo = (bytes[i + 3] as char).to_digit(16)?;
+            out.push((hi * 16 + lo) as u8);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn is_block_like_source(source: &str) -> bool {
+    source.starts_with("/dev/")
+        && !matches!(
+            source,
+            "/dev/null"
+                | "/dev/zero"
+                | "/dev/full"
+                | "/dev/random"
+                | "/dev/urandom"
+                | "/dev/mapper/control"
+        )
+}
+
 /// Assemble a snapshot from raw devices + mounts + label/uuid maps +
 /// a usage lookup. Pure: the Linux sampler feeds it real data, tests
 /// feed it fixtures.
+///
+/// Hand-built input is revalidated like parsed input: counts and
+/// field lengths are capped, duplicate/invalid device or partition
+/// names, parent mismatches, out-of-bounds or overlapping
+/// partitions, and mounts that cannot be attributed to a known
+/// device all mark mount knowledge incomplete (mutations fail
+/// closed) rather than minting a clean-looking snapshot.
 pub fn assemble_snapshot(
     devices: Vec<RawDevice>,
     mounts: Vec<Volume>,
@@ -1488,16 +2044,178 @@ pub fn assemble_snapshot(
     usage_for: &dyn Fn(&str) -> Option<Usage>,
 ) -> DiskSnapshot {
     let mut warnings: Vec<String> = Vec::new();
-    // Attach usage to every mount first; attribution below uses
-    // the full list, display volumes are de-duplicated from it.
+    let incomplete = |warnings: &mut Vec<String>, reason: String| {
+        push_capped_warning(
+            warnings,
+            format!("{MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX} {reason}"),
+        );
+    };
+
+    // --- caps on unbounded hand-built input ---
+    let mut devices = devices;
+    if devices.len() > 8192 {
+        incomplete(
+            &mut warnings,
+            format!("device list truncated at 8192 of {} entries", devices.len()),
+        );
+        devices.truncate(8192);
+    }
+    let mut partition_budget = 65_536usize;
+    for dev in &mut devices {
+        if dev.partitions.len() > partition_budget {
+            incomplete(
+                &mut warnings,
+                format!(
+                    "partition list for {} truncated by the total partition cap",
+                    display_safe(&dev.name)
+                ),
+            );
+            dev.partitions.truncate(partition_budget);
+        }
+        partition_budget = partition_budget.saturating_sub(dev.partitions.len());
+        // Display/identity strings are sanitised and capped like
+        // sysfs reads; a hostile model/mapper/health string must
+        // not reach display/JSON/Debug verbatim.
+        let clean_opt = |v: &Option<String>| -> Option<String> {
+            v.as_deref()
+                .map(|t| sanitize_untrusted(t.trim(), 512))
+                .filter(|t| !t.is_empty())
+        };
+        dev.model = clean_opt(&dev.model);
+        dev.vendor = clean_opt(&dev.vendor);
+        if let Some(sig) = &mut dev.health_signals {
+            sig.device_state = clean_opt(&sig.device_state);
+            sig.firmware = clean_opt(&sig.firmware);
+            sig.transport = clean_opt(&sig.transport);
+        }
+    }
+
+    // --- label/uuid maps: cleaned, capped, reverse-indexed ---
+    // A label/uuid claimed by two kernels is ambiguous: mounts
+    // naming it by-label/by-uuid attribute to neither.
+    let clean_identity_map = |map: &HashMap<String, String>,
+                              cap: usize,
+                              warnings: &mut Vec<String>|
+     -> (HashMap<String, String>, HashMap<String, String>) {
+        let mut by_kernel: HashMap<String, String> = HashMap::new();
+        let mut by_value: HashMap<String, String> = HashMap::new();
+        let mut poisoned: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if map.len() > 8192 {
+            push_capped_warning(
+                warnings,
+                format!(
+                    "{MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX} label/uuid map truncated at 8192 entries"
+                ),
+            );
+        }
+        for (kernel, value) in map.iter().take(8192) {
+            let cleaned = sanitize_untrusted(value, cap);
+            if !clean_device_name(kernel) || cleaned.is_empty() || cleaned != *value {
+                push_capped_warning(
+                    warnings,
+                    format!(
+                        "{MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX} label/uuid for {} is not a clean identity",
+                        display_safe(kernel)
+                    ),
+                );
+                continue;
+            }
+            by_kernel.insert(kernel.clone(), cleaned.clone());
+            match by_value.get(&cleaned) {
+                Some(existing) if existing != kernel => {
+                    by_value.remove(&cleaned);
+                    poisoned.insert(cleaned);
+                }
+                _ => {
+                    if !poisoned.contains(&cleaned) {
+                        by_value.insert(cleaned, kernel.clone());
+                    }
+                }
+            }
+        }
+        if !poisoned.is_empty() {
+            push_capped_warning(
+                warnings,
+                format!(
+                    "{MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX} {} label/uuid value(s) claimed by multiple devices; mounts naming them are not attributed",
+                    poisoned.len()
+                ),
+            );
+        }
+        (by_kernel, by_value)
+    };
+    let (labels, kernel_by_label) = clean_identity_map(labels, 256, &mut warnings);
+    let (uuids, kernel_by_uuid) = clean_identity_map(uuids, 128, &mut warnings);
+    let resolve_by_id = |source: &str| -> Option<String> {
+        if let Some(tail) = source.strip_prefix("/dev/disk/by-uuid/") {
+            if tail.contains('/') {
+                return None;
+            }
+            let value = decode_udev_escape(tail)?;
+            return kernel_by_uuid.get(&value).cloned();
+        }
+        if let Some(tail) = source.strip_prefix("/dev/disk/by-label/") {
+            if tail.contains('/') {
+                return None;
+            }
+            let value = decode_udev_escape(tail)?;
+            return kernel_by_label.get(&value).cloned();
+        }
+        None
+    };
+
+    // --- mounts: validated, redacted, capped ---
     let mut mounts = mounts;
-    // Hand-built volumes get the same credential redaction as
-    // parsed ones before they can reach display/JSON/audit.
-    for v in &mut mounts {
+    if mounts.len() > MAX_MOUNT_RECORDS {
+        incomplete(
+            &mut warnings,
+            format!(
+                "mount list truncated at {MAX_MOUNT_RECORDS} of {} entries",
+                mounts.len()
+            ),
+        );
+        mounts.truncate(MAX_MOUNT_RECORDS);
+    }
+    let mut valid_mounts: Vec<Volume> = Vec::with_capacity(mounts.len());
+    for mut v in mounts {
+        let valid = !v.source.is_empty()
+            && v.source.len() <= 4096
+            && v.mount_point.len() <= 4096
+            && v.options.len() <= 4096
+            && v.filesystem.len() <= 64
+            && !v.filesystem.is_empty()
+            && v.filesystem
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            && v.mount_point.starts_with('/')
+            && !v.mount_point.contains("//")
+            && (v.mount_point.len() == 1 || !v.mount_point.ends_with('/'))
+            && !v.mount_point.split('/').any(|c| c == "." || c == "..")
+            && clean_mount_field(&v.source)
+            && clean_mount_field(&v.mount_point)
+            && v.options
+                .chars()
+                .all(|c| !c.is_control() && !is_format_spoof(c));
+        if !valid {
+            incomplete(
+                &mut warnings,
+                format!(
+                    "mount {} from {} is not a clean mount record; it is not attributed",
+                    display_safe(&v.mount_point),
+                    display_safe(&v.source)
+                ),
+            );
+            continue;
+        }
+        // Hand-built volumes get the same credential redaction as
+        // parsed ones before they can reach display/JSON/audit.
         v.source = redact_mount_source(&v.source);
         v.options = redact_mount_options(&v.options);
         v.mount_point = redact_path_secrets(&v.mount_point);
+        valid_mounts.push(v);
     }
+    let mut mounts = valid_mounts;
+
     // Usage once per distinct mount point (stacked/bind mounts
     // share the point; a stale network mount must not be probed
     // once per layer), and never for pseudo filesystems.
@@ -1510,13 +2228,16 @@ pub fn assemble_snapshot(
         }
     }
     // A block mount that is not the last mount on its point is
-    // shadowed by the stacked layer above it.
+    // shadowed by the stacked layer above it. (Last-index map:
+    // a per-mount scan is quadratic on a crafted mount list.)
+    let mut last_on_point: HashMap<&str, usize> = HashMap::new();
+    for (i, v) in mounts.iter().enumerate() {
+        last_on_point.insert(v.mount_point.as_str(), i);
+    }
     let mut shadowed_mount_points: Vec<String> = Vec::new();
     for (i, v) in mounts.iter().enumerate() {
-        if clean_block_source(&v.source)
-            && mounts[i + 1..]
-                .iter()
-                .any(|o| o.mount_point == v.mount_point)
+        if is_block_like_source(&v.source)
+            && last_on_point.get(v.mount_point.as_str()).copied() != Some(i)
             && !shadowed_mount_points.contains(&v.mount_point)
         {
             shadowed_mount_points.push(v.mount_point.clone());
@@ -1527,13 +2248,19 @@ pub fn assemble_snapshot(
     // de-duplicate mount points keeping the last (topmost) layer.
     // Shadowed and file-bind mounts are NOT dropped from device
     // mount state: attribution below reads `mounts`, not `volumes`.
+    // The file check is cached per point: metadata on a stale
+    // network mount can block, and stacked layers share the point.
     let mut by_mount: HashMap<String, Volume> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
+    let mut is_file_by_point: HashMap<String, bool> = HashMap::new();
     for v in &mounts {
         if v.is_pseudo() {
             continue;
         }
-        if std::fs::metadata(&v.mount_point).is_ok_and(|m| m.is_file()) {
+        let is_file = *is_file_by_point
+            .entry(v.mount_point.clone())
+            .or_insert_with(|| std::fs::metadata(&v.mount_point).is_ok_and(|m| m.is_file()));
+        if is_file {
             continue;
         }
         if !by_mount.contains_key(&v.mount_point) {
@@ -1544,15 +2271,135 @@ pub fn assemble_snapshot(
     let mut volumes: Vec<Volume> = order.iter().filter_map(|m| by_mount.remove(m)).collect();
     volumes.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
 
+    // --- device/partition identity validation ---
+    {
+        let mut seen_devices: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut seen_partitions: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for dev in &devices {
+            if !clean_device_name(&dev.name) {
+                incomplete(
+                    &mut warnings,
+                    format!("device name {} is not clean", display_safe(&dev.name)),
+                );
+            }
+            if !seen_devices.insert(dev.name.as_str()) {
+                incomplete(
+                    &mut warnings,
+                    format!(
+                        "duplicate device name {}; attribution is ambiguous",
+                        display_safe(&dev.name)
+                    ),
+                );
+            }
+            if let Some(m) = &dev.mapper_name {
+                if !clean_mapper_name(m) {
+                    incomplete(
+                        &mut warnings,
+                        format!(
+                            "mapper name {} for {} is not a clean mapper name; its mounts are not attributed",
+                            display_safe(m),
+                            display_safe(&dev.name)
+                        ),
+                    );
+                }
+            }
+            // Bounds and overlap: a partition claiming space past
+            // the end of its disk, or two partitions claiming the
+            // same sectors, is unknown state, not a layout.
+            let mut ranges: Vec<(u64, u64, &str)> = Vec::new();
+            for part in &dev.partitions {
+                if !clean_device_name(&part.name) {
+                    incomplete(
+                        &mut warnings,
+                        format!("partition name {} is not clean", display_safe(&part.name)),
+                    );
+                }
+                if !seen_partitions.insert(part.name.as_str()) {
+                    incomplete(
+                        &mut warnings,
+                        format!(
+                            "duplicate partition name {}; attribution is ambiguous",
+                            display_safe(&part.name)
+                        ),
+                    );
+                }
+                if let Some(parent) = parent_disk_name(&part.name) {
+                    if parent != dev.name {
+                        incomplete(
+                            &mut warnings,
+                            format!(
+                                "partition {} belongs to {}, not {}",
+                                display_safe(&part.name),
+                                display_safe(&parent),
+                                display_safe(&dev.name)
+                            ),
+                        );
+                    }
+                }
+                if dev.size_bytes > 0 && part.size_bytes > dev.size_bytes {
+                    incomplete(
+                        &mut warnings,
+                        format!(
+                            "partition {} is larger than its disk {}",
+                            display_safe(&part.name),
+                            display_safe(&dev.name)
+                        ),
+                    );
+                }
+                if let Some(start) = part.start_sector {
+                    let end = start
+                        .checked_mul(512)
+                        .and_then(|b| b.checked_add(part.size_bytes));
+                    match end {
+                        Some(end) if dev.size_bytes == 0 || end <= dev.size_bytes => {
+                            if part.size_bytes > 0 {
+                                ranges.push((start * 512, end, part.name.as_str()));
+                            }
+                        }
+                        _ => incomplete(
+                            &mut warnings,
+                            format!(
+                                "partition {} extends past the end of {}",
+                                display_safe(&part.name),
+                                display_safe(&dev.name)
+                            ),
+                        ),
+                    }
+                }
+            }
+            ranges.sort_by_key(|r| r.0);
+            for pair in ranges.windows(2) {
+                if pair[1].0 < pair[0].1 {
+                    incomplete(
+                        &mut warnings,
+                        format!(
+                            "partitions {} and {} overlap on {}",
+                            display_safe(pair[0].2),
+                            display_safe(pair[1].2),
+                            display_safe(&dev.name)
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
     // Index mounts by the kernel device they came from, resolving
-    // /dev/<name> and /dev/mapper/<mapper-name> spellings. A
-    // mapper name claimed by two devices is ambiguous: attribute
-    // its mounts to neither (first/last-wins could mark the wrong
-    // device mounted — or, worse, the right one unmounted).
+    // /dev/<name>, /dev/mapper/<mapper-name> and
+    // /dev/disk/by-{uuid,label}/<value> spellings. A mapper name
+    // claimed by two devices is ambiguous: attribute its mounts
+    // to neither (first/last-wins could mark the wrong device
+    // mounted — or, worse, the right one unmounted). A by-uuid /
+    // by-label mount must attribute exactly like a /dev/<name>
+    // mount: resolving it only to suppress the unattributed
+    // warning would read a mounted filesystem as unmounted.
     let mut mapper_to_kernel: HashMap<String, String> = HashMap::new();
     let mut ambiguous_mappers: Vec<String> = Vec::new();
     for d in &devices {
         if let Some(m) = &d.mapper_name {
+            if !clean_mapper_name(m) {
+                continue;
+            }
             match mapper_to_kernel.get(m) {
                 Some(existing) if existing != &d.name => {
                     if !ambiguous_mappers.contains(m) {
@@ -1567,68 +2414,60 @@ pub fn assemble_snapshot(
     }
     for m in &ambiguous_mappers {
         mapper_to_kernel.remove(m);
-        warnings.push(format!(
-            "{MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX} duplicate mapper name {m:?} \
-             claimed by multiple devices; its mounts are not attributed"
-        ));
+        incomplete(
+            &mut warnings,
+            format!(
+                "duplicate mapper name {} claimed by multiple devices; its mounts are not attributed",
+                display_safe(m)
+            ),
+        );
     }
+    let known: std::collections::HashSet<&str> = devices
+        .iter()
+        .flat_map(|d| {
+            std::iter::once(d.name.as_str()).chain(d.partitions.iter().map(|p| p.name.as_str()))
+        })
+        .collect();
+    let resolve_mount = |v: &Volume| -> Option<String> {
+        kernel_name_for_source(&v.source, &mapper_to_kernel)
+            .or_else(|| resolve_by_id(&v.source))
+            .filter(|k| known.contains(k.as_str()))
+    };
     let mut mounts_by_device: HashMap<String, Vec<&Volume>> = HashMap::new();
     for v in &mounts {
-        if let Some(kernel) = kernel_name_for_source(&v.source, &mapper_to_kernel) {
+        if let Some(kernel) = resolve_mount(v) {
             mounts_by_device.entry(kernel).or_default().push(v);
         }
     }
 
     // A block-device mount that cannot be attributed to a known
-    // device (`/dev/root`, `/dev/disk/by-uuid/...`, mapper name
-    // unreadable) must not read as "everything else unmounted":
-    // mount knowledge is incomplete and mutations fail closed.
-    {
-        let known: std::collections::HashSet<&str> = devices
-            .iter()
-            .flat_map(|d| {
-                std::iter::once(d.name.as_str()).chain(d.partitions.iter().map(|p| p.name.as_str()))
-            })
-            .collect();
-        for v in &mounts {
-            if v.is_pseudo() {
-                continue;
-            }
-            let by_id = v
-                .source
-                .strip_prefix("/dev/disk/by-uuid/")
-                .and_then(|u| uuids.iter().find(|(_, v)| v.as_str() == u))
-                .or_else(|| {
-                    v.source
-                        .strip_prefix("/dev/disk/by-label/")
-                        .and_then(|l| labels.iter().find(|(_, v)| v.as_str() == l))
-                })
-                .map(|(k, _)| k.clone());
-            let attributed = kernel_name_for_source(&v.source, &mapper_to_kernel)
-                .or(by_id)
-                .is_some_and(|k| known.contains(k.as_str()));
-            let block_like = v.source.starts_with("/dev/")
-                && !matches!(
-                    v.source.as_str(),
-                    "/dev/null" | "/dev/zero" | "/dev/full" | "/dev/random" | "/dev/urandom"
-                );
-            if block_like && !attributed {
-                warnings.push(format!(
-                    "{MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX} mount {} from {} \
-                     could not be attributed to a known device",
-                    redact_path_secrets(&v.mount_point),
-                    redact_mount_source(&v.source)
-                ));
-            }
+    // device (`/dev/root`, an unknown by-uuid value, a mapper
+    // name unreadable) must not read as "everything else
+    // unmounted": mount knowledge is incomplete and mutations
+    // fail closed.
+    for v in &mounts {
+        if v.is_pseudo() {
+            continue;
+        }
+        if is_block_like_source(&v.source) && resolve_mount(v).is_none() {
+            incomplete(
+                &mut warnings,
+                format!(
+                    "mount {} from {} could not be attributed to a known device",
+                    display_safe(&v.mount_point),
+                    display_safe(&v.source)
+                ),
+            );
         }
     }
 
     // Distinct mount points per device, kernel order preserved.
     let distinct_points = |ms: Option<&Vec<&Volume>>| -> Vec<String> {
         let mut pts: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         if let Some(ms) = ms {
             for v in ms {
-                if !pts.contains(&v.mount_point) {
+                if seen.insert(v.mount_point.as_str()) {
                     pts.push(v.mount_point.clone());
                 }
             }
@@ -1643,11 +2482,13 @@ pub fn assemble_snapshot(
             // device carrying partitions or mounts is unknown
             // state, not noise.
             if !dev.partitions.is_empty() || mounts_by_device.contains_key(&dev.name) {
-                warnings.push(format!(
-                    "{MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX} device {} reports \
-                     zero size but has partitions or mounts",
-                    dev.name
-                ));
+                incomplete(
+                    &mut warnings,
+                    format!(
+                        "device {} reports zero size but has partitions or mounts",
+                        display_safe(&dev.name)
+                    ),
+                );
             }
             continue;
         }
@@ -1673,7 +2514,12 @@ pub fn assemble_snapshot(
                 }
             })
             .collect();
-        partitions.sort_by_key(|p| p.number.unwrap_or(u32::MAX));
+        partitions.sort_by(|a, b| {
+            a.number
+                .unwrap_or(u32::MAX)
+                .cmp(&b.number.unwrap_or(u32::MAX))
+                .then_with(|| a.name.cmp(&b.name))
+        });
 
         let own = mounts_by_device.get(&dev.name);
         disks.push(Disk {
@@ -1719,19 +2565,22 @@ pub fn assemble_snapshot(
 }
 
 /// `/dev/sda1` -> `sda1`; `/dev/mapper/vg-lv` -> kernel `dm-N` via
-/// the mapper map; anything else (overlay, tmpfs, network) -> None.
+/// the mapper map; anything else (overlay, tmpfs, network,
+/// traversal, reserved nodes like `/dev/null`) -> None. Only a
+/// plain block-device spelling mints a kernel name: `/dev/..`,
+/// `/dev/-x` or `/dev/mapper/../../sda` must never attribute a
+/// mount to a device the record did not name.
 pub fn kernel_name_for_source(
     source: &str,
     mapper_to_kernel: &HashMap<String, String>,
 ) -> Option<String> {
+    if !clean_block_source(source) {
+        return None;
+    }
     if let Some(rest) = source.strip_prefix("/dev/mapper/") {
         return mapper_to_kernel.get(rest).cloned();
     }
-    let rest = source.strip_prefix("/dev/")?;
-    if rest.contains('/') {
-        return None;
-    }
-    Some(rest.to_string())
+    source.strip_prefix("/dev/").map(str::to_string)
 }
 
 #[cfg(target_os = "linux")]
@@ -1789,15 +2638,28 @@ fn sample_linux() -> DiskSnapshot {
                         continue;
                     }
                 };
-                let name = entry.file_name().to_string_lossy().into_owned();
+                // Exact UTF-8 only: a lossy name mints a device
+                // identity (`sda�`) that no mount can match.
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    incomplete_reasons.push("/sys/block entry name is not valid UTF-8".into());
+                    continue;
+                };
                 if !clean_device_name(&name) {
                     incomplete_reasons.push(format!(
-                        "/sys/block entry {name:?} is not a clean device name"
+                        "/sys/block entry {} is not a clean device name",
+                        display_safe(&name)
                     ));
                     continue;
                 }
-                let (device, mut reasons) = read_sysfs_device(&name);
-                incomplete_reasons.append(&mut reasons);
+                let (device, reasons) = read_sysfs_device(&name);
+                // Cap accumulated reasons: mark_* caps the
+                // snapshot list, but the accumulator itself must
+                // not grow per-device without bound.
+                for reason in reasons {
+                    if incomplete_reasons.len() < 128 {
+                        incomplete_reasons.push(reason);
+                    }
+                }
                 devices.push(device);
             }
         }
@@ -1815,7 +2677,30 @@ fn sample_linux() -> DiskSnapshot {
                         incomplete_reasons
                             .push("/proc/partitions exceeds the 4 MiB read cap".into());
                     }
-                    devices = devices_from_proc_partitions(&parse_proc_partitions(&text));
+                    let (parts, complete) = parse_proc_partitions_checked(&text);
+                    if !complete {
+                        incomplete_reasons.push(
+                            "/proc/partitions is truncated or has records that could not be parsed"
+                                .into(),
+                        );
+                    }
+                    // An orphan partition (parent disk absent) is
+                    // dropped by grouping; that is unknown state,
+                    // not proof the partition does not exist.
+                    let disk_names: std::collections::HashSet<&str> = parts
+                        .iter()
+                        .filter(|p| parent_disk_name(&p.name).is_none())
+                        .map(|p| p.name.as_str())
+                        .collect();
+                    if parts.iter().any(|p| {
+                        parent_disk_name(&p.name)
+                            .is_some_and(|parent| !disk_names.contains(parent.as_str()))
+                    }) {
+                        incomplete_reasons.push(
+                            "/proc/partitions has a partition whose parent disk is absent".into(),
+                        );
+                    }
+                    devices = devices_from_proc_partitions(&parts);
                 }
                 None => incomplete_reasons.push("/proc/partitions is unreadable".into()),
             }
@@ -1895,7 +2780,12 @@ fn read_sysfs_device(name: &str) -> (RawDevice, Vec<String>) {
                         continue;
                     }
                 };
-                let pname = entry.file_name().to_string_lossy().into_owned();
+                let Some(pname) = entry.file_name().to_str().map(str::to_string) else {
+                    incomplete.push(format!(
+                        "/sys/block/{name} has a partition entry whose name is not valid UTF-8"
+                    ));
+                    continue;
+                };
                 if !clean_device_name(&pname) {
                     continue;
                 }
@@ -1939,6 +2829,12 @@ fn read_sysfs_device(name: &str) -> (RawDevice, Vec<String>) {
     if size_bytes.is_none() || removable.is_none() || read_only.is_none() {
         incomplete.push(format!(
             "device {name} size/removable/read-only state unreadable"
+        ));
+    }
+    if incomplete.len() > 16 {
+        incomplete.truncate(16);
+        incomplete.push(format!(
+            "/sys/block/{name} has further unreadable state (reasons suppressed)"
         ));
     }
     (
@@ -1987,13 +2883,15 @@ fn read_health_signals(name: &str, read: &dyn Fn(&str) -> Option<String>) -> Hea
     health_signals_from_parts(state, firmware, transport, read("stat").as_deref())
 }
 
-/// `nvme0n1` -> `nvme0`; anything else -> `None`.
+/// `nvme0n1` -> `nvme0`, multipath `nvme0c0n1` -> `nvme0`;
+/// anything else (a bare controller, a partition-less spelling
+/// with a non-numeric namespace) -> `None`.
 pub fn nvme_controller_name(name: &str) -> Option<String> {
-    let rest = name.strip_prefix("nvme")?;
-    let digits: usize = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-    if digits == 0 || !rest[digits..].starts_with('n') {
+    if !nvme_namespace_name(name) {
         return None;
     }
+    let rest = name.strip_prefix("nvme")?;
+    let digits: usize = rest.chars().take_while(|c| c.is_ascii_digit()).count();
     Some(format!("nvme{}", &rest[..digits]))
 }
 
@@ -2002,7 +2900,7 @@ pub fn nvme_controller_name(name: &str) -> Option<String> {
 #[cfg(target_os = "linux")]
 fn read_disk_by(kind: &str) -> (HashMap<String, String>, bool) {
     let mut map: HashMap<String, String> = HashMap::new();
-    let mut poisoned: Vec<String> = Vec::new();
+    let mut poisoned: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut incomplete = false;
     let dir = format!("/dev/disk/by-{kind}");
     match std::fs::read_dir(&dir) {
@@ -2021,15 +2919,21 @@ fn read_disk_by(kind: &str) -> (HashMap<String, String>, bool) {
                         continue;
                     }
                 };
-                let raw_name = entry.file_name();
-                let lossy = raw_name.to_string_lossy();
-                let value = sanitize_untrusted(&lossy, 256);
-                if value != lossy.as_ref() {
-                    // Sanitisation altered identity: absence of
-                    // the true label/uuid is unknown, not clean.
+                // Exact UTF-8, udev-unescaped (`USB\x20Stick` is
+                // the label `USB Stick`): a lossy or sanitised
+                // spelling is a different identity, so it is
+                // skipped and marked incomplete, never inserted
+                // as a cleaned-up label/uuid.
+                let Some(raw_name) = entry.file_name().to_str().map(str::to_string) else {
                     incomplete = true;
-                }
-                if value.is_empty() {
+                    continue;
+                };
+                let Some(decoded) = decode_udev_escape(&raw_name) else {
+                    incomplete = true;
+                    continue;
+                };
+                let value = sanitize_untrusted(&decoded, 256);
+                if value.is_empty() || value != decoded {
                     incomplete = true;
                     continue;
                 }
@@ -2039,11 +2943,11 @@ fn read_disk_by(kind: &str) -> (HashMap<String, String>, bool) {
                         // `../../sda1` or `/dev/sda1`, never an
                         // arbitrary path whose tail looks like a
                         // kernel name.
-                        let text = target.to_string_lossy();
-                        let kernel = text
-                            .strip_prefix("../../")
-                            .or_else(|| text.strip_prefix("/dev/"))
-                            .filter(|k| clean_device_name(k));
+                        let kernel = target.to_str().and_then(|text| {
+                            text.strip_prefix("../../")
+                                .or_else(|| text.strip_prefix("/dev/"))
+                                .filter(|k| clean_block_source(&format!("/dev/{k}")))
+                        });
                         match kernel {
                             Some(kernel) => {
                                 let kernel = kernel.to_string();
@@ -2052,9 +2956,7 @@ fn read_disk_by(kind: &str) -> (HashMap<String, String>, bool) {
                                         // Duplicate claim: poison
                                         // rather than first-wins.
                                         map.remove(&kernel);
-                                        if !poisoned.contains(&kernel) {
-                                            poisoned.push(kernel);
-                                        }
+                                        poisoned.insert(kernel);
                                         incomplete = true;
                                     }
                                     Some(_) => {}
@@ -2100,37 +3002,55 @@ pub fn statvfs_usage(path: &str) -> Option<Usage> {
 
 #[cfg(target_os = "linux")]
 fn statvfs_linux(path: &str) -> Option<Usage> {
-    use std::ffi::CString;
-    // glibc/musl `struct statvfs` begins with unsigned-long fields:
-    // f_bsize, f_frsize, f_blocks, f_bfree, f_bavail, f_files, ...
-    // Only those first five are read; the buffer is oversized so
-    // either libc's full struct fits.
-    #[repr(C)]
-    struct Statvfs {
-        fields: [u64; 16],
-    }
-    extern "C" {
-        fn statvfs(path: *const std::os::raw::c_char, buf: *mut Statvfs) -> i32;
-    }
-    let cpath = CString::new(path).ok()?;
-    let mut buf = Statvfs { fields: [0; 16] };
-    let rc = unsafe { statvfs(cpath.as_ptr(), &mut buf) };
-    if rc != 0 {
+    // The field offsets below are the 64-bit glibc/musl layout;
+    // on 32-bit Linux `unsigned long` fields are 4 bytes and
+    // reading u64s would mint usage from the wrong offsets.
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        let _ = path;
         return None;
     }
-    let frsize = if buf.fields[1] > 0 {
-        buf.fields[1]
-    } else {
-        buf.fields[0]
-    };
-    if frsize == 0 {
-        return None;
+    #[cfg(target_pointer_width = "64")]
+    {
+        use std::ffi::CString;
+        // glibc/musl `struct statvfs` begins with unsigned-long fields:
+        // f_bsize, f_frsize, f_blocks, f_bfree, f_bavail, f_files, ...
+        // Only those first five are read; the buffer is oversized so
+        // either libc's full struct fits.
+        #[repr(C)]
+        struct Statvfs {
+            fields: [u64; 16],
+        }
+        extern "C" {
+            fn statvfs(path: *const std::os::raw::c_char, buf: *mut Statvfs) -> i32;
+        }
+        let cpath = CString::new(path).ok()?;
+        let mut buf = Statvfs { fields: [0; 16] };
+        let rc = unsafe { statvfs(cpath.as_ptr(), &mut buf) };
+        if rc != 0 {
+            return None;
+        }
+        let frsize = if buf.fields[1] > 0 {
+            buf.fields[1]
+        } else {
+            buf.fields[0]
+        };
+        if frsize == 0 {
+            return None;
+        }
+        let usage = Usage {
+            total_bytes: buf.fields[2].saturating_mul(frsize),
+            free_bytes: buf.fields[3].saturating_mul(frsize),
+            available_bytes: buf.fields[4].saturating_mul(frsize),
+        };
+        // Inconsistent counters (free/available above total, or
+        // available above free) are a buggy/hostile filesystem
+        // answer, not usage to draw bars from.
+        if usage.free_bytes > usage.total_bytes || usage.available_bytes > usage.free_bytes {
+            return None;
+        }
+        Some(usage)
     }
-    Some(Usage {
-        total_bytes: buf.fields[2].saturating_mul(frsize),
-        free_bytes: buf.fields[3].saturating_mul(frsize),
-        available_bytes: buf.fields[4].saturating_mul(frsize),
-    })
 }
 
 // ---------- formatting + partition map ----------
@@ -2160,7 +3080,7 @@ pub fn human_bytes(bytes: u64) -> String {
 }
 
 /// One slice of the graphical partition map.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct MapSegment {
     /// Partition name, or `None` for unallocated space.
     pub partition: Option<String>,
@@ -2169,6 +3089,17 @@ pub struct MapSegment {
     /// Fraction of the disk width, 0.0..=1.0. Tiny partitions keep
     /// a minimum visible sliver; fractions are renormalised.
     pub fraction: f32,
+}
+
+impl std::fmt::Debug for MapSegment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MapSegment")
+            .field("partition", &debug_redacted_opt(&self.partition))
+            .field("label", &debug_redacted(&self.label))
+            .field("size_bytes", &self.size_bytes)
+            .field("fraction", &self.fraction)
+            .finish()
+    }
 }
 
 pub fn partition_map(disk: &Disk) -> Vec<MapSegment> {
@@ -2194,7 +3125,7 @@ pub fn partition_map(disk: &Disk) -> Vec<MapSegment> {
             label: if segs.is_empty() && disk.filesystem.is_some() {
                 format!(
                     "Whole-device filesystem ({})",
-                    disk.filesystem.as_deref().unwrap_or("")
+                    display_safe(disk.filesystem.as_deref().unwrap_or(""))
                 )
             } else {
                 "Unallocated".into()
@@ -2309,7 +3240,7 @@ impl Risk {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Permission {
     Allowed,
     /// Allowed after an explicit confirmation step.
@@ -2328,13 +3259,15 @@ impl Permission {
         match self {
             Permission::Allowed => "Allowed".into(),
             Permission::RequiresConfirmation => "Requires confirmation".into(),
-            Permission::Denied(why) => format!("Denied: {why}"),
-            Permission::NotImplemented(why) => format!("Not implemented: {why}"),
+            Permission::Denied(why) => format!("Denied: {}", display_safe(why)),
+            Permission::NotImplemented(why) => {
+                format!("Not implemented: {}", display_safe(why))
+            }
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ActionDescriptor {
     pub kind: ActionKind,
     pub target_id: String,
@@ -2366,7 +3299,7 @@ fn destructive_descriptor(
             "{} {} would permanently destroy data. It is gated behind a typed \
              confirmation and is not executed by this build.",
             kind.label(),
-            target_id
+            display_safe(target_id)
         ),
     }
 }
@@ -2381,21 +3314,73 @@ pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescrip
     // that itself holds the system mount.
     // Narrowed: a plain data partition beside `/` stays usable;
     // a boot-like sibling (vfat/ESP/recovery-labelled) does not.
-    let boot_like = part
-        .filesystem
-        .as_deref()
-        .is_some_and(|f| matches!(f, "vfat" | "fat" | "fat32" | "efi"))
-        || part.label.as_deref().is_some_and(|l| {
-            let l = l.to_ascii_lowercase();
-            ["efi", "boot", "recovery", "system reserved", "esp"]
-                .iter()
-                .any(|k| l.contains(k))
+    let boot_like = part.filesystem.as_deref().is_some_and(|f| {
+        ["vfat", "fat", "fat32", "efi"]
+            .iter()
+            .any(|k| f.eq_ignore_ascii_case(k))
+    }) || part.label.as_deref().is_some_and(|l| {
+        // Token match, not substring: a data label like
+        // "benefit" or "despair" is not an ESP.
+        let l = l.to_ascii_lowercase();
+        l.contains("system reserved")
+            || l.split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|t| matches!(t, "efi" | "boot" | "recovery" | "esp"))
+    });
+    // Identity/bounds block: a partition paired with the wrong
+    // disk, a duplicated/unclean name, a zero size, or a range
+    // past the end of (or overlapping a sibling on) its disk has
+    // no clean target to act on. Every mutation denies, not
+    // just the destructive ones.
+    let part_name = display_safe(&part.name);
+    let identity_block: Option<String> = {
+        let end_past_disk = part.start_sector.is_some_and(|start| {
+            start
+                .checked_mul(512)
+                .and_then(|b| b.checked_add(part.size_bytes))
+                .is_none_or(|end| end > disk.size_bytes)
         });
+        let overlaps_sibling = part.start_sector.is_some_and(|start| {
+            let start_b = start.saturating_mul(512);
+            let end_b = start_b.saturating_add(part.size_bytes);
+            disk.partitions.iter().any(|o| {
+                o.name != part_name
+                    && o.start_sector.is_some_and(|os| {
+                        let os_b = os.saturating_mul(512);
+                        let oe_b = os_b.saturating_add(o.size_bytes);
+                        part.size_bytes > 0 && o.size_bytes > 0 && start_b < oe_b && os_b < end_b
+                    })
+            })
+        });
+        let bad = !clean_device_name(&disk.name)
+            || !clean_device_name(&part.name)
+            || disk.size_bytes == 0
+            || part.size_bytes == 0
+            || part.size_bytes > disk.size_bytes
+            || (!part.parent.is_empty() && part.parent != disk.name)
+            || parent_disk_name(&part.name).is_some_and(|parent| parent != disk.name)
+            || (part.name == disk.name && disk.partitions.iter().any(|p| p.name == part.name))
+            || disk
+                .partitions
+                .iter()
+                .filter(|p| p.name == part.name)
+                .count()
+                > 1
+            || end_past_disk
+            || overlaps_sibling;
+        bad.then(|| {
+            format!(
+                "{part_name} does not have a clean, bounded identity on {}; refusing to act on it",
+                display_safe(&disk.name)
+            )
+        })
+    };
     let disk_system = disk.has_system_mount() && boot_like;
     // Mount / unmount: the only runnable mutations.
     if part.is_mounted() {
         let distinct: std::collections::HashSet<&String> = part.mount_points.iter().collect();
-        let perm = if part.has_system_mount() {
+        let perm = if let Some(why) = &identity_block {
+            Permission::Denied(why.clone())
+        } else if part.has_system_mount() {
             Permission::Denied(format!(
                 "{} is a system mount and must stay mounted",
                 display_mounts(&part.mount_points)
@@ -2406,7 +3391,7 @@ pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescrip
             // the user meant, so refuse rather than guess.
             Permission::Denied(format!(
                 "{} is mounted at {} places ({}); unmount cannot name one mount point",
-                part.name,
+                part_name,
                 distinct.len(),
                 display_mounts(&part.mount_points)
             ))
@@ -2426,10 +3411,12 @@ pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescrip
             ),
         });
     } else {
-        let perm = if disk_system {
+        let perm = if let Some(why) = &identity_block {
+            Permission::Denied(why.clone())
+        } else if disk_system {
             Permission::Denied(format!(
                 "{} is on a disk holding a system mount; its partitions are not mounted from here",
-                part.name
+                part_name
             ))
         } else {
             Permission::RequiresConfirmation
@@ -2450,15 +3437,17 @@ pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescrip
         kind: ActionKind::CheckFilesystem,
         target_id: part.name.clone(),
         risk: Risk::Caution,
-        permission: if disk_system {
+        permission: if let Some(why) = &identity_block {
+            Permission::Denied(why.clone())
+        } else if disk_system {
             Permission::Denied(format!(
                 "{} is on a disk holding a system mount; it is not checked from here",
-                part.name
+                part_name
             ))
         } else if part.is_mounted() {
             Permission::Denied(format!(
                 "{} is mounted; unmount it before a filesystem check",
-                part.name
+                part_name
             ))
         } else {
             Permission::RequiresConfirmation
@@ -2473,25 +3462,27 @@ pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescrip
         kind: ActionKind::ChangeLabel,
         target_id: part.name.clone(),
         risk: Risk::Caution,
-        permission: if disk_system {
+        permission: if let Some(why) = &identity_block {
+            Permission::Denied(why.clone())
+        } else if disk_system {
             Permission::Denied(format!(
                 "{} is on a disk holding a system mount; its label is not renamed from here",
-                part.name
+                part_name
             ))
         } else if disk.read_only || part.read_only {
-            Permission::Denied(format!("{} is read-only", part.name))
+            Permission::Denied(format!("{} is read-only", part_name))
         } else if part.is_mounted() {
             // Several filesystems refuse/corrupt on online label
             // change; UDisks would surface that inconsistently.
             Permission::Denied(format!(
                 "{} is mounted ({}); unmount it before renaming its label",
-                part.name,
+                part_name,
                 display_mounts(&part.mount_points)
             ))
         } else if part.has_system_mount() {
             Permission::Denied(format!(
                 "{} holds a system mount ({}); its label is not renamed from here",
-                part.name,
+                part_name,
                 display_mounts(&part.mount_points)
             ))
         } else if label_limit_bytes(part.filesystem.as_deref()).is_none() {
@@ -2499,7 +3490,7 @@ pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescrip
             // illegal characters) cannot be checked; fail closed.
             Permission::Denied(format!(
                 "filesystem of {} is unknown; label rules cannot be verified",
-                part.name
+                part_name
             ))
         } else {
             Permission::RequiresConfirmation
@@ -2510,12 +3501,14 @@ pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescrip
             part.device_path()
         ),
     });
-    let blocked = if disk_system {
-        Some(format!("{} is on a disk holding a system mount", part.name))
+    let blocked = if let Some(why) = &identity_block {
+        Some(why.clone())
+    } else if disk_system {
+        Some(format!("{} is on a disk holding a system mount", part_name))
     } else if part.has_system_mount() {
         Some(format!(
             "{} holds a system mount ({})",
-            part.name,
+            part_name,
             display_mounts(&part.mount_points)
         ))
     } else if part.is_mounted() {
@@ -2525,11 +3518,11 @@ pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescrip
         // confirmation-gated.
         Some(format!(
             "{} is mounted ({}); unmount it before any destructive action",
-            part.name,
+            part_name,
             display_mounts(&part.mount_points)
         ))
     } else if disk.read_only || part.read_only {
-        Some(format!("{} is read-only", part.name))
+        Some(format!("{} is read-only", part_name))
     } else {
         None
     };
@@ -2538,7 +3531,7 @@ pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescrip
         ActionKind::DeletePartition,
         ActionKind::ResizePartition,
     ] {
-        out.push(destructive_descriptor(kind, &part.name, blocked.clone()));
+        out.push(destructive_descriptor(kind, &part_name, blocked.clone()));
     }
     out
 }
@@ -2562,18 +3555,29 @@ pub fn actions_for_disk(disk: &Disk) -> Vec<ActionDescriptor> {
         out.extend(actions_for_partition(disk, &pseudo));
         return out;
     }
-    let blocked = if disk.has_system_mount() {
+    let blocked = if !clean_device_name(&disk.name)
+        || disk.size_bytes == 0
+        || disk
+            .partitions
+            .iter()
+            .any(|p| !clean_device_name(&p.name) || p.size_bytes > disk.size_bytes)
+    {
+        Some(format!(
+            "{} does not have a clean, bounded identity; refusing to act on it",
+            display_safe(&disk.name)
+        ))
+    } else if disk.has_system_mount() {
         Some(format!(
             "{} holds a system mount and cannot be repartitioned",
-            disk.name
+            display_safe(&disk.name)
         ))
     } else if disk.is_mounted() {
         Some(format!(
             "{} has mounted filesystems; unmount them before repartitioning",
-            disk.name
+            display_safe(&disk.name)
         ))
     } else if disk.read_only {
-        Some(format!("{} is read-only", disk.name))
+        Some(format!("{} is read-only", display_safe(&disk.name)))
     } else {
         None
     };
@@ -2595,13 +3599,13 @@ pub fn actions_for_volume(volume: &Volume) -> Vec<ActionDescriptor> {
     let perm = if volume.is_system() {
         Permission::Denied(format!(
             "{} is a system mount and must stay mounted",
-            escape_mount_display(&redact_path_secrets(&volume.mount_point))
+            display_safe(&volume.mount_point)
         ))
     } else if !clean_block_source(&volume.source) {
         Permission::Denied(format!(
             "{} is not a plain block-device mount (source {})",
-            escape_mount_display(&redact_path_secrets(&volume.mount_point)),
-            escape_mount_display(&redact_mount_source(&volume.source))
+            display_safe(&volume.mount_point),
+            display_safe(&volume.source)
         ))
     } else {
         Permission::RequiresConfirmation
@@ -2614,13 +3618,13 @@ pub fn actions_for_volume(volume: &Volume) -> Vec<ActionDescriptor> {
         requires_typed_confirmation: false,
         explanation: format!(
             "Unmount {} ({}) via udisksctl (polkit decides).",
-            escape_mount_display(&redact_path_secrets(&volume.mount_point)),
-            escape_mount_display(&redact_mount_source(&volume.source))
+            display_safe(&volume.mount_point),
+            display_safe(&volume.source)
         ),
     }]
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ActionRequest {
     pub kind: ActionKind,
     pub target_id: String,
@@ -2658,7 +3662,7 @@ impl ActionRequest {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ActionError {
     UnknownTarget(String),
     Denied(String),
@@ -2670,17 +3674,30 @@ pub enum ActionError {
 
 impl std::fmt::Display for ActionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Error strings reach status lines, audit details and
+        // agent replies: secret shapes and control/format
+        // characters in a target/reason must not ride through.
         match self {
-            ActionError::UnknownTarget(id) => write!(f, "unknown disk/partition/volume: {id}"),
-            ActionError::Denied(why) => write!(f, "denied: {why}"),
+            ActionError::UnknownTarget(id) => {
+                write!(f, "unknown disk/partition/volume: {}", display_safe(id))
+            }
+            ActionError::Denied(why) => write!(f, "denied: {}", display_safe(why)),
             ActionError::ConfirmationRequired(what) => {
-                write!(f, "confirmation required: {what}")
+                write!(f, "confirmation required: {}", display_safe(what))
             }
             ActionError::TypedConfirmationMismatch { expected } => {
-                write!(f, "typed confirmation must exactly match {expected:?}")
+                write!(
+                    f,
+                    "typed confirmation must exactly match {:?}",
+                    display_safe(expected)
+                )
             }
-            ActionError::NotImplemented(why) => write!(f, "not implemented: {why}"),
-            ActionError::ExecutionFailed(why) => write!(f, "execution failed: {why}"),
+            ActionError::NotImplemented(why) => {
+                write!(f, "not implemented: {}", display_safe(why))
+            }
+            ActionError::ExecutionFailed(why) => {
+                write!(f, "execution failed: {}", display_safe(why))
+            }
         }
     }
 }
@@ -2688,7 +3705,7 @@ impl std::error::Error for ActionError {}
 
 /// A concrete, inspectable plan. Agents and the GUI show this before
 /// anything runs; `argv` is empty for actions with no command.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ActionPlan {
     pub descriptor: ActionDescriptor,
     pub argv: Vec<String>,
@@ -2700,7 +3717,7 @@ pub struct ActionPlan {
     pub identity: Option<TargetIdentity>,
 }
 /// How a planned action actually runs.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum PlanTransport {
     /// External command argv (udisksctl mount/unmount).
     Argv,
@@ -2711,6 +3728,149 @@ pub enum PlanTransport {
     /// polkit decides). Never Repair: fixing is a separate,
     /// explicitly destructive-adjacent decision.
     UdisksCheck { object_path: String },
+}
+
+// Manual Debug impls (see the model Debug impls): explanations,
+// summaries, labels and reasons can carry mount points, labels
+// or secret-shaped strings that derived Debug would print raw.
+impl std::fmt::Debug for Permission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Permission::Allowed => write!(f, "Allowed"),
+            Permission::RequiresConfirmation => write!(f, "RequiresConfirmation"),
+            Permission::Denied(why) => f.debug_tuple("Denied").field(&debug_redacted(why)).finish(),
+            Permission::NotImplemented(why) => f
+                .debug_tuple("NotImplemented")
+                .field(&debug_redacted(why))
+                .finish(),
+        }
+    }
+}
+impl std::fmt::Debug for ActionDescriptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActionDescriptor")
+            .field("kind", &self.kind)
+            .field("target_id", &debug_redacted(&self.target_id))
+            .field("risk", &self.risk)
+            .field("permission", &self.permission)
+            .field(
+                "requires_typed_confirmation",
+                &self.requires_typed_confirmation,
+            )
+            .field("explanation", &debug_redacted(&self.explanation))
+            .finish()
+    }
+}
+impl std::fmt::Debug for ActionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActionRequest")
+            .field("kind", &self.kind)
+            .field("target_id", &debug_redacted(&self.target_id))
+            .field(
+                "typed_confirmation",
+                &debug_redacted_opt(&self.typed_confirmation),
+            )
+            .field("confirmed", &self.confirmed)
+            .field("dry_run", &self.dry_run)
+            .field("actor", &debug_redacted(&self.actor))
+            .field("new_label", &debug_redacted_opt(&self.new_label))
+            .field("expected_identity", &self.expected_identity)
+            .finish()
+    }
+}
+impl std::fmt::Debug for ActionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ActionError::UnknownTarget(id) => f
+                .debug_tuple("UnknownTarget")
+                .field(&debug_redacted(id))
+                .finish(),
+            ActionError::Denied(why) => {
+                f.debug_tuple("Denied").field(&debug_redacted(why)).finish()
+            }
+            ActionError::ConfirmationRequired(what) => f
+                .debug_tuple("ConfirmationRequired")
+                .field(&debug_redacted(what))
+                .finish(),
+            ActionError::TypedConfirmationMismatch { expected } => f
+                .debug_struct("TypedConfirmationMismatch")
+                .field("expected", &debug_redacted(expected))
+                .finish(),
+            ActionError::NotImplemented(why) => f
+                .debug_tuple("NotImplemented")
+                .field(&debug_redacted(why))
+                .finish(),
+            ActionError::ExecutionFailed(why) => f
+                .debug_tuple("ExecutionFailed")
+                .field(&debug_redacted(why))
+                .finish(),
+        }
+    }
+}
+impl std::fmt::Debug for PlanTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PlanTransport::Argv => write!(f, "Argv"),
+            PlanTransport::UdisksSetLabel { object_path, label } => f
+                .debug_struct("UdisksSetLabel")
+                .field("object_path", &debug_redacted(object_path))
+                .field("label", &debug_redacted(label))
+                .finish(),
+            PlanTransport::UdisksCheck { object_path } => f
+                .debug_struct("UdisksCheck")
+                .field("object_path", &debug_redacted(object_path))
+                .finish(),
+        }
+    }
+}
+impl std::fmt::Debug for ActionPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActionPlan")
+            .field("descriptor", &self.descriptor)
+            .field("argv", &debug_redacted_list(&self.argv))
+            .field("summary", &debug_redacted(&self.summary))
+            .field("transport", &self.transport)
+            .field("identity", &self.identity)
+            .finish()
+    }
+}
+impl std::fmt::Debug for AuditEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("seq", &self.seq)
+            .field("unix_time", &self.unix_time)
+            .field("actor", &debug_redacted(&self.actor))
+            .field("action", &debug_redacted(&self.action))
+            .field("target_id", &debug_redacted(&self.target_id))
+            .field("outcome", &debug_redacted(&self.outcome))
+            .field("detail", &debug_redacted(&self.detail))
+            .finish()
+    }
+}
+impl std::fmt::Debug for TargetIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TargetIdentity")
+            .field("target_id", &debug_redacted(&self.target_id))
+            .field("target_kind", &self.target_kind)
+            .field("parent", &debug_redacted_opt(&self.parent))
+            .field("size_bytes", &self.size_bytes)
+            .field("model", &debug_redacted_opt(&self.model))
+            .field("vendor", &debug_redacted_opt(&self.vendor))
+            .field("mapper_name", &debug_redacted_opt(&self.mapper_name))
+            .field("removable", &self.removable)
+            .field("read_only", &self.read_only)
+            .field("number", &self.number)
+            .field("start_sector", &self.start_sector)
+            .field("filesystem", &debug_redacted_opt(&self.filesystem))
+            .field("label", &debug_redacted_opt(&self.label))
+            .field("uuid", &debug_redacted_opt(&self.uuid))
+            .field("mount_points", &debug_redacted_list(&self.mount_points))
+            .field("source", &debug_redacted_opt(&self.source))
+            .field("layout", &debug_redacted_list(&self.layout))
+            .field("parent_size_bytes", &self.parent_size_bytes)
+            .field("parent_layout", &debug_redacted_list(&self.parent_layout))
+            .finish()
+    }
 }
 
 /// UDisks2 block-device object path for a kernel device name:
@@ -2743,6 +3903,9 @@ pub fn udisks_block_object_path(device_name: &str) -> Option<String> {
 /// filesystem is unknown/unrecognised — then label rules cannot
 /// be verified and a label change must be refused, not guessed.
 pub fn label_limit_bytes(filesystem: Option<&str>) -> Option<usize> {
+    if filesystem.is_some_and(|f| f.len() > 64) {
+        return None;
+    }
     match filesystem.map(|f| f.to_ascii_lowercase()).as_deref() {
         Some("vfat" | "fat" | "fat12" | "fat16" | "fat32") => Some(11),
         // exFAT volume labels hold 11 UTF-16 code units.
@@ -2759,6 +3922,9 @@ pub fn label_limit_bytes(filesystem: Option<&str>) -> Option<usize> {
 }
 
 fn is_fat_or_ntfs(filesystem: Option<&str>) -> bool {
+    if filesystem.is_some_and(|f| f.len() > 64) {
+        return false;
+    }
     matches!(
         filesystem.map(|f| f.to_ascii_lowercase()).as_deref(),
         Some("vfat" | "fat" | "fat12" | "fat16" | "fat32" | "exfat" | "ntfs")
@@ -2773,9 +3939,12 @@ pub fn validate_label(filesystem: Option<&str>, label: &str) -> Result<String, S
         return Err(format!(
             "filesystem {} is unknown; refusing to change its label \
              without verified label rules",
-            filesystem.unwrap_or("(unknown)")
+            display_safe(filesystem.unwrap_or("(unknown)"))
         ));
     };
+    if label.len() > 4096 {
+        return Err("label is oversized".into());
+    }
     let label = label.trim();
     if label.is_empty() {
         return Err("label must not be empty".into());
@@ -2813,7 +3982,10 @@ pub fn validate_label(filesystem: Option<&str>, label: &str) -> Result<String, S
                 && (upper.starts_with("COM") || upper.starts_with("LPT"))
                 && upper.as_bytes()[3].is_ascii_digit());
         if reserved {
-            return Err(format!("{stem:?} is a reserved device name"));
+            return Err(format!(
+                "{:?} is a reserved device name",
+                display_safe(stem)
+            ));
         }
     }
     // exFAT/NTFS limits are UTF-16 code units, not bytes:
@@ -2836,7 +4008,7 @@ pub fn validate_label(filesystem: Option<&str>, label: &str) -> Result<String, S
             } else {
                 "bytes"
             },
-            filesystem.unwrap_or("this filesystem")
+            display_safe(filesystem.unwrap_or("this filesystem"))
         ));
     }
     Ok(label.to_string())
@@ -2864,7 +4036,7 @@ fn udisks_reply_outcome(
         )),
         ("SetLabel", []) => Ok(format!(
             "Label set to {:?} via UDisks2",
-            label.unwrap_or_default()
+            display_safe(label.unwrap_or_default())
         )),
         _ => Err(ActionError::ExecutionFailed(format!(
             "UDisks2 {method} returned an unexpected reply shape ({} value(s)); \
@@ -2931,7 +4103,7 @@ fn run_udisks_filesystem_call(
     )))
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AuditEntry {
     pub seq: u64,
     pub unix_time: u64,
@@ -3034,7 +4206,7 @@ impl AuditLog {
 /// any identity field drifted. Usage/health counters are excluded
 /// (they change legitimately); size/model/label/UUID/mount state
 /// are not.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TargetIdentity {
     pub target_id: String,
     /// "disk" | "partition" | "volume"
@@ -3087,6 +4259,33 @@ fn lp_field(v: Option<&str>) -> String {
 }
 
 fn layout_fingerprint(disk: &Disk) -> Vec<String> {
+    // A disk-level entry binds kind, rotational state, whole-device
+    // filesystem/label/UUID and whole-device mount points, which
+    // the per-partition entries do not: a partition confirmation
+    // must not survive its parent disk being mounted whole-device
+    // or re-presented as a different kind of device.
+    let disk_mounts = sorted_mounts(&disk.mount_points);
+    let mut disk_entry = String::from("disk|");
+    for field in [
+        lp_field(Some(&disk.name)),
+        lp_field(Some(disk.kind.label())),
+        lp_field(Some(match disk.rotational {
+            Some(true) => "rotational",
+            Some(false) => "solid-state",
+            None => "unknown-media",
+        })),
+        lp_field(disk.filesystem.as_deref()),
+        lp_field(disk.label.as_deref()),
+        lp_field(disk.uuid.as_deref()),
+        lp_field(Some(&disk_mounts.len().to_string())),
+    ] {
+        disk_entry.push_str(&field);
+        disk_entry.push('|');
+    }
+    for m in &disk_mounts {
+        disk_entry.push_str(&lp_field(Some(m)));
+        disk_entry.push('|');
+    }
     let mut v: Vec<String> = disk
         .partitions
         .iter()
@@ -3114,8 +4313,34 @@ fn layout_fingerprint(disk: &Disk) -> Vec<String> {
             entry
         })
         .collect();
+    v.push(disk_entry);
     v.sort();
     v
+}
+
+/// Identity capture clones layout/mount/string fields; a hostile
+/// snapshot with unbounded partitions, mounts or strings must
+/// refuse rather than allocate an unbounded fingerprint.
+fn identity_too_large(disk: &Disk) -> bool {
+    let big = |v: &Option<String>| v.as_deref().is_some_and(|t| t.len() > 4096);
+    disk.name.len() > 4096
+        || disk.partitions.len() > 8192
+        || disk.mount_points.len() > 8192
+        || disk.mount_points.iter().any(|m| m.len() > 4096)
+        || big(&disk.model)
+        || big(&disk.vendor)
+        || big(&disk.mapper_name)
+        || big(&disk.filesystem)
+        || big(&disk.label)
+        || big(&disk.uuid)
+        || disk.partitions.iter().any(|p| {
+            p.name.len() > 4096
+                || p.mount_points.len() > 8192
+                || p.mount_points.iter().any(|m| m.len() > 4096)
+                || big(&p.filesystem)
+                || big(&p.label)
+                || big(&p.uuid)
+        })
 }
 
 /// Capture the identity of `id` in `snapshot`. Ambiguous ids
@@ -3125,6 +4350,11 @@ pub fn capture_target_identity(
     snapshot: &DiskSnapshot,
     id: &str,
 ) -> Result<TargetIdentity, ActionError> {
+    if id.len() > 4096 {
+        return Err(ActionError::Denied(
+            "target id is oversized; refusing to bind an identity to it".into(),
+        ));
+    }
     let disk_hits: Vec<&Disk> = snapshot.disks.iter().filter(|d| d.name == id).collect();
     let part_hits: Vec<(&Disk, &Partition)> = snapshot
         .disks
@@ -3139,10 +4369,17 @@ pub fn capture_target_identity(
         .collect();
     if disk_hits.len() + part_hits.len() + vol_hits.len() > 1 {
         return Err(ActionError::Denied(format!(
-            "target {id:?} is ambiguous in this snapshot; refusing to guess"
+            "target {:?} is ambiguous in this snapshot; refusing to guess",
+            display_safe(id)
         )));
     }
     if let Some((disk, part)) = part_hits.first() {
+        if identity_too_large(disk) {
+            return Err(ActionError::Denied(format!(
+                "target {:?} has too much layout state to bind an identity to",
+                display_safe(id)
+            )));
+        }
         return Ok(TargetIdentity {
             target_id: id.to_string(),
             target_kind: "partition",
@@ -3166,6 +4403,12 @@ pub fn capture_target_identity(
         });
     }
     if let Some(disk) = disk_hits.first() {
+        if identity_too_large(disk) {
+            return Err(ActionError::Denied(format!(
+                "target {:?} has too much layout state to bind an identity to",
+                display_safe(id)
+            )));
+        }
         return Ok(TargetIdentity {
             target_id: id.to_string(),
             target_kind: "disk",
@@ -3217,17 +4460,48 @@ pub fn capture_target_identity(
         });
     }
     if let Some(v) = vol_hits.first() {
+        if v.source.len() > 4096 || v.mount_point.len() > 4096 || v.filesystem.len() > 4096 {
+            return Err(ActionError::Denied(format!(
+                "volume {:?} has oversized fields; refusing to bind an identity to it",
+                display_safe(id)
+            )));
+        }
         // Bind the volume to its device where the snapshot can:
         // a unique partition/disk mounted here from this source
-        // contributes size/model/label/UUID. Several matches
-        // (stacked mounts, duplicate mapper names) are ambiguous
-        // and refuse; no match leaves those fields unknown.
+        // contributes size/model/label/UUID/layout. The source
+        // may name the device by kernel name, mapper name, or
+        // by-uuid/by-label spelling. Several matches (stacked
+        // mounts, duplicate mapper names, duplicate labels) are
+        // ambiguous and refuse. A block-device source with no
+        // matching device is unbound: its identity would be only
+        // mount point + source string, which a swapped device
+        // under the same name would satisfy, so it refuses too.
+        // Non-block volumes (network, Windows drive letters)
+        // keep the weaker source/mount binding; they have no
+        // runnable block action here.
+        let by_uuid = v
+            .source
+            .strip_prefix("/dev/disk/by-uuid/")
+            .filter(|t| !t.contains('/'))
+            .and_then(decode_udev_escape);
+        let by_label = v
+            .source
+            .strip_prefix("/dev/disk/by-label/")
+            .filter(|t| !t.contains('/'))
+            .and_then(decode_udev_escape);
         let part_matches: Vec<(&Disk, &Partition)> = snapshot
             .disks
             .iter()
             .flat_map(|d| d.partitions.iter().map(move |p| (d, p)))
             .filter(|(_, p)| {
-                p.mount_points.contains(&v.mount_point) && v.source == format!("/dev/{}", p.name)
+                p.mount_points.contains(&v.mount_point)
+                    && (v.source == format!("/dev/{}", p.name)
+                        || by_uuid
+                            .as_deref()
+                            .is_some_and(|u| p.uuid.as_deref() == Some(u))
+                        || by_label
+                            .as_deref()
+                            .is_some_and(|l| p.label.as_deref() == Some(l)))
             })
             .collect();
         let disk_matches: Vec<&Disk> = snapshot
@@ -3235,13 +4509,40 @@ pub fn capture_target_identity(
             .iter()
             .filter(|d| {
                 d.mount_points.contains(&v.mount_point)
-                    && (v.source == d.device_path() || v.source == format!("/dev/{}", d.name))
+                    && (v.source == d.device_path()
+                        || v.source == format!("/dev/{}", d.name)
+                        || by_uuid
+                            .as_deref()
+                            .is_some_and(|u| d.uuid.as_deref() == Some(u))
+                        || by_label
+                            .as_deref()
+                            .is_some_and(|l| d.label.as_deref() == Some(l)))
             })
             .collect();
         if part_matches.len() + disk_matches.len() > 1 {
             return Err(ActionError::Denied(format!(
-                "volume {id:?} matches multiple devices in this snapshot; refusing to guess"
+                "volume {:?} matches multiple devices in this snapshot; refusing to guess",
+                display_safe(id)
             )));
+        }
+        if part_matches.is_empty() && disk_matches.is_empty() && is_block_like_source(&v.source) {
+            return Err(ActionError::Denied(format!(
+                "volume {:?} source {} cannot be bound to a device in this snapshot; refusing to guess",
+                display_safe(id),
+                display_safe(&v.source)
+            )));
+        }
+        let matched_disk = part_matches
+            .first()
+            .map(|(d, _)| *d)
+            .or_else(|| disk_matches.first().copied());
+        if let Some(disk) = matched_disk {
+            if identity_too_large(disk) {
+                return Err(ActionError::Denied(format!(
+                    "volume {:?} has too much layout state to bind an identity to",
+                    display_safe(id)
+                )));
+            }
         }
         let (
             parent,
@@ -3252,6 +4553,7 @@ pub fn capture_target_identity(
             removable,
             label,
             uuid,
+            layout,
             parent_size_bytes,
             parent_layout,
         ) = if let Some((disk, part)) = part_matches.first() {
@@ -3264,6 +4566,7 @@ pub fn capture_target_identity(
                 Some(disk.removable),
                 part.label.clone(),
                 part.uuid.clone(),
+                Vec::new(),
                 Some(disk.size_bytes),
                 layout_fingerprint(disk),
             )
@@ -3287,6 +4590,7 @@ pub fn capture_target_identity(
                         [only] => only.uuid.clone(),
                         _ => None,
                     }),
+                layout_fingerprint(disk),
                 None,
                 Vec::new(),
             )
@@ -3300,6 +4604,7 @@ pub fn capture_target_identity(
                 None,
                 None,
                 None,
+                Vec::new(),
                 None,
                 Vec::new(),
             )
@@ -3321,7 +4626,7 @@ pub fn capture_target_identity(
             uuid,
             mount_points: vec![v.mount_point.clone()],
             source: Some(redact_mount_source(&v.source)),
-            layout: Vec::new(),
+            layout,
             parent_size_bytes,
             parent_layout,
         });
@@ -3340,7 +4645,8 @@ pub fn verify_target_identity(
 ) -> Result<(), ActionError> {
     let now = capture_target_identity(fresh, &expected.target_id).map_err(|e| match e {
         ActionError::UnknownTarget(id) => ActionError::Denied(format!(
-            "target {id:?} disappeared since confirmation; refusing to act on a stale snapshot"
+            "target {:?} disappeared since confirmation; refusing to act on a stale snapshot",
+            display_safe(&id)
         )),
         other => other,
     })?;
@@ -3404,7 +4710,7 @@ pub fn verify_target_identity(
     }
     Err(ActionError::Denied(format!(
         "target {:?} changed since confirmation ({}); refusing to act on a stale snapshot — refresh and re-confirm",
-        expected.target_id,
+        display_safe(&expected.target_id),
         drift.join(", ")
     )))
 }
@@ -3477,6 +4783,25 @@ impl DiskManager {
     }
     /// Usage by partition name, disk name, or mount point.
     pub fn usage_for(&self, id: &str) -> Option<Usage> {
+        // An id naming more than one disk/partition/volume is
+        // ambiguous across kinds too: never first-wins.
+        let hits = self.snapshot.disks.iter().filter(|d| d.name == id).count()
+            + self
+                .snapshot
+                .disks
+                .iter()
+                .flat_map(|d| &d.partitions)
+                .filter(|p| p.name == id)
+                .count()
+            + self
+                .snapshot
+                .volumes
+                .iter()
+                .filter(|v| v.mount_point == id)
+                .count();
+        if hits != 1 {
+            return None;
+        }
         if let Some((_, p)) = self.get_partition(id) {
             return p.usage;
         }
@@ -3499,8 +4824,9 @@ impl DiskManager {
                 .cloned()
                 .unwrap_or_default();
             return Some(format!(
-                "mount knowledge is incomplete ({detail}); refusing to treat \
-                 unlisted mounts as unmounted"
+                "mount knowledge is incomplete ({}); refusing to treat \
+                 unlisted mounts as unmounted",
+                display_safe(&detail)
             ));
         }
         let mapper_of_target: Option<&str> = if let Some((disk, _)) = self.get_partition(id) {
@@ -3521,8 +4847,9 @@ impl DiskManager {
                 .count();
             if claims > 1 {
                 return Some(format!(
-                    "mapper name {mapper:?} is claimed by {claims} devices; \
-                     refusing ambiguous attribution"
+                    "mapper name {:?} is claimed by {claims} devices; \
+                     refusing ambiguous attribution",
+                    display_safe(mapper)
                 ));
             }
         }
@@ -3549,8 +4876,8 @@ impl DiskManager {
         {
             return Some(format!(
                 "{} is shadowed by a stacked mount on {}; unmount cannot name one layer",
-                id,
-                escape_mount_display(point)
+                display_safe(id),
+                display_safe(point)
             ));
         }
         if let Some((_, part)) = self.get_partition(id) {
@@ -3558,7 +4885,7 @@ impl DiskManager {
             if distinct.len() > 1 {
                 return Some(format!(
                     "{} is mounted at {} places ({}); unmount cannot name one mount point",
-                    part.name,
+                    display_safe(&part.name),
                     distinct.len(),
                     display_mounts(&part.mount_points)
                 ));
@@ -3581,8 +4908,8 @@ impl DiskManager {
                     return Some(format!(
                         "{} is stacked with another device on {}; \
                          unmount cannot name one layer",
-                        part.name,
-                        escape_mount_display(point)
+                        display_safe(&part.name),
+                        display_safe(point)
                     ));
                 }
             }
@@ -3593,10 +4920,34 @@ impl DiskManager {
             if distinct.len() > 1 {
                 return Some(format!(
                     "{} is mounted at {} places ({}); unmount cannot name one mount point",
-                    disk.name,
+                    display_safe(&disk.name),
                     distinct.len(),
                     display_mounts(&disk.mount_points)
                 ));
+            }
+            if let Some(point) = disk.mount_points.first() {
+                let others = self
+                    .snapshot
+                    .disks
+                    .iter()
+                    .flat_map(|d| {
+                        d.partitions
+                            .iter()
+                            .map(|p| p.mount_points.contains(point))
+                            .chain(std::iter::once(
+                                d.name != disk.name && d.mount_points.contains(point),
+                            ))
+                    })
+                    .filter(|hit| *hit)
+                    .count();
+                if others > 0 {
+                    return Some(format!(
+                        "{} is stacked with another device on {}; \
+                         unmount cannot name one layer",
+                        display_safe(&disk.name),
+                        display_safe(point)
+                    ));
+                }
             }
             return None;
         }
@@ -3611,7 +4962,7 @@ impl DiskManager {
             if same_source_points.len() > 1 {
                 return Some(format!(
                     "{} is mounted at {} places; unmount cannot name one mount point",
-                    escape_mount_display(&v.source),
+                    display_safe(&v.source),
                     same_source_points.len()
                 ));
             }
@@ -3636,13 +4987,13 @@ impl DiskManager {
                 return Some(format!(
                     "the device at {} has multiple mount points; \
                      unmount cannot name one mount point",
-                    escape_mount_display(&v.mount_point)
+                    display_safe(&v.mount_point)
                 ));
             }
             if device_points.len() > 1 {
                 return Some(format!(
                     "multiple devices are stacked on {}; unmount cannot name one layer",
-                    escape_mount_display(&v.mount_point)
+                    display_safe(&v.mount_point)
                 ));
             }
         }
@@ -3671,8 +5022,9 @@ impl DiskManager {
             .count();
         if disk_hits + part_hits + vol_hits > 1 {
             return Err(ActionError::Denied(format!(
-                "target {id:?} is ambiguous in this snapshot ({disk_hits} disk(s), \
-                 {part_hits} partition(s), {vol_hits} volume(s)); refusing to guess"
+                "target {:?} is ambiguous in this snapshot ({disk_hits} disk(s), \
+                 {part_hits} partition(s), {vol_hits} volume(s)); refusing to guess",
+                display_safe(id)
             )));
         }
         let mut actions = if let Some((disk, part)) = self.get_partition(id) {
@@ -3761,7 +5113,7 @@ impl DiskManager {
                 ActionError::Denied(format!(
                     "{} does not apply to {}",
                     req.kind.label(),
-                    req.target_id
+                    display_safe(&req.target_id)
                 ))
             })?;
 
@@ -3797,7 +5149,22 @@ impl DiskManager {
             && !clean_block_source(&device)
         {
             return Err(ActionError::Denied(format!(
-                "refusing implausible block-device path {device:?}"
+                "refusing implausible block-device path {:?}",
+                display_safe(&device)
+            )));
+        }
+        // Check/SetLabel name a UDisks object by kernel name: a
+        // reserved node (`null`, `tty`, `mapper`) or option-shaped
+        // name must refuse here, not mint an object path for a
+        // device that is not a block volume.
+        if matches!(
+            req.kind,
+            ActionKind::CheckFilesystem | ActionKind::ChangeLabel
+        ) && !clean_block_source(&format!("/dev/{device_name}"))
+        {
+            return Err(ActionError::Denied(format!(
+                "implausible device name {:?}",
+                display_safe(&device_name)
             )));
         }
         let (argv, transport, summary) = match req.kind {
@@ -3817,10 +5184,15 @@ impl DiskManager {
             }
             ActionKind::CheckFilesystem => {
                 let object_path = udisks_block_object_path(&device_name).ok_or_else(|| {
-                    ActionError::Denied(format!("implausible device name {device_name:?}"))
+                    ActionError::Denied(format!(
+                        "implausible device name {:?}",
+                        display_safe(&device_name)
+                    ))
                 })?;
-                let summary =
-                    format!("UDisks2 Filesystem.Check on {object_path} ({device}, read-only)");
+                let summary = format!(
+                    "UDisks2 Filesystem.Check on {object_path} ({}, read-only)",
+                    display_safe(&device)
+                );
                 (
                     Vec::new(),
                     PlanTransport::UdisksCheck { object_path },
@@ -3842,10 +5214,16 @@ impl DiskManager {
                 let label =
                     validate_label(filesystem.as_deref(), raw).map_err(ActionError::Denied)?;
                 let object_path = udisks_block_object_path(&device_name).ok_or_else(|| {
-                    ActionError::Denied(format!("implausible device name {device_name:?}"))
+                    ActionError::Denied(format!(
+                        "implausible device name {:?}",
+                        display_safe(&device_name)
+                    ))
                 })?;
-                let summary =
-                    format!("UDisks2 Filesystem.SetLabel({label:?}) on {object_path} ({device})");
+                let summary = format!(
+                    "UDisks2 Filesystem.SetLabel({:?}) on {object_path} ({})",
+                    display_safe(&label),
+                    display_safe(&device)
+                );
                 (
                     Vec::new(),
                     PlanTransport::UdisksSetLabel { object_path, label },
@@ -3855,10 +5233,14 @@ impl DiskManager {
             _ => (
                 Vec::new(),
                 PlanTransport::Argv,
-                format!("{} {}", req.kind.label(), req.target_id),
+                format!("{} {}", req.kind.label(), display_safe(&req.target_id)),
             ),
         };
-        let identity = capture_target_identity(&self.snapshot, &req.target_id).ok();
+        // A plan is the confirmation artifact: if the target
+        // identity cannot be captured (ambiguous, or a block
+        // volume bound to no device), the plan itself refuses
+        // rather than handing back an unbound confirmation.
+        let identity = Some(capture_target_identity(&self.snapshot, &req.target_id)?);
         Ok(ActionPlan {
             summary,
             descriptor,
@@ -3919,7 +5301,19 @@ impl DiskManager {
         // Confirmation is enforced at execute, not plan: the
         // caller confirms the concrete plan first.
         if req.kind != ActionKind::Refresh && !req.confirmed && !req.kind.is_destructive() {
-            let actions = self.actions_for(&req.target_id)?;
+            let actions = match self.actions_for(&req.target_id) {
+                Ok(actions) => actions,
+                Err(e) => {
+                    self.audit.record(
+                        &req.actor,
+                        req.kind.id(),
+                        &req.target_id,
+                        "refused",
+                        &e.to_string(),
+                    );
+                    return Err(e);
+                }
+            };
             if actions
                 .iter()
                 .any(|a| a.kind == req.kind && a.permission == Permission::RequiresConfirmation)
@@ -4136,29 +5530,22 @@ fn sanitize_subprocess_output(bytes: &[u8]) -> String {
     const CAP: usize = 8192;
     let text = String::from_utf8_lossy(bytes);
     let mut out = String::new();
+    let mut kept = 0usize;
     let mut truncated = false;
     for c in text.chars() {
         if c == '\n' || c == '\t' || (!c.is_control() && !is_format_spoof(c)) {
-            if out.chars().count() >= CAP {
+            if kept >= CAP {
                 truncated = true;
                 break;
             }
             out.push(c);
+            kept += 1;
         }
     }
-    let mut out = out.trim().to_string();
-    // Helper stderr can echo credentials (`password=...`):
-    // redact secret key=value tokens before any sink.
-    out = out
-        .lines()
-        .map(|line| {
-            line.split(' ')
-                .map(|t| redact_path_secrets(t))
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    // Helper stderr can echo credentials in any shape
+    // (`password=...`, `password: ...`, a userinfo URL): redact
+    // secret tokens before any sink.
+    let mut out = redact_secret_tokens(out.trim());
     if truncated {
         out.push_str("\n[output capped]");
     }
@@ -4166,12 +5553,17 @@ fn sanitize_subprocess_output(bytes: &[u8]) -> String {
 }
 
 fn run_argv(argv: &[String]) -> Result<String, ActionError> {
-    let (prog, args) = argv.split_first().expect("argv checked non-empty");
+    let Some((prog, args)) = argv.split_first() else {
+        return Err(ActionError::NotImplemented(
+            "no executable command for this action".into(),
+        ));
+    };
     // udisksctl may wait on polkit auth: generous deadline, bounded
     // drained output, pinned PATH/cleared env (session bus kept).
     match run_bounded_cmd(prog, args, std::time::Duration::from_secs(120), 64 * 1024) {
         Ok(o) if o.timed_out => Err(ActionError::ExecutionFailed(format!(
-            "{prog} timed out after 120s{}",
+            "{} timed out after 120s{}",
+            display_safe(prog),
             if o.truncated {
                 " (output was truncated)"
             } else {
@@ -4181,7 +5573,7 @@ fn run_argv(argv: &[String]) -> Result<String, ActionError> {
         Ok(o) if o.status.success() => {
             let out = sanitize_subprocess_output(&o.stdout);
             let mut result = if out.is_empty() {
-                format!("{} succeeded", argv.join(" "))
+                format!("{} succeeded", redact_secret_tokens(&argv.join(" ")))
             } else {
                 out
             };
@@ -4200,7 +5592,7 @@ fn run_argv(argv: &[String]) -> Result<String, ActionError> {
             } else if !out.is_empty() {
                 out
             } else {
-                format!("{} exited with {}", prog, o.status)
+                format!("{} exited with {}", display_safe(prog), o.status)
             };
             if o.truncated {
                 msg.push_str("\n[helper output truncated at 64 KiB]");
@@ -4208,7 +5600,9 @@ fn run_argv(argv: &[String]) -> Result<String, ActionError> {
             Err(ActionError::ExecutionFailed(msg))
         }
         Err(e) => Err(ActionError::ExecutionFailed(format!(
-            "could not run {prog} ({e}); is udisks2 installed?"
+            "could not run {} ({}); is udisks2 installed?",
+            display_safe(prog),
+            display_safe(&e.to_string())
         ))),
     }
 }
@@ -4254,9 +5648,25 @@ pub fn json_str(s: &str) -> String {
     out
 }
 
-fn json_opt_str(v: &Option<String>) -> String {
+/// JSON string for a snapshot/action field: secret-redacted and
+/// capped at 4096 chars (with a marker) before escaping, so a
+/// hostile label/model/mount string cannot leak a secret shape
+/// or mint an unbounded JSON document.
+fn json_redacted(s: &str) -> String {
+    let (head, truncated) = match s.char_indices().nth(4096) {
+        Some((i, _)) => (&s[..i], true),
+        None => (s, false),
+    };
+    let mut out = redact_secret_tokens(&redact_mount_source(head));
+    if truncated {
+        out.push_str("…[truncated]");
+    }
+    json_str(&out)
+}
+
+fn json_opt_redacted(v: &Option<String>) -> String {
     match v {
-        Some(s) => json_str(s),
+        Some(s) => json_redacted(s),
         None => "null".into(),
     }
 }
@@ -4275,30 +5685,50 @@ fn json_usage(u: &Option<Usage>) -> String {
     }
 }
 
-fn json_str_list(items: &[String]) -> String {
-    let inner: Vec<String> = items.iter().map(|s| json_str(s)).collect();
+fn json_redacted_list(items: &[String]) -> String {
+    let inner: Vec<String> = items.iter().take(256).map(|s| json_redacted(s)).collect();
     format!("[{}]", inner.join(","))
 }
 
 pub fn snapshot_to_json(snap: &DiskSnapshot) -> String {
+    // Entry caps with an explicit `truncated` flag: a hand-built
+    // snapshot with unbounded disks/partitions/volumes must not
+    // mint an unbounded JSON document, and a capped document
+    // must not masquerade as complete.
+    let total_partitions: usize = snap
+        .disks
+        .iter()
+        .fold(0usize, |a, d| a.saturating_add(d.partitions.len()));
+    let truncated = snap.disks.len() > 8192
+        || snap.volumes.len() > 8192
+        || snap.warnings.len() > 128
+        || total_partitions > 65_536
+        || snap.disks.iter().any(|d| {
+            d.mount_points.len() > 256 || d.partitions.iter().any(|p| p.mount_points.len() > 256)
+        });
+    let mut partition_budget = 65_536usize;
     let disks: Vec<String> = snap
         .disks
         .iter()
+        .take(8192)
         .map(|d| {
+            let take = d.partitions.len().min(partition_budget);
+            partition_budget = partition_budget.saturating_sub(take);
             let parts: Vec<String> = d
                 .partitions
                 .iter()
+                .take(take)
                 .map(|p| {
                     format!(
                         "{{\"name\":{},\"device\":{},\"number\":{},\"size_bytes\":{},\"filesystem\":{},\"label\":{},\"uuid\":{},\"mount_points\":{},\"usage\":{},\"read_only\":{}}}",
-                        json_str(&p.name),
-                        json_str(&p.device_path()),
+                        json_redacted(&p.name),
+                        json_redacted(&p.device_path()),
                         p.number.map(|n| n.to_string()).unwrap_or_else(|| "null".into()),
                         p.size_bytes,
-                        json_opt_str(&p.filesystem),
-                        json_opt_str(&p.label.as_deref().map(redact_path_secrets)),
-                        json_opt_str(&p.uuid),
-                        json_str_list(&p.mount_points.iter().map(|m| redact_path_secrets(m)).collect::<Vec<_>>()),
+                        json_opt_redacted(&p.filesystem),
+                        json_opt_redacted(&p.label),
+                        json_opt_redacted(&p.uuid),
+                        json_redacted_list(&p.mount_points),
                         json_usage(&p.usage),
                         p.read_only,
                     )
@@ -4306,21 +5736,21 @@ pub fn snapshot_to_json(snap: &DiskSnapshot) -> String {
                 .collect();
             format!(
                 "{{\"name\":{},\"device\":{},\"kind\":{},\"model\":{},\"vendor\":{},\"mapper_name\":{},\"size_bytes\":{},\"unallocated_bytes\":{},\"removable\":{},\"read_only\":{},\"rotational\":{},\"filesystem\":{},\"mount_points\":{},\"usage\":{},\"health\":{},\"partitions\":[{}]}}",
-                json_str(&d.name),
-                json_str(&d.device_path()),
+                json_redacted(&d.name),
+                json_redacted(&d.device_path()),
                 json_str(d.kind.label()),
-                json_opt_str(&d.model.as_deref().map(redact_path_secrets)),
-                json_opt_str(&d.vendor.as_deref().map(redact_path_secrets)),
-                json_opt_str(&d.mapper_name.as_deref().map(redact_path_secrets)),
+                json_opt_redacted(&d.model),
+                json_opt_redacted(&d.vendor),
+                json_opt_redacted(&d.mapper_name),
                 d.size_bytes,
                 d.unallocated_bytes(),
                 d.removable,
                 d.read_only,
                 d.rotational.map(|b| b.to_string()).unwrap_or_else(|| "null".into()),
-                json_opt_str(&d.filesystem),
-                json_str_list(&d.mount_points.iter().map(|m| redact_path_secrets(m)).collect::<Vec<_>>()),
+                json_opt_redacted(&d.filesystem),
+                json_redacted_list(&d.mount_points),
                 json_usage(&d.usage),
-                json_str(&d.health.label()),
+                json_redacted(&d.health.label()),
                 parts.join(","),
             )
         })
@@ -4328,12 +5758,13 @@ pub fn snapshot_to_json(snap: &DiskSnapshot) -> String {
     let volumes: Vec<String> = snap
         .volumes
         .iter()
+        .take(8192)
         .map(|v| {
             format!(
                 "{{\"source\":{},\"mount_point\":{},\"filesystem\":{},\"read_only\":{},\"system\":{},\"usage\":{}}}",
-                json_str(&redact_mount_source(&v.source)),
-                json_str(&redact_path_secrets(&v.mount_point)),
-                json_str(&v.filesystem),
+                json_redacted(&v.source),
+                json_redacted(&v.mount_point),
+                json_redacted(&v.filesystem),
                 v.read_only,
                 v.is_system(),
                 json_usage(&v.usage),
@@ -4341,12 +5772,13 @@ pub fn snapshot_to_json(snap: &DiskSnapshot) -> String {
         })
         .collect();
     format!(
-        "{{\"captured_at\":{},\"note\":{},\"warnings\":{},\"mount_knowledge_complete\":{},\"total_capacity_bytes\":{},\"disks\":[{}],\"volumes\":[{}]}}",
+        "{{\"captured_at\":{},\"note\":{},\"warnings\":{},\"mount_knowledge_complete\":{},\"total_capacity_bytes\":{},\"truncated\":{},\"disks\":[{}],\"volumes\":[{}]}}",
         snap.captured_at,
-        json_str(&redact_path_secrets(&snap.note)),
-        json_str_list(&snap.warnings.iter().map(|w| redact_path_secrets(w)).collect::<Vec<_>>()),
+        json_redacted(&snap.note),
+        json_redacted_list(&snap.warnings.iter().take(128).cloned().collect::<Vec<_>>()),
         snap.mount_knowledge_complete(),
         snap.total_capacity_bytes(),
+        truncated,
         disks.join(","),
         volumes.join(","),
     )
@@ -4359,12 +5791,12 @@ pub fn actions_to_json(actions: &[ActionDescriptor]) -> String {
             format!(
                 "{{\"action\":{},\"target\":{},\"risk\":{},\"permission\":{},\"runnable\":{},\"requires_typed_confirmation\":{},\"explanation\":{}}}",
                 json_str(a.kind.id()),
-                json_str(&a.target_id),
+                json_redacted(&a.target_id),
                 json_str(a.risk.label()),
-                json_str(&a.permission.label()),
+                json_redacted(&a.permission.label()),
                 a.permission.is_runnable(),
                 a.requires_typed_confirmation,
-                json_str(&a.explanation),
+                json_redacted(&a.explanation),
             )
         })
         .collect();
@@ -4385,11 +5817,23 @@ pub enum ThemeChoice {
 /// Collect argv as UTF-8 strings. `std::env::args()` panics on a
 /// non-UTF8 argument; a usage error is the honest refusal.
 pub fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
-    args.map(|a| {
-        a.into_string()
-            .map_err(|_| "argument is not valid UTF-8".to_string())
-    })
-    .collect()
+    // Bounded count and per-argument length (matching parse_args):
+    // an unbounded argv iterator must not allocate without limit
+    // before the parser can refuse it.
+    let mut out: Vec<String> = Vec::new();
+    for a in args {
+        if out.len() >= 64 {
+            return Err("too many arguments".to_string());
+        }
+        if a.len() > 8192 {
+            return Err("argument is oversized".to_string());
+        }
+        out.push(
+            a.into_string()
+                .map_err(|_| "argument is not valid UTF-8".to_string())?,
+        );
+    }
+    Ok(out)
 }
 
 /// Refuse a render destination that is not a new `.png` file, or
@@ -4407,14 +5851,14 @@ pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
     if !is_png {
         return Err(format!(
             "refusing render destination without a .png extension: {}",
-            path.display()
+            display_safe(&path.to_string_lossy())
         ));
     }
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(format!(
                 "refusing symlinked/non-regular render destination {}",
-                path.display()
+                display_safe(&path.to_string_lossy())
             ));
         }
         #[cfg(unix)]
@@ -4423,14 +5867,14 @@ pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
             if meta.nlink() != 1 {
                 return Err(format!(
                     "refusing hard-linked render destination {} ({} links)",
-                    path.display(),
+                    display_safe(&path.to_string_lossy()),
                     meta.nlink()
                 ));
             }
         }
         return Err(format!(
             "refusing to overwrite existing render destination {}",
-            path.display()
+            display_safe(&path.to_string_lossy())
         ));
     }
     let mut cur = path.parent();
@@ -4450,13 +5894,13 @@ pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
                     if !exempt {
                         return Err(format!(
                             "refusing symlinked render parent {}",
-                            dir.display()
+                            display_safe(&dir.to_string_lossy())
                         ));
                     }
                 } else if !meta.is_dir() {
                     return Err(format!(
                         "render parent is not a directory: {}",
-                        dir.display()
+                        display_safe(&dir.to_string_lossy())
                     ));
                 }
             }
@@ -4571,7 +6015,7 @@ pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
             let _ = std::fs::remove_file(&temp_path);
             Err(format!(
                 "refusing to overwrite render destination {}: {e}",
-                dest.display()
+                display_safe(&dest.to_string_lossy())
             ))
         }
     }
@@ -4624,16 +6068,23 @@ pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
 
 #[allow(dead_code)]
 pub(crate) fn cap_audit_field(text: &str) -> String {
+    // Sanitise first (control/format removal rejoins a spliced
+    // `pass\u{200b}word=`), then redact secret tokens: an audit
+    // field must never retain credential material, whether it
+    // arrived as `password=...`, `password: ...`, or a userinfo
+    // URL in a target/detail string.
     let clean = sanitize_untrusted(text, AUDIT_FIELD_CAP + 1);
-    if clean.chars().count() > AUDIT_FIELD_CAP {
-        let mut out: String = clean
+    let truncated = clean.chars().count() > AUDIT_FIELD_CAP;
+    let redacted = redact_secret_tokens(&clean);
+    if truncated || redacted.chars().count() > AUDIT_FIELD_CAP {
+        let mut out: String = redacted
             .chars()
             .take(AUDIT_FIELD_CAP.saturating_sub(12))
             .collect();
         out.push_str("…[truncated]");
         out
     } else {
-        clean
+        redacted
     }
 }
 
@@ -4684,6 +6135,12 @@ pub fn freshness_label(captured_at: i64, now: i64, max_age_secs: i64) -> String 
 /// nonblocking on unix so a FIFO swap cannot hang us, refuses
 /// non-regular files, retains at most `cap` bytes.
 pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>> {
+    // Hard ceiling regardless of the caller's cap: a mistaken or
+    // hostile cap must not turn a bounded read into an unbounded
+    // allocation. Callers needing more must read in pieces.
+    if cap > 64 * 1024 * 1024 {
+        return None;
+    }
     use std::io::Read as _;
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
@@ -5201,7 +6658,7 @@ mod chunk3_args_tests {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Args {
     pub theme: Option<ThemeChoice>,
     pub render: Option<String>,
@@ -5214,10 +6671,26 @@ pub struct Args {
     pub help: bool,
 }
 
+impl std::fmt::Debug for Args {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Args")
+            .field("theme", &self.theme)
+            .field("render", &debug_redacted_opt(&self.render))
+            .field("once", &self.once)
+            .field("json", &self.json)
+            .field("actions_for", &debug_redacted_opt(&self.actions_for))
+            .field("locale", &debug_redacted_opt(&self.locale))
+            .field("table_for", &debug_redacted_opt(&self.table_for))
+            .field("fstab", &self.fstab)
+            .field("help", &self.help)
+            .finish()
+    }
+}
+
 pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
     fn no_value(inline: &Option<String>, name: &str) -> Result<(), String> {
         match inline {
-            Some(v) => Err(format!("{name} takes no value, got {v:?}")),
+            Some(v) => Err(format!("{name} takes no value, got {:?}", display_safe(v))),
             None => Ok(()),
         }
     }
@@ -5292,19 +6765,30 @@ pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
             }
             "--theme" => {
                 let v = take_value(inline, &mut it, "--theme")?;
-                a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
+                a.theme = Some(
+                    parse_theme(&v)
+                        .ok_or_else(|| format!("unknown theme {:?}", display_safe(&v)))?,
+                );
             }
             "--render" => a.render = Some(take_value(inline, &mut it, "--render")?),
             "--locale" => {
                 let v = take_value(inline, &mut it, "--locale")?;
                 if !["en", "fr", "de", "es"].contains(&v.as_str()) {
-                    return Err(format!("--locale needs en|fr|de|es, got {v:?}"));
+                    return Err(format!(
+                        "--locale needs en|fr|de|es, got {:?}",
+                        display_safe(&v)
+                    ));
                 }
                 a.locale = Some(v);
             }
             "--table" => a.table_for = Some(take_value(inline, &mut it, "--table")?),
             "--actions" => a.actions_for = Some(take_value(inline, &mut it, "--actions")?),
-            other => return Err(format!("unknown argument {other:?} (try --help)")),
+            other => {
+                return Err(format!(
+                    "unknown argument {:?} (try --help)",
+                    display_safe(other)
+                ))
+            }
         }
     }
     // Primary modes are mutually exclusive: silently picking one
@@ -5527,80 +7011,92 @@ fn deflate_fixed(data: &[u8]) -> Vec<u8> {
         acc: 0,
         nbits: 0,
     };
-    bw.bits(1, 1); // BFINAL
-    bw.bits(0b01, 2); // BTYPE = fixed Huffman
-
-    const HASH_BITS: u32 = 15;
-    let hash = |i: usize| -> usize {
-        let v = (data[i] as u32) << 16 | (data[i + 1] as u32) << 8 | data[i + 2] as u32;
-        ((v.wrapping_mul(0x9e37_79b1)) >> (32 - HASH_BITS)) as usize
+    // Chunked into 1 MiB DEFLATE blocks: the hash-chain `prev`
+    // array is then bounded by the chunk, not by the whole raw
+    // frame (a 32 Mpixel frame is ~96 MiB raw; a per-byte usize
+    // chain for it was a ~768 MiB allocation). Matches do not
+    // cross chunk boundaries, which costs a little ratio.
+    const CHUNK: usize = 1024 * 1024;
+    let chunks: Vec<&[u8]> = if data.is_empty() {
+        vec![data]
+    } else {
+        data.chunks(CHUNK).collect()
     };
-    let mut head = vec![usize::MAX; 1 << HASH_BITS];
-    let mut prev = vec![usize::MAX; data.len()];
-
-    let mut i = 0;
-    while i < data.len() {
-        let mut best_len = 0usize;
-        let mut best_dist = 0usize;
-        if i + 3 <= data.len() {
-            let mut cand = head[hash(i)];
-            let mut tries = 0;
-            while cand != usize::MAX && i - cand <= 32_768 && tries < 8 {
-                let max = (data.len() - i).min(258);
-                let mut len = 0;
-                while len < max && data[cand + len] == data[i + len] {
-                    len += 1;
-                }
-                if len >= 3 && len > best_len {
-                    best_len = len;
-                    best_dist = i - cand;
-                    if len >= max {
-                        break;
+    let last = chunks.len() - 1;
+    for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
+        bw.bits(u32::from(chunk_idx == last), 1); // BFINAL
+        bw.bits(0b01, 2); // BTYPE = fixed Huffman
+        const HASH_BITS: u32 = 15;
+        let hash = |i: usize| -> usize {
+            let v = (chunk[i] as u32) << 16 | (chunk[i + 1] as u32) << 8 | chunk[i + 2] as u32;
+            ((v.wrapping_mul(0x9e37_79b1)) >> (32 - HASH_BITS)) as usize
+        };
+        let mut head = vec![u32::MAX; 1 << HASH_BITS];
+        let mut prev = vec![u32::MAX; chunk.len()];
+        let mut i = 0;
+        while i < chunk.len() {
+            let mut best_len = 0usize;
+            let mut best_dist = 0usize;
+            if i + 3 <= chunk.len() {
+                let mut cand = head[hash(i)] as usize;
+                let mut tries = 0;
+                while cand != u32::MAX as usize && i - cand <= 32_768 && tries < 8 {
+                    let max = (chunk.len() - i).min(258);
+                    let mut len = 0;
+                    while len < max && chunk[cand + len] == chunk[i + len] {
+                        len += 1;
                     }
+                    if len >= 3 && len > best_len {
+                        best_len = len;
+                        best_dist = i - cand;
+                        if len >= max {
+                            break;
+                        }
+                    }
+                    cand = prev[cand] as usize;
+                    tries += 1;
                 }
-                cand = prev[cand];
-                tries += 1;
+            }
+            if best_len >= 3 {
+                // Length symbol.
+                let li = (0..29)
+                    .rev()
+                    .find(|&k| best_len >= LEN_BASE[k] as usize)
+                    .unwrap();
+                let (code, n) = lit_code(257 + li as u16);
+                bw.code(code, n);
+                if LEN_EXTRA[li] > 0 {
+                    bw.bits((best_len - LEN_BASE[li] as usize) as u32, LEN_EXTRA[li]);
+                }
+                let di = (0..30)
+                    .rev()
+                    .find(|&k| best_dist >= DIST_BASE[k] as usize)
+                    .unwrap();
+                bw.code(di as u32, 5);
+                if DIST_EXTRA[di] > 0 {
+                    bw.bits((best_dist - DIST_BASE[di] as usize) as u32, DIST_EXTRA[di]);
+                }
+                // Index every position we skip so later matches stay good.
+                for j in i..(i + best_len).min(chunk.len().saturating_sub(2)) {
+                    let hh = hash(j);
+                    prev[j] = head[hh];
+                    head[hh] = j as u32;
+                }
+                i += best_len;
+            } else {
+                let (code, n) = lit_code(chunk[i] as u16);
+                bw.code(code, n);
+                if i + 3 <= chunk.len() {
+                    let hh = hash(i);
+                    prev[i] = head[hh];
+                    head[hh] = i as u32;
+                }
+                i += 1;
             }
         }
-        if best_len >= 3 {
-            // Length symbol.
-            let li = (0..29)
-                .rev()
-                .find(|&k| best_len >= LEN_BASE[k] as usize)
-                .unwrap();
-            let (code, n) = lit_code(257 + li as u16);
-            bw.code(code, n);
-            if LEN_EXTRA[li] > 0 {
-                bw.bits((best_len - LEN_BASE[li] as usize) as u32, LEN_EXTRA[li]);
-            }
-            let di = (0..30)
-                .rev()
-                .find(|&k| best_dist >= DIST_BASE[k] as usize)
-                .unwrap();
-            bw.code(di as u32, 5);
-            if DIST_EXTRA[di] > 0 {
-                bw.bits((best_dist - DIST_BASE[di] as usize) as u32, DIST_EXTRA[di]);
-            }
-            // Index every position we skip so later matches stay good.
-            for j in i..(i + best_len).min(data.len().saturating_sub(2)) {
-                let hh = hash(j);
-                prev[j] = head[hh];
-                head[hh] = j;
-            }
-            i += best_len;
-        } else {
-            let (code, n) = lit_code(data[i] as u16);
-            bw.code(code, n);
-            if i + 3 <= data.len() {
-                let hh = hash(i);
-                prev[i] = head[hh];
-                head[hh] = i;
-            }
-            i += 1;
-        }
+        let (code, n) = lit_code(256);
+        bw.code(code, n);
     }
-    let (code, n) = lit_code(256);
-    bw.code(code, n);
     bw.finish()
 }
 
@@ -7141,6 +8637,7 @@ mod disk5_tests {
                 available_bytes: 500,
             }),
             serial: Some(7),
+            read_only: Some(false),
         }]);
         let mgr = DiskManager::with_snapshot(snap);
         assert!(mgr.actions_for("D:").is_ok());
@@ -7331,12 +8828,16 @@ mod disk7_tests {
         let root = Partition {
             name: "sda2".into(),
             parent: "sda".into(),
+            size_bytes: 1 << 28,
+            start_sector: Some(1 << 19),
             mount_points: vec!["/".into()],
             ..Default::default()
         };
         let esp = Partition {
             name: "sda1".into(),
             parent: "sda".into(),
+            size_bytes: 1 << 27,
+            start_sector: Some(2048),
             filesystem: Some("vfat".into()),
             label: Some("EFI".into()),
             ..Default::default()
@@ -7344,6 +8845,8 @@ mod disk7_tests {
         let data = Partition {
             name: "sda3".into(),
             parent: "sda".into(),
+            size_bytes: 1 << 28,
+            start_sector: Some(1 << 20),
             filesystem: Some("ext4".into()),
             ..Default::default()
         };
@@ -7402,5 +8905,517 @@ mod disk7_tests {
         let before = t.read_history.len();
         t.update(&[], 1.0);
         assert_eq!(t.read_history.len(), before);
+    }
+}
+
+#[cfg(test)]
+mod disk8_depth2_tests {
+    use super::*;
+
+    fn raw_disk(name: &str, parts: Vec<RawPartition>) -> RawDevice {
+        RawDevice {
+            name: name.into(),
+            size_bytes: 64 << 30,
+            partitions: parts,
+            ..Default::default()
+        }
+    }
+    fn raw_part(name: &str) -> RawPartition {
+        RawPartition {
+            name: name.into(),
+            size_bytes: 32 << 30,
+            start_sector: Some(2048),
+            read_only: false,
+        }
+    }
+    fn disk(name: &str, parts: Vec<Partition>) -> Disk {
+        Disk {
+            name: name.into(),
+            kind: classify_disk(name),
+            model: None,
+            vendor: None,
+            mapper_name: None,
+            size_bytes: 64 << 30,
+            removable: false,
+            read_only: false,
+            rotational: None,
+            partitions: parts,
+            mount_points: Vec::new(),
+            filesystem: None,
+            label: None,
+            uuid: None,
+            usage: None,
+            health: Health::Unknown("fixture".into()),
+        }
+    }
+    fn part(name: &str, parent: &str, mounts: &[&str]) -> Partition {
+        Partition {
+            name: name.into(),
+            parent: parent.into(),
+            size_bytes: 32 << 30,
+            filesystem: Some("ext4".into()),
+            mount_points: mounts.iter().map(|m| m.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn by_uuid_and_by_label_mounts_attribute_to_device() {
+        // A mount naming its device by-uuid/by-label is mounted:
+        // resolving it only to suppress the unattributed warning
+        // read it as unmounted.
+        let devices = vec![raw_disk("sdb", vec![raw_part("sdb1")])];
+        let mounts = parse_proc_mounts("/dev/disk/by-uuid/1234-ABCD /home ext4 rw 0 0\n");
+        let uuids: HashMap<String, String> = [("sdb1".to_string(), "1234-ABCD".to_string())]
+            .into_iter()
+            .collect();
+        let snap = assemble_snapshot(devices, mounts, &HashMap::new(), &uuids, &|_| None);
+        assert!(snap.mount_knowledge_complete(), "{:?}", snap.warnings);
+        assert_eq!(snap.disks[0].partitions[0].mount_points, vec!["/home"]);
+        assert!(snap.disks[0].partitions[0].has_system_mount());
+
+        // udev-escaped by-label spelling resolves to the label.
+        let devices = vec![raw_disk("sdb", vec![raw_part("sdb1")])];
+        let mounts =
+            parse_proc_mounts("/dev/disk/by-label/USB\\x20Stick /run/media/x exfat rw 0 0\n");
+        let labels: HashMap<String, String> = [("sdb1".to_string(), "USB Stick".to_string())]
+            .into_iter()
+            .collect();
+        let snap = assemble_snapshot(devices, mounts, &labels, &HashMap::new(), &|_| None);
+        assert_eq!(
+            snap.disks[0].partitions[0].mount_points,
+            vec!["/run/media/x"]
+        );
+
+        // A uuid claimed by two devices attributes to neither and
+        // fails closed, never HashMap-iteration first-wins.
+        let devices = vec![
+            raw_disk("sdb", vec![raw_part("sdb1")]),
+            raw_disk("sdc", vec![raw_part("sdc1")]),
+        ];
+        let mounts = parse_proc_mounts("/dev/disk/by-uuid/1234-ABCD /home ext4 rw 0 0\n");
+        let uuids: HashMap<String, String> = [
+            ("sdb1".to_string(), "1234-ABCD".to_string()),
+            ("sdc1".to_string(), "1234-ABCD".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let snap = assemble_snapshot(devices, mounts, &HashMap::new(), &uuids, &|_| None);
+        assert!(!snap.mount_knowledge_complete());
+        assert!(snap
+            .disks
+            .iter()
+            .all(|d| d.partitions.iter().all(|p| p.mount_points.is_empty())));
+    }
+
+    #[test]
+    fn kernel_name_for_source_mints_only_plain_block_names() {
+        let mapper: HashMap<String, String> = [("vg-home".to_string(), "dm-0".to_string())]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            kernel_name_for_source("/dev/sda1", &mapper).as_deref(),
+            Some("sda1")
+        );
+        assert_eq!(
+            kernel_name_for_source("/dev/mapper/vg-home", &mapper).as_deref(),
+            Some("dm-0")
+        );
+        for bad in [
+            "/dev/..",
+            "/dev/-x",
+            "/dev/.hidden",
+            "/dev/null",
+            "/dev/ttyS0",
+            "/dev/mapper/control",
+            "/dev/mapper/../../sda",
+            "/dev/disk/by-uuid/1234",
+            "/dev/",
+            "sda1",
+        ] {
+            assert_eq!(kernel_name_for_source(bad, &mapper), None, "{bad}");
+        }
+        // Hostile names never mint an escaping device path.
+        let mut p = part("../../etc/passwd", "sda", &[]);
+        assert_eq!(p.device_path(), "../../etc/passwd");
+        p.name = "sda1".into();
+        assert_eq!(p.device_path(), "/dev/sda1");
+    }
+
+    #[test]
+    fn assemble_duplicate_mismatch_overlap_bounds_fail_closed() {
+        // Duplicate partition name across disks.
+        let snap = assemble_snapshot(
+            vec![
+                raw_disk("sdb", vec![raw_part("sdb1")]),
+                raw_disk("sdc", vec![raw_part("sdb1")]),
+            ],
+            Vec::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &|_| None,
+        );
+        assert!(!snap.mount_knowledge_complete(), "{:?}", snap.warnings);
+        // Partition belonging to another disk.
+        let snap = assemble_snapshot(
+            vec![raw_disk("sdc", vec![raw_part("sdb1")])],
+            Vec::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &|_| None,
+        );
+        assert!(!snap.mount_knowledge_complete());
+        // Overlapping partitions.
+        let mut p2 = raw_part("sdb2");
+        p2.start_sector = Some(4096);
+        let snap = assemble_snapshot(
+            vec![raw_disk("sdb", vec![raw_part("sdb1"), p2])],
+            Vec::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &|_| None,
+        );
+        assert!(!snap.mount_knowledge_complete());
+        // Partition extending past the end of its disk.
+        let mut p1 = raw_part("sdb1");
+        p1.start_sector = Some(u64::MAX / 512);
+        let snap = assemble_snapshot(
+            vec![raw_disk("sdb", vec![p1])],
+            Vec::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &|_| None,
+        );
+        assert!(!snap.mount_knowledge_complete());
+        // Invalid hand-built mount record is dropped + incomplete,
+        // never attributed.
+        let snap = assemble_snapshot(
+            vec![raw_disk("sdb", vec![raw_part("sdb1")])],
+            vec![Volume {
+                source: "/dev/sdb1".into(),
+                mount_point: "relative/home".into(),
+                filesystem: "ext4".into(),
+                ..Default::default()
+            }],
+            &HashMap::new(),
+            &HashMap::new(),
+            &|_| None,
+        );
+        assert!(!snap.mount_knowledge_complete());
+        assert!(snap.volumes.is_empty());
+    }
+
+    #[test]
+    fn assemble_caps_unbounded_input() {
+        let devices: Vec<RawDevice> = (0..8193)
+            .map(|i| raw_disk(&format!("sd{i}"), Vec::new()))
+            .collect();
+        let snap = assemble_snapshot(
+            devices,
+            Vec::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &|_| None,
+        );
+        assert_eq!(snap.disks.len(), 8192);
+        assert!(!snap.mount_knowledge_complete());
+        let mounts: Vec<Volume> = (0..8193)
+            .map(|_| Volume {
+                source: "tmpfs".into(),
+                mount_point: "/run".into(),
+                filesystem: "tmpfs".into(),
+                ..Default::default()
+            })
+            .collect();
+        let snap = assemble_snapshot(
+            Vec::new(),
+            mounts,
+            &HashMap::new(),
+            &HashMap::new(),
+            &|_| None,
+        );
+        assert!(!snap.mount_knowledge_complete());
+        assert!(snap.warnings.len() <= 129);
+    }
+
+    #[test]
+    fn volume_identity_binds_by_uuid_and_refuses_unbound_block() {
+        let mut p = part("sdb1", "sdb", &["/run/media/x"]);
+        p.uuid = Some("1234-ABCD".into());
+        p.label = Some("USB".into());
+        let snap = DiskSnapshot {
+            disks: vec![disk("sdb", vec![p])],
+            volumes: vec![Volume {
+                source: "/dev/disk/by-uuid/1234-ABCD".into(),
+                mount_point: "/run/media/x".into(),
+                filesystem: "exfat".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let id = capture_target_identity(&snap, "/run/media/x").unwrap();
+        assert_eq!(id.parent.as_deref(), Some("sdb"));
+        assert_eq!(id.uuid.as_deref(), Some("1234-ABCD"));
+        assert!(id.size_bytes > 0);
+
+        // Block volume bound to no device in the snapshot: a
+        // swapped device under the same name would satisfy a
+        // mount-point+source identity, so capture and plan refuse.
+        let snap = DiskSnapshot {
+            volumes: vec![Volume {
+                source: "/dev/sdb1".into(),
+                mount_point: "/run/media/x".into(),
+                filesystem: "ext4".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(capture_target_identity(&snap, "/run/media/x").is_err());
+        let mut mgr = DiskManager::with_snapshot(snap);
+        let mut req = ActionRequest::new(ActionKind::Unmount, "/run/media/x", "test");
+        req.confirmed = true;
+        assert!(mgr.plan(&req).is_err());
+    }
+
+    #[test]
+    fn layout_fingerprint_binds_kind_rotational_and_whole_mounts() {
+        let base = DiskSnapshot {
+            disks: vec![disk("sdb", vec![part("sdb1", "sdb", &[])])],
+            ..Default::default()
+        };
+        let id = capture_target_identity(&base, "sdb1").unwrap();
+        // Parent disk mounted whole-device since confirmation.
+        let mut changed = base.clone();
+        changed.disks[0].mount_points = vec!["/mnt/whole".into()];
+        assert!(verify_target_identity(&id, &changed).is_err());
+        // Parent re-presented as a different kind / media type.
+        let mut changed = base.clone();
+        changed.disks[0].kind = DiskKind::Loop;
+        assert!(verify_target_identity(&id, &changed).is_err());
+        let mut changed = base.clone();
+        changed.disks[0].rotational = Some(true);
+        assert!(verify_target_identity(&id, &changed).is_err());
+        assert!(verify_target_identity(&id, &base).is_ok());
+    }
+
+    #[test]
+    fn redaction_separator_encoding_and_free_text_shapes() {
+        // Both separators present: no value fragment survives.
+        assert_eq!(
+            redact_path_secrets("/mnt/password:hunter2=tail"),
+            "/mnt/password:***"
+        );
+        assert_eq!(
+            redact_path_secrets("/mnt/note:password=hunter2"),
+            "/mnt/note:password=***"
+        );
+        assert_eq!(
+            redact_mount_options("password:hunter2=tail,rw"),
+            "password:***,rw"
+        );
+        // Double percent-encoding and format-spliced keys.
+        assert!(!redact_mount_options("p%2561ssword=hunter2").contains("hunter2"));
+        assert!(!redact_path_secrets("/mnt/password%253dhunter2").contains("hunter2"));
+        assert!(!redact_mount_options("pass\u{200b}word=hunter2").contains("hunter2"));
+        // Bare secret key: next fragment is its value.
+        assert!(!redact_mount_options("password,hunter2,rw").contains("hunter2"));
+        // Credential-shaped value under an innocent key.
+        let out = redact_mount_options("url=https://alice:hunter2@host/share,rw");
+        assert!(!out.contains("hunter2") && !out.contains("alice"), "{out}");
+        // Free text: bare key redacts the following token.
+        let out = redact_secret_tokens("mount failed: password: hunter2 retry");
+        assert!(!out.contains("hunter2"), "{out}");
+        let out = sanitize_subprocess_output(b"error token hunter2\n");
+        assert!(!out.contains("hunter2"), "{out}");
+        // Audit fields never retain credential material.
+        let mut log = AuditLog::new();
+        log.record("gui", "mount", "/mnt/x", "refused", "password: hunter2");
+        assert!(!log.entries()[0].detail.contains("hunter2"));
+        assert!(!log.to_json().contains("hunter2"));
+    }
+
+    #[test]
+    fn debug_display_and_json_redact_secret_shapes() {
+        let vol = Volume {
+            source: "//alice:hunter2@host/share".into(),
+            mount_point: "/mnt/password=hunter2".into(),
+            filesystem: "password=hunter2".into(),
+            options: "rw,password=hunter2".into(),
+            ..Default::default()
+        };
+        let debug = format!("{vol:?}");
+        assert!(
+            !debug.contains("hunter2") && !debug.contains("alice"),
+            "{debug}"
+        );
+        let mut p = part("sdb1", "sdb", &["/mnt/password=hunter2"]);
+        p.label = Some("password=hunter2".into());
+        assert!(!p.display_name().contains("hunter2"));
+        let snap = DiskSnapshot {
+            disks: vec![disk("sdb", vec![p])],
+            volumes: vec![vol],
+            ..Default::default()
+        };
+        let json = snapshot_to_json(&snap);
+        assert!(
+            !json.contains("hunter2") && !json.contains("alice"),
+            "{json}"
+        );
+        assert!(json.contains("\"truncated\":false"), "{json}");
+        let debug = format!("{snap:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        let actions = vec![ActionDescriptor {
+            kind: ActionKind::Unmount,
+            target_id: "/mnt/password=hunter2".into(),
+            risk: Risk::Safe,
+            permission: Permission::Denied("password: hunter2".into()),
+            requires_typed_confirmation: false,
+            explanation: "unmount /mnt/password=hunter2".into(),
+        }];
+        assert!(!actions_to_json(&actions).contains("hunter2"));
+        assert!(!format!("{:?}", actions[0]).contains("hunter2"));
+        assert!(!ActionError::Denied("password: hunter2".into())
+            .to_string()
+            .contains("hunter2"));
+    }
+
+    #[test]
+    fn system_mount_and_pseudo_fail_closed_spellings() {
+        for sys in [
+            "",
+            "home/alice",
+            "etc/passwd",
+            r"C:Windows\System32",
+            r"\\server\share",
+            r"\\?\C:\Windows",
+            "/mnt/\u{202e}evil",
+        ] {
+            assert!(is_system_mount(sys), "{sys:?}");
+        }
+        assert!(!is_system_mount("/run/media/user/USB"));
+        assert!(!is_system_mount("/mnt/data"));
+        assert!(is_pseudo_fs("PROC"));
+        assert!(is_pseudo_fs("Sysfs"));
+        assert!(!is_pseudo_fs("ext4"));
+    }
+
+    #[test]
+    fn parser_completeness_blank_and_truncated_records() {
+        // Interior blank line / missing final newline: incomplete.
+        assert!(
+            !parse_proc_mounts_checked("/dev/sda1 / ext4 rw 0 1\n\n/dev/sdb1 /mnt ext4 rw 0 0\n").1
+        );
+        assert!(!parse_proc_mounts_checked("/dev/sda1 / ext4 rw 0 1").1);
+        assert!(parse_proc_mounts_checked("/dev/sda1 / ext4 rw 0 1\n").1);
+        // /proc/partitions checked: header shape complete,
+        // duplicates and truncation incomplete.
+        let (parts, complete) = parse_proc_partitions_checked(
+            "major minor  #blocks  name\n\n   8        0     100 sda\n",
+        );
+        assert!(complete && parts.len() == 1);
+        assert!(!parse_proc_partitions_checked("   8        0     100 sda").1);
+        assert!(
+            !parse_proc_partitions_checked(
+                "   8        0     100 sda\n   8        0     100 sda\n"
+            )
+            .1
+        );
+        assert!(!parse_proc_partitions_checked("").1);
+        assert!(!parse_proc_partitions_checked("garbage\n").1);
+    }
+
+    #[test]
+    fn honest_counts_and_ambiguous_lookups() {
+        let u = Usage {
+            total_bytes: 100,
+            free_bytes: 250,
+            available_bytes: 300,
+        };
+        assert_eq!(u.free_pct(), 100.0);
+        assert_eq!(u.used_pct(), 0.0);
+        // Duplicate disk name: find/usage refuse, capacity once.
+        let snap = DiskSnapshot {
+            disks: vec![disk("sdb", Vec::new()), disk("sdb", Vec::new())],
+            ..Default::default()
+        };
+        assert!(snap.find_disk("sdb").is_none());
+        assert_eq!(snap.total_capacity_bytes(), 64 << 30);
+        // Cross-kind ambiguity: partition and volume share an id.
+        let snap = DiskSnapshot {
+            disks: vec![disk("sdb", vec![part("/mnt/x", "sdb", &[])])],
+            volumes: vec![Volume {
+                source: "/dev/sdb1".into(),
+                mount_point: "/mnt/x".into(),
+                filesystem: "ext4".into(),
+                usage: Some(u),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mgr = DiskManager::with_snapshot(snap);
+        assert!(mgr.usage_for("/mnt/x").is_none());
+    }
+
+    #[test]
+    fn action_identity_block_and_boot_label_tokens() {
+        // Partition paired with the wrong disk: nothing runnable.
+        let d = disk("sdc", vec![part("sdb1", "sdb", &[])]);
+        let p = d.partitions[0].clone();
+        assert!(actions_for_partition(&d, &p)
+            .iter()
+            .all(|a| !a.permission.is_runnable()));
+        // Zero-size partition: nothing runnable.
+        let mut p = part("sdb1", "sdb", &[]);
+        p.size_bytes = 0;
+        let d = disk("sdb", vec![p.clone()]);
+        assert!(actions_for_partition(&d, &p)
+            .iter()
+            .all(|a| !a.permission.is_runnable()));
+        // A data label containing "efi" as a substring is not an
+        // ESP sibling beside the system mount.
+        let root = part("sda2", "sda", &["/"]);
+        let mut data = part("sda3", "sda", &[]);
+        data.label = Some("benefit".into());
+        let d = disk("sda", vec![root, data.clone()]);
+        assert!(actions_for_partition(&d, &data)
+            .iter()
+            .any(|a| a.kind == ActionKind::Mount && a.permission.is_runnable()));
+        // Reserved device name cannot plan a filesystem check.
+        let mut null_disk = disk("null", Vec::new());
+        null_disk.filesystem = Some("ext4".into());
+        let mut mgr = DiskManager::with_snapshot(DiskSnapshot {
+            disks: vec![null_disk],
+            ..Default::default()
+        });
+        let mut req = ActionRequest::new(ActionKind::CheckFilesystem, "null", "test");
+        req.confirmed = true;
+        assert!(mgr.plan(&req).is_err());
+    }
+
+    #[test]
+    fn execute_unknown_unconfirmed_is_audited() {
+        let mut mgr = DiskManager::with_snapshot(DiskSnapshot::default());
+        let req = ActionRequest::new(ActionKind::Unmount, "nope1", "test");
+        assert!(mgr
+            .execute_with_sampler(&req, DiskSnapshot::default)
+            .is_err());
+        assert_eq!(mgr.audit.entries().len(), 1);
+        assert_eq!(mgr.audit.entries()[0].outcome, "refused");
+    }
+
+    #[test]
+    fn bounded_inputs_args_read_and_png_chunks() {
+        assert!(utf8_args((0..65).map(|_| std::ffi::OsString::from("--once"))).is_err());
+        assert!(utf8_args([std::ffi::OsString::from("x".repeat(8193))].into_iter()).is_err());
+        assert!(
+            read_bounded_bytes(std::path::Path::new("/etc/hostname"), 65 * 1024 * 1024).is_none()
+        );
+        // Raw frame > 1 MiB exercises chunked DEFLATE blocks.
+        let pixels: Vec<u32> = (0..1024 * 1024)
+            .map(|i| 0xff00_0000 | ((i as u32).wrapping_mul(2654435761) >> 8))
+            .collect();
+        let png = encode_png_argb(&pixels, 1024, 1024);
+        assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+        assert!(png.ends_with(b"IEND\xaeB`\x82"));
     }
 }
