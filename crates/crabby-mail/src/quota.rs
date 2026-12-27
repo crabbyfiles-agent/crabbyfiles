@@ -256,23 +256,11 @@ fn parse_string_or_atom(s: &str) -> Option<(String, &str)> {
 /// Canonical unsigned decimal: digits only, no sign, no leading
 /// zero unless the value is exactly zero.
 fn parse_canonical_u64(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_u64_option(s)
 }
 
 fn parse_canonical_i64(s: &str) -> Option<i64> {
-    let digits = s.strip_prefix('-').unwrap_or(s);
-    if digits.is_empty()
-        || !digits.bytes().all(|b| b.is_ascii_digit())
-        || (digits.len() > 1 && digits.starts_with('0'))
-        || s == "-0"
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_i64_option(s)
 }
 
 /// Exact `* <KEYWORD> ` prefix: single SP separators, keyword a
