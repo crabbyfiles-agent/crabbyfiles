@@ -38,6 +38,66 @@ version (currently 0.2.0, pre-release).
   unchanged, pinned by window-edge and top-N tie tests
   plus delete/cap referrer chains with serialize
   round-trips.
+### Chief 1141 cycle 2026-12-27: Search exclusion labels share ancestors; providers/explain fold once
+- `PreparedExclusionLabel::child` no longer clones the
+  ancestor component `Vec` for every entry: a child is
+  an `Arc` node over its parent's node plus only its
+  own folded components (chains flatten past 16 hops so
+  matching access stays bounded-hop; cloning a label is
+  one `Arc` bump). Equality and matching are by folded
+  components, unchanged including ß->ss and final-sigma
+  folding, pinned by structural sharing assertions,
+  deep-chain flattening equivalence, and a 50,000-entry
+  shared-parent pass against one-shot folds.
+- Providers/explain lowercasing audit: clipboard body
+  search folds a non-ASCII entry prefix once per entry
+  into a reused buffer (was once per token per entry),
+  title-side scoring tokenises the query once and scores
+  borrowed fields with static kind keyword/subtitle
+  tables (was a probe item allocation per entry),
+  `looks_sensitive` searches ASCII needles
+  case-insensitively in place and only copies text when
+  format characters are present (was two whole-text
+  copies per call), and typo suggestions fold each term
+  and vocabulary word once with stack DP rows (was two
+  `Vec<char>` folds plus heap rows per term x word, a
+  collected string per title, and repeated ASCII folds
+  per word/term). Match, ranking, suggestion order, and
+  sensitive-shape semantics are unchanged, pinned by
+  equivalence tests against the previous spellings
+  including sigma/ß/İ cases.
+### Chief 1141 cycle 2026-12-27: Explorer filter folds pattern once
+
+- `EntryFilter::apply` lowercased (and allocated) both the
+  name pattern and every entry's name for each entry in a
+  listing, and wildcard patterns rebuilt their folded
+  pattern `Vec` per entry — over 200,000 allocations to
+  filter a 100,000-file folder. The pattern is now folded
+  once per `apply` and names fold into a reused scratch
+  buffer, so filtering allocates nothing per entry after
+  warm-up. Semantics are unchanged, including whole-string
+  substring folding (names containing `Σ` keep the
+  allocating reference path for final-sigma) and
+  per-character wildcard folding, pinned by equivalence
+  tests against the old expressions and a 100,000-entry
+  listing test.
+### Chief 1141 cycle 2026-12-27: Store update check linearithmic
+- `check_updates` no longer rescans caller-sized inputs
+  quadratically: the `seen` Vec was linearly probed (with
+  a fresh lowercase allocation) twice per installed row,
+  offers were rescanned per row, and `Manifest::entry`
+  rescanned every manifest entry per row. Borrowed
+  indices sorted by ASCII-folded app id now group
+  installed rows and binary-search the manifest, making
+  the check O((n + m) log (n + m)) with no per-row
+  allocation. Semantics are unchanged: ASCII
+  case-insensitive identity, first-row spelling/version,
+  disagreeing duplicates and case-variant-duplicated
+  manifest entries yield no offer, yanked offers are
+  never offered, and offers stay sorted by app id,
+  pinned by equivalence tests against the naive
+  reference algorithm and a 20,000-row / 5,000-entry
+  scale test.
 ### Chief 1111 cycle 2026-12-27: Browser history/downloads indexes
 
 - Residual from the bookmark indexing work (#2021/#2033):

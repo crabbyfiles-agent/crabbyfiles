@@ -1406,8 +1406,23 @@ pub fn sort_entries_spec(entries: &mut [Entry], spec: &SortSpec) {
 /// character. Iterative two-pointer with backtracking (no recursion,
 /// no exponential blowup on adversarial patterns).
 pub fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().flat_map(|c| c.to_lowercase()).collect();
-    let t: Vec<char> = text.chars().flat_map(|c| c.to_lowercase()).collect();
+    let mut p = Vec::new();
+    fold_wildcard_chars(pattern, &mut p);
+    let mut t = Vec::new();
+    fold_wildcard_chars(text, &mut t);
+    wildcard_match_folded(&p, &t)
+}
+
+/// Per-character folding, exactly as [`wildcard_match`] has always
+/// done (note: unlike whole-string `to_lowercase`, a trailing `Σ`
+/// folds to `σ`, never final `ς`). Writes into a caller-owned buffer
+/// so filtering a listing reuses one allocation.
+fn fold_wildcard_chars(s: &str, out: &mut Vec<char>) {
+    out.clear();
+    out.extend(s.chars().flat_map(|c| c.to_lowercase()));
+}
+
+fn wildcard_match_folded(p: &[char], t: &[char]) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star, mut mark) = (usize::MAX, 0usize);
     while ti < t.len() {
@@ -1510,12 +1525,77 @@ pub struct EntryFilter {
     pub include_hidden: Option<bool>,
 }
 
+/// A name pattern folded once, so filtering a 100k-entry listing
+/// does not re-lowercase (and re-allocate) the pattern for every
+/// entry. Folding is identical to the per-entry code it replaces:
+/// wildcard patterns fold per character, substring patterns fold
+/// whole-string.
+enum PreparedNamePattern {
+    Wildcard(Vec<char>),
+    Substring(String),
+}
+
+impl PreparedNamePattern {
+    fn new(pattern: &str) -> Self {
+        if pattern.contains(['*', '?']) {
+            let mut folded = Vec::new();
+            fold_wildcard_chars(pattern, &mut folded);
+            PreparedNamePattern::Wildcard(folded)
+        } else {
+            PreparedNamePattern::Substring(pattern.to_lowercase())
+        }
+    }
+
+    fn matches(&self, name: &str, scratch: &mut NameScratch) -> bool {
+        match self {
+            PreparedNamePattern::Wildcard(p) => {
+                fold_wildcard_chars(name, &mut scratch.chars);
+                wildcard_match_folded(p, &scratch.chars)
+            }
+            PreparedNamePattern::Substring(folded) => {
+                if name.contains('\u{03a3}') {
+                    // Whole-string folding is context-sensitive only
+                    // for capital sigma (final `ς` vs `σ`); keep the
+                    // allocating reference path for those names.
+                    name.to_lowercase().contains(folded.as_str())
+                } else {
+                    // Per-character folding into a reused buffer is
+                    // otherwise identical to `name.to_lowercase()`.
+                    scratch.folded.clear();
+                    scratch
+                        .folded
+                        .extend(name.chars().flat_map(|c| c.to_lowercase()));
+                    scratch.folded.contains(folded.as_str())
+                }
+            }
+        }
+    }
+}
+
+/// Reused per-listing scratch for name matching: capacities grow to
+/// the longest name seen, then filtering allocates nothing per entry.
+#[derive(Default)]
+struct NameScratch {
+    folded: String,
+    chars: Vec<char>,
+}
+
 impl EntryFilter {
     pub fn is_empty(&self) -> bool {
         *self == EntryFilter::default()
     }
 
     pub fn matches(&self, e: &Entry, offset_minutes: i32) -> bool {
+        self.matches_prepared(e, offset_minutes, None, &mut NameScratch::default())
+    }
+
+    fn matches_prepared(
+        &self,
+        e: &Entry,
+        offset_minutes: i32,
+        prepared: Option<&PreparedNamePattern>,
+        scratch: &mut NameScratch,
+    ) -> bool {
         if self.folders_only && !e.is_dir {
             return false;
         }
@@ -1528,10 +1608,9 @@ impl EntryFilter {
             }
         }
         if let Some(pattern) = &self.name_pattern {
-            let ok = if pattern.contains(['*', '?']) {
-                wildcard_match(pattern, &e.name)
-            } else {
-                e.name.to_lowercase().contains(&pattern.to_lowercase())
+            let ok = match prepared {
+                Some(prepared) => prepared.matches(&e.name, scratch),
+                None => PreparedNamePattern::new(pattern).matches(&e.name, scratch),
             };
             if !ok {
                 return false;
@@ -1576,14 +1655,19 @@ impl EntryFilter {
         true
     }
 
-    /// Indices of matching entries, in listing order.
+    /// Indices of matching entries, in listing order. The name
+    /// pattern is folded once and the name scratch is reused, so a
+    /// large listing allocates neither per entry.
     pub fn apply(&self, entries: &[Entry], offset_minutes: i32) -> Vec<usize> {
-        entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| self.matches(e, offset_minutes))
-            .map(|(i, _)| i)
-            .collect()
+        let prepared = self.name_pattern.as_deref().map(PreparedNamePattern::new);
+        let mut scratch = NameScratch::default();
+        let mut out = Vec::new();
+        for (i, e) in entries.iter().enumerate() {
+            if self.matches_prepared(e, offset_minutes, prepared.as_ref(), &mut scratch) {
+                out.push(i);
+            }
+        }
+        out
     }
 }
 
@@ -2205,6 +2289,133 @@ mod tests {
         assert!(!wildcard_match("?", ""));
         // Adversarial backtracking stays fast.
         assert!(!wildcard_match("*a*a*a*a*a*a*a*b", &"a".repeat(200)));
+    }
+
+    #[test]
+    fn filter_name_matching_matches_allocating_reference() {
+        // The pre-optimization per-entry expressions, verbatim.
+        fn reference(pattern: &str, name: &str) -> bool {
+            if pattern.contains(['*', '?']) {
+                wildcard_match(pattern, name)
+            } else {
+                name.to_lowercase().contains(&pattern.to_lowercase())
+            }
+        }
+        let names = [
+            "Report-2026.PDF",
+            "notes.txt",
+            "",
+            "ΣΣ",
+            "ΟΔΟΣ",
+            "οδος",
+            "Σίσυφος",
+            "İstanbul.txt",
+            "i\u{307}stanbul",
+            "\u{212a}elvin.txt",
+            "kelvin",
+            "STRASSE",
+            "straße",
+            "Café-NAÏVE",
+            "ＡＢＣ",
+            "a?c",
+            "a*c",
+            ".hidden",
+        ];
+        let patterns = [
+            "report",
+            "REPORT",
+            "",
+            "txt",
+            "σ",
+            "ς",
+            "Σ",
+            "οδος",
+            "ΟΔΟΣ",
+            "i",
+            "i\u{307}",
+            "İ",
+            "k",
+            "\u{212a}",
+            "strasse",
+            "straße",
+            "ß",
+            "café",
+            "CAFÉ",
+            "ａｂｃ",
+            "ＡＢ",
+            "*.txt",
+            "report*",
+            "????",
+            "σ*",
+            "ς*",
+            "*Σ",
+            "*ς",
+            "a?c",
+            "a*c",
+            "*",
+            "?",
+            "longer-than-any-name-pattern",
+        ];
+        let entries: Vec<Entry> = names.iter().map(|n| entry(n, false, 1, 0)).collect();
+        for pattern in patterns {
+            let filter = EntryFilter {
+                name_pattern: Some(pattern.to_string()),
+                ..EntryFilter::default()
+            };
+            let expected: Vec<usize> = names
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| reference(pattern, n))
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(filter.apply(&entries, 0), expected, "apply {pattern:?}");
+            for (e, name) in entries.iter().zip(&names) {
+                assert_eq!(
+                    filter.matches(e, 0),
+                    reference(pattern, name),
+                    "matches {pattern:?} vs {name:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn filter_apply_large_listing() {
+        // 100k-entry folder (the design target): exact indices for
+        // both substring and wildcard patterns, including a
+        // non-ASCII name that forces the sigma reference path.
+        let mut entries: Vec<Entry> = (0..100_000)
+            .map(|i| {
+                if i % 10_000 == 0 {
+                    entry(&format!("ΟΔΟΣ-{i}.txt"), false, 1, 0)
+                } else if i % 3 == 0 {
+                    entry(&format!("Report-{i}.pdf"), false, 1, 0)
+                } else {
+                    entry(&format!("file-{i}.bin"), false, 1, 0)
+                }
+            })
+            .collect();
+        entries.push(entry("final-Report.pdf", false, 1, 0));
+
+        let substring = EntryFilter {
+            name_pattern: Some("REPORT".to_string()),
+            ..EntryFilter::default()
+        };
+        let got = substring.apply(&entries, 0);
+        let expected: Vec<usize> = (0..100_000)
+            .filter(|i| i % 10_000 != 0 && i % 3 == 0)
+            .chain([100_000])
+            .collect();
+        assert_eq!(got, expected);
+
+        let wildcard = EntryFilter {
+            name_pattern: Some("οδοσ-*.txt".to_string()),
+            ..EntryFilter::default()
+        };
+        assert_eq!(
+            wildcard.apply(&entries, 0),
+            (0..100_000).step_by(10_000).collect::<Vec<_>>()
+        );
     }
 
     #[test]

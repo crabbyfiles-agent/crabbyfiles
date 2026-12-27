@@ -30,6 +30,23 @@ pub fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
+/// Adler-32 (RFC 1950) with the modulo deferred to 5552-byte
+/// chunk boundaries, as the per-crate PNG writers shared it.
+/// Same result as [`adler32`]; the chunking only defers the
+/// reductions, so large inputs avoid a modulo per byte.
+pub fn adler32_chunked(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for chunk in data.chunks(5552) {
+        for &x in chunk {
+            a += x as u32;
+            b += a;
+        }
+        a %= 65_521;
+        b %= 65_521;
+    }
+    (b << 16) | a
+}
+
 /// Append one PNG chunk (`len | kind | data | crc32(kind+data)`,
 /// big-endian) to `out`.
 pub fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -44,7 +61,7 @@ pub fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{adler32, crc32, png_chunk};
+    use super::{adler32, adler32_chunked, crc32, png_chunk};
 
     #[test]
     fn known_vectors() {
@@ -53,6 +70,18 @@ mod tests {
         assert_eq!(crc32(b"The quick brown fox jumps over the lazy dog"), 0x414f_a339);
         assert_eq!(adler32(b""), 1);
         assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
+    }
+
+    #[test]
+    fn adler32_chunked_matches_per_byte_across_chunk_boundary() {
+        assert_eq!(adler32_chunked(b""), 1);
+        assert_eq!(adler32_chunked(b"Wikipedia"), 0x11e6_0398);
+        // Past one 5552-byte chunk, deferred reductions must
+        // still agree with the per-byte form exactly.
+        let data: Vec<u8> = (0..5552 * 2 + 17).map(|i| (i % 251) as u8).collect();
+        assert_eq!(adler32_chunked(&data), adler32(&data));
+        let ones = vec![0xffu8; 5552 + 1];
+        assert_eq!(adler32_chunked(&ones), adler32(&ones));
     }
 
     #[test]

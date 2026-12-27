@@ -1105,7 +1105,7 @@ impl ClipboardProvider {
         let mut keywords = vec![
             "copy".to_string(),
             "paste".to_string(),
-            entry.kind.label().to_ascii_lowercase(),
+            clipboard_kind_keyword(entry.kind).to_string(),
         ];
         if entry.pinned {
             keywords.push("pinned".to_string());
@@ -1184,6 +1184,23 @@ impl Provider for ClipboardProvider {
                 .map(|e| self.entry_item(e, state.status, state.now_unix))
                 .collect();
         }
+        // Title-side scoring tokenises the query once and
+        // scores borrowed fields: re-tokenising and
+        // building a probe item per entry allocated an id,
+        // title clone, subtitle, and keyword list for every
+        // non-matching entry on every keystroke.
+        let query_tokens = crate::model::tokenize_query(query);
+        // A non-ASCII body token needs the entry prefix
+        // folded; fold once per entry into one buffer
+        // reused across entries (exactly `to_lowercase()`,
+        // sigma included), not once per token per entry.
+        let needs_folded_prefix = tokens.iter().any(|t| {
+            !t.strip_prefix('-')
+                .filter(|n| !n.is_empty())
+                .unwrap_or(t)
+                .is_ascii()
+        });
+        let mut folded_prefix = String::new();
         let mut out = Vec::new();
         for entry in &state.entries {
             if out.len() >= 100 {
@@ -1205,6 +1222,9 @@ impl Provider for ClipboardProvider {
                 .map(|(i, _)| i)
                 .unwrap_or(entry.text.len());
             let prefix = &entry.text[..prefix_end];
+            if needs_folded_prefix {
+                crate::index_executor::fold_lowercase_into(&mut folded_prefix, prefix);
+            }
             // Negated tokens (`-draft`) must exclude on body
             // too: rank_hint bypasses generic scoring, whose
             // negation only sees title/subtitle/keywords.
@@ -1212,7 +1232,7 @@ impl Provider for ClipboardProvider {
                 if t.is_ascii() {
                     contains_ascii_case_insensitive(prefix.as_bytes(), t.as_bytes())
                 } else {
-                    prefix.to_lowercase().contains(t)
+                    folded_prefix.contains(t)
                 }
             };
             let body_match = tokens.iter().all(|t| {
@@ -1222,37 +1242,22 @@ impl Provider for ClipboardProvider {
                     contains(t)
                 }
             }) && tokens.iter().any(|t| !t.starts_with('-'));
-            // Judge title/keyword fuzzy on a probe item with
-            // no copy payload: constructing the real item
-            // (full CopyText clone + preview) for every
+            // Judge title/keyword fuzzy on borrowed fields
+            // with no copy payload: constructing the real
+            // item (full CopyText clone + preview) for every
             // non-matching entry is wasted work and copies
             // entry text into items that are then dropped.
-            let probe = SearchItem {
-                id: format!("clipboard:{}", entry.id),
-                title: entry.title.clone(),
-                subtitle: format!(
-                    "Clipboard · {}{} · Enter copies",
-                    entry.kind.label(),
-                    if entry.pinned { " · Pinned" } else { "" }
-                ),
-                category: Category::Clipboard,
-                keywords: vec![
-                    "copy".to_string(),
-                    "paste".to_string(),
-                    entry.kind.label().to_ascii_lowercase(),
-                ],
-                provider: "Clipboard".into(),
-                status: state.status,
-                action: ItemAction::Info,
-                preview: Preview {
-                    heading: String::new(),
-                    body: Vec::new(),
-                    meta: Vec::new(),
-                },
-                sensitive: false,
-                rank_hint: None,
-            };
-            let title_match = crate::model::score_item(query, &probe).is_some();
+            // Subtitle and keywords are the probe item's,
+            // as statics: the kind set is closed, so no
+            // per-entry format/lowercase allocation.
+            let title_match = crate::model::score_fields(
+                &query_tokens,
+                Category::Clipboard,
+                &entry.title,
+                clipboard_probe_subtitle(entry.kind, entry.pinned),
+                &["copy", "paste", clipboard_kind_keyword(entry.kind)],
+            )
+            .is_some();
             if body_match || title_match {
                 let mut it = self.entry_item(entry, state.status, state.now_unix);
                 if body_match && !title_match {
@@ -1266,6 +1271,45 @@ impl Provider for ClipboardProvider {
             }
         }
         out
+    }
+}
+
+/// Lowercase keyword for a clipboard kind: exactly
+/// `kind.label().to_ascii_lowercase()` for the closed
+/// kind set, without allocating per entry.
+fn clipboard_kind_keyword(kind: crabby_clipboard::EntryKind) -> &'static str {
+    use crabby_clipboard::EntryKind;
+    match kind {
+        EntryKind::Url => "url",
+        EntryKind::Email => "email",
+        EntryKind::Path => "path",
+        EntryKind::Color => "colour",
+        EntryKind::Number => "number",
+        EntryKind::Code => "code",
+        EntryKind::Text => "text",
+    }
+}
+
+/// Probe subtitle for title-side scoring: exactly
+/// `format!("Clipboard \u{b7} {}{} \u{b7} Enter copies",
+/// kind.label(), pinned)` as a static per kind/pinned.
+fn clipboard_probe_subtitle(kind: crabby_clipboard::EntryKind, pinned: bool) -> &'static str {
+    use crabby_clipboard::EntryKind;
+    match (kind, pinned) {
+        (EntryKind::Url, false) => "Clipboard \u{b7} URL \u{b7} Enter copies",
+        (EntryKind::Url, true) => "Clipboard \u{b7} URL \u{b7} Pinned \u{b7} Enter copies",
+        (EntryKind::Email, false) => "Clipboard \u{b7} Email \u{b7} Enter copies",
+        (EntryKind::Email, true) => "Clipboard \u{b7} Email \u{b7} Pinned \u{b7} Enter copies",
+        (EntryKind::Path, false) => "Clipboard \u{b7} Path \u{b7} Enter copies",
+        (EntryKind::Path, true) => "Clipboard \u{b7} Path \u{b7} Pinned \u{b7} Enter copies",
+        (EntryKind::Color, false) => "Clipboard \u{b7} Colour \u{b7} Enter copies",
+        (EntryKind::Color, true) => "Clipboard \u{b7} Colour \u{b7} Pinned \u{b7} Enter copies",
+        (EntryKind::Number, false) => "Clipboard \u{b7} Number \u{b7} Enter copies",
+        (EntryKind::Number, true) => "Clipboard \u{b7} Number \u{b7} Pinned \u{b7} Enter copies",
+        (EntryKind::Code, false) => "Clipboard \u{b7} Code \u{b7} Enter copies",
+        (EntryKind::Code, true) => "Clipboard \u{b7} Code \u{b7} Pinned \u{b7} Enter copies",
+        (EntryKind::Text, false) => "Clipboard \u{b7} Text \u{b7} Enter copies",
+        (EntryKind::Text, true) => "Clipboard \u{b7} Text \u{b7} Pinned \u{b7} Enter copies",
     }
 }
 
@@ -1284,6 +1328,39 @@ fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|(i, _)| haystack[i..i + needle.len()].eq_ignore_ascii_case(needle))
 }
 
+/// First ASCII-case-insensitive occurrence of `needle`
+/// (lowercase ASCII) at or after `from`, as a byte
+/// position in `haystack`. Exactly the positions
+/// `haystack.to_ascii_lowercase().find(needle)` reports:
+/// ASCII folding preserves byte length and positions,
+/// and a non-ASCII byte can never equal an ASCII needle
+/// byte (UTF-8 lead/continuation bytes are >= 0x80), so
+/// matches always land on char boundaries. Anchored on
+/// first-byte candidates; every needle used here is at
+/// most 13 bytes, so the scan stays linear in the
+/// haystack with a small constant.
+fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from > haystack.len() || needle.len() > haystack.len() - from {
+        return None;
+    }
+    let first = needle[0].to_ascii_lowercase();
+    (from..=haystack.len() - needle.len()).find(|&i| {
+        haystack[i].to_ascii_lowercase() == first
+            && haystack[i..i + needle.len()].eq_ignore_ascii_case(needle)
+    })
+}
+
+fn contains_ascii_case_insensitive_str(haystack: &str, needle: &str) -> bool {
+    find_ascii_case_insensitive(haystack.as_bytes(), needle.as_bytes(), 0).is_some()
+}
+
+/// `text.ends_with(suffix)` under ASCII folding, for a
+/// lowercase ASCII `suffix`.
+fn ends_with_ascii_case_insensitive(text: &str, suffix: &str) -> bool {
+    text.len() >= suffix.len()
+        && text.as_bytes()[text.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
 /// Lightweight secret shape check, kept as a second net
 /// alongside Crabby Clipboard's full detector (see
 /// `clipboard_entry_is_sensitive`).
@@ -1291,14 +1368,19 @@ pub fn looks_sensitive(text: &str) -> bool {
     // Format characters are stripped by display sanitisation,
     // so judge the same canonical text the user would see:
     // `ghp_<ZWSP>...` must not evade detection then reveal.
-    let owned: String = text
-        .chars()
-        .filter(|c| {
-            !matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-        })
-        .collect();
+    // Only pay for the stripped copy when a format
+    // character is actually present, and never build a
+    // lowercased copy of the whole text: every check
+    // below is an ASCII needle searched case-insensitively
+    // in place (this runs per result item and per
+    // clipboard entry, over text that can be large).
+    let is_format = |c: char| matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}');
+    let owned: std::borrow::Cow<'_, str> = if text.chars().any(is_format) {
+        std::borrow::Cow::Owned(text.chars().filter(|c| !is_format(*c)).collect())
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
     let t = owned.trim();
-    let lower = t.to_ascii_lowercase();
     // Prefixed credential shapes, embedded ("token: ghp_…"
     // pasted from a log line is still a credential) but at a
     // word boundary with a plausible token body: "task-123"
@@ -1329,15 +1411,14 @@ pub fn looks_sensitive(text: &str) -> bool {
     ];
     for (prefix, min_body) in PREFIXES {
         let mut from = 0;
-        while let Some(off) = lower[from..].find(prefix) {
-            let pos = from + off;
+        while let Some(pos) = find_ascii_case_insensitive(t.as_bytes(), prefix.as_bytes(), from) {
             // Distinctive prefixes are sensitive even glued
             // to a word (`xghp_...`); only the generic `sk-`
             // keeps the boundary rule (`task-...`).
             let boundary = *prefix != "sk-"
                 || pos == 0
-                || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric()
-                    && !matches!(lower.as_bytes()[pos - 1], b'_' | b'-');
+                || !t.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                    && !matches!(t.as_bytes()[pos - 1], b'_' | b'-');
             // AKIA/ASIA keys are uppercase in the original
             // text; AIza is mixed-case with that exact head.
             let case_ok = match *prefix {
@@ -1365,7 +1446,9 @@ pub fn looks_sensitive(text: &str) -> bool {
             from = pos + prefix.len();
         }
     }
-    if lower.contains("-----begin") && lower.contains("private key") {
+    if contains_ascii_case_insensitive_str(t, "-----begin")
+        && contains_ascii_case_insensitive_str(t, "private key")
+    {
         return true;
     }
     // `Bearer <long token>` / `Authorization: Basic <base64>`
@@ -1373,15 +1456,15 @@ pub fn looks_sensitive(text: &str) -> bool {
     // must not shield a real token later in the same text.
     for scheme in ["bearer ", "basic "] {
         let mut from = 0;
-        while let Some(off) = lower[from..].find(scheme) {
-            let pos = from + off;
+        while let Some(pos) = find_ascii_case_insensitive(t.as_bytes(), scheme.as_bytes(), from) {
             let token = t[pos + scheme.len()..].trim_start();
             let token = token
                 .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
                 .next()
                 .unwrap_or("");
-            let auth_context = lower[..pos].trim_end().ends_with("authorization:")
-                || lower[..pos].trim_end().ends_with("authorization")
+            let before = t[..pos].trim_end();
+            let auth_context = ends_with_ascii_case_insensitive(before, "authorization:")
+                || ends_with_ascii_case_insensitive(before, "authorization")
                 || scheme == "bearer ";
             if auth_context
                 && token.len() >= 12
@@ -1425,8 +1508,8 @@ pub fn looks_sensitive(text: &str) -> bool {
     // redis://:password@host). A bare user@host is not enough.
     {
         let mut from = 0;
-        while let Some(off) = lower[from..].find("://") {
-            let start = from + off + 3;
+        while let Some(pos) = find_ascii_case_insensitive(t.as_bytes(), b"://", from) {
+            let start = pos + 3;
             let rest = &t[start..];
             let authority = rest
                 .split(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\''))
@@ -1444,11 +1527,11 @@ pub fn looks_sensitive(text: &str) -> bool {
             from = start;
         }
     }
-    if (lower.contains("api_key")
-        || lower.contains("apikey")
-        || lower.contains("password")
-        || lower.contains("secret")
-        || lower.contains("access_token"))
+    if (contains_ascii_case_insensitive_str(t, "api_key")
+        || contains_ascii_case_insensitive_str(t, "apikey")
+        || contains_ascii_case_insensitive_str(t, "password")
+        || contains_ascii_case_insensitive_str(t, "secret")
+        || contains_ascii_case_insensitive_str(t, "access_token"))
         && (t.contains('=') || t.contains(':'))
     {
         return true;
@@ -1457,8 +1540,7 @@ pub fn looks_sensitive(text: &str) -> bool {
     // credential keyword followed by a long value token.
     for keyword in ["api_key", "apikey", "password", "secret", "access_token"] {
         let mut from = 0;
-        while let Some(off) = lower[from..].find(keyword) {
-            let pos = from + off;
+        while let Some(pos) = find_ascii_case_insensitive(t.as_bytes(), keyword.as_bytes(), from) {
             let rest = t[pos + keyword.len()..].trim_start_matches([' ', '\t', ':', '=']);
             let (rest, explicit_is) = match rest.strip_prefix("is ") {
                 Some(r) => (r, true),
@@ -2850,5 +2932,164 @@ mod search6_tests {
             b"aaaaaaaaaaaaaaaaaaaa",
             b"aaaaaaaaaaaaaaaaaaab"
         ));
+    }
+}
+
+#[cfg(test)]
+mod chief1141_lowercase_audit_tests {
+    use super::*;
+
+    #[test]
+    fn kind_statics_equal_formatted_probe_fields() {
+        // The static keyword/subtitle tables must spell
+        // exactly what the per-entry format/lowercase did,
+        // for every kind and pinned state.
+        for kind in crabby_clipboard::EntryKind::ALL {
+            assert_eq!(
+                clipboard_kind_keyword(kind),
+                kind.label().to_ascii_lowercase(),
+                "{kind:?}"
+            );
+            for pinned in [false, true] {
+                assert_eq!(
+                    clipboard_probe_subtitle(kind, pinned),
+                    format!(
+                        "Clipboard · {}{} · Enter copies",
+                        kind.label(),
+                        if pinned { " · Pinned" } else { "" }
+                    ),
+                    "{kind:?} pinned={pinned}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_find_equals_lowercased_find_across_corpus() {
+        // In-place ASCII search must report exactly the
+        // positions the old whole-text lowercase copy did,
+        // including around non-ASCII text and at offsets.
+        let haystacks = [
+            "",
+            "hello",
+            "HeLLo WORLD hello",
+            "Äpfel GHP_token ΟΔΟΣ sk-test",
+            "aaaaaab",
+            "Authorization: Basic abc",
+            "İstanbul PASSWORD",
+            "x://user:pass@host",
+        ];
+        let needles = [
+            "hello",
+            "ghp_",
+            "sk-",
+            "authorization:",
+            "password",
+            "://",
+            "aaaab",
+            "missing",
+        ];
+        for haystack in haystacks {
+            let lower = haystack.to_ascii_lowercase();
+            for needle in needles {
+                // Callers only ever pass char-boundary
+                // offsets (0, or past an ASCII match).
+                for from in [0usize, 1, 3, haystack.len()]
+                    .into_iter()
+                    .filter(|from| haystack.is_char_boundary(*from))
+                {
+                    let want = lower
+                        .get(from..)
+                        .and_then(|rest| rest.find(needle).map(|off| from + off));
+                    assert_eq!(
+                        find_ascii_case_insensitive(haystack.as_bytes(), needle.as_bytes(), from),
+                        want,
+                        "{haystack:?} needle {needle:?} from {from}"
+                    );
+                }
+                assert_eq!(
+                    contains_ascii_case_insensitive_str(haystack, needle),
+                    lower.contains(needle),
+                    "{haystack:?} needle {needle:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn looks_sensitive_unchanged_without_lowercase_copy() {
+        // Mixed-case spellings of every shape the lowered
+        // copy used to catch, plus the boundary/case rules
+        // that must not widen.
+        for text in [
+            "token: GHP_1234567890abcdefghij",
+            "AKIA1234567890AB",
+            "AIza1234567890abcdefghij",
+            "-----BEGIN PRIVATE KEY-----",
+            "-----begin rsa private key-----",
+            "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+            "AUTHORIZATION: BASIC dXNlcjpwYXNzd29yZA==",
+            "bearer abcdefghij123456",
+            "BEARER abcdefghij123456",
+            "postgres://user:secretpass@host/db",
+            "API_KEY=whatever",
+            "Password is hunter2",
+            "ghp_\u{200b}1234567890abcdefghij",
+        ] {
+            assert!(looks_sensitive(text), "{text:?}");
+        }
+        for text in [
+            "task-1234567890abcdefghij",
+            "akia1234567890ab",
+            "aiza1234567890abcdefghij",
+            "the password field is empty",
+            "basic cooking recipes for dinner",
+            "https://example.com/path",
+            "quarterly report and meeting notes",
+            "",
+        ] {
+            assert!(!looks_sensitive(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn clipboard_non_ascii_body_tokens_fold_once_and_match_exactly() {
+        // Non-ASCII tokens match against the folded entry
+        // prefix (reused buffer, whole-string sigma
+        // semantics): a final-sigma query finds the
+        // capital-sigma entry, negated non-ASCII tokens
+        // exclude, and ASCII tokens still match raw.
+        let entry = |id: u64, text: &str| crabby_clipboard::Entry {
+            id,
+            kind: crabby_clipboard::classify(text),
+            text: text.to_string(),
+            pinned: false,
+            created_unix: 1_797_372_330,
+            source: crabby_clipboard::Source::Captured,
+            sensitive: false,
+            copy_count: 0,
+        };
+        let mut history = crabby_clipboard::History::default();
+        history.entries = vec![
+            entry(1, "weekly sync\nnotes about ΟΔΟΣ and STRASSE"),
+            entry(2, "plain meeting notes"),
+        ];
+        let provider = ClipboardProvider::from_history(history, 1_797_372_330);
+        // Query token folds whole-string: "οδος" (final
+        // sigma) is in "ΟΔΟΣ".to_lowercase().
+        let hits = provider.items("οδος");
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].id, "clipboard:1");
+        // Sharp-s does not fold to ss in to_lowercase:
+        // "straße" must not body-match "STRASSE".
+        assert!(provider.items("straße").is_empty());
+        // Negated non-ASCII token excludes on body.
+        let hits = provider.items("notes -οδος");
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].id, "clipboard:2");
+        // Title/keyword side still scores borrowed fields:
+        // the kind keyword finds both text entries.
+        let hits = provider.items("text");
+        assert_eq!(hits.len(), 2, "{hits:?}");
     }
 }
