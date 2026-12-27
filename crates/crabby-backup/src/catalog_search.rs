@@ -227,9 +227,10 @@ impl CatalogSearchBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err("too many entries; refusing".into());
         }
-        for (i, e) in self.entries.iter().enumerate() {
+        let mut seen_names: HashSet<&str> = HashSet::new();
+        for e in &self.entries {
             e.validate()?;
-            if self.entries[..i].iter().any(|x| x.name == e.name) {
+            if !seen_names.insert(e.name.as_str()) {
                 return Err(format!(
                     "catalog_search {} recorded twice; refusing duplicate",
                     e.name
@@ -657,10 +658,19 @@ pub fn pattern_matches(pattern: &str, path: &str) -> bool {
 /// [`pattern_matches`] with the pattern already lowercased, so
 /// a search over many paths normalizes it once.
 fn pattern_matches_lower(pattern: &str, path: &str) -> bool {
-    let pattern = pattern.to_string();
-    let path = path.to_lowercase();
+    // Borrow the path when it is already lowercase (the
+    // common case) instead of allocating a folded copy per
+    // path, and never clone the already-folded pattern.
+    let path: std::borrow::Cow<'_, str> = if path
+        .chars()
+        .any(|c| c.to_lowercase().ne(std::iter::once(c)))
+    {
+        std::borrow::Cow::Owned(path.to_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    };
     if !pattern.contains(['*', '?']) {
-        return path.contains(&pattern);
+        return path.contains(pattern);
     }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = path.chars().collect();
@@ -1729,3 +1739,19 @@ mod tests {
 pub use load as load_catalog_search;
 pub use path as catalog_search_path;
 pub use save as save_catalog_search;
+
+#[cfg(test)]
+mod lane3_pinning_tests {
+    use super::*;
+
+    #[test]
+    fn pattern_fold_semantics_unchanged() {
+        assert!(pattern_matches("DOCS", "docs/readme.txt"));
+        assert!(pattern_matches("*.TXT", "docs/ReadMe.txt"));
+        assert!(pattern_matches("STR?SSE", "strasse"));
+        // Unicode fold: dotted capital I folds to i + combining dot.
+        assert!(pattern_matches("\u{130}", "i\u{307}stanbul"));
+        assert!(!pattern_matches("*.txt", "docs/readme.md"));
+        assert!(pattern_matches("", "anything"));
+    }
+}

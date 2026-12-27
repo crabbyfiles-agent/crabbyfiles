@@ -13,6 +13,7 @@
 //! symlink / corrupt / oversized files are refused and
 //! bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -145,6 +146,7 @@ impl CustomShow {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
+        let mut seen: HashSet<u64> = HashSet::new();
         for part in self.slides.split('.') {
             let n = num(part, "custom show slide")?;
             if n == 0 || n > MAX_SLIDE {
@@ -152,7 +154,7 @@ impl CustomShow {
                     "custom show slide {n} wants 1..={MAX_SLIDE}; refusing"
                 ));
             }
-            if out.contains(&n) {
+            if !seen.insert(n) {
                 return Err(format!(
                     "custom show {:?} lists slide {n} twice; refusing duplicate",
                     self.name
@@ -193,9 +195,10 @@ impl CustomShowsBook {
                 "already {MAX_ENTRIES} custom_shows entries; refusing"
             ));
         }
-        for (i, e) in self.entries.iter().enumerate() {
+        let mut seen_names: HashSet<&str> = HashSet::new();
+        for e in &self.entries {
             e.validate()?;
-            if self.entries[..i].iter().any(|x| x.name == e.name) {
+            if !seen_names.insert(e.name.as_str()) {
                 return Err(format!(
                     "custom show {0:?} is recorded twice; refusing duplicate",
                     e.name
@@ -377,7 +380,7 @@ impl CustomShowsBook {
                 ));
             }
         }
-        let covered: Vec<u64> = self
+        let covered: HashSet<u64> = self
             .entries
             .iter()
             .filter(|e| e.state == "ready")

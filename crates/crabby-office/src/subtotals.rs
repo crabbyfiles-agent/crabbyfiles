@@ -14,6 +14,7 @@
 //! owner-only (0600); symlink / corrupt / oversized files
 //! are refused and bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -284,22 +285,24 @@ impl SubtotalsBook {
         for row in &self.rows {
             row.validate()?;
         }
-        let mut seen: Vec<String> = Vec::new();
+        // Fold row groups once: rescanning every row per
+        // outline group was O(groups * rows).
+        let row_groups: HashSet<String> = self
+            .rows
+            .iter()
+            .map(|r| r.group.to_ascii_lowercase())
+            .collect();
+        let mut seen: HashSet<String> = HashSet::new();
         for group in &self.outline {
             group.validate()?;
             let key = group.group.to_ascii_lowercase();
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!(
                     "outline group {:?} repeats; refusing a duplicate",
                     group.group
                 ));
             }
-            seen.push(key);
-            if !self
-                .rows
-                .iter()
-                .any(|r| r.group.eq_ignore_ascii_case(&group.group))
-            {
+            if !row_groups.contains(&group.group.to_ascii_lowercase()) {
                 return Err(format!(
                     "outline group {:?} has no data rows; refusing to outline nothing",
                     group.group

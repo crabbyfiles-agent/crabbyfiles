@@ -14,6 +14,7 @@
 //! owner-only (0600); symlink / corrupt / oversized files
 //! are refused and bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -260,13 +261,11 @@ impl ExternalLinks {
                 "external links already record {MAX_LINKS} links; refusing"
             ));
         }
-        for (i, link) in self.links.iter().enumerate() {
+        let mut seen_links_name: HashSet<String> = HashSet::new();
+        for link in &self.links {
             valid_label(&link.name, "name")?;
             valid_target(&link.target)?;
-            if self.links[..i]
-                .iter()
-                .any(|l| l.name.eq_ignore_ascii_case(&link.name))
-            {
+            if !seen_links_name.insert(link.name.to_ascii_lowercase()) {
                 return Err(format!(
                     "external links already record {:?}; refusing a duplicate",
                     link.name

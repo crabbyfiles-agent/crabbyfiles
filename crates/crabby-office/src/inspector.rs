@@ -14,6 +14,7 @@
 //! corrupt / oversized files are refused and bounds refuse
 //! rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -24,7 +25,7 @@ pub const MAX_FINDINGS: usize = 500;
 pub const MAX_LABEL_CHARS: usize = 160;
 pub const MAX_COUNT: u64 = 1_000_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InspectorCategory {
     Metadata,
     Comments,
@@ -116,7 +117,8 @@ impl DocumentInspector {
                 "inspector already records {MAX_FINDINGS} findings; refusing"
             ));
         }
-        for (i, finding) in self.findings.iter().enumerate() {
+        let mut seen_findings: HashSet<(InspectorCategory, String)> = HashSet::new();
+        for finding in &self.findings {
             valid_label(&finding.detail, "finding detail")?;
             if finding.count == 0 || finding.count > MAX_COUNT {
                 return Err(format!(
@@ -124,9 +126,7 @@ impl DocumentInspector {
                     finding.count
                 ));
             }
-            if self.findings[..i].iter().any(|f| {
-                f.category == finding.category && f.detail.eq_ignore_ascii_case(&finding.detail)
-            }) {
+            if !seen_findings.insert((finding.category, finding.detail.to_ascii_lowercase())) {
                 return Err(format!(
                     "inspector already records {} {:?}; refusing a duplicate",
                     finding.category.token(),
@@ -259,8 +259,9 @@ impl DocumentInspector {
             return Err("inspector remove plan names no category; refusing".into());
         }
         let mut seen: Vec<InspectorCategory> = Vec::new();
+        let mut seen_set: HashSet<InspectorCategory> = HashSet::new();
         for category in categories {
-            if seen.contains(category) {
+            if seen_set.contains(category) {
                 return Err(format!(
                     "inspector remove plan repeats {}; refusing",
                     category.token()
@@ -273,6 +274,7 @@ impl DocumentInspector {
                     self.document
                 ));
             }
+            seen_set.insert(*category);
             seen.push(*category);
         }
         Ok(seen)

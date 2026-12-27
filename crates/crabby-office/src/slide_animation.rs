@@ -11,6 +11,7 @@
 //! owner-only (0600); symlink / corrupt / oversized files
 //! are refused and bounds refuse rather than clamp.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -187,13 +188,14 @@ impl SlideAnimationBook {
         if self.animations.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} animations; refusing"));
         }
-        for (i, animation) in self.animations.iter().enumerate() {
+        let mut seen_animations: HashSet<(u64, String, u64)> = HashSet::new();
+        for animation in &self.animations {
             animation.validate()?;
-            if self.animations[..i].iter().any(|a| {
-                a.slide == animation.slide
-                    && a.object.eq_ignore_ascii_case(&animation.object)
-                    && a.order == animation.order
-            }) {
+            if !seen_animations.insert((
+                animation.slide,
+                animation.object.to_ascii_lowercase(),
+                animation.order,
+            )) {
                 return Err(format!(
                     "animation {:?} on slide {} order {} is recorded twice; refusing",
                     animation.object, animation.slide, animation.order
@@ -336,6 +338,26 @@ impl SlideAnimationBook {
             lines.push("empty: no slide animations recorded".into());
         }
         let ordered = self.ordered();
+        // Duplicate-order pairs grouped by first index, so
+        // findings emit in the same per-animation order as
+        // the old pairwise scan without rescanning the tail
+        // for every animation.
+        let mut by_slide_order: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
+        for (i, a) in ordered.iter().enumerate() {
+            by_slide_order
+                .entry((a.slide, a.order))
+                .or_default()
+                .push(i);
+        }
+        let mut duplicate_after: HashMap<usize, Vec<usize>> = HashMap::new();
+        for group in by_slide_order.values() {
+            for x in 0..group.len() {
+                for y in (x + 1)..group.len() {
+                    duplicate_after.entry(group[x]).or_default().push(group[y]);
+                }
+            }
+        }
+        let mut seen_slides: HashSet<u64> = HashSet::new();
         for (i, a) in ordered.iter().enumerate() {
             if a.slide > self.slide_count {
                 lines.push(format!(
@@ -343,7 +365,7 @@ impl SlideAnimationBook {
                     a.object, a.slide, self.slide_count
                 ));
             }
-            let first_on_slide = !ordered[..i].iter().any(|b| b.slide == a.slide);
+            let first_on_slide = seen_slides.insert(a.slide);
             if first_on_slide && a.trigger != "on-click" {
                 lines.push(format!(
                     "orphan-trigger: {:?} on slide {} is {} with no previous animation",
@@ -362,8 +384,9 @@ impl SlideAnimationBook {
                     a.object, a.slide, a.duration_ms
                 ));
             }
-            for b in &ordered[i + 1..] {
-                if a.slide == b.slide && a.order == b.order {
+            if let Some(duplicates) = duplicate_after.get(&i) {
+                for &j in duplicates {
+                    let b = ordered[j];
                     lines.push(format!(
                         "duplicate-order: {:?} and {:?} share order {} on slide {}",
                         a.object, b.object, a.order, a.slide
@@ -732,5 +755,39 @@ mod tests {
             book.deck = bad.into();
             assert!(book.validate().is_err(), "{bad:?} must refuse");
         }
+    }
+}
+
+#[cfg(test)]
+mod lane3_pinning_tests {
+    use super::*;
+
+    #[test]
+    fn findings_duplicate_order_pairs_unchanged() {
+        let book = SlideAnimationBook::parse_spec(
+            "deck",
+            "3",
+            "1|a|fade|on-click|0|100|1;1|b|fade|with-previous|0|100|1;1|c|fade|with-previous|0|100|1;2|d|fade|with-previous|0|100|1",
+        )
+        .unwrap();
+        let lines = book.findings();
+        let dups: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("duplicate-order:"))
+            .collect();
+        assert_eq!(dups.len(), 3, "{lines:?}");
+        assert!(dups[0].contains("\"a\" and \"b\""), "{dups:?}");
+        assert!(dups[1].contains("\"a\" and \"c\""), "{dups:?}");
+        assert!(dups[2].contains("\"b\" and \"c\""), "{dups:?}");
+        // First animation on slide 2 is an orphan trigger;
+        // slide 1's first is on-click, so exactly one orphan.
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.contains("orphan-trigger:"))
+                .count(),
+            1,
+            "{lines:?}"
+        );
     }
 }

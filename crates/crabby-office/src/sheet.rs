@@ -3775,13 +3775,14 @@ impl Sheet {
             return (Vec::new(), false);
         };
         let mut seen: Vec<u32> = Vec::new();
+        let mut seen_set: HashSet<u32> = HashSet::new();
         let mut none_present = false;
         for row in (f.lo.row + 1)..=f.hi.row {
             let format = self.format(CellAddr::new(col, row));
             match if font { format.ink } else { format.fill } {
                 Some(c) => {
                     let c = c & 0xFF_FFFF;
-                    if !seen.contains(&c) {
+                    if seen_set.insert(c) {
                         seen.push(c);
                     }
                 }
@@ -3799,16 +3800,21 @@ impl Sheet {
             return (Vec::new(), false);
         };
         let mut seen: Vec<String> = Vec::new();
+        // ASCII-folded keys match eq_ignore_ascii_case
+        // equivalence exactly; first spelling wins.
+        let mut seen_folded: HashSet<String> = HashSet::new();
         let mut blank = false;
         for row in (f.lo.row + 1)..=f.hi.row {
             let v = self.display(CellAddr::new(col, row));
             if v.is_empty() {
                 blank = true;
-            } else if !seen.iter().any(|x| x.eq_ignore_ascii_case(&v)) {
+            } else if seen_folded.insert(v.to_ascii_lowercase()) {
                 seen.push(v);
             }
         }
-        seen.sort_by_key(|a| a.to_lowercase());
+        // Cached keys: fold each distinct value once, not
+        // once per comparison.
+        seen.sort_by_cached_key(|a| a.to_lowercase());
         (seen, blank)
     }
     /// Is `row` hidden by the filter? Header and rows outside
@@ -6222,13 +6228,14 @@ pub fn recalc_workbook(sheets: &mut [Sheet]) -> WorkbookRecalc {
         return report;
     }
     let order: Vec<String> = sheets.iter().map(|s| s.name.clone()).collect();
-    for (i, name) in order.iter().enumerate() {
-        if order[..i].iter().any(|n| n.eq_ignore_ascii_case(name))
-            && !report
-                .duplicate_sheets
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(name))
-        {
+    // Folded sets replace the prefix/report rescans;
+    // duplicate_sheets keeps first-duplicate spelling and
+    // order exactly as before.
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut reported_names: HashSet<String> = HashSet::new();
+    for name in &order {
+        let folded = name.to_ascii_lowercase();
+        if !seen_names.insert(folded.clone()) && reported_names.insert(folded) {
             report.duplicate_sheets.push(name.clone());
         }
     }
@@ -11510,14 +11517,29 @@ impl Sheet {
                 // Most frequent value; ties resolve to the tied
                 // value encountered first. No repeat is #N/A.
                 let ns = nums(&values)?;
-                let mut best: Option<(f64, usize)> = None;
+                // Single-pass counts keyed by normalized bits
+                // (-0.0 and 0.0 are one value, first spelling
+                // wins; NaN never equals itself, so it can
+                // never be the mode). Ties keep the value
+                // encountered first, as the old scan did.
+                let mut counts: std::collections::HashMap<u64, (f64, usize, usize)> =
+                    std::collections::HashMap::new();
                 for (i, n) in ns.iter().enumerate() {
-                    if ns[..i].contains(n) {
+                    if n.is_nan() {
                         continue;
                     }
-                    let count = ns.iter().filter(|m| *m == n).count();
-                    if best.is_none_or(|(_, c)| count > c) {
-                        best = Some((*n, count));
+                    let key = if *n == 0.0 { 0 } else { n.to_bits() };
+                    let entry = counts.entry(key).or_insert((*n, 0, i));
+                    entry.1 += 1;
+                }
+                let mut best: Option<(f64, usize)> = None;
+                let mut best_first = usize::MAX;
+                for (value, count, first) in counts.values() {
+                    if best.is_none_or(|(_, c)| *count > c)
+                        || (best.is_some_and(|(_, c)| *count == c) && *first < best_first)
+                    {
+                        best = Some((*value, *count));
+                        best_first = *first;
                     }
                 }
                 match best {
@@ -22025,5 +22047,25 @@ mod tests {
         assert_eq!(put(&mut s, "D15", "=AGGREGATE(9,6,B2:B4,E2)"), "60");
         assert_eq!(put(&mut s, "D16", "=SUBTOTAL(2,B2:B4,E2)"), "2");
         assert_eq!(put(&mut s, "D17", "=SUBTOTAL(3,B2:B4,E2)"), "3");
+    }
+}
+
+#[cfg(test)]
+mod lane3_pinning_tests {
+    use super::*;
+
+    #[test]
+    fn mode_tie_first_encountered_and_signed_zero() {
+        let mut s = Sheet::new("t");
+        s.set(CellAddr::parse("A1").unwrap(), "=MODE(3,1,3,1,2)");
+        assert_eq!(s.display(CellAddr::parse("A1").unwrap()), "3");
+        s.set(CellAddr::parse("A2").unwrap(), "=MODE(1,3,1,3,2)");
+        assert_eq!(s.display(CellAddr::parse("A2").unwrap()), "1");
+        // -0 and 0 count as one value (display normalizes
+        // the sign away, as before).
+        s.set(CellAddr::parse("A3").unwrap(), "=MODE(-0,0,5)");
+        assert_eq!(s.display(CellAddr::parse("A3").unwrap()), "0");
+        s.set(CellAddr::parse("A4").unwrap(), "=MODE(1,2,3)");
+        assert_eq!(s.display(CellAddr::parse("A4").unwrap()), "#N/A");
     }
 }

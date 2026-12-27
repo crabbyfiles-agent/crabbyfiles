@@ -17,6 +17,7 @@
 //! corrupt / oversized files are refused and bounds refuse
 //! rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -270,16 +271,15 @@ impl TargetHealthBook {
                 self.targets.len()
             ));
         }
-        let mut ids: Vec<&str> = Vec::new();
+        let mut ids: HashSet<&str> = HashSet::new();
         for target in &self.targets {
             target.validate()?;
-            if ids.contains(&target.id.as_str()) {
+            if !ids.insert(target.id.as_str()) {
                 return Err(format!(
                     "target health repeats target {:?}; refusing",
                     target.id
                 ));
             }
-            ids.push(target.id.as_str());
         }
         Ok(())
     }

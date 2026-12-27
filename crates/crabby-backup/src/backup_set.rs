@@ -16,6 +16,7 @@
 //! oversized files are refused and bounds refuse rather
 //! than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -98,17 +99,16 @@ impl SetJob {
                 self.sources.len()
             ));
         }
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for source in &self.sources {
             valid_label(source, "source")?;
             let key = source.to_ascii_lowercase();
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!(
                     "backup set job {:?} repeats source {source:?}; refusing",
                     self.name
                 ));
             }
-            seen.push(key);
         }
         if self.exclusions > MAX_EXCLUSIONS {
             return Err(format!(
@@ -173,17 +173,16 @@ impl BackupSet {
                 self.jobs.len()
             ));
         }
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for job in &self.jobs {
             job.validate()?;
             let key = job.name.to_ascii_lowercase();
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!(
                     "backup set {:?} repeats job {:?}; refusing",
                     self.name, job.name
                 ));
             }
-            seen.push(key);
         }
         Ok(())
     }
@@ -393,24 +392,22 @@ impl BackupSets {
                 self.sets.len()
             ));
         }
-        let mut set_names: Vec<String> = Vec::new();
-        let mut job_names: Vec<String> = Vec::new();
+        let mut set_names: HashSet<String> = HashSet::new();
+        let mut job_names: HashSet<String> = HashSet::new();
         for set in &self.sets {
             set.validate()?;
             let key = set.name.to_ascii_lowercase();
-            if set_names.contains(&key) {
+            if !set_names.insert(key) {
                 return Err(format!("backup sets repeat set {:?}; refusing", set.name));
             }
-            set_names.push(key);
             for job in &set.jobs {
                 let key = job.name.to_ascii_lowercase();
-                if job_names.contains(&key) {
+                if !job_names.insert(key) {
                     return Err(format!(
                         "backup sets repeat job {:?} across sets; refusing",
                         job.name
                     ));
                 }
-                job_names.push(key);
             }
         }
         Ok(())

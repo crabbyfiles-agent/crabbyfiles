@@ -10,6 +10,7 @@
 //! symlink / corrupt / oversized files are refused and
 //! bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -190,9 +191,10 @@ impl SlideTransitionsBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} transitions; refusing"));
         }
-        for (i, entry) in self.entries.iter().enumerate() {
+        let mut seen_slides: HashSet<u64> = HashSet::new();
+        for entry in &self.entries {
             entry.validate()?;
-            if self.entries[..i].iter().any(|e| e.slide == entry.slide) {
+            if !seen_slides.insert(entry.slide) {
                 return Err(format!(
                     "transition for slide {} is recorded twice; refusing duplicate",
                     entry.slide

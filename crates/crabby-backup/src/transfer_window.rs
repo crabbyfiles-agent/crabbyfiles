@@ -21,6 +21,7 @@
 //! in the job directory; symlink / corrupt / oversized
 //! files are refused and bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -165,7 +166,7 @@ impl TransferWindow {
         let (mut start, mut end) = (0u32, 0u32);
         let mut metered = MeteredPolicy::Allow;
         let mut battery = false;
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         // Exact grammar (proof153): padded parts refuse
         // instead of trimming into key=value identity.
         for part in spec.split(',') {
@@ -175,10 +176,9 @@ impl TransferWindow {
             let (key, value) = part
                 .split_once('=')
                 .ok_or_else(|| format!("transfer window spec part {part:?} is not key=value"))?;
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!("transfer window spec repeats {key:?}; refusing"));
             }
-            seen.push(key);
             match key {
                 "rate" => {
                     rate = crate::parse_canonical_u64(value)

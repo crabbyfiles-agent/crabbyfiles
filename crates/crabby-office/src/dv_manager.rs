@@ -12,6 +12,7 @@
 //! oversized files are refused and bounds refuse rather
 //! than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -267,9 +268,10 @@ impl DvManagerBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} dv rules; refusing"));
         }
-        for (i, e) in self.entries.iter().enumerate() {
+        let mut seen_ids: HashSet<&str> = HashSet::new();
+        for e in &self.entries {
             e.validate()?;
-            if self.entries[..i].iter().any(|x| x.id == e.id) {
+            if !seen_ids.insert(e.id.as_str()) {
                 return Err(format!(
                     "dv rule {:?} is recorded twice; refusing duplicate",
                     e.id

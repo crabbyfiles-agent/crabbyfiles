@@ -21,7 +21,7 @@
 //! Persistence is strict atomic owner-only (0600); symlink
 //! / corrupt / oversized sidecars are refused.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -405,9 +405,10 @@ impl WhatIfModel {
                 "what-if model already has {MAX_SCENARIOS} scenarios; refusing"
             ));
         }
-        for (i, scenario) in self.scenarios.iter().enumerate() {
+        let mut seen_names: HashSet<&str> = HashSet::new();
+        for scenario in &self.scenarios {
             valid_name(&scenario.name, "scenario name")?;
-            if self.scenarios[..i].iter().any(|s| s.name == scenario.name) {
+            if !seen_names.insert(scenario.name.as_str()) {
                 return Err(format!(
                     "what-if scenario {:?} repeats; refusing a duplicate",
                     scenario.name

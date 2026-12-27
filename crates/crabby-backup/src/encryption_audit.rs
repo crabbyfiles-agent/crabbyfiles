@@ -14,6 +14,7 @@
 //! beside one job; symlink / corrupt / oversized files are
 //! refused and bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -284,17 +285,16 @@ impl EncryptionAuditBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} audit entries; refusing"));
         }
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for entry in &self.entries {
             entry.validate()?;
             let key = entry.job.to_ascii_lowercase();
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!(
                     "encryption audit job {:?} repeats; refusing a duplicate",
                     entry.job
                 ));
             }
-            seen.push(key);
         }
         Ok(())
     }

@@ -53,6 +53,7 @@
 
 use crate::sheet::CellValue;
 use crate::spill::ArrayGrid;
+use std::collections::HashSet;
 
 /// An eta-reduced aggregator usable as the `function`
 /// argument of GROUPBY/PIVOTBY.
@@ -464,12 +465,11 @@ fn prepare(
 /// Distinct leaf groups in first-seen order.
 fn leaf_groups(records: &[Record], col: bool) -> Vec<Vec<CellValue>> {
     let mut groups: Vec<Vec<CellValue>> = Vec::new();
-    let mut seen: Vec<Vec<(u8, String)>> = Vec::new();
+    let mut seen: HashSet<Vec<(u8, String)>> = HashSet::new();
     for rec in records {
         let key = if col { &rec.col_key } else { &rec.row_key };
         let id: Vec<(u8, String)> = key.iter().map(key_id).collect();
-        if !seen.contains(&id) {
-            seen.push(id);
+        if seen.insert(id) {
             groups.push(key.iter().map(key_display).collect());
         }
     }

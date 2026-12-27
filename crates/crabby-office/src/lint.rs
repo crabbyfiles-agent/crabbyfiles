@@ -191,7 +191,7 @@ impl LintPolicy {
             ));
         }
         let mut policy = Self::default();
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         for raw in text.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -201,10 +201,9 @@ impl LintPolicy {
                 .split_once('=')
                 .ok_or_else(|| format!("lint policy line without '=': {line:?}"))?;
             let (key, value) = (key.trim(), value.trim());
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!("duplicate lint policy key {key:?}"));
             }
-            seen.push(key);
             let num: u32 = value
                 .parse()
                 .map_err(|_| format!("lint policy {key} is not a number: {value:?}"))?;
