@@ -178,6 +178,17 @@ pub fn drain_capped<R: std::io::Read + Send + 'static>(
     rx
 }
 
+/// Effective uid on Unix (no libc crate; the symbol is in the
+/// system C library every Unix target already links).
+#[cfg(unix)]
+pub fn effective_uid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { geteuid() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -289,5 +300,11 @@ mod tests {
             .unwrap();
         assert_eq!(kept, b"abcd");
         assert!(!truncated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn effective_uid_is_stable() {
+        assert_eq!(super::effective_uid(), super::effective_uid());
     }
 }
