@@ -143,9 +143,46 @@ pub fn read_bytes_bounded(
     Ok(Some(buf))
 }
 
+/// Drain a pipe on a thread, keeping at most `cap` bytes and
+/// reporting whether more arrived. Keeps draining past the cap
+/// so a spewing child never blocks on a full pipe.
+pub fn drain_capped<R: std::io::Read + Send + 'static>(
+    mut pipe: R,
+    cap: usize,
+) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut truncated = false;
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = cap.saturating_sub(kept.len());
+                    if room > 0 {
+                        kept.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                    if n > room {
+                        truncated = true;
+                    }
+                    // Keep draining past the cap: a spewing child
+                    // must never block on a full pipe (deadlock /
+                    // false timeout).
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send((kept, truncated));
+    });
+    rx
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{open_regular_nofollow, open_regular_nonblocking, read_bytes_bounded};
+    use super::{
+        drain_capped, open_regular_nofollow, open_regular_nonblocking, read_bytes_bounded,
+    };
     use std::io::Read;
 
     fn scratch(name: &str) -> std::path::PathBuf {
@@ -233,5 +270,24 @@ mod tests {
             assert!(open_regular_nonblocking(&fifo_link, true).is_err());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drain_capped_keeps_cap_and_flags_truncation() {
+        let (kept, truncated) = drain_capped(std::io::Cursor::new(b"abcdef".to_vec()), 4)
+            .recv()
+            .unwrap();
+        assert_eq!(kept, b"abcd");
+        assert!(truncated);
+        let (kept, truncated) = drain_capped(std::io::Cursor::new(b"abc".to_vec()), 4)
+            .recv()
+            .unwrap();
+        assert_eq!(kept, b"abc");
+        assert!(!truncated);
+        let (kept, truncated) = drain_capped(std::io::Cursor::new(b"abcd".to_vec()), 4)
+            .recv()
+            .unwrap();
+        assert_eq!(kept, b"abcd");
+        assert!(!truncated);
     }
 }
