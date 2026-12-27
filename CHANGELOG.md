@@ -36,6 +36,28 @@ version (currently 0.2.0, pre-release).
   literal suffixed names are taken as-is), pinned by
   equivalence tests against the one-shot probing path and
   a 50,000 same-name allocation test.
+### Chief 1041 cycle 2026-12-27: Backup partial-snapshot scan bound
+
+- `list_partial_snapshots` (and the partial report/discard
+  passes built on it) now examines at most
+  `MAX_PARTIAL_SCAN_ENTRIES` (100,000, matching
+  `MAX_SNAPSHOT_SCAN_ENTRIES`) entries of `snapshots/`
+  per pass, counting complete snapshots, non-partial dot
+  entries, junk, and unreadable entries. Keeping was
+  already bounded to `MAX_PARTIAL_SNAPSHOTS` partials,
+  but the scan itself walked every entry looking for
+  `.partial-` names, so a hostile/corrupt snapshots
+  folder with millions of entries made every partial
+  listing, report, and discard pay for all of them.
+  Past the cap the scan truncates in OS directory order
+  (documented on `list_partial_snapshots`: a partial
+  past the cap, if any, is not listed, and the report/
+  discard surfaces and `--partials` exit code say so
+  instead of claiming none exist); below both caps
+  behavior is unchanged, pinned by at/over-cap unit
+  tests. New `list_partial_snapshots_bounded` exposes
+  the truncation flag.
+
 ### Chief 1011 cycle 2026-12-27: Search exclusion patterns fold once
 
 - Index scan, manifest diff, query, signature polling,

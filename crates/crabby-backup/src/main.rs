@@ -13035,11 +13035,14 @@ fn main() {
             }
         };
         if args.partials.is_some() {
-            let partials = list_partial_snapshots(&job);
+            // Truncated counts as not-clean even when no
+            // partial was found within the scan cap:
+            // partials past it, if any, were not listed.
+            let (partials, truncated) = list_partial_snapshots_bounded(&job);
             for line in partial_report_lines(&job) {
                 println!("{line}");
             }
-            if !partials.is_empty() {
+            if !partials.is_empty() || truncated {
                 std::process::exit(1);
             }
             return;
