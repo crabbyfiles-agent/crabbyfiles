@@ -198,13 +198,112 @@ pub fn is_format_char(c: char) -> bool {
             | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
+/// Canonical recorded-text guard the office record models
+/// share: refuse empty/padded, over-long, control/format,
+/// credential-shaped, and URL-credential text, verbatim.
+pub fn valid_record_text(text: &str, what: &str, max: usize) -> Result<(), String> {
+    if text.trim().is_empty() || text.trim() != text {
+        return Err(format!("{what} is empty or padded"));
+    }
+    if text.chars().count() > max {
+        return Err(format!("{what} over {max} chars; refusing"));
+    }
+    // Canonical invisible/format set (incl. noncharacters):
+    // a recorded identity must not visually impersonate
+    // another or hide credential material from review.
+    let format = |c: char| {
+        (c as u32 & 0xffff) >= 0xfffe
+            || matches!(c,
+                '\u{00ad}' | '\u{034f}' | '\u{061c}'
+                | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
+                | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
+                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+    };
+    if text.chars().any(|c| {
+        c.is_control() || c == '|' || c == ';' || format(c) || (c.is_whitespace() && c != ' ')
+    }) {
+        return Err(format!("{what} holds control or format characters"));
+    }
+    // Credential scan on a normalized copy: fullwidth ASCII
+    // folded, lowercased, whitespace removed, so
+    // "password = x" and fullwidth spellings cannot slip a
+    // secret into a recorded model past the plain patterns.
+    let lower: String = text
+        .chars()
+        .map(|c| {
+            let u = c as u32;
+            if (0xff01..=0xff5e).contains(&u) {
+                char::from_u32(u - 0xfee0).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    for marker in [
+        "password=",
+        "password:",
+        "passwd=",
+        "passwd:",
+        "pwd=",
+        "pwd:",
+        "token=",
+        "token:",
+        "secret=",
+        "secret:",
+        "api_key=",
+        "api_key:",
+        "apikey=",
+        "apikey:",
+        "api-key=",
+        "api-key:",
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "authorization:",
+        "cookie:",
+        "privatekey",
+        "private_key",
+        "-----begin",
+        "bearer",
+    ] {
+        if lower.contains(marker) {
+            return Err(format!(
+                "{what} carries credential-shaped material; refusing to store secrets"
+            ));
+        }
+    }
+    // URL credentials, with or without a scheme: an authority
+    // carrying '@' (or an encoded separator) before the path.
+    for marker in ["://", "//"] {
+        if let Some(pos) = lower.find(marker) {
+            let authority = lower[pos + marker.len()..].split('/').next().unwrap_or("");
+            if authority.contains('@') || authority.contains("%40") {
+                return Err(format!(
+                    "{what} carries URL credentials; refusing to store secrets"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         bounded_field, escape_field, escape_pipe_comma_field, escape_pipe_field, hex_encode,
         is_format_char, one_of_field, parse_bool, parse_canonical_u64_field,
         parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
-        unescape_field, unhex, yes_no_field,
+        unescape_field, unhex, valid_record_text, yes_no_field,
     };
 
     #[test]
@@ -371,6 +470,52 @@ mod tests {
         }
         assert!(is_format_char('\u{2065}'));
         assert!(is_format_char('\u{fe0f}'));
+    }
+
+    #[test]
+    fn valid_record_text_canonical_guard() {
+        assert_eq!(valid_record_text("plain label", "label", 32), Ok(()));
+        assert_eq!(
+            valid_record_text(" padded", "label", 32),
+            Err("label is empty or padded".to_string())
+        );
+        assert_eq!(
+            valid_record_text("", "label", 32),
+            Err("label is empty or padded".to_string())
+        );
+        assert_eq!(
+            valid_record_text("toolong", "label", 3),
+            Err("label over 3 chars; refusing".to_string())
+        );
+        for bad in ["a|b", "a;b", "a\tb", "a\u{200b}b", "a\u{fffe}b"] {
+            assert_eq!(
+                valid_record_text(bad, "label", 32),
+                Err("label holds control or format characters".to_string()),
+                "{bad:?}"
+            );
+        }
+        for bad in [
+            "password = x",
+            "\u{ff50}\u{ff41}\u{ff53}\u{ff53}\u{ff57}\u{ff4f}\u{ff52}\u{ff44}\u{ff1d}x",
+            "Bearer abc",
+        ] {
+            assert_eq!(
+                valid_record_text(bad, "label", 64),
+                Err(
+                    "label carries credential-shaped material; refusing to store secrets"
+                        .to_string()
+                ),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            valid_record_text("https://user@host/path", "label", 64),
+            Err("label carries URL credentials; refusing to store secrets".to_string())
+        );
+        assert_eq!(
+            valid_record_text("//user%40host/path", "label", 64),
+            Err("label carries URL credentials; refusing to store secrets".to_string())
+        );
     }
 
     #[test]
