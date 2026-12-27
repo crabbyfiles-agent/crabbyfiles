@@ -22,13 +22,7 @@ pub fn adler32(data: &[u8]) -> u32 {
 /// Append one PNG chunk (`len | kind | data | crc32(kind|data)`,
 /// big-endian): shared, see [`crc32`].
 pub fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(kind);
-    out.extend_from_slice(data);
-    let mut crc_data = Vec::with_capacity(4 + data.len());
-    crc_data.extend_from_slice(kind);
-    crc_data.extend_from_slice(data);
-    out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+    foundation::checksum::png_chunk(out, kind, data)
 }
 
 struct BitWriter {
