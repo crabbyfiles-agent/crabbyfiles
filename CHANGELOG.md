@@ -6,6 +6,19 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 2041 cycle 2026-12-26 (lane 1): SFTP buffered-read short-read alignment
+
+- SFTP buffered `read_file` now runs on the same pipelined
+  core as the streaming download: a short DATA reply is no
+  longer taken as EOF (the gap is re-requested until EOF
+  status or an empty DATA reply), so short-reply servers no
+  longer truncate buffered reads. DATA longer than
+  requested and non-empty DATA past an EOF are refused by
+  name, the 1 GiB buffered cap and its error wording are
+  unchanged, and outstanding responses are drained so the
+  session stays reusable. Mock transport/server proof only;
+  real-server proof still owed.
+
 ### Chief 2011 cycle 2026-12-26: ZIP64 hardening, app streaming 7z, SFTP pipelining
 
 - ZIP64 reader hardening: hostile entry counts no longer
