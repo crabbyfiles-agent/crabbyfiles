@@ -659,6 +659,13 @@ pub fn encode_frame(
 pub struct FrameDecoder {
     peer: Role,
     buffer: Vec<u8>,
+    /// Consumed prefix of `buffer`. Frames advance this
+    /// cursor instead of draining the front of the buffer:
+    /// draining per frame memmoves the whole remainder each
+    /// time, so one chunk of minimal 2-byte frames was
+    /// quadratic in chunk size. The prefix is compacted
+    /// once per `feed`, keeping decode linear.
+    offset: usize,
     failed: Option<WsError>,
 }
 
@@ -667,6 +674,7 @@ impl FrameDecoder {
         Self {
             peer,
             buffer: Vec::new(),
+            offset: 0,
             failed: None,
         }
     }
@@ -678,10 +686,14 @@ impl FrameDecoder {
         // Bound buffered bytes: a peer that never completes a
         // frame cannot grow this without limit. One maximal
         // frame plus header slack is the ceiling.
-        if self.buffer.len() + chunk.len() > MAX_MESSAGE_BYTES + 14 {
+        if self.buffer.len() - self.offset + chunk.len() > MAX_MESSAGE_BYTES + 14 {
             let err = WsError::TooBig("frame exceeds size cap".into());
             self.failed = Some(err.clone());
             return Err(err);
+        }
+        if self.offset > 0 {
+            self.buffer.drain(..self.offset);
+            self.offset = 0;
         }
         self.buffer.extend_from_slice(chunk);
         let mut frames = Vec::new();
@@ -695,11 +707,15 @@ impl FrameDecoder {
                 }
             }
         }
+        if self.offset == self.buffer.len() {
+            self.buffer.clear();
+            self.offset = 0;
+        }
         Ok(frames)
     }
 
     fn try_parse_one(&mut self) -> Result<Option<Frame>> {
-        let buf = &self.buffer;
+        let buf = &self.buffer[self.offset..];
         if buf.len() < 2 {
             return Ok(None);
         }
@@ -787,7 +803,7 @@ impl FrameDecoder {
                 *byte ^= mask[i % 4];
             }
         }
-        self.buffer.drain(..total);
+        self.offset += total;
         Ok(Some(Frame {
             fin,
             opcode,
@@ -1368,6 +1384,33 @@ mod tests {
         }
         assert_eq!(whole, drip);
         assert_eq!(whole.len(), 3);
+    }
+
+    #[test]
+    fn chief0641_many_minimal_frames_stay_linear() {
+        // Regression: try_parse_one drained each consumed
+        // frame from the front of the buffer, memmoving the
+        // whole remainder per frame, so one feed chunk of
+        // minimal 2-byte frames (well under the 16 MiB cap)
+        // was quadratic in chunk size. Half a million empty
+        // pings in a single 1 MiB chunk must decode in one
+        // linear pass, and a trailing partial frame must
+        // survive for the next feed.
+        let mut wire = Vec::with_capacity(1_000_001);
+        for _ in 0..500_000 {
+            wire.extend_from_slice(&[0x89, 0x00]);
+        }
+        wire.push(0x81);
+        let mut dec = FrameDecoder::new(Role::Server);
+        let frames = dec.feed(&wire).unwrap();
+        assert_eq!(frames.len(), 500_000);
+        assert!(frames
+            .iter()
+            .all(|f| f.opcode == Opcode::Ping && f.payload.is_empty()));
+        let frames = dec.feed(&[0x02, b'h', b'i']).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].opcode, Opcode::Text);
+        assert_eq!(frames[0].payload, b"hi");
     }
 
     // ---- hostile framing ----
