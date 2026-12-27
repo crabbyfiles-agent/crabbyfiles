@@ -70,9 +70,21 @@ pub fn xorshift64star_next(state: &mut u64) -> u64 {
     x.wrapping_mul(0x2545_F491_4F6C_DD1D)
 }
 
+/// Advance a plain xorshift64 (13/7/17) state in place and
+/// return the next value. A zero state stays zero; callers
+/// seed nonzero.
+pub fn xorshift64_next(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{adler32, adler32_chunked, crc32, png_chunk, xorshift64star_next};
+    use super::{adler32, adler32_chunked, crc32, png_chunk, xorshift64_next, xorshift64star_next};
 
     #[test]
     fn known_vectors() {
@@ -104,6 +116,18 @@ mod tests {
         assert_eq!(state, 0x0040_0400_0802_801);
         let mut zero = 0u64;
         assert_eq!(xorshift64star_next(&mut zero), 0);
+        assert_eq!(zero, 0);
+    }
+
+    #[test]
+    fn xorshift64_next_advances_state_and_pins_sequence() {
+        let mut state = 1u64;
+        assert_eq!(xorshift64_next(&mut state), 0x4082_2041);
+        assert_eq!(state, 0x4082_2041);
+        assert_eq!(xorshift64_next(&mut state), 0x1000_4106_0c01_1441);
+        assert_eq!(state, 0x1000_4106_0c01_1441);
+        let mut zero = 0u64;
+        assert_eq!(xorshift64_next(&mut zero), 0);
         assert_eq!(zero, 0);
     }
 
