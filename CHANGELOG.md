@@ -6,6 +6,25 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 2111 cycle 2026-12-26: Mail address-list folding and control corpus (#912)
+
+- Mail address lists now unfold proper folding
+  whitespace (CRLF/CR/LF plus space/tab) wherever it
+  appears -- separators, display names, group labels
+  and members, comments, angle-addr CFWS -- instead of
+  dropping every entry after a fold in a value that
+  reached the parser still folded. A bare line break
+  is a header boundary and refuses its entry whole, so
+  `maya@example.com,\r\nBcc: evil@example.com` no
+  longer extracts the injected address as a group
+  member. A raw control other than tab inside a
+  comment, or at a group label's edge, likewise
+  refuses the entry (neighbours survive), and tab is
+  group-label phrase whitespace like display-name
+  whitespace. Corpus: folding/bare-break table,
+  every C0/DEL control in eleven positions, and
+  oversized/deep-nesting bounds (64Ki-char scan,
+  32-label group cap).
 ### Chief 2111 cycle 2026-12-26: BMP parser truncation/mutation tests
 
 - Standalone BMP/DIB decoding in `crates/core`
