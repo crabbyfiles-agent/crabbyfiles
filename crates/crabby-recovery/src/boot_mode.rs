@@ -53,11 +53,13 @@ pub fn read_cmdline_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "linux")]
-        const O_NONBLOCK: i32 = 0o4000;
-        #[cfg(not(target_os = "linux"))]
-        const O_NONBLOCK: i32 = 0x0004;
-        opts.custom_flags(O_NONBLOCK);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const FLAGS: i32 = 0o4000 | 0o2_000_000; // O_NONBLOCK|O_CLOEXEC
+        #[cfg(target_os = "macos")]
+        const FLAGS: i32 = 0x0004 | 0x100_0000;
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+        const FLAGS: i32 = 0x0004;
+        opts.custom_flags(FLAGS);
     }
     let file = opts.open(path)?;
     if !file.metadata()?.is_file() {
@@ -134,20 +136,59 @@ pub struct BootStatus {
     pub refusals: Vec<String>,
 }
 
+/// Redact BEFORE capping: a cap first could retain the
+/// visible half of a secret the redactor would have removed
+/// whole. Truncation is marked, never silent.
+fn redact_cap(s: &str, cap: usize) -> String {
+    let redacted = crate::redact_secret_text(s);
+    let mut it = redacted.chars();
+    let head: String = it.by_ref().take(cap).collect();
+    if it.next().is_some() {
+        format!("{head}...[truncated]")
+    } else {
+        head
+    }
+}
+
+fn redact_cap_list(items: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = items.iter().take(64).map(|s| redact_cap(s, 512)).collect();
+    if items.len() > 64 {
+        out.push("...[truncated]".to_string());
+    }
+    out
+}
+
+/// Only 0/1 are defined recovery values; anything else a
+/// caller placed in the pub field renders as a placeholder.
+fn display_recovery_values(values: &[String]) -> Vec<String> {
+    values
+        .iter()
+        .take(512)
+        .map(|v| match v.as_str() {
+            "0" | "1" => v.clone(),
+            _ => "[redacted]".to_string(),
+        })
+        .collect()
+}
+
 impl std::fmt::Debug for BootStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // root can carry userinfo/path secrets; findings are
-        // already key-only. Never print raw root.
+        // root can carry userinfo/path secrets and the pub
+        // list fields can be caller-populated: never print
+        // any of them raw or unbounded.
         f.debug_struct("BootStatus")
             .field("mode", &self.mode)
             .field("live", &self.live)
             .field("persistence", &self.persistence)
             .field("smoke", &self.smoke)
-            .field("recovery_values", &self.recovery_values)
+            .field(
+                "recovery_values",
+                &display_recovery_values(&self.recovery_values),
+            )
             .field("root", &self.root.as_ref().map(|r| redact_root(r)))
-            .field("findings", &self.findings)
-            .field("plan", &self.plan)
-            .field("refusals", &self.refusals)
+            .field("findings", &redact_cap_list(&self.findings))
+            .field("plan", &redact_cap_list(&self.plan))
+            .field("refusals", &redact_cap_list(&self.refusals))
             .finish()
     }
 }
@@ -192,17 +233,35 @@ fn parse_cmdline_detailed(input: &str) -> ParsedCmdline {
     // A trailing run of NULs/whitespace is a terminator; any
     // other byte after a NUL means the evidence was truncated
     // and the tail must not invent (or hide) a flag.
-    let (input, nul_truncated) = match input.find('\0') {
-        Some(i) => (
-            &input[..i],
-            input[i..]
-                .chars()
-                .any(|c| c != '\0' && !matches!(c, ' ' | '\t' | '\r' | '\n')),
-        ),
+    // Bounded scans only: a hostile megabyte of trailing
+    // whitespace (or init arguments after `--`) must not be
+    // walked whole to classify the capped prefix. A NUL past
+    // the cap is covered by truncated_bytes unless `--`
+    // already ended the kernel parameters before it; a
+    // terminator run longer than the cap cannot be verified
+    // as terminator-only, so it fails closed.
+    let nul_at = input
+        .char_indices()
+        .take(MAX_CMDLINE_BYTES + 1)
+        .find(|(_, c)| *c == '\0')
+        .map(|(i, _)| i);
+    let (input, nul_truncated) = match nul_at {
+        Some(i) => {
+            let mut tail = input[i..].chars();
+            let mut truncated = tail
+                .by_ref()
+                .take(MAX_CMDLINE_BYTES)
+                .any(|c| c != '\0' && !matches!(c, ' ' | '\t' | '\r' | '\n'));
+            if !truncated && tail.next().is_some() {
+                truncated = true;
+            }
+            (&input[..i], truncated)
+        }
         None => (input, false),
     };
     let mut tokens: Vec<String> = Vec::new();
     let mut cur = String::new();
+    let mut cur_has_equals = false;
     let mut in_quotes = false;
     let mut has_cur = false;
     let mut truncated_tokens = false;
@@ -213,13 +272,17 @@ fn parse_cmdline_detailed(input: &str) -> ParsedCmdline {
             if c == '"' {
                 in_quotes = false;
             } else {
+                // Track '=' incrementally: rescanning `cur`
+                // per quote is quadratic on a quote-dense
+                // capped token.
+                cur_has_equals |= c == '=';
                 cur.push(c);
             }
             continue;
         }
         match c {
             '"' => {
-                if !cur.contains('=') {
+                if !cur_has_equals {
                     quoted_key = true;
                 }
                 in_quotes = true;
@@ -232,6 +295,7 @@ fn parse_cmdline_detailed(input: &str) -> ParsedCmdline {
                 if has_cur {
                     let tok = std::mem::take(&mut cur);
                     has_cur = false;
+                    cur_has_equals = false;
                     // `--` ends kernel parameters: everything after
                     // it is init arguments, never boot flags.
                     if tok == "--" {
@@ -246,6 +310,7 @@ fn parse_cmdline_detailed(input: &str) -> ParsedCmdline {
                 }
             }
             c => {
+                cur_has_equals |= c == '=';
                 cur.push(c);
                 has_cur = true;
             }
@@ -320,6 +385,7 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
         Some(k) => k,
         None => key,
     };
+    let raw_value = value;
     let value = value.map(|v| v.to_ascii_lowercase());
     // A different init replaces the whole boot.
     if matches!(key.as_str(), "init" | "rdinit") {
@@ -400,6 +466,23 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
             | "changes-ro"
             | "ip"
             | "bootif"
+            // casper/live-boot: copy-to-disk, network boot,
+            // preseed file/seed source, live-config component
+            // and hook selection, overlayroot config enable,
+            // and the live user identity are all boot-plan
+            // changes the recovery entry never carries.
+            | "todisk"
+            | "netboot"
+            | "file"
+            | "seedfrom"
+            | "overlayrootcfg"
+            | "config"
+            | "components"
+            | "hooks"
+            | "username"
+            | "debug-shell"
+            | "emergency-shell"
+            | "rescue-shell"
     ) {
         return Some(false);
     }
@@ -441,6 +524,82 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
             "off" | "no" | "0" | "false" | "force-off" | "emulate" | "none"
         )
     }) {
+        return Some(false);
+    }
+    // Init-environment injection beyond LD_*: unknown
+    // NAME=value parameters become init's environment, so
+    // loader/interpreter/session variables steer the plain
+    // desktop exactly as LD_PRELOAD does. (Keys are already
+    // lowercased with '_' folded to '-'.)
+    if matches!(
+        key.as_str(),
+        "path"
+            | "shell"
+            | "env"
+            | "bash-env"
+            | "pythonpath"
+            | "pythonstartup"
+            | "perl5lib"
+            | "perl5opt"
+            | "rubylib"
+            | "rubyopt"
+            | "node-options"
+            | "gconv-path"
+            | "hostaliases"
+            | "localdomain"
+            | "res-options"
+            | "tzdir"
+            | "glibc-tunables"
+            | "display"
+            | "xauthority"
+            | "dbus-session-bus-address"
+            | "ssh-auth-sock"
+    ) || key.starts_with("malloc-")
+    {
+        return Some(false);
+    }
+    // LSM selection and security-subsystem switches set to
+    // a disabling value: security=/lsm= choose (or drop)
+    // the LSM stack outright, the rest are value-aware so
+    // audit=1 / iommu=pt / module.sig_enforce=1 stay inert.
+    if matches!(key.as_str(), "security" | "lsm") {
+        return Some(false);
+    }
+    let disabling = value.as_deref().is_some_and(|v| {
+        matches!(
+            v,
+            "off" | "no" | "0" | "false" | "none" | "disable" | "disabled" | ""
+        )
+    });
+    if disabling
+        && matches!(
+            key.as_str(),
+            "ima"
+                | "evm"
+                | "fips"
+                | "audit"
+                | "iommu"
+                | "intel-iommu"
+                | "amd-iommu"
+                | "module.sig-enforce"
+                | "sig-enforce"
+        )
+    {
+        return Some(false);
+    }
+    if matches!(
+        key.as_str(),
+        "nospectre-v1"
+            | "nospec-store-bypass-disable"
+            | "nol1tf"
+            | "nomds"
+            | "nosrbds"
+            | "noretbleed"
+            | "nogather-data-sampling"
+            | "noibrs"
+            | "noibpb"
+            | "nostibp"
+    ) {
         return Some(false);
     }
     // systemd.* / rd.* are open-ended control namespaces
@@ -509,12 +668,19 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
     }
     // systemd emergency/rescue target, however suffixed.
     if matches!(key.as_str(), "systemd.unit" | "systemd.default-unit") {
-        let v = value.as_deref().unwrap_or("");
-        let unit = v.rsplit('/').next().unwrap_or(v);
-        let unit = unit
+        // Exact unit spelling only: unit names are
+        // case-sensitive and a path is not a unit name, so
+        // GRAPHICAL.TARGET or /x/graphical.target is not
+        // evidence of the graphical target (lowercasing the
+        // value first would invent that evidence).
+        let v = raw_value.unwrap_or("");
+        if v.contains('/') {
+            return Some(false);
+        }
+        let unit = v
             .strip_suffix(".target")
-            .or_else(|| unit.strip_suffix(".service"))
-            .unwrap_or(unit);
+            .or_else(|| v.strip_suffix(".service"))
+            .unwrap_or(v);
         // Only ordinary desktop-ish units are compatible with
         // the recovery plan; poweroff/reboot/kexec or any
         // other named unit is a different boot entirely.
@@ -535,7 +701,7 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
     // single/emergency/rescue/S/1, and 0/6 poweroff/reboot.
     if matches!(
         key.as_str(),
-        "single" | "emergency" | "rescue" | "s" | "1" | "0" | "6"
+        "single" | "emergency" | "rescue" | "s" | "0" | "1" | "2" | "3" | "4" | "5" | "6"
     ) {
         return Some(false);
     }
@@ -620,16 +786,18 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
     let mut recovery_values: Vec<String> = Vec::new();
     let mut roots: Vec<String> = Vec::new();
     let mut persistence_options: Vec<(&str, String)> = Vec::new();
-    let mut dangerous: Vec<String> = Vec::new();
+    // Counts only, never key spellings: a dangerous key can
+    // itself embed a secret segment (systemd.<secret>=1,
+    // passwd/<secret>=x) and findings are rendered verbatim.
+    let mut dangerous_count = 0usize;
+    let mut dangerous_persistence_count = 0usize;
     for (key, value) in &params {
         if let Some(persistence_like) = dangerous_synonym(key, value.as_deref()) {
             if persistence_like {
                 persistence = true;
+                dangerous_persistence_count += 1;
             }
-            // Key name only: values can carry URL userinfo or
-            // other secrets (fetch=https://user:pass@...) and
-            // findings are rendered to text/JSON verbatim.
-            dangerous.push(key.chars().take(64).collect());
+            dangerous_count += 1;
         }
         // Persistence keys match case-insensitively (failing
         // closed costs nothing), but boot=/crabby.* are exact:
@@ -787,10 +955,10 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
             "recovery boot carries persistence parameters; the recovery entry must never mount persistent storage".into(),
         );
     }
-    if recovery_on && !dangerous.is_empty() {
+    if recovery_on && dangerous_count > 0 {
         inconsistent = true;
         findings.push(format!(
-            "recovery boot carries dangerous parameter(s) {dangerous:?} (alternate init, emergency/rescue/single-user target, or persistent overlay); refusing to guess the boot mode"
+            "recovery boot carries {dangerous_count} dangerous parameter(s) ({dangerous_persistence_count} persistence-like; alternate init, emergency/rescue/single-user target, or persistent overlay); refusing to guess the boot mode"
         ));
     }
     if recovery_on && !live {
@@ -856,6 +1024,15 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
     if persistence {
         findings.push("persistence parameters present".into());
     }
+    // A repeated bad parameter repeats its finding; report
+    // each distinct finding once, in first-seen order.
+    let mut deduped: Vec<String> = Vec::new();
+    for f in findings {
+        if !deduped.contains(&f) {
+            deduped.push(f);
+        }
+    }
+    let findings = deduped;
 
     BootStatus {
         mode,
@@ -884,7 +1061,10 @@ pub fn boot_status_unknown(reason: &str) -> BootStatus {
         smoke: false,
         recovery_values: Vec::new(),
         root: None,
-        findings: vec![format!("boot mode unknown: {reason}")],
+        // The reason can embed a caller/env path or error
+        // text: redact before capping, never retain it raw
+        // and unbounded in a rendered finding.
+        findings: vec![format!("boot mode unknown: {}", redact_cap(reason, 256))],
         plan: Vec::new(),
         refusals: refusals(),
     }
@@ -904,17 +1084,24 @@ impl BootStatus {
             out.push_str(&format!("root=: {}\n", sanitize_text(&redact_root(root))));
         }
         for f in &self.findings {
-            out.push_str(&format!("finding: {}\n", sanitize_text(f)));
+            out.push_str(&format!(
+                "finding: {}\n",
+                sanitize_text(&redact_cap(f, 512))
+            ));
         }
         if !self.plan.is_empty() {
             out.push_str("recovery plan (plan only, nothing executed):\n");
             for (i, step) in self.plan.iter().enumerate() {
-                out.push_str(&format!("  {}. {}\n", i + 1, sanitize_text(step)));
+                out.push_str(&format!(
+                    "  {}. {}\n",
+                    i + 1,
+                    sanitize_text(&redact_cap(step, 512))
+                ));
             }
         }
         out.push_str("refused in this build:\n");
         for r in &self.refusals {
-            out.push_str(&format!("  - {}\n", sanitize_text(r)));
+            out.push_str(&format!("  - {}\n", sanitize_text(&redact_cap(r, 512))));
         }
         out
     }
@@ -923,7 +1110,7 @@ impl BootStatus {
         let list = |items: &[String]| -> String {
             items
                 .iter()
-                .map(|s| format!("\"{}\"", escape_json(s)))
+                .map(|s| format!("\"{}\"", escape_json(&redact_cap(s, 512))))
                 .collect::<Vec<_>>()
                 .join(",")
         };
@@ -933,7 +1120,7 @@ impl BootStatus {
             self.live,
             self.persistence,
             self.smoke,
-            list(&self.recovery_values),
+            list(&display_recovery_values(&self.recovery_values)),
             match &self.root {
                 Some(r) => format!("\"{}\"", escape_json(&redact_root(r))),
                 None => "null".to_string(),
@@ -1550,5 +1737,114 @@ mod recovery_depth_tests {
             let st = boot_status_from_cmdline(&format!("boot=live crabby.recovery=1 {p}"));
             assert_eq!(st.mode, BootMode::Recovery, "{p}");
         }
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    #[test]
+    fn dangerous_keys_never_echoed_and_findings_deduped() {
+        // A dangerous key can embed a secret segment; the
+        // finding reports counts only.
+        let s = boot_status_from_cmdline(
+            "boot=live crabby.recovery=1 systemd.SECRETVALUE=1 passwd/SECRETVALUE=x",
+        );
+        assert_eq!(s.mode, BootMode::Inconsistent);
+        for out in [s.render_text(), s.render_json(), format!("{s:?}")] {
+            assert!(!out.contains("SECRETVALUE"), "{out}");
+        }
+        assert!(s.findings.iter().any(|f| f.contains("2 dangerous")));
+        // Repeated identical findings report once.
+        let s = boot_status_from_cmdline(
+            "boot=live persistence-encryption=rot13 persistence-encryption=rot13",
+        );
+        assert_eq!(
+            s.findings
+                .iter()
+                .filter(|f| f.contains("neither none nor luks"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn unknown_reason_and_pub_fields_redacted_before_cap() {
+        let s = boot_status_unknown(&format!(
+            "cannot read https://user:SECRET@example.invalid/x?token=SECRET {}",
+            "y".repeat(1000)
+        ));
+        for out in [s.render_text(), s.render_json(), format!("{s:?}")] {
+            assert!(!out.contains("SECRET"), "{out}");
+            assert!(out.len() < 2000, "{}", out.len());
+        }
+        // Caller-populated pub fields render redacted too.
+        let mut s = boot_status_from_cmdline("boot=live");
+        s.recovery_values = vec!["SECRET".into()];
+        s.findings = vec!["password=SECRET".into()];
+        for out in [s.render_json(), format!("{s:?}")] {
+            assert!(!out.contains("SECRET"), "{out}");
+        }
+    }
+
+    #[test]
+    fn new_dangerous_spellings_and_exact_unit_case() {
+        for p in [
+            "todisk=/dev/sda2",
+            "netboot=nfs",
+            "file=/cdrom/preseed.cfg",
+            "seedfrom=https://example.invalid/",
+            "overlayrootcfg=1",
+            "components=hooks",
+            "username=root",
+            "PATH=/tmp/evil",
+            "BASH_ENV=/tmp/evil",
+            "PYTHONPATH=/tmp/evil",
+            "security=none",
+            "lsm=",
+            "module.sig_enforce=0",
+            "ima=off",
+            "audit=0",
+            "iommu=off",
+            "intel_iommu=off",
+            "nospectre_v1",
+            "nol1tf",
+            "2",
+            "3",
+            "5",
+            "systemd.unit=GRAPHICAL.TARGET",
+            "systemd.unit=/x/graphical.target",
+        ] {
+            let st = boot_status_from_cmdline(&format!("boot=live crabby.recovery=1 {p}"));
+            assert_eq!(st.mode, BootMode::Inconsistent, "{p}");
+        }
+        // Hardening values stay inert.
+        for p in [
+            "audit=1",
+            "iommu=pt",
+            "module.sig_enforce=1",
+            "systemd.unit=graphical.target",
+        ] {
+            let st = boot_status_from_cmdline(&format!("boot=live crabby.recovery=1 {p}"));
+            assert_eq!(st.mode, BootMode::Recovery, "{p}");
+        }
+    }
+
+    #[test]
+    fn nul_scan_is_bounded_and_dashdash_tail_ignored() {
+        // Unverifiable terminator run past the cap fails closed.
+        let s = boot_status_from_cmdline(&format!(
+            "boot=live crabby.recovery=1\0{}",
+            " ".repeat(MAX_CMDLINE_BYTES + 1)
+        ));
+        assert_eq!(s.mode, BootMode::Inconsistent);
+        // Init arguments after `--` past the cap (NUL and all)
+        // are not kernel parameters and are not scanned.
+        let s = boot_status_from_cmdline(&format!(
+            "boot=live crabby.recovery=1 -- {}\0evil",
+            "x ".repeat(MAX_CMDLINE_BYTES)
+        ));
+        assert_eq!(s.mode, BootMode::Recovery);
     }
 }
