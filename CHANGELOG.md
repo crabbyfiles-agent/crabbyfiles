@@ -6,6 +6,40 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1341 cycle 2026-12-27: Search residuals -- packed PreparedField, clipboard titles folded once per snapshot, federation invalid verdicts decided once
+
+- `PreparedField` is one allocation instead of three:
+  the original-chars Vec (read only for word-boundary
+  checks), folded-chars Vec, and `usize` index map are
+  now a single Vec of 8-byte packed entries (folded
+  char, original char index, boundary flag decided
+  while folding), down from ~16 bytes per char across
+  three allocations per field scored. Scores and
+  highlight indices are unchanged, pinned against a
+  three-Vec reference scorer over expansion (ß,
+  ligatures), contraction (combining marks, İ),
+  camelCase/separator boundaries, sigma, fullwidth,
+  and the query/text caps.
+- Clipboard entry titles fold once per snapshot
+  instead of once per entry per keystroke: the
+  snapshot caches each title's `PreparedField`
+  (titles are at most 91 chars, snapshots at most
+  1,000 entries, and a store refresh rebuilds the
+  snapshot so the cache cannot go stale), and scoring
+  borrows it alongside the already-shared probe
+  subtitle/keywords. Title-only fuzzy hits and
+  repeated-query results are pinned unchanged.
+- Federation planning decides invalid candidates
+  once: `candidate_tier` returns a verdict
+  (match / no-match / invalid / empty-fold) instead of
+  a bare `None` the caller re-derived by re-running
+  `valid_id` and re-sanitising (allocating) the title
+  for every non-matching visible candidate, plus a
+  `valid_id` re-check on the match path that could
+  never fire. `invalid_skipped` / suppression counts
+  are unchanged across visible, private, suppressed,
+  browse, and empty-fold-query cases, pinned by tests.
+
 ### Chief 1341 cycle 2026-12-27: Browser manager/agent search bounds -- query token/scan caps, windowed manager rows, early-stopping agent search
 
 - Retry of the blocked 1241 Browser lane, all in
