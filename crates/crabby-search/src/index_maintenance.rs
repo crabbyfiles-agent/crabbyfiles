@@ -296,23 +296,65 @@ fn folded_components(s: &str) -> Vec<FoldedComponent> {
 
 /// A label folded once, so checking it against every
 /// exclusion pattern (and every root-context prefix)
-/// does not refold it per pattern. Components are
-/// `Arc`-shared so a child label reuses its parent's
-/// folded components instead of refolding (or copying)
-/// every ancestor for every entry in a tree.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// does not refold it per pattern. A child label is an
+/// `Arc` node pointing at its parent's node plus only
+/// its own folded components, so deriving a label for
+/// every entry in a tree (or every row of a flat pass
+/// sharing a cached parent) costs O(own components),
+/// not a clone of the ancestor component list per entry.
+/// Chains flatten into one shared component list past
+/// [`MAX_LABEL_CHAIN`] parent hops, so component access
+/// during matching stays bounded-hop instead of walking
+/// one node per tree level; flattening is amortised
+/// over the hops it replaces and matching already costs
+/// O(depth) per pattern. Cloning a label is one `Arc`
+/// bump. Equality is by folded components, never by
+/// node shape: a child-built label equals the one-shot
+/// fold of the joined spelling.
+#[derive(Clone, Default)]
 pub struct PreparedExclusionLabel {
-    parts: Vec<Arc<FoldedComponent>>,
+    node: Option<Arc<LabelNode>>,
+}
+
+/// Parent hops allowed before a child chain flattens.
+const MAX_LABEL_CHAIN: usize = 16;
+
+#[derive(Debug)]
+struct LabelNode {
+    parent: Option<Arc<LabelNode>>,
+    /// This node's own components, after the parent's.
+    parts: Arc<[Arc<FoldedComponent>]>,
+    /// Total components including ancestors.
+    depth: usize,
+    /// Parent hops from this node to the root node.
+    chain: usize,
+}
+
+impl LabelNode {
+    fn root(parts: Vec<Arc<FoldedComponent>>) -> Arc<Self> {
+        let depth = parts.len();
+        Arc::new(Self {
+            parent: None,
+            parts: parts.into(),
+            depth,
+            chain: 0,
+        })
+    }
 }
 
 impl PreparedExclusionLabel {
     pub fn new(label: &str) -> Self {
-        Self {
-            parts: if label.is_empty() {
-                Vec::new()
-            } else {
-                folded_components(label).into_iter().map(Arc::new).collect()
-            },
+        if label.is_empty() {
+            return Self::default();
+        }
+        let parts: Vec<Arc<FoldedComponent>> =
+            folded_components(label).into_iter().map(Arc::new).collect();
+        if parts.is_empty() {
+            Self::default()
+        } else {
+            Self {
+                node: Some(LabelNode::root(parts)),
+            }
         }
     }
 
@@ -324,9 +366,84 @@ impl PreparedExclusionLabel {
     /// and a backslash inside `name` splits the same way
     /// it does in the joined spelling.
     pub fn child(&self, name: &str) -> Self {
-        let mut parts = self.parts.clone();
-        parts.extend(folded_components(name).into_iter().map(Arc::new));
-        Self { parts }
+        let own: Vec<Arc<FoldedComponent>> =
+            folded_components(name).into_iter().map(Arc::new).collect();
+        if own.is_empty() {
+            return self.clone();
+        }
+        let Some(parent) = &self.node else {
+            return Self {
+                node: Some(LabelNode::root(own)),
+            };
+        };
+        let node = Arc::new(LabelNode {
+            parent: Some(parent.clone()),
+            depth: parent.depth + own.len(),
+            chain: parent.chain + 1,
+            parts: own.into(),
+        });
+        if node.chain > MAX_LABEL_CHAIN {
+            Self {
+                node: Some(LabelNode::root(node.flattened())),
+            }
+        } else {
+            Self { node: Some(node) }
+        }
+    }
+
+    fn part_count(&self) -> usize {
+        self.node.as_ref().map_or(0, |node| node.depth)
+    }
+
+    fn part(&self, index: usize) -> &[char] {
+        let mut node = self.node.as_deref().expect("part of empty label");
+        loop {
+            let parent_depth = node.depth - node.parts.len();
+            if index >= parent_depth {
+                return &node.parts[index - parent_depth];
+            }
+            node = node.parent.as_deref().expect("label chain depth");
+        }
+    }
+}
+
+impl LabelNode {
+    /// Every component in order, ancestors first.
+    fn flattened(&self) -> Vec<Arc<FoldedComponent>> {
+        let mut slices: Vec<&[Arc<FoldedComponent>]> = Vec::new();
+        let mut node = self;
+        loop {
+            slices.push(&node.parts);
+            match &node.parent {
+                Some(parent) => node = parent,
+                None => break,
+            }
+        }
+        let mut parts = Vec::with_capacity(self.depth);
+        for slice in slices.iter().rev() {
+            parts.extend(slice.iter().cloned());
+        }
+        parts
+    }
+}
+
+impl PartialEq for PreparedExclusionLabel {
+    fn eq(&self, other: &Self) -> bool {
+        self.part_count() == other.part_count()
+            && (0..self.part_count()).all(|i| self.part(i) == other.part(i))
+    }
+}
+
+impl Eq for PreparedExclusionLabel {}
+
+impl std::fmt::Debug for PreparedExclusionLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let parts: Vec<String> = (0..self.part_count())
+            .map(|i| self.part(i).iter().collect())
+            .collect();
+        f.debug_struct("PreparedExclusionLabel")
+            .field("parts", &parts)
+            .finish()
     }
 }
 
@@ -342,11 +459,11 @@ trait LabelParts {
 
 impl LabelParts for PreparedExclusionLabel {
     fn part_count(&self) -> usize {
-        self.parts.len()
+        PreparedExclusionLabel::part_count(self)
     }
 
     fn part(&self, index: usize) -> &[char] {
-        &self.parts[index]
+        PreparedExclusionLabel::part(self, index)
     }
 }
 
@@ -359,14 +476,14 @@ struct PrefixedLabel<'a> {
 
 impl LabelParts for PrefixedLabel<'_> {
     fn part_count(&self) -> usize {
-        self.prefix.parts.len() + self.label.parts.len()
+        self.prefix.part_count() + self.label.part_count()
     }
 
     fn part(&self, index: usize) -> &[char] {
-        if index < self.prefix.parts.len() {
-            &self.prefix.parts[index]
+        if index < self.prefix.part_count() {
+            self.prefix.part(index)
         } else {
-            &self.label.parts[index - self.prefix.parts.len()]
+            self.label.part(index - self.prefix.part_count())
         }
     }
 }
@@ -403,7 +520,7 @@ impl ExclusionLabelFolder {
         let parent_label = PreparedExclusionLabel::new(parent);
         let label = parent_label.child(name);
         if self.parents.len() < MAX_CACHED_LABEL_PARENTS
-            && parent_label.parts.len() <= MAX_CACHED_LABEL_PARENT_PARTS
+            && parent_label.part_count() <= MAX_CACHED_LABEL_PARENT_PARTS
         {
             self.parents.insert(parent.into(), parent_label);
         }
@@ -1826,6 +1943,153 @@ mod chief1011_prepared_exclusion_tests {
                     );
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod chief1141_label_sharing_tests {
+    use super::*;
+
+    /// Reference fold: the pre-sharing representation
+    /// (one flat component list per label), spelled out
+    /// independently so child/flatten paths are checked
+    /// against it rather than against themselves.
+    fn reference_parts(label: &str) -> Vec<Vec<char>> {
+        folded_components(label)
+    }
+
+    fn label_parts(label: &PreparedExclusionLabel) -> Vec<Vec<char>> {
+        (0..label.part_count())
+            .map(|i| label.part(i).to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn child_shares_parent_node_instead_of_cloning_components() {
+        // Structural proof of the elimination: a child's
+        // parent pointer is the parent's node itself, and
+        // cloning a label reuses the same node. The old
+        // representation cloned the ancestor Vec (one Arc
+        // bump per ancestor) for every entry.
+        let parent = PreparedExclusionLabel::new("home/docs/private");
+        let child = parent.child("notes.txt");
+        assert!(Arc::ptr_eq(
+            child.node.as_ref().unwrap().parent.as_ref().unwrap(),
+            parent.node.as_ref().unwrap()
+        ));
+        let cloned = child.clone();
+        assert!(Arc::ptr_eq(
+            cloned.node.as_ref().unwrap(),
+            child.node.as_ref().unwrap()
+        ));
+        // A name folding to no components is the same label.
+        for name in ["", ".", "/", "./"] {
+            assert!(Arc::ptr_eq(
+                parent.child(name).node.as_ref().unwrap(),
+                parent.node.as_ref().unwrap()
+            ));
+        }
+        assert_eq!(
+            label_parts(&child),
+            reference_parts("home/docs/private/notes.txt")
+        );
+    }
+
+    #[test]
+    fn deep_child_chain_flattens_and_stays_equivalent() {
+        // Past MAX_LABEL_CHAIN hops the chain flattens;
+        // every intermediate label, flattened or not, must
+        // equal the one-shot fold and match identically,
+        // including unicode folds at depth.
+        let patterns: Vec<String> = vec![
+            "a/**/secret/*.key".into(),
+            "straße/**".into(),
+            "*.pem".into(),
+        ];
+        let prepared = PreparedExclusions::new(&patterns);
+        let mut label = PreparedExclusionLabel::new("a");
+        let mut spelling = "a".to_string();
+        for depth in 0..(MAX_LABEL_CHAIN * 4) {
+            let name = match depth % 5 {
+                0 => "STRASSE",
+                1 => "ΟΔΟΣ",
+                2 => "secret",
+                3 => "server.KEY",
+                _ => "d",
+            };
+            label = label.child(name);
+            spelling.push('/');
+            spelling.push_str(name);
+            assert_eq!(
+                label_parts(&label),
+                reference_parts(&spelling),
+                "depth {depth}"
+            );
+            assert_eq!(label, PreparedExclusionLabel::new(&spelling));
+            assert_eq!(
+                prepared.matches_label(&label),
+                exclusion_for(&patterns, &spelling).is_some(),
+                "depth {depth}"
+            );
+            assert!(label.node.as_ref().unwrap().chain <= MAX_LABEL_CHAIN);
+        }
+        // Prefixed matching over a flattened label too.
+        assert_eq!(
+            prepared.matches_prefixed(&PreparedExclusionLabel::new("x"), &label),
+            exclusion_for(&patterns, &format!("x/{spelling}")).is_some()
+        );
+    }
+
+    #[test]
+    fn many_entries_under_shared_parent_stay_linear_and_exact() {
+        // Large-N: 50k entries under one deep shared
+        // parent. Child derivation is O(own name) with a
+        // shared parent node (asserted structurally on
+        // samples), so the pass is linear in entries;
+        // every label still equals its one-shot fold and
+        // matches exactly as the joined spelling does.
+        let parent_spelling = (0..32)
+            .map(|i| format!("dir{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        let parent = PreparedExclusionLabel::new(&parent_spelling);
+        let patterns: Vec<String> = vec!["*.key".into(), "dir0/**/private".into()];
+        let prepared = PreparedExclusions::new(&patterns);
+        let mut folder = ExclusionLabelFolder::default();
+        for i in 0..50_000usize {
+            let name = if i % 7 == 0 {
+                format!("server{i}.KEY")
+            } else {
+                format!("file{i}.txt")
+            };
+            let label = parent.child(&name);
+            if i % 10_000 == 0 {
+                assert!(Arc::ptr_eq(
+                    label.node.as_ref().unwrap().parent.as_ref().unwrap(),
+                    parent.node.as_ref().unwrap()
+                ));
+            }
+            assert_eq!(label.part_count(), 33);
+            assert_eq!(prepared.matches_label(&label), i % 7 == 0, "entry {i}");
+            // The flat-pass folder over the same entries
+            // agrees with the shared-parent child.
+            let via_folder = folder.label(&format!("{parent_spelling}/{name}"));
+            assert_eq!(via_folder, label, "entry {i}");
+        }
+    }
+
+    #[test]
+    fn empty_and_degenerate_labels_share_the_empty_form() {
+        for spelling in ["", ".", "/", "./.", "\\\\"] {
+            let label = PreparedExclusionLabel::new(spelling);
+            assert_eq!(label, PreparedExclusionLabel::default(), "{spelling:?}");
+            assert_eq!(label.part_count(), 0);
+            assert_eq!(
+                label.child("x"),
+                PreparedExclusionLabel::new("x"),
+                "{spelling:?}"
+            );
         }
     }
 }
