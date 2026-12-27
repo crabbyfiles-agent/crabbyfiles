@@ -674,11 +674,7 @@ pub struct CpuInfo {
 }
 
 fn canonical_u32(s: &str) -> Option<u32> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_u32_option(s)
 }
 
 pub fn parse_cpuinfo(text: &str) -> Vec<CpuInfo> {

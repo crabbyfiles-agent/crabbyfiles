@@ -2405,13 +2405,7 @@ fn window_start(len: usize, selected: usize, visible: usize) -> usize {
 /// `user:+1` / `user:01` cannot alias a visible row through
 /// a stale or forged hit id.
 fn canonical_index(text: &str) -> Option<usize> {
-    if text.is_empty()
-        || !text.bytes().all(|b| b.is_ascii_digit())
-        || (text.len() > 1 && text.starts_with('0'))
-    {
-        return None;
-    }
-    text.parse().ok()
+    foundation::text::canonical_usize_option(text)
 }
 
 /// Hover damage must cover the whole row/button the pointer
