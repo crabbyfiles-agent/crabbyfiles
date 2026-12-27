@@ -143,14 +143,28 @@ impl RatingsHistogram {
         )
     }
     pub fn total(&self) -> u64 {
-        self.one + self.two + self.three + self.four + self.five
+        // Pub buckets may bypass validate()'s bound; saturate
+        // rather than panic/wrap in display math.
+        [self.one, self.two, self.three, self.four, self.five]
+            .into_iter()
+            .fold(0u64, u64::saturating_add)
     }
     pub fn avg100(&self) -> u64 {
-        if self.total() == 0 {
+        // u128 keeps the weighted average exact even for
+        // unvalidated u64::MAX buckets.
+        let total: u128 = [self.one, self.two, self.three, self.four, self.five]
+            .into_iter()
+            .map(u128::from)
+            .sum();
+        if total == 0 {
             0
         } else {
-            (self.one + 2 * self.two + 3 * self.three + 4 * self.four + 5 * self.five) * 100
-                / self.total()
+            let weighted: u128 = u128::from(self.one)
+                + 2 * u128::from(self.two)
+                + 3 * u128::from(self.three)
+                + 4 * u128::from(self.four)
+                + 5 * u128::from(self.five);
+            (weighted * 100 / total) as u64
         }
     }
 }
@@ -469,6 +483,23 @@ mod tests {
         let st = b.entries[0].state.clone();
         b.apply_record(&format!("state:{k}:{st}")).unwrap();
         assert!(b.apply_record(&b.entries[0].spec()).is_err());
+    }
+    #[test]
+    fn unvalidated_pub_buckets_do_not_overflow() {
+        // Pub fields can be set without validate(); display
+        // math must saturate, never panic/wrap.
+        let h = RatingsHistogram {
+            app: "x".into(),
+            one: u64::MAX,
+            two: u64::MAX,
+            three: u64::MAX,
+            four: u64::MAX,
+            five: u64::MAX,
+            state: "current".into(),
+        };
+        assert_eq!(h.total(), u64::MAX);
+        assert_eq!(h.avg100(), 300);
+        assert!(h.line().contains("average 3.00"));
     }
     #[test]
     fn bounds_refuse() {

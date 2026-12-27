@@ -6,6 +6,16 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0011 cycle 2026-12-27: Store display-math overflow hardening
+
+- Store ratings histogram (`total`/`avg100`/`line`) and
+  storage-usage totals (`total`/`clearable`/`summary`) no
+  longer panic (debug) or wrap (release) when pub fields
+  hold unvalidated `u64::MAX` values bypassing
+  `validate()`/`record()` bounds: totals saturate and the
+  weighted average is computed in u128 so it stays exact.
+  Regression tests cover both.
+
 ### Chief 2111 cycle 2026-12-26: Mail address-list folding and control corpus (#912)
 
 - Mail address lists now unfold proper folding

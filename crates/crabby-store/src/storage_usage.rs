@@ -96,14 +96,17 @@ pub struct AppUsage {
 
 impl AppUsage {
     pub fn total(&self) -> u64 {
-        self.sizes.iter().map(|(_, n)| *n).sum()
+        // Pub sizes may bypass record()'s bound; saturate
+        // rather than panic/wrap in display math.
+        self.sizes
+            .iter()
+            .fold(0u64, |acc, (_, n)| acc.saturating_add(*n))
     }
     pub fn clearable(&self) -> u64 {
         self.sizes
             .iter()
             .filter(|(c, _)| c.safe_to_clear())
-            .map(|(_, n)| *n)
-            .sum()
+            .fold(0u64, |acc, (_, n)| acc.saturating_add(*n))
     }
     pub fn label(&self) -> String {
         format!(
@@ -181,8 +184,14 @@ impl StorageUsage {
     }
 
     pub fn summary(&self) -> String {
-        let total: u64 = self.entries.iter().map(|e| e.total()).sum();
-        let clearable: u64 = self.entries.iter().map(|e| e.clearable()).sum();
+        let total: u64 = self
+            .entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.total()));
+        let clearable: u64 = self
+            .entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.clearable()));
         format!(
             "{} app(s), {} total, {} clearable (cache+logs only)",
             self.entries.len(),
@@ -935,6 +944,27 @@ mod tests {
             .clear_cache_plan(Some("com.crabbyfiles.mail"), false)
             .is_err());
         assert_eq!(human_bytes(1536), "1.5 KiB");
+    }
+
+    #[test]
+    fn unvalidated_pub_sizes_do_not_overflow() {
+        // Pub fields can bypass record()'s bounds; totals
+        // must saturate, never panic/wrap.
+        let app = AppUsage {
+            app_id: "com.crabbyfiles.notes".into(),
+            sizes: vec![
+                (UsageCategory::Cache, u64::MAX),
+                (UsageCategory::Logs, u64::MAX),
+                (UsageCategory::AppBinary, u64::MAX),
+            ],
+            measured_unix: 1,
+        };
+        assert_eq!(app.total(), u64::MAX);
+        assert_eq!(app.clearable(), u64::MAX);
+        let book = StorageUsage {
+            entries: vec![app.clone(), app],
+        };
+        assert!(book.summary().contains("2 app(s)"));
     }
 
     #[test]
