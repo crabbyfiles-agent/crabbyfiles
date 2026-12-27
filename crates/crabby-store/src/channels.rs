@@ -376,6 +376,11 @@ pub fn evaluate_offers(
 
 // ---------------------------------------------------------------- rollback
 
+/// Most history records kept for one app: the bound
+/// `record()` enforces and every decoder must refuse past,
+/// however the records are framed on disk.
+pub const MAX_HISTORY_RECORDS: usize = 64;
+
 /// Installed-version history for one app, newest last. This is
 /// what makes "roll back to the version that worked" answerable
 /// without guessing.
@@ -415,9 +420,8 @@ impl VersionHistory {
         // Bounded history: keep the newest 64 records. Rollback
         // targets are recent known-good builds; an unbounded
         // history would grow the state file forever.
-        const MAX_HISTORY: usize = 64;
-        if self.entries.len() > MAX_HISTORY {
-            let excess = self.entries.len() - MAX_HISTORY;
+        if self.entries.len() > MAX_HISTORY_RECORDS {
+            let excess = self.entries.len() - MAX_HISTORY_RECORDS;
             self.entries.drain(..excess);
         }
     }
@@ -458,7 +462,7 @@ impl VersionHistory {
         if !text.is_empty() && !text.ends_with('\n') {
             return Err("history: missing final newline".into());
         }
-        if text.lines().count() > 64 {
+        if text.lines().count() > MAX_HISTORY_RECORDS {
             return Err("history: too many records".into());
         }
         let mut entries = Vec::new();
