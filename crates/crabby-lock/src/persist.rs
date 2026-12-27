@@ -23,6 +23,191 @@ use std::path::{Path, PathBuf};
 /// Prefs files are tiny; anything larger is corrupt or forged.
 pub const MAX_PREFS_BYTES: u64 = 64 * 1024;
 
+// ---------- path discipline (depth-2) ----------
+//
+// A prefs path is caller/env supplied, so every component is
+// checked against the strictest platform's aliasing rules on
+// every platform: a name that would alias a different file
+// on Windows/NTFS (alternate data streams `name:stream`,
+// reserved device stems, trailing dots/spaces Win32 strips)
+// or through a case-insensitive filesystem must refuse here
+// too, not only when running on that platform — the same
+// config may be synced, shared over SMB, or pointed at a
+// mounted NTFS volume. The final component must additionally
+// never name key material or a credential store: saving
+// renames over an owned regular file, so a prefs path aimed
+// at `~/.ssh/id_ed25519` or `.env` would otherwise destroy
+// the private key/secret it names. Sensitive credential
+// directories are refused as any component for the same
+// reason (no prefs file belongs inside `.ssh`).
+
+fn eq_ascii_ci(bytes: &[u8], lower: &str) -> bool {
+    bytes.len() == lower.len()
+        && bytes
+            .iter()
+            .zip(lower.bytes())
+            .all(|(b, l)| b.to_ascii_lowercase() == l)
+}
+
+fn is_reserved_device_stem(component: &[u8]) -> bool {
+    // Win32 reserves the stem before the first dot, in any
+    // case, with any extension: CON, con.txt, Com1.log.
+    let stem = match component.iter().position(|b| *b == b'.') {
+        Some(dot) => &component[..dot],
+        None => component,
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    ["con", "prn", "aux", "nul", "conin$", "conout$"]
+        .iter()
+        .any(|r| eq_ascii_ci(stem, r))
+        || (stem.len() == 4
+            && (eq_ascii_ci(&stem[..3], "com") || eq_ascii_ci(&stem[..3], "lpt"))
+            && stem[3].is_ascii_digit())
+}
+
+fn is_sensitive_dir_component(component: &[u8]) -> bool {
+    [
+        ".ssh",
+        ".gnupg",
+        "gnupg",
+        ".aws",
+        ".azure",
+        ".kube",
+        ".docker",
+        ".password-store",
+        ".pki",
+        "keyrings",
+        "gcloud",
+    ]
+    .iter()
+    .any(|d| eq_ascii_ci(component, d))
+}
+
+fn is_key_material_basename(component: &[u8]) -> bool {
+    // Bounded by the path cap; one lowercased copy of the
+    // final component only.
+    let lower: Vec<u8> = component.iter().map(|b| b.to_ascii_lowercase()).collect();
+    let name = lower.as_slice();
+    const EXACT: &[&str] = &[
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "id_ecdsa_sk",
+        "id_ed25519_sk",
+        "id_xmss",
+        "authorized_keys",
+        "authorized_keys2",
+        "known_hosts",
+        "known_hosts2",
+        ".env",
+        ".envrc",
+        ".netrc",
+        "_netrc",
+        ".pgpass",
+        ".npmrc",
+        ".pypirc",
+        ".git-credentials",
+        "credentials",
+        "credentials.json",
+        "credential",
+        "secrets",
+        "secret",
+        "token",
+        "tokens",
+        "private_key",
+        "privatekey",
+        "master.key",
+        "wallet.dat",
+        "keystore",
+        "truststore",
+        "shadow",
+        "gshadow",
+        "passwd",
+        "sudoers",
+    ];
+    if EXACT.iter().any(|e| name == e.as_bytes()) {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        ".env.",
+        "credentials.",
+        "id_rsa.",
+        "id_dsa.",
+        "id_ecdsa.",
+        "id_ed25519.",
+        "authorized_keys.",
+        "secret.",
+        "secrets.",
+        "token.",
+        "sudoers.",
+    ];
+    if PREFIXES.iter().any(|p| name.starts_with(p.as_bytes())) {
+        return true;
+    }
+    const SUFFIXES: &[&str] = &[
+        ".pem",
+        ".key",
+        ".p12",
+        ".pfx",
+        ".pkcs12",
+        ".keystore",
+        ".jks",
+        ".kdbx",
+        ".asc",
+        ".gpg",
+        ".pgp",
+        ".ppk",
+        ".der",
+        ".crt",
+        ".cer",
+        ".pub",
+        ".keytab",
+        ".env",
+    ];
+    if SUFFIXES.iter().any(|s| name.ends_with(s.as_bytes())) {
+        return true;
+    }
+    const CONTAINS: &[&str] = &[
+        "private-key",
+        "private_key",
+        "secret-key",
+        "secret_key",
+        "api-key",
+        "api_key",
+        "access-token",
+        "access_token",
+        "auth-token",
+        "auth_token",
+    ];
+    CONTAINS
+        .iter()
+        .any(|c| name.windows(c.len()).any(|w| w == c.as_bytes()))
+}
+
+/// One path component under the discipline above.
+/// `is_final` is the prefs file name itself.
+fn component_disciplined(component: &[u8], is_final: bool) -> bool {
+    if component.is_empty()
+        || component.first() == Some(&b' ')
+        || matches!(component.last(), Some(b'.') | Some(b' '))
+        // Control bytes (log injection through a path that
+        // reaches a log line), ADS colon, Win32-illegal
+        // characters, and a backslash that is a separator
+        // on Windows but a name character here.
+        || component
+            .iter()
+            .any(|b| *b < 0x20 || *b == 0x7f || matches!(b, b':' | b'<' | b'>' | b'"' | b'|' | b'?' | b'*' | b'\\'))
+        || is_reserved_device_stem(component)
+        || is_sensitive_dir_component(component)
+    {
+        return false;
+    }
+    !is_final || !is_key_material_basename(component)
+}
+
 /// Where lock prefs live by default:
 /// `$XDG_CONFIG_HOME/crabby/lock-prefs.txt` or
 /// `~/.config/crabby/lock-prefs.txt` on Linux, Application Support
@@ -47,28 +232,56 @@ pub fn default_path_from(
 ) -> Option<PathBuf> {
     let usable = |p: &PathBuf| {
         let text = p.to_string_lossy();
-        if text.is_empty() || text.contains('\0') {
+        if text.is_empty() || text.len() > MAX_PREFS_PATH_BYTES {
             return false;
         }
         // A base with a `..` segment escapes the config root
         // it names (an inherited environment is not proof the
         // session owner chose that target); refuse it and fall
         // through to the next base instead of normalising.
-        let escapes = if os == "windows" {
-            text.split(['/', '\\']).any(|seg| seg == "..")
+        // Every segment must also pass the same path
+        // discipline the prefs path itself is held to
+        // (depth-2): no ADS colon, reserved device stem,
+        // trailing dot/space alias, control character, or
+        // sensitive credential directory (`.ssh` & friends)
+        // in a config base, on any platform.
+        let segments: Vec<&str> = if os == "windows" {
+            text.split(['/', '\\']).collect()
         } else {
-            text.split('/').any(|seg| seg == "..")
+            text.split('/').collect()
         };
-        if escapes {
+        if segments.len() > MAX_PREFS_PATH_COMPONENTS {
             return false;
         }
+        for (idx, seg) in segments.iter().enumerate() {
+            if seg.is_empty() {
+                continue;
+            }
+            // The Windows drive segment (`C:`) is the one
+            // place a colon is not an ADS separator.
+            if os == "windows"
+                && idx == 0
+                && seg.len() == 2
+                && seg.as_bytes()[0].is_ascii_alphabetic()
+                && seg.as_bytes()[1] == b':'
+            {
+                continue;
+            }
+            if !component_disciplined(seg.as_bytes(), false) {
+                return false;
+            }
+        }
         if os == "windows" {
+            // Local drive only (depth-2): a UNC or verbatim
+            // base puts prefs on a network share whose
+            // ancestor trust and rename semantics this module
+            // cannot authenticate; session-only prefs are
+            // the fail-closed answer there.
             let b = text.as_bytes();
-            (b.len() >= 3
+            b.len() >= 3
                 && b[0].is_ascii_alphabetic()
                 && b[1] == b':'
-                && (b[2] == b'\\' || b[2] == b'/'))
-                || text.starts_with("\\\\")
+                && (b[2] == b'\\' || b[2] == b'/')
         } else {
             text.starts_with('/')
         }
@@ -118,6 +331,45 @@ fn split_parent_file(path: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
         || bytes.ends_with(b"/.")
         || (cfg!(windows) && (bytes.last() == Some(&b'\\') || bytes.ends_with(b"\\.")));
     if trailing_dir {
+        return None;
+    }
+    // Path discipline (depth-2, see component_disciplined):
+    // no `..` traversal component anywhere (the default
+    // path already refuses it in a base; a caller-supplied
+    // path gets no weaker rule), no UNC/verbatim/device
+    // prefix whose trust this module cannot authenticate,
+    // and every named component must pass the ADS /
+    // reserved-name / trailing-alias / key-material rules.
+    // A refused path loads as the secure fallback and
+    // refuses to save; it is never normalised into shape.
+    let components: Vec<std::path::Component<'_>> = path.components().collect();
+    let final_idx = components
+        .iter()
+        .rposition(|c| matches!(c, std::path::Component::Normal(_)));
+    for (idx, comp) in components.iter().enumerate() {
+        match comp {
+            std::path::Component::Prefix(prefix) => {
+                // Only a plain disk prefix (C:) is
+                // authenticatable; UNC/verbatim/device
+                // prefixes refuse. (PrefixKind is not
+                // nameable in std, so judge the spelling.)
+                let disk = prefix.as_os_str().to_str().is_some_and(|t| {
+                    t.len() == 2 && t.as_bytes()[0].is_ascii_alphabetic() && t.as_bytes()[1] == b':'
+                });
+                if !disk {
+                    return None;
+                }
+            }
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => return None,
+            std::path::Component::Normal(name) => {
+                if !component_disciplined(name.as_encoded_bytes(), Some(idx) == final_idx) {
+                    return None;
+                }
+            }
+        }
+    }
+    if final_idx.is_none() {
         return None;
     }
     let file = path.file_name()?.to_os_string();
@@ -611,6 +863,12 @@ mod fdio {
             || after.len() != meta.len()
             || after.mtime() != meta.mtime()
             || after.mtime_nsec() != meta.mtime_nsec()
+            // ctime too (depth-2): mtime can be set back by
+            // the owner after an in-place rewrite, ctime
+            // cannot, so a same-length rewrite with a
+            // restored mtime still refuses.
+            || after.ctime() != meta.ctime()
+            || after.ctime_nsec() != meta.ctime_nsec()
             || buf.len() as u64 != meta.len()
         {
             return PrefsRead::Refused;
@@ -839,6 +1097,10 @@ fn read_prefs(path: &Path) -> PrefsRead {
             || after.nlink() != meta.nlink()
             || after.mtime() != meta.mtime()
             || after.mtime_nsec() != meta.mtime_nsec()
+            // ctime cannot be set back after a rewrite
+            // (depth-2, parity with the fd-relative path).
+            || after.ctime() != meta.ctime()
+            || after.ctime_nsec() != meta.ctime_nsec()
         {
             return PrefsRead::Refused;
         }
@@ -1213,8 +1475,11 @@ impl LockPrefs {
         prefs.policy.privacy = NotificationPrivacy::HideAll;
         // Every security field explicit (lock7): corrupting
         // a stricter file must not relax idle/suspend/lid/
-        // grace to defaults either.
-        prefs.policy.idle_minutes = Some(5);
+        // grace to defaults either. Idle is the strictest
+        // writer value (depth-2), not the first-run default:
+        // a refused/corrupt file must not relax a 1-minute
+        // user setting to 5 minutes.
+        prefs.policy.idle_minutes = Some(1);
         prefs.policy.lock_on_suspend = true;
         prefs.policy.lock_on_lid_close = true;
         prefs.policy.grace_secs = 0;
@@ -1728,7 +1993,11 @@ mod hostile_tests {
         let prefs = LockPrefs::deserialize(
             "crabby-lock\t1\nidle\tgarbage\nsuspend\tgarbage\nlid\tyes\ngrace\tgarbage\n",
         );
-        assert_eq!(prefs.policy.idle_minutes, Some(5), "fallback kept");
+        assert_eq!(
+            prefs.policy.idle_minutes,
+            Some(1),
+            "strictest fallback kept"
+        );
         assert!(prefs.policy.lock_on_suspend);
         assert!(prefs.policy.lock_on_lid_close);
         assert_eq!(prefs.policy.grace_secs, 0);
@@ -1973,7 +2242,7 @@ mod hostile_tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
         let loaded = LockPrefs::load_from(&path);
         assert_eq!(loaded.policy.privacy, NotificationPrivacy::HideAll);
-        assert_eq!(loaded.policy.idle_minutes, Some(5));
+        assert_eq!(loaded.policy.idle_minutes, Some(1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -2109,11 +2378,11 @@ mod proof10_tests {
         };
         let p = LockPrefs::deserialize(&full("+480", "+300"));
         assert_eq!(p, LockPrefs::secure_fallback());
-        assert_eq!(p.policy.idle_minutes, Some(5));
+        assert_eq!(p.policy.idle_minutes, Some(1));
         assert_eq!(p.policy.grace_secs, 0);
         let p = LockPrefs::deserialize(&full("0480", "0300"));
         assert_eq!(p, LockPrefs::secure_fallback());
-        assert_eq!(p.policy.idle_minutes, Some(5));
+        assert_eq!(p.policy.idle_minutes, Some(1));
         assert_eq!(p.policy.grace_secs, 0);
         let p = LockPrefs::deserialize(&full("30", "10"));
         assert_eq!(p.policy.idle_minutes, Some(30));
@@ -2661,5 +2930,177 @@ mod lock_depth_tests {
         assert!(!shown.contains("secret-account-name"), "{shown}");
         assert!(!shown.contains(&base.display().to_string()), "{shown}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn depth2_key_material_ads_and_reserved_paths_refused() {
+        let dir = std::env::temp_dir().join(format!("crabby-lock-depth2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let prefs = LockPrefs::default();
+        // Saving must never rename over key material or a
+        // credential store, in any case spelling; a
+        // pre-existing victim file stays byte-identical.
+        for name in [
+            "id_ed25519",
+            "ID_RSA",
+            "id_rsa.pub",
+            ".env",
+            ".env.local",
+            "credentials.json",
+            "key.pem",
+            "private-key.txt",
+            "authorized_keys",
+            ".netrc",
+        ] {
+            let victim = dir.join(name);
+            std::fs::write(&victim, "untouched").unwrap();
+            assert!(prefs.save_to(&victim).is_err(), "{name} saved over");
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+            assert_eq!(
+                LockPrefs::load_from(&victim),
+                LockPrefs::secure_fallback(),
+                "{name} loaded"
+            );
+        }
+        // ADS, reserved-device and trailing-alias names
+        // refuse on every platform, and create nothing.
+        for name in [
+            "prefs.txt:stream",
+            "lock-prefs.txt::$DATA",
+            "CON.txt",
+            "con",
+            "Com1.log",
+            "NUL",
+            "prefs.txt.",
+            "prefs.txt ",
+            " prefs.txt",
+        ] {
+            let path = dir.join(name);
+            assert!(prefs.save_to(&path).is_err(), "{name:?} saved");
+            assert_eq!(
+                LockPrefs::load_from(&path),
+                LockPrefs::secure_fallback(),
+                "{name:?} loaded as missing/default"
+            );
+            assert!(!path.exists(), "{name:?} created");
+        }
+        // Sensitive credential directories and traversal
+        // components refuse as parents too, creating nothing.
+        for path in [
+            dir.join(".ssh").join("prefs.txt"),
+            dir.join(".aws").join("prefs.txt"),
+            dir.join("CON").join("prefs.txt"),
+            dir.join("a:b").join("prefs.txt"),
+            dir.join("sub").join("..").join("prefs.txt"),
+            dir.join("..").join("prefs.txt"),
+        ] {
+            assert!(prefs.save_to(&path).is_err(), "{path:?} saved");
+            assert_eq!(LockPrefs::load_from(&path), LockPrefs::secure_fallback());
+        }
+        assert!(!dir.join(".ssh").exists());
+        assert!(!dir.join("sub").exists());
+        // Ordinary names, including a spaced directory,
+        // still save and load.
+        let plain = dir.join("Application Support").join("lock-prefs.txt");
+        prefs.save_to(&plain).unwrap();
+        assert_eq!(LockPrefs::load_from(&plain), prefs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn depth2_default_path_discipline() {
+        // UNC / verbatim Windows bases: session-only, never
+        // prefs on an unauthenticated network share.
+        assert_eq!(
+            default_path_from(
+                None,
+                None,
+                Some(PathBuf::from(r"\\server\share\AppData")),
+                "windows"
+            ),
+            None
+        );
+        // ADS / reserved segments in a Windows base refuse.
+        assert_eq!(
+            default_path_from(
+                None,
+                None,
+                Some(PathBuf::from(r"C:\Users\u:evil\AppData")),
+                "windows"
+            ),
+            None
+        );
+        assert_eq!(
+            default_path_from(
+                None,
+                None,
+                Some(PathBuf::from(r"C:\Users\CON\AppData")),
+                "windows"
+            ),
+            None
+        );
+        // A credential directory as the config base falls
+        // through to the next base instead of landing in it.
+        assert_eq!(
+            default_path_from(
+                Some(PathBuf::from("/home/u/.ssh")),
+                Some(PathBuf::from("/home/u")),
+                None,
+                "linux"
+            ),
+            Some(PathBuf::from("/home/u/.config/crabby/lock-prefs.txt"))
+        );
+        assert_eq!(
+            default_path_from(None, Some(PathBuf::from("/home/u/.ssh")), None, "macos"),
+            None
+        );
+        // An ADS colon in a Unix base falls through too, so
+        // the returned path is one save/load would accept.
+        assert_eq!(
+            default_path_from(
+                Some(PathBuf::from("/home/u/a:b")),
+                Some(PathBuf::from("/home/u")),
+                None,
+                "linux"
+            ),
+            Some(PathBuf::from("/home/u/.config/crabby/lock-prefs.txt"))
+        );
+    }
+
+    #[test]
+    fn depth2_case_variant_and_duplicate_keys_poison_whole_file() {
+        let good = LockPrefs::default().serialize();
+        // Case-variant, duplicated, reordered and
+        // whitespace-padded keys are not writer grammar:
+        // the secure fallback loads whole, and the weakened
+        // values in the file never apply piecemeal.
+        for bad in [
+            good.replacen("idle\t5", "IDLE\tnever", 1),
+            good.replacen("idle\t5", "idle\tnever\nidle\t5", 1),
+            good.replacen("privacy\thide-body", "Privacy\tshow-all", 1),
+            good.replacen("suspend\t1", "suspend\t0\nsuspend\t1", 1),
+            good.replacen("grace\t0", "grace\t0 ", 1),
+            good.replacen("media\t1", "media\tTRUE", 1),
+        ] {
+            assert_eq!(
+                LockPrefs::deserialize(&bad),
+                LockPrefs::secure_fallback(),
+                "{bad:?}"
+            );
+        }
+        // The fallback is the strictest writer policy, idle
+        // included: corrupting a 1-minute file cannot relax
+        // it to the 5-minute first-run default.
+        assert_eq!(LockPrefs::secure_fallback().policy.idle_minutes, Some(1));
+        assert_ne!(LockPrefs::secure_fallback(), LockPrefs::default());
     }
 }
