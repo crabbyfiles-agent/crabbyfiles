@@ -296,7 +296,7 @@ impl IndexedFilesProvider {
         // Bounded like every other query path: an agent or a
         // pasted megabyte must not turn into unbounded index
         // work. Limit clamps to 1..=1000.
-        if query.chars().count() > crate::model::MAX_SEARCH_QUERY_CHARS {
+        if crate::char_count_exceeds(query, crate::model::MAX_SEARCH_QUERY_CHARS) {
             // Truncating could drop a trailing restrictive
             // operator and widen results; refuse whole.
             return (Vec::new(), 0);
@@ -508,7 +508,7 @@ impl Provider for IndexedFilesProvider {
     }
     fn items(&self, query: &str) -> Vec<SearchItem> {
         let now = crate::now_unix();
-        if query.chars().count() > crate::model::MAX_SEARCH_QUERY_CHARS {
+        if crate::char_count_exceeds(query, crate::model::MAX_SEARCH_QUERY_CHARS) {
             return Vec::new();
         }
         let query = query.trim();
@@ -744,10 +744,10 @@ impl SavedSearchStore {
         if query.is_empty() {
             return Err(SavedSearchError::EmptyQuery);
         }
-        if name.chars().count() > 80 {
+        if crate::char_count_exceeds(&name, 80) {
             return Err(SavedSearchError::NameTooLong);
         }
-        if query.chars().count() > 500 {
+        if crate::char_count_exceeds(&query, 500) {
             return Err(SavedSearchError::QueryTooLong);
         }
         // Control characters would corrupt the line format
@@ -886,8 +886,8 @@ impl SavedSearchStore {
                 || query.trim().is_empty()
                 || name.trim() != name
                 || query.trim() != query
-                || name.chars().count() > 80
-                || query.chars().count() > 500
+                || crate::char_count_exceeds(&name, 80)
+                || crate::char_count_exceeds(&query, 500)
                 || name.chars().any(|c| {
                     (c.is_control() && c != '\t')
                         || crate::model::is_format_char(c)

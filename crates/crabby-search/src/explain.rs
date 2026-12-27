@@ -78,15 +78,18 @@ pub fn explain_query(raw: &str) -> QueryExplanation {
     let mut phrases = Vec::new();
     let mut exclusions = Vec::new();
     let mut operators = Vec::new();
-    for token in &tokens {
+    // Consume the tokens (chief1441): cloning each text
+    // out of a Vec that is dropped right after doubled
+    // every term/phrase/exclusion allocation per keystroke.
+    for token in tokens {
         if token.negated {
-            exclusions.push(token.text.clone());
-        } else if let Some(op) = is_operator(token) {
+            exclusions.push(token.text);
+        } else if let Some(op) = is_operator(&token) {
             operators.push(op);
         } else if token.phrase {
-            phrases.push(token.text.clone());
+            phrases.push(token.text);
         } else {
-            terms.push(token.text.clone());
+            terms.push(token.text);
         }
     }
     let is_browse = terms.is_empty() && phrases.is_empty() && operators.is_empty();
@@ -116,39 +119,62 @@ impl QueryExplanation {
     pub fn summary(&self) -> String {
         // Echoed query text is rendered/announced: strip
         // control and format/bidi spoofing characters.
-        let clean = |s: &str| -> String {
-            s.chars()
-                .filter(|c| !c.is_control() && !crate::model::is_format_char(*c))
-                .collect()
-        };
-        let clean_list = |v: &[String]| -> Vec<String> { v.iter().map(|s| clean(s)).collect() };
-        let mut parts: Vec<String> = Vec::new();
-        parts.push(match self.scope {
-            Some(cat) => cat.label().to_string(),
-            None => "All categories".to_string(),
+        // Streamed into one buffer (chief1441): the old
+        // form allocated a cleaned String per term, a Vec
+        // per list, a joined String per part, then joined
+        // the parts again. Output is byte-identical.
+        fn push_clean(out: &mut String, s: &str) {
+            out.extend(
+                s.chars()
+                    .filter(|c| !c.is_control() && !crate::model::is_format_char(*c)),
+            );
+        }
+        fn push_part(out: &mut String, first: &mut bool) {
+            if *first {
+                *first = false;
+            } else {
+                out.push_str(" \u{b7} ");
+            }
+        }
+        fn push_list(out: &mut String, first: &mut bool, label: &str, list: &[String]) {
+            if list.is_empty() {
+                return;
+            }
+            push_part(out, first);
+            out.push_str(label);
+            for (i, item) in list.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                push_clean(out, item);
+            }
+        }
+        let mut out = String::new();
+        let mut first = true;
+        push_part(&mut out, &mut first);
+        out.push_str(match self.scope {
+            Some(cat) => cat.label(),
+            None => "All categories",
         });
         if self.is_browse {
-            parts.push("browse (recents first)".to_string());
+            push_part(&mut out, &mut first);
+            out.push_str("browse (recents first)");
         }
-        if !self.terms.is_empty() {
-            parts.push(format!("terms: {}", clean_list(&self.terms).join(", ")));
-        }
-        if !self.phrases.is_empty() {
-            parts.push(format!("phrases: {}", clean_list(&self.phrases).join(", ")));
-        }
-        if !self.exclusions.is_empty() {
-            parts.push(format!(
-                "excluding: {}",
-                clean_list(&self.exclusions).join(", ")
-            ));
-        }
+        push_list(&mut out, &mut first, "terms: ", &self.terms);
+        push_list(&mut out, &mut first, "phrases: ", &self.phrases);
+        push_list(&mut out, &mut first, "excluding: ", &self.exclusions);
         for (key, value) in &self.operators {
-            parts.push(format!("{}={}", clean(key), clean(value)));
+            push_part(&mut out, &mut first);
+            push_clean(&mut out, key);
+            out.push('=');
+            push_clean(&mut out, value);
         }
         if let Some(answer) = &self.conversion {
-            parts.push(format!("conversion: {answer}"));
+            push_part(&mut out, &mut first);
+            out.push_str("conversion: ");
+            out.push_str(answer);
         }
-        parts.join(" · ")
+        out
     }
 }
 
@@ -170,31 +196,49 @@ impl ResultGroup {
     }
 }
 
+/// Position in [`Category::ALL`], spelled out so the
+/// single-pass grouping/faceting below needs no linear
+/// position scan per item or per sort comparison
+/// (chief1441). Pinned against `Category::ALL` by test.
+fn category_rank(c: Category) -> usize {
+    match c {
+        Category::App => 0,
+        Category::File => 1,
+        Category::Setting => 2,
+        Category::Action => 3,
+        Category::Calculator => 4,
+        Category::Clipboard => 5,
+        Category::SavedSearch => 6,
+    }
+}
+
 /// Group ranked results by category. Sections are ordered by
 /// their best item's score (so the section containing the
 /// overall top hit leads), ties broken by category order in
 /// [`Category::ALL`]. Empty sections are omitted.
 pub fn group_results(results: Vec<ScoredItem>) -> Vec<ResultGroup> {
-    let mut groups: Vec<ResultGroup> = Vec::new();
+    // Fixed slots by category instead of a linear group
+    // search per item. Slot order before the sort cannot
+    // matter: (top score, category rank) is a total order
+    // over distinct categories, exactly as before.
+    let mut slots: [Option<ResultGroup>; Category::ALL.len()] = Default::default();
     for item in results {
-        match groups.iter_mut().find(|g| g.category == item.item.category) {
+        let slot = &mut slots[category_rank(item.item.category)];
+        match slot {
             Some(group) => group.items.push(item),
-            None => groups.push(ResultGroup {
-                category: item.item.category,
-                items: vec![item],
-            }),
+            None => {
+                *slot = Some(ResultGroup {
+                    category: item.item.category,
+                    items: vec![item],
+                })
+            }
         }
     }
+    let mut groups: Vec<ResultGroup> = slots.into_iter().flatten().collect();
     groups.sort_by(|a, b| {
-        b.top_score().cmp(&a.top_score()).then_with(|| {
-            let rank = |c: Category| {
-                Category::ALL
-                    .iter()
-                    .position(|x| *x == c)
-                    .unwrap_or(usize::MAX)
-            };
-            rank(a.category).cmp(&rank(b.category))
-        })
+        b.top_score()
+            .cmp(&a.top_score())
+            .then_with(|| category_rank(a.category).cmp(&category_rank(b.category)))
     });
     groups
 }
@@ -203,15 +247,14 @@ pub fn group_results(results: Vec<ScoredItem>) -> Vec<ResultGroup> {
 /// result count, in [`Category::ALL`] order, zeros included
 /// so chips can render disabled instead of disappearing.
 pub fn facet_counts(results: &[ScoredItem]) -> Vec<(Category, usize)> {
-    Category::ALL
-        .iter()
-        .map(|cat| {
-            (
-                *cat,
-                results.iter().filter(|r| r.item.category == *cat).count(),
-            )
-        })
-        .collect()
+    // One pass (chief1441): rescanning the whole result
+    // list once per category made facet chips quadratic
+    // in categories x results on every keystroke.
+    let mut counts = [0usize; Category::ALL.len()];
+    for r in results {
+        counts[category_rank(r.item.category)] += 1;
+    }
+    Category::ALL.iter().copied().zip(counts).collect()
 }
 
 /// One page of results with the honest total, for agent/API
@@ -353,7 +396,7 @@ pub fn suggest_corrections(raw_query: &str, candidate_titles: &[&str]) -> Vec<Su
             .map(|(i, _)| i)
             .unwrap_or(title.len());
         for word in title[..scan_end].split(|c: char| !c.is_alphanumeric()) {
-            let n = word.chars().count();
+            let n = word.chars().take(MAX_SUGGESTION_WORD_CHARS + 1).count();
             if !(3..=MAX_SUGGESTION_WORD_CHARS).contains(&n) {
                 continue;
             }
@@ -400,7 +443,7 @@ pub fn suggest_corrections(raw_query: &str, candidate_titles: &[&str]) -> Vec<Su
         // vocab per term was quadratic in vocab x terms.
         let in_vocab = seen.contains(&term_ascii);
         seen_terms.insert(term_ascii);
-        let term_len = term.chars().count();
+        let term_len = term.chars().take(MAX_SUGGESTION_WORD_CHARS + 1).count();
         if term_len < 4 || term_len > MAX_SUGGESTION_WORD_CHARS {
             continue;
         }
@@ -418,28 +461,33 @@ pub fn suggest_corrections(raw_query: &str, candidate_titles: &[&str]) -> Vec<Su
         // take three, was the keystroke-path cost. The vocab
         // index tiebreak reproduces the old stable sort's
         // order among equal (distance, folded) pairs exactly.
-        let mut best: Vec<(usize, &String, usize, &String)> = vocab
-            .iter()
-            .enumerate()
-            .filter_map(|(i, w)| {
-                edit_distance_at_most(&term_folded, &w.folded, max_dist)
-                    .filter(|d| *d > 0)
-                    .map(|d| (d, &w.lower, i, &w.word))
-            })
-            .collect();
-        if best.len() > 3 {
-            best.select_nth_unstable_by(3, |a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| a.1.cmp(&b.1))
-                    .then(a.2.cmp(&b.2))
+        // Bounded top-three insertion (chief1441):
+        // collecting every matching vocabulary word (up to
+        // MAX_VOCAB_WORDS) per term just to keep three
+        // allocated a Vec proportional to the vocabulary
+        // on the zero-result keystroke path. The kept
+        // three, their order, and the (distance, folded,
+        // vocab index) tiebreak are exactly the old
+        // collect-select-sort result.
+        let mut best: Vec<(usize, &String, usize, &String)> = Vec::with_capacity(3);
+        for (i, w) in vocab.iter().enumerate() {
+            let Some(d) =
+                edit_distance_at_most(&term_folded, &w.folded, max_dist).filter(|d| *d > 0)
+            else {
+                continue;
+            };
+            let cand = (d, &w.lower, i, &w.word);
+            let pos = best.partition_point(|b| {
+                b.0.cmp(&cand.0)
+                    .then_with(|| b.1.cmp(cand.1))
+                    .then(b.2.cmp(&cand.2))
+                    == std::cmp::Ordering::Less
             });
-            best.truncate(3);
+            if pos < 3 {
+                best.insert(pos, cand);
+                best.truncate(3);
+            }
         }
-        best.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then(a.2.cmp(&b.2))
-        });
         for (distance, _, _, correction) in best {
             // Rebuild from the original tokens in order, with
             // this one term replaced: scope, operators
@@ -872,5 +920,141 @@ mod chief1241_lane2_tests {
             "{queries:?}"
         );
         assert_eq!(queries.len(), 2, "{queries:?}");
+    }
+}
+
+#[cfg(test)]
+mod chief1441_tests {
+    use super::*;
+    use crate::model::{ItemAction, Preview, SearchItem, SourceStatus};
+
+    fn scored(category: Category, score: i32) -> ScoredItem {
+        ScoredItem {
+            item: SearchItem {
+                id: format!("{}:{score}", category.label()),
+                title: "t".into(),
+                subtitle: String::new(),
+                category,
+                keywords: Vec::new(),
+                provider: "test".into(),
+                status: SourceStatus::Live,
+                action: ItemAction::Info,
+                preview: Preview {
+                    heading: "t".into(),
+                    body: Vec::new(),
+                    meta: Vec::new(),
+                },
+                sensitive: false,
+                rank_hint: None,
+            },
+            score,
+            matched: Vec::new(),
+            uses: 0,
+            last_used_unix: 0,
+        }
+    }
+
+    #[test]
+    fn chief1441_category_rank_and_single_pass_facets() {
+        for (i, cat) in Category::ALL.iter().enumerate() {
+            assert_eq!(category_rank(*cat), i);
+        }
+        let results: Vec<ScoredItem> = [
+            (Category::File, 10),
+            (Category::App, 30),
+            (Category::File, 5),
+            (Category::SavedSearch, 30),
+            (Category::App, 1),
+        ]
+        .iter()
+        .map(|(c, s)| scored(*c, *s))
+        .collect();
+        let facets = facet_counts(&results);
+        for (cat, count) in &facets {
+            assert_eq!(
+                *count,
+                results.iter().filter(|r| r.item.category == *cat).count(),
+                "{cat:?}"
+            );
+        }
+        let groups = group_results(results);
+        let order: Vec<Category> = groups.iter().map(|g| g.category).collect();
+        // Top scores: App 30, Saved 30 (rank breaks tie), File 10.
+        assert_eq!(
+            order,
+            [Category::App, Category::SavedSearch, Category::File]
+        );
+        assert_eq!(groups[2].items.len(), 2);
+        assert_eq!(groups[2].items[0].score, 10);
+    }
+
+    #[test]
+    fn chief1441_summary_streamed_byte_identical() {
+        let e = explain_query("file:report \"q3 plan\" -draft ext:pdf");
+        assert_eq!(
+            e.summary(),
+            "Files \u{b7} terms: report \u{b7} phrases: q3 plan \
+             \u{b7} excluding: draft \u{b7} ext=pdf"
+        );
+        let spoof = QueryExplanation {
+            scope: None,
+            text: String::new(),
+            terms: vec!["a\u{202e}b".into(), "c\u{7}d".into()],
+            phrases: Vec::new(),
+            exclusions: Vec::new(),
+            operators: vec![("ext".into(), "p\u{2066}df".into())],
+            is_browse: false,
+            conversion: None,
+        };
+        assert_eq!(
+            spoof.summary(),
+            "All categories \u{b7} terms: ab, cd \u{b7} ext=pdf"
+        );
+    }
+
+    #[test]
+    fn chief1441_suggestion_top_three_matches_collect_sort() {
+        // Many near words, including case variants that tie
+        // on (distance, folded): the bounded insertion must
+        // keep exactly the old collect-select-sort three.
+        let titles = [
+            "Report", "report", "REPORT", "repot", "repeat", "reports", "resort", "retort",
+            "deport", "export", "rapport", "repert",
+        ];
+        let got: Vec<String> = suggest_corrections("reprot", &titles)
+            .iter()
+            .map(|s| s.correction.clone())
+            .collect();
+        // Reference over the same vocabulary construction:
+        // distinct ASCII-folded words in title order.
+        let mut seen = std::collections::HashSet::new();
+        let mut vocab: Vec<&str> = Vec::new();
+        for title in titles {
+            if seen.insert(title.to_ascii_lowercase()) {
+                vocab.push(title);
+            }
+        }
+        let term_folded = fold_chars("reprot");
+        let mut best: Vec<(usize, String, usize, &str)> = vocab
+            .iter()
+            .enumerate()
+            .filter_map(|(i, w)| {
+                edit_distance_at_most(&term_folded, &fold_chars(w), 2)
+                    .filter(|d| *d > 0)
+                    .map(|d| (d, w.to_lowercase(), i, *w))
+            })
+            .collect();
+        best.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then(a.2.cmp(&b.2))
+        });
+        let want: Vec<String> = best
+            .iter()
+            .take(3)
+            .map(|(_, _, _, w)| w.to_string())
+            .collect();
+        assert_eq!(got, want);
+        assert_eq!(got.len(), 3);
     }
 }

@@ -752,7 +752,7 @@ impl PreparedExclusions {
 /// this crate produces, are skipped, and then only after
 /// collapsing spellings that are semantically shorter.
 fn prepare_exclusion_parts(pattern: &str) -> Vec<FoldedComponent> {
-    if pattern.chars().count() <= 8192 {
+    if !crate::char_count_exceeds(pattern, 8192) {
         return prepare_pattern_parts(pattern);
     }
     // A long pattern can still match: repeated `**/`
@@ -788,7 +788,7 @@ fn prepare_exclusion_parts(pattern: &str) -> Vec<FoldedComponent> {
         parts.push(collapsed);
     }
     let collapsed = parts.join("/");
-    if collapsed.chars().count() <= 8192 {
+    if !crate::char_count_exceeds(&collapsed, 8192) {
         prepare_pattern_parts(&collapsed)
     } else {
         Vec::new()

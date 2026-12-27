@@ -6,6 +6,68 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1441 cycle 2026-12-27 lane 2: Search residuals -- bounded length guards, fold-free validators, indexed unit lookup
+
+- Length guards no longer scan hostile input whole
+  before rejecting it: a shared `char_count_exceeds`
+  (scans at most cap+1 chars, byte-length shortcut) and
+  borrowed `bounded_char_prefix` in
+  `crates/crabby-search/src/lib.rs` now back the query,
+  id, expression, conversion, manifest, saved-search,
+  hotkey, exclusion-pattern and smart-folder caps that
+  previously ran `chars().count()` over unbounded text.
+  Query diagnosis borrows its bounded prefix instead of
+  collecting a 16k-char copy per keystroke.
+- `query_recovery`: operator value validators
+  (size/date/kind/ext) compare ASCII case-insensitively
+  in place instead of lowercasing the whole value per
+  call; near-miss edit distance rejects over-long
+  operator names before collecting them (a 16k-char name
+  was collected per known operator); contradiction
+  checks are one term pass instead of four; relaxation
+  planning judges brokenness once per term and splits
+  phrases once. Diagnostic kinds, order, messages and
+  fixes are unchanged.
+- `explain`: facet counts and result grouping are
+  single-pass over fixed category slots (was a rescan
+  per category / linear group search per item), the
+  summary streams into one buffer, token texts move
+  instead of cloning, and typo suggestions keep a
+  bounded top-three by insertion instead of collecting
+  every matching vocabulary word per term. Scores,
+  order and tiebreaks are bit-identical.
+- `calc`: word lookaheads (implicit multiplication,
+  percent, function dispatch) compare parser word
+  slices in place instead of collecting/lowercasing a
+  String per check; number grouping validates on the
+  char slice; `looks_like_math` evaluates first and
+  skips the fifteen function substring scans when an
+  operator already qualifies.
+- `unit_convert`: unit/alias lookup binary-searches
+  compile-time sorted indexes (stable, first-match
+  preserved) instead of linearly scanning both tables
+  per connector candidate; normalization is one pass /
+  one allocation; connector candidates stream in the
+  exact old (position, longer-first) order without
+  lowercasing, collecting or sorting; the number scan
+  in `parse_single` is a single space-run pass instead
+  of a collected index rescanned both ways per space.
+- `overlay_chips`: label cleaning stops once the
+  cleaned stream provably exceeds the bound, labels
+  with prefixes/suffixes clean from parts without
+  formatting the unbounded label first, and only
+  explanation chips that survive bounding are cleaned
+  (overflow count still reflects the full total).
+- `smart_folder`: entry validation checks bounded
+  lengths before basename/control scans, extension
+  classification compares in place, prepared
+  extension/kind membership is binary search / bitmask,
+  kind counts use fixed counters, and match labels
+  build only when a match is retained.
+- `agent`: provider-note clause checks are fold-free
+  and path-component counting splits each word once.
+  New `chief1441*` tests pin every changed path against
+  reference implementations of the old algorithms.
 ### Chief 1441 cycle 2026-12-27: Mail threading/MIME residuals -- deep-chain depth cap linear, encoded-word and QP scans bounded, base64 streaming
 
 - `threading::plan_threads` depth cap is one index-order

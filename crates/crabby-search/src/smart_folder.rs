@@ -46,8 +46,6 @@
 //! No telemetry; entry names/paths are caller-supplied and
 //! echoed only for matches, truncated.
 
-use std::collections::BTreeMap;
-
 pub const MAX_ENTRIES: usize = 16_384;
 pub const MAX_CRITERIA: usize = 32;
 pub const MAX_NAME_CHARS: usize = 80;
@@ -119,25 +117,38 @@ impl FileKind {
     /// Classify by extension (lowercase, no dot). Unknown or
     /// missing extensions are `Other`, never guessed further.
     pub fn from_extension(ext: &str) -> FileKind {
-        match ext
-            .trim()
-            .trim_start_matches('.')
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "pdf" => FileKind::Pdf,
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "tiff" => {
-                FileKind::Image
-            }
-            "mp4" | "mkv" | "mov" | "avi" | "webm" => FileKind::Video,
-            "mp3" | "wav" | "flac" | "ogg" | "m4a" => FileKind::Audio,
-            "zip" | "tar" | "gz" | "xz" | "7z" | "rar" => FileKind::Archive,
-            "rs" | "py" | "js" | "ts" | "c" | "h" | "cpp" | "java" | "go" | "sh" | "html"
-            | "css" | "json" | "toml" => FileKind::Code,
-            "xls" | "xlsx" | "csv" | "ods" => FileKind::Spreadsheet,
-            "ppt" | "pptx" | "odp" => FileKind::Presentation,
-            "doc" | "docx" | "txt" | "md" | "rtf" | "odt" => FileKind::Document,
-            _ => FileKind::Other,
+        // Compared in place (chief1441): lowercasing the
+        // whole extension allocated per entry classified,
+        // and an over-long hostile extension was copied
+        // whole just to fall through to Other. ASCII
+        // folding is all the old match applied.
+        let ext = ext.trim().trim_start_matches('.');
+        let is = |names: &[&str]| names.iter().any(|n| ext.eq_ignore_ascii_case(n));
+        if is(&["pdf"]) {
+            FileKind::Pdf
+        } else if is(&[
+            "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico", "tiff",
+        ]) {
+            FileKind::Image
+        } else if is(&["mp4", "mkv", "mov", "avi", "webm"]) {
+            FileKind::Video
+        } else if is(&["mp3", "wav", "flac", "ogg", "m4a"]) {
+            FileKind::Audio
+        } else if is(&["zip", "tar", "gz", "xz", "7z", "rar"]) {
+            FileKind::Archive
+        } else if is(&[
+            "rs", "py", "js", "ts", "c", "h", "cpp", "java", "go", "sh", "html", "css", "json",
+            "toml",
+        ]) {
+            FileKind::Code
+        } else if is(&["xls", "xlsx", "csv", "ods"]) {
+            FileKind::Spreadsheet
+        } else if is(&["ppt", "pptx", "odp"]) {
+            FileKind::Presentation
+        } else if is(&["doc", "docx", "txt", "md", "rtf", "odt"]) {
+            FileKind::Document
+        } else {
+            FileKind::Other
         }
     }
 }
@@ -413,11 +424,14 @@ impl SmartFolderResult {
 // ------------------------------------------------------------------ validation
 
 fn bad_text(v: &str, max: usize) -> bool {
-    // Length first, bounded: a hostile megabyte value is
-    // rejected without scanning it whole for control chars.
-    v.trim().is_empty()
+    // Length first, bounded (chief1441): the trim checks
+    // used to run before the length cap, so a hostile
+    // megabyte of whitespace was scanned whole -- twice --
+    // before the bounded count ever rejected it. The
+    // boolean is unchanged; only the order moved.
+    crate::char_count_exceeds(v, max)
+        || v.trim().is_empty()
         || v.trim() != v
-        || v.chars().take(max + 1).count() > max
         || v.chars()
             .any(|c| c.is_control() || crate::model::is_format_char(c))
 }
@@ -501,13 +515,8 @@ pub fn validate_smart_folder(folder: &SmartFolder) -> Vec<String> {
             "name is empty, too long (max {MAX_NAME_CHARS}), or contains control characters"
         ));
     }
-    if folder.description.trim() != folder.description
-        || folder
-            .description
-            .chars()
-            .take(MAX_DESCRIPTION_CHARS + 1)
-            .count()
-            > MAX_DESCRIPTION_CHARS
+    if crate::char_count_exceeds(&folder.description, MAX_DESCRIPTION_CHARS)
+        || folder.description.trim() != folder.description
         || folder
             .description
             .chars()
@@ -632,6 +641,25 @@ pub fn validate_smart_folder(folder: &SmartFolder) -> Vec<String> {
 // ------------------------------------------------------------------ evaluation
 
 fn entry_is_valid(e: &FileEntry) -> bool {
+    // Bounded length checks first (chief1441): this runs
+    // per entry over up to MAX_ENTRIES caller-supplied
+    // rows, and the old order compared the basename and
+    // scanned for control chars over fields whose length
+    // alone already disqualified them -- a hostile entry
+    // with megabyte fields cost several full scans each.
+    // Every conjunct is pure, so the verdict is identical.
+    if crate::char_count_exceeds(&e.path, MAX_PATH_CHARS)
+        || crate::char_count_exceeds(&e.name, MAX_PATH_CHARS)
+        || e.tags.len() > MAX_TAGS_PER_ENTRY
+        || e.tags
+            .iter()
+            .any(|t| crate::char_count_exceeds(t, MAX_VALUE_CHARS))
+        || e.content_excerpt
+            .as_ref()
+            .is_some_and(|x| crate::char_count_exceeds(x, MAX_EXCERPT_CHARS))
+    {
+        return false;
+    }
     // Name must be the path's basename: a mismatched pair is
     // forged evidence (matches/output under a false name).
     let basename = e
@@ -642,30 +670,24 @@ fn entry_is_valid(e: &FileEntry) -> bool {
         .unwrap_or("");
     basename == e.name
         && !e.path.trim().is_empty()
-        && e.path.chars().count() <= MAX_PATH_CHARS
         && !e
             .path
             .chars()
             .any(|c| c.is_control() || crate::model::is_format_char(c))
         && !e.name.trim().is_empty()
-        && e.name.chars().count() <= MAX_PATH_CHARS
         && !e
             .name
             .chars()
             .any(|c| c.is_control() || crate::model::is_format_char(c))
-        && e.tags.len() <= MAX_TAGS_PER_ENTRY
         && e.tags.iter().all(|t| {
-            t.chars().count() <= MAX_VALUE_CHARS
-                && !t
-                    .chars()
-                    .any(|c| c.is_control() || crate::model::is_format_char(c))
+            !t.chars()
+                .any(|c| c.is_control() || crate::model::is_format_char(c))
         })
         && e.content_excerpt.as_ref().is_none_or(|x| {
-            x.chars().count() <= MAX_EXCERPT_CHARS
-                && !x.chars().any(|c| {
-                    (c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
-                        || crate::model::is_format_char(c)
-                })
+            !x.chars().any(|c| {
+                (c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
+                    || crate::model::is_format_char(c)
+            })
         })
 }
 
@@ -778,7 +800,8 @@ enum Prepared {
     NameContains(String),
     NameStartsWith(String),
     ExtensionIn(Vec<String>),
-    KindIn(Vec<FileKind>),
+    /// Bitmask over `FileKind::ALL` positions.
+    KindIn(u16),
     SizeAtLeast(u64),
     SizeAtMost(u64),
     ModifiedWithinDays(u32),
@@ -796,12 +819,24 @@ fn prepare(c: &Criterion) -> Prepared {
     match c {
         Criterion::NameContains(v) => Prepared::NameContains(lower(v)),
         Criterion::NameStartsWith(v) => Prepared::NameStartsWith(lower(v)),
-        Criterion::ExtensionIn(exts) => Prepared::ExtensionIn(
-            exts.iter()
+        Criterion::ExtensionIn(exts) => {
+            // Sorted for binary search per entry
+            // (chief1441): membership was a linear scan of
+            // up to MAX_EXTENSIONS strings for every entry
+            // x criterion. Order is unobservable -- only
+            // membership is ever asked.
+            let mut exts: Vec<String> = exts
+                .iter()
                 .map(|x| x.trim().trim_start_matches('.').to_ascii_lowercase())
-                .collect(),
+                .collect();
+            exts.sort_unstable();
+            Prepared::ExtensionIn(exts)
+        }
+        Criterion::KindIn(kinds) => Prepared::KindIn(
+            kinds
+                .iter()
+                .fold(0u16, |mask, k| mask | (1u16 << (*k as u16))),
         ),
-        Criterion::KindIn(kinds) => Prepared::KindIn(kinds.clone()),
         Criterion::SizeAtLeast(n) => Prepared::SizeAtLeast(*n),
         Criterion::SizeAtMost(n) => Prepared::SizeAtMost(*n),
         Criterion::ModifiedWithinDays(d) => Prepared::ModifiedWithinDays(*d),
@@ -875,9 +910,9 @@ fn prepared_matches(c: &Prepared, folded: &mut FoldedEntry<'_>, now: i64) -> boo
         Prepared::NameStartsWith(v) => folded.name().starts_with(v.as_str()),
         Prepared::ExtensionIn(exts) => {
             let ext = folded.extension();
-            !ext.is_empty() && exts.iter().any(|x| x == ext)
+            !ext.is_empty() && exts.binary_search_by(|x| x.as_str().cmp(ext)).is_ok()
         }
-        Prepared::KindIn(kinds) => kinds.contains(&e.kind),
+        Prepared::KindIn(mask) => mask & (1u16 << (e.kind as u16)) != 0,
         Prepared::SizeAtLeast(n) => e.size_bytes >= *n,
         Prepared::SizeAtMost(n) => e.size_bytes <= *n,
         Prepared::ModifiedWithinDays(d) => within_days(e.modified_unix, *d, now),
@@ -921,7 +956,6 @@ pub fn evaluate_smart_folder(
         return result;
     }
     let prepared: Vec<Prepared> = folder.criteria.iter().map(prepare).collect();
-    let labels_all: Vec<String> = folder.criteria.iter().map(|c| c.label()).collect();
     // Record which criteria matched as a bitmask, not
     // cloned label strings: cloning every label for every
     // match before the limit retained hundreds of MiB on a
@@ -949,14 +983,20 @@ pub fn evaluate_smart_folder(
         }
     }
     result.matched_total = matched.len();
-    let mut by_kind: BTreeMap<&'static str, usize> = BTreeMap::new();
+    // Fixed per-kind counters (chief1441) instead of a
+    // BTreeMap entry (tree walk + key compare) per match;
+    // FileKind discriminants follow FileKind::ALL order,
+    // pinned by test. Same counts, same final sort.
+    let mut by_kind = [0usize; FileKind::ALL.len()];
     for (e, _) in &matched {
-        *by_kind.entry(e.kind.id()).or_insert(0) += 1;
+        by_kind[e.kind as usize] += 1;
         result.total_size_bytes = result.total_size_bytes.saturating_add(e.size_bytes);
     }
-    let mut counts: Vec<(String, usize)> = by_kind
-        .into_iter()
-        .map(|(k, n)| (k.to_string(), n))
+    let mut counts: Vec<(String, usize)> = FileKind::ALL
+        .iter()
+        .zip(by_kind)
+        .filter(|(_, n)| *n > 0)
+        .map(|(k, n)| (k.id().to_string(), n))
         .collect();
     counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     result.counts_by_kind = counts;
@@ -981,6 +1021,14 @@ pub fn evaluate_smart_folder(
             primary.then_with(|| a.path.cmp(&b.path))
         });
     }
+    // Labels only when a match will actually be retained
+    // (chief1441): formatting every criterion label up
+    // front wasted the work on zero-match evaluations.
+    let labels_all: Vec<String> = if matched.is_empty() {
+        Vec::new()
+    } else {
+        folder.criteria.iter().map(|c| c.label()).collect()
+    };
     result.matches = matched
         .into_iter()
         .take(folder.limit)
@@ -1779,5 +1827,66 @@ mod sensitive_content_tests {
         let result = evaluate_smart_folder(&folder, &[ssh, aws, leaf, plain], 1_700_000_100);
         assert_eq!(result.matched_total, 1);
         assert_eq!(result.matches[0].path, "/home/u/notes/config");
+    }
+}
+
+#[cfg(test)]
+mod chief1441_tests {
+    use super::*;
+
+    #[test]
+    fn chief1441_kind_order_and_extension_classification() {
+        for (i, kind) in FileKind::ALL.iter().enumerate() {
+            assert_eq!(*kind as usize, i);
+        }
+        for (ext, want) in [
+            ("pdf", FileKind::Pdf),
+            ("PDF", FileKind::Pdf),
+            (".Png", FileKind::Image),
+            (" rs ", FileKind::Code),
+            ("XLSX", FileKind::Spreadsheet),
+            ("unknown", FileKind::Other),
+            ("", FileKind::Other),
+        ] {
+            assert_eq!(FileKind::from_extension(ext), want, "{ext:?}");
+        }
+        assert_eq!(
+            FileKind::from_extension(&"x".repeat(100_000)),
+            FileKind::Other
+        );
+    }
+
+    #[test]
+    fn chief1441_prepared_membership_and_counts_exact() {
+        let folder = SmartFolder::new(
+            "docs",
+            vec![
+                Criterion::ExtensionIn(vec!["pdf".into(), "docx".into(), "md".into()]),
+                Criterion::KindIn(vec![FileKind::Pdf, FileKind::Document]),
+            ],
+        );
+        let entries = vec![
+            FileEntry::new("/a/report.pdf", 10, 100),
+            FileEntry::new("/a/notes.md", 20, 100),
+            FileEntry::new("/a/photo.png", 30, 100),
+            FileEntry::new("/a/sheet.xlsx", 40, 100),
+        ];
+        let result = evaluate_smart_folder(&folder, &entries, 200);
+        assert!(result.valid, "{:?}", result.errors);
+        assert_eq!(result.matched_total, 2);
+        assert_eq!(
+            result.counts_by_kind,
+            vec![("document".to_string(), 1), ("pdf".to_string(), 1)]
+        );
+        // Hostile oversized fields are invalid, never scanned
+        // into a match.
+        let mut hostile = FileEntry::new("/a/report.pdf", 10, 100);
+        hostile.path = format!("/{}.pdf", "x".repeat(100_000));
+        hostile.name = format!("{}.pdf", "x".repeat(100_000));
+        let result = evaluate_smart_folder(&folder, &[hostile], 200);
+        assert_eq!(result.invalid_entries, 1);
+        assert_eq!(result.matched_total, 0);
+        assert!(bad_text(&" ".repeat(100_000), MAX_VALUE_CHARS));
+        assert!(!bad_text("report", MAX_VALUE_CHARS));
     }
 }
