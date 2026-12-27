@@ -946,12 +946,7 @@ pub fn parse_assignments(spec: &str) -> Result<BTreeMap<String, f64>, String> {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace(',', "%2C")
-        .replace('=', "%3D")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_comma_field(text).replace('=', "%3D")
 }
 
 fn unesc(text: &str) -> Result<String, String> {
