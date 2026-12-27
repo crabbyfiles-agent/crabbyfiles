@@ -722,12 +722,12 @@ pub fn sanitize_text(s: &str) -> String {
 /// retained text (audit fields, findings).
 #[doc(hidden)]
 pub fn redact_secret_text(s: &str) -> String {
-    redact_secret_inner(s, 0)
+    redact_secret_inner(s, 0, None)
 }
 
 /// Depth bounds percent-decoding recursion: a token may be
 /// double/triple-encoded (`%253d`), never infinitely.
-fn redact_secret_inner(s: &str, depth: u8) -> String {
+fn redact_secret_inner(s: &str, depth: u8, cap: Option<usize>) -> String {
     /// One percent-decoding pass, `None` when no valid
     /// `%XX` escape is present. Recognition only: callers
     /// keep the original spelling unless the decoded form
@@ -797,8 +797,14 @@ fn redact_secret_inner(s: &str, depth: u8) -> String {
                     | "cookie"
                     | "bearer"
                     | "basic"
+                    | "digest"
+                    | "negotiate"
+                    | "ntlm"
                     | "authenticate"
                     | "cnonce"
+                    | "nonce"
+                    | "opaque"
+                    | "response"
             )
         }) || key.contains("password")
             || key.contains("api_key")
@@ -889,35 +895,23 @@ fn redact_secret_inner(s: &str, depth: u8) -> String {
     }
     // An auth scheme word, however quoted/escaped/punctuated
     // or percent-encoded: `Bearer`, `"Bearer`, `Bearer"`,
-    // `\"Bearer`, `'Basic`, `%42earer`, `Bearer%20<secret>`
-    // (the decoded first word names the scheme; the token
-    // carrying an encoded secret is redacted whole by the
-    // percent branch below, never echoed).
+    // `\"Bearer`, `'Basic`, `%42earer`, `Bearer%20<secret>`,
+    // and separator-joined forms (`Digest:response=..`,
+    // `Digest/response=..`): the leading alphabetic word
+    // names the scheme when a non-alphanumeric separator
+    // (or the token end) follows it. `Digestive` does not.
     fn scheme_kind(tok: &str) -> Option<&'static str> {
         let decoded = pct_decode_passes(tok);
         let first = decoded.split_whitespace().next().unwrap_or("");
-        let bare = first.trim_matches(|c: char| {
-            matches!(
-                c,
-                '"' | '\''
-                    | '\\'
-                    | '{'
-                    | '}'
-                    | '['
-                    | ']'
-                    | '('
-                    | ')'
-                    | ','
-                    | ';'
-                    | ':'
-                    | '='
-                    | '<'
-                    | '>'
-            )
-        });
-        ["bearer", "basic", "digest", "negotiate", "ntlm"]
+        let clean: String = first.chars().filter(|c| !is_format_char(*c)).collect();
+        let bare = clean.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+        let word_len = bare
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(bare.len());
+        let word = &bare[..word_len];
+        ["negotiate", "bearer", "digest", "basic", "ntlm"]
             .into_iter()
-            .find(|k| bare.eq_ignore_ascii_case(k))
+            .find(|k| word.eq_ignore_ascii_case(k))
     }
     fn scheme_word(tok: &str) -> bool {
         scheme_kind(tok).is_some()
@@ -931,39 +925,185 @@ fn redact_secret_inner(s: &str, depth: u8) -> String {
     }
     /// A separator standing alone between key and value:
     /// `password : <secret>`, `password := <secret>`,
-    /// percent-encoded `%3A`. Consuming it as the secret
-    /// leaked the real value after it.
+    /// `Digest ; <secret>`, percent-encoded `%3A`/`%20`.
+    /// Consuming it as the secret leaked the real value
+    /// after it, so any all-punctuation token qualifies.
     fn is_separator(tok: &str) -> bool {
         let decoded = pct_decode_passes(tok);
-        matches!(decoded.trim(), ":" | "=" | ":=" | "=:" | "=>" | "::" | "==")
+        let trimmed = decoded.trim();
+        (!decoded.is_empty() && trimmed.is_empty())
+            || (!trimmed.is_empty() && trimmed.chars().all(|c| !c.is_ascii_alphanumeric()))
+    }
+    /// A planted/already-redacted marker is not the secret:
+    /// `Bearer [redacted] <secret>` must keep awaiting the
+    /// credential instead of consuming the marker as it.
+    fn is_marker(tok: &str) -> bool {
+        let decoded = pct_decode_passes(tok);
+        let bare = decoded
+            .trim()
+            .trim_matches(|c: char| matches!(c, '[' | ']' | '<' | '>' | '(' | ')' | '"' | '\''));
+        bare.eq_ignore_ascii_case("redacted") || matches!(bare, "***" | "xxx" | "XXX")
+    }
+    /// Separator-joined scheme/auth token:
+    /// `Digest:response=..`, `Digest/response=..`,
+    /// `Bearer;<secret>`, `Authorization;Digest ..`,
+    /// `WWW-Authenticate|Digest:response=..`, `x-Digest:..`,
+    /// plus the suffix form `x-Digest` awaiting parameters.
+    /// Returns (prefix to keep, scheme kind if any, tail).
+    /// Hyphen/underscore/dot joins only count when the tail
+    /// is parameter-shaped, so prose (`basic-education`,
+    /// `bearer-token`) survives.
+    fn joined_auth(tok: &str) -> Option<(String, Option<&'static str>, String)> {
+        // Matching view: format chars removed, original byte
+        // indices retained so the kept prefix is verbatim.
+        let view: Vec<(usize, char)> = tok
+            .char_indices()
+            .filter(|(_, c)| !is_format_char(*c))
+            .collect();
+        let text: String = view.iter().map(|(_, c)| *c).collect();
+        let lower = text.to_ascii_lowercase();
+        let byte_at = |text_pos: usize| -> usize {
+            let chars = text[..text_pos].chars().count();
+            view.get(chars).map(|(b, _)| *b).unwrap_or(tok.len())
+        };
+        let param_shaped = |tail: &str| tail.contains('=') || tail.starts_with(['"', '\'']);
+        // Earliest scheme/auth word preceded by a separator
+        // (or at the start) and joined to a tail.
+        let mut best: Option<(usize, Option<&'static str>, usize)> = None;
+        let words: [(&str, Option<&str>); 8] = [
+            ("negotiate", Some("negotiate")),
+            ("authorization", None),
+            ("authenticate", None),
+            ("bearer", Some("bearer")),
+            ("digest", Some("digest")),
+            ("basic", Some("basic")),
+            ("ntlm", Some("ntlm")),
+            ("auth", None),
+        ];
+        for (word, kind) in words {
+            let mut from = 0;
+            while let Some(rel) = lower[from..].find(word) {
+                let pos = from + rel;
+                from = pos + word.len();
+                let prev_ok = pos == 0
+                    || !lower[..pos]
+                        .chars()
+                        .last()
+                        .is_some_and(|c| c.is_ascii_alphanumeric());
+                if !prev_ok {
+                    continue;
+                }
+                let after = pos + word.len();
+                let rest = &text[after..];
+                if rest.is_empty()
+                    || rest
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric())
+                {
+                    continue;
+                }
+                let sep_len = rest
+                    .find(|c: char| c.is_ascii_alphanumeric())
+                    .unwrap_or(rest.len());
+                let tail = &rest[sep_len..];
+                if tail.is_empty() {
+                    continue;
+                }
+                let seps = &rest[..sep_len];
+                if seps.len() == 1
+                    && seps.chars().all(|c| matches!(c, '-' | '_' | '.'))
+                    && !param_shaped(tail)
+                {
+                    continue;
+                }
+                if best.is_none_or(|(b, _, _)| pos < b) {
+                    best = Some((pos, kind, after + sep_len));
+                }
+                break;
+            }
+        }
+        if let Some((_, kind, tail_pos)) = best {
+            return Some((
+                tok[..byte_at(tail_pos)].to_string(),
+                kind,
+                text[tail_pos..].to_string(),
+            ));
+        }
+        // Scheme as a suffix segment awaiting a value:
+        // `x-Digest response=..`.
+        let word_end = text
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+            .unwrap_or(text.len());
+        if text[word_end..].chars().all(|c| !c.is_ascii_alphanumeric()) {
+            let word = &lower[..word_end];
+            let last_seg = word.rsplit(['-', '_', '.']).next().unwrap_or(word);
+            for kind in ["negotiate", "bearer", "digest", "basic", "ntlm"] {
+                if last_seg == kind && word.len() > kind.len() {
+                    return Some((tok.to_string(), Some(kind), String::new()));
+                }
+            }
+        }
+        None
+    }
+    /// State left behind by a joined token's tail.
+    fn joined_state(kind: Option<&str>, tail: &str) -> (bool, bool, Option<char>) {
+        if tail.is_empty() {
+            // Suffix scheme awaiting its value/parameters;
+            // the caller refines Digest by lookahead.
+            return (!scheme_rest_of_line(kind), scheme_rest_of_line(kind), None);
+        }
+        if scheme_rest_of_line(kind) {
+            return (false, true, None);
+        }
+        if kind.is_some() {
+            // Bearer/Basic tail is the credential; a
+            // passphrase/parameter continuation may follow
+            // on the line.
+            return (false, true, unclosed_quote(tail));
+        }
+        // Auth word: the tail may itself be a scheme.
+        let tail_kind = scheme_kind(tail);
+        if scheme_rest_of_line(tail_kind) {
+            (false, true, None)
+        } else if tail_kind.is_some() {
+            // `Authorization;Bearer` — credential follows,
+            // unless it was attached to the scheme tail.
+            let attached = joined_auth(tail).is_some();
+            (!attached, attached, None)
+        } else {
+            (false, true, unclosed_quote(tail))
+        }
     }
     /// State a decoded percent-token tail leaves behind:
     /// `password%3A` awaits a value, `Bearer%20` awaits a
     /// credential, `Digest%20` awaits parameters,
-    /// `x%20password%20:` likewise. Returns
-    /// (redact_next, pending_key, rest_of_line).
+    /// `Digest%2Fresponse%3D..` parameters continue.
+    /// Returns (redact_next, pending_key, rest_of_line, quote).
     fn awaiting_tail(decoded: &str) -> (bool, bool, bool, Option<char>) {
         let trimmed = decoded.trim_end();
         let mut words = trimmed.rsplit(char::is_whitespace);
         let last = words.next().unwrap_or("");
-        if is_separator(last) {
+        if is_separator(last) || is_marker(last) {
             let prev = words.next().unwrap_or("");
             if secret_key(prev) || scheme_word(prev) {
                 return (true, false, scheme_rest_of_line(scheme_kind(prev)), None);
             }
             return (false, false, false, None);
         }
+        if let Some((_, kind, tail)) = joined_auth(last) {
+            let (next, line, quote) = joined_state(kind, &tail);
+            return (next, false, line, quote);
+        }
         if let Some(kind) = scheme_kind(last) {
-            // Exact scheme as the last word only: a scheme
-            // with its credential attached (`Bearer%20x`
-            // decoded) was already redacted whole.
-            let bare = last.trim_matches(|c: char| {
-                matches!(
-                    c,
-                    '"' | '\'' | '\\' | '{' | '}' | '[' | ']' | ',' | ';' | ':' | '='
-                )
-            });
-            if bare.eq_ignore_ascii_case(kind) {
+            // Scheme with only punctuation after it awaits
+            // its credential/parameters (`Digest%2F`).
+            let clean: String = last.chars().filter(|c| !is_format_char(*c)).collect();
+            let bare = clean.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+            if bare[kind.len()..]
+                .chars()
+                .all(|c| !c.is_ascii_alphanumeric())
+            {
                 return (
                     !scheme_rest_of_line(Some(kind)),
                     false,
@@ -973,9 +1113,8 @@ fn redact_secret_inner(s: &str, depth: u8) -> String {
             }
             return (false, false, false, None);
         }
-        if (last.ends_with(':') || last.ends_with('='))
-            && secret_key(last.trim_end_matches([':', '=']))
-        {
+        let key_part = last.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+        if key_part.len() < last.len() && secret_key(key_part) {
             return (true, false, false, None);
         }
         if !last.contains(['=', ':']) && secret_key(last) {
@@ -1009,8 +1148,31 @@ fn redact_secret_inner(s: &str, depth: u8) -> String {
             Some(q)
         }
     }
+    /// A token that itself awaits a value (`password:`,
+    /// `Bearer`, `Digest`): consuming it as the previous
+    /// key's value leaked the value after it
+    /// (`password= password: <secret>`).
+    fn key_form(tok: &str) -> bool {
+        if scheme_word(tok) {
+            let clean: String = tok.chars().filter(|c| !is_format_char(*c)).collect();
+            let bare = clean.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+            let kind = scheme_kind(tok).unwrap_or("");
+            return bare[kind.len()..]
+                .chars()
+                .all(|c| !c.is_ascii_alphanumeric());
+        }
+        let key_part = tok.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+        secret_key(key_part) && !tok.contains('=')
+    }
+    fn scheme_param_tail(s: &str, kind: Option<&str>) -> bool {
+        joined_auth(s).is_some_and(|(_, k, tail)| k == kind && tail.contains(['=', ',']))
+    }
     // Preserve whitespace exactly (leading spaces, CR/LF
     // that later sanitizers escape): only tokens change.
+    // With a cap, emission is by *original* offset: tokens
+    // starting at/past the cap never enter the output, so
+    // redaction shrinkage cannot pull wide-head tail
+    // material into the narrow window (second straddle).
     let mut out = String::with_capacity(s.len());
     let mut redact_next = false;
     let mut redact_until_quote: Option<char> = None;
@@ -1018,19 +1180,70 @@ fn redact_secret_inner(s: &str, depth: u8) -> String {
     // Digest/Negotiate/NTLM parameters run to end of line.
     let mut redact_rest_of_line = false;
     let mut rest = s;
+    let mut offset = 0usize; // original chars consumed
     while !rest.is_empty() {
         let ws_len = rest.len() - rest.trim_start().len();
         if ws_len > 0 {
-            if rest[..ws_len].contains(['\n', '\r']) {
+            let ws = &rest[..ws_len];
+            let ws_chars = ws.chars().count();
+            if let Some(cap) = cap {
+                if offset >= cap {
+                    break;
+                }
+                if offset + ws_chars > cap {
+                    out.extend(ws.chars().take(cap - offset));
+                    break;
+                }
+            }
+            if ws.contains(['\n', '\r']) {
                 redact_rest_of_line = false;
             }
-            out.push_str(&rest[..ws_len]);
+            out.push_str(ws);
+            offset += ws_chars;
             rest = &rest[ws_len..];
             continue;
         }
         let tok_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let tok = &rest[..tok_len];
         rest = &rest[tok_len..];
+        let tok_chars = tok.chars().count();
+        if let Some(cap) = cap {
+            if offset >= cap {
+                break;
+            }
+            if offset + tok_chars > cap {
+                // Token straddling the cap: its unseen tail
+                // may be what makes it a credential, so a
+                // credential-shaped/contextual token is
+                // replaced whole; only a plain token shows
+                // its retained prefix.
+                if redact_rest_of_line
+                    || redact_until_quote.is_some()
+                    || redact_next
+                    || (pending_secret_key
+                        && !is_separator(tok)
+                        && !is_marker(tok)
+                        && !key_form(tok))
+                {
+                    out.push_str("[redacted]");
+                } else {
+                    let redacted_tok = redact_secret_inner(tok, depth, None);
+                    if redacted_tok != tok {
+                        out.push_str(&redacted_tok);
+                    } else if tok.contains([
+                        ':', '@', '=', ';', '%', '?', '&', '#', '[', '<', '"', '\'', ',',
+                    ]) || secret_key(tok)
+                        || scheme_word(tok)
+                    {
+                        out.push_str("[redacted]");
+                    } else {
+                        out.extend(tok.chars().take(cap - offset));
+                    }
+                }
+                break;
+            }
+        }
+        offset += tok_chars;
         if redact_rest_of_line {
             out.push_str("[redacted]");
             continue;
@@ -1054,41 +1267,61 @@ fn redact_secret_inner(s: &str, depth: u8) -> String {
         if depth < 3 {
             if let Some(decoded) = pct_decode(tok) {
                 if redact_next {
-                    if is_separator(&decoded) {
+                    if is_separator(&decoded) || is_marker(&decoded) {
                         out.push_str(tok);
+                        continue;
+                    }
+                    if key_form(decoded.trim()) {
+                        out.push_str(tok);
+                        let kind = scheme_kind(&decoded);
+                        redact_next = !scheme_rest_of_line(kind);
+                        redact_rest_of_line = scheme_rest_of_line(kind);
+                        pending_secret_key =
+                            kind.is_none() && !decoded.trim_end().ends_with([':', '=']);
                         continue;
                     }
                     out.push_str("[redacted]");
                     redact_next = false;
                     let kind = scheme_kind(&decoded);
-                    if scheme_rest_of_line(kind) {
+                    if scheme_rest_of_line(kind) || scheme_param_tail(decoded.trim(), kind) {
                         redact_rest_of_line = true;
                     } else if kind.is_some() && awaiting_tail(&decoded).0 {
                         redact_next = true;
                     } else {
                         redact_until_quote = unclosed_quote(decoded.trim());
+                        redact_rest_of_line = true;
                     }
                     continue;
                 }
                 if pending_secret_key {
                     pending_secret_key = false;
-                    if is_separator(&decoded) {
+                    if is_separator(&decoded) || is_marker(&decoded) {
                         out.push_str(tok);
                         redact_next = true;
                         continue;
                     }
+                    if key_form(decoded.trim()) {
+                        out.push_str(tok);
+                        let kind = scheme_kind(&decoded);
+                        redact_next = !scheme_rest_of_line(kind);
+                        redact_rest_of_line = scheme_rest_of_line(kind);
+                        pending_secret_key =
+                            kind.is_none() && !decoded.trim_end().ends_with([':', '=']);
+                        continue;
+                    }
                     out.push_str("[redacted]");
                     let kind = scheme_kind(decoded.trim_start_matches([':', '=']));
-                    if scheme_rest_of_line(kind) {
+                    if scheme_rest_of_line(kind) || scheme_param_tail(decoded.trim(), kind) {
                         redact_rest_of_line = true;
                     } else if kind.is_some() && awaiting_tail(&decoded).0 {
                         redact_next = true;
                     } else {
                         redact_until_quote = unclosed_quote(decoded.trim_start_matches([':', '=']));
+                        redact_rest_of_line = true;
                     }
                     continue;
                 }
-                let redacted_decoded = redact_secret_inner(&decoded, depth + 1);
+                let redacted_decoded = redact_secret_inner(&decoded, depth + 1, None);
                 if redacted_decoded != decoded {
                     out.push_str(&redacted_decoded);
                     let (next, pending, line, quote) = awaiting_tail(&decoded);
@@ -1113,9 +1346,18 @@ fn redact_secret_inner(s: &str, depth: u8) -> String {
         }
         if redact_next {
             // A spaced separator (`password: : <secret>`,
-            // `Bearer : <secret>`) is not the secret.
-            if is_separator(tok) {
+            // `Bearer ; <secret>`) or a planted marker is
+            // not the secret.
+            if is_separator(tok) || is_marker(tok) {
                 out.push_str(tok);
+                continue;
+            }
+            if key_form(tok) {
+                out.push_str(tok);
+                let kind = scheme_kind(tok);
+                redact_next = !scheme_rest_of_line(kind);
+                redact_rest_of_line = scheme_rest_of_line(kind);
+                pending_secret_key = kind.is_none() && !tok.trim_end().ends_with([':', '=']);
                 continue;
             }
             out.push_str("[redacted]");
@@ -1124,7 +1366,7 @@ fn redact_secret_inner(s: &str, depth: u8) -> String {
             // quoted or escaped spellings included. Digest
             // parameters run to end of line.
             let kind = scheme_kind(tok);
-            if scheme_rest_of_line(kind) {
+            if scheme_rest_of_line(kind) || scheme_param_tail(tok, kind) {
                 redact_next = false;
                 redact_rest_of_line = true;
             } else if kind.is_some() {
@@ -1132,6 +1374,9 @@ fn redact_secret_inner(s: &str, depth: u8) -> String {
             } else {
                 redact_next = false;
                 redact_until_quote = unclosed_quote(tok);
+                // Passphrase continuation: following tokens
+                // on the line are credential material too.
+                redact_rest_of_line = true;
             }
             continue;
         }
@@ -1140,9 +1385,17 @@ fn redact_secret_inner(s: &str, depth: u8) -> String {
         // value follows an optional spaced separator.
         if pending_secret_key {
             pending_secret_key = false;
-            if is_separator(tok) {
+            if is_separator(tok) || is_marker(tok) {
                 out.push_str(tok);
                 redact_next = true;
+                continue;
+            }
+            if key_form(tok) {
+                out.push_str(tok);
+                let kind = scheme_kind(tok);
+                redact_next = !scheme_rest_of_line(kind);
+                redact_rest_of_line = scheme_rest_of_line(kind);
+                pending_secret_key = kind.is_none() && !tok.trim_end().ends_with([':', '=']);
                 continue;
             }
             if let Some(value) = tok.strip_prefix([':', '=']) {
@@ -1154,23 +1407,56 @@ fn redact_secret_inner(s: &str, depth: u8) -> String {
                 out.push_str(&tok[..tok.len() - value.len()]);
                 out.push_str("[redacted]");
                 let kind = scheme_kind(value);
-                if scheme_rest_of_line(kind) {
+                if scheme_rest_of_line(kind) || scheme_param_tail(value, kind) {
                     redact_rest_of_line = true;
                 } else if kind.is_some() {
                     redact_next = true;
                 } else {
                     redact_until_quote = unclosed_quote(value);
+                    if !is_marker(value) {
+                        redact_rest_of_line = true;
+                    }
                 }
                 continue;
             }
             out.push_str("[redacted]");
             let kind = scheme_kind(tok);
-            if scheme_rest_of_line(kind) {
+            if scheme_rest_of_line(kind) || scheme_param_tail(tok, kind) {
                 redact_rest_of_line = true;
             } else if kind.is_some() {
                 redact_next = true;
             } else {
                 redact_until_quote = unclosed_quote(tok);
+                redact_rest_of_line = true;
+            }
+            continue;
+        }
+        // Separator-joined scheme/auth token: the tail is
+        // credential material, never echoed verbatim.
+        if let Some((prefix, kind, tail)) = joined_auth(tok) {
+            if tail.is_empty() {
+                out.push_str(tok);
+                if scheme_rest_of_line(kind) {
+                    let next_tok = rest
+                        .trim_start()
+                        .split(char::is_whitespace)
+                        .next()
+                        .unwrap_or("");
+                    if next_tok.contains(['=', ',']) || next_tok.starts_with(['"', '\'']) {
+                        redact_rest_of_line = true;
+                    } else {
+                        redact_next = true;
+                    }
+                } else {
+                    redact_next = true;
+                }
+            } else {
+                out.push_str(&prefix);
+                out.push_str("[redacted]");
+                let (next, line, quote) = joined_state(kind, &tail);
+                redact_next = next;
+                redact_rest_of_line = line;
+                redact_until_quote = quote;
             }
             continue;
         }
@@ -1214,12 +1500,15 @@ fn redact_secret_inner(s: &str, depth: u8) -> String {
             if secret_key(key) && !tok.contains("://") {
                 out.push_str(&format!("{key}:[redacted]"));
                 let kind = scheme_kind(value);
-                if scheme_rest_of_line(kind) {
+                if scheme_rest_of_line(kind) || scheme_param_tail(value, kind) {
                     redact_rest_of_line = true;
                 } else if kind.is_some() {
                     redact_next = true;
                 } else {
                     redact_until_quote = unclosed_quote(value);
+                    if !is_marker(value) {
+                        redact_rest_of_line = true;
+                    }
                 }
                 continue;
             }
@@ -1244,68 +1533,81 @@ fn redact_secret_inner(s: &str, depth: u8) -> String {
                 .unwrap_or(before);
             if secret_key(key) {
                 let kind = scheme_kind(&value[1..]);
-                if scheme_rest_of_line(kind) {
+                if scheme_rest_of_line(kind) || scheme_param_tail(&value[1..], kind) {
                     redact_rest_of_line = true;
                 } else if kind.is_some() {
                     redact_next = true;
                 } else {
                     redact_until_quote = unclosed_quote(&value[1..]);
+                    if !is_marker(&value[1..]) {
+                        redact_rest_of_line = true;
+                    }
                 }
             }
         }
-        out.push_str(&redact_token(tok));
+        let redacted_tok = redact_token(tok);
+        if redacted_tok != tok && !tok.contains("[redacted]") {
+            // Credential-bearing token (userinfo/query/path
+            // secret): a whitespace continuation may be the
+            // rest of the passphrase.
+            redact_rest_of_line = true;
+        }
+        out.push_str(&redacted_tok);
     }
     out
 }
 
-/// Redact a bounded head of `s` (at most `wide_chars` chars
-/// are ever walked/copied), returning the redacted head and
-/// whether `s` continued past it. Redaction always runs on
-/// the wide head *before* any narrower cap: capping first
-/// leaked cap-straddling secrets. A final token cut by the
-/// wide head that carries credential punctuation (`:`/`@`,
-/// e.g. `user:partial…` whose `@host` fell past the head,
-/// or a URL password containing `/`) is replaced whole:
-/// its retained prefix cannot be proven non-secret.
-pub(crate) fn redact_wide_head(s: &str, wide_chars: usize) -> (String, bool) {
-    let wide: String = s.chars().take(wide_chars).collect();
-    let beyond = s.chars().take(wide_chars + 1).count() > wide_chars;
-    (redact_wide_str(&wide, beyond), beyond)
+/// Redact `s` for a `cap`-char display window, by
+/// *original* offset: redaction runs over a bounded wide
+/// head (`cap + 4096` chars, so a secret straddling the
+/// cap is recognised whole), but only material whose
+/// original offset lies inside the cap is emitted.
+/// Capping the redacted text instead let shrinkage pull
+/// wide-head tail fragments into the narrow window
+/// (second straddle). Returns the redacted head and
+/// whether the original continued past the cap.
+pub(crate) fn redact_capped_head(s: &str, cap: usize) -> (String, bool) {
+    let wide: String = s.chars().take(cap + 4096).collect();
+    let beyond = s.chars().take(cap + 1).count() > cap;
+    (redact_secret_inner(&wide, 0, Some(cap)), beyond)
 }
 
-fn redact_wide_str(wide: &str, beyond: bool) -> String {
-    let mut wide = wide.to_string();
-    if beyond {
-        // The wide head ends mid-token (the caller knows the
-        // input continues; a whitespace boundary is checked
-        // by the head's last char being non-whitespace and
-        // is conservative when it is not).
-        if wide.chars().last().is_some_and(|c| !c.is_whitespace()) {
-            match wide.rfind(char::is_whitespace) {
-                Some(ws) if wide[ws..].contains([':', '@']) => {
-                    wide.truncate(ws);
-                    wide.push_str(" [redacted]");
-                }
-                None if wide.contains([':', '@']) => {
-                    wide = "[redacted]".into();
-                }
-                _ => {}
-            }
-        }
-    }
-    redact_secret_text(&wide)
+/// `prefix + s` variant without cloning all of `s`.
+fn redact_capped_prefixed(prefix: &str, s: &str, cap: usize) -> (String, bool) {
+    let room = cap + 4096usize.saturating_sub(prefix.chars().count());
+    let wide = format!("{prefix}{}", s.chars().take(room).collect::<String>());
+    let beyond = prefix.chars().count() + s.chars().take(cap + 1).count() > cap;
+    (redact_secret_inner(&wide, 0, Some(cap)), beyond)
 }
 
 /// Redact-then-cap for echoed caller/scan text (error
 /// messages, plan fields, Debug): at most `cap` chars of
 /// sanitized, redacted text, truncation marked.
 pub(crate) fn redacted_capped(s: &str, cap: usize) -> String {
-    let (redacted, beyond) = redact_wide_head(s, 4096);
+    let (redacted, beyond) = redact_capped_head(s, cap);
     let sanitized = sanitize_text(&redacted);
     let mut it = sanitized.chars();
     let head: String = it.by_ref().take(cap).collect();
     if it.next().is_some() || beyond {
         format!("{head}...[truncated]")
+    } else {
+        head
+    }
+}
+
+/// Renderer/echo cap: position-aware redaction (see
+/// `redact_capped_head`), sanitized, at most `cap` chars
+/// plus an ellipsis when the original was truncated —
+/// never silent, even when shrinkage or a dropped
+/// straddling token made the output look complete.
+#[doc(hidden)]
+pub fn redact_capped_text(s: &str, cap: usize) -> String {
+    let (redacted, beyond) = redact_capped_head(s, cap);
+    let sanitized = sanitize_text(&redacted);
+    let mut it = sanitized.chars();
+    let head: String = it.by_ref().take(cap).collect();
+    if it.next().is_some() || beyond {
+        format!("{head}…")
     } else {
         head
     }
@@ -3900,7 +4202,7 @@ impl AuditLog {
             // Redact a wider head BEFORE truncating: cutting
             // at 512 first leaked partial URL credentials
             // whose '@' fell past the cap.
-            let (head, beyond) = redact_wide_head(v, 4096);
+            let (head, beyond) = redact_capped_head(v, 512);
             let redacted = sanitize_text(&head);
             let mut it = redacted.chars();
             let mut t: String = it.by_ref().take(512).collect();
@@ -4407,11 +4709,11 @@ fn capped_json_str(s: &str) -> Json {
     // before capping, exactly like audit fields: agent
     // JSON must not export URL/query/bearer secrets that
     // scan data happened to carry.
-    capped_json_str_cap(s, 1024, 4096)
+    capped_json_str_cap(s, 1024)
 }
 
-fn capped_json_str_cap(s: &str, cap: usize, wide_chars: usize) -> Json {
-    let (redacted, beyond) = redact_wide_head(s, wide_chars);
+fn capped_json_str_cap(s: &str, cap: usize) -> Json {
+    let (redacted, beyond) = redact_capped_head(s, cap);
     let mut it = redacted.chars();
     let head: String = it.by_ref().take(cap).collect();
     if it.next().is_some() || beyond {
@@ -4425,10 +4727,7 @@ fn capped_json_str_cap(s: &str, cap: usize, wide_chars: usize) -> Json {
 /// `format!("backup:{huge}")` copied a fabricated multi-MB
 /// id whole before the cap ever ran.
 fn capped_json_prefixed(prefix: &str, s: &str) -> Json {
-    let room = 4096usize.saturating_sub(prefix.len());
-    let wide = format!("{prefix}{}", s.chars().take(room).collect::<String>());
-    let beyond = s.chars().take(room + 1).count() > room;
-    let redacted = redact_wide_str(&wide, beyond);
+    let (redacted, beyond) = redact_capped_prefixed(prefix, s, 1024);
     let mut it = redacted.chars();
     let head: String = it.by_ref().take(1024).collect();
     if it.next().is_some() || beyond {
@@ -4450,7 +4749,7 @@ fn provider_json(p: &Provider, usable: &[ProviderKind]) -> Json {
                 p.configs
                     .iter()
                     .take(64)
-                    .map(|c| capped_json_str_cap(c, 128, 512))
+                    .map(|c| capped_json_str_cap(c, 128))
                     .collect(),
             ),
         ),
@@ -4498,7 +4797,7 @@ fn point_json(p: &RestorePoint) -> Json {
                 p.tags
                     .iter()
                     .take(64)
-                    .map(|t| capped_json_str_cap(t, 128, 512))
+                    .map(|t| capped_json_str_cap(t, 128))
                     .collect(),
             ),
         ),
@@ -4666,21 +4965,22 @@ fn csv_field(raw: &str) -> String {
     // field must not be copied whole into the export.
     // Redact a wider head before capping so a secret split
     // by the 1024-char cap cannot leak its head.
-    let (redacted, beyond) = redact_wide_head(raw, 4096);
+    let (redacted, beyond) = redact_capped_head(raw, 1024);
     csv_field_capped(&redacted, beyond)
 }
 
 /// `prefix + raw` CSV field without cloning all of `raw`.
 fn csv_field_prefixed(prefix: &str, raw: &str) -> String {
-    let room = 4096usize.saturating_sub(prefix.len());
-    let wide = format!("{prefix}{}", raw.chars().take(room).collect::<String>());
-    let beyond = raw.chars().take(room + 1).count() > room;
-    csv_field_capped(&redact_wide_str(&wide, beyond), beyond)
+    let (redacted, beyond) = redact_capped_prefixed(prefix, raw, 1024);
+    csv_field_capped(&redacted, beyond)
 }
 
 fn csv_field_capped(redacted: &str, beyond: bool) -> String {
+    // Sanitize before capping: escaping after the cap let
+    // format-char expansion blow past it (~10x).
+    let sanitized = sanitize_text(redacted);
     let capped: String = {
-        let mut it = redacted.chars();
+        let mut it = sanitized.chars();
         let head: String = it.by_ref().take(1024).collect();
         if it.next().is_some() || beyond {
             format!("{head}...[truncated]")
@@ -4688,10 +4988,7 @@ fn csv_field_capped(redacted: &str, beyond: bool) -> String {
             head
         }
     };
-    // Control/ANSI characters are escaped first: a scan-derived
-    // label must not smuggle terminal escapes into an export.
-    let sanitized = sanitize_text(&capped);
-    let s = &sanitized;
+    let s = &capped;
     // Spreadsheet formula-injection guard: provider/point labels
     // are scan data, so a leading = + - @ (or tab/CR) is quoted
     // with a leading apostrophe before any CSV quoting.
@@ -8340,5 +8637,92 @@ mod recovery9_tests {
         assert!(validate_label(&format!("Digest response={SECRET}")).is_err());
         assert!(validate_label("password rotation").is_ok());
         assert!(validate_label("100% backup").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod recovery10_tests {
+    use super::*;
+    const SECRET: &str = "s3cr3t-value";
+
+    #[test]
+    fn separator_joined_bare_digest_and_analogues() {
+        for sep in [
+            ":", "=", ";", ",", "/", "|", "#", "?", "&", "+", "~", "@", "$", "*", "\\", "\"", "'",
+            "(", ")", "[", "]", "{", "}", "<", ">", "^", "`", "::", ":=", "==", "--", "//",
+        ] {
+            for raw in [
+                format!("Digest{sep}response={SECRET}"),
+                format!("Digest{sep}{SECRET}"),
+                format!("Negotiate{sep}{SECRET}"),
+                format!("NTLM{sep}response={SECRET}"),
+                format!("Bearer{sep}{SECRET}"),
+                format!("Basic{sep}{SECRET}"),
+                format!("Authorization: Digest{sep}username=u, response={SECRET}"),
+                format!("Authorization{sep}Digest response={SECRET}, nonce={SECRET}"),
+            ] {
+                let out = redact_secret_text(&raw);
+                assert!(!out.contains(SECRET), "{raw} -> {out}");
+            }
+        }
+        for raw in [
+            format!("Digest-response={SECRET}"),
+            format!("Digest_response={SECRET}"),
+            format!("Digest.response={SECRET}"),
+            format!("x-Digest:response={SECRET}"),
+            format!("/Digest response={SECRET}"),
+            format!("x-Digest response={SECRET}, nonce={SECRET}"),
+            format!("Digest%3Aresponse%3D{SECRET}"),
+            format!("Digest%2F{SECRET}"),
+            format!("Digest%7Cresponse%3D{SECRET}"),
+            format!("%44igest:response={SECRET}"),
+            format!("Digest%253Aresponse%253D{SECRET}"),
+            format!("Digest ; {SECRET}"),
+            format!("Digest / {SECRET}"),
+            format!("Bearer ; {SECRET}"),
+            format!("Bearer [redacted] {SECRET}"),
+            format!("password - {SECRET}"),
+            format!("password -> {SECRET}"),
+            format!("password= password: {SECRET}"),
+            format!("password password: {SECRET}"),
+            format!("Digest\u{200b}:response={SECRET}"),
+            format!("password=alpha {SECRET}"),
+            format!("password: alpha {SECRET}"),
+            format!("Bearer alpha {SECRET}"),
+            format!("Cookie: session=alpha; other={SECRET}"),
+            format!("password%3dalpha%20{SECRET}"),
+        ] {
+            let out = redact_secret_text(&raw);
+            assert!(!out.contains(SECRET), "{raw} -> {out}");
+        }
+        // Hyphenated prose survives.
+        assert_eq!(redact_secret_text("basic-education"), "basic-education");
+        assert_eq!(redact_secret_text("bearer-token"), "bearer-token");
+        assert_eq!(redact_secret_text("Digestive report"), "Digestive report");
+    }
+
+    #[test]
+    fn shrinkage_second_straddle_position_aware_caps() {
+        // A ~4k secret shrinks to `[redacted]`; material at
+        // original offset ~4090 must not be pulled into a
+        // narrow cap by that shrinkage.
+        let raw = format!("password={} password=alpha LEAKFRAG beta", "x".repeat(4063));
+        assert!(!redacted_capped(&raw, 128).contains("LEAKFRAG"));
+        assert!(!redacted_capped(&raw, 512).contains("LEAKFRAG"));
+        assert!(!capped_json_str(&raw).to_string().contains("LEAKFRAG"));
+        assert!(!csv_field(&raw).contains("LEAKFRAG"));
+        let mut audit = AuditLog::new();
+        audit.record(Actor::Agent, "a", "t", "ok", &raw);
+        assert!(!audit.entries()[0].detail.contains("LEAKFRAG"));
+        let mut state = sample_state(now_unix());
+        state.points[0].label = raw.clone();
+        assert!(!format!("{:?}", state.points[0]).contains("LEAKFRAG"));
+        // Trailing-whitespace wide head: fragment before the
+        // space, evidence past the head.
+        let raw = format!("password={} user:LEAKFRAG @host", "x".repeat(4050));
+        assert!(!redacted_capped(&raw, 512).contains("LEAKFRAG"));
+        // Sanitize expansion cannot blow past the CSV cap.
+        let raw = "\u{e0001}".repeat(2000);
+        assert!(csv_field(&raw).chars().count() < 1100);
     }
 }

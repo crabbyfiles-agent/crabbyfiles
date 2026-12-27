@@ -131,34 +131,16 @@ fn accent_ink(app: &App) -> Color {
 /// characters (bidi overrides, zero-width, escapes) into the
 /// window, and a hostile megabyte-long label is capped
 /// before it is measured or rasterised.
-/// Redact BEFORE capping, with bounded work: redaction runs
-/// over a window `cap + 4096` chars wide so a secret that
-/// straddles the display cap (bare `user:pass@host` whose
-/// `@` sits past the cap, a key whose `=` does) is still
-/// recognised whole instead of leaking its capped prefix.
-/// If the window itself cuts a token in half, that final
-/// partial token is dropped outright: its unseen tail could
-/// be what makes it a credential, so no prefix of it is
-/// shown. Only then is the result capped to `cap` chars.
+/// Redaction is position-aware (`redact_capped_text` in
+/// lib): it runs over a `cap + 4096` window so a secret
+/// straddling the display cap is recognised whole, but
+/// only material whose original offset lies inside the
+/// cap is emitted — capping the redacted text let
+/// shrinkage pull wide-window tail fragments into the
+/// display (second straddle). Truncation is marked with
+/// an ellipsis, never silent.
 fn capped_clean(s: &str, cap: usize) -> String {
-    let window_cap = cap + 4096;
-    let window: String = s.chars().take(window_cap).collect();
-    let mut clean = sanitize_text(&redact_secret_text(&window));
-    let mut chars = s.chars();
-    let cut_mid_token = chars.nth(window_cap).is_some_and(|next| {
-        !next.is_whitespace()
-            && window
-                .chars()
-                .last()
-                .is_some_and(|last| !last.is_whitespace())
-    });
-    if cut_mid_token {
-        match clean.rfind(char::is_whitespace) {
-            Some(idx) => clean.truncate(idx),
-            None => clean.clear(),
-        }
-    }
-    clean.chars().take(cap).collect()
+    redact_capped_text(s, cap)
 }
 
 fn gui_clean(s: &str) -> String {
@@ -167,16 +149,10 @@ fn gui_clean(s: &str) -> String {
 
 /// Sanitized, capped echo of a path/value in terminal output:
 /// a hostile path must not inject escapes or flood stderr.
-/// Redaction precedes the cap (see `capped_clean`); the
-/// length probe is bounded, never a full scan of hostile
-/// input.
+/// Redaction precedes the cap (see `capped_clean`), which
+/// also marks truncation.
 fn echo_capped(s: &str) -> String {
-    let clean = capped_clean(s, 256);
-    if s.chars().take(257).count() > 256 {
-        format!("{clean}…")
-    } else {
-        clean
-    }
+    capped_clean(s, 256)
 }
 
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
@@ -260,6 +236,23 @@ impl Text {
     ) {
         self.draw(p, s, cx - self.width(s, size) / 2.0, baseline, size, color);
     }
+    /// Fit output is drawn through `draw`, which cleans
+    /// again: a truncation cutting inside `[redacted]` (or
+    /// leaving a pending key/separator before the ellipsis)
+    /// re-expanded past the fit width on re-clean. Strip
+    /// back to a stable prefix so cleaning the fitted text
+    /// is a no-op and the width contract holds.
+    fn fit_stable(out: String) -> String {
+        let mut out = out;
+        while gui_clean(&out) != out {
+            let core = out.trim_end_matches('…');
+            match core.rfind(|c: char| c.is_whitespace() || c == '=' || c == ':') {
+                Some(i) if i > 0 => out = format!("{}…", &core[..i]),
+                _ => return "…".into(),
+            }
+        }
+        out
+    }
     fn fit(&self, s: &str, size: f32, max: f32) -> String {
         // No room even for the ellipsis: draw nothing rather
         // than an ellipsis overflowing its panel.
@@ -286,13 +279,14 @@ impl Text {
                     }
                 }
                 out.push('…');
-                return out;
+                return Self::fit_stable(out);
             }
             w += cw;
             out.push(ch);
         }
         if s.chars().count() > 512 {
             out.push('…');
+            return Self::fit_stable(out);
         }
         out
     }
@@ -311,7 +305,13 @@ impl Text {
             if word.chars().take(257).count() > 256 {
                 truncated = true;
             }
-            let word: String = word.chars().take(256).collect();
+            let word: String = if word.chars().take(257).count() > 256 {
+                // Word cap is a truncation: mark it and keep
+                // it stable under draw's re-clean.
+                Self::fit_stable(format!("{}…", word.chars().take(256).collect::<String>()))
+            } else {
+                word.to_string()
+            };
             // A single word wider than the panel is ellipsized
             // to fit, not drawn overflowing the panel edge.
             let word = if self.width(&word, size) > max_w {
@@ -331,7 +331,9 @@ impl Text {
             if self.width(&cand, size) <= max_w {
                 cur = cand;
             } else {
-                lines.push(cur);
+                if !cur.is_empty() {
+                    lines.push(cur);
+                }
                 if lines.len() >= max_lines {
                     truncated = true;
                     cur = String::new();
@@ -2079,7 +2081,7 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             .providers
             .iter()
             .take(6)
-            .map(|pr| format!("{}: {}", pr.name(), pr.detail))
+            .map(|pr| format!("{}: {}", pr.name(), capped_clean(&pr.detail, 512)))
             .collect::<Vec<_>>()
             .join("  ");
         if app.state.providers.len() > 6 {
@@ -2162,7 +2164,11 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 .unwrap_or(&point.provider_id);
             text.draw(
                 p,
-                provider_name,
+                &text.fit(
+                    provider_name,
+                    type_token(13.0),
+                    created_x - provider_x - 16.0,
+                ),
                 provider_x,
                 base,
                 type_token(13.0),
@@ -2172,11 +2178,7 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             let created_max = (table.right() - 96.0 - chip_w - 12.0) - created_x;
             text.draw(
                 p,
-                &text.fit(
-                    &point.created_label,
-                    type_token(13.0),
-                    created_max.max(60.0),
-                ),
+                &text.fit(&point.created_label, type_token(13.0), created_max.max(0.0)),
                 created_x,
                 base,
                 type_token(13.0),
@@ -2255,7 +2257,7 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 &reasons
                     .iter()
                     .take(6)
-                    .cloned()
+                    .map(|r| capped_clean(r, 512))
                     .collect::<Vec<_>>()
                     .join("  \u{b7}  "),
                 table.x() + space_token(20.0),
@@ -2304,7 +2306,11 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             );
             text.draw_wrapped(
                 p,
-                &format!("{}  ·  {}", point.id, point.description),
+                &format!(
+                    "{}  ·  {}",
+                    capped_clean(&point.id, 256),
+                    capped_clean(&point.description, 512)
+                ),
                 detail.x() + space_token(16.0),
                 detail.y() + 50.0,
                 type_token(12.5),
@@ -2326,7 +2332,7 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                         &format!(
                             "Retention plan: {} - {} (proposal only, nothing is deleted)",
                             if d.keep { "keep" } else { "prune candidate" },
-                            d.reason
+                            capped_clean(&d.reason, 512)
                         ),
                         type_token(12.0),
                         detail.width() - space_token(32.0),
@@ -2353,7 +2359,7 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 .notes
                 .iter()
                 .take(6)
-                .cloned()
+                .map(|n| capped_clean(n, 512))
                 .collect::<Vec<_>>()
                 .join(" ");
             text.draw(
@@ -2419,7 +2425,11 @@ fn draw_backup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
         text.draw(
             p,
-            provider.map(|pr| pr.name()).unwrap_or(&backup.provider_id),
+            &text.fit(
+                provider.map(|pr| pr.name()).unwrap_or(&backup.provider_id),
+                type_token(15.5),
+                r.width() - 96.0,
+            ),
             r.x() + 64.0,
             r.y() + 32.0,
             type_token(15.5),
@@ -2445,7 +2455,7 @@ fn draw_backup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let dest = backup
             .destination
             .as_deref()
-            .map(|d| format!("  ·  {d}"))
+            .map(|d| format!("  ·  {}", capped_clean(d, 512)))
             .unwrap_or_default();
         text.draw(
             p,
@@ -2555,7 +2565,7 @@ fn draw_startup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         draw_icon(p, Section::Startup, r.x() + 34.0, r.center().y, info(app));
         text.draw(
             p,
-            &opt.title,
+            &text.fit(&opt.title, type_token(15.5), r.width() - 96.0),
             r.x() + 64.0,
             r.y() + 30.0,
             type_token(15.5),
@@ -2570,9 +2580,9 @@ fn draw_startup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             r.y() + 24.0,
             info(app),
         );
-        let mut detail = opt.detail.clone();
+        let mut detail = capped_clean(&opt.detail, 1024);
         if let Some(reference) = &opt.reference {
-            detail = format!("{detail}  Reference: {reference}");
+            detail = format!("{detail}  Reference: {}", capped_clean(reference, 256));
         }
         text.draw_wrapped(
             p,
@@ -2998,7 +3008,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         &text.fit(
             &status,
             type_token(12.5),
-            (l.secondary_btn.x() - l.status_bar.x() - 46.0).max(60.0),
+            (l.secondary_btn.x() - l.status_bar.x() - 46.0).max(0.0),
         ),
         l.status_bar.x() + 30.0,
         l.status_bar.center().y + 4.0,
@@ -3246,7 +3256,14 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 .unwrap_or(provider_id.clone());
             text.draw(
                 p,
-                &format!("Provider: {provider_name}  ·  gated plan, execution disabled"),
+                &text.fit(
+                    &format!(
+                        "Provider: {}  ·  gated plan, execution disabled",
+                        capped_clean(&provider_name, 256)
+                    ),
+                    type_token(12.5),
+                    r.width() - 136.0,
+                ),
                 r.x() + 68.0,
                 r.y() + 64.0,
                 type_token(12.5),
@@ -3340,14 +3357,15 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             let mut y = r.y() + 308.0;
             for check in &plan.checks {
                 draw_check(p, r.x() + 36.0, y - 4.0, check.passed, good(app), t.danger);
-                text.draw(p, &check.name, r.x() + 56.0, y, type_token(13.0), t.text);
-                let detail_x = r.x() + 56.0 + text.width(&check.name, type_token(13.0)) + 16.0;
+                let check_name = text.fit(&check.name, type_token(13.0), (r.width() - 112.0) / 2.0);
+                text.draw(p, &check_name, r.x() + 56.0, y, type_token(13.0), t.text);
+                let detail_x = r.x() + 56.0 + text.width(&check_name, type_token(13.0)) + 16.0;
                 text.draw(
                     p,
                     &text.fit(
                         &check.detail,
                         type_token(12.0),
-                        (r.right() - space_token(24.0) - detail_x).max(60.0),
+                        (r.right() - space_token(24.0) - detail_x).max(0.0),
                     ),
                     detail_x,
                     y,
@@ -3506,7 +3524,11 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             let opt = app.state.reset_options.iter().find(|o| &o.id == reset_id);
             text.draw(
                 p,
-                opt.map(|o| o.title.as_str()).unwrap_or("System reset"),
+                &text.fit(
+                    opt.map(|o| o.title.as_str()).unwrap_or("System reset"),
+                    type_token(19.0),
+                    r.width() - 136.0,
+                ),
                 r.x() + 68.0,
                 r.y() + 40.0,
                 type_token(19.0),
@@ -6184,6 +6206,60 @@ mod recovery_depth2_tests {
         assert_eq!(parse_render_size("02560x1440"), None);
         assert_eq!(parse_render_size("2560x1440 "), None);
         assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
+    }
+
+    #[test]
+    fn renderer_caps_shrinkage_fit_wrap_stable() {
+        // Shrinkage second straddle: wide-window tail
+        // material must not enter the display cap.
+        let s = format!("password={} password=alpha LEAKFRAG beta", "x".repeat(4063));
+        assert!(!echo_capped(&s).contains("LEAKFRAG"));
+        assert!(!gui_clean(&s).contains("LEAKFRAG"));
+        assert!(!capped_clean(&s, 512).contains("LEAKFRAG"));
+        // Truncation is marked, never silent.
+        assert!(gui_clean(&"a".repeat(9000)).ends_with('…'));
+        assert!(echo_capped(&"hello ".repeat(200)).ends_with('…'));
+        // Separator-joined bare Digest in renderer sinks.
+        for raw in [
+            "Digest:response=hunter2secret",
+            "Digest/response=hunter2secret",
+            "Authorization;Digest response=hunter2secret, nonce=hunter2secret",
+        ] {
+            assert!(!gui_clean(raw).contains("hunter2"), "{raw}");
+            assert!(!echo_capped(raw).contains("hunter2"), "{raw}");
+        }
+        // Fit output re-cleaned by draw must not expand
+        // past the fit width; wrap yields no empty line.
+        let text = Text {
+            font: None,
+            cache: RefCell::new(HashMap::new()),
+        };
+        for (raw, max) in [
+            ("password=hunter2secretvalue", 100.0),
+            ("Bearer hunter2secretvalue", 80.0),
+            ("password : hunter2secretvalue", 100.0),
+            (
+                "Authorization: Digest response=\"hunter2secretvalue\"",
+                140.0,
+            ),
+        ] {
+            let fitted = text.fit(raw, 13.0, max);
+            assert!(
+                text.width(&fitted, 13.0) <= max,
+                "{raw} -> {fitted} width {} > {max}",
+                text.width(&fitted, 13.0)
+            );
+            assert!(!fitted.contains("hunter2"), "{fitted}");
+        }
+        let lines = text.wrap("password=hunter2secretvalue", 13.0, 100.0, 3);
+        assert!(
+            !lines.is_empty() && lines.iter().all(|l| !l.is_empty()),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| text.width(l, 13.0) <= 100.0),
+            "{lines:?}"
+        );
     }
 
     #[test]

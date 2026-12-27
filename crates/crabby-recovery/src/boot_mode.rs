@@ -143,8 +143,9 @@ fn redact_cap(s: &str, cap: usize) -> String {
     // Bounded wide head only: redacting the whole input
     // first copied a fabricated multi-MB finding whole
     // before the cap ever ran.
-    let (redacted, beyond) = crate::redact_wide_head(s, cap + 4096);
-    let mut it = redacted.chars();
+    let (redacted, beyond) = crate::redact_capped_head(s, cap);
+    let sanitized = sanitize_text(&redacted);
+    let mut it = sanitized.chars();
     let head: String = it.by_ref().take(cap).collect();
     if it.next().is_some() || beyond {
         format!("{head}...[truncated]")

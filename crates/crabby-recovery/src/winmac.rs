@@ -15,8 +15,8 @@
 //! words — never invented restore points.
 
 use crate::{
-    format_unix_utc, now_unix, redact_wide_head, sane_point_time, sanitize_text, unix_from_ymd_hms,
-    RestorePoint, SnapshotKind,
+    format_unix_utc, now_unix, redact_capped_head, sane_point_time, sanitize_text,
+    unix_from_ymd_hms, RestorePoint, SnapshotKind,
 };
 
 /// Redact secrets BEFORE capping an excerpt/label: capping
@@ -27,8 +27,10 @@ fn redacted_capped(s: &str, cap_chars: usize) -> String {
     // Bounded wide head only: redacting the whole input
     // first copied a fabricated multi-MB label whole
     // before the cap ever ran.
-    let (redacted, _) = redact_wide_head(s, cap_chars + 4096);
-    sanitize_text(&redacted.chars().take(cap_chars).collect::<String>())
+    let (redacted, _) = redact_capped_head(s, cap_chars);
+    // Sanitize before capping: escaping after the cap let
+    // format-char expansion blow past it.
+    sanitize_text(&redacted).chars().take(cap_chars).collect()
 }
 
 /// A single tool-output line longer than this is not a field
@@ -3260,5 +3262,15 @@ mod recovery_depth2_tests {
         );
         let s = format!("{} password%3dhunter2secret", "a ".repeat(100));
         assert!(!redacted_capped(&s, 128).contains("hunter2"));
+        // Shrinkage second straddle + sanitize-expansion cap.
+        let s = format!("password={} password=alpha LEAKFRAG beta", "x".repeat(4063));
+        assert!(!redacted_capped(&s, 128).contains("LEAKFRAG"));
+        assert!(!redacted_capped(&s, 256).contains("LEAKFRAG"));
+        assert!(
+            redacted_capped(&"\u{e0001}".repeat(2000), 128)
+                .chars()
+                .count()
+                <= 128
+        );
     }
 }

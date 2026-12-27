@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    format_bytes, now_unix, redact_wide_head, sane_point_time, sanitize_text, RestorePoint,
+    format_bytes, now_unix, redact_capped_head, sane_point_time, sanitize_text, RestorePoint,
     SnapshotKind,
 };
 
@@ -26,8 +26,10 @@ fn redacted_capped(s: &str, cap_chars: usize) -> String {
     // Bounded wide head only: redacting the whole input
     // first copied a fabricated multi-MB path whole
     // before the cap ever ran.
-    let (redacted, _) = redact_wide_head(s, cap_chars + 4096);
-    sanitize_text(&redacted.chars().take(cap_chars).collect::<String>())
+    let (redacted, _) = redact_capped_head(s, cap_chars);
+    // Sanitize before capping: escaping after the cap let
+    // format-char expansion blow past it.
+    sanitize_text(&redacted).chars().take(cap_chars).collect()
 }
 
 /// Bounded redacted rendering of a report list for `Debug`:
