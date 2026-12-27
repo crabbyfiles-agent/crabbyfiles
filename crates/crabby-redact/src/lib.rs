@@ -1168,6 +1168,36 @@ fn match_secret(text: &str, norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize
     match_token_shape(text, norm, i)
 }
 
+/// Characters that may appear in an email local part for
+/// span-extension purposes (RFC atext minus the quote
+/// delimiters this engine treats as wrappers). Judging
+/// stays on the narrower bounded lookback; once an address
+/// is judged, the replaced span extends over these to the
+/// real local-part start so a capped lookback cannot leave
+/// most of a long account name standing.
+fn is_email_local_char(ch: char) -> bool {
+    ch.is_alphanumeric()
+        || matches!(
+            ch,
+            '.' | '_'
+                | '%'
+                | '+'
+                | '-'
+                | '!'
+                | '#'
+                | '$'
+                | '&'
+                | '*'
+                | '='
+                | '?'
+                | '^'
+                | '{'
+                | '|'
+                | '}'
+                | '~'
+        )
+}
+
 /// Email shape judged at the `@` (index `at`): bounded
 /// lookback over the local part (at most 1024 chars) and a
 /// bounded host scan. Returns a span starting at the local
@@ -1216,6 +1246,22 @@ fn match_email_at(norm: &[Norm], at: usize) -> Option<(usize, usize, usize)> {
         || matches!(host[0].ch, '.' | '-')
     {
         return None;
+    }
+    // Judged: extend the span to the real local-part start
+    // and host end. The 1,024/256 caps bound judging work,
+    // not consumption — capping the span left most of a
+    // 2,000-char local part standing in the output.
+    // Consumption resumes at `end`, so the extension walks
+    // are not rescanned.
+    while start > 0 && is_email_local_char(norm[start - 1].ch) {
+        start -= 1;
+    }
+    while end < norm.len() && (norm[end].ch.is_alphanumeric() || matches!(norm[end].ch, '.' | '-'))
+    {
+        end += 1;
+    }
+    while end > at + 1 && matches!(norm[end - 1].ch, '.' | '-') {
+        end -= 1;
     }
     Some((start, end, end))
 }
@@ -2588,10 +2634,17 @@ fn parse_key_value(
             {
                 let mut tail = after;
                 while tail < norm.len()
-                    && !matches!(
-                        norm[tail].ch,
-                        '\n' | ',' | ';' | '&' | '}' | ']' | ')' | '>' | '|'
-                    )
+                    && !(norm[tail].ch == '\n'
+                        // A marker flood consumes through
+                        // delimiters to the line end, matching
+                        // the unquoted/bare branches: stopping
+                        // at `,` stranded a delimiter tail
+                        // behind a quoted-marker flood.
+                        || (!marker_flood
+                            && matches!(
+                                norm[tail].ch,
+                                ',' | ';' | '&' | '}' | ']' | ')' | '>' | '|'
+                            )))
                 {
                     tail += 1;
                 }
@@ -2970,9 +3023,13 @@ fn match_token_shape(text: &str, norm: &[Norm], i: usize) -> Option<(usize, usiz
         }
         if run_end - i > 512 {
             // Search the whole run (glued AKIA-family) plus
-            // a bounded window past it (separator prefixes
-            // such as `ghp_` after a long glued prefix).
-            let search_end = run_end.max((i + 4_096).min(norm.len()));
+            // a bounded window past its end (separator
+            // prefixes such as `sk-`/`ghp_` after a long
+            // glued prefix). The window is anchored at the
+            // run end, not the run start: anchoring at
+            // `i + 4096` excluded the prefix tail entirely
+            // once the run itself passed 4,096 letters.
+            let search_end = (run_end + 32).min(norm.len());
             secret = long_run_has_secret_prefix(norm, i, search_end);
         }
     }
@@ -3000,25 +3057,19 @@ fn match_token_shape(text: &str, norm: &[Norm], i: usize) -> Option<(usize, usiz
         // (`<300 letters>+tag@example.com` token-matches at
         // `tag`, before the `@` lookback ever runs) must
         // still consume the whole local part: extend back
-        // over glued local-part characters, bounded like
-        // the `@` lookback.
+        // over glued local-part characters to the real
+        // local-part start (no cap — capping the span left
+        // most of a long account name standing; consumption
+        // resumes at the token end, so this is not rescanned).
         let mut start = i;
         if core.contains('@') {
-            while start > 0
-                && i - start < 1024
-                && (norm[start - 1].ch.is_alphanumeric()
-                    || matches!(norm[start - 1].ch, '.' | '_' | '%' | '+' | '-'))
-            {
+            while start > 0 && is_email_local_char(norm[start - 1].ch) {
                 start -= 1;
             }
             // Only extend across a separator into a real
             // local prefix; a plain word boundary keeps the
             // judged span.
-            if start == i
-                || !norm[start..i]
-                    .iter()
-                    .any(|n| matches!(n.ch, '.' | '_' | '%' | '+' | '-'))
-            {
+            if start == i || norm[start..i].iter().all(|n| n.ch.is_alphanumeric()) {
                 start = i;
             }
         }
@@ -3085,7 +3136,34 @@ fn long_run_has_secret_prefix(norm: &[Norm], start: usize, end: usize) -> bool {
                 && norm[at + prefix.len()
                     ..at + prefix.len() + if is_aws_prefix(prefix) { 16 } else { 8 }]
                     .iter()
-                    .all(|n| n.ch.is_ascii_alphanumeric() || matches!(n.ch, '_' | '-'))
+                    .all(|n| {
+                        // Tail parity with `token_is_secret`,
+                        // which accepts any 8 token characters
+                        // after a known prefix: requiring
+                        // alnum/`_`/`-` here let
+                        // `<600 letters>sk-abc$defghij` leak.
+                        // AWS ids keep their exact shape.
+                        if is_aws_prefix(prefix) {
+                            n.ch.is_ascii_alphanumeric()
+                        } else {
+                            !matches!(
+                                n.ch,
+                                ' ' | '\n'
+                                    | ','
+                                    | ';'
+                                    | '|'
+                                    | '('
+                                    | ')'
+                                    | '{'
+                                    | '}'
+                                    | '<'
+                                    | '>'
+                                    | '"'
+                                    | '\''
+                                    | '`'
+                            )
+                        }
+                    })
         })
     })
 }
@@ -4345,6 +4423,46 @@ mod tests {
             assert_eq!(redact(case), case, "over-redacted: {case:?}");
             assert!(!contains_secret(case), "false positive: {case:?}");
         }
+    }
+
+    /// Remy post-merge must-fixes on #1882: (1) long-run
+    /// separator prefixes past ~4,096 glued letters and
+    /// symbol-bearing prefix tails, (2) quoted-marker flood
+    /// stranding a delimiter tail, (3) email span caps
+    /// leaving most of a long local part/host standing.
+    #[test]
+    fn remy_1882_mustfixes() {
+        let cases: Vec<String> = vec![
+            format!("{}sk-{SECRET}", "a".repeat(6_000)),
+            format!("{}ghp_{SECRET}", "a".repeat(6_000)),
+            format!("{}sk-abc$defghij", "a".repeat(600)),
+            format!(
+                "token=\"[redacted]\"{}hunterletters",
+                "[redacted] ".repeat(20) + ","
+            ),
+            format!("{}@example.com", "a".repeat(2_000)),
+            format!("{}@{}.com", "a".repeat(300), "b".repeat(300)),
+            format!("{}+tag@example.com", "a".repeat(1_500)),
+            format!("{}!tag@example.com", "a".repeat(300)),
+        ];
+        for case in &cases {
+            let out = redact(case);
+            assert!(!out.contains(SECRET), "leaked: -> {out:?}");
+            assert!(!out.contains("hunterletters"), "flood tail leaked: {out:?}");
+            assert!(!out.contains("abc$def"), "symbol tail leaked: {out:?}");
+            assert!(
+                !out.contains("example.com")
+                    && !out.contains(&"a".repeat(100))
+                    && !out.contains(&"b".repeat(100)),
+                "email span leaked: {out:?}"
+            );
+            assert!(contains_secret(case), "contains_secret missed");
+        }
+        // Short prefix tail behind a long run keeps the
+        // standalone threshold (not a credential shape).
+        let benign = format!("{}sk-abc", "a".repeat(600));
+        assert!(redact(&benign).contains("sk-abc"));
+        assert!(!contains_secret(&benign));
     }
 
     #[test]
