@@ -4,7 +4,10 @@
 //! power-menu plan+confirm, language/keyboard picker model,
 //! accessibility settings) and a read-only semantic agent API
 //! (no login/unlock action; agent-visible labels are
-//! secret-redacted before their length caps).
+//! secret-redacted wide before their length caps, with a
+//! shrinkage tail guard, and tree labels are rebuilt from
+//! the raw readout rather than trusted after the tree's
+//! own cap).
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`) is
 //! a greeter preview window on the shared Crabby UI engine.

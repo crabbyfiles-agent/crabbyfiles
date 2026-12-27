@@ -72,25 +72,6 @@ fn wipe_spare_string(s: &mut String) {
     wipe_spare(unsafe { s.as_mut_vec() });
 }
 
-/// Debug text: hostile readout characters are neutralised
-/// before the cap, so escapes/invisibles cannot consume the
-/// budget or ride raw into a log line.
-fn debug_capped(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_control()
-                || crabby_auth::is_format_spoof(c)
-                || matches!(c, '\u{1d17b}'..='\u{1d182}' | '\u{e0080}'..='\u{e00ff}')
-            {
-                '?'
-            } else {
-                c
-            }
-        })
-        .take(64)
-        .collect()
-}
-
 /// Wipe a replaced family gate's retained identity text.
 fn wipe_family_gate(gate: &mut FamilyGate) {
     wipe_string(&mut gate.child);
@@ -103,22 +84,19 @@ fn wipe_family_gate(gate: &mut FamilyGate) {
     }
 }
 
-/// Cap retained free text (source labels, gate load errors) so
-/// a hostile/buggy caller cannot park an unbounded string in
-/// the controller. Truncation is marked, never silent; the
-/// full text was the caller's to log before handing it over.
+/// Cap retained free text (source labels, gate load errors)
+/// so a hostile/buggy caller cannot park an unbounded
+/// string in the controller. Secret-redacted on a wide
+/// scan before the cap (a secret straddling the cap leaks
+/// no prefix, and shrinkage cannot pull a second secret
+/// in), truncation marked, never silent; the discarded
+/// original is wiped, as source labels / gate errors can
+/// embed tokens.
 fn capped_text(mut text: String, max_chars: usize) -> String {
-    if text.chars().take(max_chars + 1).count() <= max_chars {
-        // Retained as-is, but spare capacity may hold residue
-        // from before the caller handed the string over.
-        wipe_spare_string(&mut text);
-        return text;
-    }
-    let mut out: String = text.chars().take(max_chars).collect();
-    out.push('\u{2026}');
-    // The discarded tail (and spare) must not sit in freed
-    // heap: source labels / gate errors can embed tokens.
+    let mut out = crate::shell::sanitize_redacted(&text, max_chars);
     wipe_string(&mut text);
+    // Spare capacity of the retained copy carries no residue.
+    wipe_spare_string(&mut out);
     out
 }
 
@@ -158,24 +136,32 @@ pub struct LoginUser {
     pub sample: bool,
 }
 
-/// Debug carries no shell/hint/uid (login5): those are
-/// readout fields a log line must not leak, mirroring the
-/// DesktopSession Exec redaction. Username and display name
-/// are capped (login8): a hostile readout field must not
-/// turn one log line into an unbounded dump.
+/// Debug carries no raw username/display name (and no
+/// shell/hint/uid): a log line must not become a record of
+/// who was at the greeter, mirroring the DesktopSession
+/// Exec/id redaction. Presence and the sample flag are
+/// all a log may learn.
 impl std::fmt::Debug for LoginUser {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut username = debug_capped(&self.username);
-        let mut name = debug_capped(&self.display_name);
-        let result = f
-            .debug_struct("LoginUser")
-            .field("username", &username)
-            .field("display_name", &name)
+        f.debug_struct("LoginUser")
+            .field(
+                "username",
+                &if self.username.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field(
+                "display_name",
+                &if self.display_name.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
             .field("sample", &self.sample)
-            .finish_non_exhaustive();
-        wipe_string(&mut username);
-        wipe_string(&mut name);
-        result
+            .finish_non_exhaustive()
     }
 }
 
@@ -310,24 +296,26 @@ pub struct DesktopSession {
     pub source: String,
 }
 
-/// Debug never carries the `Exec=` line: it is model text
-/// that can embed arguments/tokens and is excluded from the
-/// agent tree for the same reason.
+/// Debug never carries the raw session id/name or the
+/// `Exec=` line: the id is an identity, the name is
+/// readout text that can embed secrets, and `Exec=` can
+/// embed arguments/tokens. Presence, kind only.
 impl std::fmt::Debug for DesktopSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut id = debug_capped(&self.id);
-        let mut name = debug_capped(&self.name);
-        let result = f
-            .debug_struct("DesktopSession")
-            .field("id", &id)
-            .field("name", &name)
+        f.debug_struct("DesktopSession")
+            .field("id", &if self.id.is_empty() { "" } else { "<redacted>" })
+            .field(
+                "name",
+                &if self.name.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
             .field("kind", &self.kind)
             .field("exec", &"<redacted>")
             .field("source", &"<redacted>")
-            .finish();
-        wipe_string(&mut id);
-        wipe_string(&mut name);
-        result
+            .finish()
     }
 }
 
@@ -2158,12 +2146,17 @@ impl GreeterController {
             // an oversized readout (or any oversized display
             // name in it) counts as ambiguous without walking
             // or sanitising unbounded fields.
+            // Redact before the 64 cap: a secret-shaped
+            // display name/username must not leak whole or
+            // as a cap-straddling prefix into the stored
+            // announcement (tree/render re-clean it, but
+            // the stored text itself is a sink).
             let mut announced = if u.display_name.len() > 256 {
                 String::new()
             } else {
-                crate::shell::sanitize_display_text(&u.display_name, 64)
+                crate::shell::sanitize_redacted(&u.display_name, 64)
             };
-            let mut username = crate::shell::sanitize_display_text(&u.username, 64);
+            let mut username = crate::shell::sanitize_redacted(&u.username, 64);
             let dup_label = announced.is_empty()
                 || self.users.len() > 512
                 || self
@@ -2171,8 +2164,7 @@ impl GreeterController {
                     .iter()
                     .filter(|other| {
                         other.display_name.len() > 256
-                            || crate::shell::sanitize_display_text(&other.display_name, 64)
-                                == announced
+                            || crate::shell::sanitize_redacted(&other.display_name, 64) == announced
                     })
                     .take(2)
                     .count()
@@ -2211,9 +2203,9 @@ impl GreeterController {
             let mut announced = if s.name.len() > 256 {
                 String::new()
             } else {
-                crate::shell::sanitize_display_text(&s.name, 64)
+                crate::shell::sanitize_redacted(&s.name, 64)
             };
-            let mut id = crate::shell::sanitize_display_text(&s.id, 64);
+            let mut id = crate::shell::sanitize_redacted(&s.id, 64);
             let kind = s.kind.label();
             let dup_label = announced.is_empty()
                 || self.sessions.len() > 128
@@ -2223,8 +2215,7 @@ impl GreeterController {
                     .filter(|other| {
                         other.kind == s.kind
                             && (other.name.len() > 256
-                                || crate::shell::sanitize_display_text(&other.name, 64)
-                                    == announced)
+                                || crate::shell::sanitize_redacted(&other.name, 64) == announced)
                     })
                     .take(2)
                     .count()
@@ -4642,7 +4633,11 @@ mod login_depth2_tests {
             !d.contains('\n') && !d.contains('\u{202e}') && !d.contains('\u{200b}'),
             "{d}"
         );
-        assert!(d.contains("al?ice?bob"), "{d}");
+        // Raw username/display name never ride into Debug.
+        assert!(
+            !d.contains("alice") && !d.contains("bob") && d.contains("<redacted>"),
+            "{d}"
+        );
         let s = DesktopSession {
             id: "gno\u{202e}me".into(),
             name: "GN\nOME".into(),
@@ -4651,7 +4646,13 @@ mod login_depth2_tests {
             source: "/x".into(),
         };
         let d = format!("{s:?}");
-        assert!(!d.contains("hunter2") && !d.contains('\u{202e}'), "{d}");
+        assert!(
+            !d.contains("hunter2")
+                && !d.contains("gno")
+                && !d.contains("GN")
+                && !d.contains('\u{202e}'),
+            "{d}"
+        );
     }
 
     #[test]
@@ -4671,7 +4672,7 @@ mod login_depth2_tests {
         assert_eq!(capped, "source");
         assert!(spare_is_zeroed(&capped), "capped spare residue");
         let capped = capped_text("x".repeat(300), 256);
-        assert_eq!(capped.chars().count(), 257);
+        assert_eq!(capped.chars().count(), 256);
         assert!(capped.ends_with('\u{2026}'));
     }
 
@@ -4699,5 +4700,90 @@ mod login_depth2_tests {
         assert_eq!(c.family_gate().unwrap().child, "bob");
         c.set_family_gate_load_error(Some("boom".into()), 0);
         assert!(c.family_gate().is_none());
+    }
+}
+
+#[cfg(test)]
+mod login_residual_model_tests {
+    use super::*;
+
+    #[test]
+    fn residual_debug_never_leaks_identity_or_secret() {
+        let u = LoginUser::new(
+            "alicex",
+            "Alice password=hunter2x",
+            1000,
+            "/bin/bash",
+            "hint",
+            false,
+        );
+        let d = format!("{u:?}");
+        assert!(
+            !d.contains("alicex") && !d.contains("Alice") && !d.contains("hunter2x"),
+            "{d}"
+        );
+        let s = DesktopSession {
+            id: "gnome-secret-id".into(),
+            name: "GNOME token=hunter2x".into(),
+            kind: SessionKind::Wayland,
+            exec: "/usr/bin/x".into(),
+            source: "/x".into(),
+        };
+        let d = format!("{s:?}");
+        assert!(
+            !d.contains("gnome-secret-id") && !d.contains("GNOME") && !d.contains("hunter2x"),
+            "{d}"
+        );
+    }
+
+    #[test]
+    fn residual_capped_text_redacts_before_cap_and_shrinkage() {
+        // Secret straddling the 256 cap.
+        let text = format!("{} password=hunter2x", "x".repeat(248));
+        let capped = capped_text(text, 256);
+        assert!(!capped.contains("hunter"), "{capped}");
+        // Long secret shrinks, pulling a userinfo whose @
+        // sits past the wide scan into the retained text.
+        let text = format!("password={} alice:hunter2x@example.com", "y".repeat(600));
+        let capped = capped_text(text, 256);
+        assert!(
+            !capped.contains("alice") && !capped.contains("hunter"),
+            "{capped}"
+        );
+        let text = format!("password={} alice:hunter2x@example.com", "y".repeat(1900));
+        let capped = capped_text(text, 256);
+        assert!(
+            !capped.contains("alice") && !capped.contains("hunter"),
+            "{capped}"
+        );
+    }
+
+    #[test]
+    fn residual_announcement_redacts_secret_shaped_names() {
+        let users = vec![LoginUser::new(
+            "alicex",
+            format!("{} password=hunter2x", "A".repeat(58)),
+            1000,
+            "/bin/bash",
+            "",
+            false,
+        )];
+        let mut c = GreeterController::new(users, sample_sessions(), "s".into(), "s".into());
+        c.select_user(0);
+        assert!(!c.announcement.contains("hunter"), "{}", c.announcement);
+        let sessions = vec![DesktopSession {
+            id: "gnome".into(),
+            name: format!("{} https://alice:hunter2x@example.com", "B".repeat(40)),
+            kind: SessionKind::Wayland,
+            exec: "/usr/bin/x".into(),
+            source: "/x".into(),
+        }];
+        let mut c = GreeterController::new(sample_users(), sessions, "s".into(), "s".into());
+        c.select_session(0);
+        assert!(
+            !c.announcement.contains("hunter") && !c.announcement.contains("alice:"),
+            "{}",
+            c.announcement
+        );
     }
 }
