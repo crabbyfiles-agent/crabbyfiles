@@ -339,7 +339,7 @@ fn partition_cross_site(partition_key: &str, cookie_domain: &str) -> bool {
 }
 
 fn parse_cookie_url(raw: &str, what: &str) -> Result<ParsedUrl, String> {
-    if raw.chars().count() > MAX_FIELD_CHARS {
+    if raw.chars().take(MAX_FIELD_CHARS + 1).count() > MAX_FIELD_CHARS {
         return Err(format!("{what} url is past the length cap"));
     }
     let parsed =
@@ -405,7 +405,7 @@ fn normalize_top_level_site(raw: &str) -> Result<(String, String, String), Strin
 
 fn valid_cookie_name(name: &str) -> bool {
     !name.is_empty()
-        && name.chars().count() <= MAX_FIELD_CHARS
+        && name.chars().take(MAX_FIELD_CHARS + 1).count() <= MAX_FIELD_CHARS
         && !name.chars().any(|c| {
             !c.is_ascii()
                 || c.is_control()
@@ -439,7 +439,7 @@ fn normalize_domain(raw: &str) -> Result<String, String> {
         .trim_end_matches('.')
         .to_ascii_lowercase();
     if domain.is_empty()
-        || domain.chars().count() > 253
+        || domain.chars().take(253 + 1).count() > 253
         || domain.chars().any(|c| {
             c.is_control() || c.is_whitespace() || matches!(c, '/' | ':' | '@' | '#' | '?' | '*')
         })
@@ -917,7 +917,7 @@ impl ExtensionCookies {
         let path = match &details.path {
             Some(raw) => {
                 if !raw.starts_with('/')
-                    || raw.chars().count() > MAX_FIELD_CHARS
+                    || raw.chars().take(MAX_FIELD_CHARS + 1).count() > MAX_FIELD_CHARS
                     || raw.chars().any(|c| c.is_control() || c.is_whitespace())
                 {
                     return Err(format!("path \"{raw}\" is not an absolute cookie path"));

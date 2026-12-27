@@ -203,10 +203,13 @@ const SECRET_NAME_HINTS: [&str; 24] = [
 ];
 
 fn safe_form_kind(input_type: &str) -> Option<&'static str> {
-    let ty = input_type.trim().to_ascii_lowercase();
+    let ty = input_type.trim();
     // An empty type is a text input in HTML.
-    let ty = if ty.is_empty() { "text" } else { ty.as_str() };
-    SAFE_FORM_KINDS.iter().copied().find(|k| *k == ty)
+    let ty = if ty.is_empty() { "text" } else { ty };
+    SAFE_FORM_KINDS
+        .iter()
+        .copied()
+        .find(|k| ty.eq_ignore_ascii_case(k))
 }
 
 fn field_is_form_safe(name: &str, input: &FormFieldInput) -> Option<&'static str> {
@@ -214,8 +217,11 @@ fn field_is_form_safe(name: &str, input: &FormFieldInput) -> Option<&'static str
         return None;
     }
     let kind = safe_form_kind(&input.input_type)?;
-    let autocomplete = input.autocomplete.trim().to_ascii_lowercase();
-    if autocomplete.split_whitespace().any(|t| t == "off") {
+    if input
+        .autocomplete
+        .split_whitespace()
+        .any(|t| t.eq_ignore_ascii_case("off"))
+    {
         return None;
     }
     // Reuse the autofill classifier: sensitive kinds and
@@ -231,9 +237,17 @@ fn field_is_form_safe(name: &str, input: &FormFieldInput) -> Option<&'static str
     if classify(&info) != FieldKind::Unknown {
         return None;
     }
-    let hay = format!("{} {}", input.name, input.label)
-        .to_ascii_lowercase()
-        .replace(['-', '_'], " ");
+    // One allocation: fold case and separators while building.
+    let mut hay = String::with_capacity(input.name.len() + input.label.len() + 1);
+    for (i, part) in [&input.name, &input.label].into_iter().enumerate() {
+        if i > 0 {
+            hay.push(' ');
+        }
+        hay.extend(part.chars().map(|c| match c {
+            '-' | '_' => ' ',
+            c => c.to_ascii_lowercase(),
+        }));
+    }
     if SECRET_NAME_HINTS.iter().any(|h| hay.contains(h)) {
         return None;
     }
@@ -286,7 +300,10 @@ fn revalidate_form_field(field: &SafeFormField) -> Option<SafeFormField> {
 /// `data:`/`javascript:`/everything else is refused.
 pub fn validate_restore_url(url: &str, allow_file: bool) -> Option<String> {
     let normalized = storable_url(url, true)?;
-    if !allow_file && normalized.to_ascii_lowercase().starts_with("file:") {
+    if !allow_file
+        && normalized.len() >= 5
+        && normalized.as_bytes()[..5].eq_ignore_ascii_case(b"file:")
+    {
         return None;
     }
     Some(normalized)

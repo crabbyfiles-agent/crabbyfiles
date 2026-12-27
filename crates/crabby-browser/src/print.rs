@@ -247,28 +247,32 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let width = width.max(8);
     let mut lines = Vec::new();
     let mut cur = String::new();
+    let mut cur_chars = 0usize;
     for word in text.split_whitespace() {
         let mut word = word;
-        while word.chars().count() > width {
+        // Hard-split overlong words; the (width+1)-th char's
+        // byte index is the cut, found in one scan per chunk
+        // instead of recounting the whole remainder each time.
+        while let Some((cut, _)) = word.char_indices().nth(width) {
             if !cur.is_empty() {
                 lines.push(std::mem::take(&mut cur));
+                cur_chars = 0;
             }
-            let cut: String = word.chars().take(width).collect();
-            lines.push(cut);
-            word = &word[word
-                .char_indices()
-                .nth(width)
-                .map(|(i, _)| i)
-                .unwrap_or(word.len())..];
+            lines.push(word[..cut].to_string());
+            word = &word[cut..];
         }
+        let word_chars = word.chars().count();
         if cur.is_empty() {
             cur = word.to_string();
-        } else if cur.chars().count() + 1 + word.chars().count() <= width {
+            cur_chars = word_chars;
+        } else if cur_chars + 1 + word_chars <= width {
             cur.push(' ');
             cur.push_str(word);
+            cur_chars += 1 + word_chars;
         } else {
             lines.push(std::mem::take(&mut cur));
             cur = word.to_string();
+            cur_chars = word_chars;
         }
     }
     if !cur.is_empty() {
@@ -499,6 +503,20 @@ pub fn render_pdf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrap_text_long_words_and_exact_width_pin() {
+        let long = "x".repeat(25);
+        assert_eq!(
+            wrap_text(&long, 10),
+            vec!["x".repeat(10), "x".repeat(10), "x".repeat(5)]
+        );
+        assert_eq!(wrap_text("1234567890", 10), vec!["1234567890"]);
+        assert_eq!(wrap_text("aaa bbb cc", 8), vec!["aaa bbb", "cc"]);
+        assert_eq!(wrap_text("", 10), vec![""]);
+        // Multi-byte chars split on char boundaries.
+        assert_eq!(wrap_text(&"é".repeat(12), 10).len(), 2);
+    }
 
     #[test]
     fn range_parsing() {

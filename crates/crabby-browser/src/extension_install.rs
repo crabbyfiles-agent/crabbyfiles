@@ -175,7 +175,7 @@ impl ExtensionPolicy {
             }
         }
         for reason in self.blocked.values() {
-            if reason.chars().count() > MAX_INSTALL_TEXT_CHARS {
+            if reason.chars().take(MAX_INSTALL_TEXT_CHARS + 1).count() > MAX_INSTALL_TEXT_CHARS {
                 return Err("policy block reason is over the text cap".into());
             }
         }
@@ -503,7 +503,7 @@ impl ManagementPlan {
 // ---------------------------------------------------------------- flow
 
 fn truncate_text(text: &str) -> String {
-    if text.chars().count() <= MAX_INSTALL_TEXT_CHARS {
+    if text.chars().take(MAX_INSTALL_TEXT_CHARS + 1).count() <= MAX_INSTALL_TEXT_CHARS {
         return text.to_string();
     }
     text.chars().take(MAX_INSTALL_TEXT_CHARS).collect()
@@ -1648,7 +1648,9 @@ impl ExtensionInstallFlow {
                         return Err(format!("audit names invalid extension ID \"{id}\""));
                     };
                     let detail = unescape(detail)?;
-                    if detail.chars().count() > MAX_INSTALL_TEXT_CHARS {
+                    if detail.chars().take(MAX_INSTALL_TEXT_CHARS + 1).count()
+                        > MAX_INSTALL_TEXT_CHARS
+                    {
                         return Err("audit detail is over the text cap".into());
                     }
                     flow.audit.push(AuditEntry {

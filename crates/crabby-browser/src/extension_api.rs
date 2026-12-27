@@ -4006,7 +4006,9 @@ impl ExtensionApiHost {
                 };
                 if method == "setBadgeText" {
                     if let Some(text) = &text {
-                        if text.chars().count() > MAX_BADGE_TEXT_CHARS {
+                        if text.chars().take(MAX_BADGE_TEXT_CHARS + 1).count()
+                            > MAX_BADGE_TEXT_CHARS
+                        {
                             return Err(format!(
                                 "badge text exceeds {MAX_BADGE_TEXT_CHARS} characters"
                             ));
@@ -8387,7 +8389,7 @@ impl ExtensionApiHost {
                 ));
             }
             let badge_text = reader.field()?;
-            if badge_text.chars().count() > MAX_BADGE_TEXT_CHARS {
+            if badge_text.chars().take(MAX_BADGE_TEXT_CHARS + 1).count() > MAX_BADGE_TEXT_CHARS {
                 return Err("badge text past cap in extension API state".into());
             }
             let color_raw = reader.field()?;

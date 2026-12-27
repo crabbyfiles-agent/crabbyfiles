@@ -110,49 +110,74 @@ impl FieldInfo {
 /// name/id/label heuristics. Password-typed fields are always
 /// [`FieldKind::Password`], whatever the page claims.
 pub fn classify(field: &FieldInfo) -> FieldKind {
-    let ty = field.input_type.trim().to_ascii_lowercase();
-    if ty == "password" {
+    let ty = field.input_type.trim();
+    if ty.eq_ignore_ascii_case("password") {
         return FieldKind::Password;
     }
     // autocomplete may carry section/shipping prefixes; the last
     // token is the field token (WHATWG autofill grammar).
-    if let Some(token) = field
-        .autocomplete
-        .split_whitespace()
-        .last()
-        .map(|t| t.to_ascii_lowercase())
-    {
-        let kind = match token.as_str() {
-            "given-name" => Some(FieldKind::GivenName),
-            "family-name" => Some(FieldKind::FamilyName),
-            "name" => Some(FieldKind::FullName),
-            "email" => Some(FieldKind::Email),
-            "tel" | "tel-national" | "tel-country-code" => Some(FieldKind::Phone),
-            "street-address" | "address-line1" | "address-line2" => Some(FieldKind::StreetAddress),
-            "address-level2" => Some(FieldKind::City),
-            "address-level1" => Some(FieldKind::Region),
-            "postal-code" => Some(FieldKind::PostalCode),
-            "country" | "country-name" => Some(FieldKind::Country),
-            "username" => Some(FieldKind::Username),
-            "current-password" | "new-password" => Some(FieldKind::Password),
-            "one-time-code" => Some(FieldKind::OneTimeCode),
-            "cc-number" => Some(FieldKind::CardNumber),
-            "cc-exp" | "cc-exp-month" | "cc-exp-year" => Some(FieldKind::CardExpiry),
-            "cc-csc" => Some(FieldKind::CardCsc),
-            _ => None,
+    if let Some(token) = field.autocomplete.split_whitespace().last() {
+        let is = |words: &[&str]| words.iter().any(|w| token.eq_ignore_ascii_case(w));
+        let kind = if is(&["given-name"]) {
+            Some(FieldKind::GivenName)
+        } else if is(&["family-name"]) {
+            Some(FieldKind::FamilyName)
+        } else if is(&["name"]) {
+            Some(FieldKind::FullName)
+        } else if is(&["email"]) {
+            Some(FieldKind::Email)
+        } else if is(&["tel", "tel-national", "tel-country-code"]) {
+            Some(FieldKind::Phone)
+        } else if is(&["street-address", "address-line1", "address-line2"]) {
+            Some(FieldKind::StreetAddress)
+        } else if is(&["address-level2"]) {
+            Some(FieldKind::City)
+        } else if is(&["address-level1"]) {
+            Some(FieldKind::Region)
+        } else if is(&["postal-code"]) {
+            Some(FieldKind::PostalCode)
+        } else if is(&["country", "country-name"]) {
+            Some(FieldKind::Country)
+        } else if is(&["username"]) {
+            Some(FieldKind::Username)
+        } else if is(&["current-password", "new-password"]) {
+            Some(FieldKind::Password)
+        } else if is(&["one-time-code"]) {
+            Some(FieldKind::OneTimeCode)
+        } else if is(&["cc-number"]) {
+            Some(FieldKind::CardNumber)
+        } else if is(&["cc-exp", "cc-exp-month", "cc-exp-year"]) {
+            Some(FieldKind::CardExpiry)
+        } else if is(&["cc-csc"]) {
+            Some(FieldKind::CardCsc)
+        } else {
+            None
         };
         if let Some(k) = kind {
             return k;
         }
     }
-    match ty.as_str() {
-        "email" => return FieldKind::Email,
-        "tel" => return FieldKind::Phone,
-        _ => {}
+    if ty.eq_ignore_ascii_case("email") {
+        return FieldKind::Email;
     }
-    let hay = format!("{} {} {}", field.name, field.id, field.label)
-        .to_ascii_lowercase()
-        .replace(['-', '_'], " ");
+    if ty.eq_ignore_ascii_case("tel") {
+        return FieldKind::Phone;
+    }
+    // One allocation: fold ASCII case and `-`/`_` separators
+    // while building, instead of format + lowercase + replace.
+    let mut hay = String::with_capacity(field.name.len() + field.id.len() + field.label.len() + 2);
+    for (i, part) in [&field.name, &field.id, &field.label]
+        .into_iter()
+        .enumerate()
+    {
+        if i > 0 {
+            hay.push(' ');
+        }
+        hay.extend(part.chars().map(|c| match c {
+            '-' | '_' => ' ',
+            c => c.to_ascii_lowercase(),
+        }));
+    }
     let has = |words: &[&str]| words.iter().any(|w| hay.contains(w));
     // Sensitive first: a misread here must fail closed.
     if has(&["password", "passwd", "passcode"]) {
@@ -433,17 +458,18 @@ pub struct PlannedFill {
 /// HTTP only for loopback (local development); everything else
 /// (file:, data:, internal pages) no.
 pub fn origin_allows_autofill(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    if lower.starts_with("https://") {
+    let url = url.trim();
+    let bytes = url.as_bytes();
+    if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
         return true;
     }
-    if let Some(rest) = lower.strip_prefix("http://") {
-        let host = rest
+    if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        let host = url[7..]
             .split(['/', ':', '?', '#'])
             .next()
             .unwrap_or("")
             .trim_matches(|c| c == '[' || c == ']');
-        return matches!(host, "localhost" | "127.0.0.1" | "::1");
+        return host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "::1");
     }
     false
 }
@@ -494,6 +520,23 @@ pub fn plan_fill(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classify_and_origin_fold_case_without_changing_kind() {
+        let mut field = FieldInfo::default();
+        field.input_type = "PASSWORD".into();
+        assert_eq!(classify(&field), FieldKind::Password);
+        field.input_type = "text".into();
+        field.autocomplete = "section-x CC-NUMBER".into();
+        assert_eq!(classify(&field), FieldKind::CardNumber);
+        field.autocomplete = String::new();
+        field.name = "user-EMAIL_address".into();
+        assert_eq!(classify(&field), FieldKind::Email);
+        assert!(origin_allows_autofill("HTTPS://example.com/login"));
+        assert!(origin_allows_autofill("http://LOCALHOST:8080/login"));
+        assert!(!origin_allows_autofill("http://example.com/login"));
+        assert!(!origin_allows_autofill("file:///etc/passwd"));
+    }
 
     fn profile() -> AutofillProfile {
         AutofillProfile {

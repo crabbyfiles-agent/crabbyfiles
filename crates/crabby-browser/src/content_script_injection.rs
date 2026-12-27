@@ -406,7 +406,7 @@ fn validate_registration_id(id: &str) -> Result<(), String> {
     if id.is_empty() {
         return Err("content script registration id is empty".into());
     }
-    if id.chars().count() > MAX_REGISTRATION_ID_CHARS {
+    if id.chars().take(MAX_REGISTRATION_ID_CHARS + 1).count() > MAX_REGISTRATION_ID_CHARS {
         return Err(format!(
             "content script registration id past the cap of {MAX_REGISTRATION_ID_CHARS} chars"
         ));
@@ -438,11 +438,14 @@ fn validate_script_file(path: &str, css: bool) -> Result<String, String> {
             "content script {kind} file \"{path}\" is not a contained package-relative path"
         ));
     }
-    let lower = clean.to_ascii_lowercase();
+    let has_ext_ci = |ext: &str| {
+        clean.len() >= ext.len()
+            && clean.as_bytes()[clean.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
+    };
     let ext_ok = if css {
-        lower.ends_with(".css")
+        has_ext_ci(".css")
     } else {
-        lower.ends_with(".js") || lower.ends_with(".mjs")
+        has_ext_ci(".js") || has_ext_ci(".mjs")
     };
     if !ext_ok {
         return Err(format!(

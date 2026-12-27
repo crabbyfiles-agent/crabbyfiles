@@ -277,7 +277,7 @@ fn validate_title(title: &str, item_type: MenuItemType) -> Result<String, String
     if title.is_empty() {
         return Err("menu item title must not be empty".into());
     }
-    if title.chars().count() > MAX_MENU_TITLE_CHARS {
+    if title.chars().take(MAX_MENU_TITLE_CHARS + 1).count() > MAX_MENU_TITLE_CHARS {
         return Err(format!(
             "menu item title past the {MAX_MENU_TITLE_CHARS}-character cap"
         ));
@@ -319,7 +319,7 @@ fn parse_patterns(raw: &[String], what: &str) -> Result<Vec<MatchPattern>, Strin
 }
 
 fn validate_item_id(id: &str) -> Result<(), String> {
-    if id.is_empty() || id.chars().count() > MAX_MENU_ID_CHARS {
+    if id.is_empty() || id.chars().take(MAX_MENU_ID_CHARS + 1).count() > MAX_MENU_ID_CHARS {
         return Err(format!(
             "menu item id must be 1..={MAX_MENU_ID_CHARS} characters"
         ));
@@ -1170,7 +1170,7 @@ pub fn parse_shortcut(raw: &str, platform: ShortcutPlatform) -> Result<Shortcut,
     if raw.is_empty() {
         return Err("shortcut is empty".into());
     }
-    if raw.chars().count() > 64 {
+    if raw.chars().take(64 + 1).count() > 64 {
         return Err("shortcut past the length cap".into());
     }
     let mut shortcut = Shortcut {
@@ -1924,7 +1924,7 @@ impl ExtensionMenus {
             for _ in 0..command_count {
                 let name = reader.field()?;
                 if name.is_empty()
-                    || name.chars().count() > 128
+                    || name.chars().take(128 + 1).count() > 128
                     || name.chars().any(|c| c.is_control() || c.is_whitespace())
                 {
                     return Err(format!("invalid command name \"{name}\" in menu state"));
