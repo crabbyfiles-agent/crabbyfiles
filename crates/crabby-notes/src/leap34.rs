@@ -87,6 +87,10 @@ impl NoteHealth {
 pub fn note_health(store: &Store, now: i64) -> NoteHealth {
     let live: Vec<_> = store.notes.iter().filter(|n| !n.trashed).collect();
     let orphans: Vec<Id> = orphan_notes(store);
+    // Membership is checked once per live note below; a Vec
+    // `contains` made note_health quadratic in vault size
+    // when most notes are orphans.
+    let orphan_set: HashSet<Id> = orphans.iter().copied().collect();
     let broken = broken_links(store);
     let mut titles: BTreeMap<String, Vec<Id>> = BTreeMap::new();
     for note in &live {
@@ -145,7 +149,7 @@ pub fn note_health(store: &Store, now: i64) -> NoteHealth {
         if note.notebook_id.is_none() {
             health.unfiled_notes += 1;
         }
-        if orphans.contains(&note.id) {
+        if orphan_set.contains(&note.id) {
             push(
                 &mut health,
                 note.id,
@@ -241,34 +245,81 @@ pub fn tag_counts(store: &Store) -> BTreeMap<String, usize> {
 pub fn tag_merge_suggestions(store: &Store) -> Vec<TagMergeSuggestion> {
     let counts = tag_counts(store);
     let tags: Vec<&String> = counts.keys().collect();
-    let mut out = Vec::new();
-    for i in 0..tags.len() {
-        for j in (i + 1)..tags.len() {
-            let (a, b) = (tags[i], tags[j]);
-            let norm = |t: &str| t.replace(['-', '_'], "");
-            let reason = if norm(a) == norm(b) {
-                Some("separator variant".to_string())
-            } else if format!("{a}s") == *b || format!("{b}s") == *a {
-                Some("plural/singular variant".to_string())
-            } else if a.len() >= 4 && b.len() >= 4 && levenshtein(a, b) == 1 {
-                Some("edit distance 1 (likely typo)".to_string())
-            } else {
-                None
-            };
-            if let Some(reason) = reason {
-                let (from, to) = if counts[a] <= counts[b] {
-                    (a, b)
-                } else {
-                    (b, a)
-                };
-                out.push(TagMergeSuggestion {
-                    from_tag: from.clone(),
-                    to_tag: to.clone(),
-                    from_notes: counts[from],
-                    to_notes: counts[to],
-                    reason,
-                });
+    // Candidate pairs only, instead of comparing every pair of
+    // distinct tags (millions of norm allocations + full
+    // Levenshtein DP at a few thousand tags). Each rule below
+    // indexes exactly the pairs it can match, and candidates
+    // are then judged by the original rules in the original
+    // precedence, so the output is unchanged:
+    // - separator variant: same norm with `-`/`_` removed;
+    // - plural/singular: one tag is the other plus `s`;
+    // - edit distance 1: the tags share a single-deletion
+    //   variant (or one is a deletion variant of the other).
+    let mut candidates: std::collections::BTreeSet<(usize, usize)> = Default::default();
+    let mut add_pair =
+        |candidates: &mut std::collections::BTreeSet<(usize, usize)>, i: usize, j: usize| {
+            if i != j {
+                candidates.insert((i.min(j), i.max(j)));
             }
+        };
+    let index_of: HashMap<&str, usize> = tags
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.as_str(), i))
+        .collect();
+    let mut by_norm: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_deletion: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, tag) in tags.iter().enumerate() {
+        by_norm
+            .entry(tag.replace(['-', '_'], ""))
+            .or_default()
+            .push(i);
+        if let Some(&j) = index_of.get(format!("{tag}s").as_str()) {
+            add_pair(&mut candidates, i, j);
+        }
+        if tag.len() >= 4 {
+            by_deletion.entry((*tag).clone()).or_default().push(i);
+            for (pos, ch) in tag.char_indices() {
+                let mut variant = String::with_capacity(tag.len() - ch.len_utf8());
+                variant.push_str(&tag[..pos]);
+                variant.push_str(&tag[pos + ch.len_utf8()..]);
+                by_deletion.entry(variant).or_default().push(i);
+            }
+        }
+    }
+    for bucket in by_norm.values().chain(by_deletion.values()) {
+        for x in 0..bucket.len() {
+            for y in (x + 1)..bucket.len() {
+                add_pair(&mut candidates, bucket[x], bucket[y]);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (i, j) in candidates {
+        let (a, b) = (tags[i], tags[j]);
+        let norm = |t: &str| t.replace(['-', '_'], "");
+        let reason = if norm(a) == norm(b) {
+            Some("separator variant".to_string())
+        } else if format!("{a}s") == *b || format!("{b}s") == *a {
+            Some("plural/singular variant".to_string())
+        } else if a.len() >= 4 && b.len() >= 4 && levenshtein(a, b) == 1 {
+            Some("edit distance 1 (likely typo)".to_string())
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            let (from, to) = if counts[a] <= counts[b] {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            out.push(TagMergeSuggestion {
+                from_tag: from.clone(),
+                to_tag: to.clone(),
+                from_notes: counts[from],
+                to_notes: counts[to],
+                reason,
+            });
         }
     }
     out.sort_by(|x, y| {
