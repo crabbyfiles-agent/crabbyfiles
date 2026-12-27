@@ -41,6 +41,38 @@ version (currently 0.2.0, pre-release).
   Permissions matching no longer builds a lowercased
   haystack string per entry.
 
+### Chief 1341 cycle 2026-12-27: Store residuals -- wanted-ranges dedup indexed, droppable-parent substring semantics pinned
+
+- `plan_optional` wanted-ranges dedup is no longer a
+  linear scan: repeat wants for an already-included app
+  probe a per-app, per-kind hash index of raw range
+  texts instead of rescanning every range recorded for
+  that app (quadratic when many of the 4,096 capped
+  relations name one app). Semantics preserved exactly:
+  dedup key is (kind, raw range text), the first want's
+  reason is kept, the pinning want seeds the index, and
+  recorded order (the order soft-range misses are
+  reported in) is unchanged. Pinned at scale: 400 repeat
+  soft wants + 50 repeat required wants report each
+  missed soft range once, and 300 distinct soft ranges
+  are all recorded in order.
+- Droppable-parent attribution in `resolve_install_full`
+  is documented and test-pinned rather than changed:
+  blame for a blocker is substring matching over the
+  blocker text (a dependency id matches inside a longer
+  id, e.g. `li` inside `libx`, and inside
+  range/version/reason text; no token boundary), the
+  conflict site alone is anchored to the exact
+  `"<app> conflicts with "` prefix/suffix, and the
+  batch-resolver site matches the soft app's own id,
+  plain dependency ids, or declared conflict ids as
+  substrings. One drop per round, first match wins in
+  the documented orders, and a consumed blocker
+  surfaces in a later round if its cause survives the
+  drop. Tightening this would change which soft
+  inclusions drop versus which plans block, so the
+  current semantics are now explicit.
+
 ### Chief 1241 cycle 2026-12-27: Explorer grouping/filter residuals -- parse dedup, O(log groups) hit-testing, sigma candidates stop allocating
 
 - Residuals from the 1211 filter/grouping pass, all in
