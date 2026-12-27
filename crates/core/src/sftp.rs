@@ -1778,6 +1778,60 @@ fn stream_sftp_read_pipelined(
     }
 }
 
+/// Buffered whole-file read core behind
+/// [`SftpClient::read_file`], split out over
+/// [`SftpReadTransport`] so short-read/EOF/hostile behaviour is
+/// unit-testable without a server. It is the pipelined
+/// streaming core writing into a `Vec`, so the two paths
+/// cannot drift: a short DATA reply is not EOF (the gap it
+/// leaves is re-requested until the server answers EOF status
+/// or an empty DATA reply), DATA longer than requested,
+/// non-empty DATA past an EOF, and the other hostile shapes
+/// `parse_read_segment` names are refused, and every
+/// outstanding response is drained on termination so the
+/// session stays reusable. The buffer only grows with bytes
+/// actually delivered and never past `cap` (the one probe
+/// byte past `cap` is refused, not buffered), so no
+/// server-claimed length can drive an absurd allocation;
+/// offset arithmetic is the streaming core's checked/u128
+/// span logic. The streaming core's byte-cap refusal is
+/// mapped back to the buffered API's historic
+/// "file too large to buffer in memory" wording; with a
+/// `Vec` writer and a never-cancelling progress callback,
+/// the cap is the only `Unsupported` the core can return
+/// here (offset 0 + `cap` cannot overflow for any `cap`).
+fn buffered_sftp_read_all_capped(
+    cap: u64,
+    transport: &mut dyn SftpReadTransport,
+) -> Result<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    match stream_sftp_read_pipelined(0, cap, &mut out, &mut |_, _| true, transport) {
+        Ok(_) => Ok(out),
+        Err(SftpError::Unsupported(_)) => Err(SftpError::Unsupported(
+            "file too large to buffer in memory".into(),
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`SftpReadTransport`] over a live client's open handle,
+/// shared by the streaming and buffered read paths.
+struct ClientReadTransport<'a> {
+    client: &'a mut SftpClient,
+    handle: &'a [u8],
+}
+
+impl SftpReadTransport for ClientReadTransport<'_> {
+    fn send_read(&mut self, offset: u64, want: u32) -> Result<u32> {
+        let mut w = Writer::default();
+        w.string(self.handle).u64(offset).u32(want);
+        self.client.send_request(fxp::READ, &w.finish())
+    }
+    fn recv_packet(&mut self) -> Result<Vec<u8>> {
+        self.client.sftp_recv_packet()
+    }
+}
+
 pub struct SftpClient {
     transport: Transport,
     host_key: HostKeyInfo,
@@ -2415,7 +2469,20 @@ impl SftpClient {
         })
     }
 
-    /// Read a whole file into memory (pipelined READs).
+    /// Read a whole file into memory (pipelined READs, the
+    /// same core as [`SftpClient::read_file_to_writer`]).
+    /// A short DATA reply is not EOF: the gap it leaves is
+    /// re-requested until the server answers EOF status (an
+    /// empty DATA reply is also taken as EOF), so servers
+    /// that return less than requested do not truncate the
+    /// file. DATA longer than requested and non-empty DATA
+    /// past an EOF are refused by name. Files over
+    /// [`MAX_FILE_BYTES`] are refused as too large to buffer
+    /// (exactly that many bytes succeeds); the buffer only
+    /// grows with bytes actually delivered. On any
+    /// termination every outstanding response is drained, so
+    /// the session stays reusable; a transport error may
+    /// leave it unusable.
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
         let mut w = Writer::default();
         w.text(path).u32(FXF_READ).u32(0); // empty attrs
@@ -2494,20 +2561,6 @@ impl SftpClient {
         // for this read's responses. This read receives raw
         // packets and validates ids itself, bypassing `pending`.
         self.pending.clear();
-        struct ClientReadTransport<'a> {
-            client: &'a mut SftpClient,
-            handle: &'a [u8],
-        }
-        impl SftpReadTransport for ClientReadTransport<'_> {
-            fn send_read(&mut self, offset: u64, want: u32) -> Result<u32> {
-                let mut w = Writer::default();
-                w.string(self.handle).u64(offset).u32(want);
-                self.client.send_request(fxp::READ, &w.finish())
-            }
-            fn recv_packet(&mut self) -> Result<Vec<u8>> {
-                self.client.sftp_recv_packet()
-            }
-        }
         let mut transport = ClientReadTransport {
             client: self,
             handle,
@@ -2516,71 +2569,16 @@ impl SftpClient {
     }
 
     fn read_handle_all(&mut self, handle: &[u8]) -> Result<Vec<u8>> {
-        let mut chunks: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
-        let mut outstanding: HashMap<u32, u64> = HashMap::new(); // id -> offset
-        let mut next_offset: u64 = 0;
-        let mut eof_at: Option<u64> = None;
-        let mut total: u64 = 0;
-        while eof_at.is_none() || !outstanding.is_empty() {
-            while eof_at.is_none() && outstanding.len() < PIPELINE_DEPTH {
-                let mut w = Writer::default();
-                w.string(handle).u64(next_offset).u32(IO_CHUNK as u32);
-                let id = self.send_request(fxp::READ, &w.finish())?;
-                outstanding.insert(id, next_offset);
-                next_offset += IO_CHUNK as u64;
-                if next_offset > MAX_FILE_BYTES + IO_CHUNK as u64 {
-                    return Err(SftpError::Unsupported(
-                        "file too large to buffer in memory".into(),
-                    ));
-                }
-            }
-            let Some((&id, &offset)) = outstanding.iter().next() else {
-                break;
-            };
-            let response = self.recv_response(id)?;
-            outstanding.remove(&id);
-            if let Some((code, message)) = Self::status_of(&response) {
-                if code == status::EOF {
-                    eof_at = Some(eof_at.map_or(offset, |e: u64| e.min(offset)));
-                    continue;
-                }
-                return Err(SftpError::Status { code, message });
-            }
-            if response.first() != Some(&fxp::DATA) {
-                return proto("unexpected response to read");
-            }
-            let mut r = Reader::new(&response[5..]);
-            let data = r.string()?.to_vec();
-            if data.len() > IO_CHUNK {
-                return proto("read returned more than requested");
-            }
-            total += data.len() as u64;
-            if total > MAX_FILE_BYTES {
-                return Err(SftpError::Unsupported(
-                    "file too large to buffer in memory".into(),
-                ));
-            }
-            if data.len() < IO_CHUNK {
-                eof_at = Some(eof_at.map_or(offset + data.len() as u64, |e| {
-                    e.min(offset + data.len() as u64)
-                }));
-            }
-            chunks.insert(offset, data);
-        }
-        // Assemble in offset order, verifying contiguity.
-        let mut out = Vec::with_capacity(total as usize);
-        let mut expect = 0u64;
-        for (offset, data) in chunks {
-            if offset != expect {
-                if offset > expect && eof_at.map(|e| e <= expect).unwrap_or(false) {
-                    break; // chunks past EOF (empty reads raced ahead)
-                }
-                return proto("read chunks are not contiguous");
-            }
-            expect += data.len() as u64;
-            out.extend_from_slice(&data);
-        }
-        Ok(out)
+        // Same pending-drop as the streaming path: buffered
+        // responses can only belong to already-finished
+        // requests (ids are monotonic), and this read receives
+        // raw packets and validates ids itself.
+        self.pending.clear();
+        let mut transport = ClientReadTransport {
+            client: self,
+            handle,
+        };
+        buffered_sftp_read_all_capped(MAX_FILE_BYTES, &mut transport)
     }
 
     /// Write a whole file from memory (create/truncate, pipelined
@@ -4411,6 +4409,150 @@ mod tests {
         assert!(out.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8));
         assert!(client.pending.is_empty());
         assert_eq!(client.read_file("/home/alice/docs/big.bin").unwrap(), out);
+        client.disconnect();
+    }
+
+    // -- chief2041: buffered read_file short-read alignment ----
+
+    #[test]
+    fn chief2041_buffered_read_short_reads_assemble_full_file() {
+        // Short first reply (3 of IO_CHUNK bytes) with later
+        // segments already pipelined: the buffered read must
+        // gap-fill, not truncate at the short reply as the
+        // pre-alignment read_handle_all did.
+        let data: Vec<u8> = (0..(IO_CHUNK * 3 + 10) as u32)
+            .map(|i| (i % 241) as u8)
+            .collect();
+        let mut transport = Chief2011Transport::new(data.clone());
+        transport
+            .script
+            .insert(0, Chief2011Reply::Bytes(data[..3].to_vec()));
+        let out = buffered_sftp_read_all_capped(MAX_FILE_BYTES, &mut transport).unwrap();
+        assert_eq!(out, data);
+        assert!(
+            transport.sends.iter().any(|(off, _)| *off == 3),
+            "gap-fill request at offset 3: {:?}",
+            &transport.sends[..8]
+        );
+        assert!(transport.queue.is_empty(), "all responses consumed");
+
+        // Persistently short replies (7 bytes at a time, far
+        // under the requested IO_CHUNK) still assemble the
+        // whole file; offsets advance by bytes returned.
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let mut transport = Chief2011Transport::new(data.clone());
+        transport.max_reply = Some(7);
+        let out = buffered_sftp_read_all_capped(MAX_FILE_BYTES, &mut transport).unwrap();
+        assert_eq!(out, data);
+        assert!(
+            transport.sends.iter().any(|(off, _)| *off == 7),
+            "second request follows the short reply: {:?}",
+            &transport.sends[..8]
+        );
+        assert!(transport.queue.is_empty(), "all responses consumed");
+    }
+
+    #[test]
+    fn chief2041_buffered_read_eof_status_mid_file_ends_read() {
+        // Final chunk arrives short, then the gap-fill request
+        // at the true end answers SSH_FX_EOF status: that EOF
+        // (not the short reply) ends the read, with exactly
+        // the file's bytes assembled.
+        let data: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+        let mut transport = Chief2011Transport::new(data.clone());
+        let out = buffered_sftp_read_all_capped(MAX_FILE_BYTES, &mut transport).unwrap();
+        assert_eq!(out, data);
+        assert!(
+            transport
+                .sends
+                .iter()
+                .any(|(off, _)| *off == data.len() as u64),
+            "probe at the true end answered EOF: {:?}",
+            transport.sends
+        );
+        assert!(transport.queue.is_empty(), "all responses consumed");
+
+        // EOF status with non-empty DATA pipelined past it is a
+        // server inconsistency, refused by name rather than
+        // silently truncating or splicing.
+        let data: Vec<u8> = (0..(IO_CHUNK * 4) as u32)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut transport = Chief2011Transport::new(data);
+        transport
+            .script
+            .insert(IO_CHUNK as u64, Chief2011Reply::Eof);
+        let err = buffered_sftp_read_all_capped(MAX_FILE_BYTES, &mut transport).unwrap_err();
+        assert!(err.to_string().contains("data after eof"), "{err}");
+        assert!(transport.queue.is_empty(), "window drained on refusal");
+    }
+
+    #[test]
+    fn chief2041_buffered_read_hostile_overlong_data_refused() {
+        // DATA longer than the requested IO_CHUNK is refused
+        // by name (and dropped, not buffered), with the rest
+        // of the pipelined window drained.
+        let data: Vec<u8> = (0..(IO_CHUNK * 4) as u32)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut transport = Chief2011Transport::new(data);
+        transport
+            .script
+            .insert(0, Chief2011Reply::Bytes(vec![7u8; IO_CHUNK + 1]));
+        let err = buffered_sftp_read_all_capped(MAX_FILE_BYTES, &mut transport).unwrap_err();
+        assert!(err.to_string().contains("more than requested"), "{err}");
+        assert!(
+            err.to_string()
+                .contains(&format!("{} > {IO_CHUNK}", IO_CHUNK + 1)),
+            "{err}"
+        );
+        assert!(transport.queue.is_empty(), "window drained on refusal");
+
+        // Over the buffered cap (exercised at a small cap; the
+        // production cap is MAX_FILE_BYTES): refused with the
+        // buffered API's historic wording, window drained, so
+        // the buffer never grows past the cap.
+        let data: Vec<u8> = (0..100u8).collect();
+        let mut transport = Chief2011Transport::new(data);
+        let err = buffered_sftp_read_all_capped(10, &mut transport).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("file too large to buffer in memory"),
+            "{err}"
+        );
+        assert!(transport.queue.is_empty(), "window drained on cap refusal");
+    }
+
+    #[test]
+    fn chief2041_buffered_read_empty_file() {
+        // Every pipelined request answers EOF status: an empty
+        // file reads as an empty buffer, all responses
+        // consumed, no spin.
+        let mut transport = Chief2011Transport::new(Vec::new());
+        let out = buffered_sftp_read_all_capped(MAX_FILE_BYTES, &mut transport).unwrap();
+        assert!(out.is_empty());
+        assert!(transport.queue.is_empty(), "all responses consumed");
+
+        // Same through the live mock-server session, and the
+        // session stays reusable afterwards.
+        let server = spawn_mock(true);
+        let mut client = connect_mock(
+            &server,
+            &SftpAuth::Password("wonderland".into()),
+            &mut |_| true,
+        )
+        .unwrap();
+        client
+            .write_file("/home/alice/chief2041-empty.bin", &[])
+            .unwrap();
+        assert_eq!(
+            client.read_file("/home/alice/chief2041-empty.bin").unwrap(),
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            client.read_file("/home/alice/hello.txt").unwrap(),
+            b"hello sftp\n"
+        );
         client.disconnect();
     }
 
