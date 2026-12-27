@@ -128,6 +128,36 @@ pub struct HistoryEntry {
 pub struct History {
     entries: Vec<HistoryEntry>, // most recent first
     pub max_entries: usize,
+    /// URL -> generation, kept in sync by every mutator
+    /// below. Without it `record`/`remove` scan the whole
+    /// list comparing URL strings on every navigation.
+    ///
+    /// Generations are assigned consecutively, one per
+    /// `record` (a revisit takes a fresh generation, which
+    /// is what moves it to the front), never reused between
+    /// rebuilds, and `entries` is always in descending
+    /// generation order. Storing generations instead of
+    /// positions is what makes the index survive the
+    /// move-to-front shuffle: no other entry's generation
+    /// changes when positions shift. The position of a live
+    /// generation is recovered in `position_of_gen`. First
+    /// generation wins, matching the old linear `position`
+    /// semantics if a duplicate ever existed.
+    url_index: HashMap<String, u64>,
+    /// Generations removed since the last rebuild, sorted
+    /// ascending for binary-search rank queries. Bounded by
+    /// compaction in `maybe_compact`: it never holds more
+    /// than `entries.len() + 1` entries (or 64, whichever is
+    /// larger), so revisit churn cannot grow it without
+    /// limit.
+    removed_gens: Vec<u64>,
+    /// Next generation to assign. Compaction bounds it too:
+    /// generations are consumed one per `record`, and every
+    /// revisit retires its old generation into
+    /// `removed_gens`, so sustained recording triggers a
+    /// rebuild (resetting this to `entries.len()`) once
+    /// retirements outnumber the live entries.
+    next_gen: u64,
 }
 
 impl History {
@@ -135,7 +165,71 @@ impl History {
         Self {
             entries: Vec::new(),
             max_entries: 5_000,
+            url_index: HashMap::new(),
+            removed_gens: Vec::new(),
+            next_gen: 0,
         }
+    }
+
+    /// Rebuild the index from `entries`, renumbering
+    /// generations to descending positions. Used by the
+    /// bulk mutators (`restore`, `forget_host`,
+    /// `prune_before`), by the duplicate fallback in
+    /// `remove`, and as amortized compaction when retired
+    /// generations outnumber live entries. O(n) with a URL
+    /// clone per entry, so point mutations must not call it.
+    fn rebuild_index(&mut self) {
+        self.url_index.clear();
+        self.removed_gens.clear();
+        let n = self.entries.len() as u64;
+        for (index, e) in self.entries.iter().enumerate() {
+            self.url_index
+                .entry(e.url.clone())
+                .or_insert(n - 1 - index as u64);
+        }
+        self.next_gen = n;
+    }
+
+    /// Position in `entries` of a live generation.
+    /// Generations were assigned consecutively and
+    /// `entries` is descending generation order, so exactly
+    /// the live generations above `gen` precede it:
+    /// position = generations above - removed above.
+    /// O(log r) in removals since the last rebuild.
+    fn position_of_gen(&self, gen: u64) -> usize {
+        debug_assert!(gen < self.next_gen);
+        let removed_at_or_below = self.removed_gens.partition_point(|&r| r <= gen);
+        debug_assert!(self.removed_gens.binary_search(&gen).is_err());
+        let removed_above = self.removed_gens.len() - removed_at_or_below;
+        (self.next_gen - 1 - gen) as usize - removed_above
+    }
+
+    fn retire_gen(&mut self, gen: u64) {
+        let at = self.removed_gens.partition_point(|&r| r < gen);
+        self.removed_gens.insert(at, gen);
+    }
+
+    /// Amortized compaction: once retired generations
+    /// outnumber live entries, rebuild (O(entries),
+    /// generations reset to positions). The rebuild is
+    /// charged to the retirements that caused it -- more
+    /// retirements than live entries -- so recording stays
+    /// amortized O(1) in index work and `removed_gens`
+    /// stays bounded under revisit churn.
+    fn maybe_compact(&mut self) {
+        if self.removed_gens.len() > self.entries.len() && self.removed_gens.len() >= 64 {
+            self.rebuild_index();
+        }
+    }
+
+    /// True when the index cannot cover every entry, i.e. a
+    /// duplicate URL exists. Unreachable through the public
+    /// API (`record` dedupes, `restore` dedupes), but
+    /// `remove` checks it so its old remove-every-duplicate
+    /// semantics survive even then, via the
+    /// retain-and-rebuild fallback.
+    fn has_duplicate_keys(&self) -> bool {
+        self.url_index.len() != self.entries.len()
     }
 
     /// Record a visit. Internal/data/script pages are not
@@ -146,16 +240,32 @@ impl History {
             return;
         };
         let title = clean_display_text(title, MAX_TITLE_CHARS);
-        if let Some(pos) = self.entries.iter().position(|e| e.url == url) {
-            let mut e = self.entries.remove(pos);
+        if let Some(&gen) = self.url_index.get(&url) {
+            // Move to front in one memmove (no allocation,
+            // hashing, or string clones): the entries before
+            // it shift down one, the rest keep position.
+            // That shift is the unavoidable cost of an
+            // order-preserving contiguous `entries` slice;
+            // the old code paid it twice (remove + insert)
+            // plus a full URL-string scan to find the entry.
+            let pos = self.position_of_gen(gen);
+            self.entries[..=pos].rotate_right(1);
+            let e = &mut self.entries[0];
             e.visit_count = e.visit_count.saturating_add(1);
             e.last_visited = now;
             if !title.is_empty() {
                 e.title = title;
             }
-            self.entries.insert(0, e);
+            let fresh = self.next_gen;
+            self.next_gen += 1;
+            self.url_index.insert(url, fresh);
+            self.retire_gen(gen);
+            self.maybe_compact();
             return;
         }
+        let gen = self.next_gen;
+        self.next_gen += 1;
+        self.url_index.insert(url.clone(), gen);
         self.entries.insert(
             0,
             HistoryEntry {
@@ -170,7 +280,18 @@ impl History {
         } else {
             self.max_entries
         };
-        self.entries.truncate(cap);
+        if self.entries.len() > cap {
+            // Truncated tail entries retire their generations
+            // and leave the index, so a later revisit of a
+            // truncated URL records as new, as before.
+            let truncated: Vec<HistoryEntry> = self.entries.drain(cap..).collect();
+            for e in truncated {
+                if let Some(gen) = self.url_index.remove(&e.url) {
+                    self.retire_gen(gen);
+                }
+            }
+            self.maybe_compact();
+        }
     }
 
     pub fn entries(&self) -> &[HistoryEntry] {
@@ -195,14 +316,29 @@ impl History {
 
     /// Most-visited first (ties broken by recency) — start-page tiles.
     pub fn top_sites(&self, n: usize) -> Vec<&HistoryEntry> {
-        let mut sorted: Vec<&HistoryEntry> = self.entries.iter().collect();
-        sorted.sort_by(|a, b| {
-            b.visit_count
-                .cmp(&a.visit_count)
-                .then(b.last_visited.cmp(&a.last_visited))
-        });
-        sorted.truncate(n);
-        sorted
+        if n == 0 {
+            return Vec::new();
+        }
+        // Position is the final tiebreak, reproducing the
+        // old stable sort over the most-recent-first list
+        // exactly (equal count and timestamp keeps recency
+        // order). With the tiebreak explicit, the top `n`
+        // can be selected in O(entries) instead of sorting
+        // all 5,000 for a handful of tiles; only the
+        // selected prefix is sorted.
+        let mut indexed: Vec<(usize, &HistoryEntry)> = self.entries.iter().enumerate().collect();
+        let by_rank = |a: &(usize, &HistoryEntry), b: &(usize, &HistoryEntry)| {
+            b.1.visit_count
+                .cmp(&a.1.visit_count)
+                .then(b.1.last_visited.cmp(&a.1.last_visited))
+                .then(a.0.cmp(&b.0))
+        };
+        if n < indexed.len() {
+            indexed.select_nth_unstable_by(n, by_rank);
+            indexed.truncate(n);
+        }
+        indexed.sort_by(by_rank);
+        indexed.into_iter().map(|(_, e)| e).collect()
     }
 
     /// Remove one URL. The input is normalized the same way
@@ -211,9 +347,26 @@ impl History {
     /// removes it (the credentials themselves never stored).
     pub fn remove(&mut self, url: &str) -> bool {
         let target = storable_url(url, false).unwrap_or_else(|| url.to_string());
-        let before = self.entries.len();
-        self.entries.retain(|e| e.url != target);
-        self.entries.len() != before
+        if self.has_duplicate_keys() {
+            // Unreachable via the public API; keep the old
+            // remove-every-duplicate semantics verbatim.
+            let before = self.entries.len();
+            self.entries.retain(|e| e.url != target);
+            let removed = self.entries.len() != before;
+            if removed {
+                self.rebuild_index();
+            }
+            return removed;
+        }
+        let Some(&gen) = self.url_index.get(&target) else {
+            return false;
+        };
+        let pos = self.position_of_gen(gen);
+        self.entries.remove(pos);
+        self.url_index.remove(&target);
+        self.retire_gen(gen);
+        self.maybe_compact();
+        true
     }
 
     /// Forget every entry from one host (case-insensitive,
@@ -251,21 +404,46 @@ impl History {
             return 0;
         }
         let before = self.entries.len();
-        self.entries
-            .retain(|e| stored_host(&e.url).trim_matches(['[', ']']).to_lowercase() != want);
-        before - self.entries.len()
+        self.entries.retain(|e| {
+            // ASCII fast path avoids a lowercase allocation
+            // per entry; stored hosts are URL-parser output
+            // (punycode/ASCII in practice). The fallback
+            // keeps the exact Unicode-lowercase comparison
+            // for any non-ASCII host or query.
+            let host = stored_host(&e.url).trim_matches(['[', ']']);
+            if host.is_ascii() && want.is_ascii() {
+                !host.eq_ignore_ascii_case(&want)
+            } else {
+                host.to_lowercase() != want
+            }
+        });
+        let removed = before - self.entries.len();
+        if removed > 0 {
+            // Bulk clear-by-filter is already O(entries);
+            // rebuilding the index in the same pass class
+            // keeps every mutator's index invariant simple.
+            self.rebuild_index();
+        }
+        removed
     }
 
     /// Drop entries last visited before `cutoff`. Returns count.
     pub fn prune_before(&mut self, cutoff: u64) -> usize {
         let before = self.entries.len();
         self.entries.retain(|e| e.last_visited >= cutoff);
-        before - self.entries.len()
+        let removed = before - self.entries.len();
+        if removed > 0 {
+            self.rebuild_index();
+        }
+        removed
     }
 
     pub fn clear(&mut self) -> usize {
         let n = self.entries.len();
         self.entries.clear();
+        self.url_index.clear();
+        self.removed_gens.clear();
+        self.next_gen = 0;
         n
     }
 
@@ -290,6 +468,7 @@ impl History {
             })
             .take(self.max_entries)
             .collect();
+        self.rebuild_index();
     }
 }
 
@@ -1348,6 +1527,35 @@ fn percent_decode(s: &str) -> String {
 pub struct Downloads {
     items: Vec<Download>, // newest first
     next_id: u64,
+    /// Download id -> sequence number, kept in sync by
+    /// every mutator below. Without it every per-download
+    /// operation (`get`, progress `advance`/`note_held`,
+    /// pause/resume/cancel/fail, completion) scans the
+    /// whole list, so progress reporting for many concurrent
+    /// downloads is quadratic at the 1,000 cap.
+    ///
+    /// Sequence numbers are assigned consecutively on
+    /// `start`, never reused between rebuilds, and `items`
+    /// is always in descending sequence order (newest
+    /// first). Storing sequences instead of positions is
+    /// what makes the index survive `insert(0)` and
+    /// pruning: no other entry's sequence changes when
+    /// positions shift. The position of a live sequence is
+    /// recovered in `position_of_seq`.
+    id_index: HashMap<u64, u64>,
+    /// Sequence numbers removed since the last rebuild,
+    /// sorted ascending for binary-search rank queries.
+    /// Bounded by compaction in `remove_at_seq`: it never
+    /// holds more than `items.len() + 1` entries (or 64,
+    /// whichever is larger), so start/prune churn cannot
+    /// grow it without limit.
+    removed_seqs: Vec<u64>,
+    /// Next sequence to assign. Compaction bounds it too:
+    /// sequences are consumed one per `start`, starts past
+    /// the cap prune an entry first, and prunes trigger a
+    /// rebuild (resetting this to `items.len()`) once
+    /// removals outnumber the live items.
+    next_seq: u64,
 }
 
 impl Downloads {
@@ -1355,25 +1563,103 @@ impl Downloads {
         Self {
             items: Vec::new(),
             next_id: 1,
+            id_index: HashMap::new(),
+            removed_seqs: Vec::new(),
+            next_seq: 0,
         }
+    }
+
+    /// Rebuild the index from `items`, renumbering
+    /// sequences to descending positions. Used by the bulk
+    /// mutators (`restore`, `clear_finished`), by the
+    /// duplicate fallback in `get`/`get_mut`, and as
+    /// amortized compaction when removals outnumber live
+    /// items. O(n), so point mutations must not call it.
+    fn rebuild_index(&mut self) {
+        self.id_index.clear();
+        self.removed_seqs.clear();
+        let n = self.items.len() as u64;
+        for (index, d) in self.items.iter().enumerate() {
+            self.id_index.entry(d.id).or_insert(n - 1 - index as u64);
+        }
+        self.next_seq = n;
+    }
+
+    /// Position in `items` of a live sequence number.
+    /// Sequences were assigned consecutively and `items`
+    /// is descending sequence order, so exactly the live
+    /// sequences above `seq` precede it: position =
+    /// sequences above - removed above. O(log r) in
+    /// removals since the last rebuild.
+    fn position_of_seq(&self, seq: u64) -> usize {
+        debug_assert!(seq < self.next_seq);
+        debug_assert!(self.removed_seqs.binary_search(&seq).is_err());
+        let removed_at_or_below = self.removed_seqs.partition_point(|&r| r <= seq);
+        let removed_above = self.removed_seqs.len() - removed_at_or_below;
+        (self.next_seq - 1 - seq) as usize - removed_above
+    }
+
+    /// True when the index cannot cover every item, i.e. a
+    /// duplicate id exists. Unreachable through the public
+    /// API (ids are monotonic, `restore` renumbers), but
+    /// `get`/`get_mut` check it so their old
+    /// first-match-wins linear semantics survive even then.
+    fn has_duplicate_keys(&self) -> bool {
+        self.id_index.len() != self.items.len()
+    }
+
+    /// Remove the download with live sequence `seq`,
+    /// preserving the order of the rest. Index work is
+    /// O(1): only the removed download's own id entry is
+    /// deleted. Compaction mirrors `History`: once
+    /// removals outnumber live items, rebuild, charged to
+    /// the removals that caused it.
+    fn remove_at_seq(&mut self, seq: u64) -> Download {
+        let position = self.position_of_seq(seq);
+        let removed = self.items.remove(position);
+        self.id_index.remove(&removed.id);
+        let at = self.removed_seqs.partition_point(|&r| r < seq);
+        self.removed_seqs.insert(at, seq);
+        if self.removed_seqs.len() > self.items.len() && self.removed_seqs.len() >= 64 {
+            self.rebuild_index();
+        }
+        removed
     }
 
     pub fn start(&mut self, url: &str, total_bytes: Option<u64>, now: u64) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         // Cap the list: prune oldest finished first, then oldest.
+        // The victim search scans from the oldest end; it is
+        // bounded by the 1,000 cap and runs once per start,
+        // unlike the per-progress-chunk lookups the index
+        // accelerates.
         while self.items.len() >= MAX_DOWNLOADS {
             let victim = self
                 .items
                 .iter()
                 .rposition(|d| d.state.is_finished())
                 .unwrap_or(self.items.len() - 1);
-            self.items.remove(victim);
+            let victim_id = self.items[victim].id;
+            match self.id_index.get(&victim_id) {
+                Some(&seq) if !self.has_duplicate_keys() => {
+                    self.remove_at_seq(seq);
+                }
+                _ => {
+                    // Duplicate-id fallback (unreachable via
+                    // the public API): old remove + rebuild.
+                    self.items.remove(victim);
+                    self.rebuild_index();
+                }
+            }
         }
         // A data: source URL is the file body itself; never
         // persist it into the profile/download list.
         let source_url =
             storable_url(url, false).unwrap_or_else(|| "data: (embedded download)".to_string());
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.id_index.insert(id, seq);
         self.items.insert(
             0,
             Download {
@@ -1570,7 +1856,7 @@ impl Downloads {
     /// restarts from byte 0 (validators dropped with them).
     /// Returns the plan the fetch layer must follow.
     pub fn retry(&mut self, id: u64) -> Option<ResumePlan> {
-        let plan = self.items.iter().find(|d| d.id == id)?.resume_plan();
+        let plan = self.get(id)?.resume_plan();
         if matches!(plan, ResumePlan::NotResumable { .. }) {
             return None;
         }
@@ -1587,7 +1873,12 @@ impl Downloads {
     }
 
     pub fn get(&self, id: u64) -> Option<&Download> {
-        self.items.iter().find(|d| d.id == id)
+        if self.has_duplicate_keys() {
+            return self.items.iter().find(|d| d.id == id);
+        }
+        self.id_index
+            .get(&id)
+            .map(|&seq| &self.items[self.position_of_seq(seq)])
     }
 
     /// Queued (retry planned) -> Active: the GUI ranged
@@ -1638,10 +1929,7 @@ impl Downloads {
     }
 
     pub fn resume_plan(&self, id: u64) -> Option<ResumePlan> {
-        self.items
-            .iter()
-            .find(|d| d.id == id)
-            .map(|d| d.resume_plan())
+        self.get(id).map(|d| d.resume_plan())
     }
 
     pub fn items(&self) -> &[Download] {
@@ -1661,7 +1949,12 @@ impl Downloads {
     }
 
     fn get_mut(&mut self, id: u64) -> Option<&mut Download> {
-        self.items.iter_mut().find(|d| d.id == id)
+        if self.has_duplicate_keys() {
+            return self.items.iter_mut().find(|d| d.id == id);
+        }
+        let seq = *self.id_index.get(&id)?;
+        let position = self.position_of_seq(seq);
+        Some(&mut self.items[position])
     }
 
     /// Advance progress; reaching the total completes the download.
@@ -1738,12 +2031,21 @@ impl Downloads {
     pub fn clear_finished(&mut self) -> usize {
         let before = self.items.len();
         self.items.retain(|d| !d.state.is_finished());
-        before - self.items.len()
+        let removed = before - self.items.len();
+        if removed > 0 {
+            // Bulk clear is already O(items); rebuild in
+            // the same pass class.
+            self.rebuild_index();
+        }
+        removed
     }
 
     pub fn clear_all(&mut self) -> usize {
         let n = self.items.len();
         self.items.clear();
+        self.id_index.clear();
+        self.removed_seqs.clear();
+        self.next_seq = 0;
         n
     }
 
@@ -1785,6 +2087,7 @@ impl Downloads {
             d.id = (i + 1) as u64;
         }
         self.next_id = self.items.len() as u64 + 1;
+        self.rebuild_index();
     }
 }
 
@@ -2523,5 +2826,221 @@ mod tests {
         assert_eq!(h.forget_host("sub.example.com."), 1);
         assert_eq!(h.len(), 1);
         assert_eq!(h.entries()[0].url, "https://other.example/c");
+    }
+    #[test]
+    fn chief1111_history_index_churn_matches_naive_model() {
+        // The generation index must reproduce the old
+        // linear-scan record/remove/forget/prune semantics
+        // exactly under churn, including cap truncation,
+        // move-to-front revisits, and compaction rebuilds
+        // (small cap, so retirements outnumber live entries
+        // constantly). The model is the old implementation
+        // written out plainly.
+        let mut h = History::new();
+        h.max_entries = 25;
+        let mut model: Vec<HistoryEntry> = Vec::new();
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for step in 0..3_000u64 {
+            let pick = next() % 40;
+            let url = format!("https://h{}.example/p{pick}", pick % 5);
+            match next() % 10 {
+                0..=5 => {
+                    let title = if next() % 4 == 0 {
+                        String::new()
+                    } else {
+                        format!("Title {pick} v{step}")
+                    };
+                    h.record(&url, &title, step);
+                    if let Some(pos) = model.iter().position(|e| e.url == url) {
+                        let mut e = model.remove(pos);
+                        e.visit_count += 1;
+                        e.last_visited = step;
+                        if !title.is_empty() {
+                            e.title = title;
+                        }
+                        model.insert(0, e);
+                    } else {
+                        model.insert(
+                            0,
+                            HistoryEntry {
+                                title: if title.is_empty() { url.clone() } else { title },
+                                url,
+                                last_visited: step,
+                                visit_count: 1,
+                            },
+                        );
+                        model.truncate(25);
+                    }
+                }
+                6 => {
+                    assert_eq!(h.remove(&url), model.iter().any(|e| e.url == url));
+                    model.retain(|e| e.url != url);
+                }
+                7 => {
+                    let host = format!("h{}.example", pick % 5);
+                    let before = model.len();
+                    model.retain(|e| stored_host(&e.url) != host);
+                    assert_eq!(h.forget_host(&host), before - model.len());
+                }
+                8 => {
+                    let cutoff = step.saturating_sub(50);
+                    let before = model.len();
+                    model.retain(|e| e.last_visited >= cutoff);
+                    assert_eq!(h.prune_before(cutoff), before - model.len());
+                }
+                _ => {
+                    // Restore of the current contents is a
+                    // no-op semantically and rebuilds the index.
+                    let snapshot = h.entries().to_vec();
+                    h.restore(snapshot);
+                }
+            }
+            assert_eq!(h.entries(), model.as_slice(), "step {step}");
+            assert!(
+                h.removed_gens.len() <= h.len() || h.removed_gens.len() < 64,
+                "retired generations unbounded at step {step}"
+            );
+            assert_eq!(h.url_index.len(), h.len());
+        }
+    }
+
+    #[test]
+    fn chief1111_history_top_sites_selection_matches_full_sort() {
+        // Partial selection must match the old stable full
+        // sort for every n, including count/timestamp ties
+        // (recency order wins) and n past the end.
+        let mut h = History::new();
+        let entries: Vec<HistoryEntry> = (0..60)
+            .map(|i| HistoryEntry {
+                url: format!("https://example.com/{i}"),
+                title: format!("T{i}"),
+                last_visited: 1_000 - (i % 7) as u64,
+                visit_count: (i % 5) as u32 + 1,
+            })
+            .collect();
+        h.restore(entries);
+        let mut expected: Vec<&HistoryEntry> = h.entries().iter().collect();
+        expected.sort_by(|a, b| {
+            b.visit_count
+                .cmp(&a.visit_count)
+                .then(b.last_visited.cmp(&a.last_visited))
+        });
+        for n in 0..=h.len() + 2 {
+            let got: Vec<&str> = h.top_sites(n).iter().map(|e| e.url.as_str()).collect();
+            let want: Vec<&str> = expected.iter().take(n).map(|e| e.url.as_str()).collect();
+            assert_eq!(got, want, "n={n}");
+        }
+    }
+
+    #[test]
+    fn chief1111_downloads_index_prune_and_churn() {
+        // Cap pruning takes the oldest finished first, then
+        // the oldest overall; the id index tracks every
+        // survivor through pruning, clearing, and restore.
+        let mut d = Downloads::new();
+        for i in 0..MAX_DOWNLOADS {
+            d.start(&format!("https://example.com/f{i}.bin"), Some(10), i as u64);
+        }
+        assert_eq!(d.len(), MAX_DOWNLOADS);
+        assert!(d.complete(1, 10, "/tmp/f0.bin"));
+        assert!(d.complete(2, 10, "/tmp/f1.bin"));
+        let new_id = d.start("https://example.com/new.bin", Some(10), 2_000);
+        assert_eq!(d.len(), MAX_DOWNLOADS);
+        assert!(d.get(1).is_none(), "oldest finished pruned first");
+        assert!(d.get(2).is_some());
+        d.start("https://example.com/new2.bin", Some(10), 2_001);
+        assert!(d.get(2).is_none());
+        d.start("https://example.com/new3.bin", Some(10), 2_002);
+        assert!(d.get(3).is_none(), "then oldest overall");
+        assert_eq!(d.get(new_id).unwrap().filename, "new.bin");
+        // Every live id resolves to its own row, newest first.
+        for (pos, item) in d.items().iter().enumerate() {
+            assert_eq!(d.get(item.id).unwrap().id, item.id);
+            if pos > 0 {
+                assert!(d.items()[pos - 1].started >= item.started);
+            }
+        }
+        assert!(d.get(u64::MAX).is_none());
+        assert!(
+            d.removed_seqs.len() <= d.len() || d.removed_seqs.len() < 64,
+            "retired sequences unbounded"
+        );
+
+        // Churn across the cap with mixed transitions; the
+        // index must never resolve an id to the wrong row.
+        let mut state = 0x0fed_cba9_8765_4321u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for step in 0..2_000u64 {
+            match next() % 6 {
+                0 => {
+                    d.start(
+                        &format!("https://example.com/c{step}.bin"),
+                        Some(100),
+                        3_000 + step,
+                    );
+                }
+                1 => {
+                    if let Some(item) = d.items().get(next() % d.len().max(1)) {
+                        let id = item.id;
+                        d.advance(id, 50);
+                    }
+                }
+                2 => {
+                    if let Some(item) = d.items().get(next() % d.len().max(1)) {
+                        let id = item.id;
+                        let _ = d.pause(id) || d.resume(id) || d.cancel(id);
+                    }
+                }
+                3 => {
+                    if let Some(item) = d.items().get(next() % d.len().max(1)) {
+                        let id = item.id;
+                        d.fail(id, "boom");
+                    }
+                }
+                4 => {
+                    d.clear_finished();
+                }
+                _ => {
+                    if let Some(item) = d.items().get(next() % d.len().max(1)) {
+                        let id = item.id;
+                        assert_eq!(d.get(id).unwrap().id, id);
+                        assert_eq!(d.resume_plan(id).is_some(), true);
+                    }
+                }
+            }
+            assert!(d.len() <= MAX_DOWNLOADS);
+            assert_eq!(d.id_index.len(), d.len(), "step {step}");
+        }
+        for item in d.items() {
+            assert_eq!(d.get(item.id).unwrap().id, item.id);
+        }
+
+        // Restore renumbers ids; clear_all keeps the id
+        // counter (old semantics) and the index follows.
+        let snapshot: Vec<Download> = d.items().to_vec();
+        let mut restored = Downloads::new();
+        restored.restore(snapshot);
+        for (pos, item) in restored.items().iter().enumerate() {
+            assert_eq!(item.id, pos as u64 + 1);
+            assert_eq!(restored.get(item.id).unwrap().id, item.id);
+        }
+        let before_next = restored.next_id;
+        let restored_len = restored.len();
+        assert_eq!(restored.clear_all(), restored_len);
+        assert!(restored.is_empty());
+        let id = restored.start("https://example.com/after.bin", None, 9_999);
+        assert_eq!(id, before_next);
+        assert_eq!(restored.get(id).unwrap().filename, "after.bin");
     }
 }

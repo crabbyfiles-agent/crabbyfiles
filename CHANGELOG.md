@@ -6,6 +6,28 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1111 cycle 2026-12-27: Browser history/downloads indexes
+
+- Residual from the bookmark indexing work (#2021/#2033):
+  library history `record`/`remove` scanned every entry
+  comparing URL strings per navigation, downloads
+  `get`/`get_mut` scanned the whole list per progress
+  report, and the extension history store scanned all
+  items per lookup, all visits per referring-visit check,
+  and rescanned every visit per cap prune (quadratic when
+  a bulk seed landed over the 100,000-visit cap). All
+  three stores now carry sequence indexes in the bookmark
+  pattern (positions recovered by rank over a bounded
+  retired-sequence list, amortized compaction), the
+  extension store caches last-visit times and the total
+  visit count, cap enforcement is batched with bounded
+  candidate selection, `top_sites` selects instead of
+  fully sorting, and persisted-state loading attaches
+  visits through an id map. Ordering, duplicates,
+  counts, eviction/prune choices, and persistence format
+  are unchanged, pinned by churn/equivalence tests
+  against a naive model and serialize round-trips.
+
 ### Chief 1041 cycle 2026-12-27: Search entry labels fold once
 
 - Residual from the fold-once exclusion work: every
