@@ -178,13 +178,18 @@ impl Manifest {
         // this build can claim to have read.
         let header_ok = match lines.next() {
             Some(header) => {
-                let parts: Vec<&str> = header.split('\t').collect();
+                let parts: Vec<&str> = header.splitn(5, '\t').collect();
                 match parts.as_slice() {
                     ["crabby-index-manifest", schema, built, label]
                         if crate::model::canonical_u64(schema)
                             == Some(u64::from(MANIFEST_VERSION))
                             && crate::model::canonical_i64(built).is_some_and(|t| t >= 0)
                             && !label.trim().is_empty()
+                            // The writer caps the stored label
+                            // at 512 chars (`stored_label`); a
+                            // longer one is foreign, not
+                            // retained whole.
+                            && label.chars().take(513).count() <= 512
                             && !label
                                 .chars()
                                 .any(|c| c.is_control() || crate::model::is_format_char(c)) =>
@@ -209,6 +214,14 @@ impl Manifest {
         // multiple are counted skipped, not parsed.
         let mut lines = lines.peekable();
         for line in lines.by_ref().take(MAX_SCAN_ENTRIES * 2) {
+            // A valid line is bounded (two numbers + a
+            // capped relative path); an oversized line is
+            // skipped evidence, never scanned whole by
+            // `valid_rel_path`.
+            if line.len() > MAX_REL_PATH_CHARS * 4 + 64 {
+                m.skipped_lines += 1;
+                continue;
+            }
             let parts: Vec<&str> = line.splitn(3, '\t').collect();
             let parsed = (|| {
                 let [size, mtime, rel] = parts.as_slice() else {
@@ -2929,6 +2942,33 @@ mod proof65_tests {
         let back = Manifest::from_text(&forged.to_text());
         assert!(!back.entries.contains_key("forged.txt"));
         assert!(!back.entries.contains_key("forged2.txt"));
+    }
+
+    #[test]
+    fn manifest_header_label_and_entry_lines_are_bounded() {
+        // The writer caps the stored label at 512 chars; a
+        // longer header label is foreign, not retained whole.
+        let ok_label = "l".repeat(512);
+        let m = Manifest::from_text(&format!(
+            "crabby-index-manifest\t1\t9\t{ok_label}\n1\t2\tok.txt\n"
+        ));
+        assert_eq!(m.entries.len(), 1);
+        assert_eq!(m.root_label, ok_label);
+        let big_label = "l".repeat(100_000);
+        let m = Manifest::from_text(&format!(
+            "crabby-index-manifest\t1\t9\t{big_label}\n1\t2\tok.txt\n"
+        ));
+        assert!(m.entries.is_empty());
+        assert!(m.incomplete);
+        assert!(m.root_label.len() <= 512);
+        // An oversized entry line is skipped evidence; the
+        // valid line after it still loads.
+        let tabs = "\t".repeat(100_000);
+        let m = Manifest::from_text(&format!(
+            "crabby-index-manifest\t1\t9\thome\n{tabs}\n1\t2\tok.txt\n"
+        ));
+        assert_eq!(m.entries.len(), 1);
+        assert_eq!(m.skipped_lines, 1);
     }
 }
 
