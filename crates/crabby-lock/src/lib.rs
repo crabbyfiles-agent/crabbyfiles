@@ -67,7 +67,8 @@ pub use persist::{
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use shell::{
     accessibility_tree, diagnose, initial_focus, is_clean_label, is_healthy, next_focus,
-    sanitize_display_text, AccessNode, AccessRole, Diagnostic, DiagnosticSeverity, MAX_LABEL_CHARS,
+    redact_display_secrets, sanitize_display_text, sanitize_redacted, AccessNode, AccessRole,
+    Diagnostic, DiagnosticSeverity, MAX_LABEL_CHARS,
 };
 pub use time::{
     civil_from_unix, discover_offset_min, format_countdown, format_date_long, format_time, Civil,

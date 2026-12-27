@@ -771,8 +771,7 @@ impl App {
             "Live feeds: no login users found in /etc/passwd. No auth backend; unlock fails closed."
                 .into()
         } else {
-            "Live feeds. No auth backend wired; unlock fails closed (see --auth=unix-chkpwd)."
-                .into()
+            "Live feeds. No auth backend wired; unlock fails closed (see the auth option).".into()
         };
         let mut app = Self {
             kind,
@@ -2910,7 +2909,7 @@ fn draw_lock_panel(
         text.draw(
             p,
             if app.auth_chkpwd {
-                "Auth: unix_chkpwd (current user)"
+                "Backend: unix_chkpwd (current user)"
             } else {
                 "Auth backend: none (fails closed)"
             },
@@ -6312,5 +6311,17 @@ mod depth2_tests {
         let out = display_text("note password=hunter2hunter2", 20, "");
         assert!(!out.contains("hunter"), "{out}");
         assert_eq!(display_text("Secret Track", 48, "?"), "Secret Track");
+        // Residuals: physical display uses the same strong
+        // engine as the agent facade, not exact-key matching.
+        for (text, secret) in [
+            ("db_password=hunter2pw", "hunter2pw"),
+            ("x-api-key: abcdef123456", "abcdef123456"),
+            ("Cookie: session=abcdef123456", "abcdef123456"),
+            ("passphrase = correct horse", "correct horse"),
+            ("//alice:hunter2pw@example.com", "hunter2pw"),
+        ] {
+            let out = display_text(text, 48, "?");
+            assert!(!out.contains(secret), "{text} -> {out}");
+        }
     }
 }

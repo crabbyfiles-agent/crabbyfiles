@@ -1657,7 +1657,10 @@ impl std::fmt::Debug for IdleTracker {
 /// would let two distinct holders collide into one identity
 /// (renewing or releasing each other's inhibitor).
 fn clean_holder(holder: &str) -> Option<String> {
-    if holder.is_empty() || crate::shell::sanitize_display_text(holder, 64) != holder {
+    // Secret-shaped holders are refused, not redacted into
+    // a colliding identity (residuals): `is_clean_label`
+    // applies the canonical redactor as a predicate.
+    if holder.is_empty() || !crate::shell::is_clean_label(holder, 64) {
         None
     } else {
         Some(holder.to_string())
@@ -1703,7 +1706,7 @@ impl IdleTracker {
         let Some(holder) = clean_holder(holder) else {
             return false;
         };
-        let reason = crate::shell::sanitize_display_text(reason, 128);
+        let reason = crate::shell::sanitize_redacted(reason, 128);
         let expires_at = now.saturating_add(secs.min(MAX_INHIBITOR_SECS));
         if expires_at <= now {
             // Saturated clock (now == i64::MAX): no future
@@ -3102,5 +3105,28 @@ mod depth2_tests {
         // it to the 5-minute first-run default.
         assert_eq!(LockPrefs::secure_fallback().policy.idle_minutes, Some(1));
         assert_ne!(LockPrefs::secure_fallback(), LockPrefs::default());
+    }
+}
+
+#[cfg(test)]
+mod residuals_tests {
+    use super::*;
+
+    #[test]
+    fn inhibitor_reason_redacted_holder_secret_refused() {
+        let mut tracker = IdleTracker::new(1_000);
+        assert!(tracker.inhibit(
+            "video-player",
+            "approve? Cookie: session=abcdef123456",
+            1_000,
+            600
+        ));
+        let reason = &tracker.active_inhibitors(1_000)[0].reason;
+        assert!(!reason.contains("abcdef123456"), "{reason}");
+        // Secret-shaped holder identity is refused outright,
+        // never redacted into a colliding identity.
+        assert!(!tracker.inhibit("db_password=hunter2pw", "x", 1_000, 600));
+        assert!(!tracker.inhibit("alice@example.com", "x", 1_000, 600));
+        assert_eq!(tracker.active_inhibitors(1_000).len(), 1);
     }
 }
