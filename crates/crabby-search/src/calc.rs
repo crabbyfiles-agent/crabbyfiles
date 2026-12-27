@@ -182,9 +182,9 @@ impl Parser {
         let mut v = self.term()?;
         loop {
             if self.eat('+') {
-                v += self.term()?;
+                v = finite(v + self.term()?)?;
             } else if self.eat('-') || self.eat('\u{2212}') {
-                v -= self.term()?;
+                v = finite(v - self.term()?)?;
             } else {
                 return Some(v);
             }
@@ -194,13 +194,13 @@ impl Parser {
         let mut v = self.unary()?;
         loop {
             if self.eat('*') || self.eat('\u{00d7}') || self.eat_multiply_x() {
-                v *= self.unary()?;
+                v = finite(v * self.unary()?)?;
             } else if self.eat('/') || self.eat('\u{00f7}') {
                 let d = self.unary()?;
                 if d == 0.0 {
                     return None;
                 }
-                v /= d;
+                v = finite(v / d)?;
             } else if self.peek() == Some('%') {
                 // Ambiguous: binary modulo vs postfix percent.
                 // `a % b` (space after) is modulo; `a%` at end or
@@ -216,14 +216,14 @@ impl Parser {
                     if d == 0.0 {
                         return None;
                     }
-                    v %= d;
+                    v = finite(v % d)?;
                 } else {
                     self.pos = save;
                     return Some(v);
                 }
             } else if self.starts_implicit_factor() {
                 // `2(3+4)`, `2pi`, `(2)(3)`, `3 sqrt(4)`.
-                v *= self.unary()?;
+                v = finite(v * self.unary()?)?;
             } else {
                 return Some(v);
             }
@@ -422,7 +422,7 @@ impl Parser {
                         self.pos = save; // leave for term() modulo
                         break;
                     }
-                    v /= 100.0;
+                    v = finite(v / 100.0)?;
                     group_like = false;
                 }
                 Some('!') => {
@@ -483,8 +483,18 @@ impl Parser {
                 }
             }
         }
-        text.parse::<f64>().ok()
+        text.parse::<f64>().ok().and_then(finite)
     }
+}
+
+/// Every intermediate must stay finite: an overflowed
+/// subexpression must not launder through a later operation
+/// into a plausible answer (`1/(1e308+1e308)` is not 0,
+/// `1/1e999` is not 0), the same rule `power` already
+/// applied to `powf`. Rejecting is honest; the true value
+/// is outside f64 range either way.
+fn finite(v: f64) -> Option<f64> {
+    v.is_finite().then_some(v)
 }
 
 /// Thousands separators must actually group by thousands:
@@ -828,5 +838,37 @@ mod resume2_tests {
         // collapses a nonzero value to 0 or inflates it.
         assert_ne!(format_result(9.99e-7), "0");
         assert_eq!(format_result(0.000_123_456_789), "0.000123456789");
+    }
+}
+
+#[cfg(test)]
+mod chief2211_tests {
+    use super::*;
+    #[test]
+    fn overflowed_intermediate_never_launders_into_an_answer() {
+        // Each of these overflowed to inf in a subexpression
+        // and a later operation turned it into a plausible
+        // finite answer (0) before the finite-intermediate
+        // rule; power() already refused this for powf.
+        for q in [
+            "1/(1e308+1e308)", // was 0
+            "1/(1e308*10)",    // was 0
+            "1/1e999",         // overflowed literal, was 0
+            "1/(170!*170!)",   // was 0
+            "2/(1e308-(-1e308))",
+            "1e308+1e308",
+            "1e999",
+            "0*1e999",
+            "(1e308*10)%",
+        ] {
+            assert_eq!(evaluate(q), None, "{q}");
+            assert!(!looks_like_math(q), "{q}");
+        }
+        // Large-but-finite arithmetic is unaffected.
+        assert_eq!(evaluate("1e308/1e308"), Some(1.0));
+        assert_eq!(evaluate("1e308-1e308"), Some(0.0));
+        assert_eq!(evaluate("170!/170!"), Some(1.0));
+        assert!(evaluate("1e308 % 3").is_some());
+        assert_eq!(evaluate("2^1023/2^1023"), Some(1.0));
     }
 }
