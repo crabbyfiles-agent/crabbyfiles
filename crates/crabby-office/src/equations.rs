@@ -105,17 +105,7 @@ fn num(t: &str, w: &str) -> Result<u64, String> {
 }
 #[allow(dead_code)]
 fn inum(t: &str, w: &str) -> Result<i64, String> {
-    let t = t.trim();
-    let digits = t.strip_prefix('-').unwrap_or(t);
-    if digits.is_empty()
-        || !digits.bytes().all(|b| b.is_ascii_digit())
-        || (digits.len() > 1 && digits.starts_with('0'))
-        || t == "-0"
-    {
-        return Err(format!("{w} wants a whole number, got {t:?}"));
-    }
-    t.parse()
-        .map_err(|_| format!("{w} wants a whole number, got {t:?}"))
+    foundation::text::parse_trimmed_canonical_i64_field(t, w)
 }
 fn esc(t: &str) -> String {
     foundation::text::escape_pipe_field(t)
