@@ -6,6 +6,38 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1241 cycle 2026-12-27 lane 2: Search tokenize/clipboard statics fold once, adjacent repeats removed
+
+- `tokenize_query` (`crates/crabby-search/src/model.rs`) no
+  longer collects the bounded query into a `Vec<char>`
+  (~4 KiB per call) just to walk it once: it streams over
+  a borrowed slice cut at the same 1,024-char cap, with
+  phrase/escape/negation/token-cap semantics pinned
+  against the collected-chars reference, including
+  cap-cut tokens, phrases, and escapes.
+- Clipboard probe statics fold once per query, not per
+  entry: the probe subtitle (7 kinds x pinned) and
+  keyword triple are a closed set of statics, now folded
+  lazily into a per-query cache and shared by every
+  entry via borrowed `PreparedFields` statics (only the
+  per-entry title still folds). Scoring, weights, field
+  order, and highlights are unchanged, pinned for every
+  kind/pinned combination.
+- Same-class adjacent repeats in `crabby-search`, all
+  semantics-preserving: clipboard preview building is
+  bounded while copying (a 256 KiB single line is no
+  longer cloned whole, recounted per line, and
+  re-collected at the cap); federation folds each query
+  token once (empty-fold check reuses the matcher folds),
+  folds candidate keywords/subtitle lazily only on a
+  title miss and reuses the subtitle fold for dedup,
+  streams the fuzzy subsequence scan instead of
+  collecting two `Vec<char>`s per token per candidate,
+  and tracks sanitised query length incrementally
+  instead of recounting per char; typo suggestions
+  tokenise the query and derive the scope prefix once
+  per query instead of once per correction.
+
 ### Chief 1211 cycle 2026-12-27: Explorer filter/grouping residuals -- sigma allocation, O(1) membership and bucketing
 
 - Residuals from the filter fold-once pass (#2054), all in

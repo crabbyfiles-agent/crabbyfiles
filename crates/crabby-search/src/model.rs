@@ -676,36 +676,59 @@ pub struct QueryToken {
 /// ignored. At most [`MAX_QUERY_TOKENS`] tokens are kept;
 /// extras are dropped (the engine caps query length first).
 pub fn tokenize_query(query: &str) -> Vec<QueryToken> {
-    let chars: Vec<char> = query.chars().take(MAX_SEARCH_QUERY_CHARS).collect();
+    // Stream over a borrowed bounded slice: collecting the
+    // first MAX_SEARCH_QUERY_CHARS chars into a Vec<char>
+    // allocated ~4 KiB on every call (per keystroke, and
+    // again per explain/suggestion rebuild) only to walk
+    // them once. The cap is on chars, so the slice ends at
+    // the byte offset of char MAX_SEARCH_QUERY_CHARS; a
+    // phrase or token cut by the cap ends there exactly as
+    // the collected-chars version ended.
+    let end = query
+        .char_indices()
+        .nth(MAX_SEARCH_QUERY_CHARS)
+        .map(|(i, _)| i)
+        .unwrap_or(query.len());
+    let bounded = &query[..end];
+    let mut chars = bounded.chars().peekable();
     let mut tokens = Vec::new();
-    let mut i = 0usize;
-    while i < chars.len() && tokens.len() < MAX_QUERY_TOKENS {
-        while i < chars.len() && chars[i].is_whitespace() {
-            i += 1;
+    while tokens.len() < MAX_QUERY_TOKENS {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
         }
-        if i >= chars.len() {
+        let Some(&first) = chars.peek() else {
             break;
-        }
+        };
         let mut negated = false;
-        if chars[i] == '-'
-            && chars
-                .get(i + 1)
+        if first == '-' {
+            // Negation needs the char after '-': peek past
+            // it without consuming when it does not negate
+            // (a bare '-' or '--x' stays a bare token).
+            let mut lookahead = chars.clone();
+            lookahead.next();
+            if lookahead
+                .peek()
                 .is_some_and(|c| !c.is_whitespace() && *c != '-')
-        {
-            negated = true;
-            i += 1;
-        }
-        if i < chars.len() && chars[i] == '"' {
-            i += 1;
-            let mut text = String::new();
-            while i < chars.len() && chars[i] != '"' {
-                if chars[i] == '\\' && chars.get(i + 1).is_some_and(|c| *c == '"' || *c == '\\') {
-                    i += 1;
-                }
-                text.push(chars[i]);
-                i += 1;
+            {
+                negated = true;
+                chars.next();
             }
-            i = (i + 1).min(chars.len()); // closing quote, if any
+        }
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            let mut text = String::new();
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    break;
+                }
+                if c == '\\' && matches!(chars.peek(), Some('"' | '\\')) {
+                    // Escaped quote/backslash: the backslash
+                    // is dropped, the next char is literal.
+                    text.push(chars.next().unwrap());
+                } else {
+                    text.push(c);
+                }
+            }
             if !text.trim().is_empty() {
                 tokens.push(QueryToken {
                     text,
@@ -714,19 +737,20 @@ pub fn tokenize_query(query: &str) -> Vec<QueryToken> {
                 });
             }
         } else {
-            let start = i;
-            while i < chars.len() && !chars[i].is_whitespace() {
-                i += 1;
-            }
-            if start < i {
-                let text: String = chars[start..i].iter().collect();
-                if text != "-" {
-                    tokens.push(QueryToken {
-                        text,
-                        negated,
-                        phrase: false,
-                    });
+            let mut text = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
                 }
+                text.push(c);
+                chars.next();
+            }
+            if !text.is_empty() && text != "-" {
+                tokens.push(QueryToken {
+                    text,
+                    negated,
+                    phrase: false,
+                });
             }
         }
     }
@@ -809,6 +833,13 @@ pub(crate) struct PreparedFields<'a, K: AsRef<str>> {
     title_prepared: Option<PreparedField>,
     subtitle_prepared: Option<PreparedField>,
     keywords_prepared: Vec<Option<PreparedField>>,
+    /// Pre-folded statics shared across many items (the
+    /// clipboard probe subtitle/keywords are one of a
+    /// closed set of strings, yet were re-folded for every
+    /// entry on every keystroke). When set, the lazy slots
+    /// above stay empty and unallocated.
+    subtitle_borrowed: Option<&'a PreparedField>,
+    keywords_borrowed: Option<&'a [PreparedField]>,
 }
 
 impl<'a, K: AsRef<str>> PreparedFields<'a, K> {
@@ -822,6 +853,8 @@ impl<'a, K: AsRef<str>> PreparedFields<'a, K> {
             keywords_prepared: (0..keywords.len().min(MAX_KEYWORDS_SCORED))
                 .map(|_| None)
                 .collect(),
+            subtitle_borrowed: None,
+            keywords_borrowed: None,
         }
     }
 
@@ -831,17 +864,48 @@ impl<'a, K: AsRef<str>> PreparedFields<'a, K> {
     }
 
     fn subtitle(&mut self) -> &PreparedField {
+        if let Some(prepared) = self.subtitle_borrowed {
+            return prepared;
+        }
         self.subtitle_prepared
             .get_or_insert_with(|| PreparedField::new(self.subtitle))
     }
 
     fn keyword_count(&self) -> usize {
-        self.keywords_prepared.len()
+        match self.keywords_borrowed {
+            Some(keywords) => keywords.len().min(MAX_KEYWORDS_SCORED),
+            None => self.keywords_prepared.len(),
+        }
     }
 
     fn keyword(&mut self, i: usize) -> &PreparedField {
+        if let Some(keywords) = self.keywords_borrowed {
+            return &keywords[i];
+        }
         let text = self.keywords[i].as_ref();
         self.keywords_prepared[i].get_or_insert_with(|| PreparedField::new(text))
+    }
+}
+
+impl<'a> PreparedFields<'a, &'static str> {
+    /// Fields whose subtitle/keywords are already folded
+    /// once by the caller and shared across items; only
+    /// the per-item title folds here (lazily, as before).
+    pub(crate) fn with_prepared_statics(
+        title: &'a str,
+        subtitle: &'a PreparedField,
+        keywords: &'a [PreparedField],
+    ) -> Self {
+        Self {
+            title,
+            subtitle: "",
+            keywords: &[],
+            title_prepared: None,
+            subtitle_prepared: None,
+            keywords_prepared: Vec::new(),
+            subtitle_borrowed: Some(subtitle),
+            keywords_borrowed: Some(keywords),
+        }
     }
 }
 
@@ -2769,5 +2833,164 @@ mod chief1211_lane2_tests {
         assert!(got.windows(2).all(|w| w[0].score >= w[1].score));
         // Negation excludes the whole set.
         assert!(engine.search("report -strasse", None, 10, 0).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod chief1241_lane2_tests {
+    use super::*;
+
+    /// The pre-streaming tokenizer (collected `Vec<char>`)
+    /// as reference: the streaming rewrite must agree on
+    /// every input, including cap/escape/negation edges.
+    fn reference_tokenize(query: &str) -> Vec<QueryToken> {
+        let chars: Vec<char> = query.chars().take(MAX_SEARCH_QUERY_CHARS).collect();
+        let mut tokens = Vec::new();
+        let mut i = 0usize;
+        while i < chars.len() && tokens.len() < MAX_QUERY_TOKENS {
+            while i < chars.len() && chars[i].is_whitespace() {
+                i += 1;
+            }
+            if i >= chars.len() {
+                break;
+            }
+            let mut negated = false;
+            if chars[i] == '-'
+                && chars
+                    .get(i + 1)
+                    .is_some_and(|c| !c.is_whitespace() && *c != '-')
+            {
+                negated = true;
+                i += 1;
+            }
+            if i < chars.len() && chars[i] == '"' {
+                i += 1;
+                let mut text = String::new();
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' && chars.get(i + 1).is_some_and(|c| *c == '"' || *c == '\\')
+                    {
+                        i += 1;
+                    }
+                    text.push(chars[i]);
+                    i += 1;
+                }
+                i = (i + 1).min(chars.len());
+                if !text.trim().is_empty() {
+                    tokens.push(QueryToken {
+                        text,
+                        negated,
+                        phrase: true,
+                    });
+                }
+            } else {
+                let start = i;
+                while i < chars.len() && !chars[i].is_whitespace() {
+                    i += 1;
+                }
+                if start < i {
+                    let text: String = chars[start..i].iter().collect();
+                    if text != "-" {
+                        tokens.push(QueryToken {
+                            text,
+                            negated,
+                            phrase: false,
+                        });
+                    }
+                }
+            }
+        }
+        tokens
+    }
+
+    #[test]
+    fn streaming_tokenize_equals_reference_across_corpus() {
+        let mut corpus: Vec<String> = [
+            "",
+            " ",
+            "-",
+            "--",
+            "--x",
+            "- x",
+            "-5",
+            "report -draft \"two words\" -\"bad phrase\"",
+            "\"unterminated phrase",
+            "-\"unterminated",
+            "\"\" \"  \" real",
+            "\"a\\\"b\" \"c\\\\d\" \"e\\nf\"",
+            "\\\"not a phrase\\\"",
+            "a\"b c\"d",
+            "-\"\" -\" \" keep",
+            "tabs\tand\nnewlines\r\n-\"multi word\"",
+            "café Straße ΟΔΟΣ \u{3000}fullwidth",
+            "\"trailing backslash\\",
+            "\"\\\"\"",
+            "- - -x -- -\"y\"",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // Cap edges: token/phrase/escape/negation cut at
+        // exactly MAX_SEARCH_QUERY_CHARS chars, multibyte
+        // included, and dropped tokens not eating the
+        // MAX_QUERY_TOKENS budget.
+        corpus.push("a".repeat(MAX_SEARCH_QUERY_CHARS + 500));
+        corpus.push(format!("{} tail", "é".repeat(MAX_SEARCH_QUERY_CHARS - 2)));
+        corpus.push(format!("\"{}\" after", "x".repeat(MAX_SEARCH_QUERY_CHARS)));
+        corpus.push(format!("{}-draft", " ".repeat(MAX_SEARCH_QUERY_CHARS - 1)));
+        corpus.push(format!("{}\\\"", "y".repeat(MAX_SEARCH_QUERY_CHARS - 2)));
+        corpus.push("\"\" ".repeat(200) + "survivor");
+        corpus.push("- ".repeat(200) + "survivor");
+        corpus.push((0..100).map(|i| format!("tok{i} ")).collect());
+        corpus.push("word ".repeat(10_000));
+        for query in &corpus {
+            assert_eq!(
+                tokenize_query(query),
+                reference_tokenize(query),
+                "query {query:.80?}"
+            );
+        }
+        // Token cap and char cap both hold on hostile input.
+        let toks = tokenize_query(&"word ".repeat(10_000));
+        assert_eq!(toks.len(), MAX_QUERY_TOKENS);
+        let toks = tokenize_query(&"é".repeat(100_000));
+        assert_eq!(toks.len(), 1);
+        assert_eq!(toks[0].text.chars().count(), MAX_SEARCH_QUERY_CHARS);
+    }
+
+    #[test]
+    fn prepared_statics_score_identically_to_lazy_fields() {
+        // Borrowed pre-folded subtitle/keywords must score
+        // exactly like folding them per item: same totals,
+        // same highlights, negations included.
+        let subtitle = PreparedField::new("Clipboard \u{b7} URL \u{b7} Pinned \u{b7} Enter copies");
+        let keywords = [
+            PreparedField::new("copy"),
+            PreparedField::new("paste"),
+            PreparedField::new("url"),
+        ];
+        for query in [
+            "clipboard",
+            "url pinned",
+            "copy",
+            "\"enter copies\"",
+            "clipboard -pinned",
+            "clipboard -missing",
+            "zzzz",
+            "-url",
+        ] {
+            let tokens = prepare_tokens(&tokenize_query(query));
+            let mut borrowed =
+                PreparedFields::with_prepared_statics("Quarterly report", &subtitle, &keywords);
+            let mut lazy = PreparedFields::new(
+                "Quarterly report",
+                "Clipboard \u{b7} URL \u{b7} Pinned \u{b7} Enter copies",
+                &["copy", "paste", "url"],
+            );
+            assert_eq!(
+                score_fields_prepared(&tokens, Category::Clipboard, &mut borrowed),
+                score_fields_prepared(&tokens, Category::Clipboard, &mut lazy),
+                "query {query:?}"
+            );
+        }
     }
 }
