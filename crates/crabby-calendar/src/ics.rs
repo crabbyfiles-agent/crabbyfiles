@@ -6698,4 +6698,57 @@ mod hostile_reference_tests {
             o.kind != crate::vtimezone::ObservanceKind::Daylight || o.rrule.is_none()
         }));
     }
+
+    const SAMPLE: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:e1@example.com\r\nDTSTART;TZID=America/New_York:20261215T090000\r\nDTEND;TZID=America/New_York:20261215T093000\r\nSUMMARY:Standup\\, daily\r\nRRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR;COUNT=6\r\nEXDATE;TZID=America/New_York:20261223T090000\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    #[test]
+    fn truncated_prefixes_never_panic() {
+        // Every char-boundary prefix of a valid document: parse
+        // must return Ok or a named Err, never panic/hang.
+        for (i, _) in SAMPLE.char_indices() {
+            let _ = parse_ics(&SAMPLE[..i], "c", "Cal", "#000000");
+        }
+        let _ = parse_ics(SAMPLE, "c", "Cal", "#000000");
+        let _ = parse_ics("", "c", "Cal", "#000000");
+    }
+
+    #[test]
+    fn single_char_mutations_never_panic() {
+        // Deterministic mutation sweep: replace sampled positions
+        // with structural/hostile characters.
+        let hostile = [':', ';', '=', ',', '\\', '\n', '\r', '\0', '9', '-', 'Z', ' '];
+        let bytes: Vec<char> = SAMPLE.chars().collect();
+        for pos in (0..bytes.len()).step_by(7) {
+            for h in hostile {
+                let mut mutated = bytes.clone();
+                mutated[pos] = h;
+                let text: String = mutated.into_iter().collect();
+                let _ = parse_ics(&text, "c", "Cal", "#000000");
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_parsers_never_panic_on_hostile_input() {
+        let cases = [
+            "", "P", "PT", "P999999999999999999999W", "-P1DT2H", "PT-5M",
+            "FREQ=", "FREQ=DAILY;COUNT=99999999999999999999",
+            "FREQ=DAILY;INTERVAL=0", "FREQ=DAILY;BYDAY=99XX",
+            "FREQ=DAILY;UNTIL=99999999T999999Z", ";;;", "====",
+            "FREQ=DAILY;COUNT=-1", "FREQ=DAILY;BYSETPOS=0",
+        ];
+        for c in cases {
+            let _ = parse_ics_duration(c);
+            let _ = parse_rrule(c, 1);
+            let _ = unescape_text(c);
+            let _ = parse_vtimezone(c);
+        }
+        // Round-trip invariant where a duration parses.
+        for secs in [0i64, 60, 3600, 90_061, -3600, i64::MAX / 2] {
+            let text = format_ics_duration(secs);
+            if let Some(back) = parse_ics_duration(&text) {
+                assert_eq!(back, secs, "{text}");
+            }
+        }
+    }
 }
