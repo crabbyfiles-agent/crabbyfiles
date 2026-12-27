@@ -86,6 +86,8 @@ pub struct UnitDependencies {
     /// whole truth even when `truncated` (caps only) is false.
     pub incomplete: bool,
     pub requires: Vec<String>,
+    pub requisite: Vec<String>,
+    pub binds_to: Vec<String>,
     pub wants: Vec<String>,
     pub after: Vec<String>,
     pub before: Vec<String>,
@@ -110,9 +112,17 @@ pub fn parse_systemd_dependencies(show_text: &str) -> UnitDependencies {
         // padded key instead of reading as a clean absent list.
         let garbled_key = |k: &str| {
             let k = k.trim_matches([' ', '\t', '\u{feff}']);
-            ["Requires", "Wants", "After", "Before", "Conflicts"]
-                .iter()
-                .any(|known| k.eq_ignore_ascii_case(known))
+            [
+                "Requires",
+                "Requisite",
+                "BindsTo",
+                "Wants",
+                "After",
+                "Before",
+                "Conflicts",
+            ]
+            .iter()
+            .any(|known| k.eq_ignore_ascii_case(known))
         };
         let Some((key, value)) = line.split_once('=') else {
             // A bare recognised key with no `=` is garbled
@@ -122,7 +132,10 @@ pub fn parse_systemd_dependencies(show_text: &str) -> UnitDependencies {
             }
             continue;
         };
-        if !matches!(key, "Requires" | "Wants" | "After" | "Before" | "Conflicts") {
+        if !matches!(
+            key,
+            "Requires" | "Requisite" | "BindsTo" | "Wants" | "After" | "Before" | "Conflicts"
+        ) {
             // A padded recognised key (` Requires=`, `Requires =`)
             // does not claim the key, but its tokens were dropped:
             // flag the reading incomplete rather than clean.
@@ -178,6 +191,8 @@ pub fn parse_systemd_dependencies(show_text: &str) -> UnitDependencies {
         }
         match key {
             "Requires" => deps.requires = list,
+            "Requisite" => deps.requisite = list,
+            "BindsTo" => deps.binds_to = list,
             "Wants" => deps.wants = list,
             "After" => deps.after = list,
             "Before" => deps.before = list,

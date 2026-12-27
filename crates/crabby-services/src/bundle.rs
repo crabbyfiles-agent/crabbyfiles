@@ -308,7 +308,27 @@ pub(crate) fn redact_auth_supplement(text: &str) -> String {
     let lower: Vec<u8> = bytes.iter().map(|b| b.to_ascii_lowercase()).collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
-    let mut digest_from = false;
+    // Digest context is not only forward from the scheme word:
+    // bare fragments (`username=…, nonce=…`), params before the
+    // scheme, JSON, and the challenge/info headers are the same
+    // credential exchange. Presence of an unconditional param
+    // or an auth header puts the whole window in Digest context
+    // (fail-closed: a stray `nonce` mention may over-redact a
+    // neighbouring username, never under-redact).
+    let lower_text = String::from_utf8_lossy(&lower);
+    let mut digest_from = [
+        "authentication-info",
+        "www-authenticate",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "nonce",
+        "cnonce",
+        "opaque",
+        "nextnonce",
+        "rspauth",
+    ]
+    .iter()
+    .any(|m| lower_text.contains(m));
     while i < bytes.len() {
         // JWT: `eyJ...` base64url token with at least one dot.
         // The shared redactor needs two dots; a cap/window cut
@@ -433,7 +453,55 @@ pub(crate) fn redact_auth_supplement(text: &str) -> String {
                 i += 1;
             }
             let key = &lower[key_start..i];
-            let unconditional = matches!(key, b"nonce" | b"cnonce" | b"opaque" | b"response");
+            // Unknown auth scheme (`Proxy-Authorization:
+            // Negotiate <token>`): the shared redactor consumes
+            // the scheme word as the header value and leaves the
+            // token standing as a benign tail. Keep header +
+            // scheme, redact the rest of the line. Known schemes
+            // keep their existing handling (Digest params above,
+            // Basic/Bearer value in the shared redactor).
+            if key.ends_with(b"authorization")
+                || key.ends_with(b"authenticate")
+                || key == b"authentication-info"
+            {
+                let mut j = i;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b':' {
+                    j += 1;
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    let scheme_start = j;
+                    while j < bytes.len() && is_word_byte(bytes[j]) {
+                        j += 1;
+                    }
+                    let scheme = &lower[scheme_start..j];
+                    if !scheme.is_empty()
+                        && !matches!(scheme, b"basic" | b"bearer" | b"digest" | b"token")
+                    {
+                        let mut k = j;
+                        while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+                            k += 1;
+                        }
+                        if k < bytes.len() && bytes[k] != b'\n' {
+                            out.push_str(&text[key_start..j]);
+                            out.push(' ');
+                            out.push_str(REDACTED_MARKER);
+                            while k < bytes.len() && bytes[k] != b'\n' {
+                                k += 1;
+                            }
+                            i = k;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let unconditional = matches!(
+                key,
+                b"nonce" | b"cnonce" | b"opaque" | b"response" | b"nextnonce" | b"rspauth"
+            );
             let digest_param = digest_from
                 && matches!(
                     key,
@@ -448,6 +516,7 @@ pub(crate) fn redact_auth_supplement(text: &str) -> String {
                         | b"nc"
                         | b"algorithm"
                         | b"stale"
+                        | b"domain"
                 );
             if unconditional || digest_param {
                 let mut j = i;
@@ -458,7 +527,7 @@ pub(crate) fn redact_auth_supplement(text: &str) -> String {
                 while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                     j += 1;
                 }
-                if j < bytes.len() && (bytes[j] == b'=' || (unconditional && bytes[j] == b':')) {
+                if j < bytes.len() && (bytes[j] == b'=' || bytes[j] == b':') {
                     j += 1;
                     while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                         j += 1;
@@ -700,7 +769,7 @@ fn following_bare_token(tokens: &[&str], marker_idx: usize) -> Option<(usize, bo
     while let Some(tok) = tokens.get(next) {
         if tok
             .chars()
-            .all(|c| matches!(c, '=' | ':' | ',' | ';' | '.' | ')' | ']' | '}'))
+            .all(|c| matches!(c, '=' | ':' | ',' | ';' | '.' | ')' | ']' | '}' | '/'))
         {
             behind_separator = true;
             next += 1;
@@ -721,25 +790,14 @@ fn following_bare_token(tokens: &[&str], marker_idx: usize) -> Option<(usize, bo
     {
         return None; // next option, not a value continuation
     }
-    if let Some(pos) = trimmed.find(['=', ':']) {
-        // Assignment/header item (`nonce=…`, `Note:`): judged
-        // on its own shape, not a bare continuation. A lone
-        // separator glued to a word (`=hunter`) has no key
-        // and stays suspicious below.
-        if pos > 0
-            && trimmed[..pos]
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        {
-            return None;
-        }
-    }
-    if trimmed.contains('/') {
-        return None; // path/URL structure
-    }
+    // No assignment/path exemption: `ZQXW:tail`, `ZQXW=tail`
+    // and `ZQXW/tail` after a planted marker are the shielded
+    // value wearing structure. Provenance in verify_candidate
+    // already protects benign tails after a *real* redaction,
+    // so only planted-marker cases are repaired.
     let glued_separator = trimmed.starts_with(['=', ':']);
     trimmed
-        .trim_start_matches(['=', ':'])
+        .trim_start_matches(['=', ':', '/'])
         .chars()
         .next()
         .is_some_and(|c| c.is_alphanumeric())
@@ -784,6 +842,14 @@ fn marker_context_hits(
         "digest",
         "authorization",
         "authorization:",
+        "proxy-authorization",
+        "proxy-authorization:",
+        "www-authenticate",
+        "www-authenticate:",
+        "proxy-authenticate",
+        "proxy-authenticate:",
+        "authentication-info",
+        "authentication-info:",
         "cookie",
         "cookie:",
         "set-cookie",
@@ -2544,5 +2610,31 @@ mod services_residuals_tests {
             ..Prefs::default()
         };
         assert_eq!(parse_prefs(&serialize_prefs(&p)).query, " ssh ");
+    }
+
+    #[test]
+    fn residuals2_marker_digest_proxy_shapes() {
+        for input in [
+            "Bearer [redacted] ZQXW9876/tail",
+            "Bearer [redacted] /ZQXW9876",
+            "Bearer [redacted] / ZQXW9876",
+            "token=[redacted] ZQXW9876/tail",
+            "Bearer [redacted] ZQXW9876:tail",
+            "Bearer [redacted] ZQXW9876=tail",
+            "Digest realm: ZQXW9876, nonce=n1",
+            "username=ZQXW9876, realm=r1, nonce=n1, response=rsp",
+            "{\"username\":\"ZQXW9876\",\"nonce\":\"n1\"}",
+            "Authentication-Info: nextnonce=\"ZQXW9876\", cnonce=\"cn\"",
+            "WWW-Authenticate: Digest realm=\"r\", domain=\"/ZQXW9876\", nonce=\"n1\"",
+            "Proxy-Authorization: Negotiate ZQXW9876",
+            "Proxy-Authorization: CustomScheme ZQXW9876",
+            "Authorization: Negotiate ZQXW9876",
+        ] {
+            let out = redact_display_text(input, 512);
+            assert!(!out.contains("ZQXW9876"), "{input} -> {out}");
+        }
+        // Benign tail after a real redaction survives.
+        let out = redact_display_text("Authorization: Bearer abcdefghijklmnop ok", 512);
+        assert!(out.contains("ok"), "{out}");
     }
 }
