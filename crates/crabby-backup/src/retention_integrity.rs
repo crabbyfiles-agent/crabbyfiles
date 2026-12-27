@@ -10,7 +10,8 @@
 //!   invisible to listing, blocked GC, and -- when a retry
 //!   landed in the same second -- blocked the retry itself,
 //!   with no supported way to clear it short of deleting by
-//!   hand. [`list_partial_snapshots`] names every partial;
+//!   hand. [`list_partial_snapshots`] names the partials a
+//!   bounded scan finds (see its truncation docs);
 //!   [`discard_partial_snapshots`] removes them under the
 //!   per-job lock (so a live backup's partial is never
 //!   touched: the lock holder owns it), only ever real
@@ -56,9 +57,24 @@ use crate::{
 
 /// Most partial snapshots one listing/discard/scan pass will
 /// process. Past it the excess is named as truncated (discard
-/// re-runs clear the rest) instead of an unbounded directory
-/// walk with a checkpoint read per entry.
+/// re-runs clear the rest) instead of a checkpoint read per
+/// partial without bound. This bounds partials kept, not
+/// entries examined; see [`MAX_PARTIAL_SCAN_ENTRIES`].
 pub const MAX_PARTIAL_SNAPSHOTS: usize = 1_000;
+/// Most `snapshots/` entries one partial listing/discard
+/// pass will examine, counting every entry the OS yields --
+/// complete snapshots, non-partial dot entries, junk, and
+/// unreadable entries included, exactly as
+/// [`crate::MAX_SNAPSHOT_SCAN_ENTRIES`] counts for
+/// [`list_snapshots`], whose value this matches. Keeping at
+/// most [`MAX_PARTIAL_SNAPSHOTS`] partials did not bound the
+/// scan itself: it walked every entry looking for
+/// `.partial-` names, so a hostile or corrupt snapshots
+/// folder with millions of entries made every partial
+/// listing/report/discard pay for all of them. Past the cap
+/// the scan stops (truncation, documented on
+/// [`list_partial_snapshots`]).
+pub const MAX_PARTIAL_SCAN_ENTRIES: usize = crate::MAX_SNAPSHOT_SCAN_ENTRIES;
 /// Most entries one catalog-consistency scan will examine.
 pub const MAX_CATALOG_SCAN_ENTRIES: usize = 100_000;
 
@@ -165,40 +181,122 @@ fn modified_unix_of(dir: &std::path::Path) -> Option<u64> {
         .map(|d| d.as_secs())
 }
 
-/// Every `.partial-` entry under the job's `snapshots/`,
-/// sorted by name. Malformed partial names are included with
-/// their raw suffix as the id only when they parse; a
-/// `.partial-` entry whose suffix is not a well-formed id is
-/// still listed (kind Backup, empty snapshot id,
-/// `is_real_dir` as found) so it is visible -- but
-/// [`discard_partial_snapshots`] refuses it by name.
+/// Why a partial scan stopped before proving it had seen
+/// the whole `snapshots/` directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PartialTruncation {
+    /// More partials exist than [`MAX_PARTIAL_SNAPSHOTS`]:
+    /// proven, because the excess partial was examined.
+    /// Discard re-runs clear the rest.
+    KeptCap,
+    /// The scan examined [`MAX_PARTIAL_SCAN_ENTRIES`]
+    /// entries and stopped without pulling past the cap
+    /// (the [`list_snapshots`] scan semantics), so it
+    /// cannot prove whether partials past the cap exist:
+    /// they may, even when none were found within it, and
+    /// a catalog of exactly the cap is reported the same
+    /// way. Discard re-runs alone may never reach a
+    /// partial behind over-cap junk; the catalog itself
+    /// needs clearing (catalog consistency flags it
+    /// truncated/unsound at the same cap).
+    ScanCap,
+}
+
+/// The `.partial-` entries among the first `max_examined`
+/// entries, in OS directory order, keeping at most
+/// [`MAX_PARTIAL_SNAPSHOTS`]. `None` entries (unreadable
+/// directory entries) and every non-partial name --
+/// complete snapshots, other dot entries, junk -- count
+/// toward `max_examined` but are never kept, matching the
+/// [`list_snapshots`] scan cap, where every entry counts.
+/// Entries past the cap are not pulled from the iterator
+/// at all, so scan work, not just retention, is bounded.
+/// Below both caps the kept set (and therefore which
+/// partials are listed, after the caller's sort) is
+/// unchanged from the unbounded walk.
+fn bounded_partial_entries(
+    entries: impl Iterator<Item = Option<(String, PathBuf)>>,
+    max_examined: usize,
+) -> (Vec<(String, PathBuf)>, Option<PartialTruncation>) {
+    let mut kept = Vec::new();
+    let mut entries = entries;
+    let mut examined: usize = 0;
+    while examined < max_examined {
+        let Some(entry) = entries.next() else {
+            return (kept, None);
+        };
+        examined += 1;
+        let Some((name, dir)) = entry else {
+            continue;
+        };
+        if !name.starts_with(".partial-") {
+            continue;
+        }
+        if kept.len() >= MAX_PARTIAL_SNAPSHOTS {
+            return (kept, Some(PartialTruncation::KeptCap));
+        }
+        kept.push((name, dir));
+    }
+    (kept, Some(PartialTruncation::ScanCap))
+}
+
+/// The `.partial-` entries under the job's `snapshots/`
+/// that a bounded scan finds, sorted by name. Malformed
+/// partial names are included with their raw suffix as the
+/// id only when they parse; a `.partial-` entry whose
+/// suffix is not a well-formed id is still listed (kind
+/// Backup, empty snapshot id, `is_real_dir` as found) so it
+/// is visible -- but [`discard_partial_snapshots`] refuses
+/// it by name.
+///
+/// Truncation, honestly: at most [`MAX_PARTIAL_SNAPSHOTS`]
+/// partials are listed (the first found in OS directory
+/// order), and at most [`MAX_PARTIAL_SCAN_ENTRIES`]
+/// entries of `snapshots/` are examined to find them,
+/// counting every entry the OS yields. The scan examines
+/// entries in OS directory order, which is unspecified,
+/// so past the scan cap a partial may be omitted simply
+/// because its entry came after the cap; callers see a
+/// bounded view of an over-cap catalog, not the whole
+/// catalog. Below both caps the listing is exact, as
+/// before. Use [`list_partial_snapshots_bounded`] when
+/// the caller must know whether the pass was truncated.
 pub fn list_partial_snapshots(job: &BackupJob) -> Vec<PartialSnapshot> {
     list_partial_snapshots_inner(job, true).0
 }
 
-/// `(partials, truncated)`. `count_checkpoints` streams a
+/// [`list_partial_snapshots`] plus whether the pass was
+/// truncated: `true` when more partials exist than
+/// [`MAX_PARTIAL_SNAPSHOTS`] (proven), or when the scan
+/// stopped at [`MAX_PARTIAL_SCAN_ENTRIES`] entries
+/// examined without proving the rest of the directory
+/// holds no partials (partials past the cap, if any, are
+/// not listed).
+pub fn list_partial_snapshots_bounded(job: &BackupJob) -> (Vec<PartialSnapshot>, bool) {
+    let (partials, truncation) = list_partial_snapshots_inner(job, true);
+    (partials, truncation.is_some())
+}
+
+/// `(partials, truncation)`. `count_checkpoints` streams a
 /// record count per partial for display; discard passes
 /// `false` -- it deletes by name/age/real-dir only and must
 /// not read (let alone parse) every checkpoint first.
 fn list_partial_snapshots_inner(
     job: &BackupJob,
     count_checkpoints: bool,
-) -> (Vec<PartialSnapshot>, bool) {
+) -> (Vec<PartialSnapshot>, Option<PartialTruncation>) {
     let mut out = Vec::new();
-    let mut truncated = false;
     let Ok(entries) = fs::read_dir(job.snapshots_dir()) else {
-        return (out, truncated);
+        return (out, None);
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with(".partial-") {
-            continue;
-        }
-        if out.len() >= MAX_PARTIAL_SNAPSHOTS {
-            truncated = true;
-            break;
-        }
-        let dir = entry.path();
+    let (kept, truncation) = bounded_partial_entries(
+        entries.map(|e| {
+            e.ok()
+                .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        }),
+        MAX_PARTIAL_SCAN_ENTRIES,
+    );
+    for (name, dir) in kept {
         let is_real_dir = fs::symlink_metadata(&dir)
             .map(|m| m.is_dir() && !m.file_type().is_symlink())
             .unwrap_or(false);
@@ -223,7 +321,7 @@ fn list_partial_snapshots_inner(
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
-    (out, truncated)
+    (out, truncation)
 }
 
 /// Outcome of [`discard_partial_snapshots`].
@@ -238,8 +336,12 @@ pub struct DiscardPartialReport {
     /// entry is named here instead of replacing the whole
     /// report with an `Err` that hides what was removed.
     pub history_error: Option<String>,
-    /// More partials exist than one pass processes
-    /// ([`MAX_PARTIAL_SNAPSHOTS`]); re-run to continue.
+    /// The pass was truncated: more partials exist than
+    /// one pass processes ([`MAX_PARTIAL_SNAPSHOTS`],
+    /// re-run to continue), or the scan stopped at
+    /// [`MAX_PARTIAL_SCAN_ENTRIES`] entries examined and
+    /// partials past the cap, if any, were not processed
+    /// (the refused line names which).
     pub truncated: bool,
 }
 
@@ -251,7 +353,7 @@ impl DiscardPartialReport {
             self.refused.len()
         );
         if self.truncated {
-            out.push_str("; more partials remain than one pass processes, re-run discard");
+            out.push_str("; partial pass truncated, more partials may remain (see refused lines)");
         }
         if let Some(error) = &self.history_error {
             out.push_str(&format!(
@@ -291,12 +393,16 @@ pub fn discard_partial_snapshots(
         ));
     }
     let mut report = DiscardPartialReport::default();
-    let (partials, truncated) = list_partial_snapshots_inner(job, false);
-    report.truncated = truncated;
-    if truncated {
-        report.refused.push(format!(
+    let (partials, truncation) = list_partial_snapshots_inner(job, false);
+    report.truncated = truncation.is_some();
+    match truncation {
+        Some(PartialTruncation::KeptCap) => report.refused.push(format!(
             "*: more than {MAX_PARTIAL_SNAPSHOTS} partials; only the first pass was processed, re-run discard"
-        ));
+        )),
+        Some(PartialTruncation::ScanCap) => report.refused.push(format!(
+            "*: partial scan stopped after examining {MAX_PARTIAL_SCAN_ENTRIES} snapshots/ entries; partials past the cap, if any, were not processed -- clear the over-cap catalog (see --catalog-check) and re-run discard"
+        )),
+        None => {}
     }
     for partial in partials {
         let refuse = |report: &mut DiscardPartialReport, reason: &str| {
@@ -599,24 +705,36 @@ fn bounded_rows<T>(
     }
 }
 
-/// Bounded partial-snapshot report lines for a job (exact
-/// total first). Read-only.
+/// Bounded partial-snapshot report lines for a job (found
+/// count first; exact only when the scan was not
+/// truncated, which the next line names). Read-only.
 pub fn partial_report_lines(job: &BackupJob) -> Vec<String> {
-    let (partials, truncated) = list_partial_snapshots_inner(job, true);
+    let (partials, truncation) = list_partial_snapshots_inner(job, true);
     let mut lines = vec![format!(
-        "job {}: {} partial snapshot(s) under {}",
+        "job {}: {} partial snapshot(s) found under {}",
         report_name(&job.id),
         partials.len(),
         job.snapshots_dir().display()
     )];
-    if partials.is_empty() {
-        lines.push("no interrupted backup or bundle-import partials".into());
-        return lines;
-    }
-    if truncated {
-        lines.push(format!(
+    match truncation {
+        Some(PartialTruncation::KeptCap) => lines.push(format!(
             "partial list truncated at {MAX_PARTIAL_SNAPSHOTS}; more partials exist"
-        ));
+        )),
+        Some(PartialTruncation::ScanCap) => lines.push(format!(
+            "partial list truncated after examining {MAX_PARTIAL_SCAN_ENTRIES} snapshots/ entries; partials past the cap, if any, are not listed"
+        )),
+        None => {}
+    }
+    if partials.is_empty() {
+        if truncation.is_none() {
+            lines.push("no interrupted backup or bundle-import partials".into());
+        } else {
+            lines.push(
+                "no partials found within the scanned entries; the scan did not prove the rest of the directory holds none"
+                    .into(),
+            );
+        }
+        return lines;
     }
     bounded_rows(&mut lines, &partials, "partial(s)", |p| {
         let mut line = format!("partial {}", report_name(&p.summary()));
@@ -1171,6 +1289,120 @@ mod tests {
         let report = discard_partial_snapshots(&job, 1_700_100_000, 0).unwrap();
         assert!(!report.truncated);
         assert_eq!(report.discarded.len(), 5);
+    }
+
+    #[test]
+    fn bounded_partial_entries_scan_cap_counts_every_entry() {
+        let entries = |raw: &[Option<&str>]| {
+            raw.iter()
+                .map(|n| n.map(|n| (n.to_string(), PathBuf::from(n))))
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        let kept = |raw: &[Option<&str>], cap: usize| {
+            let (kept, truncation) = bounded_partial_entries(entries(raw), cap);
+            (
+                kept.into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
+                truncation,
+            )
+        };
+        // Below the cap: non-partial dot entries, junk, and
+        // unreadable entries are skipped, partials keep OS
+        // order (the caller sorts), and the scan proves
+        // completeness.
+        assert_eq!(
+            kept(
+                &[
+                    Some(".hidden"),
+                    None,
+                    Some("20231114-221320"),
+                    Some(".partial-b"),
+                    Some(".partial-a"),
+                ],
+                100,
+            ),
+            (
+                vec![".partial-b".to_string(), ".partial-a".to_string()],
+                None,
+            )
+        );
+        // Exactly at the cap: every entry is examined and
+        // the partials among them are kept, but the scan
+        // never pulls past the cap (the list_snapshots
+        // semantics), so it cannot prove the directory
+        // ends there and reports scan-cap truncation.
+        assert_eq!(
+            kept(&[Some(".hidden"), None, Some(".partial-a")], 3),
+            (
+                vec![".partial-a".to_string()],
+                Some(PartialTruncation::ScanCap)
+            )
+        );
+        // Over the cap: a partial past it is never examined.
+        // Non-partial dot/junk/unreadable entries consume
+        // scan budget exactly like partials do.
+        assert_eq!(
+            kept(
+                &[Some(".hidden"), None, Some("junk"), Some(".partial-a")],
+                3,
+            ),
+            (Vec::<String>::new(), Some(PartialTruncation::ScanCap))
+        );
+        assert_eq!(
+            kept(&[Some(".partial-a"), Some("junk"), Some(".partial-b")], 2),
+            (
+                vec![".partial-a".to_string()],
+                Some(PartialTruncation::ScanCap)
+            )
+        );
+        // The iterator is not pulled past the cap at all:
+        // scan work, not just retention, is bounded, even
+        // when no partial is ever found.
+        let pulls = std::cell::Cell::new(0usize);
+        let endless = (0..).map(|i| {
+            pulls.set(pulls.get() + 1);
+            Some((
+                format!("junk-{i:06}"),
+                PathBuf::from(format!("junk-{i:06}")),
+            ))
+        });
+        let (kept_entries, truncation) = bounded_partial_entries(endless, 5);
+        assert_eq!(pulls.get(), 5);
+        assert!(kept_entries.is_empty());
+        assert_eq!(truncation, Some(PartialTruncation::ScanCap));
+        // The kept cap still trips on the first excess
+        // partial, proven, without walking the rest.
+        let pulls = std::cell::Cell::new(0usize);
+        let many = (0..(MAX_PARTIAL_SNAPSHOTS + 50)).map(|i| {
+            pulls.set(pulls.get() + 1);
+            Some((
+                format!(".partial-{i:06}"),
+                PathBuf::from(format!(".partial-{i:06}")),
+            ))
+        });
+        let (kept_entries, truncation) = bounded_partial_entries(many, MAX_PARTIAL_SCAN_ENTRIES);
+        assert_eq!(kept_entries.len(), MAX_PARTIAL_SNAPSHOTS);
+        assert_eq!(truncation, Some(PartialTruncation::KeptCap));
+        assert_eq!(pulls.get(), MAX_PARTIAL_SNAPSHOTS + 1);
+        // The production scan cap matches list_snapshots'
+        // 100,000-entry cap and leaves room for every kept
+        // partial plus snapshots/junk.
+        assert_eq!(MAX_PARTIAL_SCAN_ENTRIES, 100_000);
+        assert_eq!(MAX_PARTIAL_SCAN_ENTRIES, crate::MAX_SNAPSHOT_SCAN_ENTRIES);
+        assert!(MAX_PARTIAL_SCAN_ENTRIES > MAX_PARTIAL_SNAPSHOTS);
+    }
+
+    #[test]
+    fn list_partial_snapshots_bounded_below_caps_is_exact() {
+        let (_dir, job, _src) = fixture("bounded-list");
+        run_backup(&job, 1_700_000_000).unwrap();
+        fs::create_dir_all(job.snapshots_dir().join(".partial-20231114-221320")).unwrap();
+        fs::create_dir_all(job.snapshots_dir().join(".hidden")).unwrap();
+        let (partials, truncated) = list_partial_snapshots_bounded(&job);
+        assert!(!truncated);
+        assert_eq!(partials.len(), 1);
+        assert_eq!(partials[0].name, ".partial-20231114-221320");
+        assert_eq!(list_partial_snapshots(&job), partials);
     }
 
     #[test]
