@@ -101,16 +101,7 @@ fn valid_text(t: &str, w: &str, m: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(t: &str, w: &str) -> Result<u64, String> {
-    // Canonical decimal only (after spec-field trimming):
-    // no sign, no leading zeros -- "+7"/"007" are not shapes
-    // the writer emits and must not alias the same value.
-    let t = t.trim();
-    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) || (t.len() > 1 && t.starts_with('0'))
-    {
-        return Err(format!("{w} wants a number, got {t:?}"));
-    }
-    t.parse()
-        .map_err(|_| format!("{w} wants a number, got {t:?}"))
+    foundation::text::parse_trimmed_canonical_u64_field(t, w)
 }
 #[allow(dead_code)]
 fn inum(t: &str, w: &str) -> Result<i64, String> {
@@ -155,18 +146,10 @@ fn unesc(t: &str) -> Result<String, String> {
     String::from_utf8(o).map_err(|_| "not UTF-8".into())
 }
 fn one_of(v: &str, a: &[&str], w: &str) -> Result<(), String> {
-    if a.contains(&v) {
-        Ok(())
-    } else {
-        Err(format!("{w} {v:?} wants one of {}; refusing", a.join("|")))
-    }
+    foundation::text::one_of_field(v, a, w)
 }
 fn bounded(v: u64, m: u64, w: &str) -> Result<(), String> {
-    if v > m {
-        Err(format!("{w} {v} over {m}; refusing"))
-    } else {
-        Ok(())
-    }
+    foundation::text::bounded_field(v, m, w)
 }
 #[allow(dead_code)]
 fn yes_no(v: &str, w: &str) -> Result<bool, String> {
