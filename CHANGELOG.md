@@ -6,6 +6,41 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1341 cycle 2026-12-27: Browser manager/agent search bounds -- query token/scan caps, windowed manager rows, early-stopping agent search
+
+- Retry of the blocked 1241 Browser lane, all in
+  `crates/crabby-browser`, semantics preserved inside the
+  new bounds (equivalence pinned by tests):
+- `query_tokens` already capped the token count at 16;
+  now the scanned query prefix is capped at 8,192 bytes
+  (char boundary) and each token at 1,024 chars before
+  lowercasing, so one huge whitespace-free token or
+  megabytes of leading whitespace is no longer copied
+  whole and substring-scanned against every field of
+  every row. The permissions manager, the one search
+  with no token cap at all, gets the same bounds with
+  its ASCII-only folding kept exact, and tab search
+  bounds its phrase the same way.
+- Windowed search for history/bookmarks/downloads,
+  reading list (filtered and sorted), and site
+  permissions: total match count plus only the painted
+  window (12/12/12/9/8 rows), so manager pages no longer
+  collect and string-clone/thumbnail every match on
+  every frame to show a dozen rows. Agent surfaces
+  (`list_bookmarks`, `list_reading_list`,
+  `search_history`, `list_site_permissions`) stop
+  scanning at `MAX_RESULTS` matches instead of
+  collecting all matches to take 200; the history audit
+  log counts query length with a bound.
+- Adjacent quadratic manager scans fixed exactly:
+  reading-list filter+sort composition uses a hash
+  keep-set instead of `Vec::contains` per item,
+  title/host sorts precompute lowercase keys instead of
+  allocating per comparison, and tag/host counting is
+  hash-based instead of a linear find per tag/host.
+  Permissions matching no longer builds a lowercased
+  haystack string per entry.
+
 ### Chief 1241 cycle 2026-12-27: Explorer grouping/filter residuals -- parse dedup, O(log groups) hit-testing, sigma candidates stop allocating
 
 - Residuals from the 1211 filter/grouping pass, all in

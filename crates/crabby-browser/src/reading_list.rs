@@ -46,7 +46,7 @@
 
 use crate::library::{
     clean_display_text, html_escape, matches_tokens, parse_netscape_links, query_tokens,
-    storable_url, stored_host,
+    search_window, storable_url, stored_host,
 };
 
 pub const MAX_READING_ITEMS: usize = 5_000;
@@ -722,15 +722,21 @@ impl ReadingList {
 
     /// All tags in use, sorted, with counts — for filter chips.
     pub fn tag_counts(&self) -> Vec<(String, usize)> {
-        let mut counts: Vec<(String, usize)> = Vec::new();
+        // Hash counting, not a linear find per tag: the
+        // manager page asks every frame, and 5,000 items x
+        // 16 tags with many distinct tags made the find
+        // quadratic in the distinct count. Output is the
+        // same sorted-by-tag list (tags are unique keys).
+        let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for item in &self.items {
             for tag in &item.tags {
-                match counts.iter_mut().find(|(t, _)| t == tag) {
-                    Some((_, n)) => *n += 1,
-                    None => counts.push((tag.clone(), 1)),
-                }
+                *counts.entry(tag.as_str()).or_insert(0) += 1;
             }
         }
+        let mut counts: Vec<(String, usize)> = counts
+            .into_iter()
+            .map(|(t, n)| (t.to_string(), n))
+            .collect();
         counts.sort_by(|a, b| a.0.cmp(&b.0));
         counts
     }
@@ -752,11 +758,67 @@ impl ReadingList {
         tag: Option<&str>,
         unread_only: bool,
     ) -> Vec<&ReadingItem> {
+        self.search_filtered_limited(query, tag, unread_only, usize::MAX)
+    }
+
+    /// [`Self::search_filtered`] windowed: total match
+    /// count plus only the `offset..offset + limit`
+    /// matches, so the reading manager clones/thumbnails
+    /// the rows it paints, not every match (snapshots
+    /// included) on every frame.
+    pub fn search_filtered_window(
+        &self,
+        query: &str,
+        tag: Option<&str>,
+        unread_only: bool,
+        offset: usize,
+        limit: usize,
+    ) -> (usize, Vec<&ReadingItem>) {
+        self.search_filtered_impl(query, tag, unread_only, offset, limit, true)
+    }
+
+    /// The first `limit` matches of
+    /// [`Self::search_filtered`], stopping the scan --
+    /// snapshot paragraphs included -- once they are
+    /// found (the agent surface caps at `MAX_RESULTS`).
+    pub fn search_filtered_limited(
+        &self,
+        query: &str,
+        tag: Option<&str>,
+        unread_only: bool,
+        limit: usize,
+    ) -> Vec<&ReadingItem> {
+        self.search_filtered_impl(query, tag, unread_only, 0, limit, false)
+            .1
+    }
+
+    fn search_filtered_impl(
+        &self,
+        query: &str,
+        tag: Option<&str>,
+        unread_only: bool,
+        offset: usize,
+        limit: usize,
+        count_all: bool,
+    ) -> (usize, Vec<&ReadingItem>) {
         let tokens = query_tokens(query);
-        let tag = tag.map(|t| t.trim().trim_start_matches('#').to_lowercase());
-        self.items
-            .iter()
-            .filter(|i| {
+        // Stored tags are capped at MAX_TAG_CHARS before
+        // lowercasing, so no stored tag exceeds ~144 chars
+        // even after lowercase expansion; a filter tag
+        // truncated to 256 chars still cannot equal one,
+        // exactly as the untruncated tag could not. This
+        // bounds the lowercase copy of a hostile tag.
+        let tag = tag.map(|t| {
+            t.trim()
+                .trim_start_matches('#')
+                .chars()
+                .take(256)
+                .collect::<String>()
+                .to_lowercase()
+        });
+        search_window(
+            &self.items,
+            |i| {
                 (!unread_only || i.is_unread())
                     && tag
                         .as_deref()
@@ -777,8 +839,11 @@ impl ReadingList {
                             ),
                         &tokens,
                     )
-            })
-            .collect()
+            },
+            offset,
+            limit,
+            count_all,
+        )
     }
 
     /// Items in a chosen order, without disturbing list
@@ -791,20 +856,21 @@ impl ReadingList {
                 out.sort_by_key(|i| (i.added_unix, i.id));
             }
             ReadingSort::Title => {
-                out.sort_by(|a, b| {
-                    a.title
-                        .to_lowercase()
-                        .cmp(&b.title.to_lowercase())
-                        .then(b.added_unix.cmp(&a.added_unix))
-                });
+                // Decorate-sort: lowercasing both titles on
+                // every comparison allocated O(n log n)
+                // strings per manager frame. Stable sort by
+                // the precomputed key keeps the old order,
+                // ties included.
+                let mut keyed: Vec<(String, &ReadingItem)> =
+                    out.iter().map(|i| (i.title.to_lowercase(), *i)).collect();
+                keyed.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.added_unix.cmp(&a.1.added_unix)));
+                out = keyed.into_iter().map(|(_, i)| i).collect();
             }
             ReadingSort::Host => {
-                out.sort_by(|a, b| {
-                    a.host()
-                        .to_lowercase()
-                        .cmp(&b.host().to_lowercase())
-                        .then(b.added_unix.cmp(&a.added_unix))
-                });
+                let mut keyed: Vec<(String, &ReadingItem)> =
+                    out.iter().map(|i| (i.host().to_lowercase(), *i)).collect();
+                keyed.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.added_unix.cmp(&a.1.added_unix)));
+                out = keyed.into_iter().map(|(_, i)| i).collect();
             }
             ReadingSort::UnreadFirst => {
                 out.sort_by_key(|i| (!i.is_unread(), std::cmp::Reverse(i.added_unix)));
@@ -824,31 +890,54 @@ impl ReadingList {
         unread_only: bool,
         order: ReadingSort,
     ) -> Vec<&ReadingItem> {
-        let keep: Vec<u64> = self
+        self.search_filtered_sorted_window(query, tag, unread_only, order, 0, usize::MAX)
+            .1
+    }
+
+    /// [`Self::search_filtered_sorted`] windowed: total
+    /// match count plus only the `offset..offset + limit`
+    /// rows in sort order. The keep-set is a hash set --
+    /// the old `keep.contains(&i.id)` made composing
+    /// filter and sort quadratic at the 5,000-item cap,
+    /// on every manager frame.
+    pub fn search_filtered_sorted_window(
+        &self,
+        query: &str,
+        tag: Option<&str>,
+        unread_only: bool,
+        order: ReadingSort,
+        offset: usize,
+        limit: usize,
+    ) -> (usize, Vec<&ReadingItem>) {
+        let keep: std::collections::HashSet<u64> = self
             .search_filtered(query, tag, unread_only)
             .iter()
             .map(|i| i.id)
             .collect();
-        self.sorted(order)
-            .into_iter()
-            .filter(|i| keep.contains(&i.id))
-            .collect()
+        search_window(
+            self.sorted(order),
+            |i| keep.contains(&i.id),
+            offset,
+            limit,
+            true,
+        )
     }
 
     /// Hosts in use, most items first (ties alphabetical) —
     /// for grouping/filter UI. Empty hosts (file URLs) skip.
     pub fn host_counts(&self) -> Vec<(String, usize)> {
-        let mut counts: Vec<(String, usize)> = Vec::new();
+        // Hash counting for the same reason as
+        // `tag_counts`; output order (count desc, host
+        // asc, hosts unique) is unchanged.
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for item in &self.items {
             let host = item.host().to_lowercase();
             if host.is_empty() {
                 continue;
             }
-            match counts.iter_mut().find(|(h, _)| *h == host) {
-                Some((_, n)) => *n += 1,
-                None => counts.push((host, 1)),
-            }
+            *counts.entry(host).or_insert(0) += 1;
         }
+        let mut counts: Vec<(String, usize)> = counts.into_iter().collect();
         counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         counts
     }
@@ -1841,5 +1930,70 @@ mod tests {
         // Newest (front) keeps its snapshot, oldest loses it.
         assert!(back.items().first().unwrap().snapshot.is_some());
         assert!(back.items().last().unwrap().snapshot.is_none());
+    }
+
+    #[test]
+    fn chief1341_windowed_limited_sorted_and_counts_equivalent() {
+        let mut list = ReadingList::new();
+        for i in 0..40 {
+            let tag = if i % 3 == 0 { "rust" } else { "docs" };
+            list.save(
+                &format!("https://h{}.example/a{i}", i % 5),
+                &format!("Rust article {i:02}"),
+                &[tag],
+                "",
+                1_000 + i,
+            )
+            .unwrap();
+        }
+        list.save("https://other.example/", "Cooking", &["food"], "", 2_000)
+            .unwrap();
+
+        for (query, tag, unread) in [
+            ("", None, false),
+            ("rust", None, false),
+            ("rust", Some("#RUST"), false),
+            ("rust", Some("docs"), true),
+            ("cooking", None, false),
+            ("missing", None, false),
+            // A filter tag far past the stored-tag cap
+            // matches nothing, before and after bounding.
+            ("", Some("x"), false),
+        ] {
+            let all = list.search_filtered(query, tag, unread);
+            let (total, window) = list.search_filtered_window(query, tag, unread, 2, 9);
+            assert_eq!(total, all.len(), "{query:?} {tag:?}");
+            assert_eq!(window, all[2.min(all.len())..all.len().min(11)].to_vec());
+            assert_eq!(
+                list.search_filtered_limited(query, tag, unread, 7),
+                all[..all.len().min(7)].to_vec()
+            );
+            for order in ReadingSort::ALL {
+                let sorted = list.search_filtered_sorted(query, tag, unread, order);
+                let (total, window) =
+                    list.search_filtered_sorted_window(query, tag, unread, order, 1, 5);
+                assert_eq!(total, sorted.len(), "{query:?} {order:?}");
+                assert_eq!(
+                    window,
+                    sorted[1.min(sorted.len())..sorted.len().min(6)].to_vec()
+                );
+            }
+        }
+        let huge_tag = "y".repeat(10_000);
+        assert!(list.search_filtered("", Some(&huge_tag), false).is_empty());
+
+        // Counts: exact lists, most-common host first.
+        assert_eq!(
+            list.tag_counts(),
+            vec![
+                ("docs".to_string(), 26),
+                ("food".to_string(), 1),
+                ("rust".to_string(), 14),
+            ]
+        );
+        let hosts = list.host_counts();
+        assert_eq!(hosts.len(), 6);
+        assert_eq!(hosts[0].1, 8);
+        assert_eq!(hosts.last().unwrap(), &("other.example".to_string(), 1));
     }
 }
