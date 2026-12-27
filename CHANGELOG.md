@@ -6,6 +6,52 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1241 cycle 2026-12-27: Explorer grouping/filter residuals -- parse dedup, O(log groups) hit-testing, sigma candidates stop allocating
+
+- Residuals from the 1211 filter/grouping pass, all in
+  `crates/core/src/grouping.rs` (plus the
+  `grouped_grid_hit_with_tops` re-export in `lib.rs`),
+  semantics preserved exactly:
+- `parse_filter_query` dedup is no longer linear:
+  `ext:` lists dedup through a hash set past 16 entries
+  (first-occurrence order and ASCII-lowercased storage
+  unchanged; duplicates below the threshold compare in
+  place and allocate nothing) and `kind:` dedups by
+  bitmask. A query naming 50k extensions twice previously
+  cost O(n^2) `contains` scans. Token/key/kind/modified/
+  hidden comparisons, `is_structured_filter_query`,
+  `GroupKey::from_str`, and `parse_size` units now compare
+  ASCII case-insensitively in place instead of allocating
+  a lowercased String per token.
+- `grouped_hit` is O(log groups) instead of a linear scan
+  per hit: band tops use the same direct formula as
+  `grouped_header_top`, so hit-testing inverts paint
+  exactly (collapsed groups sharing `at`, rows before the
+  first band, and zero-height bands pinned against the
+  old linear scan; negative band height keeps it
+  verbatim). New `grouped_grid_hit_with_tops` does the
+  same for grouped grids given `grouped_grid_header_tops`,
+  mirroring `grouped_grid_cell_top_with_tops`.
+- Sigma candidates no longer allocate: when a substring
+  pattern and a name both carry a sigma variant, the name
+  is folded exactly as whole-string lowering would --
+  final sigma `ς` vs `σ` decided from cased /
+  case-ignorable context -- into the reused scratch
+  buffer instead of allocating `name.to_lowercase()` for
+  every relaxed-match candidate. Neighbours the local
+  classifier cannot classify confidently (std exposes no
+  Cased/Case_Ignorable properties) still take the
+  allocating reference fold for that one name, so
+  final-sigma semantics are unchanged in every position.
+- Adjacent same-class surfaces: selection-summary kind
+  counting uses a fixed per-kind counter array instead of
+  a linear label scan per entry; `CollapsedGroups`
+  serialize writes one buffer instead of a String per id,
+  parse skips the unescape allocation for plain ids, and
+  collapse-all/parse/from-ids stop at the 256-group cap
+  instead of scanning huge inputs to no effect.
+
+
 ### Chief 1211 cycle 2026-12-27: Explorer filter/grouping residuals -- sigma allocation, O(1) membership and bucketing
 
 - Residuals from the filter fold-once pass (#2054), all in

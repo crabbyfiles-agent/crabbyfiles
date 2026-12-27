@@ -112,14 +112,22 @@ impl GroupKey {
     }
 
     pub fn from_str(s: &str) -> Option<GroupKey> {
-        match s.to_ascii_lowercase().as_str() {
-            "none" | "off" => Some(GroupKey::None),
-            "name" => Some(GroupKey::Name),
-            "type" | "kind" => Some(GroupKey::Type),
-            "size" => Some(GroupKey::Size),
-            "modified" | "date" => Some(GroupKey::Modified),
-            "extension" | "ext" => Some(GroupKey::Extension),
-            _ => None,
+        // ASCII case-insensitive compare in place: the previous
+        // `to_ascii_lowercase` allocated a String per call.
+        if s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("off") {
+            Some(GroupKey::None)
+        } else if s.eq_ignore_ascii_case("name") {
+            Some(GroupKey::Name)
+        } else if s.eq_ignore_ascii_case("type") || s.eq_ignore_ascii_case("kind") {
+            Some(GroupKey::Type)
+        } else if s.eq_ignore_ascii_case("size") {
+            Some(GroupKey::Size)
+        } else if s.eq_ignore_ascii_case("modified") || s.eq_ignore_ascii_case("date") {
+            Some(GroupKey::Modified)
+        } else if s.eq_ignore_ascii_case("extension") || s.eq_ignore_ascii_case("ext") {
+            Some(GroupKey::Extension)
+        } else {
+            None
         }
     }
 
@@ -528,18 +536,18 @@ fn valid_collapsed_id(id: &str) -> bool {
 
 /// Escape the characters that would corrupt the one-id-per-line
 /// form. Everything else (including non-ASCII) passes through.
-fn escape_collapsed_id(id: &str) -> String {
-    let mut out = String::with_capacity(id.len());
+fn escape_collapsed_id_into(id: &str, out: &mut String) {
     for c in id.chars() {
         match c {
-            '%' | '\n' | '\r' => out.push_str(&format!("%{:02X}", c as u32)),
+            '%' => out.push_str("%25"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
             _ => out.push(c),
         }
     }
-    out
 }
 
-/// Strict inverse of [`escape_collapsed_id`]: only the canonical
+/// Strict inverse of [`escape_collapsed_id_into`]: only the canonical
 /// codes it emits (`%25`/`%0A`/`%0D`) decode. A stray `%`, a
 /// lowercase `%0a`, or any other escape is a line this writer did
 /// not produce, so the line is refused rather than rewritten into
@@ -603,6 +611,11 @@ impl CollapsedGroups {
     {
         let mut out = CollapsedGroups::new();
         for id in ids {
+            // Once the cap is reached every further id is refused
+            // by `set`, so stop instead of scanning a huge input.
+            if out.ids.len() >= MAX_COLLAPSED_GROUPS {
+                break;
+            }
             out.set(id.as_ref(), true);
         }
         out
@@ -610,6 +623,11 @@ impl CollapsedGroups {
 
     pub fn collapse_all(&mut self, groups: &[EntryGroup]) {
         for g in groups {
+            // At the cap `set` refuses every further id; a
+            // 100k-group listing must not be scanned to no effect.
+            if self.ids.len() >= MAX_COLLAPSED_GROUPS {
+                break;
+            }
             self.set(&g.id, true);
         }
     }
@@ -633,21 +651,36 @@ impl CollapsedGroups {
     }
 
     pub fn serialize(&self) -> String {
-        self.ids
-            .iter()
-            .map(|id| escape_collapsed_id(id))
-            .collect::<Vec<_>>()
-            .join("\n")
+        // One buffer for the whole store instead of an escaped
+        // String per id plus a join allocation.
+        let mut out = String::new();
+        for (i, id) in self.ids.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            escape_collapsed_id_into(id, &mut out);
+        }
+        out
     }
 
     pub fn parse(text: &str) -> CollapsedGroups {
         let mut out = CollapsedGroups::new();
         for line in text.lines() {
+            if out.ids.len() >= MAX_COLLAPSED_GROUPS {
+                break;
+            }
             // Unescape first, then let `set` apply the shared
             // validity/cap rules to the decoded id. Lines with a
             // non-canonical escape are refused, not guessed at.
-            if let Some(id) = unescape_collapsed_id(line.trim()) {
-                out.set(&id, true);
+            // A line with no `%` needs no unescape allocation;
+            // `set` makes the one owned copy that is kept.
+            let line = line.trim();
+            if line.contains('%') {
+                if let Some(id) = unescape_collapsed_id(line) {
+                    out.set(&id, true);
+                }
+            } else {
+                out.set(line, true);
             }
         }
         out
@@ -810,6 +843,16 @@ pub fn grouped_header_top(index: usize, headers: &[GroupHeader], row_h: f32, ban
 
 /// Inverse of the row/band layout: map a content y offset (scroll
 /// already added) to the header band or display row under it.
+/// O(log groups) for headers in display order (`at`
+/// non-decreasing, as [`grouped_visible_order`] emits and
+/// [`grouped_row_top`] already assumes): band `i` tops at
+/// `at * row_h + i * band_h` -- the same direct formula as
+/// [`grouped_header_top`], so hit-testing inverts paint exactly --
+/// and the row segment before it starts where the previous band
+/// ended. The previous linear scan was O(groups) per hit, which
+/// mouse-move hit-testing pays per event on extension-grouped
+/// huge folders. A negative `band_h` (overlapping bands, outside
+/// the layout contract) keeps the old linear scan verbatim.
 pub fn grouped_hit(
     content_y: f32,
     visible_len: usize,
@@ -820,6 +863,49 @@ pub fn grouped_hit(
     if content_y < 0.0 || row_h <= 0.0 {
         return GroupedHit::None;
     }
+    if band_h < 0.0 {
+        return grouped_hit_linear(content_y, visible_len, headers, row_h, band_h);
+    }
+    let band_top = |i: usize| headers[i].at as f32 * row_h + i as f32 * band_h;
+    // First band whose bottom is below the point; every earlier
+    // band and row segment ends at or above it. (Manual binary
+    // search: the predicate needs the band index, which slice
+    // `partition_point` does not pass.)
+    let (mut lo, mut hi) = (0usize, headers.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if content_y >= band_top(mid) + band_h {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let i = lo;
+    if i < headers.len() && content_y >= band_top(i) {
+        return GroupedHit::Header(i);
+    }
+    // Row segment before band `i` (or the trailing segment when
+    // `i == headers.len()`): it starts after band `i - 1`.
+    let (row, pos) = if i == 0 {
+        (0, 0.0)
+    } else {
+        (headers[i - 1].at, band_top(i - 1) + band_h)
+    };
+    let vi = row.saturating_add(((content_y - pos) / row_h) as usize);
+    if vi < visible_len {
+        GroupedHit::Row(vi)
+    } else {
+        GroupedHit::None
+    }
+}
+
+fn grouped_hit_linear(
+    content_y: f32,
+    visible_len: usize,
+    headers: &[GroupHeader],
+    row_h: f32,
+    band_h: f32,
+) -> GroupedHit {
     let mut pos = 0.0f32;
     let mut row = 0usize;
     for (hi, h) in headers.iter().enumerate() {
@@ -914,7 +1000,9 @@ pub fn grouped_grid_header_top(
 
 /// Y offset of the cell row holding display index `vi` in a grouped
 /// grid (the column is `vi`'s offset within its group, modulo
-/// `cols` — see [`grouped_grid_col`]).
+/// `cols` — see [`grouped_grid_col`]). O(groups) via
+/// [`grouped_grid_header_top`]; per-cell paint should use
+/// [`grouped_grid_cell_top_with_tops`] instead.
 pub fn grouped_grid_cell_top(
     vi: usize,
     visible_len: usize,
@@ -1026,6 +1114,68 @@ pub fn grouped_grid_hit(
         pos += rows_h;
     }
     GroupedHit::None
+}
+
+/// [`grouped_grid_hit`] with precomputed header tops (from
+/// [`grouped_grid_header_tops`] with the same arguments):
+/// O(log groups) per hit instead of the linear scan, mirroring
+/// [`grouped_grid_cell_top_with_tops`]. Mouse-move hit-testing on
+/// an extension-grouped huge folder should use this; the tops
+/// are computed once per frame/layout, not per event. A tops
+/// slice that does not match `headers`, or a negative `band_h`,
+/// falls back to the linear [`grouped_grid_hit`] verbatim.
+pub fn grouped_grid_hit_with_tops(
+    content_y: f32,
+    visible_len: usize,
+    headers: &[GroupHeader],
+    header_tops: &[f32],
+    cols: usize,
+    cell_h: f32,
+    band_h: f32,
+) -> GroupedHit {
+    if content_y < 0.0 || cell_h <= 0.0 {
+        return GroupedHit::None;
+    }
+    if headers.is_empty() {
+        let vi = (content_y / cell_h) as usize * cols.max(1);
+        return if vi < visible_len {
+            GroupedHit::Row(vi)
+        } else {
+            GroupedHit::None
+        };
+    }
+    if band_h < 0.0 || header_tops.len() != headers.len() {
+        return grouped_grid_hit(content_y, visible_len, headers, cols, cell_h, band_h);
+    }
+    let segment_h = |i: usize| {
+        band_h + grid_rows_for(grouped_segment_len(i, visible_len, headers), cols) as f32 * cell_h
+    };
+    // First segment whose bottom is below the point.
+    let (mut lo, mut hi) = (0usize, headers.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if content_y >= header_tops[mid] + segment_h(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let hi = lo;
+    if hi == headers.len() {
+        return GroupedHit::None;
+    }
+    let pos = header_tops[hi];
+    if content_y < pos + band_h {
+        return GroupedHit::Header(hi);
+    }
+    let seg = grouped_segment_len(hi, visible_len, headers);
+    let row = ((content_y - pos - band_h) / cell_h) as usize;
+    let vi = headers[hi].at + row * cols.max(1);
+    if vi < visible_len && vi < headers[hi].at + seg {
+        GroupedHit::Row(vi)
+    } else {
+        GroupedHit::None
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1499,7 +1649,13 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
 /// so filtering a listing reuses one allocation.
 fn fold_wildcard_chars(s: &str, out: &mut Vec<char>) {
     out.clear();
-    out.extend(s.chars().flat_map(|c| c.to_lowercase()));
+    for c in s.chars() {
+        if c.is_ascii() {
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.extend(c.to_lowercase());
+        }
+    }
 }
 
 fn wildcard_match_folded(p: &[char], t: &[char]) -> bool {
@@ -1559,17 +1715,27 @@ pub fn parse_size(s: &str) -> Option<u64> {
     {
         return None;
     }
-    let mult: u128 = match unit.to_ascii_lowercase().as_str() {
-        "b" => 1,
-        "kb" => 1_000,
-        "mb" => 1_000_000,
-        "gb" => 1_000_000_000,
-        "tb" => 1_000_000_000_000,
-        "k" | "kib" => 1024,
-        "m" | "mib" => 1024u128.pow(2),
-        "g" | "gib" => 1024u128.pow(3),
-        "t" | "tib" => 1024u128.pow(4),
-        _ => return None,
+    // ASCII case-insensitive unit match in place (no allocation).
+    let mult: u128 = if unit.eq_ignore_ascii_case("b") {
+        1
+    } else if unit.eq_ignore_ascii_case("kb") {
+        1_000
+    } else if unit.eq_ignore_ascii_case("mb") {
+        1_000_000
+    } else if unit.eq_ignore_ascii_case("gb") {
+        1_000_000_000
+    } else if unit.eq_ignore_ascii_case("tb") {
+        1_000_000_000_000
+    } else if unit.eq_ignore_ascii_case("k") || unit.eq_ignore_ascii_case("kib") {
+        1024
+    } else if unit.eq_ignore_ascii_case("m") || unit.eq_ignore_ascii_case("mib") {
+        1024u128.pow(2)
+    } else if unit.eq_ignore_ascii_case("g") || unit.eq_ignore_ascii_case("gib") {
+        1024u128.pow(3)
+    } else if unit.eq_ignore_ascii_case("t") || unit.eq_ignore_ascii_case("tib") {
+        1024u128.pow(4)
+    } else {
+        return None;
     };
     // Exact integer arithmetic: a float round-trip saturates
     // overflow to u64::MAX and loses low bits above 2^53, both of
@@ -1615,12 +1781,6 @@ enum PreparedNamePattern {
     Substring {
         /// Whole-string `pattern.to_lowercase()`.
         folded: String,
-        /// `folded` with final sigma `ς` mapped to `σ`, present
-        /// only when `folded` contains `ς`. Together with the
-        /// same mapping applied to a per-character-folded name,
-        /// this is the relaxed form used to decide whether a
-        /// capital-sigma name can possibly match (see `matches`).
-        relaxed: Option<String>,
         /// Whether `folded` contains `σ` or `ς` -- the only
         /// characters whose presence makes whole-string folding
         /// of a name differ observably from per-character folding.
@@ -1636,13 +1796,9 @@ impl PreparedNamePattern {
             PreparedNamePattern::Wildcard(folded)
         } else {
             let folded = pattern.to_lowercase();
-            let relaxed = folded
-                .contains('\u{03c2}')
-                .then(|| folded.replace('\u{03c2}', "\u{03c3}"));
             let has_sigma_variant = folded.contains('\u{03c3}') || folded.contains('\u{03c2}');
             PreparedNamePattern::Substring {
                 folded,
-                relaxed,
                 has_sigma_variant,
             }
         }
@@ -1656,57 +1812,219 @@ impl PreparedNamePattern {
             }
             PreparedNamePattern::Substring {
                 folded,
-                relaxed,
                 has_sigma_variant,
             } => {
                 // Per-character folding into a reused buffer is
                 // identical to whole-string `name.to_lowercase()`
                 // except that a capital sigma that whole-string
                 // folding would render as final `ς` folds to `σ`
-                // here. That difference is observable only when
-                // the pattern itself contains `σ` or `ς` (a match
-                // not covering the sigma position is unaffected,
-                // and a match covering it needs the pattern to
-                // name one of the two forms) and the name contains
-                // `Σ`. In every other case the scratch search is
-                // exact and allocates nothing -- including the
-                // common case of a sigma-bearing name searched by
-                // a pattern with no sigma variant.
-                fold_substring_name(name, &mut scratch.folded, false);
+                // per character. That difference is observable
+                // only when the pattern itself contains `σ` or
+                // `ς` (a match not covering the sigma position is
+                // unaffected, and a match covering it needs the
+                // pattern to name one of the two forms) and the
+                // name contains `Σ`. In every other case the
+                // scratch search is exact and allocates nothing.
                 if !has_sigma_variant || !name.contains('\u{03a3}') {
+                    fold_substring_name(name, &mut scratch.folded);
                     return scratch.folded.contains(folded.as_str());
                 }
-                // Both sides carry a sigma variant. Search the
-                // relaxed form (`ς` mapped to `σ` on both sides):
-                // every exact match is a relaxed match, so a
-                // relaxed miss is an exact miss with no
-                // allocation. Only a relaxed hit -- a name that
-                // plausibly matches -- falls back to the
-                // allocating whole-string reference fold, which
-                // decides final-sigma context exactly.
-                fold_substring_name(name, &mut scratch.folded, true);
-                let relaxed = relaxed.as_deref().unwrap_or(folded.as_str());
-                if !scratch.folded.contains(relaxed) {
-                    return false;
+                // Both sides carry a sigma variant. Fold the name
+                // exactly as whole-string lowering would -- final
+                // sigma decided from context -- into the reused
+                // scratch, so a candidate entry allocates nothing.
+                // Only a name whose sigma context involves a
+                // neighbour `sigma_neighbor` cannot classify
+                // confidently falls back to the allocating
+                // whole-string reference fold, which decides
+                // final-sigma context exactly.
+                if fold_substring_name_exact(name, &mut scratch.folded) {
+                    scratch.folded.contains(folded.as_str())
+                } else {
+                    name.to_lowercase().contains(folded.as_str())
                 }
-                name.to_lowercase().contains(folded.as_str())
             }
         }
     }
 }
 
-/// Per-character lowercase of `name` into a reused buffer. With
-/// `map_final_sigma`, an original `ς` is written as `σ` (the
-/// relaxed form); `Σ` already folds to `σ` per character.
-fn fold_substring_name(name: &str, out: &mut String, map_final_sigma: bool) {
+/// Per-character lowercase of `name` into a reused buffer
+/// (`Σ` folds to `σ`, an original `ς` stays `ς`).
+fn fold_substring_name(name: &str, out: &mut String) {
     out.clear();
     for c in name.chars() {
-        if map_final_sigma && c == '\u{03c2}' {
-            out.push('\u{03c3}');
+        if c.is_ascii() {
+            out.push(c.to_ascii_lowercase());
         } else {
             out.extend(c.to_lowercase());
         }
     }
+}
+
+/// How a neighbour character counts for the Unicode Final_Sigma
+/// condition: a cased letter, a case-ignorable character (skipped
+/// when looking for the nearest cased letter), or neither.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SigmaNeighbor {
+    Cased,
+    CaseIgnorable,
+    Other,
+}
+
+/// Classify `c` for [`fold_substring_name_exact`], or `None` when
+/// this table cannot classify it confidently. std exposes no
+/// general-category / Cased / Case_Ignorable properties, and the
+/// crate takes no Unicode-table dependency, so this covers the
+/// scripts and marks that realistically neighbour a Greek sigma
+/// in a filename (ASCII, Latin, Greek, Cyrillic, Armenian,
+/// Georgian, Cherokee, fullwidth; combining diacriticals and the
+/// case-ignorable punctuation) and reports everything else as
+/// unknown. Unknown is safe, never wrong: the caller falls back
+/// to the allocating whole-string fold for that one name.
+/// Confident ranges are gated on `is_lowercase`/`is_uppercase`
+/// where a block mixes categories, so titlecase digraphs and
+/// modifier letters (Other_Lowercase/Other_Uppercase but not
+/// Cased, or Case_Ignorable) fall through to unknown instead of
+/// being misread as cased.
+fn sigma_neighbor(c: char) -> Option<SigmaNeighbor> {
+    use SigmaNeighbor::*;
+    // Case-ignorable punctuation/symbols and format characters:
+    // apostrophe and full stop (Word_Break MidNumLet /
+    // Single_Quote), colon, middle dots, curly quotes, the
+    // modifier symbols `^` and `` ` `` (Sk), soft hyphen, and
+    // the zero-width joiners / BOM (Cf).
+    if matches!(
+        c,
+        '\'' | '.'
+            | ':'
+            | '^'
+            | '`'
+            | '\u{00ad}'
+            | '\u{00a8}'
+            | '\u{00af}'
+            | '\u{00b4}'
+            | '\u{00b7}'
+            | '\u{00b8}'
+            | '\u{0387}'
+            | '\u{05f3}'
+            | '\u{05f4}'
+            | '\u{200c}'
+            | '\u{200d}'
+            | '\u{2018}'
+            | '\u{2019}'
+            | '\u{2024}'
+            | '\u{feff}'
+    ) {
+        return Some(CaseIgnorable);
+    }
+    // Combining-mark blocks that are entirely Mn/Me.
+    if matches!(
+        c,
+        '\u{0300}'..='\u{036f}'
+            | '\u{0483}'..='\u{0489}'
+            | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20ff}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{fe20}'..='\u{fe2f}'
+    ) {
+        return Some(CaseIgnorable);
+    }
+    if c.is_ascii() {
+        return Some(if c.is_ascii_alphabetic() {
+            Cased
+        } else {
+            Other
+        });
+    }
+    // Cased-letter blocks, gated so mixed-category blocks only
+    // claim their actual Lu/Ll members.
+    if (c.is_lowercase() || c.is_uppercase())
+        && matches!(
+            c,
+            '\u{00c0}'..='\u{024f}'
+                | '\u{0370}'..='\u{03ff}'
+                | '\u{0400}'..='\u{052f}'
+                | '\u{0530}'..='\u{058f}'
+                | '\u{10a0}'..='\u{10ff}'
+                | '\u{13a0}'..='\u{13f4}'
+                | '\u{1c80}'..='\u{1c8f}'
+                | '\u{1f00}'..='\u{1fff}'
+                | '\u{2d00}'..='\u{2d2f}'
+                | '\u{a640}'..='\u{a69f}'
+                | '\u{ab70}'..='\u{abbf}'
+                | '\u{ff21}'..='\u{ff5a}'
+                | '\u{10400}'..='\u{1044f}'
+                | '\u{104b0}'..='\u{104ff}'
+        )
+    {
+        return Some(Cased);
+    }
+    // Micro sign is Ll and the feminine/masculine ordinals are
+    // Other_Lowercase: all three are Cased despite sitting in
+    // the Latin-1 punctuation block. The rest of that block,
+    // Hebrew letters, CJK ideographs, and Hangul syllables are
+    // neither cased nor case-ignorable.
+    if matches!(c, '\u{00aa}' | '\u{00ba}' | '\u{00b5}') {
+        return Some(Cased);
+    }
+    if matches!(
+        c,
+        '\u{00a0}'..='\u{00bf}'
+            | '\u{05d0}'..='\u{05ea}'
+            | '\u{05f0}'..='\u{05f2}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{ac00}'..='\u{d7a3}'
+            | '\u{ff10}'..='\u{ff19}'
+    ) {
+        return Some(Other);
+    }
+    None
+}
+
+/// Whether the nearest non-case-ignorable character in `chars`
+/// is cased. `None` when that character cannot be classified
+/// confidently (see [`sigma_neighbor`]).
+fn sigma_context_cased(chars: impl Iterator<Item = char>) -> Option<bool> {
+    for c in chars {
+        match sigma_neighbor(c)? {
+            SigmaNeighbor::CaseIgnorable => {}
+            SigmaNeighbor::Cased => return Some(true),
+            SigmaNeighbor::Other => return Some(false),
+        }
+    }
+    Some(false)
+}
+
+/// Whole-string lowercase of `name` into a reused buffer,
+/// deciding final sigma (`Σ` -> `ς` when preceded by a cased
+/// letter and not followed by one, ignoring case-ignorable
+/// neighbours -- the Unicode Final_Sigma condition, the only
+/// context-sensitive unconditional lowercase mapping) instead of
+/// allocating `name.to_lowercase()`. Returns `false`, with `out`
+/// partially written, when a sigma's context involves a
+/// neighbour [`sigma_neighbor`] cannot classify; the caller then
+/// uses the allocating reference fold for that name. Each
+/// context scan stops at the first non-ignorable character and
+/// `Σ` itself is cased, so total scanning stays O(name).
+fn fold_substring_name_exact(name: &str, out: &mut String) -> bool {
+    out.clear();
+    for (i, c) in name.char_indices() {
+        if c == '\u{03a3}' {
+            let preceded = sigma_context_cased(name[..i].chars().rev());
+            let followed = sigma_context_cased(name[i + c.len_utf8()..].chars());
+            match (preceded, followed) {
+                (Some(true), Some(false)) => out.push('\u{03c2}'),
+                (Some(_), Some(_)) => out.push('\u{03c3}'),
+                _ => return false,
+            }
+        } else if c.is_ascii() {
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.extend(c.to_lowercase());
+        }
+    }
+    true
 }
 
 /// Reused per-listing scratch for name matching: capacities grow to
@@ -1857,8 +2175,9 @@ impl EntryFilter {
     /// pattern is folded once, the name scratch is reused, kind
     /// membership is a bitmask test, and a large extension list
     /// becomes a hash set, so a large listing allocates nothing
-    /// per entry (outside the sigma-candidate fallback in
-    /// `PreparedNamePattern::matches`) and membership is O(1).
+    /// per entry (outside the unclassifiable-sigma-context
+    /// fallback in `PreparedNamePattern::matches`) and
+    /// membership is O(1).
     pub fn apply(&self, entries: &[Entry], offset_minutes: i32) -> Vec<usize> {
         let prepared = PreparedFilter::new(self, true);
         let mut scratch = NameScratch::default();
@@ -1881,21 +2200,37 @@ pub struct FilterParseError {
 }
 
 fn kind_from_str(s: &str) -> Option<Kind> {
-    match s.to_ascii_lowercase().as_str() {
-        "folder" | "folders" | "dir" => Some(Kind::Folder),
-        "image" | "images" | "picture" | "pictures" => Some(Kind::Image),
-        "video" | "videos" | "movie" | "movies" => Some(Kind::Video),
-        "audio" | "music" | "sound" => Some(Kind::Audio),
-        "document" | "documents" | "doc" | "docs" => Some(Kind::Document),
-        "spreadsheet" | "spreadsheets" | "sheet" | "sheets" => Some(Kind::Spreadsheet),
-        "presentation" | "presentations" | "slides" => Some(Kind::Presentation),
-        "archive" | "archives" | "zip" => Some(Kind::Archive),
-        "code" | "source" => Some(Kind::Code),
-        "text" => Some(Kind::Text),
-        "executable" | "program" | "programs" | "app" | "apps" => Some(Kind::Executable),
-        "link" | "links" | "shortcut" | "shortcuts" => Some(Kind::Link),
-        "other" | "file" | "files" => Some(Kind::Other),
-        _ => None,
+    // ASCII case-insensitive compare in place (no allocation per
+    // kind token in a filter query).
+    let is = |names: &[&str]| names.iter().any(|n| s.eq_ignore_ascii_case(n));
+    if is(&["folder", "folders", "dir"]) {
+        Some(Kind::Folder)
+    } else if is(&["image", "images", "picture", "pictures"]) {
+        Some(Kind::Image)
+    } else if is(&["video", "videos", "movie", "movies"]) {
+        Some(Kind::Video)
+    } else if is(&["audio", "music", "sound"]) {
+        Some(Kind::Audio)
+    } else if is(&["document", "documents", "doc", "docs"]) {
+        Some(Kind::Document)
+    } else if is(&["spreadsheet", "spreadsheets", "sheet", "sheets"]) {
+        Some(Kind::Spreadsheet)
+    } else if is(&["presentation", "presentations", "slides"]) {
+        Some(Kind::Presentation)
+    } else if is(&["archive", "archives", "zip"]) {
+        Some(Kind::Archive)
+    } else if is(&["code", "source"]) {
+        Some(Kind::Code)
+    } else if is(&["text"]) {
+        Some(Kind::Text)
+    } else if is(&["executable", "program", "programs", "app", "apps"]) {
+        Some(Kind::Executable)
+    } else if is(&["link", "links", "shortcut", "shortcuts"]) {
+        Some(Kind::Link)
+    } else if is(&["other", "file", "files"]) {
+        Some(Kind::Other)
+    } else {
+        None
     }
 }
 
@@ -1920,10 +2255,17 @@ fn kind_from_str(s: &str) -> Option<Kind> {
 pub fn is_structured_filter_query(query: &str) -> bool {
     query.split_whitespace().any(|token| {
         token.split_once(':').is_some_and(|(key, _)| {
-            matches!(
-                key.to_ascii_lowercase().as_str(),
-                "ext" | "extension" | "kind" | "type" | "size" | "modified" | "hidden"
-            )
+            [
+                "ext",
+                "extension",
+                "kind",
+                "type",
+                "size",
+                "modified",
+                "hidden",
+            ]
+            .iter()
+            .any(|k| key.eq_ignore_ascii_case(k))
         })
     })
 }
@@ -1934,17 +2276,25 @@ pub fn parse_filter_query(query: &str, today: i64) -> Result<EntryFilter, Filter
         token: token.to_string(),
         reason,
     };
+    // Dedup state, preserving first-occurrence order in
+    // `f.extensions` / `f.kinds` exactly as the old linear
+    // `contains` scans did, without their O(n^2) cost on a
+    // query naming thousands of extensions: kinds dedup by
+    // bitmask, and extensions switch to a hash set once the list
+    // passes the same threshold `EntryFilter::apply` uses.
+    // Below the threshold the duplicate check compares in place
+    // (ASCII case-insensitively, matching the stored
+    // ASCII-lowercased form), so a duplicate allocates nothing.
+    let mut kind_mask: u16 = 0;
+    let mut extension_seen: Option<HashSet<String>> = None;
     for token in query.split_whitespace() {
-        match token.to_ascii_lowercase().as_str() {
-            "folders" | "folder" => {
-                f.folders_only = true;
-                continue;
-            }
-            "files" => {
-                f.files_only = true;
-                continue;
-            }
-            _ => {}
+        if token.eq_ignore_ascii_case("folders") || token.eq_ignore_ascii_case("folder") {
+            f.folders_only = true;
+            continue;
+        }
+        if token.eq_ignore_ascii_case("files") {
+            f.files_only = true;
+            continue;
         }
         let Some((key, value)) = token.split_once(':') else {
             // Bare name term; multiple terms join into one substring
@@ -1958,116 +2308,133 @@ pub fn parse_filter_query(query: &str, today: i64) -> Result<EntryFilter, Filter
             }
             continue;
         };
-        match key.to_ascii_lowercase().as_str() {
-            "ext" | "extension" => {
-                for part in value.split(',') {
-                    let ext = part.trim().trim_start_matches('.').to_ascii_lowercase();
-                    if ext.is_empty() {
-                        return Err(err(token, "empty extension"));
-                    }
-                    if !f.extensions.contains(&ext) {
-                        f.extensions.push(ext);
-                    }
+        if key.eq_ignore_ascii_case("ext") || key.eq_ignore_ascii_case("extension") {
+            for part in value.split(',') {
+                let part = part.trim().trim_start_matches('.');
+                if part.is_empty() {
+                    return Err(err(token, "empty extension"));
                 }
-            }
-            "kind" | "type" => {
-                for part in value.split(',') {
-                    match kind_from_str(part.trim()) {
-                        Some(k) => {
-                            if !f.kinds.contains(&k) {
-                                f.kinds.push(k);
-                            }
+                match &mut extension_seen {
+                    Some(seen) => {
+                        let ext = part.to_ascii_lowercase();
+                        if !seen.contains(&ext) {
+                            seen.insert(ext.clone());
+                            f.extensions.push(ext);
                         }
-                        None => return Err(err(token, "unknown kind")),
+                    }
+                    None => {
+                        if f.extensions.iter().any(|x| x.eq_ignore_ascii_case(part)) {
+                            continue;
+                        }
+                        f.extensions.push(part.to_ascii_lowercase());
+                        if f.extensions.len() > EXTENSION_SET_THRESHOLD {
+                            extension_seen = Some(f.extensions.iter().cloned().collect());
+                        }
                     }
                 }
             }
-            "size" => {
+        } else if key.eq_ignore_ascii_case("kind") || key.eq_ignore_ascii_case("type") {
+            for part in value.split(',') {
+                match kind_from_str(part.trim()) {
+                    Some(k) => {
+                        let bit = kind_bit(k);
+                        if kind_mask & bit == 0 {
+                            kind_mask |= bit;
+                            f.kinds.push(k);
+                        }
+                    }
+                    None => return Err(err(token, "unknown kind")),
+                }
+            }
+        } else if key.eq_ignore_ascii_case("size") {
+            if let Some((lo, hi)) = value.split_once("..") {
+                f.min_size = Some(parse_size_or_raw(lo).ok_or_else(|| err(token, "bad size"))?);
+                f.max_size = Some(parse_size_or_raw(hi).ok_or_else(|| err(token, "bad size"))?);
+            } else if let Some(v) = value.strip_prefix(">=") {
+                f.min_size = Some(parse_size_or_raw(v).ok_or_else(|| err(token, "bad size"))?);
+            } else if let Some(v) = value.strip_prefix("<=") {
+                f.max_size = Some(parse_size_or_raw(v).ok_or_else(|| err(token, "bad size"))?);
+            } else if let Some(v) = value.strip_prefix('>') {
+                // Strictly greater: store min as bound + 1.
+                let n = parse_size_or_raw(v).ok_or_else(|| err(token, "bad size"))?;
+                f.min_size = Some(n.saturating_add(1));
+            } else if let Some(v) = value.strip_prefix('<') {
+                let n = parse_size_or_raw(v).ok_or_else(|| err(token, "bad size"))?;
+                f.max_size = Some(n.saturating_sub(1));
+            } else {
+                return Err(err(token, "size needs >, <, >=, <=, or a..b"));
+            }
+            if let (Some(lo), Some(hi)) = (f.min_size, f.max_size) {
+                if lo > hi {
+                    return Err(err(token, "size range is empty"));
+                }
+            }
+        } else if key.eq_ignore_ascii_case("modified") || key.eq_ignore_ascii_case("date") {
+            // Relative keywords compare ASCII case-insensitively
+            // in place; dates are digits and dashes, so the
+            // original value parses exactly as its lowercased
+            // form did.
+            if value.eq_ignore_ascii_case("today") {
+                f.modified_from_day = Some(today);
+                f.modified_to_day = Some(today);
+            } else if value.eq_ignore_ascii_case("yesterday") {
+                f.modified_from_day = Some(today - 1);
+                f.modified_to_day = Some(today - 1);
+            } else if value.eq_ignore_ascii_case("week") {
+                f.modified_from_day = Some(today - weekday_mon0(today));
+                f.modified_to_day = Some(today);
+            } else if value.eq_ignore_ascii_case("month") {
+                let (y, m, _) = civil_from_days(today);
+                f.modified_from_day = Some(days_from_civil(y, m, 1));
+                f.modified_to_day = Some(today);
+            } else {
                 if let Some((lo, hi)) = value.split_once("..") {
-                    f.min_size = Some(parse_size_or_raw(lo).ok_or_else(|| err(token, "bad size"))?);
-                    f.max_size = Some(parse_size_or_raw(hi).ok_or_else(|| err(token, "bad size"))?);
-                } else if let Some(v) = value.strip_prefix(">=") {
-                    f.min_size = Some(parse_size_or_raw(v).ok_or_else(|| err(token, "bad size"))?);
-                } else if let Some(v) = value.strip_prefix("<=") {
-                    f.max_size = Some(parse_size_or_raw(v).ok_or_else(|| err(token, "bad size"))?);
-                } else if let Some(v) = value.strip_prefix('>') {
-                    // Strictly greater: store min as bound + 1.
-                    let n = parse_size_or_raw(v).ok_or_else(|| err(token, "bad size"))?;
-                    f.min_size = Some(n.saturating_add(1));
-                } else if let Some(v) = value.strip_prefix('<') {
-                    let n = parse_size_or_raw(v).ok_or_else(|| err(token, "bad size"))?;
-                    f.max_size = Some(n.saturating_sub(1));
+                    f.modified_from_day =
+                        Some(parse_date(lo).ok_or_else(|| err(token, "bad date"))?);
+                    f.modified_to_day = Some(parse_date(hi).ok_or_else(|| err(token, "bad date"))?);
+                } else if let Some(d) = value.strip_prefix('>') {
+                    let day = parse_date(d).ok_or_else(|| err(token, "bad date"))?;
+                    f.modified_from_day = Some(day + 1);
+                } else if let Some(d) = value.strip_prefix('<') {
+                    let day = parse_date(d).ok_or_else(|| err(token, "bad date"))?;
+                    f.modified_to_day = Some(day - 1);
+                } else if let Some(day) = parse_date(value) {
+                    f.modified_from_day = Some(day);
+                    f.modified_to_day = Some(day);
                 } else {
-                    return Err(err(token, "size needs >, <, >=, <=, or a..b"));
+                    return Err(err(token, "bad date"));
                 }
-                if let (Some(lo), Some(hi)) = (f.min_size, f.max_size) {
+                if let (Some(lo), Some(hi)) = (f.modified_from_day, f.modified_to_day) {
                     if lo > hi {
-                        return Err(err(token, "size range is empty"));
+                        return Err(err(token, "date range is empty"));
                     }
                 }
             }
-            "modified" | "date" => {
-                let v = value.to_ascii_lowercase();
-                match v.as_str() {
-                    "today" => {
-                        f.modified_from_day = Some(today);
-                        f.modified_to_day = Some(today);
-                    }
-                    "yesterday" => {
-                        f.modified_from_day = Some(today - 1);
-                        f.modified_to_day = Some(today - 1);
-                    }
-                    "week" => {
-                        f.modified_from_day = Some(today - weekday_mon0(today));
-                        f.modified_to_day = Some(today);
-                    }
-                    "month" => {
-                        let (y, m, _) = civil_from_days(today);
-                        f.modified_from_day = Some(days_from_civil(y, m, 1));
-                        f.modified_to_day = Some(today);
-                    }
-                    _ => {
-                        if let Some((lo, hi)) = v.split_once("..") {
-                            f.modified_from_day =
-                                Some(parse_date(lo).ok_or_else(|| err(token, "bad date"))?);
-                            f.modified_to_day =
-                                Some(parse_date(hi).ok_or_else(|| err(token, "bad date"))?);
-                        } else if let Some(d) = v.strip_prefix('>') {
-                            let day = parse_date(d).ok_or_else(|| err(token, "bad date"))?;
-                            f.modified_from_day = Some(day + 1);
-                        } else if let Some(d) = v.strip_prefix('<') {
-                            let day = parse_date(d).ok_or_else(|| err(token, "bad date"))?;
-                            f.modified_to_day = Some(day - 1);
-                        } else if let Some(day) = parse_date(&v) {
-                            f.modified_from_day = Some(day);
-                            f.modified_to_day = Some(day);
-                        } else {
-                            return Err(err(token, "bad date"));
-                        }
-                        if let (Some(lo), Some(hi)) = (f.modified_from_day, f.modified_to_day) {
-                            if lo > hi {
-                                return Err(err(token, "date range is empty"));
-                            }
-                        }
-                    }
-                }
-            }
-            "hidden" => {
-                f.include_hidden = Some(match value.to_ascii_lowercase().as_str() {
-                    "yes" | "true" | "show" => true,
-                    "no" | "false" | "hide" => false,
-                    _ => return Err(err(token, "hidden needs yes or no")),
-                });
-            }
-            "name" => {
-                f.name_pattern = Some(value.to_string());
-            }
-            _ => return Err(err(token, "unknown filter key")),
+        } else if key.eq_ignore_ascii_case("hidden") {
+            f.include_hidden = Some(
+                if value.eq_ignore_ascii_case("yes")
+                    || value.eq_ignore_ascii_case("true")
+                    || value.eq_ignore_ascii_case("show")
+                {
+                    true
+                } else if value.eq_ignore_ascii_case("no")
+                    || value.eq_ignore_ascii_case("false")
+                    || value.eq_ignore_ascii_case("hide")
+                {
+                    false
+                } else {
+                    return Err(err(token, "hidden needs yes or no"));
+                },
+            );
+        } else if key.eq_ignore_ascii_case("name") {
+            f.name_pattern = Some(value.to_string());
+        } else {
+            return Err(err(token, "unknown filter key"));
         }
     }
     if f.folders_only && f.files_only {
         return Err(FilterParseError {
-            token: query.to_string(),
+            token: "folders files".to_string(),
             reason: "folders and files are mutually exclusive",
         });
     }
@@ -2108,7 +2475,10 @@ pub struct SelectionSummary {
 
 pub fn summarize_selection<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> SelectionSummary {
     let mut s = SelectionSummary::default();
-    let mut kind_counts: Vec<(&'static str, usize)> = Vec::new();
+    // One counter per Kind variant (indexed by its kind_bit),
+    // instead of linearly scanning the distinct-label list per
+    // entry.
+    let mut kind_counts = [0usize; 13];
     // Borrowed keys: counting a large selection previously cloned
     // every file's extension and linearly scanned the distinct
     // list per file, O(files * distinct extensions) plus an
@@ -2150,11 +2520,28 @@ pub fn summarize_selection<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> 
                     .map_or(e.modified_unix, |n| n.max(e.modified_unix)),
             );
         }
-        match kind_counts.iter_mut().find(|(k, _)| *k == e.kind.label()) {
-            Some((_, n)) => *n += 1,
-            None => kind_counts.push((e.kind.label(), 1)),
-        }
+        kind_counts[kind_bit(e.kind).trailing_zeros() as usize] += 1;
     }
+    let mut kind_counts: Vec<(&'static str, usize)> = [
+        Kind::Folder,
+        Kind::Image,
+        Kind::Video,
+        Kind::Audio,
+        Kind::Document,
+        Kind::Spreadsheet,
+        Kind::Presentation,
+        Kind::Archive,
+        Kind::Code,
+        Kind::Text,
+        Kind::Executable,
+        Kind::Link,
+        Kind::Other,
+    ]
+    .into_iter()
+    .zip(kind_counts)
+    .filter(|(_, n)| *n > 0)
+    .map(|(kind, n)| (kind.label(), n))
+    .collect();
     kind_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     // Count desc, extension asc: a total order (extensions are
     // distinct), so hash iteration order cannot leak into the
@@ -2633,7 +3020,7 @@ mod tests {
     #[test]
     fn filter_sigma_substring_matches_whole_string_reference() {
         // Final-sigma context decides `ς` vs `σ`; the scratch /
-        // relaxed paths must agree with the allocating whole-string
+        // exact-fold paths must agree with the allocating whole-string
         // reference in every position, including case-ignorable
         // neighbours (apostrophe, combining mark) and patterns
         // with no sigma variant at all.
@@ -3241,6 +3628,345 @@ mod tests {
         collapsed[1].collapsed = true;
         collapsed[1].at = collapsed[2].at;
         assert_eq!(grouped_grid_col(collapsed[2].at, &collapsed, cols), 0);
+    }
+
+    #[test]
+    fn grouped_hit_binary_search_matches_linear_reference() {
+        // The O(log groups) hit must agree with the linear scan it
+        // replaced on every layout shape: no headers, collapsed
+        // groups sharing `at`, rows before the first band, bands
+        // past the visible end, zero-height bands.
+        let mk = |ats: &[usize]| -> Vec<GroupHeader> {
+            ats.iter()
+                .enumerate()
+                .map(|(i, &at)| GroupHeader {
+                    at,
+                    id: format!("g{i}"),
+                    label: format!("g{i}"),
+                    count: 0,
+                    total_size: 0,
+                    folder_count: 0,
+                    collapsed: false,
+                })
+                .collect()
+        };
+        let layouts: Vec<Vec<GroupHeader>> = vec![
+            mk(&[]),
+            mk(&[0]),
+            mk(&[0, 0, 0]),
+            mk(&[0, 5, 5, 7]),
+            mk(&[3, 3, 10]),
+            mk(&[0, 1, 2, 3, 100]),
+        ];
+        for headers in &layouts {
+            for visible in [0usize, 1, 7, 10, 100, 101] {
+                for (row_h, band_h) in [(28.0f32, 30.0f32), (36.0, 26.0), (10.0, 0.0), (7.5, 2.5)] {
+                    let total = grouped_content_height(visible, headers.len(), row_h, band_h);
+                    assert_eq!(
+                        grouped_hit(-1.0, visible, headers, row_h, band_h),
+                        GroupedHit::None
+                    );
+                    let mut y = 0.0f32;
+                    while y < total + 50.0 {
+                        assert_eq!(
+                            grouped_hit(y, visible, headers, row_h, band_h),
+                            grouped_hit_linear(y, visible, headers, row_h, band_h),
+                            "y {y} visible {visible} headers {headers:?} row {row_h} band {band_h}"
+                        );
+                        y += 0.37;
+                    }
+                    // Grid hit with precomputed tops agrees with the
+                    // linear grid hit on the same layouts.
+                    for cols in [1usize, 4, 6] {
+                        let (cell_h, band_h) = (100.0f32, 26.0f32);
+                        let tops = grouped_grid_header_tops(visible, headers, cols, cell_h, band_h);
+                        let total =
+                            grouped_grid_content_height(visible, headers, cols, cell_h, band_h);
+                        let mut y = -5.0f32;
+                        while y < total + 50.0 {
+                            assert_eq!(
+                                grouped_grid_hit_with_tops(
+                                    y, visible, headers, &tops, cols, cell_h, band_h
+                                ),
+                                grouped_grid_hit(y, visible, headers, cols, cell_h, band_h),
+                                "grid y {y} visible {visible} cols {cols} headers {headers:?}"
+                            );
+                            y += 0.53;
+                        }
+                    }
+                }
+            }
+        }
+        // Negative band height keeps the linear semantics.
+        let headers = mk(&[0, 5]);
+        assert_eq!(
+            grouped_hit(10.0, 10, &headers, 28.0, -4.0),
+            grouped_hit_linear(10.0, 10, &headers, 28.0, -4.0)
+        );
+        // 100k rows / 5k groups: sampled band and row hits, list
+        // and grid-with-tops.
+        let visible = 100_000usize;
+        let headers: Vec<GroupHeader> = (0..5_000)
+            .map(|i| GroupHeader {
+                at: i * 20,
+                id: format!("ext{i}"),
+                label: format!("ext{i}"),
+                count: 20,
+                total_size: 0,
+                folder_count: 0,
+                collapsed: false,
+            })
+            .collect();
+        let (row_h, band_h, cell_h, cols) = (28.0f32, 30.0f32, 110.0f32, 6usize);
+        let tops = grouped_grid_header_tops(visible, &headers, cols, cell_h, band_h);
+        for &hi in &[0usize, 1, 2_500, 4_999] {
+            assert_eq!(
+                grouped_hit(
+                    grouped_header_top(hi, &headers, row_h, band_h) + band_h / 2.0,
+                    visible,
+                    &headers,
+                    row_h,
+                    band_h
+                ),
+                GroupedHit::Header(hi)
+            );
+            assert_eq!(
+                grouped_grid_hit_with_tops(
+                    tops[hi] + band_h / 2.0,
+                    visible,
+                    &headers,
+                    &tops,
+                    cols,
+                    cell_h,
+                    band_h
+                ),
+                GroupedHit::Header(hi)
+            );
+            let vi = headers[hi].at;
+            assert_eq!(
+                grouped_grid_hit_with_tops(
+                    tops[hi] + band_h + cell_h / 2.0,
+                    visible,
+                    &headers,
+                    &tops,
+                    cols,
+                    cell_h,
+                    band_h
+                ),
+                GroupedHit::Row(vi)
+            );
+        }
+    }
+
+    #[test]
+    fn parse_filter_query_dedup_and_case_at_scale() {
+        // First-occurrence order and ASCII-lowercased storage,
+        // exactly as the linear dedup produced, across repeated
+        // tokens and case/dot variants.
+        let f = parse_filter_query("ext:PNG,.png,Png,jpg,JPG ext:png,gif", 0).unwrap();
+        assert_eq!(f.extensions, ["png", "jpg", "gif"]);
+        let f = parse_filter_query("kind:IMAGE,image,Video kind:video,IMAGE", 0).unwrap();
+        assert_eq!(f.kinds, [Kind::Image, Kind::Video]);
+        // Mixed-case keys/values parse identically without the
+        // per-token lowercase allocations.
+        let today = days_from_civil(2026, 12, 27);
+        let f = parse_filter_query(
+            "EXT:png Kind:Image MODIFIED:TODAY Hidden:YES Size:>1KB",
+            today,
+        )
+        .unwrap();
+        assert_eq!(f.extensions, ["png"]);
+        assert_eq!(f.kinds, [Kind::Image]);
+        assert_eq!(f.modified_from_day, Some(today));
+        assert_eq!(f.modified_to_day, Some(today));
+        assert_eq!(f.include_hidden, Some(true));
+        assert_eq!(f.min_size, Some(1001));
+        assert_eq!(GroupKey::from_str("ExTeNsIoN"), Some(GroupKey::Extension));
+        assert!(is_structured_filter_query("EXT:png"));
+        assert_eq!(parse_size("1.5MiB"), Some(1_572_864));
+        assert_eq!(parse_size("2GB"), Some(2_000_000_000));
+        // Errors keep their token and reason.
+        let e = parse_filter_query("ext:png,,jpg", 0).unwrap_err();
+        assert_eq!(
+            (e.token.as_str(), e.reason),
+            ("ext:png,,jpg", "empty extension")
+        );
+        let e = parse_filter_query("kind:bogus", 0).unwrap_err();
+        assert_eq!(e.reason, "unknown kind");
+        // 100k extension parts: 50k distinct, then every one again
+        // as a case/dot duplicate in reverse order. Dedup must
+        // stay exact (and, by construction, hash-set based past
+        // the threshold instead of quadratic).
+        let mut query = String::from("ext:");
+        for i in 0..50_000 {
+            if i > 0 {
+                query.push(',');
+            }
+            query.push_str(&format!("e{i}"));
+        }
+        query.push_str(" ext:");
+        for i in (0..50_000).rev() {
+            if i < 49_999 {
+                query.push(',');
+            }
+            query.push_str(&format!(".E{i}"));
+        }
+        let f = parse_filter_query(&query, 0).unwrap();
+        assert_eq!(
+            f.extensions,
+            (0..50_000).map(|i| format!("e{i}")).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn filter_sigma_neighbor_battery_and_100k_candidates() {
+        // Every neighbour class the exact fold claims to classify,
+        // plus unclassifiable neighbours that must take the
+        // allocating fallback, pinned against the whole-string
+        // reference in each sigma position.
+        let neighbors = [
+            'a',
+            'Z',
+            '1',
+            '-',
+            '_',
+            ' ',
+            ';',
+            ',',
+            '/',
+            '(',
+            ')',
+            '\'',
+            '.',
+            ':',
+            '^',
+            '`',
+            '\u{00b7}',
+            '\u{0387}',
+            '\u{2018}',
+            '\u{2019}',
+            '\u{00ad}',
+            '\u{200d}',
+            '\u{301}',
+            '\u{20d0}',
+            '\u{fe0f}',
+            'é',
+            'É',
+            'ß',
+            'µ',
+            'ª',
+            'º',
+            'Ж',
+            'ж',
+            'Ω',
+            'ω',
+            'א',
+            '漢',
+            '한',
+            'ʰ',
+            'Ⅰ',
+            'ǅ',
+            '\u{5b0}',
+            '\u{1d165}',
+            '\u{302e}',
+            'あ',
+        ];
+        let mut names: Vec<String> = Vec::new();
+        for c in neighbors {
+            names.push(format!("ΑΣ{c}Α"));
+            names.push(format!("ΑΣ{c}"));
+            names.push(format!("{c}ΑΣ"));
+            names.push(format!("1Σ{c}Α"));
+            names.push(format!("ΑΣ{c}1"));
+        }
+        let entries: Vec<Entry> = names.iter().map(|n| entry(n, false, 1, 0)).collect();
+        for pattern in ["ς", "σ", "ας", "ασ", "Σ"] {
+            let filter = EntryFilter {
+                name_pattern: Some(pattern.to_string()),
+                ..EntryFilter::default()
+            };
+            let expected: Vec<usize> = names
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.to_lowercase().contains(&pattern.to_lowercase()))
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(filter.apply(&entries, 0), expected, "pattern {pattern:?}");
+        }
+        // The exact fold itself: confident contexts fold in the
+        // reused buffer, unclassifiable ones report false so the
+        // caller allocates the reference fold.
+        let mut buf = String::new();
+        for name in ["ΟΔΟΣ", "ΟΔΟΣ.txt", "ΑΣ'Α", "ΑΣ\u{301}", "ΣΣ", "ΑΣ:Α"] {
+            assert!(fold_substring_name_exact(name, &mut buf), "{name:?}");
+            assert_eq!(buf, name.to_lowercase(), "{name:?}");
+        }
+        assert!(!fold_substring_name_exact("ΑΣʰΑ", &mut buf));
+        assert!(!fold_substring_name_exact("ʰΣ", &mut buf));
+        // 100k sigma candidates: final-sigma names match `οδος`
+        // and not `οδοσ`, medial-sigma names match `σ`.
+        let entries: Vec<Entry> = (0..100_000)
+            .map(|i| {
+                if i % 10 == 0 {
+                    entry(&format!("ΟΔΟΣ-{i}.txt"), false, 1, 0)
+                } else if i % 10 == 1 {
+                    entry(&format!("ΟΣΑ-{i}.txt"), false, 1, 0)
+                } else {
+                    entry(&format!("file-{i}.bin"), false, 1, 0)
+                }
+            })
+            .collect();
+        let by_pattern = |pattern: &str| {
+            EntryFilter {
+                name_pattern: Some(pattern.to_string()),
+                ..EntryFilter::default()
+            }
+            .apply(&entries, 0)
+        };
+        assert_eq!(
+            by_pattern("οδος"),
+            (0..100_000).step_by(10).collect::<Vec<_>>()
+        );
+        assert!(by_pattern("οδοσ").is_empty());
+        assert_eq!(
+            by_pattern("σ"),
+            (1..100_000).step_by(10).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn collapsed_groups_cap_and_serialize_at_scale() {
+        // collapse_all / parse stop at the cap instead of scanning
+        // a huge group list or store to no effect; the first 256
+        // ids win, exactly as repeated `set` behaved.
+        let groups: Vec<EntryGroup> = (0..100_000)
+            .map(|i| EntryGroup {
+                id: format!("g{i}"),
+                label: format!("g{i}"),
+                indices: Vec::new(),
+                total_size: 0,
+                folder_count: 0,
+            })
+            .collect();
+        let mut collapsed = CollapsedGroups::new();
+        collapsed.collapse_all(&groups);
+        assert_eq!(collapsed.len(), MAX_COLLAPSED_GROUPS);
+        assert!(collapsed.is_collapsed("g0"));
+        assert!(collapsed.is_collapsed("g255"));
+        assert!(!collapsed.is_collapsed("g256"));
+        let text = (0..100_000)
+            .map(|i| format!("g{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(CollapsedGroups::parse(&text).len(), MAX_COLLAPSED_GROUPS);
+        // Escaped ids round-trip through the single-buffer
+        // serializer, and plain ids stay byte-identical.
+        let ids = ["ext:png", "a%b", "a\nb", "a\rb", "%0A"];
+        let collapsed = CollapsedGroups::from_ids(ids);
+        let serialized = collapsed.serialize();
+        assert_eq!(CollapsedGroups::parse(&serialized), collapsed);
+        assert!(serialized.contains("a%25b"));
+        assert!(serialized.contains("%250A"));
     }
 
     #[test]
