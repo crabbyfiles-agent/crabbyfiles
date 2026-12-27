@@ -15,7 +15,7 @@
 
 use crate::markdown::{parse_markdown, Block};
 use crate::model::{Attachment, Id, Store};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Lowercase hex SHA-256 of `bytes` (foundation's audited
 /// implementation; no new dependency).
@@ -144,20 +144,34 @@ pub fn safe_file_name(raw: &str) -> String {
     }
 }
 
+/// Split `name` into the stem a ` (n)` suffix attaches to and
+/// the extension (dot included) that follows it: `a.tar.gz` ->
+/// (`a.tar`, `.gz`), `README` -> (`README`, ``), `.png` ->
+/// (`.png`, ``). Stem + ext always reconstructs `name`, so the
+/// pair identifies one base name.
+fn split_stem_ext(name: &str) -> (&str, &str) {
+    match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => (stem, &name[stem.len()..]),
+        _ => (name, ""),
+    }
+}
+
 /// `name.png` -> `name.png`, `name (2).png`, `name (3).png`, ...
 /// against the set of names already taken in the folder. A set,
 /// not a slice: ENEX import checks every resource (up to
 /// 10,000 notes x 256) against every name already in the
 /// attachment folder, and a linear scan per candidate made
 /// that quadratic in the folder size.
+///
+/// One-shot form: probing restarts at ` (2)` on every call, so
+/// allocating k same-name entries this way is O(k^2) probes.
+/// Batch callers use [`FileNameDeduper`], which keeps the
+/// probing position between allocations.
 pub fn dedupe_file_name(name: &str, taken: &HashSet<String>) -> String {
     if !taken.contains(name) {
         return name.to_string();
     }
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
-        _ => (name.to_string(), String::new()),
-    };
+    let (stem, ext) = split_stem_ext(name);
     for n in 2.. {
         let candidate = format!("{stem} ({n}){ext}");
         if !taken.contains(&candidate) {
@@ -165,6 +179,61 @@ pub fn dedupe_file_name(name: &str, taken: &HashSet<String>) -> String {
         }
     }
     unreachable!()
+}
+
+/// Batch form of [`dedupe_file_name`] with identical naming
+/// semantics: the first free name wins, gaps in the suffix
+/// sequence are filled before extending it, and a literal
+/// pre-suffixed name (`a (2).png`) is taken as-is when free.
+///
+/// A per-base next-suffix counter makes allocation amortized
+/// O(1) per name instead of O(k) probes for the k-th same-name
+/// entry: the counter only moves forward, and every suffix
+/// below it was taken when the counter passed it (names are
+/// only ever added), so each candidate is probed at most once
+/// per base across the whole batch — including pre-existing
+/// suffixed names, which are skipped once, not on every call.
+#[derive(Clone, Debug, Default)]
+pub struct FileNameDeduper {
+    taken: HashSet<String>,
+    next_suffix: HashMap<(String, String), usize>,
+}
+
+impl FileNameDeduper {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Seed with names already present (e.g. a folder listing);
+    /// they count as taken exactly as in [`dedupe_file_name`].
+    pub fn from_taken(taken: HashSet<String>) -> Self {
+        Self {
+            taken,
+            next_suffix: HashMap::new(),
+        }
+    }
+
+    /// Allocate the deduped form of `name` and record it as
+    /// taken, so the caller does not insert it separately.
+    pub fn allocate(&mut self, name: &str) -> String {
+        if self.taken.insert(name.to_string()) {
+            return name.to_string();
+        }
+        let (stem, ext) = split_stem_ext(name);
+        let key = (stem.to_string(), ext.to_string());
+        let mut n = self.next_suffix.get(&key).copied().unwrap_or(2);
+        let candidate = loop {
+            let candidate = format!("{stem} ({n}){ext}");
+            if !self.taken.contains(&candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+        self.taken.insert(candidate.clone());
+        // Every suffix up to n is now taken for this base.
+        self.next_suffix.insert(key, n + 1);
+        candidate
+    }
 }
 
 /// Markdown link destination for a store-relative path. Paths
@@ -443,6 +512,106 @@ mod tests {
             dedupe_file_name("README", &["README".to_string()].into()),
             "README (2)"
         );
+    }
+
+    #[test]
+    fn deduper_fills_gaps_and_skips_preexisting_suffixes() {
+        // Gaps fill before the sequence extends, pre-existing
+        // suffixed names are skipped, and a literal suffixed
+        // name is taken as-is when free — the exact semantics
+        // of probing from ` (2)` on every call.
+        let taken: HashSet<String> = [
+            "a.png".to_string(),
+            "a (3).png".to_string(),
+            "a (5).png".to_string(),
+            "README".to_string(),
+            "README (2)".to_string(),
+        ]
+        .into();
+        let mut d = FileNameDeduper::from_taken(taken);
+        assert_eq!(d.allocate("a.png"), "a (2).png");
+        assert_eq!(d.allocate("a.png"), "a (4).png");
+        assert_eq!(d.allocate("a.png"), "a (6).png");
+        assert_eq!(d.allocate("a.png"), "a (7).png");
+        assert_eq!(d.allocate("README"), "README (3)");
+        assert_eq!(d.allocate("b (2).png"), "b (2).png");
+        assert_eq!(d.allocate("b.png"), "b.png");
+        assert_eq!(d.allocate("b.png"), "b (3).png");
+        // A taken literal suffixed name suffixes its own stem.
+        assert_eq!(d.allocate("a (3).png"), "a (3) (2).png");
+        assert_eq!(d.allocate("a (3).png"), "a (3) (3).png");
+    }
+
+    #[test]
+    fn deduper_matches_one_shot_probing_on_mixed_sequence() {
+        // Equivalence pin: a deterministic pseudo-random stream
+        // over a small pool (so collisions, gaps, literal
+        // suffixed names, multi-dot and dotfile names all recur)
+        // must allocate exactly what repeated one-shot
+        // `dedupe_file_name` + insert allocates.
+        const POOL: &[&str] = &[
+            "a.png",
+            "a (2).png",
+            "a (3).png",
+            "b.png",
+            "README",
+            "README (2)",
+            ".png",
+            "a.tar.gz",
+            "a.",
+            "map (10).png",
+            "map.png",
+        ];
+        let seed: HashSet<String> = [
+            "a.png".to_string(),
+            "a (4).png".to_string(),
+            "map.png".to_string(),
+        ]
+        .into();
+        let mut deduper = FileNameDeduper::from_taken(seed.clone());
+        let mut taken = seed;
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..2_000 {
+            // xorshift64*: deterministic, no new dependency.
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let name =
+                POOL[(state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 59) as usize % POOL.len()];
+            let expected = dedupe_file_name(name, &taken);
+            taken.insert(expected.clone());
+            assert_eq!(deduper.allocate(name), expected, "allocating {name:?}");
+        }
+    }
+
+    #[test]
+    fn deduper_many_same_name_stays_linear() {
+        // ENEX import can carry up to 10,000 notes x 256
+        // resources into one folder; a hostile export naming
+        // every resource alike made suffix probing O(k^2)
+        // (~1.25 billion probes at this size). The counter
+        // makes each allocation amortized O(1), so this
+        // completes instantly and names stay sequential.
+        const N: usize = 50_000;
+        let mut d = FileNameDeduper::new();
+        assert_eq!(d.allocate("map.png"), "map.png");
+        let mut last = String::new();
+        for n in 2..=N {
+            last = d.allocate("map.png");
+            if n == 2 || n == 3 || n == N {
+                assert_eq!(last, format!("map ({n}).png"));
+            }
+        }
+        assert_eq!(last, format!("map ({N}).png"));
+        // A folder pre-filled with a long suffixed run is
+        // skipped once, then allocation continues past it.
+        let mut taken: HashSet<String> = ["map.png".to_string()].into();
+        for n in 2..=20_000 {
+            taken.insert(format!("map ({n}).png"));
+        }
+        let mut d = FileNameDeduper::from_taken(taken);
+        assert_eq!(d.allocate("map.png"), "map (20001).png");
+        assert_eq!(d.allocate("map.png"), "map (20002).png");
     }
 
     #[test]

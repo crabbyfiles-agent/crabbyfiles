@@ -49,7 +49,7 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::path::Path;
 
-use crate::attachments::{dedupe_file_name, markdown_destination, safe_file_name, sha256_hex};
+use crate::attachments::{markdown_destination, safe_file_name, sha256_hex, FileNameDeduper};
 use crate::markdown::{parse_markdown, Block, Span};
 use crate::model::{
     civil_from_unix, normalize_tag, unix_from_civil, Attachment, Id, Note, Reminder, Store,
@@ -1446,7 +1446,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
             )));
         }
         let mut resources: Vec<EnexResource> = Vec::new();
-        let mut used_names: HashSet<String> = HashSet::new();
+        let mut used_names = FileNameDeduper::new();
         for (idx, res) in resource_nodes.iter().enumerate() {
             let mime = match res.first("mime") {
                 Some(n) => {
@@ -1494,8 +1494,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
                     let ext = mime.rsplit('/').next().unwrap_or("bin");
                     format!("attachment-{}.{}", idx + 1, ext.replace('+', "-"))
                 });
-            let file_name = dedupe_file_name(&safe_file_name(&raw_name), &used_names);
-            used_names.insert(file_name.clone());
+            let file_name = used_names.allocate(&safe_file_name(&raw_name));
             resources.push(EnexResource {
                 sha256_hex: sha256_hex(&bytes),
                 md5_hex: md5_hex(&bytes),
@@ -1635,7 +1634,10 @@ pub fn import_enex_to_dir(
     let parsed = parse_enex(text)?;
     std::fs::create_dir_all(attachment_dir)
         .map_err(|e| EnexError::Io(format!("create {}: {e}", attachment_dir.display())))?;
-    let mut taken = taken_attachment_names(attachment_dir, MAX_ATTACHMENT_DIR_ENTRIES)?;
+    let mut taken = FileNameDeduper::from_taken(taken_attachment_names(
+        attachment_dir,
+        MAX_ATTACHMENT_DIR_ENTRIES,
+    )?);
     let mut report = EnexImportReport {
         warnings: parsed.warnings,
         ..Default::default()
@@ -1645,8 +1647,7 @@ pub fn import_enex_to_dir(
         let mut hashes: Vec<(String, String, String)> = Vec::new(); // (rel path, sha, mime)
         let mut renames: Vec<(String, String)> = Vec::new();
         for res in &note.resources {
-            let final_name = dedupe_file_name(&res.file_name, &taken);
-            taken.insert(final_name.clone());
+            let final_name = taken.allocate(&res.file_name);
             let path = attachment_dir.join(&final_name);
             write_new_private(&path, &res.bytes).map_err(|e| {
                 EnexError::Io(format!(
