@@ -6,6 +6,40 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1211 cycle 2026-12-27: Mail phrase search linear in matching docs
+
+- Mail search-index phrase clauses no longer rescan every
+  phrase term's whole posting list for every field for
+  every candidate doc (`phrase_is_adjacent` /
+  `doc_has_all_terms`): a common phrase over D matching
+  docs cost O(D^2 x terms x fields) posting visits, plus
+  a positions clone and hash sets per doc, so a quoted
+  phrase over a large mailbox (index cap 200,000) hung
+  the search box. Each doc is now judged from the
+  postings already gathered for scoring (borrowed, term
+  index + field + positions; linear scans for small
+  phrases, hash indexes past eight terms), so a phrase
+  query is linear in the phrase terms' postings.
+  Semantics are unchanged, including scattered-term
+  matches at plain score, cross-field terms never
+  counting as adjacent, repeated-term phrases
+  (`"alpha alpha"` needs consecutive repeats for the
+  bonus but one occurrence to match), field-restricted
+  phrases, and the 64-position posting cap; pinned by
+  targeted cases and a 20,000-doc phrase corpus with
+  exact top-1,000 selection.
+- The same surface's per-item allocations are gone:
+  `tokenize` counts a token's length instead of
+  rescanning and reallocating it for every character
+  past the 64-char cap (a separator-free 65k-char body
+  paid an allocation per character; truncation,
+  including a lowercase expansion straddling the cap, is
+  byte-identical), posting lookups borrow the list
+  instead of collecting a `Vec` of references, and
+  `search`/`suggest` select their capped top set before
+  sorting instead of fully sorting every hit/prefix
+  match (total-order comparators, so the selected set
+  and order are exactly the sorted prefix).
 ### Chief 1211 cycle 2026-12-27: Search tokenises and folds once per query
 
 - Residual from the providers/explain folding audit:
