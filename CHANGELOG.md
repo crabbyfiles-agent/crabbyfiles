@@ -6,6 +6,44 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1211 cycle 2026-12-27: Explorer filter/grouping residuals -- sigma allocation, O(1) membership and bucketing
+
+- Residuals from the filter fold-once pass (#2054), all in
+  `crates/core/src/grouping.rs`, semantics preserved exactly:
+  a substring search over names containing capital sigma
+  `Σ` no longer allocates a whole-string lowercase per
+  entry. Per-character folding into the reused scratch
+  differs from whole-string folding only in final-sigma
+  `ς` vs `σ`, which is observable only when the pattern
+  itself contains a sigma variant; that case searches a
+  relaxed (`ς` mapped to `σ` on both sides) form first and
+  falls back to the allocating reference fold only for
+  names that relaxed-match, so final-sigma context
+  (including case-ignorable neighbours) is decided
+  exactly as before.
+- `EntryFilter::apply` membership is O(1) per entry:
+  kinds become a bitmask (one bit per `Kind` variant) and
+  an extension list longer than 16 becomes a borrowed hash
+  set built once per listing (exact, case-sensitive
+  equality; small lists keep the linear scan, as does the
+  single-entry `matches` extension check). Previously both
+  were linear scans per entry, O(entries * list).
+- Group bucketing is O(entries) expected instead of
+  O(entries * groups): bucket identity is a borrowed key
+  (static id, or the entry's own extension) in a hash map,
+  and bucket id/label strings are allocated only when a
+  group is first seen instead of formatted and cloned for
+  every entry. First-seen order, group order (including
+  Folders pinned first in both directions), indices, and
+  totals are unchanged.
+- Selection summary extension counting uses borrowed hash
+  keys instead of cloning every file's extension and
+  linearly scanning the distinct list per file; only
+  distinct extensions are cloned for the result, and the
+  count-desc/extension-asc order (including the `(none)`
+  merge of empty and literal extensions) is unchanged.
+
+
 ### Chief 1141 cycle 2026-12-27: Backup --partials single scan, discard re-verifies identity
 
 - Residual from the bounded partial/catalog scans
