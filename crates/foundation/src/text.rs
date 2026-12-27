@@ -151,12 +151,22 @@ pub fn bounded_field(value: u64, max: u64, what: &str) -> Result<(), String> {
     }
 }
 
+/// Parse a yes/no field: only the exact spellings the writers
+/// emit are accepted.
+pub fn yes_no_field(value: &str, what: &str) -> Result<bool, String> {
+    match value {
+        "yes" => Ok(true),
+        "no" => Ok(false),
+        _ => Err(format!("{what} {value:?} wants yes|no; refusing")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         bounded_field, escape_field, escape_pipe_comma_field, escape_pipe_field, hex_encode,
         one_of_field, parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_u64_field,
-        parse_u64_field, unescape_field, unhex,
+        parse_u64_field, unescape_field, unhex, yes_no_field,
     };
 
     #[test]
@@ -271,6 +281,19 @@ mod tests {
             bounded_field(6, 5, "count"),
             Err("count 6 over 5; refusing".to_string())
         );
+    }
+
+    #[test]
+    fn yes_no_field_exact_spelling() {
+        assert_eq!(yes_no_field("yes", "flag"), Ok(true));
+        assert_eq!(yes_no_field("no", "flag"), Ok(false));
+        assert_eq!(
+            yes_no_field("maybe", "flag"),
+            Err("flag \"maybe\" wants yes|no; refusing".to_string())
+        );
+        assert!(yes_no_field("Yes", "flag").is_err());
+        assert!(yes_no_field(" yes", "flag").is_err());
+        assert!(yes_no_field("", "flag").is_err());
     }
 
     #[test]
