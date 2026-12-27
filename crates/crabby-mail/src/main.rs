@@ -1710,7 +1710,11 @@ impl App {
                 skipped.push(att.filename.clone());
             }
         }
-        let total_bytes: u64 = msg.attachments.iter().map(|a| a.size_bytes).sum();
+        let total_bytes: u64 = msg
+            .attachments
+            .iter()
+            .map(|a| a.size_bytes)
+            .fold(0u64, u64::saturating_add);
         self.status = format!(
             "Saved {saved} of {} attachment(s) ({}) to Downloads{}{}",
             msg.attachments.len(),
@@ -7453,7 +7457,11 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
             app.hover,
             app.theme.kind,
         );
-        let total: u64 = msg.attachments.iter().map(|a| a.size_bytes).sum();
+        let total: u64 = msg
+            .attachments
+            .iter()
+            .map(|a| a.size_bytes)
+            .fold(0u64, u64::saturating_add);
         text.draw(
             p,
             &format!("Total {}", Attachment::metadata("", "", total).size_label()),

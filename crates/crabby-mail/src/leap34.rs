@@ -388,7 +388,7 @@ pub fn attachment_audit(store: &MailStore) -> AttachmentAudit {
         }
         for att in &msg.attachments {
             audit.total_attachments += 1;
-            audit.total_bytes += att.size_bytes;
+            audit.total_bytes = audit.total_bytes.saturating_add(att.size_bytes);
             *groups
                 .entry((att.filename.to_ascii_lowercase(), att.size_bytes))
                 .or_default() += 1;
@@ -414,7 +414,9 @@ pub fn attachment_audit(store: &MailStore) -> AttachmentAudit {
     for ((_, size), count) in groups {
         if count > 1 {
             audit.duplicate_groups += 1;
-            audit.duplicate_bytes += size * (count as u64 - 1);
+            audit.duplicate_bytes = audit
+                .duplicate_bytes
+                .saturating_add(size.saturating_mul(count as u64 - 1));
         }
     }
     audit.rows.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
@@ -464,12 +466,15 @@ pub fn folder_forecasts(
                 .iter()
                 .filter(|m| m.folder_id == f.id && !m.flags.deleted)
                 .collect();
-            let bytes: u64 = msgs.iter().map(|m| message_size_bytes(m)).sum();
+            let bytes: u64 = msgs
+                .iter()
+                .map(|m| message_size_bytes(m))
+                .fold(0u64, u64::saturating_add);
             let recent: u64 = msgs
                 .iter()
                 .filter(|m| m.date_unix >= cutoff && m.date_unix <= now)
                 .map(|m| message_size_bytes(m))
-                .sum();
+                .fold(0u64, u64::saturating_add);
             let daily = recent as f64 / 30.0;
             let days = match quota_bytes {
                 Some(quota) if daily > 0.0 && quota > bytes => Some((quota - bytes) as f64 / daily),
@@ -627,6 +632,42 @@ mod tests {
         assert_eq!(audit.large, 1);
         assert_eq!(audit.duplicate_groups, 1);
         assert_eq!(audit.duplicate_bytes, 500);
+    }
+
+    #[test]
+    fn hostile_attachment_sizes_saturate_instead_of_overflowing() {
+        // Attachment sizes are server/store supplied metadata
+        // (JMAP `size`, store JSON) with no cap at ingest, so
+        // two maximal claims must saturate every total derived
+        // from them, never panic (debug) or wrap (release).
+        let now = 1_800_000_000;
+        let mut store = demo_mailbox(now);
+        let inbox = store
+            .system_folder(&store.accounts[0].id.clone(), FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let att = |size: u64| Attachment {
+            filename: "report.pdf".into(),
+            content_type: "application/pdf".into(),
+            size_bytes: size,
+            data: Vec::new(),
+            mime_section: None,
+            transfer_encoding: None,
+        };
+        let mut a = msg("a", &inbox, "Files", now);
+        a.attachments = vec![att(u64::MAX)];
+        let mut b = msg("b", &inbox, "Again", now);
+        b.attachments = vec![att(u64::MAX)];
+        store.messages = vec![a, b];
+        let audit = attachment_audit(&store);
+        assert_eq!(audit.total_bytes, u64::MAX);
+        assert_eq!(audit.duplicate_groups, 1);
+        assert_eq!(audit.duplicate_bytes, u64::MAX);
+        let forecasts = folder_forecasts(&store, now, None);
+        let row = forecasts.iter().find(|f| f.folder_id == inbox).unwrap();
+        assert_eq!(row.bytes, u64::MAX);
+        assert_eq!(row.bytes_last_30d, u64::MAX);
     }
 
     #[test]
