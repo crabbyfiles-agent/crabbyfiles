@@ -14,9 +14,10 @@
 //! rather than fabricating an epoch. No encryption, no anti
 //! items. [`SevenZipStreamWriter`] is the streaming counterpart
 //! for inputs too large to buffer: entries are copied from
-//! readers in bounded chunks into a Copy-coded solid folder
-//! (stored only — core's LZMA encoder takes a whole slice, so
-//! it cannot code a stream incrementally), with only per-entry
+//! readers in bounded chunks into one solid folder, Copy-coded
+//! by default or LZMA2-coded via
+//! [`SevenZipStreamWriter::with_lzma2`] (bounded intake spans
+//! fed to core's chunked LZMA2 encoder), with only per-entry
 //! metadata retained until the trailing header is written.
 //!
 //! Supported:
@@ -70,7 +71,9 @@ use crate::archive::{
     crc32, crc32_update, create_contained_dir, inflate_capped, prepare_dest, safe_join,
     write_contained_file, ArchiveError, ExtractionBudget, ExtractionReport, MtimeRestorer, Result,
 };
-use crate::lzma::{decode_lzma, decode_lzma2, encode_lzma, LzmaProps};
+use crate::lzma::{
+    decode_lzma, decode_lzma2, encode_lzma, encode_lzma2, lzma2_dict_prop, LzmaProps,
+};
 
 const SIGNATURE: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
 const MAX_FILES: u64 = 1 << 24;
@@ -1850,6 +1853,23 @@ fn normalize_stream_name(name: &str, dir: bool) -> io::Result<String> {
     Ok(trimmed.to_string())
 }
 
+/// Folder coder for [`SevenZipStreamWriter`], chosen at
+/// construction. Deflate is not offered here: core's deflate
+/// encoder takes a whole slice, while LZMA2's chunked format
+/// codes bounded spans independently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamCoder {
+    Copy,
+    Lzma2,
+}
+
+/// LZMA2 intake span: unpacked bytes buffered before one
+/// [`encode_lzma2`] call, and also the declared dictionary
+/// size (each span's chunks reset the dictionary, so a larger
+/// window would never be used). 1 MiB is the largest span
+/// core's encoder codes as one compressed chunk.
+const LZMA2_SPAN: usize = 1 << 20;
+
 /// Streaming 7z writer: entries are copied from readers to the
 /// sink in bounded (64 KiB) chunks as they are added, so
 /// neither a whole file nor the whole archive is held in
@@ -1869,15 +1889,14 @@ fn normalize_stream_name(name: &str, dir: bool) -> io::Result<String> {
 /// that point are not truncated (the caller owns the sink —
 /// write to a temp file and rename on success).
 ///
-/// Layout mirrors [`SevenZipWriter`] with the Copy coder: one
-/// solid folder holding every non-empty file in entry order
-/// (substream sizes/CRCs when it holds more than one), plain
-/// header, UTF-16LE names, MTime and Windows attributes as
-/// there. Stored only: core's LZMA/Deflate encoders take a
-/// whole slice, so they cannot code a stream incrementally
-/// without buffering the folder, which is what this writer
-/// exists to avoid. For the same entries the output is
-/// byte-identical to `SevenZipWriter::finish(false)`.
+/// Layout mirrors [`SevenZipWriter`]: one solid folder holding
+/// every non-empty file in entry order (substream sizes/CRCs
+/// when it holds more than one), plain header, UTF-16LE names,
+/// MTime and Windows attributes as there. [`Self::new`] codes
+/// the folder with Copy (stored); for the same entries its
+/// output is byte-identical to `SevenZipWriter::finish(false)`.
+/// [`Self::with_lzma2`] codes the same solid folder with LZMA2
+/// instead (see there for the memory bound).
 ///
 /// Each file declares its size up front (from metadata, in
 /// the usual case). A reader that ends early or has more data
@@ -1896,32 +1915,84 @@ fn normalize_stream_name(name: &str, dir: bool) -> io::Result<String> {
 /// `InvalidData` and the output must be discarded.
 pub struct SevenZipStreamWriter<W: Write + Seek> {
     inner: W,
+    coder: StreamCoder,
     /// Sink position of the signature header, recorded when
     /// the placeholder is written on the first entry (or at
     /// `finish` for an empty archive).
     base: Option<u64>,
     entries: Vec<StreamEntryMeta>,
     names: HashSet<String>,
-    /// Packed bytes written so far (Copy folder, so also the
-    /// unpacked folder size).
+    /// Packed bytes written so far.
     packed_len: u64,
     /// Running CRC-32 state over the packed bytes, in
     /// [`crc32_update`] form (seeded `0xFFFF_FFFF`, XORed at
-    /// the end). For Copy this is both the pack CRC and the
-    /// folder unpack CRC.
+    /// the end).
     packed_crc: u32,
+    /// Unpacked folder bytes streamed so far (equals
+    /// `packed_len` for Copy; the folder's unpack size in the
+    /// header either way).
+    unpack_len: u64,
+    /// Running CRC-32 state over the unpacked folder bytes,
+    /// same form as `packed_crc` (the folder digest; equal to
+    /// the pack CRC for Copy).
+    unpack_crc: u32,
+    /// LZMA2 intake buffer: unpacked bytes not yet coded,
+    /// always shorter than [`LZMA2_SPAN`] between entries and
+    /// never more than one span. Always empty for Copy.
+    pending: Vec<u8>,
     failed: bool,
 }
 
 impl<W: Write + Seek> SevenZipStreamWriter<W> {
+    /// Copy-coded (stored) streaming writer; see the type docs.
     pub fn new(inner: W) -> Self {
+        Self::with_coder(inner, StreamCoder::Copy)
+    }
+
+    /// LZMA2-coded streaming writer: the same solid folder and
+    /// entry API as [`Self::new`], compressed.
+    ///
+    /// Core's LZMA encoder takes a whole slice, so intake is
+    /// buffered into bounded 1 MiB spans (spanning entry
+    /// boundaries — the folder stays solid) and each full span
+    /// is coded with [`encode_lzma2`] and written out before
+    /// more is read; the final partial span and the LZMA2
+    /// terminator are written at [`finish`](Self::finish).
+    /// Memory is therefore bounded independently of entry and
+    /// archive size: one 1 MiB intake span, the encoder's
+    /// per-span scratch (hash chains, a few bytes per span
+    /// byte), and one coded span (at most the span plus chunk
+    /// headers). What is *not* bounded is the per-entry
+    /// metadata and trailing header, proportional to entry
+    /// count and names, as with Copy.
+    ///
+    /// Honest ratio limits: every span's LZMA2 chunks reset
+    /// the dictionary, so matches never cross a 1 MiB span
+    /// boundary and ratios trail a shared-dictionary encoder
+    /// (and 7-Zip) on data with long-range redundancy. A span
+    /// that would not shrink is emitted as uncompressed LZMA2
+    /// chunks, so incompressible data grows by at most the
+    /// chunk headers (3 bytes per 64 KiB) plus the terminator
+    /// — never by a whole failed compression attempt. The
+    /// header honestly lists the folder method as `LZMA2`
+    /// either way. An archive with no non-empty files has no
+    /// folder at all, exactly as with Copy.
+    pub fn with_lzma2(inner: W) -> Self {
+        Self::with_coder(inner, StreamCoder::Lzma2)
+    }
+
+    fn with_coder(inner: W, coder: StreamCoder) -> Self {
         Self {
             inner,
+            coder,
             base: None,
             entries: Vec::new(),
             names: HashSet::new(),
             packed_len: 0,
             packed_crc: 0xFFFF_FFFF,
+            unpack_len: 0,
+            unpack_crc: 0xFFFF_FFFF,
+            pending: Vec::new(),
             failed: false,
         }
     }
@@ -2033,13 +2104,17 @@ impl<W: Write + Seek> SevenZipStreamWriter<W> {
         self.check_usable()?;
         let name = normalize_stream_name(name, false)?;
         self.check_new_entry(&name)?;
-        if self.packed_len.checked_add(declared_size).is_none() {
+        // The unpacked total is the one known up front (for
+        // LZMA2 the packed size exists only as spans are
+        // coded; its overflow is checked per packed write).
+        // For Copy the two totals are the same number.
+        if self.unpack_len.checked_add(declared_size).is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
                     "7z entry {name:?} refused: declared size {declared_size} \
-                     overflows the archive packed size {}",
-                    self.packed_len
+                     overflows the archive unpacked size {}",
+                    self.unpack_len
                 ),
             ));
         }
@@ -2087,13 +2162,16 @@ impl<W: Write + Seek> SevenZipStreamWriter<W> {
                     ),
                 ));
             }
-            self.inner.write_all(&buf[..n])?;
             entry_crc = crc32_update(entry_crc, &buf[..n]);
-            self.packed_crc = crc32_update(self.packed_crc, &buf[..n]);
+            self.unpack_crc = crc32_update(self.unpack_crc, &buf[..n]);
             // Bounded by the caller's overflow pre-check:
-            // packed_len + remaining never exceeds the checked
+            // unpack_len + remaining never exceeds the checked
             // total.
-            self.packed_len += n as u64;
+            self.unpack_len += n as u64;
+            match self.coder {
+                StreamCoder::Copy => self.write_packed(&buf[..n])?,
+                StreamCoder::Lzma2 => self.feed_lzma2(&buf[..n])?,
+            }
             remaining -= n as u64;
         }
         // One probe byte: more data than declared means the
@@ -2112,6 +2190,67 @@ impl<W: Write + Seek> SevenZipStreamWriter<W> {
             ));
         }
         Ok((declared_size > 0).then_some(entry_crc ^ 0xFFFF_FFFF))
+    }
+
+    /// Write packed bytes to the sink, counting and CRC'ing
+    /// them. Any error leaves partial packed data on the sink,
+    /// so callers poison the writer.
+    fn write_packed(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.packed_len = self
+            .packed_len
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "7z archive packed size overflows u64",
+                )
+            })?;
+        self.inner.write_all(bytes)?;
+        self.packed_crc = crc32_update(self.packed_crc, bytes);
+        Ok(())
+    }
+
+    /// Buffer unpacked bytes into the LZMA2 intake span,
+    /// coding and writing each span as it fills. Spans are
+    /// folder-wide: an entry boundary does not flush, so the
+    /// folder stays solid across entries.
+    fn feed_lzma2(&mut self, mut data: &[u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            let take = (LZMA2_SPAN - self.pending.len()).min(data.len());
+            self.pending.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.pending.len() == LZMA2_SPAN {
+                self.flush_lzma2_pending()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Code the buffered intake span (if any) as LZMA2 chunks
+    /// and write them. [`encode_lzma2`] appends the stream
+    /// terminator; it is stripped here and written once by
+    /// [`finish`](Self::finish), so concatenated spans form
+    /// one LZMA2 stream. That concatenation is valid because
+    /// every span's compressed chunks carry reset indicator 3
+    /// (dictionary + state + properties) and its uncompressed
+    /// chunks carry a dictionary reset — either may follow any
+    /// chunk. The declared dictionary is one span, the most a
+    /// reset-per-span stream can reference.
+    fn flush_lzma2_pending(&mut self) -> io::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let span = std::mem::take(&mut self.pending);
+        let encoded = encode_lzma2(&span, LZMA2_SPAN as u32, true).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("7z LZMA2 encode failed: {e}"),
+            )
+        })?;
+        // A non-empty span encodes to at least one chunk plus
+        // the terminator.
+        debug_assert!(encoded.len() > 1 && encoded[encoded.len() - 1] == 0);
+        self.write_packed(&encoded[..encoded.len() - 1])
     }
 
     /// [`Self::add_file_reader`] for an in-memory slice.
@@ -2172,6 +2311,16 @@ impl<W: Write + Seek> SevenZipStreamWriter<W> {
     pub fn finish(mut self) -> io::Result<W> {
         self.check_usable()?;
         self.ensure_started()?;
+        // Code the final partial LZMA2 span and terminate the
+        // stream before the header is built, so the packed
+        // size/CRC in it are final. The terminator is owed
+        // whenever the folder has any unpacked bytes, even if
+        // they filled whole spans and nothing is pending. No
+        // non-empty files means no folder and no terminator.
+        if self.coder == StreamCoder::Lzma2 && self.unpack_len > 0 {
+            self.flush_lzma2_pending()?;
+            self.write_packed(&[0])?;
+        }
         let base = self.base.expect("ensure_started set base");
         let header = self.build_header();
         let end = base
@@ -2205,12 +2354,13 @@ impl<W: Write + Seek> SevenZipStreamWriter<W> {
     }
 
     /// The trailing plain header, mirroring
-    /// [`SevenZipWriter`]'s layout for the Copy coder from the
-    /// retained metadata alone.
+    /// [`SevenZipWriter`]'s layout from the retained metadata
+    /// alone (Copy or LZMA2 folder coder).
     fn build_header(&self) -> Vec<u8> {
         let stream_files: Vec<&StreamEntryMeta> =
             self.entries.iter().filter(|e| e.crc.is_some()).collect();
         let packed_crc = self.packed_crc ^ 0xFFFF_FFFF;
+        let unpack_crc = self.unpack_crc ^ 0xFFFF_FFFF;
         let mut header = vec![K_HEADER];
         if !stream_files.is_empty() {
             header.push(K_MAIN_STREAMS_INFO);
@@ -2224,20 +2374,33 @@ impl<W: Write + Seek> SevenZipStreamWriter<W> {
             header.push(1); // all digests defined
             header.extend_from_slice(&packed_crc.to_le_bytes());
             header.push(K_END);
-            // UnpackInfo: one folder, one Copy coder, folder CRC
-            // (Copy, so the unpack CRC is the packed CRC).
+            // UnpackInfo: one folder, one coder, folder CRC
+            // over the unpacked bytes (for Copy that equals
+            // the packed CRC, as before).
+            let (coder_id, coder_props): (&[u8], Option<[u8; 1]>) = match self.coder {
+                StreamCoder::Copy => (&[0x00], None),
+                // LZMA2: the one property byte is the
+                // dictionary-size prop for one intake span.
+                StreamCoder::Lzma2 => (&[0x21], Some([lzma2_dict_prop(LZMA2_SPAN as u32)])),
+            };
             header.push(K_UNPACK_INFO);
             header.push(K_FOLDER);
             push_vint(&mut header, 1);
             header.push(0); // folder data inline, not external
             push_vint(&mut header, 1); // coders in folder
-            header.push(1); // coder id length, no properties
-            header.push(0x00); // Copy
+                                       // Id length in the low nibble; 0x20 flags coder
+                                       // properties following the id.
+            header.push(coder_id.len() as u8 | if coder_props.is_some() { 0x20 } else { 0 });
+            header.extend_from_slice(coder_id);
+            if let Some(props) = coder_props {
+                push_vint(&mut header, props.len() as u64);
+                header.extend_from_slice(&props);
+            }
             header.push(K_CODERS_UNPACK_SIZE);
-            push_vint(&mut header, self.packed_len);
+            push_vint(&mut header, self.unpack_len);
             header.push(K_CRC);
             header.push(1);
-            header.extend_from_slice(&packed_crc.to_le_bytes());
+            header.extend_from_slice(&unpack_crc.to_le_bytes());
             header.push(K_END);
             // SubStreamsInfo only when the folder holds more than
             // one file, as in the buffered writer.
@@ -3634,5 +3797,208 @@ mod tests {
         assert!(entries[0].mtime_unix.is_some());
         assert_eq!(read_7z_entry(&bytes, &entries[0]).unwrap(), content);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1911_stream_lzma2_roundtrip_multi_entry() {
+        // Compressible + incompressible + empty + directory in
+        // one solid LZMA2 folder, read back through the
+        // existing reader; the folder really shrinks.
+        let text = b"streaming lzma2 keeps memory bounded. ".repeat(9_000);
+        let mut lcg = 0x2545_F491u32;
+        let random: Vec<u8> = (0..50_000)
+            .map(|_| {
+                lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (lcg >> 24) as u8
+            })
+            .collect();
+        let tail = b"tail after random".to_vec();
+        let unpacked = text.len() + random.len() + tail.len();
+
+        let mut writer = SevenZipStreamWriter::with_lzma2(io::Cursor::new(Vec::new()));
+        writer
+            .add_dir_with_mtime("docs/", Some(1_700_000_000))
+            .unwrap();
+        let mut text_reader: &[u8] = &text;
+        writer
+            .add_file_reader(
+                "docs/text.txt",
+                text.len() as u64,
+                &mut text_reader,
+                Some(1_700_000_100),
+            )
+            .unwrap();
+        writer.add_file("empty.txt", b"", None).unwrap();
+        writer.add_file("random.bin", &random, None).unwrap();
+        writer.add_file("tail.txt", &tail, None).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+
+        assert!(
+            bytes.len() < unpacked / 2,
+            "compressed {} vs unpacked {unpacked}",
+            bytes.len()
+        );
+        let entries = list_7z(&bytes).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "docs",
+                "docs/text.txt",
+                "empty.txt",
+                "random.bin",
+                "tail.txt"
+            ]
+        );
+        assert!(entries[0].is_dir);
+        for entry in [&entries[1], &entries[3], &entries[4]] {
+            assert_eq!(entry.method, "LZMA2", "{}", entry.name);
+            assert!(entry.solid, "{}", entry.name);
+        }
+        assert_eq!(entries[1].size, text.len() as u64);
+        assert_eq!(entries[1].crc32, Some(crc32(&text)));
+        assert_eq!(entries[1].mtime_unix, Some(1_700_000_100));
+        assert_eq!(entries[2].size, 0);
+        assert_eq!(read_7z_entry(&bytes, &entries[1]).unwrap(), text);
+        assert_eq!(read_7z_entry(&bytes, &entries[2]).unwrap(), b"");
+        assert_eq!(read_7z_entry(&bytes, &entries[3]).unwrap(), random);
+        assert_eq!(read_7z_entry(&bytes, &entries[4]).unwrap(), tail);
+    }
+
+    #[test]
+    fn chief1911_stream_lzma2_large_entry_multi_chunk() {
+        // 2.5 MiB entry delivered in small reads crosses
+        // several 1 MiB intake spans (and many LZMA2 chunks);
+        // a tail entry after it proves substream offsets.
+        let mut big = b"bounded spans, solid folder, honest ratios. ".repeat(60_000);
+        for i in (0..big.len()).step_by(4093) {
+            big[i] = (i / 4093) as u8;
+        }
+        assert!(big.len() > 2 * LZMA2_SPAN);
+        let tail = b"after the spans".to_vec();
+        let mut writer = SevenZipStreamWriter::with_lzma2(io::Cursor::new(Vec::new()));
+        let mut reader = CappedReader {
+            data: &big,
+            cap: 8191,
+        };
+        assert_eq!(
+            writer
+                .add_file_reader("big.txt", big.len() as u64, &mut reader, None)
+                .unwrap(),
+            big.len() as u64
+        );
+        writer.add_file("tail.txt", &tail, None).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        assert!(
+            bytes.len() < big.len() / 8,
+            "compressed {} vs unpacked {}",
+            bytes.len(),
+            big.len()
+        );
+        let entries = list_7z(&bytes).unwrap();
+        assert_eq!(entries[0].method, "LZMA2");
+        assert_eq!(entries[0].crc32, Some(crc32(&big)));
+        assert_eq!(read_7z_entry(&bytes, &entries[0]).unwrap(), big);
+        assert_eq!(read_7z_entry(&bytes, &entries[1]).unwrap(), tail);
+
+        // Exactly one full span: nothing is pending at finish,
+        // but the LZMA2 terminator is still owed and written.
+        let exact = b"exact span boundary. ".repeat(LZMA2_SPAN / 21 + 1);
+        let exact = &exact[..LZMA2_SPAN];
+        let mut writer = SevenZipStreamWriter::with_lzma2(io::Cursor::new(Vec::new()));
+        writer.add_file("exact.bin", exact, None).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let entries = list_7z(&bytes).unwrap();
+        assert_eq!(entries[0].size, LZMA2_SPAN as u64);
+        assert_eq!(read_7z_entry(&bytes, &entries[0]).unwrap(), exact);
+    }
+
+    #[test]
+    fn chief1911_stream_lzma2_empty_entries() {
+        // No non-empty files: no folder, no LZMA2 stream, same
+        // shape as the Copy writer's empty-stream archive.
+        let mut writer = SevenZipStreamWriter::with_lzma2(io::Cursor::new(Vec::new()));
+        writer.add_dir("only-dir").unwrap();
+        writer.add_file("only-empty", b"", None).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let entries = list_7z(&bytes).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].is_dir && !entries[1].is_dir);
+        assert_eq!(read_7z_entry(&bytes, &entries[1]).unwrap(), b"");
+
+        let bytes = SevenZipStreamWriter::with_lzma2(io::Cursor::new(Vec::new()))
+            .finish()
+            .unwrap()
+            .into_inner();
+        assert!(is_7z(&bytes));
+        assert_eq!(list_7z(&bytes).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn chief1911_stream_lzma2_poison_on_error() {
+        // Reader fails after more than a full span has already
+        // been coded and written: poisoned, later adds and
+        // finish refuse.
+        let data = vec![b'x'; LZMA2_SPAN + 100];
+        let mut writer = SevenZipStreamWriter::with_lzma2(io::Cursor::new(Vec::new()));
+        let mut reader = FailReader { data: &data };
+        let err = writer
+            .add_file_reader("big.bin", (data.len() + 100) as u64, &mut reader, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("injected reader failure"), "{err}");
+        let err = writer.add_dir("later").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("already failed"), "{err}");
+        assert!(writer.finish().is_err());
+
+        // Size mismatch (more data than declared) poisons too,
+        // even though the declared prefix only reached the
+        // intake buffer and nothing was coded yet.
+        let mut writer = SevenZipStreamWriter::with_lzma2(io::Cursor::new(Vec::new()));
+        let mut long: &[u8] = b"five!";
+        let err = writer
+            .add_file_reader("long.txt", 2, &mut long, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("more data"), "{err}");
+        assert!(writer.add_file("later.txt", b"x", None).is_err());
+        assert!(writer.finish().is_err());
+
+        // Sink failure while a coded span is written poisons.
+        let sink = FailAfter {
+            inner: io::Cursor::new(Vec::new()),
+            budget: 40,
+        };
+        let mut writer = SevenZipStreamWriter::with_lzma2(sink);
+        let err = writer.add_file("big.bin", &data, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert!(writer.finish().is_err());
+    }
+
+    #[test]
+    fn chief1911_stream_lzma2_refusals_preserved() {
+        // Unsafe/duplicate/overflow refusals match the Copy
+        // writer: refused by name, nothing written for the
+        // entry, writer not poisoned.
+        let mut writer = SevenZipStreamWriter::with_lzma2(io::Cursor::new(Vec::new()));
+        for bad in ["", "/abs.txt", "../evil.txt", "CON.txt", "dir/file.txt/"] {
+            let err = writer.add_file(bad, b"x", None).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{bad:?}");
+            assert!(err.to_string().contains("refused"), "{bad:?}: {err}");
+        }
+        assert!(writer.get_ref().get_ref().is_empty());
+
+        writer.add_file("a/b.txt", b"one", None).unwrap();
+        let err = writer.add_file("a\\b.txt", b"two", None).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+        let mut reader: &[u8] = b"";
+        let err = writer
+            .add_file_reader("huge.bin", u64::MAX, &mut reader, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("overflows"), "{err}");
+
+        let bytes = writer.finish().unwrap().into_inner();
+        let entries = list_7z(&bytes).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(read_7z_entry(&bytes, &entries[0]).unwrap(), b"one");
     }
 }
