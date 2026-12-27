@@ -55,6 +55,20 @@ pub fn escape_pipe_field(text: &str) -> String {
         .replace('\r', "%0D")
 }
 
+/// Escape a field for a pipe-and-comma-separated line format:
+/// `%`, `|`, `,`, newline, and carriage return become `%25`,
+/// `%7C`, `%2C`, `%0A`, and `%0D`; every other character
+/// passes through. Percent is escaped first so an existing
+/// `%7C` in the raw field cannot be mistaken for an escaped
+/// pipe.
+pub fn escape_pipe_comma_field(text: &str) -> String {
+    text.replace('%', "%25")
+        .replace('|', "%7C")
+        .replace(',', "%2C")
+        .replace('\n', "%0A")
+        .replace('\r', "%0D")
+}
+
 /// Lowercase hex encoding, two digits per byte.
 pub fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -75,7 +89,10 @@ pub fn parse_bool(s: &str) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{escape_field, escape_pipe_field, hex_encode, parse_bool, unescape_field};
+    use super::{
+        escape_field, escape_pipe_comma_field, escape_pipe_field, hex_encode, parse_bool,
+        unescape_field,
+    };
 
     #[test]
     fn round_trips_structural_characters() {
@@ -96,6 +113,19 @@ mod tests {
         // Comma and tab are not structural in this format.
         assert_eq!(escape_pipe_field("a,b\tc"), "a,b\tc");
         assert_eq!(escape_pipe_field(""), "");
+    }
+
+    #[test]
+    fn escape_pipe_comma_field_structural_characters() {
+        assert_eq!(escape_pipe_comma_field("plain"), "plain");
+        assert_eq!(escape_pipe_comma_field("a|b,c"), "a%7Cb%2Cc");
+        assert_eq!(escape_pipe_comma_field("100%"), "100%25");
+        assert_eq!(escape_pipe_comma_field("a\nb\rc"), "a%0Ab%0Dc");
+        // Percent first: a literal escape spelling stays literal.
+        assert_eq!(escape_pipe_comma_field("%2C"), "%252C");
+        // Tab is not structural in this format.
+        assert_eq!(escape_pipe_comma_field("a\tb"), "a\tb");
+        assert_eq!(escape_pipe_comma_field(""), "");
     }
 
     #[test]
