@@ -79,9 +79,10 @@ pub use file_search::{
     SavedSearch, SavedSearchError, SavedSearchStore,
 };
 pub use index_maintenance::{
-    assess_index_health, exclusion_for, pattern_matches, plan_index_maintenance, HealthGrade,
-    IndexHealth, MaintenanceConditions, MaintenancePlan, MaintenancePolicy, PreparedExclusionLabel,
-    PreparedExclusions, RootAction, RootKind, RootPlan, RootState,
+    assess_index_health, exclusion_for, pattern_matches, plan_index_maintenance,
+    ExclusionLabelFolder, HealthGrade, IndexHealth, MaintenanceConditions, MaintenancePlan,
+    MaintenancePolicy, PreparedExclusionLabel, PreparedExclusions, RootAction, RootKind, RootPlan,
+    RootState,
 };
 pub use installed_apps::{
     default_app_dirs, exec_program_name, parse_desktop_entry, parse_info_plist,

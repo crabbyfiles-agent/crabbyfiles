@@ -6,6 +6,23 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1041 cycle 2026-12-27: Search entry labels fold once
+
+- Residual from the fold-once exclusion work: every
+  entry still refolded its whole relative path, so
+  siblings and descendants refolded every shared
+  ancestor per entry. Tree walks (scan, signature
+  polling, watch-dir collection) now carry the
+  parent's folded label on the stack and fold only
+  each entry's own name (`PreparedExclusionLabel::
+  child`, components `Arc`-shared); flat passes
+  (manifest diff, query) cache each distinct parent
+  directory's folded label for the pass
+  (`ExclusionLabelFolder`, bounded cache). Matching
+  semantics are unchanged, pinned by equivalence
+  tests against one-shot folding and `exclusion_for`,
+  including past the cache cap.
+
 ### Chief 1041 cycle 2026-12-27: Notes attachment dedupe linear
 
 - ENEX attachment-name dedupe no longer reprobes suffixes
