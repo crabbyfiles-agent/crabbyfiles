@@ -416,27 +416,176 @@ fn strip_diacritic(c: char) -> char {
     }
 }
 
-/// Folded chars plus, for each folded char, the char index in
-/// the original string it came from. Highlight indices must
-/// address the original title even when folding expands
-/// (`ß` -> `ss`) or contracts (combining marks) a char;
-/// indexing the folded string directly highlighted the wrong
-/// letters (and could run past the title).
-fn fold_with_map(text: &str, max_chars: usize) -> (Vec<char>, Vec<usize>) {
-    let mut folded = Vec::new();
-    let mut map = Vec::new();
-    for (idx, c) in text.chars().take(max_chars).enumerate() {
-        let before = folded.len();
-        fold_char(c, &mut folded);
-        for _ in before..folded.len() {
-            map.push(idx);
-        }
-    }
-    (folded, map)
+/// A query token folded once, with its KMP failure table,
+/// so scoring it against many items/fields neither
+/// re-folds the token nor rebuilds the table per call.
+/// Folding is per-char through [`fold_char`] exactly as
+/// before (including `ß` -> `ss`, `İ` losing its combining
+/// dot, and final sigma `ς` -> `σ`); there is no
+/// whole-string lowercasing anywhere on this path, so no
+/// context-sensitive sigma behaviour can creep in.
+pub(crate) struct PreparedQuery {
+    folded: Vec<char>,
+    lps: Vec<usize>,
+    /// `None` = scorable; `Some(result)` = the answer every
+    /// field gets without looking at it (over-long query,
+    /// empty query, or a query that folds away entirely).
+    fixed: Option<Option<i32>>,
 }
 
-fn fold_query(query: &str) -> Vec<char> {
-    fold_with_map(query, MAX_FUZZY_QUERY_CHARS).0
+impl PreparedQuery {
+    pub(crate) fn new(query: &str) -> Self {
+        if query.chars().take(MAX_FUZZY_QUERY_CHARS + 1).count() > MAX_FUZZY_QUERY_CHARS {
+            return Self {
+                folded: Vec::new(),
+                lps: Vec::new(),
+                fixed: Some(None),
+            };
+        }
+        let mut folded = Vec::with_capacity(query.len().min(MAX_FUZZY_QUERY_CHARS));
+        for c in query.chars() {
+            fold_char(c, &mut folded);
+        }
+        if folded.is_empty() {
+            // Empty query matches everything weakly; a query
+            // of only combining marks folds away and matches
+            // nothing.
+            return Self {
+                folded,
+                lps: Vec::new(),
+                fixed: Some(if query.is_empty() { Some(0) } else { None }),
+            };
+        }
+        let lps = kmp_table(&folded);
+        Self {
+            folded,
+            lps,
+            fixed: None,
+        }
+    }
+
+    /// Contiguous (folded) occurrence in `field`, if any.
+    fn find_in(&self, field: &PreparedField) -> Option<usize> {
+        if self.fixed.is_some() {
+            return None;
+        }
+        find_subslice_with_table(&field.folded, &self.folded, &self.lps)
+    }
+
+    pub(crate) fn score(&self, field: &PreparedField) -> Option<(i32, Vec<usize>)> {
+        if let Some(fixed) = self.fixed {
+            return fixed.map(|score| (score, Vec::new()));
+        }
+        let q = &self.folded;
+        let tl = &field.folded;
+        if q.len() > tl.len() {
+            return None;
+        }
+        if let Some(start) = self.find_in(field) {
+            return Some(self.contiguous_score(field, start));
+        }
+        // Subsequence with bonuses.
+        let mut score = 0i32;
+        let mut matched = Vec::with_capacity(q.len());
+        let mut ti = 0usize;
+        let mut prev_folded: Option<usize> = None;
+        for qc in q {
+            let mut found = None;
+            while ti < tl.len() {
+                if tl[ti] == *qc {
+                    found = Some(ti);
+                    ti += 1;
+                    break;
+                }
+                ti += 1;
+            }
+            let idx = found?;
+            score += 40;
+            if prev_folded == Some(idx.wrapping_sub(1)) && idx > 0 {
+                score += 35; // consecutive run
+            }
+            if is_boundary(&field.orig, field.map[idx]) {
+                score += 30;
+            }
+            if idx == 0 {
+                score += 30;
+            }
+            matched.push(field.map[idx]);
+            prev_folded = Some(idx);
+        }
+        // Penalize spread: tight matches beat scattered ones.
+        let span = matched.last().unwrap() - matched.first().unwrap() + 1;
+        score -= ((span - q.len().min(span)) as i32)
+            .saturating_mul(6)
+            .min(500);
+        score -= (matched.first().copied().unwrap_or(0) as i32)
+            .saturating_mul(4)
+            .min(200);
+        matched.dedup();
+        // A match that exists never scores negative.
+        Some((score.max(1), matched))
+    }
+
+    /// Score for a known contiguous hit at folded `start`:
+    /// exact > prefix > word-prefix > substring. Split out
+    /// so a quoted phrase (containment required) pays for
+    /// one KMP scan, not a containment scan plus a rescore.
+    fn contiguous_score(&self, field: &PreparedField, start: usize) -> (i32, Vec<usize>) {
+        let q = &self.folded;
+        let tl = &field.folded;
+        let mut matched: Vec<usize> = (start..start + q.len()).map(|i| field.map[i]).collect();
+        matched.dedup();
+        let mut score = 600i32;
+        if start == 0 {
+            score += 400;
+            if q.len() == tl.len() {
+                score += 400;
+            }
+        } else if is_boundary(&field.orig, field.map[start]) {
+            score += 200;
+        }
+        // Length penalty is capped: an exact/prefix hit in a
+        // very long field is still a strong match, never a
+        // negative score ranking below scattered letters.
+        score -= ((tl.len() - q.len()) as i32).saturating_mul(2).min(500);
+        (score.max(1), matched)
+    }
+}
+
+/// One searchable field folded once: original chars (for
+/// word-boundary checks), folded chars, and for each folded
+/// char the char index in the original string it came
+/// from. Highlight indices must address the original title
+/// even when folding expands (`ß` -> `ss`) or contracts
+/// (combining marks) a char; indexing the folded string
+/// directly highlighted the wrong letters (and could run
+/// past the title). Built in a single pass; the old code
+/// collected the original chars and then re-walked the
+/// string to fold it, per token per field.
+pub(crate) struct PreparedField {
+    orig: Vec<char>,
+    folded: Vec<char>,
+    map: Vec<usize>,
+}
+
+impl PreparedField {
+    pub(crate) fn new(text: &str) -> Self {
+        let cap = text.len().min(MAX_FUZZY_TEXT_CHARS);
+        let mut field = Self {
+            orig: Vec::with_capacity(cap),
+            folded: Vec::with_capacity(cap),
+            map: Vec::with_capacity(cap),
+        };
+        for (idx, c) in text.chars().take(MAX_FUZZY_TEXT_CHARS).enumerate() {
+            field.orig.push(c);
+            let before = field.folded.len();
+            fold_char(c, &mut field.folded);
+            for _ in before..field.folded.len() {
+                field.map.push(idx);
+            }
+        }
+        field
+    }
 }
 
 /// Score `query` against `text` (case- and diacritic-
@@ -447,86 +596,12 @@ fn fold_query(query: &str) -> Vec<char> {
 /// indices into the original `text`. Work is bounded:
 /// queries over [`MAX_FUZZY_QUERY_CHARS`] chars never match
 /// and only the first [`MAX_FUZZY_TEXT_CHARS`] chars of
-/// `text` are considered.
+/// `text` are considered. Callers scoring one query
+/// against many fields (or many tokens against one field)
+/// should prepare once via [`PreparedQuery`] /
+/// [`PreparedField`] instead of paying both folds per call.
 pub fn fuzzy_score(query: &str, text: &str) -> Option<(i32, Vec<usize>)> {
-    if query.chars().count() > MAX_FUZZY_QUERY_CHARS {
-        return None;
-    }
-    let q = fold_query(query);
-    if q.is_empty() {
-        // Empty query matches everything weakly; a query of
-        // only combining marks folds away and matches nothing.
-        return if query.is_empty() {
-            Some((0, Vec::new()))
-        } else {
-            None
-        };
-    }
-    let t: Vec<char> = text.chars().take(MAX_FUZZY_TEXT_CHARS).collect();
-    let (tl, map) = fold_with_map(text, MAX_FUZZY_TEXT_CHARS);
-    if q.len() > tl.len() {
-        return None;
-    }
-    let orig = |folded_idx: usize| map[folded_idx];
-    // Exact / prefix / substring fast paths (contiguous).
-    if let Some(start) = find_subslice(&tl, &q) {
-        let mut matched: Vec<usize> = (start..start + q.len()).map(&orig).collect();
-        matched.dedup();
-        let mut score = 600i32;
-        if start == 0 {
-            score += 400;
-            if q.len() == tl.len() {
-                score += 400;
-            }
-        } else if is_boundary(&t, orig(start)) {
-            score += 200;
-        }
-        // Length penalty is capped: an exact/prefix hit in a
-        // very long field is still a strong match, never a
-        // negative score ranking below scattered letters.
-        score -= ((tl.len() - q.len()) as i32).saturating_mul(2).min(500);
-        return Some((score.max(1), matched));
-    }
-    // Subsequence with bonuses.
-    let mut score = 0i32;
-    let mut matched = Vec::with_capacity(q.len());
-    let mut ti = 0usize;
-    let mut prev_folded: Option<usize> = None;
-    for qc in &q {
-        let mut found = None;
-        while ti < tl.len() {
-            if tl[ti] == *qc {
-                found = Some(ti);
-                ti += 1;
-                break;
-            }
-            ti += 1;
-        }
-        let idx = found?;
-        score += 40;
-        if prev_folded == Some(idx.wrapping_sub(1)) && idx > 0 {
-            score += 35; // consecutive run
-        }
-        if is_boundary(&t, orig(idx)) {
-            score += 30;
-        }
-        if idx == 0 {
-            score += 30;
-        }
-        matched.push(orig(idx));
-        prev_folded = Some(idx);
-    }
-    // Penalize spread: tight matches beat scattered ones.
-    let span = matched.last().unwrap() - matched.first().unwrap() + 1;
-    score -= ((span - q.len().min(span)) as i32)
-        .saturating_mul(6)
-        .min(500);
-    score -= (matched.first().copied().unwrap_or(0) as i32)
-        .saturating_mul(4)
-        .min(200);
-    matched.dedup();
-    // A match that exists never scores negative.
-    Some((score.max(1), matched))
+    PreparedQuery::new(query).score(&PreparedField::new(text))
 }
 
 fn is_boundary(t: &[char], i: usize) -> bool {
@@ -544,13 +619,9 @@ fn is_boundary(t: &[char], i: usize) -> bool {
     prev.is_lowercase() && cur.is_uppercase()
 }
 
-/// Knuth-Morris-Pratt substring search: linear even for
-/// adversarial inputs (`aaaa…b` in `aaaa…`), where the naive
-/// scan is quadratic.
-fn find_subslice(hay: &[char], needle: &[char]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > hay.len() {
-        return None;
-    }
+/// Knuth-Morris-Pratt failure table for `needle`, built
+/// once per prepared query instead of once per field.
+fn kmp_table(needle: &[char]) -> Vec<usize> {
     let mut lps = vec![0usize; needle.len()];
     let mut len = 0usize;
     for i in 1..needle.len() {
@@ -561,6 +632,16 @@ fn find_subslice(hay: &[char], needle: &[char]) -> Option<usize> {
             len += 1;
         }
         lps[i] = len;
+    }
+    lps
+}
+
+/// KMP substring search: linear even for adversarial
+/// inputs (`aaaa…b` in `aaaa…`), where the naive
+/// scan is quadratic.
+fn find_subslice_with_table(hay: &[char], needle: &[char], lps: &[usize]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
     }
     let mut j = 0usize;
     for (i, &c) in hay.iter().enumerate() {
@@ -652,48 +733,116 @@ pub fn tokenize_query(query: &str) -> Vec<QueryToken> {
     tokens
 }
 
-/// True when the folded token appears contiguously in any of
-/// the item's searchable fields. Negations use containment,
-/// not fuzzy subsequence: `-cat` must not exclude every item
-/// whose title merely contains c…a…t in order.
-fn contained_in(token: &str, field: &str) -> bool {
-    // fold_query caps at MAX_FUZZY_QUERY_CHARS: a longer
-    // token must not match/exclude on its truncated prefix.
-    if token.chars().count() > MAX_FUZZY_QUERY_CHARS {
-        return false;
-    }
-    let needle = fold_query(token);
-    if needle.is_empty() {
-        return false;
-    }
-    let (folded, _) = fold_with_map(field, MAX_FUZZY_TEXT_CHARS);
-    find_subslice(&folded, &needle).is_some()
+/// One query token prepared for scoring many items: folded
+/// once (with its KMP table) instead of once per item per
+/// field. Negations use containment, not fuzzy subsequence:
+/// `-cat` must not exclude every item whose title merely
+/// contains c…a…t in order.
+pub(crate) struct PreparedToken {
+    negated: bool,
+    phrase: bool,
+    /// Operator-shaped tokens (`ext:pdf`) never highlight.
+    has_colon: bool,
+    query: PreparedQuery,
 }
 
-fn token_contained(token: &str, item: &SearchItem) -> bool {
-    token_contained_in_fields(token, &item.title, &item.subtitle, &item.keywords)
+pub(crate) fn prepare_tokens(tokens: &[QueryToken]) -> Vec<PreparedToken> {
+    tokens
+        .iter()
+        .map(|t| PreparedToken {
+            negated: t.negated,
+            phrase: t.phrase,
+            has_colon: t.text.contains(':'),
+            query: PreparedQuery::new(&t.text),
+        })
+        .collect()
 }
 
-fn token_contained_in_fields<K: AsRef<str>>(
-    token: &str,
-    title: &str,
-    subtitle: &str,
-    keywords: &[K],
-) -> bool {
-    std::iter::once(title)
-        .chain(std::iter::once(subtitle))
-        .chain(keywords.iter().take(MAX_KEYWORDS_SCORED).map(AsRef::as_ref))
-        .any(|f| contained_in(token, f))
-}
-
-/// Score one token against one field. A quoted phrase is a
-/// unit: it must appear contiguously (folded) in the field —
-/// scattered subsequence letters do not satisfy a phrase.
-fn field_score(token: &QueryToken, field: &str) -> Option<(i32, Vec<usize>)> {
-    if token.phrase && !contained_in(&token.text, field) {
-        return None;
+impl PreparedToken {
+    /// Score against one prepared field. A quoted phrase is
+    /// a unit: it must appear contiguously (folded) in the
+    /// field — scattered subsequence letters do not satisfy
+    /// a phrase. One KMP scan decides and scores it; the
+    /// old path folded token and field for a containment
+    /// check, then folded both again to rescore.
+    fn field_score(&self, field: &PreparedField) -> Option<(i32, Vec<usize>)> {
+        if self.phrase {
+            let start = self.query.find_in(field)?;
+            Some(self.query.contiguous_score(field, start))
+        } else {
+            self.query.score(field)
+        }
     }
-    fuzzy_score(&token.text, field)
+
+    /// True when the folded token appears contiguously in
+    /// any searchable field, folding each field at most
+    /// once (shared with positive scoring via `fields`) and
+    /// stopping at the first hit, as before.
+    fn contained_in_fields<K: AsRef<str>>(&self, fields: &mut PreparedFields<'_, K>) -> bool {
+        if self.query.find_in(fields.title()).is_some() {
+            return true;
+        }
+        if self.query.find_in(fields.subtitle()).is_some() {
+            return true;
+        }
+        for i in 0..fields.keyword_count() {
+            if self.query.find_in(fields.keyword(i)).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// An item's searchable fields, each folded lazily on first
+/// use and then shared by every token: scoring T tokens
+/// used to fold the title, subtitle, and each keyword T
+/// times (twice that for phrases, plus once per negation).
+/// Laziness preserves the old short-circuits — a negation
+/// hit in the title never folds the keywords, and a first
+/// token that matches nothing folds no field a second
+/// token would have needed.
+pub(crate) struct PreparedFields<'a, K: AsRef<str>> {
+    title: &'a str,
+    subtitle: &'a str,
+    keywords: &'a [K],
+    title_prepared: Option<PreparedField>,
+    subtitle_prepared: Option<PreparedField>,
+    keywords_prepared: Vec<Option<PreparedField>>,
+}
+
+impl<'a, K: AsRef<str>> PreparedFields<'a, K> {
+    pub(crate) fn new(title: &'a str, subtitle: &'a str, keywords: &'a [K]) -> Self {
+        Self {
+            title,
+            subtitle,
+            keywords,
+            title_prepared: None,
+            subtitle_prepared: None,
+            keywords_prepared: (0..keywords.len().min(MAX_KEYWORDS_SCORED))
+                .map(|_| None)
+                .collect(),
+        }
+    }
+
+    fn title(&mut self) -> &PreparedField {
+        self.title_prepared
+            .get_or_insert_with(|| PreparedField::new(self.title))
+    }
+
+    fn subtitle(&mut self) -> &PreparedField {
+        self.subtitle_prepared
+            .get_or_insert_with(|| PreparedField::new(self.subtitle))
+    }
+
+    fn keyword_count(&self) -> usize {
+        self.keywords_prepared.len()
+    }
+
+    fn keyword(&mut self, i: usize) -> &PreparedField {
+        let text = self.keywords[i].as_ref();
+        self.keywords_prepared[i].get_or_insert_with(|| PreparedField::new(text))
+    }
 }
 
 /// Score one item against a query. Every positive token must
@@ -701,30 +850,30 @@ fn field_score(token: &QueryToken, field: &str) -> Option<(i32, Vec<usize>)> {
 /// title matches count most. Negated tokens exclude the
 /// item when contained in a searchable field. A query of
 /// only negations scores by category weight alone.
+/// Tokenising and folding happen per call by definition;
+/// callers scoring many items prepare once (see
+/// [`prepare_tokens`]) — the engine used to call this per
+/// candidate, re-tokenising the same query up to
+/// [`MAX_CANDIDATES`] times per keystroke.
 pub fn score_item(query: &str, item: &SearchItem) -> Option<(i32, Vec<usize>)> {
-    score_fields(
-        &tokenize_query(query),
-        item.category,
-        &item.title,
-        &item.subtitle,
-        &item.keywords,
-    )
+    let tokens = prepare_tokens(&tokenize_query(query));
+    let mut fields = PreparedFields::new(&item.title, &item.subtitle, &item.keywords);
+    score_fields_prepared(&tokens, item.category, &mut fields)
 }
 
-/// [`score_item`] over borrowed fields with the query
-/// already tokenised once: a provider scoring many
-/// entries per keystroke (clipboard) must not rebuild a
-/// probe [`SearchItem`] (id/title/subtitle/keyword
-/// allocations) or re-tokenise the query per entry just
-/// to ask whether the title side matches. Identical
+/// [`score_item`] over borrowed fields with tokens folded
+/// once per query and fields folded once per item, shared
+/// across tokens: a provider scoring many entries per
+/// keystroke (clipboard) must not rebuild a probe
+/// [`SearchItem`] (id/title/subtitle/keyword allocations),
+/// re-tokenise the query, or re-fold a field per token
+/// just to ask whether the title side matches. Identical
 /// scoring, including field order, keyword cap, and
 /// matched-index collection.
-pub(crate) fn score_fields<K: AsRef<str>>(
-    tokens: &[QueryToken],
+pub(crate) fn score_fields_prepared<K: AsRef<str>>(
+    tokens: &[PreparedToken],
     category: Category,
-    title: &str,
-    subtitle: &str,
-    keywords: &[K],
+    fields: &mut PreparedFields<'_, K>,
 ) -> Option<(i32, Vec<usize>)> {
     if tokens.is_empty() {
         return Some((0, Vec::new()));
@@ -733,19 +882,21 @@ pub(crate) fn score_fields<K: AsRef<str>>(
     let mut matched: Vec<usize> = Vec::new();
     for token in tokens {
         if token.negated {
-            if token_contained_in_fields(&token.text, title, subtitle, keywords) {
+            if token.contained_in_fields(fields) {
                 return None;
             }
             continue;
         }
-        let title = field_score(token, title);
-        let keyword = keywords
-            .iter()
-            .take(MAX_KEYWORDS_SCORED)
-            .filter_map(|k| field_score(token, k.as_ref()))
-            .map(|(s, _)| s)
-            .max();
-        let subtitle = field_score(token, subtitle).map(|(s, _)| s);
+        // Same evaluation order and weights as always:
+        // title, then every keyword (capped), then subtitle.
+        let title = token.field_score(fields.title());
+        let mut keyword: Option<i32> = None;
+        for i in 0..fields.keyword_count() {
+            if let Some((s, _)) = token.field_score(fields.keyword(i)) {
+                keyword = Some(keyword.map_or(s, |best| best.max(s)));
+            }
+        }
+        let subtitle = token.field_score(fields.subtitle()).map(|(s, _)| s);
         let best = [
             title.as_ref().map(|(s, _)| *s),
             keyword.map(|s| s.saturating_mul(3) / 4),
@@ -756,14 +907,14 @@ pub(crate) fn score_fields<K: AsRef<str>>(
         .max()?;
         total = total.saturating_add(best);
         if let Some((_, idx)) = title {
-            for i in idx {
-                if !matched.contains(&i) {
-                    matched.push(i);
-                }
-            }
+            // Collect now, sort+dedup once at the end: the
+            // old per-index `contains` scan made highlight
+            // collection quadratic in matched indices.
+            matched.extend(idx);
         }
     }
     matched.sort_unstable();
+    matched.dedup();
     Some((total, matched))
 }
 
@@ -1406,8 +1557,14 @@ impl Engine {
                 });
             }
         } else {
-            let query_tokens = tokenize_query(&parsed.text);
+            // Tokenise and fold the query once for every
+            // candidate: this loop used to call `score_item`
+            // per item, re-tokenising and re-folding the same
+            // tokens (and each item's fields once per token)
+            // up to MAX_CANDIDATES times per keystroke.
+            let query_tokens = prepare_tokens(&tokenize_query(&parsed.text));
             for item in items {
+                let mut fields = PreparedFields::new(&item.title, &item.subtitle, &item.keywords);
                 // A provider rank hint replaces positive-token
                 // judging, never negation: `-draft` excludes
                 // hinted items exactly like scored ones.
@@ -1415,7 +1572,7 @@ impl Engine {
                     && query_tokens
                         .iter()
                         .filter(|t| t.negated)
-                        .any(|t| token_contained(&t.text, &item))
+                        .any(|t| t.contained_in_fields(&mut fields))
                 {
                     continue;
                 }
@@ -1425,13 +1582,16 @@ impl Engine {
                         // happen to match; operator tokens won't.
                         // A provider hint is clamped so it cannot
                         // overflow the score or bury every exact
-                        // match from honest providers.
-                        let mut matched = query_tokens
-                            .iter()
-                            .filter(|t| !t.negated && !t.text.contains(':'))
-                            .filter_map(|t| fuzzy_score(&t.text, &item.title))
-                            .flat_map(|(_, idx)| idx)
-                            .collect::<Vec<_>>();
+                        // match from honest providers. The title
+                        // folds once here, shared with the
+                        // negation check above, not once per
+                        // token.
+                        let mut matched = Vec::new();
+                        for token in query_tokens.iter().filter(|t| !t.negated && !t.has_colon) {
+                            if let Some((_, idx)) = token.query.score(fields.title()) {
+                                matched.extend(idx);
+                            }
+                        }
                         matched.sort_unstable();
                         matched.dedup();
                         Some((
@@ -1441,7 +1601,7 @@ impl Engine {
                             matched,
                         ))
                     }
-                    None => score_item(&parsed.text, &item),
+                    None => score_fields_prepared(&query_tokens, item.category, &mut fields),
                 };
                 if let Some((mut score, matched)) = judged {
                     score = score.saturating_add(self.history.boost(&item.id, now));
@@ -2420,5 +2580,194 @@ mod search6_tests {
                 .len(),
             1
         );
+    }
+}
+
+#[cfg(test)]
+mod chief1211_lane2_tests {
+    use super::*;
+
+    fn item(title: &str, subtitle: &str, keywords: Vec<&str>) -> SearchItem {
+        SearchItem {
+            id: "test:item".into(),
+            title: title.into(),
+            subtitle: subtitle.into(),
+            category: Category::File,
+            keywords: keywords.into_iter().map(str::to_string).collect(),
+            provider: "test".into(),
+            status: SourceStatus::Live,
+            action: ItemAction::Info,
+            preview: Preview {
+                heading: title.into(),
+                body: Vec::new(),
+                meta: Vec::new(),
+            },
+            sensitive: false,
+            rank_hint: None,
+        }
+    }
+
+    struct One(SearchItem);
+    impl Provider for One {
+        fn id(&self) -> &'static str {
+            "one"
+        }
+        fn label(&self) -> &'static str {
+            "One"
+        }
+        fn category(&self) -> Category {
+            Category::File
+        }
+        fn status(&self) -> SourceStatus {
+            SourceStatus::Live
+        }
+        fn note(&self) -> String {
+            String::new()
+        }
+        fn items(&self, _q: &str) -> Vec<SearchItem> {
+            vec![self.0.clone()]
+        }
+    }
+
+    #[test]
+    fn chief1211_prepared_folding_exact_scores() {
+        // Per-char folding, exactly as before the prepared
+        // refactor: final sigma, ß expansion, and İ's
+        // combining dot all fold to exact matches (1400).
+        assert_eq!(fuzzy_score("οδοσ", "ΟΔΟΣ"), Some((1400, vec![0, 1, 2, 3])));
+        assert_eq!(
+            fuzzy_score("strasse", "Straße"),
+            Some((1400, vec![0, 1, 2, 3, 4, 5]))
+        );
+        assert_eq!(
+            fuzzy_score("istanbul", "İstanbul"),
+            Some((1400, (0..8).collect()))
+        );
+        // A prepared query reused across fields scores each
+        // exactly like a fresh `fuzzy_score` call.
+        let prepared = PreparedQuery::new("straße");
+        for text in ["Straße", "STRASSE", "die Straße ist", "Strassex", "Berlin"] {
+            assert_eq!(
+                prepared.score(&PreparedField::new(text)),
+                fuzzy_score("straße", text),
+                "{text}"
+            );
+        }
+        // Empty vs folds-away queries keep their answers.
+        assert_eq!(fuzzy_score("", "anything"), Some((0, Vec::new())));
+        assert_eq!(fuzzy_score("\u{0301}", "anything"), None);
+        let it = item("Report", "", vec![]);
+        assert!(score_item("\"\u{0301}\"", &it).is_none());
+    }
+
+    #[test]
+    fn chief1211_phrase_negation_and_overlong_token_precedence() {
+        let it = item("Report Straße final", "quarterly", vec!["finance"]);
+        // Negation containment folds ß like positive scoring.
+        assert!(score_item("report -strasse", &it).is_none());
+        assert!(score_item("report -strassx", &it).is_some());
+        // Phrase must be contiguous in one field; the same
+        // words split across title/subtitle do not satisfy it.
+        assert!(score_item("\"report quarterly\"", &it).is_none());
+        assert!(score_item("\"straße final\"", &it).is_some());
+        // An over-long (>512 char) token never matches on its
+        // truncated prefix, and as a negation never excludes.
+        let long = "a".repeat(MAX_FUZZY_QUERY_CHARS + 1);
+        let hay = item(&"a".repeat(600), "", vec![]);
+        assert!(score_item(&long, &hay).is_none());
+        assert!(score_item(&format!("\"{long}\""), &hay).is_none());
+        assert!(score_item(&format!("report -{long}"), &it).is_some());
+        // Keyword cap: only the first 32 keywords are scored.
+        let mut kws = vec!["nomatch"; MAX_KEYWORDS_SCORED];
+        kws.push("zebra");
+        assert!(score_item("zebra", &item("Report", "", kws)).is_none());
+        let mut kws = vec!["nomatch"; MAX_KEYWORDS_SCORED - 1];
+        kws.push("zebra");
+        assert!(score_item("zebra", &item("Report", "", kws)).is_some());
+        // Duplicate tokens do not duplicate highlight indices.
+        let (_, matched) = score_item("report report", &item("Report", "", vec![])).unwrap();
+        assert_eq!(matched, vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn chief1211_engine_matches_score_item_battery() {
+        // The engine now prepares tokens once per query
+        // instead of calling `score_item` per candidate;
+        // results must be identical, score and highlights.
+        let cases: &[(&str, &str, &str, &[&str])] = &[
+            ("report", "Quarterly Report.pdf", "finance", &["q3"]),
+            ("q3 report -draft", "Q3 Report final", "", &[]),
+            ("\"q3 report\"", "the q3 report here", "", &[]),
+            ("\"report q3\"", "the q3 report here", "", &[]),
+            ("strasse -berlin", "Straße", "Berlin office", &[]),
+            ("οδοσ", "ΟΔΟΣ", "", &[]),
+            ("istanbul", "İstanbul guide", "", &["travel"]),
+            ("cafe", "Cafe\u{0301} menu", "", &[]),
+            ("rprt", "Report", "", &[]),
+            ("-draft", "Report", "", &[]),
+            ("zebra", "Report", "zebra crossing", &[]),
+            ("zebra", "Report", "", &["zebra"]),
+            ("nomatch", "Report", "", &[]),
+        ];
+        for (query, title, subtitle, keywords) in cases {
+            let it = item(title, subtitle, keywords.to_vec());
+            let expected = score_item(query, &it);
+            let engine = Engine::new(vec![Box::new(One(it))]);
+            let got = engine.search(query, None, 10, 0);
+            match expected {
+                Some((score, matched)) => {
+                    assert_eq!(got.len(), 1, "{query} / {title}");
+                    assert_eq!(got[0].score, score, "{query} / {title}");
+                    assert_eq!(got[0].matched, matched, "{query} / {title}");
+                }
+                None => assert!(got.is_empty(), "{query} / {title}"),
+            }
+        }
+    }
+
+    #[test]
+    fn chief1211_large_candidate_set_multi_token() {
+        // MAX_CANDIDATES items, phrase + negation + keyword
+        // tokens: one tokenisation/fold of the query, one
+        // fold of each field, deterministic top hit.
+        struct Many(Vec<SearchItem>);
+        impl Provider for Many {
+            fn id(&self) -> &'static str {
+                "many"
+            }
+            fn label(&self) -> &'static str {
+                "Many"
+            }
+            fn category(&self) -> Category {
+                Category::File
+            }
+            fn status(&self) -> SourceStatus {
+                SourceStatus::Live
+            }
+            fn note(&self) -> String {
+                String::new()
+            }
+            fn items(&self, _q: &str) -> Vec<SearchItem> {
+                self.0.clone()
+            }
+        }
+        let items: Vec<SearchItem> = (0..MAX_CANDIDATES)
+            .map(|i| {
+                let mut it = item(
+                    &format!("Report {i} Straße"),
+                    "quarterly finance",
+                    vec!["finance", "quarterly"],
+                );
+                it.id = format!("files:{i}");
+                it
+            })
+            .collect();
+        let engine = Engine::new(vec![Box::new(Many(items))]);
+        let got = engine.search("report \"straße\" finance -draft", None, 10, 0);
+        assert_eq!(got.len(), 10);
+        assert_eq!(got[0].item.id, "files:0");
+        assert!(got.windows(2).all(|w| w[0].score >= w[1].score));
+        // Negation excludes the whole set.
+        assert!(engine.search("report -strasse", None, 10, 0).is_empty());
     }
 }
