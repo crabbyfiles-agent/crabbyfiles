@@ -1748,16 +1748,12 @@ pub fn apply_import_plan(
                         report.rejected_on_apply += 1;
                     }
                 } else {
+                    // Indexed lookups: scanning `items` per
+                    // update row is quadratic at the 10k cap.
                     let id = row
                         .existing_id
-                        .filter(|id| bookmarks.items().iter().any(|b| b.id == *id))
-                        .or_else(|| {
-                            bookmarks
-                                .items()
-                                .iter()
-                                .find(|b| b.url == url)
-                                .map(|b| b.id)
-                        });
+                        .filter(|id| bookmarks.contains_id(*id))
+                        .or_else(|| bookmarks.get(&url).map(|b| b.id));
                     match id {
                         Some(id) => {
                             // A title that cleans to nothing
@@ -3324,5 +3320,67 @@ mod tests {
         );
         assert!(plan.report.parse_error.is_some(), "{:?}", plan.report);
         assert!(plan.items.is_empty());
+    }
+
+    #[test]
+    fn chief1011_apply_plan_indexed_dedup_and_update_fallback() {
+        // Apply must keep its counts/semantics with indexed
+        // lookups: a duplicate Add row updates in place, an
+        // Update with a stale existing_id falls back to the
+        // URL, an Update naming a live id updates that row,
+        // and an Update matching neither is rejected.
+        let (mut bookmarks, mut history) = empty();
+        assert!(bookmarks.add("Seed", "https://seed.example/", "Old", NOW));
+        let seed_id = bookmarks.items()[0].id;
+        let row = |action, title: &str, url: &str, existing_id| PlannedImport {
+            kind: LibraryItemKind::Bookmark,
+            action,
+            title: title.to_string(),
+            url: url.to_string(),
+            folder_path: vec!["New".to_string()],
+            added: Some(NOW),
+            last_visited: Some(NOW),
+            visit_count: 1,
+            existing_id,
+            credentials_stripped: false,
+            reject: None,
+        };
+        let plan = ImportPlan {
+            report: ImportReport::default(),
+            items: vec![
+                row(ImportAction::Add, "One", "https://one.example/", None),
+                row(ImportAction::Add, "One v2", "https://one.example/", None),
+                row(
+                    ImportAction::Update,
+                    "Seed v2",
+                    "https://seed.example/",
+                    Some(999_999),
+                ),
+                row(
+                    ImportAction::Update,
+                    "Renamed by id",
+                    "https://other.example/",
+                    Some(seed_id),
+                ),
+                row(
+                    ImportAction::Update,
+                    "Ghost",
+                    "https://ghost.example/",
+                    Some(888_888),
+                ),
+            ],
+            folders_to_create: Vec::new(),
+        };
+        let applied = apply_import_plan(&plan, &mut bookmarks, &mut history, NOW);
+        assert_eq!(applied.bookmarks_added, 1, "{applied:?}");
+        assert_eq!(applied.bookmarks_updated, 3, "{applied:?}");
+        assert_eq!(applied.rejected_on_apply, 1, "{applied:?}");
+        assert_eq!(bookmarks.len(), 2);
+        // Order preserved: seed first, the single add second.
+        assert_eq!(bookmarks.items()[0].url, "https://seed.example/");
+        assert_eq!(bookmarks.items()[0].title, "Renamed by id");
+        assert_eq!(bookmarks.items()[1].url, "https://one.example/");
+        assert_eq!(bookmarks.items()[1].title, "One v2");
+        assert_eq!(bookmarks.items()[1].folder, "New");
     }
 }
