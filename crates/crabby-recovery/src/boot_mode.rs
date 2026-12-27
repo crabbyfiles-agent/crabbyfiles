@@ -140,10 +140,13 @@ pub struct BootStatus {
 /// visible half of a secret the redactor would have removed
 /// whole. Truncation is marked, never silent.
 fn redact_cap(s: &str, cap: usize) -> String {
-    let redacted = crate::redact_secret_text(s);
+    // Bounded wide head only: redacting the whole input
+    // first copied a fabricated multi-MB finding whole
+    // before the cap ever ran.
+    let (redacted, beyond) = crate::redact_wide_head(s, cap + 4096);
     let mut it = redacted.chars();
     let head: String = it.by_ref().take(cap).collect();
-    if it.next().is_some() {
+    if it.next().is_some() || beyond {
         format!("{head}...[truncated]")
     } else {
         head
@@ -1138,17 +1141,32 @@ fn redact_root(root: &str) -> String {
     // Drop query/fragment whole (token=... hides there),
     // strip userinfo with or without a scheme
     // (nfs:user:pass@host), cap length.
-    let no_query = root.split(['?', '#']).next().unwrap_or("");
+    // Bound before copying: a fabricated multi-MB root
+    // must not be cloned whole for a 128-char rendering.
+    let head: String = root.chars().take(4224).collect();
+    let no_query = head.split(['?', '#']).next().unwrap_or("");
     let mut out = no_query.to_string();
     if let Some((scheme, rest)) = no_query.split_once("://") {
-        let host = rest.rsplit_once('@').map(|(_, h)| h).unwrap_or(rest);
-        out = format!("{scheme}://{host}");
+        match rest.rsplit_once('@') {
+            Some((_, host)) => out = format!("{scheme}://{host}"),
+            // Incomplete userinfo (`user:pass/with/slashes`,
+            // `@host` past the bounded head or absent): the
+            // colon in the authority segment is credential
+            // punctuation, never a host:port rendering here.
+            None => {
+                let authority = rest.split('/').next().unwrap_or(rest);
+                match authority.split_once(':') {
+                    Some((user, _)) => out = format!("{scheme}://{user}:[redacted]"),
+                    None => out = format!("{scheme}://{rest}"),
+                }
+            }
+        }
     } else if let Some((userinfo, host)) = no_query.rsplit_once('@') {
         if let Some((user, _)) = userinfo.rsplit_once(':') {
             out = format!("{user}:[redacted]@{host}");
         }
     }
-    crate::redact_secret_text(&out).chars().take(128).collect()
+    redact_cap(&out, 128)
 }
 
 fn yes_no(b: bool) -> &'static str {
@@ -1846,5 +1864,14 @@ mod depth2_tests {
             "x ".repeat(MAX_CMDLINE_BYTES)
         ));
         assert_eq!(s.mode, BootMode::Recovery);
+    }
+
+    #[test]
+    fn redact_cap_bounded_and_straddling() {
+        let huge = format!("password%3dhunter2secret {}", "x".repeat(1_000_000));
+        let out = redact_cap(&huge, 128);
+        assert!(out.len() <= 128 + 16 && !out.contains("hunter2"), "{out}");
+        let root = format!("nfs://user:hunter2secret{}", "p/".repeat(100_000));
+        assert!(!redact_root(&root).contains("hunter2"));
     }
 }

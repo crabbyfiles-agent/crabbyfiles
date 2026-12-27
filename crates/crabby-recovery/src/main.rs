@@ -4425,9 +4425,12 @@ fn env_string(name: &str, v: Option<std::ffi::OsString>) -> Result<Option<String
 
 fn validate_render_path(path: &str) -> Result<(), String> {
     let p = std::path::Path::new(path);
-    if !p.is_absolute()
+    if path.chars().take(4097).count() > 4096
+        || !p.is_absolute()
         || p.components().any(|c| c == std::path::Component::ParentDir)
-        || sanitize_text(path) != path
+        // No sanitized copy of a hostile path just to
+        // compare it with itself.
+        || path.chars().any(has_format_or_control)
         || p.extension()
             .map(|e| !e.eq_ignore_ascii_case("png"))
             .unwrap_or(true)
@@ -6031,6 +6034,28 @@ mod recovery_depth2_tests {
         let mut state = sample_state(now_unix());
         state.providers[0].detail = format!("{} user:hunter2secretvalue@host", "a ".repeat(500));
         assert!(!render_once(&state).contains("hunter2"));
+    }
+
+    #[test]
+    fn residual_redaction_forms_before_cap() {
+        // Spaced colon, percent-encoded and Digest forms
+        // redact in GUI/status/echo sinks, including when
+        // the secret straddles the display cap.
+        for raw in [
+            "password : hunter2secret",
+            "password%3dhunter2secret",
+            "Authorization: Digest response=\"hunter2secret\", cnonce=\"hunter2secret\"",
+        ] {
+            assert!(!gui_clean(raw).contains("hunter2"), "{raw}");
+            assert!(!echo_capped(raw).contains("hunter2"), "{raw}");
+            let mut app = demo_app();
+            app.set_status(raw.into());
+            assert!(!app.status.contains("hunter2"), "{raw} -> {}", app.status);
+        }
+        let s = format!("{} password : hunter2secretvalue", "a ".repeat(120));
+        assert!(!echo_capped(&s).contains("hunter2"));
+        let s = format!("{} password%3dhunter2secretvalue", "a ".repeat(2040));
+        assert!(!gui_clean(&s).contains("hunter2"));
     }
 
     #[test]
