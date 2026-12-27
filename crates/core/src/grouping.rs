@@ -8,7 +8,7 @@
 //! groups via [`CollapsedGroups`] serialization.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::entry::{natural_cmp, Entry, Kind, SortKey};
 
@@ -228,63 +228,156 @@ pub fn name_bucket(name: &str) -> (&'static str, &'static str, i64) {
     }
 }
 
+/// Internal bucket metadata kept beside each [`EntryGroup`] for
+/// ordering; the group itself owns the id/label strings.
 struct Bucket {
-    id: String,
-    label: String,
     rank: i64,
     sort_text: String,
+    is_folders: bool,
 }
 
-fn bucket_for(e: &Entry, key: GroupKey, today: i64, offset_minutes: i32) -> Bucket {
+/// A bucket identity that can be looked up without allocating:
+/// every bucket except a real extension has a static id, and an
+/// extension bucket borrows the entry's extension. Within one
+/// grouping call the [`GroupKey`] is fixed, so these keys cannot
+/// collide across bucket kinds (the enum variants also keep a
+/// fixed id distinct from an identical extension string).
+#[derive(PartialEq, Eq, Hash)]
+enum BucketKey<'a> {
+    Fixed(&'static str),
+    Extension(&'a str),
+}
+
+/// Everything needed to describe an entry's bucket, with string
+/// allocation deferred until the bucket is first seen: grouping a
+/// 100k-entry folder by extension previously formatted the bucket
+/// id/label (and cloned them again) for every entry and then
+/// linearly scanned the bucket list, O(entries * groups).
+enum BucketDesc<'a> {
+    Fixed {
+        id: &'static str,
+        label: &'static str,
+        rank: i64,
+        sort_text: &'static str,
+    },
+    Extension(&'a str),
+}
+
+impl BucketDesc<'_> {
+    fn key(&self) -> BucketKey<'_> {
+        match self {
+            BucketDesc::Fixed { id, .. } => BucketKey::Fixed(id),
+            BucketDesc::Extension(ext) => BucketKey::Extension(ext),
+        }
+    }
+
+    /// Materialize (bucket metadata, group) on first sight.
+    fn into_group(self) -> (Bucket, EntryGroup) {
+        let (id, label, rank, sort_text) = match self {
+            BucketDesc::Fixed {
+                id,
+                label,
+                rank,
+                sort_text,
+            } => (
+                id.to_string(),
+                label.to_string(),
+                rank,
+                sort_text.to_string(),
+            ),
+            BucketDesc::Extension(ext) => {
+                (format!("ext:{ext}"), format!(".{ext}"), 0, ext.to_string())
+            }
+        };
+        let is_folders = id == "folders";
+        (
+            Bucket {
+                rank,
+                sort_text,
+                is_folders,
+            },
+            EntryGroup {
+                id,
+                label,
+                indices: Vec::new(),
+                total_size: 0,
+                folder_count: 0,
+            },
+        )
+    }
+}
+
+const FOLDERS_BUCKET: BucketDesc<'static> = BucketDesc::Fixed {
+    id: "folders",
+    label: "Folders",
+    rank: -1,
+    sort_text: "",
+};
+
+fn bucket_desc<'a>(e: &'a Entry, key: GroupKey, today: i64, offset_minutes: i32) -> BucketDesc<'a> {
     match key {
-        GroupKey::None => Bucket {
-            id: "all".into(),
-            label: "All items".into(),
+        GroupKey::None => BucketDesc::Fixed {
+            id: "all",
+            label: "All items",
             rank: 0,
-            sort_text: String::new(),
+            sort_text: "",
         },
         GroupKey::Name => {
             let (id, label, rank) = name_bucket(&e.name);
-            Bucket {
-                id: id.into(),
-                label: label.into(),
+            BucketDesc::Fixed {
+                id,
+                label,
                 rank,
-                sort_text: id.into(),
+                sort_text: id,
             }
         }
-        GroupKey::Type => Bucket {
-            id: format!("type:{}", e.kind.label().to_ascii_lowercase()),
-            label: e.kind.label().into(),
-            rank: 0,
-            sort_text: e.kind.label().to_ascii_lowercase(),
-        },
+        GroupKey::Type => {
+            // Static id/sort text per kind: exactly
+            // `type:{label lowercase}` / `{label lowercase}`.
+            let (id, sort_text) = match e.kind {
+                Kind::Folder => ("type:folder", "folder"),
+                Kind::Image => ("type:image", "image"),
+                Kind::Video => ("type:video", "video"),
+                Kind::Audio => ("type:audio", "audio"),
+                Kind::Document => ("type:document", "document"),
+                Kind::Spreadsheet => ("type:spreadsheet", "spreadsheet"),
+                Kind::Presentation => ("type:presentation", "presentation"),
+                Kind::Archive => ("type:archive", "archive"),
+                Kind::Code => ("type:code", "code"),
+                Kind::Text => ("type:text", "text"),
+                Kind::Executable => ("type:executable", "executable"),
+                Kind::Link => ("type:link", "link"),
+                Kind::Other => ("type:file", "file"),
+            };
+            BucketDesc::Fixed {
+                id,
+                label: e.kind.label(),
+                rank: 0,
+                sort_text,
+            }
+        }
         GroupKey::Size => {
             if e.is_dir {
                 // Folders have no meaningful size bucket; Explorer
                 // keeps them together ahead of sized files.
-                Bucket {
-                    id: "folders".into(),
-                    label: "Folders".into(),
-                    rank: -1,
-                    sort_text: String::new(),
-                }
+                FOLDERS_BUCKET
             } else {
                 let (id, label, rank) = size_bucket(e.size);
-                Bucket {
-                    id: id.into(),
-                    label: label.into(),
+                BucketDesc::Fixed {
+                    id,
+                    label,
                     rank,
-                    sort_text: id.into(),
+                    sort_text: id,
                 }
             }
         }
         GroupKey::Modified => {
             if e.modified_unix <= 0 {
-                Bucket {
-                    id: "unknown-date".into(),
-                    label: "Unknown date".into(),
+                BucketDesc::Fixed {
+                    id: "unknown-date",
+                    label: "Unknown date",
                     rank: 10,
-                    sort_text: String::new(),
+                    sort_text: "",
                 }
             } else {
                 let day = local_day(e.modified_unix, offset_minutes);
@@ -292,36 +385,26 @@ fn bucket_for(e: &Entry, key: GroupKey, today: i64, offset_minutes: i32) -> Buck
                 // date_bucket ranks newest-first; group order wants
                 // ascending = chronological (oldest bucket first),
                 // unknown date (rank 10 above) last.
-                Bucket {
-                    id: id.into(),
-                    label: label.into(),
+                BucketDesc::Fixed {
+                    id,
+                    label,
                     rank: 9 - rank,
-                    sort_text: id.into(),
+                    sort_text: id,
                 }
             }
         }
         GroupKey::Extension => {
             if e.is_dir {
-                Bucket {
-                    id: "folders".into(),
-                    label: "Folders".into(),
-                    rank: -1,
-                    sort_text: String::new(),
-                }
+                FOLDERS_BUCKET
             } else if e.extension.is_empty() {
-                Bucket {
-                    id: "ext:none".into(),
-                    label: "No extension".into(),
+                BucketDesc::Fixed {
+                    id: "ext:none",
+                    label: "No extension",
                     rank: 1,
-                    sort_text: "\u{10ffff}".into(),
+                    sort_text: "\u{10ffff}",
                 }
             } else {
-                Bucket {
-                    id: format!("ext:{}", e.extension),
-                    label: format!(".{}", e.extension),
-                    rank: 0,
-                    sort_text: e.extension.clone(),
-                }
+                BucketDesc::Extension(&e.extension)
             }
         }
     }
@@ -363,28 +446,27 @@ fn group_indexed<'a>(
 ) -> Vec<EntryGroup> {
     let today = local_day(now_unix, offset_minutes);
     // Preserve first-seen bucket order while collecting, then sort.
+    // The map borrows bucket keys from the entries themselves, so
+    // lookup is O(1) and allocates only when a bucket is first seen
+    // (extension grouping of a huge folder can have thousands of
+    // groups; the old linear scan was O(entries * groups)).
     let mut buckets: Vec<(Bucket, EntryGroup)> = Vec::new();
+    let mut positions: HashMap<BucketKey<'_>, usize> = HashMap::new();
     for (i, e) in items {
-        let b = bucket_for(e, key, today, offset_minutes);
-        let pos = match buckets.iter().position(|(existing, _)| existing.id == b.id) {
-            Some(p) => p,
+        let desc = bucket_desc(e, key, today, offset_minutes);
+        let pos = match positions.get(&desc.key()) {
+            Some(&p) => p,
             None => {
-                buckets.push((
-                    Bucket {
-                        id: b.id.clone(),
-                        label: b.label.clone(),
-                        rank: b.rank,
-                        sort_text: b.sort_text.clone(),
+                let p = buckets.len();
+                positions.insert(
+                    match &desc {
+                        BucketDesc::Fixed { id, .. } => BucketKey::Fixed(id),
+                        BucketDesc::Extension(ext) => BucketKey::Extension(ext),
                     },
-                    EntryGroup {
-                        id: b.id.clone(),
-                        label: b.label.clone(),
-                        indices: Vec::new(),
-                        total_size: 0,
-                        folder_count: 0,
-                    },
-                ));
-                buckets.len() - 1
+                    p,
+                );
+                buckets.push(desc.into_group());
+                p
             }
         };
         let group = &mut buckets[pos].1;
@@ -397,10 +479,8 @@ fn group_indexed<'a>(
     }
     buckets.sort_by(|(a, _), (b, _)| {
         // Folders group pinned first regardless of direction.
-        let a_folders = a.id == "folders";
-        let b_folders = b.id == "folders";
-        if a_folders != b_folders {
-            return if a_folders {
+        if a.is_folders != b.is_folders {
+            return if a.is_folders {
                 Ordering::Less
             } else {
                 Ordering::Greater
@@ -1532,7 +1612,20 @@ pub struct EntryFilter {
 /// whole-string.
 enum PreparedNamePattern {
     Wildcard(Vec<char>),
-    Substring(String),
+    Substring {
+        /// Whole-string `pattern.to_lowercase()`.
+        folded: String,
+        /// `folded` with final sigma `ς` mapped to `σ`, present
+        /// only when `folded` contains `ς`. Together with the
+        /// same mapping applied to a per-character-folded name,
+        /// this is the relaxed form used to decide whether a
+        /// capital-sigma name can possibly match (see `matches`).
+        relaxed: Option<String>,
+        /// Whether `folded` contains `σ` or `ς` -- the only
+        /// characters whose presence makes whole-string folding
+        /// of a name differ observably from per-character folding.
+        has_sigma_variant: bool,
+    },
 }
 
 impl PreparedNamePattern {
@@ -1542,7 +1635,16 @@ impl PreparedNamePattern {
             fold_wildcard_chars(pattern, &mut folded);
             PreparedNamePattern::Wildcard(folded)
         } else {
-            PreparedNamePattern::Substring(pattern.to_lowercase())
+            let folded = pattern.to_lowercase();
+            let relaxed = folded
+                .contains('\u{03c2}')
+                .then(|| folded.replace('\u{03c2}', "\u{03c3}"));
+            let has_sigma_variant = folded.contains('\u{03c3}') || folded.contains('\u{03c2}');
+            PreparedNamePattern::Substring {
+                folded,
+                relaxed,
+                has_sigma_variant,
+            }
         }
     }
 
@@ -1552,22 +1654,57 @@ impl PreparedNamePattern {
                 fold_wildcard_chars(name, &mut scratch.chars);
                 wildcard_match_folded(p, &scratch.chars)
             }
-            PreparedNamePattern::Substring(folded) => {
-                if name.contains('\u{03a3}') {
-                    // Whole-string folding is context-sensitive only
-                    // for capital sigma (final `ς` vs `σ`); keep the
-                    // allocating reference path for those names.
-                    name.to_lowercase().contains(folded.as_str())
-                } else {
-                    // Per-character folding into a reused buffer is
-                    // otherwise identical to `name.to_lowercase()`.
-                    scratch.folded.clear();
-                    scratch
-                        .folded
-                        .extend(name.chars().flat_map(|c| c.to_lowercase()));
-                    scratch.folded.contains(folded.as_str())
+            PreparedNamePattern::Substring {
+                folded,
+                relaxed,
+                has_sigma_variant,
+            } => {
+                // Per-character folding into a reused buffer is
+                // identical to whole-string `name.to_lowercase()`
+                // except that a capital sigma that whole-string
+                // folding would render as final `ς` folds to `σ`
+                // here. That difference is observable only when
+                // the pattern itself contains `σ` or `ς` (a match
+                // not covering the sigma position is unaffected,
+                // and a match covering it needs the pattern to
+                // name one of the two forms) and the name contains
+                // `Σ`. In every other case the scratch search is
+                // exact and allocates nothing -- including the
+                // common case of a sigma-bearing name searched by
+                // a pattern with no sigma variant.
+                fold_substring_name(name, &mut scratch.folded, false);
+                if !has_sigma_variant || !name.contains('\u{03a3}') {
+                    return scratch.folded.contains(folded.as_str());
                 }
+                // Both sides carry a sigma variant. Search the
+                // relaxed form (`ς` mapped to `σ` on both sides):
+                // every exact match is a relaxed match, so a
+                // relaxed miss is an exact miss with no
+                // allocation. Only a relaxed hit -- a name that
+                // plausibly matches -- falls back to the
+                // allocating whole-string reference fold, which
+                // decides final-sigma context exactly.
+                fold_substring_name(name, &mut scratch.folded, true);
+                let relaxed = relaxed.as_deref().unwrap_or(folded.as_str());
+                if !scratch.folded.contains(relaxed) {
+                    return false;
+                }
+                name.to_lowercase().contains(folded.as_str())
             }
+        }
+    }
+}
+
+/// Per-character lowercase of `name` into a reused buffer. With
+/// `map_final_sigma`, an original `ς` is written as `σ` (the
+/// relaxed form); `Σ` already folds to `σ` per character.
+fn fold_substring_name(name: &str, out: &mut String, map_final_sigma: bool) {
+    out.clear();
+    for c in name.chars() {
+        if map_final_sigma && c == '\u{03c2}' {
+            out.push('\u{03c3}');
+        } else {
+            out.extend(c.to_lowercase());
         }
     }
 }
@@ -1580,20 +1717,77 @@ struct NameScratch {
     chars: Vec<char>,
 }
 
+/// One bit per [`Kind`] variant, for O(1) kind membership.
+fn kind_bit(kind: Kind) -> u16 {
+    match kind {
+        Kind::Folder => 1 << 0,
+        Kind::Image => 1 << 1,
+        Kind::Video => 1 << 2,
+        Kind::Audio => 1 << 3,
+        Kind::Document => 1 << 4,
+        Kind::Spreadsheet => 1 << 5,
+        Kind::Presentation => 1 << 6,
+        Kind::Archive => 1 << 7,
+        Kind::Code => 1 << 8,
+        Kind::Text => 1 << 9,
+        Kind::Executable => 1 << 10,
+        Kind::Link => 1 << 11,
+        Kind::Other => 1 << 12,
+    }
+}
+
+/// Extension-list size past which `apply` builds a hash set for
+/// membership instead of scanning the list per entry. Below it a
+/// scan of short strings beats hashing the entry's extension;
+/// above it the scan is O(entries * extensions).
+const EXTENSION_SET_THRESHOLD: usize = 16;
+
+/// Filter state prepared once per listing (or per single-entry
+/// `matches` call): folded name pattern, kind bitmask, and -- for
+/// large extension lists on the listing path -- a borrowed hash
+/// set of the filter's extensions (no string clones; membership
+/// stays exact, case-sensitive string equality, duplicates in
+/// either list are irrelevant, exactly as the linear scan).
+struct PreparedFilter<'a> {
+    name: Option<PreparedNamePattern>,
+    /// `None` when the filter names no kinds.
+    kind_mask: Option<u16>,
+    /// `Some` only on the listing path with a large extension
+    /// list; otherwise membership scans `EntryFilter::extensions`.
+    extension_set: Option<HashSet<&'a str>>,
+}
+
+impl<'a> PreparedFilter<'a> {
+    fn new(filter: &'a EntryFilter, for_listing: bool) -> Self {
+        PreparedFilter {
+            name: filter.name_pattern.as_deref().map(PreparedNamePattern::new),
+            kind_mask: (!filter.kinds.is_empty())
+                .then(|| filter.kinds.iter().fold(0u16, |m, &k| m | kind_bit(k))),
+            extension_set: (for_listing && filter.extensions.len() > EXTENSION_SET_THRESHOLD)
+                .then(|| filter.extensions.iter().map(|x| x.as_str()).collect()),
+        }
+    }
+}
+
 impl EntryFilter {
     pub fn is_empty(&self) -> bool {
         *self == EntryFilter::default()
     }
 
     pub fn matches(&self, e: &Entry, offset_minutes: i32) -> bool {
-        self.matches_prepared(e, offset_minutes, None, &mut NameScratch::default())
+        self.matches_prepared(
+            e,
+            offset_minutes,
+            &PreparedFilter::new(self, false),
+            &mut NameScratch::default(),
+        )
     }
 
     fn matches_prepared(
         &self,
         e: &Entry,
         offset_minutes: i32,
-        prepared: Option<&PreparedNamePattern>,
+        prepared: &PreparedFilter<'_>,
         scratch: &mut NameScratch,
     ) -> bool {
         if self.folders_only && !e.is_dir {
@@ -1607,20 +1801,24 @@ impl EntryFilter {
                 return false;
             }
         }
-        if let Some(pattern) = &self.name_pattern {
-            let ok = match prepared {
-                Some(prepared) => prepared.matches(&e.name, scratch),
-                None => PreparedNamePattern::new(pattern).matches(&e.name, scratch),
-            };
-            if !ok {
+        if let Some(pattern) = &prepared.name {
+            if !pattern.matches(&e.name, scratch) {
                 return false;
             }
         }
-        if !self.extensions.is_empty() && !self.extensions.iter().any(|x| x == &e.extension) {
-            return false;
+        if !self.extensions.is_empty() {
+            let member = match &prepared.extension_set {
+                Some(set) => set.contains(e.extension.as_str()),
+                None => self.extensions.iter().any(|x| x == &e.extension),
+            };
+            if !member {
+                return false;
+            }
         }
-        if !self.kinds.is_empty() && !self.kinds.contains(&e.kind) {
-            return false;
+        if let Some(mask) = prepared.kind_mask {
+            if mask & kind_bit(e.kind) == 0 {
+                return false;
+            }
         }
         // Size bounds apply to files; folders pass unless folders are
         // excluded, since their size is not yet computed.
@@ -1656,14 +1854,17 @@ impl EntryFilter {
     }
 
     /// Indices of matching entries, in listing order. The name
-    /// pattern is folded once and the name scratch is reused, so a
-    /// large listing allocates neither per entry.
+    /// pattern is folded once, the name scratch is reused, kind
+    /// membership is a bitmask test, and a large extension list
+    /// becomes a hash set, so a large listing allocates nothing
+    /// per entry (outside the sigma-candidate fallback in
+    /// `PreparedNamePattern::matches`) and membership is O(1).
     pub fn apply(&self, entries: &[Entry], offset_minutes: i32) -> Vec<usize> {
-        let prepared = self.name_pattern.as_deref().map(PreparedNamePattern::new);
+        let prepared = PreparedFilter::new(self, true);
         let mut scratch = NameScratch::default();
         let mut out = Vec::new();
         for (i, e) in entries.iter().enumerate() {
-            if self.matches_prepared(e, offset_minutes, prepared.as_ref(), &mut scratch) {
+            if self.matches_prepared(e, offset_minutes, &prepared, &mut scratch) {
                 out.push(i);
             }
         }
@@ -1908,7 +2109,12 @@ pub struct SelectionSummary {
 pub fn summarize_selection<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> SelectionSummary {
     let mut s = SelectionSummary::default();
     let mut kind_counts: Vec<(&'static str, usize)> = Vec::new();
-    let mut ext_counts: Vec<(String, usize)> = Vec::new();
+    // Borrowed keys: counting a large selection previously cloned
+    // every file's extension and linearly scanned the distinct
+    // list per file, O(files * distinct extensions) plus an
+    // allocation per file. Only distinct extensions are cloned,
+    // below, for the owned result.
+    let mut ext_counts: HashMap<&str, usize> = HashMap::new();
     for e in entries {
         s.count += 1;
         if e.is_dir {
@@ -1919,15 +2125,14 @@ pub fn summarize_selection<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> 
             if s.largest.as_ref().map(|(_, n)| e.size > *n).unwrap_or(true) {
                 s.largest = Some((e.name.clone(), e.size));
             }
+            // An empty extension counts under "(none)", merging
+            // with a literal "(none)" extension, as before.
             let key = if e.extension.is_empty() {
-                "(none)".to_string()
+                "(none)"
             } else {
-                e.extension.clone()
+                e.extension.as_str()
             };
-            match ext_counts.iter_mut().find(|(x, _)| *x == key) {
-                Some((_, n)) => *n += 1,
-                None => ext_counts.push((key, 1)),
-            }
+            *ext_counts.entry(key).or_insert(0) += 1;
         }
         if e.is_hidden {
             s.hidden_count += 1;
@@ -1951,6 +2156,13 @@ pub fn summarize_selection<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> 
         }
     }
     kind_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    // Count desc, extension asc: a total order (extensions are
+    // distinct), so hash iteration order cannot leak into the
+    // result.
+    let mut ext_counts: Vec<(String, usize)> = ext_counts
+        .into_iter()
+        .map(|(ext, n)| (ext.to_string(), n))
+        .collect();
     ext_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     ext_counts.truncate(8);
     s.kinds = kind_counts;
@@ -2416,6 +2628,215 @@ mod tests {
             wildcard.apply(&entries, 0),
             (0..100_000).step_by(10_000).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn filter_sigma_substring_matches_whole_string_reference() {
+        // Final-sigma context decides `ς` vs `σ`; the scratch /
+        // relaxed paths must agree with the allocating whole-string
+        // reference in every position, including case-ignorable
+        // neighbours (apostrophe, combining mark) and patterns
+        // with no sigma variant at all.
+        let names = [
+            "ΟΔΟΣ",       // final sigma
+            "ΟΔΟΣ.txt",   // sigma before '.'
+            "ΟΣΑ",        // medial sigma
+            "ΑΣ",         // final
+            "ΑΣΑ",        // medial
+            "Σ",          // no preceding cased letter: σ
+            "ΣΣ",         // first σ, second ς
+            "ΑΣ'",        // case-ignorable after, then end: ς
+            "ΑΣ'Α",       // case-ignorable, then cased: σ
+            "ΑΣ\u{301}",  // combining mark after: ς
+            "ΑΣ\u{301}Α", // combining mark, then cased: σ
+            "ας",         // original final sigma, no capital
+            "ασ",         // original medial sigma
+            "1Σ",         // preceded by digit: σ
+            "ΑΣ1",        // followed by digit: ς
+        ];
+        let patterns = ["ς", "σ", "Σ", "οδος", "οδοσ", "ας", "ασ", "οδο", "α", ""];
+        let entries: Vec<Entry> = names.iter().map(|n| entry(n, false, 1, 0)).collect();
+        for pattern in patterns {
+            let filter = EntryFilter {
+                name_pattern: Some(pattern.to_string()),
+                ..EntryFilter::default()
+            };
+            let expected: Vec<usize> = names
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.to_lowercase().contains(&pattern.to_lowercase()))
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(filter.apply(&entries, 0), expected, "apply {pattern:?}");
+            for (e, name) in entries.iter().zip(&names) {
+                assert_eq!(
+                    filter.matches(e, 0),
+                    name.to_lowercase().contains(&pattern.to_lowercase()),
+                    "matches {pattern:?} vs {name:?}"
+                );
+            }
+        }
+        // Spot-check the distinction is real, not vacuous: final
+        // sigma matches `ς` and not `σ`, medial the reverse.
+        let has = |pattern: &str, name: &str| {
+            EntryFilter {
+                name_pattern: Some(pattern.to_string()),
+                ..EntryFilter::default()
+            }
+            .matches(&entry(name, false, 1, 0), 0)
+        };
+        assert!(has("ς", "ΟΔΟΣ") && !has("σ", "ΟΔΟΣ"));
+        assert!(has("σ", "ΟΣΑ") && !has("ς", "ΟΣΑ"));
+        assert!(!has("σ", "ας") && has("ς", "ας"));
+    }
+
+    #[test]
+    fn filter_large_extension_and_kind_lists() {
+        // 100k entries against a 5,000-extension filter list (hash
+        // set path) and a kind list with heavy duplication (bitmask
+        // path): exact indices, exact case-sensitive membership.
+        let entries: Vec<Entry> = (0..100_000)
+            .map(|i| entry(&format!("file-{i}.e{}", i % 7_000), false, 1, 0))
+            .collect();
+        let mut extensions: Vec<String> = (0..5_000).map(|i| format!("e{i}")).collect();
+        extensions.push("e0".to_string()); // duplicate: irrelevant
+        extensions.push("E6000".to_string()); // case differs: no match
+        let filter = EntryFilter {
+            extensions,
+            // e<N> classifies as Other; duplicates collapse in the mask.
+            kinds: vec![Kind::Other; 10_000],
+            ..EntryFilter::default()
+        };
+        let expected: Vec<usize> = (0..100_000).filter(|i| i % 7_000 < 5_000).collect();
+        assert_eq!(filter.apply(&entries, 0), expected);
+        // Single-entry path (linear extension scan) agrees.
+        assert!(filter.matches(&entries[4_999], 0));
+        assert!(!filter.matches(&entries[5_000], 0));
+        assert!(!filter.matches(&entries[6_000], 0)); // "E6000" != "e6000"
+
+        // A kind list naming every kind but Other matches nothing,
+        // however often each is repeated.
+        let no_other = EntryFilter {
+            kinds: [
+                Kind::Folder,
+                Kind::Image,
+                Kind::Video,
+                Kind::Audio,
+                Kind::Document,
+                Kind::Spreadsheet,
+                Kind::Presentation,
+                Kind::Archive,
+                Kind::Code,
+                Kind::Text,
+                Kind::Executable,
+                Kind::Link,
+            ]
+            .repeat(1_000),
+            ..EntryFilter::default()
+        };
+        assert!(no_other.apply(&entries, 0).is_empty());
+        // Small extension lists keep the scan path and stay exact,
+        // including an empty-string extension member.
+        let small = EntryFilter {
+            extensions: vec!["e1".to_string(), String::new()],
+            ..EntryFilter::default()
+        };
+        let mixed = vec![
+            entry("a.e1", false, 1, 0),
+            entry("README", false, 1, 0),
+            entry("b.e2", false, 1, 0),
+        ];
+        assert_eq!(small.apply(&mixed, 0), [0, 1]);
+    }
+
+    #[test]
+    fn group_by_extension_many_groups_large_listing() {
+        // 60k files interleaved across 6,000 extensions plus
+        // folders and extensionless files: group order, indices,
+        // and totals must match the linear-scan semantics exactly.
+        let mut entries: Vec<Entry> = (0..60_000)
+            .map(|i| entry(&format!("f{i}.e{}", i % 6_000), false, 2, 0))
+            .collect();
+        entries.push(entry("Docs", true, 0, 0));
+        entries.push(entry("README", false, 3, 0));
+        let groups = group_entries(&entries, GroupKey::Extension, true, 0, 0);
+        assert_eq!(groups.len(), 6_002);
+        assert_eq!(groups[0].id, "folders");
+        assert_eq!(groups[0].indices, [60_000]);
+        // Natural order e0, e1, ..., e5999, then no-extension last.
+        assert_eq!(groups[1].id, "ext:e0");
+        assert_eq!(groups[2].id, "ext:e1");
+        assert_eq!(groups[6_000].id, "ext:e5999");
+        assert_eq!(groups[6_001].id, "ext:none");
+        assert_eq!(groups[6_001].indices, [60_001]);
+        // Input order preserved inside a group; totals exact.
+        assert_eq!(
+            groups[1].indices,
+            (0..60_000).step_by(6_000).collect::<Vec<_>>()
+        );
+        assert_eq!(groups[1].total_size, 20);
+        assert_eq!(groups.iter().map(|g| g.count()).sum::<usize>(), 60_002);
+        // Descending reverses the extension order but keeps
+        // Folders pinned first and no-extension now first after it.
+        let groups = group_entries(&entries, GroupKey::Extension, false, 0, 0);
+        assert_eq!(groups[0].id, "folders");
+        assert_eq!(groups[1].id, "ext:none");
+        assert_eq!(groups[2].id, "ext:e5999");
+        assert_eq!(groups[6_001].id, "ext:e0");
+        // Type grouping ids/labels for every kind, incl. Other->File.
+        let kinds = [
+            (Kind::Folder, "type:folder", "Folder"),
+            (Kind::Image, "type:image", "Image"),
+            (Kind::Video, "type:video", "Video"),
+            (Kind::Audio, "type:audio", "Audio"),
+            (Kind::Document, "type:document", "Document"),
+            (Kind::Spreadsheet, "type:spreadsheet", "Spreadsheet"),
+            (Kind::Presentation, "type:presentation", "Presentation"),
+            (Kind::Archive, "type:archive", "Archive"),
+            (Kind::Code, "type:code", "Code"),
+            (Kind::Text, "type:text", "Text"),
+            (Kind::Executable, "type:executable", "Executable"),
+            (Kind::Link, "type:link", "Link"),
+            (Kind::Other, "type:file", "File"),
+        ];
+        let typed: Vec<Entry> = kinds
+            .iter()
+            .map(|(kind, _, _)| {
+                let mut e = entry("x", *kind == Kind::Folder, 1, 0);
+                e.kind = *kind;
+                e
+            })
+            .collect();
+        let groups = group_entries(&typed, GroupKey::Type, true, 0, 0);
+        assert_eq!(groups.len(), kinds.len());
+        for (kind, id, label) in kinds {
+            let g = groups.iter().find(|g| g.id == id).unwrap();
+            assert_eq!(g.label, label, "{kind:?}");
+            assert_eq!(g.count(), 1, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn selection_summary_many_extensions() {
+        // 60k files across 6,000 extensions (10 each), plus the
+        // "(none)" merge of empty and literal extensions.
+        let mut entries: Vec<Entry> = (0..60_000)
+            .map(|i| entry(&format!("f{i}.e{}", i % 6_000), false, 1, 0))
+            .collect();
+        for _ in 0..11 {
+            entries.push(entry("README", false, 1, 0));
+        }
+        entries.push(entry("x.(none)", false, 1, 0));
+        let s = summarize_selection(entries.iter());
+        assert_eq!(s.count, 60_012);
+        assert_eq!(s.extensions.len(), 8);
+        // "(none)" has 12, ahead of every e<N> at 10; ties break by
+        // plain string order, so e0, e1, e10, ... follow.
+        assert_eq!(s.extensions[0], ("(none)".to_string(), 12));
+        assert_eq!(s.extensions[1], ("e0".to_string(), 10));
+        assert_eq!(s.extensions[2], ("e1".to_string(), 10));
+        assert_eq!(s.extensions[3], ("e10".to_string(), 10));
+        assert!(s.extensions[1..].iter().all(|(_, n)| *n == 10));
     }
 
     #[test]
