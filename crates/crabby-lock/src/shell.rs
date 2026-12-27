@@ -307,42 +307,64 @@ fn label_skeleton(label: &str) -> String {
 /// bidi or invisible characters). Forged/restored node
 /// lists may carry ids that must never be handed back as
 /// a focus target.
-/// Internal node-id grammar (residuals): allowlisted
-/// lowercase colon-segmented ids (`status:lock`, `user:3`,
-/// `a11y:large-text`, `pin:back`) are well-formed by
-/// construction and exempt from the secret-shape check,
-/// which would otherwise reject `pin:back` as an explicit
-/// code value. The allowlist matters: a forged
-/// `password:hunter2` id is *not* grammar and must pass
-/// redaction unchanged (it does not). Shared with the
-/// agent tree validation so both layers agree.
+/// Internal node-id grammar: an exact allowlist of the ids
+/// this crate actually generates, exempt from the
+/// secret-shape check, which would otherwise reject e.g.
+/// `pin:back` as an explicit code value. Exactness is the
+/// point: a prefix-plus-charset rule let a forged
+/// `unlock:<segment>` or `credential:<segment>` id pass
+/// agent-tree/focus validation verbatim, smuggling an
+/// arbitrary lowercase/digit segment past redaction. Only
+/// these forms are grammar, with exactly one segment after
+/// the prefix: the eight generated `status:` ids, the five
+/// generated `a11y:` ids, `pin:back`/`pin:clear` (never
+/// `pin:<digits>` — a code, not a navigation id),
+/// `user:<digits>`, and the agent tree's replacement
+/// `node:<digits>` / `node:<digits>-<digits>`. The bare
+/// `credential`/`unlock` ids are generated but are not
+/// grammar; they stay valid via the clean-label path, and
+/// their colon forms are never generated. Anything else
+/// (a forged `password:hunter2`, `status:lock:extra`, ...)
+/// is not grammar and must pass redaction unchanged.
+/// Shared with the agent tree validation so both layers
+/// agree.
 pub(crate) fn is_grammar_node_id(id: &str) -> bool {
-    let mut segments = id.split(':');
-    let Some(first) = segments.next() else {
+    let Some((first, seg)) = id.split_once(':') else {
         return false;
     };
-    if !matches!(
-        first,
-        "status" | "user" | "a11y" | "pin" | "credential" | "unlock" | "node"
-    ) {
+    // Exactly one segment after the prefix.
+    if seg.is_empty() || seg.contains(':') {
         return false;
     }
-    let mut rest = 0usize;
-    for seg in segments {
-        rest += 1;
-        if seg.is_empty()
-            || !seg
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-        {
-            return false;
-        }
-        // `pin:1234` is a code, not a navigation id.
-        if first == "pin" && seg.chars().all(|c| c.is_ascii_digit()) {
-            return false;
-        }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match first {
+        "status" => matches!(
+            seg,
+            "lock"
+                | "network"
+                | "battery"
+                | "notifications"
+                | "media"
+                | "auto-lock"
+                | "users-truncated"
+                | "agent-truncated"
+        ),
+        "a11y" => matches!(
+            seg,
+            "announcements"
+                | "focus-credential-first"
+                | "high-contrast"
+                | "large-text"
+                | "reduce-motion"
+        ),
+        "pin" => matches!(seg, "back" | "clear"),
+        "user" => digits(seg),
+        "node" => match seg.split_once('-') {
+            Some((pos, n)) => digits(pos) && digits(n),
+            None => digits(seg),
+        },
+        _ => false,
     }
-    rest >= 1
 }
 
 fn is_valid_node_id(id: &str) -> bool {
@@ -1919,6 +1941,85 @@ mod depth2_tests {
             160
         )
         .contains("hunter2secret"));
+    }
+
+    #[test]
+    fn grammar_node_id_exact_allowlist_rejects_forged_segments() {
+        // Every id form the code actually generates is
+        // grammar (and therefore a valid node id).
+        for id in [
+            "status:lock",
+            "status:network",
+            "status:battery",
+            "status:notifications",
+            "status:media",
+            "status:auto-lock",
+            "status:users-truncated",
+            "status:agent-truncated",
+            "a11y:announcements",
+            "a11y:focus-credential-first",
+            "a11y:high-contrast",
+            "a11y:large-text",
+            "a11y:reduce-motion",
+            "pin:back",
+            "pin:clear",
+            "user:0",
+            "user:3",
+            "user:599",
+            "node:0",
+            "node:5",
+            "node:5-2",
+        ] {
+            assert!(is_grammar_node_id(id), "{id}");
+            assert!(is_valid_node_id(id), "{id}");
+        }
+        // Bare credential/unlock are generated ids, valid via
+        // the clean-label path, but their colon forms are
+        // never generated and are not grammar.
+        for id in ["credential", "unlock"] {
+            assert!(!is_grammar_node_id(id), "{id}");
+            assert!(is_valid_node_id(id), "{id}");
+        }
+        // Forged arbitrary segments are not grammar, whatever
+        // the prefix: the old prefix-plus-charset rule let any
+        // lowercase/digit/-/_ segment through verbatim.
+        for id in [
+            "unlock:hunter2",
+            "credential:hunter2",
+            "status:whatever",
+            "status:lock:extra",
+            "a11y:whatever",
+            "pin:whatever",
+            "pin:1",
+            "pin:1234",
+            "user:alice",
+            "user:3:extra",
+            "user:",
+            "node:abc",
+            "node:5-abc",
+            "node:abc-2",
+            "node:-5",
+            "node:5-",
+            "node:5-2-3",
+            "node:5:2",
+        ] {
+            assert!(!is_grammar_node_id(id), "{id}");
+        }
+        // Secret-shaped forged segments must not survive as
+        // valid node ids through either layer.
+        for id in [
+            "unlock:abcdef1234567890abcdef1234567890",
+            "credential:abcdef1234567890abcdef1234567890",
+            "status:abcdef1234567890abcdef1234567890",
+            "a11y:abcdef1234567890abcdef1234567890",
+            "pin:abcdef1234567890abcdef1234567890",
+            "user:abcdef1234567890abcdef1234567890",
+            "node:abcdef1234567890abcdef1234567890",
+            "status:lock:abcdef1234567890abcdef1234567890",
+        ] {
+            assert!(!is_grammar_node_id(id), "{id}");
+            assert!(!is_valid_node_id(id), "{id}");
+        }
     }
 
     #[test]
