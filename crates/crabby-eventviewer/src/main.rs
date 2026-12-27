@@ -35,7 +35,7 @@ use crabby_suite_ui::{
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
-use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::framebuffer::{DamageRect, DamageSet};
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
@@ -166,6 +166,9 @@ impl Text {
         }
     }
     fn width(&self, s: &str, size: f32) -> f32 {
+        if !size.is_finite() || size <= 0.0 {
+            return 0.0;
+        }
         // Display sink: source labels/details, status, queries
         // and log text are untrusted; control/bidi/format chars
         // never reach measurement or glyphs.
@@ -177,12 +180,17 @@ impl Text {
             .unwrap_or(s.len() as f32 * size * 0.55)
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        if !x.is_finite() || !baseline.is_finite() || !size.is_finite() || size <= 0.0 {
+            return;
+        }
         let cleaned = sanitize_terminal_text(s, 8192);
         let s = cleaned.as_str();
         let size = size * crabby_suite_ui::current_density().text();
         let Some(font) = &self.font else { return };
         let k = p.scale();
-        let ds = size * k;
+        // Cap raster size: a hostile density/scale must not
+        // mint a giant glyph bitmap per distinct codepoint.
+        let ds = (size * k).min(256.0);
         let mut pen = x;
         for ch in s.chars() {
             if ch == '\n' {
@@ -219,16 +227,28 @@ impl Text {
         self.draw(p, s, cx - self.width(s, size) / 2.0, baseline, size, c);
     }
     fn fit(&self, s: &str, size: f32, max: f32) -> String {
-        let s = s.replace('\n', " ");
-        if self.width(&s, size) <= max {
-            return s;
+        if !max.is_finite() || max <= 0.0 || !size.is_finite() || size <= 0.0 {
+            return String::new();
         }
-        // Incremental measure: re-measuring the growing prefix
-        // per char was quadratic on long tokens.
+        // Sanitize before measuring/returning (the old code
+        // returned control/bidi chars verbatim on the fits
+        // path and relied on draw to clean them) and bound the
+        // scan: zero-width chars never trip the width break,
+        // so an unbounded hostile string was walked in full.
+        let replaced = s.replace(['\n', '\t'], " ");
+        let cleaned = sanitize_terminal_text(&replaced, 8193);
+        let capped = cleaned.chars().count() > 8192;
+        let cleaned: String = cleaned.chars().take(8192).collect();
+        if !capped && self.width(&cleaned, size) <= max {
+            return cleaned;
+        }
         let ellipsis = self.width("\u{2026}", size);
+        if ellipsis > max {
+            return String::new();
+        }
         let mut out = String::new();
         let mut w = 0.0f32;
-        for ch in s.chars() {
+        for ch in cleaned.chars() {
             let cw = self.width(&ch.to_string(), size);
             if w + cw + ellipsis > max {
                 break;
@@ -236,40 +256,80 @@ impl Text {
             w += cw;
             out.push(ch);
         }
+        // Trailing spaces before the ellipsis read as a gap
+        // where text was cut; trim them.
+        while out.ends_with(' ') {
+            out.pop();
+        }
         out.push('\u{2026}');
         out
     }
     fn wrap(&self, s: &str, size: f32, max: f32, max_lines: usize) -> Vec<String> {
+        if max_lines == 0 || !max.is_finite() || max <= 0.0 || !size.is_finite() || size <= 0.0 {
+            return Vec::new();
+        }
+        // Bounded, sanitized scan (see fit): split_whitespace
+        // over an unbounded hostile message, and a single
+        // over-wide word returned as an overflowing line with
+        // no truncation marker, were both reachable here.
+        let replaced = s.replace(['\n', '\t'], " ");
+        let cleaned = sanitize_terminal_text(&replaced, 8193);
+        let mut truncated = cleaned.chars().count() > 8192;
+        let cleaned: String = cleaned.chars().take(8192).collect();
         let mut lines = Vec::new();
         let mut cur = String::new();
         let mut cur_w = 0.0f32;
         let space_w = self.width(" ", size);
-        for word in s.split_whitespace() {
-            // Bound work on hostile long tokens.
-            let word: String = word.chars().take(4096).collect();
-            let word_w = self.width(&word, size);
+        for word in cleaned.split_whitespace() {
+            let word_w = self.width(word, size);
+            if word_w > max {
+                // Over-wide token: flush, then show it fitted
+                // with an ellipsis; the rest is dropped and
+                // the ellipsis says so.
+                if !cur.is_empty() {
+                    lines.push(std::mem::take(&mut cur));
+                    cur_w = 0.0;
+                    if lines.len() == max_lines {
+                        truncated = true;
+                        break;
+                    }
+                }
+                lines.push(self.fit(word, size, max));
+                truncated = true;
+                break;
+            }
             if !cur.is_empty() && cur_w + space_w + word_w > max {
                 lines.push(std::mem::take(&mut cur));
+                cur_w = 0.0;
                 if lines.len() == max_lines {
+                    truncated = true;
                     break;
                 }
-                cur_w = 0.0;
             }
             if cur.is_empty() {
-                cur = word;
+                cur = word.to_string();
                 cur_w = word_w;
             } else {
                 cur.push(' ');
-                cur.push_str(&word);
+                cur.push_str(word);
                 cur_w += space_w + word_w;
             }
         }
         if lines.len() < max_lines && !cur.is_empty() {
             lines.push(cur);
+        } else if !cur.is_empty() {
+            truncated = true;
         }
-        if lines.len() == max_lines {
+        if truncated {
             if let Some(last) = lines.last_mut() {
-                *last = self.fit(last, size, max);
+                if !last.ends_with('\u{2026}') {
+                    // Dropped text must be marked even when the
+                    // last kept line itself fits the width.
+                    *last = self.fit(&format!("{last}\u{2026}"), size, max);
+                    if !last.ends_with('\u{2026}') {
+                        last.push('\u{2026}');
+                    }
+                }
             }
         }
         lines
@@ -284,11 +344,25 @@ impl Text {
 /// cancels it; confirming a stale binding is refused.
 struct ConfirmClear {
     source: String,
+    /// Display label bound at request time. The source id is
+    /// often `file:/home/<user>/...`; the dialog (and any
+    /// screenshot of it) must not broadcast that path.
+    label: String,
     count: usize,
+    /// Events generation bound at request time: a same-count
+    /// replacement (reload/follow rotation draining to the
+    /// same length) is a different clear target even when a
+    /// mutation path forgot to cancel explicitly.
+    gen: u64,
+    requested: Instant,
     expires: Instant,
 }
 
 const CONFIRM_CLEAR_TTL: Duration = Duration::from_secs(30);
+/// Minimum dwell before a confirmation can be accepted: a
+/// held/repeating Enter (or a double-click landing on the
+/// dialog) must not confirm a dialog the user has not seen.
+const CONFIRM_MIN_DWELL: Duration = Duration::from_millis(300);
 /// GUI search cap (bytes), matching the query grammar cap.
 const MAX_GUI_QUERY_BYTES: usize = MAX_QUERY_LEN;
 /// Follow buffer caps: count and retained bytes.
@@ -542,6 +616,10 @@ impl App {
     /// Cancel a pending clear confirmation (mutation/expiry).
     fn cancel_confirm(&mut self, status: Option<&str>) {
         if self.confirm_clear.take().is_some() {
+            // MouseMove is ignored behind the modal, so the
+            // hover point is stale on close; clear it rather
+            // than painting a phantom hover under the dialog.
+            self.hover = Point::new(-100.0, -100.0);
             if let Some(status) = status {
                 self.status = status.into();
             }
@@ -549,14 +627,35 @@ impl App {
     }
 
     fn request_clear(&mut self) {
+        // Re-requesting must not extend a live confirmation.
+        if self.confirm_clear.is_some() && self.confirm_live() {
+            return;
+        }
         if self.events.is_empty() {
             self.status = "Nothing to clear".into();
             return;
         }
+        if self.load_error.is_some() {
+            // Retained events under a failed load cannot be
+            // honestly attributed to the current source.
+            self.status =
+                "Nothing to clear: the current source failed to load (Refresh or pick a source)"
+                    .into();
+            return;
+        }
+        let label = self
+            .current_source()
+            .map(|src| sanitize_terminal_text(&src.label, 128))
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| "the selected source".into());
+        let now = Instant::now();
         self.confirm_clear = Some(ConfirmClear {
             source: self.current.clone(),
+            label,
             count: self.events.len(),
-            expires: Instant::now() + CONFIRM_CLEAR_TTL,
+            gen: self.events_gen,
+            requested: now,
+            expires: now + CONFIRM_CLEAR_TTL,
         });
     }
 
@@ -569,6 +668,8 @@ impl App {
                 Instant::now() >= c.expires
                     || c.source != self.current
                     || c.count != self.events.len()
+                    || c.gen != self.events_gen
+                    || self.load_error.is_some()
             }
         };
         if stale {
@@ -595,7 +696,13 @@ impl App {
             self.status = "Follow stopped by refresh (Ctrl+F to resume)".into();
         }
         let Some(source) = self.current_source().cloned() else {
+            // Never retain the previous source's events under
+            // a new/missing source: title, counts, detail and
+            // export would all misattribute them.
+            self.events = Vec::new();
+            self.selected = None;
             self.load_error = Some("No log sources found on this system.".into());
+            self.status = "No log sources found on this system.".into();
             return;
         };
         match load_source(&source, self.limit) {
@@ -674,13 +781,13 @@ impl App {
         let cur = self
             .selected
             .and_then(|id| vis.iter().position(|e| e.id == id))
-            .unwrap_or(0) as i32;
-        let next = (cur + delta).clamp(0, vis.len() as i32 - 1) as usize;
+            .unwrap_or(0) as i64;
+        let next = (cur + delta as i64).clamp(0, vis.len() as i64 - 1) as usize;
         self.selected = Some(vis[next].id);
         if next < self.scroll {
             self.scroll = next;
-        } else if next >= self.scroll + page {
-            self.scroll = next + 1 - page;
+        } else if next >= self.scroll + page.max(1) {
+            self.scroll = next + 1 - page.max(1);
         }
     }
 
@@ -764,19 +871,14 @@ impl App {
             self.status = e.clone();
             return;
         }
-        let mut base = if self.filter.query.trim().is_empty() {
-            format!("View {}", self.views.len() + 1)
-        } else {
-            self.filter
-                .query
-                .trim()
-                .chars()
-                .take(40)
-                .collect::<String>()
-        };
-        // Auto-name must never silently replace an existing view
-        // (existing "View 2", or queries colliding at 40 chars):
-        // uniquify with a numeric suffix instead.
+        // Auto-name never embeds the search query: a query can
+        // be a token/password the user searched for, and the
+        // name is broadcast in status, --list-views and
+        // screenshots long after the search box is cleared.
+        // (The filter itself is the saved view's purpose.)
+        let mut base = format!("View {}", self.views.len() + 1);
+        // Auto-name must never silently replace an existing
+        // view: uniquify with a numeric suffix instead.
         if self.views.iter().any(|v| same_view_name(&v.name, &base)) {
             for n in 2..=MAX_VIEWS + 1 {
                 let candidate = format!("{} ({n})", base.chars().take(56).collect::<String>());
@@ -998,6 +1100,15 @@ impl App {
     }
 
     fn do_clear(&mut self) {
+        if self
+            .confirm_clear
+            .as_ref()
+            .is_some_and(|c| c.requested.elapsed() < CONFIRM_MIN_DWELL)
+            && self.confirm_live()
+        {
+            self.status = "Review the confirmation, then confirm".into();
+            return;
+        }
         if !self.confirm_live() {
             if self.status.is_empty() {
                 self.status = "Clear cancelled".into();
@@ -1005,6 +1116,7 @@ impl App {
             return;
         }
         self.confirm_clear = None;
+        self.hover = Point::new(-100.0, -100.0);
         self.events_gen = self.events_gen.wrapping_add(1);
         // Stop follow first: cleared events must not silently
         // repopulate from the tail watcher.
@@ -1064,6 +1176,7 @@ struct Layout {
     dialog: Rect,
     dialog_cancel: Rect,
     dialog_clear: Rect,
+    note: Rect,
 }
 
 /// Navy sidebar at sidebar_token(264) (264 at 100% density);
@@ -1160,6 +1273,12 @@ fn layout_content(w: f32, h: f32, source_count: usize) -> Layout {
         104.0,
         control_token(38.0),
     );
+    let note = Rect::new(
+        space_token(16.0),
+        h - space_token(16.0) - 70.0,
+        sidebar_w - space_token(32.0),
+        panel_size::NOTE_H,
+    );
     Layout {
         accent_btn,
         theme_btns,
@@ -1182,6 +1301,7 @@ fn layout_content(w: f32, h: f32, source_count: usize) -> Layout {
         dialog,
         dialog_cancel,
         dialog_clear,
+        note,
     }
 }
 
@@ -1209,8 +1329,22 @@ fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
 }
 
 fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, danger: bool) {
+    button_modal(app, text, p, r, label, danger, false)
+}
+
+/// `modal` buttons live inside the confirm dialog, where
+/// hover must still paint even though a confirmation is open.
+fn button_modal(
+    app: &App,
+    text: &Text,
+    p: &mut Painter,
+    r: Rect,
+    label: &str,
+    danger: bool,
+    modal: bool,
+) {
     let pal = app_palette(app.theme.kind);
-    let hover = r.contains(app.hover) && app.confirm_clear.is_none();
+    let hover = r.contains(app.hover) && (modal || app.confirm_clear.is_none());
     // Suite danger is an ink token (pale in Dark/Glass), so
     // danger buttons are tinted fills with danger ink.
     let (fill, ink) = if danger {
@@ -1450,7 +1584,7 @@ fn draw_clipped(
     suite::crab_mark(&mut p, Point::new(34.0, 36.0), icon_token(9.0), accent_fill);
     text.draw(
         &mut p,
-        "Event Viewer",
+        tr(app.locale, Msg::Title),
         space_token(54.0),
         42.0,
         type_token(17.0),
@@ -1476,9 +1610,9 @@ fn draw_clipped(
                 vis.len(),
                 app.events.len(),
                 if app.follow.is_some() {
-                    "  ·  following"
+                    format!("  ·  {}", tr(app.locale, Msg::Following).to_lowercase())
                 } else {
-                    ""
+                    String::new()
                 }
             ),
         ),
@@ -1592,7 +1726,7 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
     text.draw_center(
         p,
-        "Refresh",
+        tr(app.locale, Msg::Refresh),
         r.center().x,
         r.center().y + 5.0,
         type_token(13.0),
@@ -1829,12 +1963,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
 
     // Honest-clear note pinned to sidebar foot.
-    let note = Rect::new(
-        space_token(16.0),
-        l.sidebar.bottom() - space_token(16.0) - 70.0,
-        l.sidebar.width() - space_token(32.0),
-        panel_size::NOTE_H,
-    );
+    let note = l.note;
     p.rounded_rect(note, radius_token(12.0), pal.teal_soft);
     for (i, line) in text
         .wrap(
@@ -1937,8 +2066,22 @@ fn draw_main(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEve
             col,
         );
     }
-    button(app, text, p, l.export_btn, "Export", false);
-    button(app, text, p, l.clear_btn, "Clear view", true);
+    button(
+        app,
+        text,
+        p,
+        l.export_btn,
+        tr(app.locale, Msg::Export),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        l.clear_btn,
+        tr(app.locale, Msg::ClearView),
+        true,
+    );
 
     draw_analytics(app, text, p, l, vis);
     draw_table(app, text, p, l, vis);
@@ -2022,22 +2165,36 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEv
     let hy = l.header.center().y + 5.0;
     text.draw(
         p,
-        "Level",
+        tr(app.locale, Msg::Level),
         level_x + space_token(18.0),
         hy,
         type_token(13.0),
         t.text_muted,
     );
-    text.draw(p, "Time", time_x, hy, type_token(13.0), t.text_muted);
     text.draw(
         p,
-        "Provider",
+        tr(app.locale, Msg::Time),
+        time_x,
+        hy,
+        type_token(13.0),
+        t.text_muted,
+    );
+    text.draw(
+        p,
+        tr(app.locale, Msg::Provider),
         provider_x,
         hy,
         type_token(13.0),
         t.text_muted,
     );
-    text.draw(p, "Message", message_x, hy, type_token(13.0), t.text_muted);
+    text.draw(
+        p,
+        tr(app.locale, Msg::Message),
+        message_x,
+        hy,
+        type_token(13.0),
+        t.text_muted,
+    );
     text.draw_right(
         p,
         &format!(
@@ -2282,7 +2439,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let meta_y = d.bottom() - 56.0;
     let cols: [(&str, String); 4] = [
         (
-            "Time",
+            tr(app.locale, Msg::Time),
             if e.time.is_empty() {
                 "—".into()
             } else {
@@ -2291,7 +2448,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ),
         ("Source", e.source.clone()),
         (
-            "Provider",
+            tr(app.locale, Msg::Provider),
             if e.provider.is_empty() {
                 "—".into()
             } else {
@@ -2364,16 +2521,23 @@ fn draw_confirm_dialog(app: &App, text: &Text, p: &mut Painter, l: &Layout, w: f
         type_token(20.0),
         t.text,
     );
-    let (bound_source, bound_count) = match &app.confirm_clear {
-        Some(c) => (c.source.as_str(), c.count),
-        None => (app.current.as_str(), app.events.len()),
+    let (bound_label, bound_count, remaining) = match &app.confirm_clear {
+        Some(c) => (
+            c.label.as_str(),
+            c.count,
+            c.expires
+                .saturating_duration_since(Instant::now())
+                .as_secs()
+                + 1,
+        ),
+        None => ("the selected source", app.events.len(), 30),
     };
     let body = format!(
         "This removes the {bound_count} loaded events from {} in Crabby \
          Event Viewer only, and stops following. The system logs \
          themselves are not truncated or deleted, and Refresh loads \
-         them again. This confirmation expires in 30 seconds.",
-        sanitize_terminal_text(bound_source, 128)
+         them again. This confirmation expires in {remaining} seconds.",
+        sanitize_terminal_text(bound_label, 128)
     );
     for (i, line) in text
         .wrap(&body, type_token(14.0), d.width() - space_token(48.0), 4)
@@ -2389,7 +2553,7 @@ fn draw_confirm_dialog(app: &App, text: &Text, p: &mut Painter, l: &Layout, w: f
             t.text_muted,
         );
     }
-    button(app, text, p, l.dialog_cancel, "Cancel", false);
+    button_modal(app, text, p, l.dialog_cancel, "Cancel", false, true);
     // Filled danger confirm.
     let r = l.dialog_clear;
     let danger = suite::palette(t.kind).danger;
@@ -2406,7 +2570,7 @@ fn draw_confirm_dialog(app: &App, text: &Text, p: &mut Painter, l: &Layout, w: f
     );
     text.draw_center(
         p,
-        "Clear view",
+        tr(app.locale, Msg::ClearView),
         r.center().x,
         r.center().y + 5.0,
         type_token(14.0),
@@ -2415,7 +2579,26 @@ fn draw_confirm_dialog(app: &App, text: &Text, p: &mut Painter, l: &Layout, w: f
 }
 
 // ---------- input ----------
+
+/// Plain key (arrows, Escape, F5/F6, modal Enter): no
+/// Ctrl/Alt/Meta chord may masquerade as it. Alt+F5 or
+/// Ctrl+Enter previously acted as F5 / dialog-confirm.
+fn plain_key(m: Modifiers) -> bool {
+    !m.ctrl && !m.alt && !m.meta
+}
+
+/// Primary shortcut (Ctrl/Cmd+letter): exactly one primary
+/// modifier and never Alt — Ctrl+Alt is AltGr on many
+/// layouts and must not trigger export/save/follow/reload.
+fn primary_chord(m: Modifiers) -> bool {
+    (m.ctrl ^ m.meta) && !m.alt
+}
+
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0
+    {
+        return;
+    }
     let pt = Point::new(x, y);
     let l = layout_content(w, h, app.sources.len());
     if app.confirm_clear.is_some() {
@@ -2429,6 +2612,12 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         } else if l.dialog_cancel.contains(pt) || !l.dialog.contains(pt) {
             app.cancel_confirm(Some("Clear cancelled"));
         }
+        return;
+    }
+    // Forced-state overlay card is drawn over the table and
+    // command bar; clicks must not fall through it to rows
+    // or buttons it covers.
+    if app.ui_state != UiState::Normal {
         return;
     }
     if l.accent_btn.contains(pt) {
@@ -2468,10 +2657,20 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             return;
         }
     }
-    // Sources.
+    // Sidebar note / status bar are drawn on top of whatever
+    // they overlap at short heights; swallow their clicks.
+    if l.note.contains(pt) || l.status_bar.contains(pt) {
+        return;
+    }
+    // Sources. Only fully-drawn rows are hit targets: the
+    // clipped partial row at the area's bottom edge was
+    // clickable even though it was not readable.
     if l.sources_area.contains(pt) {
-        let idx = app.source_scroll
-            + ((y - l.sources_area.y()) / source_row_h()).floor().max(0.0) as usize;
+        let rel = ((y - l.sources_area.y()) / source_row_h()).floor();
+        if rel < 0.0 || rel as usize >= visible_sources(&l) {
+            return;
+        }
+        let idx = app.source_scroll + rel as usize;
         if let Some(src_id) = app.sources.get(idx).map(|src| src.id.clone()) {
             app.cancel_confirm(None);
             // Source change ends follow: otherwise the old file's
@@ -2501,9 +2700,13 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         app.status = format!("Sorted: {}", app.sort.label());
         return;
     }
-    // Table rows.
+    // Table rows: same fully-drawn-row rule as sources.
     if l.rows_area.contains(pt) {
-        let idx = app.scroll + ((y - l.rows_area.y() - 4.0) / row_h()).floor().max(0.0) as usize;
+        let rel = ((y - l.rows_area.y() - 4.0) / row_h()).floor();
+        if rel < 0.0 || rel as usize >= visible_rows(&l) {
+            return;
+        }
+        let idx = app.scroll + rel as usize;
         if let Some(e) = app.visible().get(idx) {
             app.selected = Some(e.id);
         }
@@ -2822,7 +3025,15 @@ fn print_once(args: &Args) -> Result<Option<String>, String> {
 }
 
 fn parse_render_size(v: &str) -> Option<(u32, u32)> {
+    // Strict digits only: u32::parse accepts a leading '+',
+    // and an unbounded token must not reach the parser.
+    if v.len() > 16 || !v.bytes().all(|b| b.is_ascii_digit() || b == b'x') {
+        return None;
+    }
     let (a, b) = v.split_once('x')?;
+    if a.is_empty() || b.is_empty() || b.contains('x') {
+        return None;
+    }
     let w: u32 = a.parse().ok()?;
     let h: u32 = b.parse().ok()?;
     if (1000..=3840).contains(&w) && (720..=2160).contains(&h) {
@@ -2848,12 +3059,6 @@ fn render_png(app: &mut App, text: &Text, path: &str) -> Result<String, String> 
             app.selected = Some(e);
         }
     }
-    match std::env::var_os("CRABBY_EV_DIALOG") {
-        Some(v) if v == "1" => app.request_clear(),
-        Some(v) if v == "0" => {}
-        Some(_) => return Err("CRABBY_EV_DIALOG must be 0 or 1".into()),
-        None => {}
-    }
     // Sample render must not print real view names.
     if app.current == "sample" && std::env::var_os("CRABBY_EV_STATE").is_some_and(|v| v == "views")
     {
@@ -2865,7 +3070,8 @@ fn render_png(app: &mut App, text: &Text, path: &str) -> Result<String, String> 
             app.filter.levels = LevelSet::at_least(Level::Warn);
             app.filter_gen = app.filter_gen.wrapping_add(1);
             app.selected = app.visible().first().map(|e| e.id);
-            app.status = "Saved view applied: errors and warnings".into();
+            // No saved view was applied; do not claim one was.
+            app.status = "Filtered (render state): errors and warnings".into();
         }
         Ok("empty") => {
             app.filter.query = "no-such-event-zzz".into();
@@ -2875,12 +3081,21 @@ fn render_png(app: &mut App, text: &Text, path: &str) -> Result<String, String> 
             app.status = tr(app.locale, Msg::NoEvents).into();
         }
         Ok("error") => {
+            // Honest frame: no loaded events behind an error
+            // overlay claiming the log could not be read.
+            app.events = Vec::new();
+            app.events_gen = app.events_gen.wrapping_add(1);
+            app.selected = None;
+            app.load_error = Some("Log could not be read (render state)".into());
             app.ui_state = UiState::Error;
             app.status = "Log could not be read".into();
         }
         Ok("loading") => {
+            app.events = Vec::new();
+            app.events_gen = app.events_gen.wrapping_add(1);
+            app.selected = None;
             app.ui_state = UiState::Loading;
-            app.status = "Loading events…".into();
+            app.status = "Loading events\u{2026}".into();
         }
         Ok("views") => {
             app.status = format!(
@@ -2898,8 +3113,15 @@ fn render_png(app: &mut App, text: &Text, path: &str) -> Result<String, String> 
             );
         }
         Ok("following") => {
+            // Render state only: no tail watcher is started,
+            // and the source is whatever is actually selected
+            // (the old text always claimed the sample source).
+            let label = app
+                .current_source()
+                .map(|src| sanitize_terminal_text(&src.label, 128))
+                .unwrap_or_else(|| "selected source".into());
             app.status = format!(
-                "{}: sample source (live tail appends new lines)",
+                "{} (render state; live tail not started): {label}",
                 tr(app.locale, Msg::Following)
             );
         }
@@ -2912,6 +3134,24 @@ fn render_png(app: &mut App, text: &Text, path: &str) -> Result<String, String> 
             return Err("CRABBY_EV_STATE is not valid UTF-8".into())
         }
         Err(_) => {}
+    }
+    // Dialog after state, so its binding is to the frame
+    // actually rendered; DIALOG=1 with nothing to clear is
+    // an error, not a silently dialog-less screenshot.
+    match std::env::var_os("CRABBY_EV_DIALOG") {
+        Some(v) if v == "1" => {
+            app.request_clear();
+            if app.confirm_clear.is_none() {
+                return Err(
+                    "CRABBY_EV_DIALOG=1 but no clear confirmation could be opened \
+                     (no loaded events or source failed to load)"
+                        .into(),
+                );
+            }
+        }
+        Some(v) if v == "0" => {}
+        Some(_) => return Err("CRABBY_EV_DIALOG must be 0 or 1".into()),
+        None => {}
     }
     let (w, h) = match std::env::var_os("CRABBY_EV_RENDER_SIZE") {
         None => (1280u32, 800u32),
@@ -2969,6 +3209,7 @@ fn main() {
     // with --render/--once/list/help refuses (never ignored).
     let render_env = match std::env::var_os("CRABBY_EV_RENDER") {
         Some(v) => match v.into_string() {
+            Ok(v) if v.len() > 8192 => fail("CRABBY_EV_RENDER path is oversized", 2),
             Ok(v) if !v.is_empty() => Some(v),
             Ok(_) => fail("CRABBY_EV_RENDER is empty; refusing to guess a path", 2),
             Err(_) => fail("CRABBY_EV_RENDER is not valid UTF-8", 2),
@@ -3004,6 +3245,11 @@ fn main() {
                 let Some(v) = v.to_str() else {
                     fail(&format!("{var} is not valid UTF-8"), 2);
                 };
+                // Selector values are short tokens; cap before
+                // any parser lowercases/copies them.
+                if v.len() > 64 {
+                    fail(&format!("{var} value is oversized"), 2);
+                }
                 let ok = match var {
                     "CRABBY_EV_THEME" => parse_theme(v).is_some(),
                     "CRABBY_EV_LOCALE" => Locale::parse(v).is_some(),
@@ -3187,7 +3433,7 @@ fn main() {
                 pending.request_full();
             }
             Some(Event::Wheel { x, delta_y, .. }) => {
-                if app.confirm_clear.is_none() {
+                if app.confirm_clear.is_none() && (x as f32).is_finite() && delta_y.is_finite() {
                     let l = layout_content(w as f32, h as f32, app.sources.len());
                     let step = (delta_y * 3.0).round() as i32;
                     if (x as f32) < l.sidebar.right() {
@@ -3208,7 +3454,10 @@ fn main() {
                     // Query length cap: accept only what fits.
                     let room = MAX_GUI_QUERY_BYTES.saturating_sub(app.filter.query.len());
                     let mut added = String::new();
-                    for c in s.chars() {
+                    // Bounded scan: a huge paste of control/
+                    // format chars never trips the room cap
+                    // and was walked (and allocated) in full.
+                    for c in s.chars().take(8192) {
                         if c.is_control() || is_format_spoof(c) {
                             continue;
                         }
@@ -3237,11 +3486,11 @@ fn main() {
                     // rechecked), Escape cancels, everything else
                     // is ignored behind the dialog.
                     match key {
-                        Key::Enter => {
+                        Key::Enter if plain_key(modifiers) && !modifiers.shift => {
                             app.do_clear();
                             pending.request_full();
                         }
-                        Key::Escape => {
+                        Key::Escape if plain_key(modifiers) => {
                             app.cancel_confirm(Some("Clear cancelled"));
                             pending.request_full();
                         }
@@ -3251,40 +3500,44 @@ fn main() {
                     let page = visible_rows(&layout_content(w as f32, h as f32, app.sources.len()));
                     let mut acted = true;
                     match key {
-                        Key::Escape => {
+                        Key::Escape if plain_key(modifiers) => {
                             if !app.filter.query.is_empty() {
                                 app.filter.query.clear();
                                 app.filter_gen = app.filter_gen.wrapping_add(1);
                             }
                             app.scroll = 0;
+                            app.selected = app.visible().first().map(|e| e.id);
                         }
-                        Key::Backspace => {
+                        Key::Backspace if plain_key(modifiers) => {
                             if app.filter.query.pop().is_some() {
                                 app.filter_gen = app.filter_gen.wrapping_add(1);
                             }
                             app.scroll = 0;
                             app.selected = app.visible().first().map(|e| e.id);
                         }
-                        Key::Down => app.move_selection(1, page),
-                        Key::Up => app.move_selection(-1, page),
-                        Key::PageDown => app.move_selection(page as i32, page),
-                        Key::PageUp => app.move_selection(-(page as i32), page),
-                        Key::Home => {
+                        Key::Down if plain_key(modifiers) => app.move_selection(1, page),
+                        Key::Up if plain_key(modifiers) => app.move_selection(-1, page),
+                        Key::PageDown if plain_key(modifiers) => {
+                            app.move_selection(page as i32, page)
+                        }
+                        Key::PageUp if plain_key(modifiers) => {
+                            app.move_selection(-(page as i32), page)
+                        }
+                        Key::Home if plain_key(modifiers) => {
                             app.scroll = 0;
                             app.selected = app.visible().first().map(|e| e.id);
                         }
-                        Key::End => {
-                            let n = app.visible().len();
-                            if n > 0 {
-                                app.move_selection(n as i32, page);
+                        Key::End if plain_key(modifiers) => {
+                            if !app.visible().is_empty() {
+                                app.move_selection(i32::MAX, page);
                             }
                         }
-                        Key::F(5) => app.reload(),
-                        Key::Char('r') if modifiers.primary() => app.reload(),
-                        Key::Char('e') if modifiers.primary() => app.export(),
-                        Key::Char('s') if modifiers.primary() => app.save_current_view(),
-                        Key::Char('f') if modifiers.primary() => app.toggle_follow(),
-                        Key::F(6) => app.cycle_view(),
+                        Key::F(5) if plain_key(modifiers) => app.reload(),
+                        Key::Char('r') if primary_chord(modifiers) => app.reload(),
+                        Key::Char('e') if primary_chord(modifiers) => app.export(),
+                        Key::Char('s') if primary_chord(modifiers) => app.save_current_view(),
+                        Key::Char('f') if primary_chord(modifiers) => app.toggle_follow(),
+                        Key::F(6) if plain_key(modifiers) => app.cycle_view(),
                         _ => acted = false,
                     }
                     if acted {
@@ -3467,6 +3720,9 @@ mod audit_resume1_main_tests {
         std::fs::write(&log, "Jan  1 00:00:01 host cron: hi\n").unwrap();
         app.follow = Some(TailWatcher::open(&log, "file:x", false).unwrap());
         app.request_clear();
+        if let Some(c) = app.confirm_clear.as_mut() {
+            c.requested = Instant::now() - CONFIRM_MIN_DWELL;
+        }
         app.do_clear();
         assert!(app.events.is_empty());
         assert!(app.follow.is_none(), "clear must stop follow");
@@ -3919,5 +4175,186 @@ mod control_token_tests {
                 nominal * 2.0
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod depth2_section_b_tests {
+    use super::*;
+
+    fn sample_app() -> App {
+        let args = Args {
+            sample: true,
+            limit: 2000,
+            ..Default::default()
+        };
+        App::new(theme_from(ThemeChoice::Dark), &args)
+    }
+
+    fn bare_text() -> Text {
+        Text {
+            font: None,
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    #[test]
+    fn fit_sanitizes_bounds_and_marks_truncation() {
+        let t = bare_text();
+        // Control/bidi chars never returned verbatim, even
+        // when the string fits.
+        let out = t.fit("a\u{1b}[2Jb\u{202e}c", 14.0, 10_000.0);
+        assert!(
+            !out.contains('\u{1b}') && !out.contains('\u{202e}'),
+            "{out:?}"
+        );
+        // Over-wide: ellipsis, and result fits the width.
+        let out = t.fit(&"x".repeat(500), 14.0, 100.0);
+        assert!(out.ends_with('\u{2026}'), "{out:?}");
+        assert!(t.width(&out, 14.0) <= 100.0);
+        // Zero-width flood past the scan cap still marks cut.
+        let out = t.fit(&"\u{301}".repeat(20_000), 14.0, 10_000.0);
+        assert!(out.chars().count() <= 8193, "{}", out.chars().count());
+        // Degenerate geometry fails closed, never panics.
+        assert_eq!(t.fit("hello", 14.0, 0.0), "");
+        assert_eq!(t.fit("hello", f32::NAN, 100.0), "");
+        assert_eq!(t.fit("hello", 14.0, f32::INFINITY), "");
+        assert_eq!(t.width("hello", f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn wrap_marks_dropped_text_and_fits_long_words() {
+        let t = bare_text();
+        // More words than lines: last line carries ellipsis
+        // even though it fits.
+        let lines = t.wrap("one two three four five six seven", 14.0, 60.0, 1);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].ends_with('\u{2026}'), "{lines:?}");
+        // Single over-wide token: fitted, not overflowing.
+        let lines = t.wrap(&"y".repeat(400), 14.0, 80.0, 2);
+        assert_eq!(lines.len(), 1);
+        assert!(t.width(&lines[0], 14.0) <= 80.0, "{lines:?}");
+        assert!(lines[0].ends_with('\u{2026}'));
+        // Exact fit: no spurious ellipsis.
+        let lines = t.wrap("one two", 14.0, 10_000.0, 2);
+        assert_eq!(lines, vec!["one two".to_string()]);
+        assert!(t.wrap("x", 14.0, 100.0, 0).is_empty());
+        assert!(t.wrap("x", 14.0, f32::NAN, 2).is_empty());
+    }
+
+    #[test]
+    fn confirm_dwell_generation_and_label_binding() {
+        let mut app = sample_app();
+        app.request_clear();
+        let n = app.events.len();
+        // Immediate confirm (held Enter / double-click) is
+        // refused and the dialog stays open.
+        app.do_clear();
+        assert_eq!(app.events.len(), n);
+        assert!(app.confirm_clear.is_some());
+        // Label bound, source id (a path) not used for display.
+        let c = app.confirm_clear.as_ref().unwrap();
+        assert!(!c.label.is_empty());
+        assert_ne!(c.label, c.source);
+        // Re-request does not extend expiry.
+        let exp = c.expires;
+        app.request_clear();
+        assert_eq!(app.confirm_clear.as_ref().unwrap().expires, exp);
+        // Same count, new generation: stale binding refused.
+        if let Some(c) = app.confirm_clear.as_mut() {
+            c.requested = Instant::now() - CONFIRM_MIN_DWELL;
+        }
+        app.events_gen = app.events_gen.wrapping_add(1);
+        app.do_clear();
+        assert_eq!(app.events.len(), n, "same-count replacement cleared");
+        assert!(app.confirm_clear.is_none());
+        // Load error blocks requesting a clear at all.
+        app.load_error = Some("boom".into());
+        app.request_clear();
+        assert!(app.confirm_clear.is_none());
+    }
+
+    #[test]
+    fn chord_guards_reject_altgr_and_chorded_plain_keys() {
+        let m = |ctrl, alt, meta, shift| Modifiers {
+            ctrl,
+            alt,
+            meta,
+            shift,
+        };
+        assert!(plain_key(m(false, false, false, false)));
+        assert!(plain_key(m(false, false, false, true)));
+        assert!(!plain_key(m(true, false, false, false)));
+        assert!(!plain_key(m(false, true, false, false)));
+        assert!(!plain_key(m(false, false, true, false)));
+        assert!(primary_chord(m(true, false, false, false)));
+        assert!(primary_chord(m(false, false, true, false)));
+        // Ctrl+Alt (AltGr) and Ctrl+Cmd are not shortcuts.
+        assert!(!primary_chord(m(true, true, false, false)));
+        assert!(!primary_chord(m(true, false, true, false)));
+        assert!(!primary_chord(m(false, false, false, false)));
+    }
+
+    #[test]
+    fn click_partial_rows_and_overlay_do_not_act() {
+        let mut app = sample_app();
+        let (w, h) = (1280.0f32, 800.0f32);
+        let l = layout_content(w, h, app.sources.len());
+        // Non-finite geometry is inert.
+        click(&mut app, f32::NAN, 100.0, w, h);
+        click(&mut app, 100.0, 100.0, f32::INFINITY, h);
+        // Click in the clipped partial row below the last
+        // fully-drawn source row selects nothing new.
+        let before = app.current.clone();
+        let page = visible_sources(&l);
+        let y = l.sources_area.y() + page as f32 * source_row_h() + 1.0;
+        if y < l.sources_area.bottom() {
+            click(&mut app, l.sources_area.x() + 10.0, y, w, h);
+            assert_eq!(app.current, before);
+        }
+        // Forced-state overlay swallows clicks to rows below.
+        app.ui_state = UiState::Error;
+        let sel = app.selected;
+        click(
+            &mut app,
+            l.rows_area.x() + 20.0,
+            l.rows_area.y() + 10.0,
+            w,
+            h,
+        );
+        assert_eq!(app.selected, sel);
+        app.ui_state = UiState::Normal;
+        // Status bar click does not select a row beneath it.
+        let sel = app.selected;
+        click(
+            &mut app,
+            l.status_bar.x() + 20.0,
+            l.status_bar.center().y,
+            w,
+            h,
+        );
+        assert_eq!(app.selected, sel);
+    }
+
+    #[test]
+    fn render_size_strict_digits() {
+        assert_eq!(parse_render_size("1280x800"), Some((1280, 800)));
+        assert_eq!(parse_render_size("+1280x800"), None);
+        assert_eq!(parse_render_size("1280x800x1"), None);
+        assert_eq!(parse_render_size("1280X800"), None);
+        assert_eq!(parse_render_size(" 1280x800"), None);
+        assert_eq!(parse_render_size(&"1".repeat(100)), None);
+    }
+
+    #[test]
+    fn move_selection_extremes_clamp() {
+        let mut app = sample_app();
+        app.move_selection(i32::MAX, 10);
+        let last = app.visible().last().map(|e| e.id);
+        assert_eq!(app.selected, last);
+        app.move_selection(i32::MIN, 10);
+        let first = app.visible().first().map(|e| e.id);
+        assert_eq!(app.selected, first);
+        app.move_selection(1, 0); // page 0 must not underflow
     }
 }
