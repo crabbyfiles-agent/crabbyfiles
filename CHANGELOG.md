@@ -6,6 +6,31 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 2011 cycle 2026-12-26: ZIP64 hardening, app streaming 7z, SFTP pipelining
+
+- ZIP64 reader hardening: hostile entry counts no longer
+  feed a huge allocation (refused by name when the count
+  cannot fit the central directory), local-header offset
+  and compressed-size overflows refuse instead of
+  panicking, ZIP64 record size/position and multi-disk
+  fields are validated, and the central directory is
+  bounded against the ZIP64 record/EOCD. Deflated-entry
+  saturation at the 0xFFFFFFFF boundary proven at exact
+  offsets (metadata level, no >4 GiB allocation).
+- App 7z compression streams from disk
+  (`SevenZipStreamWriter::with_lzma2`, bounded memory,
+  progress/cancel/temp-rename matching ZIP/TAR.GZ);
+  entry names the streaming writer refuses (duplicates,
+  reserved names) fall back to the buffered writer,
+  documented in code. Non-regular sources are refused
+  by name. Verified through core's own reader only.
+- SFTP streaming downloads pipeline reads (16 outstanding
+  x 32 KiB window, in-order delivery, short-read gap
+  fill, hostile responses refused by name, session
+  reusable after success/cancel/cap). Mock transport and
+  in-process mock server proof only; real-server proof
+  still owed.
+
 ### Chief 1911 cycle 2026-12-26: FTP/SFTP streaming, 7z LZMA2 streaming, ZIP64 proof
 
 - FTP downloads stream over the data connection
