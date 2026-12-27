@@ -468,6 +468,79 @@ fn marker_tail_is_secret(norm: &[Norm], after: usize) -> bool {
     credential_shaped_token(norm, pos)
 }
 
+/// End of a shielding marker tail: walk the whole
+/// marker/delimiter/space run, then the tail token to its
+/// delimiter. Stopping at the first `]` instead pairs
+/// markers up (`[redacted] [redacted] ...` consumed two at
+/// a time) and can strand the real tail behind a leftover
+/// `]` with no marker left to judge it, so a bare marker
+/// flood leaked its tail even with the tail scan bounded.
+/// The walk is linear: scanning resumes at the returned
+/// end.
+fn marker_tail_end(norm: &[Norm], after: usize) -> usize {
+    let mut pos = after;
+    loop {
+        let mut advanced = false;
+        while pos < norm.len()
+            && matches!(
+                norm[pos].ch,
+                '/' | ':'
+                    | '='
+                    | ','
+                    | ';'
+                    | '|'
+                    | '#'
+                    | '+'
+                    | '&'
+                    | '?'
+                    | '\\'
+                    | ')'
+                    | ']'
+                    | '}'
+                    | '>'
+                    | '('
+                    | '['
+                    | '{'
+                    | '<'
+                    | '.'
+                    | '-'
+                    | '_'
+                    | '"'
+                    | '\''
+                    | '`'
+            )
+        {
+            pos += 1;
+            advanced = true;
+        }
+        let spaced = skip_spaces(norm, pos);
+        if spaced > pos {
+            pos = spaced;
+            advanced = true;
+        }
+        if let Some(marker_len) = placeholder_at(norm, pos) {
+            pos += marker_len;
+            continue;
+        }
+        if !advanced {
+            break;
+        }
+        if pos < norm.len() && norm[pos].ch.is_alphanumeric() {
+            break;
+        }
+    }
+    let mut end = pos;
+    while end < norm.len()
+        && !matches!(
+            norm[end].ch,
+            '\n' | ',' | ';' | '&' | '}' | ']' | ')' | '>' | '|'
+        )
+    {
+        end += 1;
+    }
+    end.max(after)
+}
+
 /// Prose word with a numeric suffix (`entry123456`,
 /// `reset123`): a numbered label, not a credential tail.
 fn is_stopword_digit_word(word: &str) -> bool {
@@ -1075,15 +1148,7 @@ fn match_secret(text: &str, norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize
     if let Some(marker_len) = placeholder_at(norm, i) {
         let after = i + marker_len;
         if marker_tail_is_secret(norm, after) {
-            let mut end = after;
-            while end < norm.len()
-                && !matches!(
-                    norm[end].ch,
-                    '\n' | ',' | ';' | '&' | '}' | ']' | ')' | '>' | '|'
-                )
-            {
-                end += 1;
-            }
+            let end = marker_tail_end(norm, after);
             return Some((i, end, end));
         }
         // No shielding tail: fall through to the other
@@ -4200,6 +4265,40 @@ mod tests {
             "x".repeat(100_000)
         )));
         assert!(is_clean_label("Weekly report"));
+    }
+
+    /// Remy post-merge gate on #1872 (round 3 in #1882):
+    /// marker-run flood bound, `is_clean_label` scan bound,
+    /// dot/hyphen/underscore/open-bracket marker tails, and
+    /// bare-flood tail consumption (pairing markers up in
+    /// the consumption span stranded the real tail).
+    #[test]
+    fn marker_flood_tail_consumption() {
+        for case in [
+            format!("[redacted].{SECRET}"),
+            format!("token=[redacted]-{SECRET}"),
+            format!("[redacted]_{SECRET}"),
+            format!("[redacted][{SECRET}]"),
+            format!("[redacted]({SECRET})"),
+            format!("[redacted]{{{SECRET}}}"),
+        ] {
+            let out = redact(&case);
+            assert!(!out.contains(SECRET), "leaked: {case:?} -> {out:?}");
+            assert!(contains_secret(&case), "missed: {case:?}");
+        }
+        for case in ["[redacted]. entry", "[redacted]-entry123456"] {
+            assert_eq!(redact(case), case, "over-redacted: {case:?}");
+            assert!(!contains_secret(case), "false positive: {case:?}");
+        }
+        let flood = "[redacted] ".repeat(5_900);
+        let start = std::time::Instant::now();
+        let out = redact(&format!("{flood}{SECRET}"));
+        assert!(!out.contains(SECRET), "flood tail leaked");
+        assert!(contains_secret(&format!("{flood}{SECRET}")));
+        assert!(contains_secret(&flood), "marker flood must fail closed");
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        assert!(!is_clean_label(&"a".repeat(1_000_000)));
+        assert!(is_clean_label("ordinary label"));
     }
 
     #[test]
