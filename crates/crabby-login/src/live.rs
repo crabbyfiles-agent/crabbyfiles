@@ -38,8 +38,8 @@ use platform::dbus::Value;
 #[cfg(unix)]
 use platform::dbus_client::{parse_bus_addresses, Connection};
 
+use crate::discover::capped_redacted;
 use crate::model::{PowerAction, SecureEntry, SessionKind, LOCALES};
-use crate::shell::sanitize_display_text;
 
 #[cfg(unix)]
 const DBUS_TIMEOUT: Duration = Duration::from_millis(5000);
@@ -198,8 +198,9 @@ pub(crate) fn check_helper_trusted(program: &str) -> Result<(), String> {
     let base = program.rsplit('/').next().unwrap_or("");
     // Error text reaches the window/log: the basename is
     // caller text until the allowlist accepts it, so it is
-    // sanitised before any error echoes it.
-    let shown = sanitize_display_text(base, 32);
+    // secret-redacted before its cap before any error
+    // echoes it (a basename can spell `password=...`).
+    let shown = capped_redacted(base, 32);
     let base = shown.as_str();
     // Expected canonical basenames per named helper. `sh` is
     // only a test fixture program, never a production helper;
@@ -343,8 +344,16 @@ fn helper_command(program: &str) -> Command {
     cmd
 }
 
+/// Transport/protocol error text for the window/log:
+/// secret-redacted before its cap (a D-Bus/greetd/io
+/// error can embed userinfo or a `key=value` shape, and
+/// capping first would leak a secret's prefix). The raw
+/// copy is wiped, not dropped intact.
 fn clean_error(e: &dyn std::fmt::Display) -> String {
-    sanitize_display_text(&e.to_string(), 200)
+    let mut raw = e.to_string();
+    let out = capped_redacted(&raw, 200);
+    crate::discover::wipe_string(&mut raw);
+    out
 }
 
 /// Reap a killed child with a deadline: `wait()` after
@@ -1416,19 +1425,29 @@ impl std::fmt::Debug for GreetdStep {
     }
 }
 
+/// PAM/server text for the window: secret-redacted
+/// before its 240-char cap (a prompt/description can echo
+/// a `key=value`/userinfo shape, and capping first would
+/// leak its prefix). The raw server copy is wiped.
+fn step_text(mut raw: String) -> String {
+    let out = capped_redacted(&raw, 240);
+    crate::discover::wipe_string(&mut raw);
+    out
+}
+
 fn step_from(event: ConversationEvent) -> GreetdStep {
     match event {
         ConversationEvent::Prompt { kind, message } => GreetdStep::Prompt {
             kind,
-            message: sanitize_display_text(&message, 240),
+            message: step_text(message),
         },
         ConversationEvent::Authenticated => GreetdStep::Authenticated,
         ConversationEvent::Started => GreetdStep::Started,
         ConversationEvent::AuthFailed { description } => GreetdStep::AuthFailed {
-            description: sanitize_display_text(&description, 240),
+            description: step_text(description),
         },
         ConversationEvent::Failed { description } => GreetdStep::Failed {
-            description: sanitize_display_text(&description, 240),
+            description: step_text(description),
         },
         ConversationEvent::Cancelled => GreetdStep::Cancelled,
     }
@@ -2085,18 +2104,23 @@ pub fn verify_xkb_readback(code: &str, output: &str) -> Result<String, String> {
         "es" => ("es", None),
         _ => return Err("no setxkbmap mapping for the requested keyboard".to_string()),
     };
-    let layout = parse_xkb_query(output)
+    let mut layout = parse_xkb_query(output)
         .ok_or_else(|| "setxkbmap -query output had no single canonical layout".to_string())?;
     // Variant judged whole too: duplicate, empty or comma-list
     // variant lines are not proof the requested variant applied.
-    let variant = xkb_field(output, "variant")
+    let mut variant = xkb_field(output, "variant")
         .ok_or_else(|| "setxkbmap -query output had a malformed variant".to_string())?
         .map(str::to_string);
     if layout != want_layout || variant.as_deref() != want_variant {
-        // Cap the echoed values: they are command output, not
-        // trusted short identifiers.
-        let shown_layout = sanitize_display_text(&layout, 32);
-        let shown_variant = sanitize_display_text(variant.as_deref().unwrap_or("(none)"), 32);
+        // Redact before capping the echoed values: they are
+        // command output, not trusted short identifiers
+        // (a token-shaped layout value must not echo raw).
+        let shown_layout = capped_redacted(&layout, 32);
+        let shown_variant = capped_redacted(variant.as_deref().unwrap_or("(none)"), 32);
+        crate::discover::wipe_string(&mut layout);
+        if let Some(variant) = &mut variant {
+            crate::discover::wipe_string(variant);
+        }
         return Err(format!(
             "setxkbmap read back layout {shown_layout} variant {shown_variant}, not the requested layout"
         ));
@@ -3546,5 +3570,62 @@ mod login9_tests {
         assert!(session
             .start(&["/usr/bin/gnome-session".to_string()], &env)
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod login10_tests {
+    use super::*;
+
+    #[test]
+    fn login10_clean_error_and_step_text_redact_before_cap() {
+        let secret = "hunter2".repeat(40);
+        let err = std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("connect https://alice:{secret}@example.com failed"),
+        );
+        let shown = clean_error(&err);
+        assert!(
+            !shown.contains("hunter") && !shown.contains("alice"),
+            "{shown:?}"
+        );
+        assert!(shown.chars().count() <= 200);
+
+        let step = step_from(ConversationEvent::Prompt {
+            kind: AuthMessageKind::Secret,
+            message: format!("{} password={secret}", "P".repeat(220)),
+        });
+        match &step {
+            GreetdStep::Prompt { message, .. } => {
+                assert!(!message.contains("hunter"), "{message:?}");
+                assert!(message.chars().count() <= 240);
+            }
+            other => panic!("unexpected step {other:?}"),
+        }
+        // Ordinary PAM prompt stands.
+        let step = step_from(ConversationEvent::Prompt {
+            kind: AuthMessageKind::Secret,
+            message: "Password: ".into(),
+        });
+        match step {
+            GreetdStep::Prompt { message, .. } => assert_eq!(message, "Password:"),
+            other => panic!("unexpected step {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login10_helper_basename_redacted_before_cap() {
+        let err = check_helper_trusted(&format!("/usr/bin/password={}", "hunter2".repeat(10)))
+            .unwrap_err();
+        assert!(!err.contains("hunter"), "{err:?}");
+    }
+
+    #[test]
+    fn login10_xkb_readback_echo_redacted() {
+        // Token-shaped layout value (charset-legal) must not
+        // echo raw in the mismatch error.
+        let err = verify_xkb_readback("us", "layout:     sk-hunter2hunter2\n").unwrap_err();
+        assert!(!err.contains("hunter"), "{err:?}");
     }
 }

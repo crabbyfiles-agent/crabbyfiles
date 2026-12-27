@@ -54,12 +54,815 @@ fn read_session_bounded(
     read_bounded_inner(path, MAX_DESKTOP_BYTES, FdTrust::Session { dir, expected })
 }
 
-/// A path rendered for an error/label: bounded and stripped
-/// of control/format-spoof characters, so a planted path
-/// cannot inject terminal escapes or bidi text into the
-/// greeter label or a log line through an error message.
+/// A path rendered for an error/label: secret-redacted
+/// before its cap (a planted path component can spell
+/// `password=...`, URL userinfo, or `/home/<user>/...`),
+/// bounded and stripped of control/format-spoof
+/// characters, so it cannot inject terminal escapes,
+/// bidi text, or a credential prefix into the greeter
+/// label or a log line through an error message.
 fn safe_path_label(path: &Path) -> String {
-    sanitize_display_text(&path.display().to_string(), 160)
+    let mut raw = path.display().to_string();
+    let label = capped_redacted(&raw, 160);
+    wipe_string(&mut raw);
+    label
+}
+
+// ---------- secret redaction before any display cap ----------
+//
+// Every display/error sink in this module and `live`
+// (GECOS display names, session names, path/error labels,
+// helper basenames, PAM prompt/description text, cleaned
+// transport errors) routes through `capped_redacted`:
+// sanitise wide, redact secret-shaped substrings, *then*
+// cap. Capping first leaked the prefix of a secret
+// straddling the cap (`password=hunter2...` cut at 64
+// chars is still the password's head), and a downstream
+// redactor (the agent facade) cannot redact what an
+// upstream cap already cut in half. Grammar mirrors the
+// agent facade's redactor (key assignments incl. compound/
+// camelCase/two-word/flag spellings, auth schemes, URL and
+// bare userinfo, email/home-path identifiers, opaque
+// tokens, PEM/XML shapes), plus percent-encoded (incl.
+// double-encoded) and fullwidth/homoglyph key spellings.
+
+const REDACTED: &str = "[redacted]";
+
+/// How much sanitised text the redactor scans before the
+/// final cap: wider than any cap applied here (<= 240) so
+/// a secret straddling the cap is seen whole enough to
+/// redact; still bounded against hostile labels.
+const REDACT_SCAN_CHARS: usize = 512;
+
+/// Sanitise wide, redact secrets, *then* cap. Intermediates
+/// (which hold the unredacted text) are wiped, not dropped.
+pub(crate) fn capped_redacted(text: &str, max_chars: usize) -> String {
+    let mut wide = sanitize_display_text(text, REDACT_SCAN_CHARS.max(max_chars));
+    let mut redacted = redact_secrets(&wide);
+    // The wide pass marked truncation with an ellipsis; if
+    // redaction consumed it as part of a secret value, keep
+    // the truncation honest instead of presenting a prefix
+    // as the whole label.
+    if wide.ends_with('\u{2026}') && !redacted.ends_with('\u{2026}') {
+        redacted.push('\u{2026}');
+    }
+    let out = sanitize_display_text(&redacted, max_chars);
+    wipe_string(&mut wide);
+    wipe_string(&mut redacted);
+    out
+}
+
+/// Fold fullwidth ASCII (`ｐａｓｓｗｏｒｄ＝`) and common
+/// Cyrillic/Greek homoglyphs (`pаssword` with Cyrillic а)
+/// to ASCII for matching; originals are still emitted.
+fn fold_char(c: char) -> char {
+    match c {
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+        '\u{3000}' => ' ',
+        // Cyrillic lookalikes: а е о р с у х і ј ѕ һ
+        '\u{0430}' | '\u{03b1}' => 'a',
+        '\u{0435}' => 'e',
+        '\u{043e}' | '\u{03bf}' => 'o',
+        '\u{0440}' | '\u{03c1}' => 'p',
+        '\u{0441}' => 'c',
+        '\u{0443}' => 'y',
+        '\u{0445}' => 'x',
+        '\u{0456}' | '\u{0458}' => 'i',
+        '\u{0455}' => 's',
+        '\u{04bb}' => 'h',
+        '\u{0410}' => 'A',
+        '\u{0412}' => 'B',
+        '\u{0415}' => 'E',
+        '\u{041a}' => 'K',
+        '\u{041c}' => 'M',
+        '\u{041d}' => 'H',
+        '\u{041e}' => 'O',
+        '\u{0420}' => 'P',
+        '\u{0421}' => 'C',
+        '\u{0422}' => 'T',
+        '\u{0425}' => 'X',
+        _ => c,
+    }
+}
+
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036f}'
+            | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20ff}'
+            | '\u{fe20}'..='\u{fe2f}'
+    )
+}
+
+/// Percent-decode at `i`: `%XX`, plus double-encoded
+/// `%25XX` (a `%` that itself decodes to a further escape,
+/// `pass%2577ord` is `password` after two decodings a
+/// downstream reader may apply). Returns (char, raw len).
+fn decode_pct(chars: &[char], i: usize) -> Option<(char, usize)> {
+    if chars.get(i) != Some(&'%') {
+        return None;
+    }
+    let hi = chars.get(i + 1)?.to_digit(16)?;
+    let lo = chars.get(i + 2)?.to_digit(16)?;
+    let decoded = char::from_u32(hi * 16 + lo)?;
+    if decoded == '%' {
+        let hi2 = chars.get(i + 3)?.to_digit(16)?;
+        let lo2 = chars.get(i + 4)?.to_digit(16)?;
+        return char::from_u32(hi2 * 16 + lo2).map(|c| (c, 5));
+    }
+    Some((decoded, 3))
+}
+
+fn quote_at(chars: &[char], i: usize) -> Option<(char, usize)> {
+    match chars.get(i).copied() {
+        Some('"') => Some(('"', 1)),
+        Some('\'') => Some(('\'', 1)),
+        Some('\u{201c}') => Some(('\u{201d}', 1)),
+        Some('\u{2018}') => Some(('\u{2019}', 1)),
+        _ => match decode_pct(chars, i) {
+            Some(('"', len)) => Some(('"', len)),
+            Some(('\'', len)) => Some(('\'', len)),
+            _ => None,
+        },
+    }
+}
+
+fn quote_close_len(chars: &[char], i: usize, close: char) -> Option<usize> {
+    if chars.get(i) == Some(&close) {
+        Some(1)
+    } else {
+        match decode_pct(chars, i) {
+            Some((c, len)) if c == close => Some(len),
+            _ => None,
+        }
+    }
+}
+
+/// Skip spaces (incl. percent-encoded) separating a key,
+/// its separator, and its value.
+fn skip_sep_spaces(chars: &[char], mut i: usize) -> usize {
+    while i < chars.len() {
+        let c = chars[i];
+        if matches!(fold_char(c), ' ' | '\t' | '\n' | '\r') {
+            i += 1;
+        } else if let Some((d, len)) = decode_pct(chars, i) {
+            if matches!(d, ' ' | '\t') {
+                i += len;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn token_char(c: char) -> bool {
+    let f = fold_char(c);
+    f.is_ascii_alphanumeric() || matches!(f, '_' | '-' | '.')
+}
+
+fn is_token_start(chars: &[char], i: usize) -> bool {
+    match chars.get(i) {
+        Some(&c) => {
+            let f = fold_char(c);
+            f.is_ascii_alphanumeric()
+                || f == '_'
+                || matches!(decode_pct(chars, i), Some((d, _)) if fold_char(d).is_ascii_alphanumeric() || fold_char(d) == '_')
+        }
+        None => false,
+    }
+}
+
+/// Read the word-ish token at `start`: end index plus a
+/// normalised spelling (lowercased, fullwidth/homoglyph
+/// folded, percent-decoded, combining marks dropped).
+/// The normalised copy can itself be an opaque secret;
+/// callers wipe it before dropping.
+fn read_token(chars: &[char], start: usize) -> (usize, String) {
+    let mut i = start;
+    let mut normalized = String::new();
+    while i < chars.len() {
+        let c = chars[i];
+        if token_char(c) {
+            normalized.push(fold_char(c).to_ascii_lowercase());
+            i += 1;
+        } else if is_combining_mark(c) {
+            i += 1;
+        } else if let Some((d, len)) = decode_pct(chars, i) {
+            if token_char(d) {
+                normalized.push(fold_char(d).to_ascii_lowercase());
+                i += len;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    (i, normalized)
+}
+
+/// Is this normalised token a secret-bearing key, including
+/// compound (`my_password`, `x-api-key`, `auth.token`),
+/// camelCase-concatenated (`accessToken`, `clientSecret`,
+/// `apiKey`), and digit-suffixed (`password1`) spellings?
+/// Long secret words match as substrings of the stripped
+/// key (`tokenizer=` over-redacts rather than leaks);
+/// short ones (`pwd`, `pin`, `otp`, `auth`) need an exact
+/// or segment match so ordinary words stand.
+fn is_secret_key(normalized: &str) -> bool {
+    let mut stripped: String = normalized
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    while stripped.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+        stripped.pop();
+    }
+    let hit = matches!(
+        stripped.as_str(),
+        "password"
+            | "passwd"
+            | "passphrase"
+            | "pwd"
+            | "pin"
+            | "otp"
+            | "totp"
+            | "secret"
+            | "token"
+            | "apikey"
+            | "privatekey"
+            | "credential"
+            | "credentials"
+            | "authorization"
+            | "auth"
+            | "cookie"
+            | "cookie2"
+            | "sessionid"
+            | "username"
+            | "nonce"
+            | "cnonce"
+            | "response"
+    ) || [
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "token",
+        "credential",
+        "authorization",
+        "apikey",
+        "privatekey",
+        "sessionid",
+        "cookie",
+        "username",
+    ]
+    .iter()
+    .any(|word| stripped.contains(word))
+        || normalized
+            .split(['-', '_', '.'])
+            .filter(|s| !s.is_empty())
+            .any(|s| {
+                matches!(
+                    s.trim_end_matches(|c: char| c.is_ascii_digit()),
+                    "password"
+                        | "passwd"
+                        | "passphrase"
+                        | "pwd"
+                        | "pin"
+                        | "otp"
+                        | "totp"
+                        | "secret"
+                        | "token"
+                        | "credential"
+                        | "credentials"
+                        | "authorization"
+                        | "auth"
+                        | "cookie"
+                        | "username"
+                        | "nonce"
+                        | "cnonce"
+                        | "response"
+                )
+            })
+        || normalized
+            .split(['-', '_', '.'])
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|w| (w[0] == "api" && w[1] == "key") || (w[0] == "private" && w[1] == "key"));
+    wipe_string(&mut stripped);
+    hit
+}
+
+fn is_secret_value_char(c: char) -> bool {
+    !c.is_whitespace()
+        && !c.is_control()
+        && !matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '<' | '>')
+}
+
+/// Consume one secret value at `*i`, appending `[redacted]`
+/// (preserving surrounding quotes). Quoted values may
+/// contain spaces; an unterminated quote consumes to the
+/// end. An empty value redacts nothing. With `to_delimiter`
+/// (colon-separated prose: `password: hunter two, retry`)
+/// an unquoted value runs to the next `,;)]}`/end so a
+/// multi-word passphrase does not leave its tail standing.
+fn redact_value(chars: &[char], i: &mut usize, out: &mut String, to_delimiter: bool) {
+    let value_at = skip_sep_spaces(chars, *i);
+    out.extend(&chars[*i..value_at]);
+    *i = value_at;
+    if let Some((close, qlen)) = quote_at(chars, *i) {
+        out.extend(&chars[*i..*i + qlen]);
+        *i += qlen;
+        let content_at = *i;
+        while *i < chars.len() {
+            if chars[*i] == '\\' && close == '"' && *i + 1 < chars.len() {
+                *i += 2;
+                continue;
+            }
+            if quote_close_len(chars, *i, close).is_some() {
+                break;
+            }
+            *i += 1;
+        }
+        if *i > content_at {
+            out.push_str(REDACTED);
+        }
+        if let Some(clen) = quote_close_len(chars, *i, close) {
+            out.extend(&chars[*i..*i + clen]);
+            *i += clen;
+        }
+    } else {
+        let value_at = *i;
+        while *i < chars.len()
+            && (is_secret_value_char(chars[*i]) || (to_delimiter && chars[*i] == ' '))
+        {
+            // A trailing space before a delimiter/end is
+            // prose spacing, not part of the value; stop
+            // there so following text is judged normally.
+            if to_delimiter
+                && chars[*i] == ' '
+                && chars[*i + 1..].iter().take_while(|c| **c == ' ').count() + *i + 1 >= chars.len()
+            {
+                break;
+            }
+            *i += 1;
+        }
+        // Trim delimiter-run trailing spaces from the span.
+        let mut end = *i;
+        while end > value_at && chars[end - 1] == ' ' {
+            end -= 1;
+        }
+        if end > value_at {
+            out.push_str(REDACTED);
+            out.extend(&chars[end..*i]);
+        }
+    }
+}
+
+/// Parse an assignment separator after a key at `p`:
+/// `=`, `:`, `:=`, `=>`, percent-encoded forms, with
+/// spacing, a JSON closing quote, or an index bracket
+/// (`password[0]=...`) allowed before it. Returns the
+/// index past the separator and whether it was a colon.
+fn parse_separator(chars: &[char], mut p: usize) -> Option<(usize, bool)> {
+    loop {
+        p = skip_sep_spaces(chars, p);
+        if let Some((_, qlen)) = quote_at(chars, p) {
+            p += qlen;
+        } else if chars.get(p) == Some(&'[') {
+            // `key[0]=` / `key[]=`: skip to the closing
+            // bracket (bounded; no nesting in key grammar).
+            let close = chars[p..].iter().take(16).position(|c| *c == ']')?;
+            p += close + 1;
+        } else {
+            break;
+        }
+    }
+    p = skip_sep_spaces(chars, p);
+    let f = fold_char(*chars.get(p)?);
+    if f == '=' || f == ':' {
+        let two = chars
+            .get(p + 1)
+            .map(|&c| fold_char(c))
+            .is_some_and(|next| (f == ':' && next == '=') || (f == '=' && next == '>'));
+        Some((p + if two { 2 } else { 1 }, f == ':'))
+    } else {
+        match decode_pct(chars, p) {
+            Some((d @ ('=' | ':'), len)) => Some((p + len, d == ':')),
+            _ => None,
+        }
+    }
+}
+
+/// Redact a Digest parameter list: every parameter value
+/// goes, whatever the parameter name. False (consuming
+/// nothing) when no parameter shape follows.
+fn redact_digest_params(chars: &[char], i: &mut usize, out: &mut String) -> bool {
+    let mut any = false;
+    loop {
+        let key_at = skip_sep_spaces(chars, *i);
+        if !is_token_start(chars, key_at) {
+            break;
+        }
+        let (key_end, mut key) = read_token(chars, key_at);
+        wipe_string(&mut key);
+        let Some((sep_end, _)) = parse_separator(chars, key_end) else {
+            break;
+        };
+        out.extend(&chars[*i..sep_end]);
+        *i = sep_end;
+        redact_value(chars, i, out, false);
+        any = true;
+        let comma_at = skip_sep_spaces(chars, *i);
+        if chars.get(comma_at) == Some(&',') {
+            out.extend(&chars[*i..=comma_at]);
+            *i = comma_at + 1;
+        } else {
+            break;
+        }
+    }
+    any
+}
+
+/// Bare opaque credential shapes with no key prefix.
+fn token_is_opaque_secret(normalized: &str) -> bool {
+    (normalized.len() >= 40 && normalized.bytes().all(|b| b.is_ascii_hexdigit()))
+        || (normalized.starts_with("eyj")
+            && normalized.matches('.').count() == 2
+            && normalized.len() >= 30)
+        || (normalized.len() > 12
+            && [
+                "sk-",
+                "ghp_",
+                "gho_",
+                "ghu_",
+                "ghs_",
+                "ghr_",
+                "github_pat_",
+                "glpat-",
+                "xoxb-",
+                "xoxp-",
+                "akia",
+                "hf_",
+                "npm_",
+                "pypi-",
+            ]
+            .iter()
+            .any(|p| normalized.starts_with(p)))
+}
+
+/// Folded prefix match (`：／／` matches `://`).
+fn starts_with_folded(chars: &[char], at: usize, pat: &str) -> bool {
+    let mut rest = chars.get(at..).unwrap_or(&[]).iter();
+    pat.chars()
+        .all(|p| rest.next().is_some_and(|c| fold_char(*c) == p))
+}
+
+/// Find userinfo in the authority segment starting at
+/// `seg_at`: returns the index just past the `@` (raw or
+/// percent-encoded) when an `@` precedes any `/`, `?`,
+/// `#`, whitespace or quote. A port colon after the host
+/// (`host:8080/path@x`) is not userinfo because the slash
+/// comes first; `user@host` (no password) still is,
+/// because the user half is an account identifier.
+fn userinfo_end(chars: &[char], seg_at: usize) -> Option<usize> {
+    let mut j = seg_at;
+    while j < chars.len() {
+        let c = fold_char(chars[j]);
+        if c == '@' {
+            return (j > seg_at).then_some(j + 1);
+        }
+        if matches!(c, '/' | '?' | '#') || chars[j].is_whitespace() || quote_at(chars, j).is_some()
+        {
+            return None;
+        }
+        if let Some((d, len)) = decode_pct(chars, j) {
+            if d == '@' {
+                return (j > seg_at).then_some(j + len);
+            }
+            if matches!(d, '/' | '?' | '#') {
+                return None;
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Redact secret-shaped substrings from already-sanitised
+/// single-line text. Conservative: over-redact a label
+/// rather than leak a credential or account identifier
+/// into the greeter window, an error label, or a log.
+/// Ordinary prose (`Password entry`, `Token Ring`) stands:
+/// a separator, scheme, or userinfo shape is required.
+/// The char buffer (unredacted text) is wiped before drop.
+fn redact_secrets(text: &str) -> String {
+    let mut chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        // PEM block: redact through the end of the label.
+        if starts_with_folded(&chars, i, "-----BEGIN") {
+            out.push_str(REDACTED);
+            break;
+        }
+        // URL userinfo: scheme://user:pass@host, and the
+        // protocol-relative //user:pass@host form (only
+        // with a password colon, so //host/path stands).
+        let authority_at = if starts_with_folded(&chars, i, "://") {
+            out.push_str("://");
+            i += 3;
+            Some(i)
+        } else if starts_with_folded(&chars, i, "//")
+            && userinfo_end(&chars, i + 2).is_some_and(|end| {
+                chars[i + 2..end].iter().any(|c| fold_char(*c) == ':')
+                    || (i + 2..end).any(|j| matches!(decode_pct(&chars, j), Some((':', _))))
+            })
+        {
+            out.push_str("//");
+            i += 2;
+            Some(i)
+        } else {
+            None
+        };
+        if let Some(seg_at) = authority_at {
+            if let Some(end) = userinfo_end(&chars, seg_at) {
+                out.push_str(REDACTED);
+                out.push('@');
+                i = end;
+            }
+            // No userinfo: rescan the authority token by
+            // token so a query secret (`?token=...`) is
+            // still judged instead of emitted whole.
+            continue;
+        }
+        // Home-directory paths leak the username.
+        let home_prefix = ["/home/", "/var/home/", "/Users/", "/users/"]
+            .iter()
+            .find(|p| starts_with_folded(&chars, i, p));
+        if let Some(prefix) = home_prefix {
+            out.push('~');
+            i += prefix.len();
+            while i < chars.len()
+                && !matches!(
+                    fold_char(chars[i]),
+                    '/' | '\\' | ',' | ';' | ')' | ']' | '}'
+                )
+                && !chars[i].is_whitespace()
+                && quote_at(&chars, i).is_none()
+            {
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(chars[i], 'C' | 'c') && starts_with_folded(&chars, i + 1, ":\\users\\") {
+            out.push_str("~\\");
+            i += 9;
+            while i < chars.len() && chars[i] != '\\' && !chars[i].is_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+        // A quote before a key is just punctuation; emit it
+        // and let the key be judged.
+        if let Some((_, qlen)) = quote_at(&chars, i) {
+            out.extend(&chars[i..i + qlen]);
+            i += qlen;
+            continue;
+        }
+        if !is_token_start(&chars, i) {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let (end, mut normalized) = read_token(&chars, start);
+        i = end;
+        // Email / account identifier: token@domain.
+        if fold_char(chars.get(i).copied().unwrap_or('\0')) == '@' && is_token_start(&chars, i + 1)
+        {
+            let (domain_end, mut domain) = read_token(&chars, i + 1);
+            wipe_string(&mut domain);
+            wipe_string(&mut normalized);
+            out.push_str(REDACTED);
+            i = domain_end;
+            continue;
+        }
+        // XML secret element: <password attr="v">text</...>
+        if is_secret_key(&normalized) && start > 0 && fold_char(chars[start - 1]) == '<' {
+            out.extend(&chars[start..end]);
+            let mut self_closing = false;
+            while i < chars.len() && fold_char(chars[i]) != '>' {
+                if let Some((close, qlen)) = quote_at(&chars, i) {
+                    out.extend(&chars[i..i + qlen]);
+                    i += qlen;
+                    let content_at = i;
+                    while i < chars.len() && quote_close_len(&chars, i, close).is_none() {
+                        i += 1;
+                    }
+                    if i > content_at {
+                        out.push_str(REDACTED);
+                    }
+                    if let Some(clen) = quote_close_len(&chars, i, close) {
+                        out.extend(&chars[i..i + clen]);
+                        i += clen;
+                    }
+                } else {
+                    if fold_char(chars[i]) == '/'
+                        && chars.get(i + 1).is_some_and(|c| fold_char(*c) == '>')
+                    {
+                        self_closing = true;
+                    }
+                    out.push(chars[i]);
+                    i += 1;
+                }
+            }
+            if i < chars.len() {
+                out.push(chars[i]);
+                i += 1;
+                if !self_closing {
+                    let text_at = i;
+                    while i < chars.len() && fold_char(chars[i]) != '<' {
+                        i += 1;
+                    }
+                    if i > text_at {
+                        out.push_str(REDACTED);
+                    }
+                }
+            }
+            wipe_string(&mut normalized);
+            continue;
+        }
+        // Two-word keys: `api key = value`, `client secret: v`.
+        if matches!(
+            normalized.as_str(),
+            "api" | "client" | "access" | "refresh" | "private" | "auth" | "session"
+        ) {
+            let second_at = skip_sep_spaces(&chars, end);
+            if second_at > end && is_token_start(&chars, second_at) {
+                let (second_end, mut second) = read_token(&chars, second_at);
+                let valid = matches!(
+                    (normalized.as_str(), second.as_str()),
+                    ("api", "key")
+                        | ("client", "secret")
+                        | ("access", "token")
+                        | ("refresh", "token")
+                        | ("private", "key")
+                        | ("auth", "token")
+                        | ("session", "id")
+                        | ("session", "token")
+                );
+                wipe_string(&mut second);
+                if valid {
+                    if let Some((sep_end, colon)) = parse_separator(&chars, second_end) {
+                        out.extend(&chars[start..sep_end]);
+                        i = sep_end;
+                        redact_value(&chars, &mut i, &mut out, colon);
+                        wipe_string(&mut normalized);
+                        continue;
+                    }
+                }
+            }
+        }
+        let separator = parse_separator(&chars, end);
+        if is_secret_key(&normalized) {
+            if let Some((sep_end, colon)) = separator {
+                out.extend(&chars[start..sep_end]);
+                i = sep_end;
+                // `Authorization: Bearer <credential>`: keep
+                // the scheme word, redact what follows.
+                let scheme_at = skip_sep_spaces(&chars, i);
+                let (scheme_end, mut scheme) = if is_token_start(&chars, scheme_at) {
+                    read_token(&chars, scheme_at)
+                } else {
+                    (scheme_at, String::new())
+                };
+                if scheme == "bearer" || scheme == "basic" {
+                    out.extend(&chars[i..scheme_end]);
+                    i = scheme_end;
+                    redact_value(&chars, &mut i, &mut out, false);
+                } else if scheme == "digest" {
+                    out.extend(&chars[i..scheme_end]);
+                    i = scheme_end;
+                    if !redact_digest_params(&chars, &mut i, &mut out) {
+                        redact_value(&chars, &mut i, &mut out, false);
+                    }
+                } else if normalized
+                    .split(['-', '_', '.'])
+                    .any(|s| matches!(s, "authorization" | "cookie" | "cookie2"))
+                    || normalized.contains("authorization")
+                    || normalized.contains("cookie")
+                {
+                    // Whole header value: Digest params,
+                    // `sessionid=...; theme=...` and Token
+                    // schemes leak under first-token redaction.
+                    let value_at = skip_sep_spaces(&chars, i);
+                    out.extend(&chars[i..value_at]);
+                    i = value_at;
+                    if i < chars.len() {
+                        out.push_str(REDACTED);
+                        i = chars.len();
+                    }
+                } else {
+                    redact_value(&chars, &mut i, &mut out, colon);
+                }
+                wipe_string(&mut scheme);
+                wipe_string(&mut normalized);
+                continue;
+            }
+            // Flag shape: `--password value`.
+            if start >= 2
+                && fold_char(chars[start - 1]) == '-'
+                && fold_char(chars[start - 2]) == '-'
+                && end < chars.len()
+                && matches!(fold_char(chars[end]), ' ' | '\t')
+            {
+                out.extend(&chars[start..end]);
+                i = end;
+                redact_value(&chars, &mut i, &mut out, false);
+                wipe_string(&mut normalized);
+                continue;
+            }
+        }
+        // Standalone Bearer/Basic scheme.
+        if normalized == "bearer" || normalized == "basic" {
+            let mut value_at = end;
+            if chars.get(value_at).is_some_and(|c| fold_char(*c) == ':') {
+                value_at += 1;
+            }
+            let value_at = skip_sep_spaces(&chars, value_at);
+            let has_value = value_at > end
+                && value_at < chars.len()
+                && (quote_at(&chars, value_at).is_some() || is_secret_value_char(chars[value_at]));
+            if has_value {
+                out.extend(&chars[start..end]);
+                if chars.get(end).is_some_and(|c| fold_char(*c) == ':') {
+                    out.push(chars[end]);
+                    i = end + 1;
+                } else {
+                    i = end;
+                }
+                redact_value(&chars, &mut i, &mut out, false);
+                wipe_string(&mut normalized);
+                continue;
+            }
+        }
+        // Standalone Digest parameter list.
+        if normalized == "digest" {
+            out.extend(&chars[start..end]);
+            i = end;
+            let _ = redact_digest_params(&chars, &mut i, &mut out);
+            wipe_string(&mut normalized);
+            continue;
+        }
+        // Bare userinfo: user:pass@host (no scheme), incl.
+        // percent-encoded colon/at spellings. The whole
+        // userinfo goes: the user half is an identifier.
+        if let Some((sep_end, true)) = separator {
+            let mut j = sep_end;
+            let mut at_end = None;
+            while j < chars.len()
+                && !matches!(fold_char(chars[j]), '/' | '"' | '\'')
+                && !chars[j].is_whitespace()
+            {
+                if fold_char(chars[j]) == '@' {
+                    at_end = Some(j + 1);
+                    break;
+                }
+                if let Some((d, len)) = decode_pct(&chars, j) {
+                    if d == '@' {
+                        at_end = Some(j + len);
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if let Some(at_end) = at_end.filter(|_| j > sep_end) {
+                out.push_str(REDACTED);
+                out.push('@');
+                i = at_end;
+                wipe_string(&mut normalized);
+                continue;
+            }
+        }
+        if token_is_opaque_secret(&normalized) {
+            out.push_str(REDACTED);
+        } else {
+            out.extend(&chars[start..end]);
+        }
+        wipe_string(&mut normalized);
+    }
+    for c in &mut chars {
+        // SAFETY: volatile write through a valid reference;
+        // keeps the wipe from being optimised away.
+        unsafe { std::ptr::write_volatile(c, '\0') };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    out
 }
 
 /// `/etc/passwd`: no-follow, and on the opened fd root-owned,
@@ -843,17 +1646,28 @@ fn parse_passwd_capped(content: &str, cap: usize) -> (Vec<LoginUser>, PasswdPars
         sig_by_name.insert(username.to_string(), signature.clone());
         sig_by_uid.insert(uid, signature);
         // GECOS is display text other people can influence:
-        // sanitise and cap it before it reaches the window.
-        let gecos_name = sanitize_display_text(f[4].split(',').next().unwrap_or(""), 64);
+        // redact secret shapes before the cap, so a planted
+        // `password=...`/userinfo GECOS cannot leak a
+        // cap-cut prefix into the window (or past a
+        // downstream redactor that only sees the capped
+        // label).
+        let gecos_name = capped_redacted(f[4].split(',').next().unwrap_or(""), 64);
         // GECOS `&` expands to the capitalised username in
         // finger-style readers: show that name, not a bare
         // ampersand another desktop would render differently.
+        // Expansion runs on the redacted text and is
+        // re-redacted/re-capped: `&` as a secret value was
+        // already consumed by redaction, never expanded.
         let gecos_name = if gecos_name.contains('&') {
             let mut capitalised = username.to_string();
             if let Some(first) = capitalised.get_mut(..1) {
                 first.make_ascii_uppercase();
             }
-            sanitize_display_text(&gecos_name.replace('&', &capitalised), 64)
+            let mut expanded = gecos_name.replace('&', &capitalised);
+            wipe_string(&mut capitalised);
+            let out = capped_redacted(&expanded, 64);
+            wipe_string(&mut expanded);
+            out
         } else {
             gecos_name
         };
@@ -862,14 +1676,13 @@ fn parse_passwd_capped(content: &str, cap: usize) -> (Vec<LoginUser>, PasswdPars
         } else {
             gecos_name
         };
-        users.push(LoginUser::new(
-            username,
-            display,
-            uid,
-            shell,
-            format!("uid {uid} · {shell}"),
-            false,
-        ));
+        // The hint is displayed raw by the window: a shell
+        // under `/home/<user>/...` must not leak the
+        // username through it. Redact before its cap.
+        let mut hint_raw = format!("uid {uid} · {shell}");
+        let hint = capped_redacted(&hint_raw, 160);
+        wipe_string(&mut hint_raw);
+        users.push(LoginUser::new(username, display, uid, shell, hint, false));
     }
     if compat_all {
         // A bare compat row anywhere in the file means any
@@ -934,7 +1747,7 @@ fn parse_passwd_capped(content: &str, cap: usize) -> (Vec<LoginUser>, PasswdPars
 }
 
 /// Honest outcome of real user discovery.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum UsersDiscoveryStatus {
     Loaded {
         parse: PasswdParseStatus,
@@ -944,6 +1757,32 @@ pub enum UsersDiscoveryStatus {
     },
     Unreadable(String),
     UnsupportedPlatform,
+}
+
+/// Debug never carries the unreadable message: it is
+/// error/path text a caller could construct with a raw
+/// username or secret shape in it, whatever the
+/// constructor redacted. Length only, like `GreetdStep`.
+impl std::fmt::Debug for UsersDiscoveryStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UsersDiscoveryStatus::Loaded {
+                parse,
+                shells_rejected,
+            } => f
+                .debug_struct("Loaded")
+                .field("parse", parse)
+                .field("shells_rejected", shells_rejected)
+                .finish(),
+            UsersDiscoveryStatus::Unreadable(msg) => f
+                .debug_tuple("Unreadable")
+                .field(&format_args!("<redacted {} chars>", msg.chars().count()))
+                .finish(),
+            UsersDiscoveryStatus::UnsupportedPlatform => {
+                write!(f, "UnsupportedPlatform")
+            }
+        }
+    }
 }
 
 /// Read the real `/etc/passwd` (Unix). Returns the users plus an
@@ -1056,9 +1895,13 @@ pub fn discover_users_with_status() -> (Vec<LoginUser>, String, UsersDiscoverySt
                 );
             }
             Err(e) => {
-                // Bounded, spoof-stripped: the error reaches
-                // the window label and possibly a log.
-                let msg = sanitize_display_text(&e.to_string(), 160);
+                // Redacted before the cap, spoof-stripped:
+                // the error reaches the window label and
+                // possibly a log, and its path text can
+                // spell a secret shape.
+                let mut raw = e.to_string();
+                let msg = capped_redacted(&raw, 160);
+                wipe_string(&mut raw);
                 return (
                     Vec::new(),
                     format!("/etc/passwd unreadable: {msg}"),
@@ -1533,7 +2376,11 @@ fn parse_desktop_session_inner(
                 let Some(mut decoded) = desktop_string_unescape(value) else {
                     return None;
                 };
-                name = Some(WipedText(sanitize_display_text(&decoded, 80)));
+                // Redact before the 80-char cap: a planted
+                // `Name=password=...`/userinfo must not
+                // leak its cap-cut prefix to the window or
+                // past downstream label redactors.
+                name = Some(WipedText(capped_redacted(&decoded, 80)));
                 wipe_string(&mut decoded);
             }
             "Exec" if !seen_exec => {
@@ -2225,30 +3072,52 @@ fn discover_sessions_capped_with_existing(
         SessionKind::X11 => 1,
         SessionKind::Sample => 2,
     };
-    let mut name_counts: std::collections::BTreeMap<(String, u8), usize> =
-        std::collections::BTreeMap::new();
+    // Manual counts (<= MAX_SESSIONS rows): a map entry
+    // call would drop the duplicate lowercase-name key
+    // copy intact; here every copy is wiped.
+    let mut name_counts: Vec<((String, u8), usize)> = Vec::new();
     for session in &sessions {
-        *name_counts
-            .entry((session.name.to_lowercase(), kind_key(session.kind)))
-            .or_insert(0) += 1;
+        let mut key = (session.name.to_lowercase(), kind_key(session.kind));
+        match name_counts.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, count)) => {
+                *count += 1;
+                wipe_string(&mut key.0);
+            }
+            None => name_counts.push((key, 1)),
+        }
     }
     let mut kept: Vec<DesktopSession> = Vec::with_capacity(sessions.len());
     for mut session in sessions {
-        let key = (session.name.to_lowercase(), kind_key(session.kind));
-        if name_counts.get(&key).copied().unwrap_or(0) > 1 {
+        let mut key = (session.name.to_lowercase(), kind_key(session.kind));
+        let ambiguous = name_counts
+            .iter()
+            .find(|(k, _)| *k == key)
+            .is_some_and(|(_, count)| *count > 1);
+        wipe_string(&mut key.0);
+        if ambiguous {
             status.sessions_ambiguous += 1;
             wipe_desktop_session(&mut session);
         } else {
             kept.push(session);
         }
     }
-    let mut sessions = kept;
+    let sessions = kept;
     for (mut name, _) in name_counts {
         wipe_string(&mut name.0);
     }
-    // Cached key: lowercasing both names per comparison
-    // multiplied allocation by the comparison count.
-    sessions.sort_by_cached_key(|session| (session.name.to_lowercase(), session.id.clone()));
+    // Decorated sort with wiped keys: `sort_by_cached_key`
+    // dropped its lowercase-name/id key copies intact.
+    let mut decorated: Vec<((String, String), DesktopSession)> = sessions
+        .into_iter()
+        .map(|session| ((session.name.to_lowercase(), session.id.clone()), session))
+        .collect();
+    decorated.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut sessions: Vec<DesktopSession> = Vec::with_capacity(decorated.len());
+    for (mut key, session) in decorated {
+        wipe_string(&mut key.0);
+        wipe_string(&mut key.1);
+        sessions.push(session);
+    }
     // Probe caches duplicate Exec/TryExec text; claim sets
     // duplicate every id seen. Wipe, don't drop intact.
     for (mut key, _) in exec_cache.into_iter().chain(tryexec_cache) {
@@ -2272,7 +3141,7 @@ pub fn discover_sessions_with_status() -> (Vec<DesktopSession>, String, SessionD
     let dirs = session_dirs();
     // Existing dirs are what the scan saw, not a re-probe
     // after it: the label must describe this scan.
-    let (sessions, status, existing) = discover_sessions_capped_with_existing(
+    let (sessions, status, mut existing) = discover_sessions_capped_with_existing(
         &dirs,
         MAX_SESSION_ENTRIES_SCANNED,
         MAX_SESSION_ENTRIES_SCANNED,
@@ -2289,8 +3158,16 @@ pub fn discover_sessions_with_status() -> (Vec<DesktopSession>, String, SessionD
             sessions.len()
         )
     } else {
-        format!("{}: {} session(s)", existing.join(", "), sessions.len())
+        let mut joined = existing.join(", ");
+        let label = format!("{}: {} session(s)", joined, sessions.len());
+        wipe_string(&mut joined);
+        label
     };
+    // Dir labels are redacted already; wipe the copies
+    // rather than dropping them intact.
+    for dir_label in &mut existing {
+        wipe_string(dir_label);
+    }
     if status.truncated {
         label.push_str(" (scan truncated at budget)");
     }
@@ -4078,5 +4955,119 @@ mod login9_tests {
         assert_eq!(users.len(), 1);
         assert!(status.truncated, "{status:?}");
         assert_eq!(status.rows_rejected, 0, "{status:?}");
+    }
+}
+
+#[cfg(test)]
+mod login10_tests {
+    use super::*;
+
+    #[test]
+    fn login10_redact_before_cap_no_partial_secret() {
+        // Secret straddling the cap: no prefix survives.
+        let label = format!("{} password={}", "A".repeat(50), "hunter2".repeat(10));
+        let out = capped_redacted(&label, 64);
+        assert!(!out.contains("hunter"), "{out:?}");
+        assert!(out.chars().count() <= 64, "{out:?}");
+        // Redaction shrinks a long secret so following text
+        // is judged/shown instead of cut away unseen.
+        let label = format!("password={} Alice", "hunter2".repeat(20));
+        let out = capped_redacted(&label, 64);
+        assert!(out.contains("Alice") && out.contains(REDACTED), "{out:?}");
+        assert!(!out.contains("hunter"), "{out:?}");
+        // Ordinary labels stand.
+        for label in ["Alice", "Token Ring", "Password entry", "GNOME (Wayland)"] {
+            assert_eq!(capped_redacted(label, 64), label);
+        }
+    }
+
+    #[test]
+    fn login10_userinfo_and_key_grammar_redacted() {
+        let cases = [
+            "https://alice:hunter2@example.com/x",
+            "https://alice@example.com/x",
+            "//alice:hunter2@example.com/x",
+            "alice:hunter2@example.com",
+            "alice%3Ahunter2%40example.com",
+            "password=hunter2",
+            "Password: hunter two, retry",
+            "\"password\": \"hunter two\"",
+            "my_password = hunter2",
+            "x-api-key: hunter2",
+            "accessToken=hunter2",
+            "clientSecret=hunter2",
+            "api key = hunter2",
+            "password[0]=hunter2",
+            "password1=hunter2",
+            "--password hunter2",
+            "pass%77ord=hunter2",
+            "pass%2577ord=hunter2",
+            "password%3Dhunter2",
+            "ｐａｓｓｗｏｒｄ＝hunter2",
+            "p\u{0430}ssword=hunter2",
+            "pass\u{200b}word=hunter2",
+            "Authorization: Bearer hunter2",
+            "Bearer hunter2",
+            "Cookie: sessionid=hunter2; theme=dark",
+            "Digest username=\"alice\", response=\"hunter2\"",
+            "alice@example.com",
+            "/home/alice/Documents",
+            "<password>hunter2</password>",
+        ];
+        for case in cases {
+            let out = capped_redacted(case, 160);
+            assert!(!out.contains("hunter"), "{case:?} -> {out:?}");
+            assert!(!out.contains("alice"), "{case:?} -> {out:?}");
+        }
+        // A port + path is not userinfo.
+        assert_eq!(
+            capped_redacted("https://example.com:8080/path", 160),
+            "https://example.com:8080/path"
+        );
+    }
+
+    #[test]
+    fn login10_gecos_session_name_and_hint_redacted_before_cap() {
+        let secret = "hunter2".repeat(12);
+        let content =
+            format!("alice:x:1000:1000:password={secret}:/home/alice:/home/alice/bin/bash\n");
+        let users = parse_passwd(&content);
+        assert_eq!(users.len(), 1);
+        assert!(
+            !users[0].display_name.contains("hunter"),
+            "{:?}",
+            users[0].display_name
+        );
+        assert!(!users[0].hint.contains("alice"), "{:?}", users[0].hint);
+        assert!(users[0].hint.contains("~/bin/bash"), "{:?}", users[0].hint);
+
+        let text = format!(
+            "[Desktop Entry]\nType=Application\nName=https://alice:{secret}@example.com\nExec=true\n"
+        );
+        let session = parse_desktop_session("x", &text, SessionKind::Wayland, "/x").unwrap();
+        assert!(!session.name.contains("hunter"), "{:?}", session.name);
+        assert!(!session.name.contains("alice"), "{:?}", session.name);
+        assert!(session.name.chars().count() <= 80);
+    }
+
+    #[test]
+    fn login10_path_label_and_status_debug_redacted() {
+        let label = safe_path_label(Path::new("/home/alice/password=hunter2/wayland-sessions"));
+        assert!(
+            !label.contains("alice") && !label.contains("hunter"),
+            "{label:?}"
+        );
+        // Debug carries no raw message even when a caller
+        // constructs the status with secret-shaped text.
+        let status = UsersDiscoveryStatus::Unreadable("alice password=hunter2".into());
+        let shown = format!("{status:?}");
+        assert!(
+            !shown.contains("alice") && !shown.contains("hunter"),
+            "{shown}"
+        );
+        assert!(shown.contains("redacted"), "{shown}");
+        // Numeric statuses keep their honest Debug.
+        let shown = format!("{:?}", PasswdParseStatus::default());
+        assert!(shown.contains("truncated"), "{shown}");
     }
 }

@@ -2671,3 +2671,33 @@ mod login_depth2_tests {
         assert_eq!(back, prefs);
     }
 }
+
+#[cfg(test)]
+mod login_residual_persist_tests {
+    use super::*;
+
+    #[test]
+    fn residual_serialize_and_debug_never_carry_secret_shaped_values() {
+        // Fields are public: a secret-shaped value assigned
+        // by mistake must not reach the prefs file (the
+        // username/session-id predicates refuse it) or a
+        // Debug log line (presence only).
+        let mut prefs = GreeterPrefs::default();
+        prefs.last_user = Some("password=hunter2x".into());
+        prefs.last_session = Some("gnome;token=hunter2x".into());
+        prefs.locale_code = Some("hunter2x".into());
+        let text = prefs.serialize();
+        assert!(!text.contains("hunter2x"), "{text:?}");
+        let dbg = format!("{prefs:?}");
+        assert!(!dbg.contains("hunter2x"), "{dbg}");
+        assert!(dbg.contains("last_user: true"), "{dbg}");
+        // Load status Debug is kind-only, never a path.
+        assert_eq!(
+            format!(
+                "{:?}",
+                PrefsLoadStatus::IoError(std::io::ErrorKind::PermissionDenied)
+            ),
+            "IoError(PermissionDenied)"
+        );
+    }
+}

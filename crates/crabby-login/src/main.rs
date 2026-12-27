@@ -52,7 +52,7 @@ use crabby_login::model::{
     SubmitResult, UnavailableAuthenticator, SHAKE_DURATION_MS,
 };
 use crabby_login::persist::{default_path, GreeterPrefs, PrefsLoadStatus};
-use crabby_login::sanitize_display_text;
+use crabby_login::shell::{sanitize_identity_display, sanitize_redacted};
 use crabby_suite_ui::{app_palette, app_palette_with_accent, load_shared_accent, AccentChoice};
 
 /// Family-limits gate from `CRABBY_FAMILY_GATE_FILE`, when set:
@@ -263,11 +263,17 @@ fn parse_render_size(s: &str) -> Option<(u32, u32)> {
         .and((720..=2160).contains(&h).then_some((w, h)))
 }
 
-/// Sanitize + cap a display string (user/session names,
-/// sources, announcements, error text) before it reaches the
-/// screen or stderr: control/bidi/format-spoof characters
-/// from passwd/desktop files or a PAM message must not spoof
-/// the greeter, and no string is echoed unbounded.
+/// Sanitise wide, secret-redact, then cap a display string
+/// (user/session names, sources, announcements, status,
+/// error text) before it reaches the screen or stderr:
+/// control/bidi/format-spoof characters from passwd/desktop
+/// files or a PAM message must not spoof the greeter, a
+/// secret straddling the cap leaks no prefix, shrinkage
+/// cannot pull a second secret into view, and no string is
+/// echoed unbounded. Renderer fit/wrap only ever narrow
+/// this already-redacted text; composites below are built
+/// from pre-cleaned parts and never re-cleaned at a wider
+/// cap (re-clean expansion).
 /// Prefix retained PAM info/error notices to the status
 /// that follows them (login7): acknowledging a notice to
 /// greetd must not erase it before a frame is drawn.
@@ -280,7 +286,25 @@ fn with_notices(notices: &[String], status: String) -> String {
 }
 
 fn clean(text: &str, max_chars: usize) -> String {
-    sanitize_display_text(text, max_chars)
+    sanitize_redacted(text, max_chars)
+}
+
+/// Username/session-id half of a locally rendered row: the
+/// identity is deliberately shown to the person at the
+/// keyboard, but secret shapes in a forged field still
+/// redact before the cap.
+fn clean_identity(text: &str, max_chars: usize) -> String {
+    sanitize_identity_display(text, max_chars)
+}
+
+/// `username (sample) - hint` from pre-cleaned parts.
+fn user_sub_line(username: &str, sample: bool, hint: &str) -> String {
+    format!(
+        "{}{} - {}",
+        clean_identity(username, 48),
+        if sample { " (sample)" } else { "" },
+        clean(hint, 48)
+    )
 }
 
 /// Wipe a `String` copy of a visible PAM answer after drawing.
@@ -829,10 +853,16 @@ impl App {
                     Ok(msg) => notes.push(clean(&msg, 200)),
                     Err(e) => {
                         if e.starts_with("APPLIED_UNVERIFIED:") {
-                            notes.push(format!("remembered keyboard applied but unverified: {e}"));
+                            notes.push(format!(
+                                "remembered keyboard applied but unverified: {}",
+                                clean(&e, 200)
+                            ));
                         } else {
                             self.locale.keyboard = 0;
-                            notes.push(format!("remembered keyboard not applied: {e}"));
+                            notes.push(format!(
+                                "remembered keyboard not applied: {}",
+                                clean(&e, 200)
+                            ));
                         }
                     }
                 }
@@ -859,7 +889,10 @@ impl App {
                                 A11yTool::OnScreenKeyboard => self.a11y.on_screen_keyboard = false,
                                 A11yTool::Magnifier => self.a11y.magnifier = false,
                             }
-                            notes.push(format!("remembered {label} not applied: {e}"));
+                            notes.push(format!(
+                                "remembered {label} not applied: {}",
+                                clean(&e, 200)
+                            ));
                         }
                     }
                 }
@@ -2152,13 +2185,17 @@ impl App {
                                 // effect: keep it selected,
                                 // say unverified (login4).
                                 format!(
-                                    "Keyboard {} ({}) applied but unverified: {rest}",
-                                    failed.name, failed.code
+                                    "Keyboard {} ({}) applied but unverified: {}",
+                                    failed.name,
+                                    failed.code,
+                                    clean(rest, 200)
                                 )
                             } else {
                                 let msg = format!(
-                                    "Keyboard {} ({}) not applied: {e}",
-                                    failed.name, failed.code
+                                    "Keyboard {} ({}) not applied: {}",
+                                    failed.name,
+                                    failed.code,
+                                    clean(&e, 200)
                                 );
                                 self.locale.keyboard = prev_keyboard;
                                 msg
@@ -2186,13 +2223,17 @@ impl App {
                                 // effect: keep it selected,
                                 // say unverified (login4).
                                 format!(
-                                    "Keyboard {} ({}) applied but unverified: {rest}",
-                                    failed.name, failed.code
+                                    "Keyboard {} ({}) applied but unverified: {}",
+                                    failed.name,
+                                    failed.code,
+                                    clean(rest, 200)
                                 )
                             } else {
                                 let msg = format!(
-                                    "Keyboard {} ({}) not applied: {e}",
-                                    failed.name, failed.code
+                                    "Keyboard {} ({}) not applied: {}",
+                                    failed.name,
+                                    failed.code,
+                                    clean(&e, 200)
                                 );
                                 self.locale.keyboard = prev_keyboard;
                                 msg
@@ -3101,15 +3142,7 @@ fn draw_greeter_panel(
             pal.ink,
             true,
         );
-        let sub = clean(
-            &format!(
-                "{}{} - {}",
-                user.username,
-                if user.sample { " (sample)" } else { "" },
-                user.hint
-            ),
-            96,
-        );
+        let sub = user_sub_line(&user.username, user.sample, &user.hint);
         text.draw_center(
             p,
             &text.fit(&sub, type_token(12.5), w - space_token(40.0)),
@@ -3391,7 +3424,7 @@ fn draw_greeter_panel(
         let session_name = app
             .controller
             .current_session()
-            .map(|s| clean(&format!("{} ({})", s.name, s.kind.label()), 80))
+            .map(|s| format!("{} ({})", clean(&s.name, 64), s.kind.label()))
             .unwrap_or_else(|| "none".into());
         let lines: [String; 8] = if app.greetd {
             [
@@ -3627,15 +3660,7 @@ fn draw_side_cards(
         text.draw(
             p,
             &text.fit(
-                &clean(
-                    &format!(
-                        "{}{} - {}",
-                        u.username,
-                        if u.sample { " (sample)" } else { "" },
-                        u.hint
-                    ),
-                    96,
-                ),
+                &user_sub_line(&u.username, u.sample, &u.hint),
                 type_token(12.0),
                 w - space_token(160.0),
             ),
@@ -3774,14 +3799,11 @@ fn draw_side_cards(
             type_token(14.0),
             pal.ink,
         );
-        let right = clean(
-            &if s.is_sample() {
-                format!("{} - sample", s.kind.label())
-            } else {
-                format!("{} - {}", s.kind.label(), s.id)
-            },
-            64,
-        );
+        let right = if s.is_sample() {
+            format!("{} - sample", s.kind.label())
+        } else {
+            format!("{} - {}", s.kind.label(), clean_identity(&s.id, 48))
+        };
         text.draw_right(
             p,
             &text.fit(&right, type_token(12.0), (w - space_token(260.0)).max(0.0)),
@@ -4163,19 +4185,17 @@ fn draw_signed_in_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
         Color::WHITE,
     );
     let user = clean(
-        &app.controller
+        app.controller
             .current_user()
-            .map(|u| u.display_name.clone())
+            .map(|u| u.display_name.as_str())
             .unwrap_or_default(),
         64,
     );
-    let session = clean(
-        &app.controller
-            .current_session()
-            .map(|s| format!("{} ({})", s.name, s.kind.label()))
-            .unwrap_or_default(),
-        80,
-    );
+    let session = app
+        .controller
+        .current_session()
+        .map(|s| format!("{} ({})", clean(&s.name, 64), s.kind.label()))
+        .unwrap_or_default();
     let lines = [
         "The demo stub accepted the entry without verifying".to_string(),
         "anything. No credential was checked, nothing was".into(),
@@ -4857,7 +4877,7 @@ fn main() {
     let env_or_exit = |name: &str| match env_string(name) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("crabby-login: {e}");
+            eprintln!("crabby-login: {}", clean(&e, 200));
             std::process::exit(2);
         }
     };
@@ -4875,14 +4895,14 @@ fn main() {
         // Shared appearance.accent seeds; per-app env wins.
         Ok(v) => v.unwrap_or_else(load_shared_accent),
         Err(e) => {
-            eprintln!("crabby-login: {e}");
+            eprintln!("crabby-login: {}", clean(&e, 200));
             std::process::exit(2);
         }
     };
     let ui_state = match env_ui_state(std::env::var_os("CRABBY_LOGIN_STATE")) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("crabby-login: {e}");
+            eprintln!("crabby-login: {}", clean(&e, 200));
             std::process::exit(2);
         }
     };
@@ -4904,7 +4924,7 @@ fn main() {
     };
     let env_render = env_or_exit("CRABBY_LOGIN_RENDER").map(|v| {
         if let Err(e) = check_path_value("CRABBY_LOGIN_RENDER", &v) {
-            eprintln!("crabby-login: {e}");
+            eprintln!("crabby-login: {}", clean(&e, 200));
             std::process::exit(2);
         }
         v
@@ -4929,7 +4949,7 @@ fn main() {
     let mut greetd_session = None;
     if args.greetd {
         if let Err(e) = validate_greetd_sock_shape(std::env::var_os("GREETD_SOCK").as_deref()) {
-            eprintln!("crabby-login: {e}");
+            eprintln!("crabby-login: {}", clean(&e, 200));
             std::process::exit(2);
         }
         match GreetdSession::connect_env() {
@@ -4968,7 +4988,7 @@ fn main() {
     };
     let env_prefs = env_or_exit("CRABBY_LOGIN_PREFS").map(|v| {
         if let Err(e) = check_path_value("CRABBY_LOGIN_PREFS", &v) {
-            eprintln!("crabby-login: {e}");
+            eprintln!("crabby-login: {}", clean(&e, 200));
             std::process::exit(2);
         }
         v
@@ -6887,5 +6907,32 @@ mod login9_tests {
         assert!(env_ui_state(Some("x".repeat(65).into())).is_err());
         let (gate, error) = family_gate_from_path(Some(std::ffi::OsString::from("x".repeat(4097))));
         assert!(gate.is_none() && error.is_some());
+    }
+}
+
+#[cfg(test)]
+mod login_residual_main_tests {
+    use super::*;
+
+    #[test]
+    fn residual_clean_redacts_before_cap_and_reclean_is_idempotent() {
+        // Status/announcement cap straddle.
+        let status = format!("{} alice:hunter2x@example.com", "A".repeat(230));
+        let out = clean(&status, 240);
+        assert!(!out.contains("alice") && !out.contains("hunter"), "{out}");
+        // Shrinkage: long secret pulls a second secret in.
+        let status = format!("password={} alice:hunter2x@example.com", "x".repeat(1900));
+        let out = clean(&status, 240);
+        assert!(!out.contains("alice") && !out.contains("hunter"), "{out}");
+        // Re-clean at render cap keeps suffix/instructions.
+        let once = clean("password=hunter2x. Enter your password.", 240);
+        assert_eq!(clean(&once, 240), once);
+        assert!(once.contains("Enter your password."), "{once}");
+        // Local identity row: user@domain shown, hint secret gone.
+        let sub = user_sub_line("alice@example.com", false, "token=hunter2x");
+        assert!(sub.contains("alice@example.com"), "{sub}");
+        assert!(!sub.contains("hunter2x"), "{sub}");
+        let sub = user_sub_line("alice:hunter2x@example.com", false, "hint");
+        assert!(!sub.contains("hunter2x"), "{sub}");
     }
 }
