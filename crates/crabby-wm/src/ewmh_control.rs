@@ -647,15 +647,7 @@ fn parse_window_id(s: &str) -> Result<u64, String> {
 }
 
 fn parse_canon_i32(s: &str) -> Option<i32> {
-    let digits = s.strip_prefix('-').unwrap_or(s);
-    if digits.is_empty()
-        || !digits.bytes().all(|b| b.is_ascii_digit())
-        || (digits.len() > 1 && digits.starts_with('0'))
-        || s == "-0"
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_i32_option(s)
 }
 
 /// Parse the CLI spec (desktops are 1-based here, as users see
