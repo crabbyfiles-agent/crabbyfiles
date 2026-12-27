@@ -301,12 +301,12 @@ pub use grouping::{
     civil_from_days, date_bucket, days_from_civil, group_entries, grouped_content_height,
     grouped_grid_cell_top, grouped_grid_cell_top_with_tops, grouped_grid_col,
     grouped_grid_content_height, grouped_grid_header_top, grouped_grid_header_tops,
-    grouped_grid_hit, grouped_header_top, grouped_hit, grouped_row_top, grouped_visible_order,
-    is_structured_filter_query, local_day, local_utc_offset_minutes, name_bucket, parse_date,
-    parse_filter_query, parse_size, posix_tz_utc_offset_minutes, size_bucket, sort_entries_spec,
-    summarize_selection, tzif_utc_offset_minutes, weekday_mon0, wildcard_match, CollapsedGroups,
-    EntryFilter, EntryGroup, FilterParseError, FolderPlacement, GroupHeader, GroupKey, GroupedHit,
-    GroupedVisible, SelectionSummary, SortLevel, SortSpec,
+    grouped_grid_hit, grouped_grid_hit_with_tops, grouped_header_top, grouped_hit, grouped_row_top,
+    grouped_visible_order, is_structured_filter_query, local_day, local_utc_offset_minutes,
+    name_bucket, parse_date, parse_filter_query, parse_size, posix_tz_utc_offset_minutes,
+    size_bucket, sort_entries_spec, summarize_selection, tzif_utc_offset_minutes, weekday_mon0,
+    wildcard_match, CollapsedGroups, EntryFilter, EntryGroup, FilterParseError, FolderPlacement,
+    GroupHeader, GroupKey, GroupedHit, GroupedVisible, SelectionSummary, SortLevel, SortSpec,
 };
 pub use index::{
     CrawlStats, FileIndex, IndexError, IndexOptions, IndexedEntry, RankedHit, SearchHit,
