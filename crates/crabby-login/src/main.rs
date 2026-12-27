@@ -80,6 +80,17 @@ fn family_gate_from_path(
             Some("CRABBY_FAMILY_GATE_FILE is set but empty".into()),
         );
     }
+    if path.len() > 4096 {
+        // Oversize configured path: fail closed by name,
+        // never hand an unbounded path to the loader.
+        eprintln!(
+            "crabby-login: warning: CRABBY_FAMILY_GATE_FILE path is oversize; failing closed"
+        );
+        return (
+            None,
+            Some("CRABBY_FAMILY_GATE_FILE path is oversize".into()),
+        );
+    }
     let path = std::path::PathBuf::from(path);
     match load_family_gate(&path) {
         Ok(gate) => (Some(gate), None),
@@ -185,6 +196,9 @@ fn env_accent(raw: Option<std::ffi::OsString>) -> Result<Option<AccentChoice>, S
     match raw {
         None => Ok(None),
         Some(v) => {
+            if v.len() > 64 {
+                return Err("unknown CRABBY_LOGIN_ACCENT (coral|teal|navy)".into());
+            }
             let v = v
                 .into_string()
                 .map_err(|_| "CRABBY_LOGIN_ACCENT is not valid UTF-8".to_string())?;
@@ -199,6 +213,9 @@ fn env_ui_state(raw: Option<std::ffi::OsString>) -> Result<Option<UiState>, Stri
     match raw {
         None => Ok(None),
         Some(v) => {
+            if v.len() > 64 {
+                return Err("unknown CRABBY_LOGIN_STATE (empty|error|loading|dialog)".into());
+            }
             let v = v
                 .into_string()
                 .map_err(|_| "CRABBY_LOGIN_STATE is not valid UTF-8".to_string())?;
@@ -212,10 +229,28 @@ fn env_ui_state(raw: Option<std::ffi::OsString>) -> Result<Option<UiState>, Stri
         }
     }
 }
+/// Exact theme spelling only: a case-folded alias is not
+/// the documented name (argv, env and hit ids agree).
+fn theme_exact(name: &str) -> Option<ThemeKind> {
+    match name {
+        "light" => Some(ThemeKind::Light),
+        "dark" => Some(ThemeKind::Dark),
+        "glass" => Some(ThemeKind::Glass),
+        _ => None,
+    }
+}
+
 fn parse_render_size(s: &str) -> Option<(u32, u32)> {
+    // Canonical `WxH` only, bounded before scanning: the
+    // longest in-range spelling is "3840x2160".
+    if s.len() > 9 {
+        return None;
+    }
     let (w, h) = s.split_once('x')?;
     if w.is_empty()
         || h.is_empty()
+        || w.starts_with('0')
+        || h.starts_with('0')
         || !w.bytes().all(|b| b.is_ascii_digit())
         || !h.bytes().all(|b| b.is_ascii_digit())
     {
@@ -262,6 +297,90 @@ fn wipe_string(value: &mut String) {
 /// entry) may sit idle before the conversation is cancelled
 /// and the secure buffer wiped.
 const PROMPT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Minimum dwell before a power confirmation can be
+/// accepted: the second click of a double-click that opened
+/// the dialog (or a queued release over the confirm button)
+/// must not confirm an action that was never seen.
+const POWER_CONFIRM_DWELL: Duration = Duration::from_millis(300);
+
+fn confirm_dwell_elapsed(armed_at: Option<Instant>, now: Instant) -> bool {
+    // No arm time (forged/legacy dialog) never confirms.
+    armed_at.is_some_and(|t| now.duration_since(t) >= POWER_CONFIRM_DWELL)
+}
+
+/// Chord guard: modified keys must not masquerade as the
+/// plain greeter keys. Ctrl/Alt/Meta+Enter never submits,
+/// Alt+Escape never cancels, Ctrl+Backspace never edits.
+/// Shift+Backspace stays editing (shift is part of typing);
+/// Tab keeps its two documented forms (plain/shift cycles
+/// users, Ctrl/Ctrl+Shift cycles sessions), never Alt/Meta.
+fn chord_allows(key: PKey, modifiers: platform::Modifiers) -> bool {
+    let no_chord = !modifiers.ctrl && !modifiers.alt && !modifiers.meta;
+    match key {
+        PKey::Tab => !modifiers.alt && !modifiers.meta,
+        PKey::Backspace => no_chord,
+        PKey::Enter | PKey::Escape => no_chord && !modifiers.shift,
+        _ => false,
+    }
+}
+
+/// A mouse press bound to the app state generation it
+/// started in. Any intervening activation, submit, entry
+/// edit, conversation step or tick transition bumps the
+/// generation, so a release cannot fire a target from a
+/// previous dialog/state (e.g. confirm of a reopened power
+/// dialog) even when the hit id is the same.
+struct Press {
+    id: String,
+    generation: u64,
+}
+
+fn release_activates(pressed: Option<&Press>, released: Option<&str>, generation: u64) -> bool {
+    match (pressed, released) {
+        (Some(p), Some(id)) => p.id == id && p.generation == generation,
+        _ => false,
+    }
+}
+
+fn mouse_modifiers_clean(modifiers: platform::Modifiers) -> bool {
+    !modifiers.ctrl && !modifiers.alt && !modifiers.meta && !modifiers.shift
+}
+
+/// True when `rect` lies fully inside `container` (finite
+/// geometry only): a control clipped by its card/dialog/
+/// window registers no hit, so invisible or spilled parts
+/// never steal clicks from what is actually drawn on top.
+/// For the power dialog this is cancel-only when confirm
+/// is the clipped button.
+fn rect_inside(rect: Rect, container: Rect) -> bool {
+    let eps = 0.5;
+    rect.x().is_finite()
+        && rect.y().is_finite()
+        && rect.width() > 0.0
+        && rect.height() > 0.0
+        && rect.x() >= container.x() - eps
+        && rect.y() >= container.y() - eps
+        && rect.right() <= container.right() + eps
+        && rect.bottom() <= container.bottom() + eps
+}
+
+fn rect_intersect(a: Rect, b: Rect) -> Rect {
+    let x = a.x().max(b.x());
+    let y = a.y().max(b.y());
+    Rect::new(
+        x,
+        y,
+        (a.right().min(b.right()) - x).max(0.0),
+        (a.bottom().min(b.bottom()) - y).max(0.0),
+    )
+}
+
+fn push_hit(hits: &mut Hits, rect: Rect, id: impl Into<String>, container: Rect) {
+    if rect_inside(rect, container) {
+        hits.push(rect, id);
+    }
+}
 
 /// Clock source. Frozen only for demo/render QA (`--now`,
 /// `--state`, `--demo`); otherwise the wall clock is read
@@ -373,16 +492,34 @@ struct App {
     enter_down: bool,
     last_submit: Option<Instant>,
     real_readout: bool,
+    /// State generation for press/release binding: bumped
+    /// by every activation, submit, entry edit, greetd step
+    /// and tick transition (see `Press`).
+    state_generation: u64,
+    /// When the live power confirmation was armed, for the
+    /// confirm dwell; `None` never confirms.
+    power_armed_at: Option<Instant>,
 }
 
-/// Binding for an in-progress greetd conversation.
-#[derive(Clone, PartialEq, Eq)]
+/// Binding for an in-progress greetd conversation. The
+/// session `Exec` line is part of the binding (revalidated
+/// at session start, not just the session id): an `Exec`
+/// can embed tokens, so the copy is never cloned, never
+/// debugged, and wipes itself on drop.
 struct PendingAuth {
     username: String,
     uid: u32,
     session_id: String,
+    session_exec: String,
     locale_code: String,
     keyboard_code: String,
+}
+
+impl Drop for PendingAuth {
+    fn drop(&mut self) {
+        wipe_string(&mut self.username);
+        wipe_string(&mut self.session_exec);
+    }
 }
 
 /// Merge desired prefs over the on-disk prefs, field by
@@ -510,10 +647,12 @@ impl App {
         };
         let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
             .iter()
-            .filter_map(|k| std::env::var(k).ok())
             // A locale tag is short; a megabyte env value is
-            // not scanned or stored as one.
-            .find(|v| !v.trim().is_empty() && v.len() <= 64)
+            // refused by length before it is copied/scanned.
+            .filter_map(|k| std::env::var_os(k))
+            .filter(|v| v.len() <= 64)
+            .filter_map(|v| v.into_string().ok())
+            .find(|v| !v.trim().is_empty())
             .map(|l| LocalePicker::from_lang(&l))
             .unwrap_or_default();
         let mut app = Self {
@@ -568,6 +707,8 @@ impl App {
             enter_down: false,
             last_submit: None,
             real_readout: real,
+            state_generation: 0,
+            power_armed_at: None,
         };
         app.apply_prefs();
         app.prefs_baseline = app.desired_prefs();
@@ -832,6 +973,7 @@ impl App {
             }
             SeedState::Power => {
                 self.power.request_at(PowerAction::ShutDown, now);
+                self.arm_power_confirm();
                 self.status =
                     "Power actions are planned and confirmed, never executed here.".into();
             }
@@ -848,11 +990,22 @@ impl App {
         }
     }
 
+    fn bump_generation(&mut self) {
+        self.state_generation = self.state_generation.wrapping_add(1);
+    }
+
+    /// Arm the confirm dwell for a just-opened power dialog.
+    fn arm_power_confirm(&mut self) {
+        self.power_armed_at = Some(Instant::now());
+        self.bump_generation();
+    }
+
     /// Wipe the entry and forget when it was typed, so no
     /// idle-clock residue survives a submit/cancel/switch.
     fn clear_entry_state(&mut self) {
         self.controller.entry_clear();
         self.last_entry_input = None;
+        self.bump_generation();
     }
 
     fn click(&mut self, pt: Point) {
@@ -862,6 +1015,7 @@ impl App {
     }
 
     fn submit(&mut self) {
+        self.bump_generation();
         let now_i = Instant::now();
         if self
             .last_submit
@@ -953,6 +1107,7 @@ impl App {
     /// error) means the stream state is unknown, so it is
     /// dropped and the next attempt reconnects.
     fn cancel_greetd(&mut self, reason: &str) {
+        self.bump_generation();
         self.clear_entry_state();
         self.prompt = None;
         self.prompt_deadline = None;
@@ -988,6 +1143,7 @@ impl App {
     /// answer/start errors so greetd is not left holding an
     /// authenticated-but-abandoned conversation (login3).
     fn drop_greetd_with_cancel(&mut self) {
+        self.bump_generation();
         self.clear_entry_state();
         self.prompt = None;
         self.prompt_deadline = None;
@@ -1007,6 +1163,7 @@ impl App {
     /// PAM prompt deadline is an idle deadline, not an
     /// absolute one (login4).
     fn note_entry_input(&mut self) {
+        self.bump_generation();
         let now = Instant::now();
         self.last_entry_input = Some(now);
         if self.prompt.is_some() {
@@ -1034,6 +1191,7 @@ impl App {
     /// excess/controls whole, roll back on refusal. One
     /// trailing newline is a paste artefact and is dropped.
     fn push_text(&mut self, text: &str) {
+        self.bump_generation();
         let body = text
             .strip_suffix("\r\n")
             .or_else(|| text.strip_suffix('\n'))
@@ -1195,6 +1353,7 @@ impl App {
             changed = true;
         }
         if changed {
+            self.bump_generation();
             self.clear_entry_state();
             self.status =
                 "Selected user/session changed on disk; selection reset, entry wiped.".into();
@@ -1244,6 +1403,8 @@ impl App {
             if expired {
                 self.power.cancel();
                 self.power_planned_deadline = None;
+                self.power_armed_at = None;
+                self.bump_generation();
                 self.status = "Power confirmation expired; nothing was planned or executed.".into();
             }
         }
@@ -1372,6 +1533,7 @@ impl App {
             username: user.username.clone(),
             uid: user.uid,
             session_id: session_info.id.clone(),
+            session_exec: session_info.exec.clone(),
             locale_code: self.locale.locale().code.to_string(),
             keyboard_code: self.locale.keyboard().code.to_string(),
         });
@@ -1386,6 +1548,7 @@ impl App {
     }
 
     fn handle_greetd_step(&mut self, step: GreetdStep) {
+        self.bump_generation();
         let mut step = step;
         let mut notices: Vec<String> = Vec::new();
         // Info/error prompts are shown, then acknowledged; loop
@@ -1413,6 +1576,11 @@ impl App {
                             // it before any frame (login7).
                             if notices.len() < 4 && !message.is_empty() {
                                 notices.push(format!("greetd/PAM: {message}"));
+                            } else if !message.is_empty() && notices.len() == 4 {
+                                // Cap is honest: further PAM
+                                // notices are marked omitted,
+                                // never silently dropped.
+                                notices.push("(further PAM notices omitted)".into());
                             }
                             self.status = notices.join(" ");
                             let Some(session) = &mut self.greetd_session else {
@@ -1422,9 +1590,12 @@ impl App {
                                 Ok(next) => step = next,
                                 Err(e) => {
                                     self.drop_greetd_with_cancel();
-                                    self.status = format!(
-                                        "greetd acknowledgement failed: {}",
-                                        clean(&e, 200)
+                                    self.status = with_notices(
+                                        &notices,
+                                        format!(
+                                            "greetd acknowledgement failed: {}",
+                                            clean(&e, 200)
+                                        ),
                                     );
                                     return;
                                 }
@@ -1488,7 +1659,10 @@ impl App {
                         (Some(pending), Some(user), Some(session)) => {
                             pending.username == user.username
                                 && pending.uid == user.uid
+                                && !user.sample
                                 && pending.session_id == session.id
+                                && pending.session_exec == session.exec
+                                && !session.is_sample()
                                 && pending.locale_code == self.locale.locale().code
                                 && pending.keyboard_code == self.locale.keyboard().code
                         }
@@ -1530,8 +1704,10 @@ impl App {
                         Ok(next) => step = next,
                         Err(e) => {
                             self.drop_greetd_with_cancel();
-                            self.status =
-                                format!("greetd start_session failed: {}", clean(&e, 200));
+                            self.status = with_notices(
+                                &notices,
+                                format!("greetd start_session failed: {}", clean(&e, 200)),
+                            );
                             return;
                         }
                     }
@@ -1547,16 +1723,19 @@ impl App {
                     self.prompt = None;
                     self.prompt_deadline = None;
                     self.clear_entry_state();
-                    self.status = "Session started by greetd. Exiting the greeter.".into();
+                    self.status = with_notices(
+                        &notices,
+                        "Session started by greetd. Exiting the greeter.".into(),
+                    );
                     self.controller.announcement = "Session started.".into();
                     self.should_exit = true;
                     return;
                 }
                 GreetdStep::AuthFailed { description } => {
-                    let username = self
+                    let mut username = self
                         .pending_auth
                         .take()
-                        .map(|p| p.username)
+                        .map(|p| p.username.clone())
                         .or_else(|| self.controller.current_user().map(|u| u.username.clone()))
                         .unwrap_or_default();
                     // Fresh wall time at the failure, not the
@@ -1564,6 +1743,7 @@ impl App {
                     let (failures, lockout_secs) = self
                         .controller
                         .note_auth_failure(&username, self.time.now_unix());
+                    wipe_string(&mut username);
                     self.shake_started = Some(Instant::now());
                     self.prompt = None;
                     self.prompt_deadline = None;
@@ -1594,9 +1774,12 @@ impl App {
                     self.clear_entry_state();
                     // Stream may be desynced; reconnect on retry.
                     self.greetd_session = None;
-                    self.status = format!(
-                        "greetd failed: {}. Press Sign in to retry.",
-                        clean(&description, 200)
+                    self.status = with_notices(
+                        &notices,
+                        format!(
+                            "greetd failed: {}. Press Sign in to retry.",
+                            clean(&description, 200)
+                        ),
                     );
                     return;
                 }
@@ -1605,13 +1788,16 @@ impl App {
                     self.prompt_deadline = None;
                     self.pending_auth = None;
                     self.clear_entry_state();
-                    self.status = "greetd conversation cancelled.".into();
+                    self.status = with_notices(&notices, "greetd conversation cancelled.".into());
                     return;
                 }
             }
         }
         self.cancel_greetd("too many PAM messages");
-        self.status = "greetd conversation exceeded the message cap; cancelled.".into();
+        self.status = with_notices(
+            &notices,
+            "greetd conversation exceeded the message cap; cancelled.".into(),
+        );
     }
 
     fn activate(&mut self, id: &str) {
@@ -1641,6 +1827,7 @@ impl App {
     }
 
     fn activate_inner(&mut self, id: &str) {
+        self.bump_generation();
         // The power confirmation is modal: while it is up,
         // only its own buttons act. Underlying user/session/
         // sign-in/locale/keyboard/a11y/power hits must not
@@ -1677,7 +1864,7 @@ impl App {
             return;
         }
         if let Some(name) = id.strip_prefix("theme:") {
-            match chrome::theme_from_str(name) {
+            match theme_exact(name) {
                 Some(k) => {
                     self.kind = k;
                     self.status = format!("{} theme", chrome::theme_name(k));
@@ -1808,6 +1995,7 @@ impl App {
                 // Deadline-bound confirmation: a stale dialog
                 // must not be confirmable minutes later.
                 self.power.request_at(action, self.time.now_unix());
+                self.arm_power_confirm();
                 let cancelled_note = if had_prompt {
                     " PAM conversation cancelled and entry wiped."
                 } else {
@@ -2086,12 +2274,26 @@ impl App {
                 }
                 self.power.cancel();
                 self.power_planned_deadline = None;
+                self.power_armed_at = None;
                 self.status = "Power action cancelled. Nothing was executed.".into();
             }
             "power-confirm" => {
                 if !matches!(self.power.phase, PowerPhase::Confirming(_)) {
                     return;
                 }
+                // Confirm dwell: an unexpired dialog that was
+                // only just armed cannot be confirmed yet
+                // (double-click / queued release). An expired
+                // dialog falls through to the expiry refusal
+                // below so its status stays honest.
+                if !self.power.confirmation_expired(self.time.now_unix())
+                    && !confirm_dwell_elapsed(self.power_armed_at, Instant::now())
+                {
+                    self.status =
+                        "Review the power action before confirming, or Escape to cancel.".into();
+                    return;
+                }
+                self.power_armed_at = None;
                 // Defence in depth: confirming power also
                 // cancels/wipes any conversation that somehow
                 // started behind the dialog.
@@ -2137,6 +2339,7 @@ impl App {
                 }
                 self.power.cancel();
                 self.power_planned_deadline = None;
+                self.power_armed_at = None;
                 self.status = "Preview only: no power action was executed.".into();
             }
             _ => {}
@@ -2387,7 +2590,21 @@ fn draw_clipped(
     if let Some(c) = clip {
         p.push_clip(c);
     }
-    chrome::draw_background(&mut p, w, h, app.kind, &pal);
+    // Background geometry is clamped finite/bounded even
+    // when the window size is hostile; the too-small guard
+    // below then decides layout. Painting the background
+    // also overwrites any retained visible-answer pixels.
+    let bg_w = if w.is_finite() {
+        w.clamp(0.0, 8192.0)
+    } else {
+        0.0
+    };
+    let bg_h = if h.is_finite() {
+        h.clamp(0.0, 8192.0)
+    } else {
+        0.0
+    };
+    chrome::draw_background(&mut p, bg_w, bg_h, app.kind, &pal);
     if !w.is_finite() || !h.is_finite() || w < 640.0 || h < 480.0 {
         // Too small for the greeter layout: say so instead
         // of painting overlapping controls whose hits spill
@@ -2645,7 +2862,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, right: f32, pal
         stroke::FINE,
         Color::WHITE.with_alpha(border_alpha::STANDARD),
     );
-    app.hits.push(dot, "accent-cycle");
+    push_hit(&mut app.hits, dot, "accent-cycle", pill);
     let labels = [
         ("Light", ThemeKind::Light),
         ("Dark", ThemeKind::Dark),
@@ -2690,7 +2907,12 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, right: f32, pal
             },
             app.kind == *kind,
         );
-        app.hits.push(r, format!("theme:{}", label.to_lowercase()));
+        push_hit(
+            &mut app.hits,
+            r,
+            format!("theme:{}", label.to_lowercase()),
+            pill,
+        );
     }
 }
 
@@ -2812,7 +3034,7 @@ fn draw_greeter_panel(
         toggle.contains(app.hover),
         type_token(12.0),
     );
-    app.hits.push(toggle, "hour12");
+    push_hit(&mut app.hits, toggle, "hour12", card);
 
     let now = app.time.now_unix();
     let local = civil_from_unix(now, app.offset_min);
@@ -3007,7 +3229,7 @@ fn draw_greeter_panel(
         let _ = draw_caps_chip_label(text, p, field, false, pal, "caps?");
     } else {
         let caps_chip = draw_caps_chip(text, p, field, app.caps_lock, pal);
-        app.hits.push(caps_chip, "caps-toggle");
+        push_hit(&mut app.hits, caps_chip, "caps-toggle", card);
     }
     let kind_btn = Rect::new(
         cx - field_w / 2.0,
@@ -3025,7 +3247,7 @@ fn draw_greeter_panel(
         kind_btn.contains(app.hover),
         type_token(13.0),
     );
-    app.hits.push(kind_btn, "kind-toggle");
+    push_hit(&mut app.hits, kind_btn, "kind-toggle", card);
     if app.demo {
         let r = Rect::new(
             cx + 10.0,
@@ -3051,7 +3273,7 @@ fn draw_greeter_panel(
             r.contains(app.hover),
             type_token(13.0),
         );
-        app.hits.push(r, "reject-toggle");
+        push_hit(&mut app.hits, r, "reject-toggle", card);
     } else {
         text.draw(
             p,
@@ -3154,7 +3376,7 @@ fn draw_greeter_panel(
                 "Back" => "pin:back".to_string(),
                 d => format!("pin:{d}"),
             };
-            app.hits.push(r, id);
+            push_hit(&mut app.hits, r, id, card);
         }
     } else {
         let panel_h = (h - 146.0 - 378.0 - space_token(12.0)).clamp(60.0, 181.0);
@@ -3249,7 +3471,7 @@ fn draw_greeter_panel(
                 type_token(12.5),
             );
             if let Some(id) = id {
-                app.hits.push(r, *id);
+                push_hit(&mut app.hits, r, *id, card);
             }
             ox += widths[i] + space_token(8.0);
         }
@@ -3290,7 +3512,7 @@ fn draw_greeter_panel(
             },
             type_token(16.0),
         );
-        app.hits.push(signin, "signin");
+        push_hit(&mut app.hits, signin, "signin", card);
     }
     text.draw_center(
         p,
@@ -3338,7 +3560,8 @@ fn draw_side_cards(
     } else {
         196.0
     };
-    chrome::card(p, Rect::new(x, y, w, users_h), pal, glass);
+    let users_card = Rect::new(x, y, w, users_h);
+    chrome::card(p, users_card, pal, glass);
     chrome::heading(text, p, "Users", x + space_token(16.0), y + 28.0, pal);
     text.draw_right(
         p,
@@ -3432,7 +3655,7 @@ fn draw_side_cards(
                 true,
             );
         }
-        app.hits.push(row, format!("user:{i}"));
+        push_hit(&mut app.hits, row, format!("user:{i}"), users_card);
         ry += if h < breakpoint::SHORT_H {
             row_pitch::USER_COMPACT
         } else {
@@ -3462,7 +3685,8 @@ fn draw_side_cards(
     } else {
         188.0
     };
-    chrome::card(p, Rect::new(x, sy, w, sessions_h), pal, glass);
+    let sessions_card = Rect::new(x, sy, w, sessions_h);
+    chrome::card(p, sessions_card, pal, glass);
     chrome::heading(
         text,
         p,
@@ -3567,7 +3791,7 @@ fn draw_side_cards(
             pal.muted,
             false,
         );
-        app.hits.push(row, format!("session:{i}"));
+        push_hit(&mut app.hits, row, format!("session:{i}"), sessions_card);
         ry += if h < breakpoint::SHORT_H {
             row_pitch::SESSION_COMPACT
         } else {
@@ -3594,7 +3818,8 @@ fn draw_side_cards(
     // Language/keyboard + accessibility + power.
     let by = sy + sessions_h + space_token(12.0);
     let bh = y + h - by;
-    chrome::card(p, Rect::new(x, by, w, bh), pal, glass);
+    let bottom_card = Rect::new(x, by, w, bh);
+    chrome::card(p, bottom_card, pal, glass);
     let col_w = (w - space_token(48.0)) / 2.0;
     chrome::heading(
         text,
@@ -3672,8 +3897,8 @@ fn draw_side_cards(
             plus.contains(app.hover),
             type_token(15.0),
         );
-        app.hits.push(minus, prev);
-        app.hits.push(plus, next);
+        push_hit(&mut app.hits, minus, prev, bottom_card);
+        push_hit(&mut app.hits, plus, next, bottom_card);
         text.draw_center(
             p,
             &text.fit(&value, type_token(12.5), 76.0),
@@ -3765,7 +3990,7 @@ fn draw_side_cards(
             r.contains(app.hover),
             type_token(12.0),
         );
-        app.hits.push(r, *id);
+        push_hit(&mut app.hits, r, *id, bottom_card);
     }
     if bh >= 330.0 {
         text.draw(
@@ -3843,7 +4068,7 @@ fn draw_side_cards(
             r.contains(app.hover),
             type_token(13.5),
         );
-        app.hits.push(r, id);
+        push_hit(&mut app.hits, r, id, bottom_card);
         bx += power_bw + space_token(8.0);
     }
 }
@@ -3867,6 +4092,7 @@ fn opaque_dialog(p: &mut Painter, w: f32, h: f32, dw: f32, dh: f32, pal: &Pal) -
     r
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dialog_button(
     app: &mut App,
     text: &Text,
@@ -3876,6 +4102,7 @@ fn dialog_button(
     accent: bool,
     id: &str,
     pal: &Pal,
+    container: Rect,
 ) {
     if accent {
         p.rounded_rect(r, radius_token(9.0), pal.accent);
@@ -3910,7 +4137,10 @@ fn dialog_button(
             false,
         );
     }
-    app.hits.push(r, id);
+    // Clipped dialog button registers no hit: when the
+    // confirm button is clipped by the dialog/window the
+    // dialog is cancel-only (Escape also cancels).
+    push_hit(&mut app.hits, r, id, container);
 }
 
 fn draw_signed_in_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
@@ -3972,7 +4202,18 @@ fn draw_signed_in_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
         170.0,
         control_token(42.0),
     );
-    dialog_button(app, text, p, btn, "Back to greeter", true, "signout", pal);
+    let dialog_clip = rect_intersect(r, Rect::new(0.0, 0.0, w, h));
+    dialog_button(
+        app,
+        text,
+        p,
+        btn,
+        "Back to greeter",
+        true,
+        "signout",
+        pal,
+        dialog_clip,
+    );
 }
 
 fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
@@ -4056,6 +4297,7 @@ fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
         );
     }
     let by = r.y() + 344.0 - 42.0 - space_token(16.0);
+    let dialog_clip = rect_intersect(r, Rect::new(0.0, 0.0, w, h));
     if confirming {
         let cancel = Rect::new(
             r.x() + dw - space_token(16.0) - 150.0 - space_token(12.0) - 170.0,
@@ -4063,7 +4305,17 @@ fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
             150.0,
             control_token(42.0),
         );
-        dialog_button(app, text, p, cancel, "Cancel", false, "power-cancel", pal);
+        dialog_button(
+            app,
+            text,
+            p,
+            cancel,
+            "Cancel",
+            false,
+            "power-cancel",
+            pal,
+            dialog_clip,
+        );
         let confirm = Rect::new(
             r.x() + dw - space_token(16.0) - 170.0,
             by,
@@ -4079,6 +4331,7 @@ fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
             true,
             "power-confirm",
             pal,
+            dialog_clip,
         );
     } else {
         let ok = Rect::new(
@@ -4087,7 +4340,7 @@ fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
             150.0,
             control_token(42.0),
         );
-        dialog_button(app, text, p, ok, "OK", true, "power-ok", pal);
+        dialog_button(app, text, p, ok, "OK", true, "power-ok", pal, dialog_clip);
     }
 }
 
@@ -4238,7 +4491,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 dup(a.theme.is_some(), "--theme")?;
                 let v = value(&mut it, "--theme", false)?;
                 a.theme = Some(
-                    chrome::theme_from_str(&v)
+                    theme_exact(&v)
                         .ok_or_else(|| "unknown theme (light|dark|glass)".to_string())?,
                 );
             }
@@ -4546,6 +4799,7 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
 fn env_string(name: &str) -> Result<Option<String>, String> {
     match std::env::var_os(name) {
         None => Ok(None),
+        Some(v) if v.len() > 4096 => Err(format!("{name} is set but oversize")),
         Some(v) => match v.into_string() {
             Ok(v) if !v.trim().is_empty() => Ok(Some(v)),
             Ok(_) => Err(format!("{name} is set but blank")),
@@ -4610,7 +4864,7 @@ fn main() {
     // Set-but-invalid env errors even when CLI overrides it
     // (login5), and env paths get CLI path validation.
     let env_theme = env_or_exit("CRABBY_LOGIN_THEME").map(|v| {
-        chrome::theme_from_str(&v).unwrap_or_else(|| {
+        theme_exact(&v).unwrap_or_else(|| {
             eprintln!("crabby-login: CRABBY_LOGIN_THEME is set but is not light|dark|glass");
             std::process::exit(2);
         })
@@ -4634,7 +4888,11 @@ fn main() {
     };
     let render_size = match std::env::var_os("CRABBY_LOGIN_RENDER_SIZE") {
         None => None,
-        Some(v) => match v.into_string().ok().and_then(|v| parse_render_size(&v)) {
+        Some(v) => match (v.len() <= 9)
+            .then(|| v.into_string().ok())
+            .flatten()
+            .and_then(|v| parse_render_size(&v))
+        {
             Some(sz) => Some(sz),
             None => {
                 eprintln!(
@@ -4747,6 +5005,7 @@ fn main() {
         {
             app.power
                 .request_at(PowerAction::ShutDown, app.time.now_unix());
+            app.arm_power_confirm();
         }
     }
     if args.greetd {
@@ -4808,12 +5067,22 @@ fn main() {
     let mut hover_last_tick = Instant::now();
     let mut hover_prev = app.hover;
     // Press/release target: activation happens on release
-    // over the same hit, so pressing a button (above all
-    // power-confirm) and dragging off it cancels instead
-    // of firing on mouse-down.
-    let mut pressed: Option<String> = None;
+    // over the same hit in the same state generation, so
+    // pressing a button (above all power-confirm) and
+    // dragging off it cancels instead of firing on
+    // mouse-down, and a press from a previous dialog/state
+    // cannot fire the same-named hit of the next one.
+    let mut pressed: Option<Press> = None;
     loop {
+        let generation_before_tick = app.state_generation;
         app.tick();
+        if app.state_generation != generation_before_tick {
+            // Tick transition (prompt/entry idle wipe, power
+            // expiry, readout change): repaint fully now so
+            // no visible-answer/dialog pixels linger in the
+            // retained framebuffer until the clock rolls.
+            pending.request_full();
+        }
         // Advance hover fades; while animating damage the
         // neighbourhood around the old/new pointer (same
         // rect as MouseMove, same modal gate) and cap the
@@ -4893,30 +5162,39 @@ fn main() {
                 x,
                 y,
                 button: MouseButton::Left,
-                ..
+                modifiers,
             }) => {
-                pressed = app
-                    .hits
-                    .hit(Point::new(x as f32, y as f32))
-                    .map(str::to_string);
+                pressed = if mouse_modifiers_clean(modifiers) {
+                    app.hits
+                        .hit(Point::new(x as f32, y as f32))
+                        .map(|id| Press {
+                            id: id.to_string(),
+                            generation: app.state_generation,
+                        })
+                } else {
+                    None
+                };
             }
             Some(Event::MouseUp {
                 x,
                 y,
                 button: MouseButton::Left,
-                ..
+                modifiers,
             }) => {
-                let released = app
-                    .hits
-                    .hit(Point::new(x as f32, y as f32))
-                    .map(str::to_string);
-                if released.is_some() && released == pressed {
+                let released = app.hits.hit(Point::new(x as f32, y as f32));
+                if mouse_modifiers_clean(modifiers)
+                    && release_activates(pressed.as_ref(), released, app.state_generation)
+                {
                     app.click(Point::new(x as f32, y as f32));
                 }
                 pressed = None;
                 pending.request_full();
             }
             Some(Event::Text(s)) => {
+                // Intervening text input invalidates a held
+                // press: releasing over sign-in/user after
+                // typing must not submit/wipe what was typed.
+                pressed = None;
                 let mut s = s;
                 if app.controller.phase == GreeterPhase::Greeter
                     && app.power.phase == PowerPhase::Idle
@@ -4938,9 +5216,13 @@ fn main() {
                 pressed: true,
                 modifiers,
             }) => {
+                // Intervening key input invalidates a held
+                // mouse press (generation binding at the
+                // input layer).
+                pressed = None;
                 pending.request_full();
                 match key {
-                    PKey::Backspace => {
+                    PKey::Backspace if chord_allows(key, modifiers) => {
                         if app.power.phase == PowerPhase::Idle
                             && app.controller.phase == GreeterPhase::Greeter
                         {
@@ -4949,7 +5231,7 @@ fn main() {
                             }
                         }
                     }
-                    PKey::Enter => {
+                    PKey::Enter if chord_allows(key, modifiers) => {
                         if !app.enter_down {
                             app.enter_down = true;
                             if matches!(app.power.phase, PowerPhase::PlannedNotExecuted(_)) {
@@ -4969,7 +5251,7 @@ fn main() {
                             }
                         }
                     }
-                    PKey::Escape => {
+                    PKey::Escape if chord_allows(key, modifiers) => {
                         if app.power.phase != PowerPhase::Idle {
                             app.activate("power-cancel");
                         } else if app.greetd && app.prompt.is_some() {
@@ -4981,7 +5263,7 @@ fn main() {
                             app.status = "Entry cleared.".into();
                         }
                     }
-                    PKey::Tab => {
+                    PKey::Tab if chord_allows(key, modifiers) => {
                         if app.power.phase == PowerPhase::Idle
                             && app.controller.phase == GreeterPhase::Greeter
                         {
@@ -5011,7 +5293,11 @@ fn main() {
             }
             _ => {}
         }
+        let generation_before_tick = app.state_generation;
         app.tick();
+        if app.state_generation != generation_before_tick {
+            pending.request_full();
+        }
         // Any non-hover event above may have changed state;
         // hover-only damage is already queued. Conservatively
         // request full when the clock second rolls (clock,
@@ -5297,11 +5583,24 @@ mod args_tests {
 /// (rc101) on a non-UTF8 argument; a usage error is the honest
 /// refusal, so collect via `args_os` and convert explicitly.
 fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
-    args.map(|a| {
-        a.into_string()
-            .map_err(|_| "argument is not valid UTF-8".to_string())
-    })
-    .collect()
+    // Bounded before copying: the same caps parse_args
+    // enforces (32 tokens, 4096 bytes each), applied while
+    // collecting so hostile argv bulk is never materialised
+    // as an unbounded Vec<String> first.
+    let mut out = Vec::new();
+    for a in args {
+        if out.len() >= 32 {
+            return Err("too many arguments (try --help)".into());
+        }
+        if a.len() > 4096 {
+            return Err("argument is oversize (try --help)".into());
+        }
+        out.push(
+            a.into_string()
+                .map_err(|_| "argument is not valid UTF-8".to_string())?,
+        );
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -6435,5 +6734,158 @@ mod login8_tests {
         );
         assert_eq!(app.controller.phase, GreeterPhase::Greeter);
         assert_eq!(app.controller.entry.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod login9_tests {
+    use super::*;
+    fn demo_app() -> App {
+        App::new(
+            ThemeKind::Light,
+            true,
+            false,
+            false,
+            -300,
+            crabby_login::time::OffsetSource::Explicit,
+            None,
+            SeedState::Greeter,
+            None,
+        )
+    }
+
+    #[test]
+    fn login9_power_confirm_dwell() {
+        let mut app = demo_app();
+        app.activate("power:shutdown");
+        assert!(matches!(app.power.phase, PowerPhase::Confirming(_)));
+        // Immediate confirm (double-click second click) is
+        // refused by the dwell; the dialog stays up.
+        app.activate("power-confirm");
+        assert!(
+            matches!(app.power.phase, PowerPhase::Confirming(_)),
+            "confirm inside dwell planned: {:?}",
+            app.power.phase
+        );
+        assert!(app.status.contains("Review"), "{}", app.status);
+        // Past the dwell, confirm plans (preview).
+        app.power_armed_at = Some(Instant::now() - POWER_CONFIRM_DWELL);
+        app.activate("power-confirm");
+        assert!(matches!(app.power.phase, PowerPhase::PlannedNotExecuted(_)));
+        assert!(app.power_armed_at.is_none());
+        // A forged dialog with no arm time never confirms.
+        let mut app = demo_app();
+        app.power
+            .request_at(PowerAction::ShutDown, app.time.now_unix());
+        app.activate("power-confirm");
+        assert!(matches!(app.power.phase, PowerPhase::Confirming(_)));
+        // Cancel is never dwell-gated.
+        app.activate("power-cancel");
+        assert_eq!(app.power.phase, PowerPhase::Idle);
+    }
+
+    #[test]
+    fn login9_press_release_generation_binding() {
+        let press = Press {
+            id: "power-confirm".into(),
+            generation: 7,
+        };
+        assert!(release_activates(Some(&press), Some("power-confirm"), 7));
+        // Same id, later generation (reopened dialog): inert.
+        assert!(!release_activates(Some(&press), Some("power-confirm"), 8));
+        assert!(!release_activates(Some(&press), Some("power-cancel"), 7));
+        assert!(!release_activates(None, Some("power-confirm"), 7));
+        assert!(!release_activates(Some(&press), None, 7));
+        // Intervening activation bumps the app generation.
+        let mut app = demo_app();
+        let generation = app.state_generation;
+        app.activate("hour12");
+        assert_ne!(app.state_generation, generation);
+    }
+
+    #[test]
+    fn login9_chord_guards() {
+        let mods = |shift, ctrl, alt, meta| platform::Modifiers {
+            shift,
+            ctrl,
+            alt,
+            meta,
+        };
+        let none = mods(false, false, false, false);
+        assert!(chord_allows(PKey::Enter, none));
+        assert!(chord_allows(PKey::Escape, none));
+        assert!(chord_allows(
+            PKey::Backspace,
+            mods(true, false, false, false)
+        ));
+        for m in [
+            mods(false, true, false, false),
+            mods(false, false, true, false),
+            mods(false, false, false, true),
+            mods(true, false, false, false),
+        ] {
+            assert!(!chord_allows(PKey::Enter, m), "{m:?} Enter");
+            assert!(!chord_allows(PKey::Escape, m), "{m:?} Escape");
+        }
+        assert!(!chord_allows(
+            PKey::Backspace,
+            mods(false, true, false, false)
+        ));
+        // Tab: plain/shift and Ctrl/Ctrl+Shift only.
+        assert!(chord_allows(PKey::Tab, none));
+        assert!(chord_allows(PKey::Tab, mods(true, false, false, false)));
+        assert!(chord_allows(PKey::Tab, mods(false, true, false, false)));
+        assert!(chord_allows(PKey::Tab, mods(true, true, false, false)));
+        assert!(!chord_allows(PKey::Tab, mods(false, false, true, false)));
+        assert!(!chord_allows(PKey::Tab, mods(false, false, false, true)));
+        assert!(!chord_allows(PKey::Char('a'), none));
+        assert!(mouse_modifiers_clean(none));
+        assert!(!mouse_modifiers_clean(mods(true, false, false, false)));
+        assert!(!mouse_modifiers_clean(mods(false, true, false, false)));
+    }
+
+    #[test]
+    fn login9_clipped_hits_register_nothing() {
+        let dialog = Rect::new(100.0, 100.0, 560.0, 344.0);
+        let window = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let clip = rect_intersect(dialog, window);
+        let cancel = Rect::new(292.0, 386.0, 150.0, 42.0);
+        let confirm = Rect::new(454.0, 386.0, 170.0, 42.0);
+        assert!(rect_inside(cancel, clip));
+        assert!(rect_inside(confirm, clip));
+        // Confirm spilling past the dialog/window edge is
+        // clipped (cancel-only); cancel inside still works.
+        let spilled = Rect::new(500.0, 386.0, 170.0, 42.0);
+        assert!(!rect_inside(spilled, clip));
+        assert!(!rect_inside(Rect::new(0.0, 0.0, f32::NAN, 10.0), clip));
+        assert!(!rect_inside(Rect::new(0.0, 0.0, 0.0, 10.0), clip));
+    }
+
+    #[test]
+    fn login9_env_argv_render_caps_and_exact_theme() {
+        // Exact theme spelling in argv and hit ids.
+        assert!(parse_args(vec!["--theme".into(), "dark".into()]).is_ok());
+        assert!(parse_args(vec!["--theme".into(), "Dark".into()]).is_err());
+        assert!(parse_args(vec!["--theme=DARK".into()]).is_err());
+        let mut app = demo_app();
+        app.activate("theme:Dark");
+        assert!(app.status.contains("Unknown theme"), "{}", app.status);
+        // Canonical render size only.
+        assert_eq!(parse_render_size("1280x820"), Some((1280, 820)));
+        assert_eq!(parse_render_size("01280x820"), None);
+        assert_eq!(parse_render_size("1280x0820"), None);
+        assert_eq!(parse_render_size(&"1".repeat(100)), None);
+        // argv collection is capped before copying.
+        let many: Vec<std::ffi::OsString> = (0..33)
+            .map(|_| std::ffi::OsString::from("--demo"))
+            .collect();
+        assert!(utf8_args(many.into_iter()).is_err());
+        let big = vec![std::ffi::OsString::from("x".repeat(4097))];
+        assert!(utf8_args(big.into_iter()).is_err());
+        // Oversize env values refuse by name, never echo.
+        assert!(env_accent(Some("x".repeat(65).into())).is_err());
+        assert!(env_ui_state(Some("x".repeat(65).into())).is_err());
+        let (gate, error) = family_gate_from_path(Some(std::ffi::OsString::from("x".repeat(4097))));
+        assert!(gate.is_none() && error.is_some());
     }
 }

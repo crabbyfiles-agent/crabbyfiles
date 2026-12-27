@@ -2,7 +2,9 @@
 //! readout with display-manager filtering, XDG desktop-session
 //! discovery, masked password/PIN entry with lockout/backoff,
 //! power-menu plan+confirm, language/keyboard picker model,
-//! accessibility settings) and a read-only semantic agent API.
+//! accessibility settings) and a read-only semantic agent API
+//! (no login/unlock action; agent-visible labels are
+//! secret-redacted before their length caps).
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`) is
 //! a greeter preview window on the shared Crabby UI engine.
