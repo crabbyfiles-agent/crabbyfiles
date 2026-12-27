@@ -323,14 +323,38 @@ pub struct Bookmark {
 pub struct Bookmarks {
     items: Vec<Bookmark>,
     next_id: u64,
-    /// URL/id -> position in `items`, kept in sync by every
-    /// mutator below. Without them `add`/`contains` scan the
-    /// whole list, so bulk paths that add or probe per row
-    /// (bookmark import, apply-import-plan) are quadratic at
-    /// the 10k cap. First position wins, matching the old
-    /// linear `find` semantics if a duplicate ever existed.
-    url_index: HashMap<String, usize>,
-    id_index: HashMap<u64, usize>,
+    /// URL/id -> stable sequence number, kept in sync by
+    /// every mutator below. Without them `add`/`contains`
+    /// scan the whole list, so bulk paths that add or probe
+    /// per row (bookmark import, apply-import-plan) are
+    /// quadratic at the 10k cap.
+    ///
+    /// Sequence numbers are assigned consecutively on append
+    /// (and reset to positions by `rebuild_index`), never
+    /// reused between rebuilds, and `items` is always in
+    /// increasing sequence order. Storing sequences instead
+    /// of positions is what makes `toggle`/`remove`
+    /// index-preserving: deleting one bookmark deletes only
+    /// its own two index entries, because no other entry's
+    /// sequence changes when positions shift. The position
+    /// of a live sequence is recovered in `position_of_seq`.
+    /// First sequence wins, matching the old linear `find`
+    /// semantics if a duplicate ever existed.
+    url_index: HashMap<String, u64>,
+    id_index: HashMap<u64, u64>,
+    /// Sequence numbers removed since the last rebuild,
+    /// sorted ascending for binary-search rank queries.
+    /// Bounded by compaction in `remove_at_seq`: it never
+    /// holds more than `items.len() + 1` entries (or 64,
+    /// whichever is larger), so it cannot grow without
+    /// limit under toggle/remove churn.
+    removed_seqs: Vec<u64>,
+    /// Next sequence to assign. Compaction bounds it too:
+    /// sequences are only consumed by successful appends,
+    /// appends past the cap require removals, and removals
+    /// trigger a rebuild (resetting this to `items.len()`)
+    /// once they outnumber the live items.
+    next_seq: u64,
 }
 
 impl Bookmarks {
@@ -340,18 +364,76 @@ impl Bookmarks {
             next_id: 1,
             url_index: HashMap::new(),
             id_index: HashMap::new(),
+            removed_seqs: Vec::new(),
+            next_seq: 0,
         }
     }
 
-    /// Rebuild both indexes from `items` after a mutation
-    /// that shifts positions (retain/restore). Those paths
-    /// are already O(n); point lookups stay O(1).
+    /// Rebuild both indexes from `items`, renumbering
+    /// sequences to positions. Used by `restore`, by the
+    /// duplicate fallback in `toggle`/`remove`, and as
+    /// amortized compaction when removals outnumber live
+    /// items (see `remove_at_seq`). O(n) with a URL clone
+    /// per item, so point mutations must not call it.
     fn rebuild_index(&mut self) {
         self.url_index.clear();
         self.id_index.clear();
+        self.removed_seqs.clear();
         for (index, b) in self.items.iter().enumerate() {
-            self.url_index.entry(b.url.clone()).or_insert(index);
-            self.id_index.entry(b.id).or_insert(index);
+            self.url_index.entry(b.url.clone()).or_insert(index as u64);
+            self.id_index.entry(b.id).or_insert(index as u64);
+        }
+        self.next_seq = self.items.len() as u64;
+    }
+
+    /// Position in `items` of a live sequence number.
+    /// Sequences below `seq` were assigned consecutively,
+    /// so exactly the removed ones are missing from
+    /// `items` before it: position = seq - removed-before.
+    /// O(log r) in removals since the last rebuild.
+    fn position_of_seq(&self, seq: u64) -> usize {
+        debug_assert!(seq < self.next_seq);
+        let removed_before = self.removed_seqs.partition_point(|&r| r < seq);
+        debug_assert!(self.removed_seqs.get(removed_before) != Some(&seq));
+        seq as usize - removed_before
+    }
+
+    /// True when the indexes cannot cover every item, i.e.
+    /// a duplicate URL or id exists. Unreachable through
+    /// the public API (`add` dedupes by URL, ids are
+    /// monotonic, `restore` dedupes and renumbers), but
+    /// `toggle`/`remove` check it so their old
+    /// remove-every-duplicate semantics survive even then,
+    /// via the retain-and-rebuild fallback.
+    fn has_duplicate_keys(&self) -> bool {
+        self.url_index.len() != self.items.len() || self.id_index.len() != self.items.len()
+    }
+
+    /// Remove the bookmark with live sequence `seq`,
+    /// preserving the order of the rest. Index work is
+    /// O(1): only the removed bookmark's own URL/id
+    /// entries are deleted, every other entry keeps its
+    /// sequence. The remaining costs are the unavoidable
+    /// ones for an order-preserving contiguous `items`
+    /// slice: memmoving the tail structs (no allocation,
+    /// hashing, or string clones) and inserting `seq` into
+    /// the sorted removed list (u64 memmove).
+    ///
+    /// Compaction: once removals since the last rebuild
+    /// outnumber live items, rebuild (O(items), sequences
+    /// reset to positions). That rebuild is charged to
+    /// the removals that caused it -- more removals than
+    /// live items -- so removal stays amortized O(1) in
+    /// index work and `removed_seqs` stays bounded.
+    fn remove_at_seq(&mut self, seq: u64) {
+        let position = self.position_of_seq(seq);
+        let removed = self.items.remove(position);
+        self.url_index.remove(&removed.url);
+        self.id_index.remove(&removed.id);
+        let at = self.removed_seqs.partition_point(|&r| r < seq);
+        self.removed_seqs.insert(at, seq);
+        if self.removed_seqs.len() > self.items.len() && self.removed_seqs.len() >= 64 {
+            self.rebuild_index();
         }
     }
 
@@ -366,8 +448,9 @@ impl Bookmarks {
         };
         let title = clean_display_text(title, MAX_TITLE_CHARS);
         let folder = clean_display_text(folder, 128);
-        if let Some(&index) = self.url_index.get(&url) {
-            let existing = &mut self.items[index];
+        if let Some(&seq) = self.url_index.get(&url) {
+            let position = self.position_of_seq(seq);
+            let existing = &mut self.items[position];
             if !title.is_empty() {
                 existing.title = title;
             }
@@ -379,8 +462,10 @@ impl Bookmarks {
         }
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
-        self.url_index.insert(url.clone(), self.items.len());
-        self.id_index.insert(id, self.items.len());
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.url_index.insert(url.clone(), seq);
+        self.id_index.insert(id, seq);
         self.items.push(Bookmark {
             id,
             title: if title.is_empty() { url.clone() } else { title },
@@ -397,7 +482,7 @@ impl Bookmarks {
         let normalized = storable_url(url, true)?;
         self.url_index
             .get(&normalized)
-            .map(|&index| &self.items[index])
+            .map(|&seq| &self.items[self.position_of_seq(seq)])
     }
 
     pub fn contains(&self, url: &str) -> bool {
@@ -411,10 +496,23 @@ impl Bookmarks {
 
     /// Star-button behavior. Returns true if now bookmarked.
     pub fn toggle(&mut self, title: &str, url: &str, now: u64) -> bool {
-        if self.contains(url) {
-            let normalized = storable_url(url, true).unwrap_or_default();
-            self.items.retain(|b| b.url != normalized);
-            self.rebuild_index();
+        if self.has_duplicate_keys() {
+            // Unreachable via the public API; keep the old
+            // remove-every-duplicate semantics verbatim.
+            if self.contains(url) {
+                let normalized = storable_url(url, true).unwrap_or_default();
+                self.items.retain(|b| b.url != normalized);
+                self.rebuild_index();
+                return false;
+            }
+        }
+        // Normalize once: a non-storable URL is never stored,
+        // so it can only take the refused-add path below.
+        let Some(normalized) = storable_url(url, true) else {
+            return false;
+        };
+        if let Some(&seq) = self.url_index.get(&normalized) {
+            self.remove_at_seq(seq);
             false
         } else {
             // Report the truth: a refused add (script URL,
@@ -425,13 +523,22 @@ impl Bookmarks {
     }
 
     pub fn remove(&mut self, id: u64) -> bool {
-        let before = self.items.len();
-        self.items.retain(|b| b.id != id);
-        let removed = self.items.len() != before;
-        if removed {
-            self.rebuild_index();
+        if self.has_duplicate_keys() {
+            // Unreachable via the public API; keep the old
+            // remove-every-duplicate semantics verbatim.
+            let before = self.items.len();
+            self.items.retain(|b| b.id != id);
+            let removed = self.items.len() != before;
+            if removed {
+                self.rebuild_index();
+            }
+            return removed;
         }
-        removed
+        let Some(&seq) = self.id_index.get(&id) else {
+            return false;
+        };
+        self.remove_at_seq(seq);
+        true
     }
 
     pub fn rename(&mut self, id: u64, title: &str) -> bool {
@@ -442,8 +549,9 @@ impl Bookmarks {
             return false;
         }
         match self.id_index.get(&id) {
-            Some(&index) => {
-                self.items[index].title = title;
+            Some(&seq) => {
+                let position = self.position_of_seq(seq);
+                self.items[position].title = title;
                 true
             }
             None => false,
@@ -451,8 +559,9 @@ impl Bookmarks {
     }
     pub fn set_folder(&mut self, id: u64, folder: &str) -> bool {
         match self.id_index.get(&id) {
-            Some(&index) => {
-                self.items[index].folder = clean_display_text(folder, 128);
+            Some(&seq) => {
+                let position = self.position_of_seq(seq);
+                self.items[position].folder = clean_display_text(folder, 128);
                 true
             }
             _ => false,
@@ -2164,6 +2273,216 @@ mod tests {
         assert_eq!(b.len(), MAX_BOOKMARKS);
         assert_eq!(b.get(&last).unwrap().title, "Last2");
         assert_eq!(b.items()[MAX_BOOKMARKS - 1].url, last);
+    }
+
+    #[test]
+    fn chief1041_bookmark_toggle_remove_match_vec_model() {
+        // Deterministic churn against an independent Vec
+        // model with the pre-index semantics (add dedupes
+        // in place, toggle-off/remove delete and preserve
+        // survivor order, re-add appends with a fresh id).
+        // The pool is small enough that removals repeatedly
+        // outnumber live items, crossing the compaction
+        // rebuild; items must match the model after every
+        // single operation, not just at the end.
+        let mut b = Bookmarks::new();
+        let mut model: Vec<Bookmark> = Vec::new();
+        let mut next_id = 1u64;
+        let mut state = 0x1041_2026u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for step in 0..2_000u64 {
+            let i = next() % 40;
+            let url = format!("https://e{i}.example/");
+            match next() % 4 {
+                0 => {
+                    let title = format!("T{step}");
+                    let folder = format!("F{}", i % 3);
+                    let created = b.add(&title, &url, &folder, step);
+                    match model.iter_mut().find(|x| x.url == url) {
+                        Some(existing) => {
+                            assert!(!created, "step {step}");
+                            existing.title = title;
+                            existing.folder = folder;
+                        }
+                        None => {
+                            assert!(created, "step {step}");
+                            model.push(Bookmark {
+                                id: next_id,
+                                title,
+                                url,
+                                folder,
+                                added: step,
+                            });
+                            next_id += 1;
+                        }
+                    }
+                }
+                1 => {
+                    let title = format!("TT{step}");
+                    let now_bookmarked = b.toggle(&title, &url, step);
+                    match model.iter().position(|x| x.url == url) {
+                        Some(pos) => {
+                            assert!(!now_bookmarked, "step {step}");
+                            model.remove(pos);
+                        }
+                        None => {
+                            assert!(now_bookmarked, "step {step}");
+                            model.push(Bookmark {
+                                id: next_id,
+                                title,
+                                url,
+                                folder: String::new(),
+                                added: step,
+                            });
+                            next_id += 1;
+                        }
+                    }
+                }
+                2 => {
+                    // Remove a live id, or a dead one when the
+                    // model is empty.
+                    let id = if model.is_empty() {
+                        999_999
+                    } else {
+                        model[next() % model.len()].id
+                    };
+                    let removed = b.remove(id);
+                    match model.iter().position(|x| x.id == id) {
+                        Some(pos) => {
+                            assert!(removed, "step {step}");
+                            model.remove(pos);
+                        }
+                        None => assert!(!removed, "step {step}"),
+                    }
+                }
+                _ => {
+                    // Point lookups/mutations after shifts:
+                    // get/rename/set_folder must hit the same
+                    // bookmark the model finds by scan.
+                    assert_eq!(
+                        b.get(&url).map(|x| x.id),
+                        model.iter().find(|x| x.url == url).map(|x| x.id),
+                        "step {step}"
+                    );
+                    if let Some(existing) = model.iter_mut().find(|x| x.url == url) {
+                        let id = existing.id;
+                        assert!(b.contains_id(id), "step {step}");
+                        assert!(b.rename(id, &format!("R{step}")), "step {step}");
+                        assert!(b.set_folder(id, "Moved"), "step {step}");
+                        existing.title = format!("R{step}");
+                        existing.folder = "Moved".to_string();
+                    }
+                }
+            }
+            assert_eq!(b.items(), model.as_slice(), "step {step}");
+            // Sequence invariant: every sequence assigned
+            // since the last rebuild is either live or in
+            // the removed list, and that list stays bounded
+            // by compaction (never churn-unbounded).
+            assert_eq!(b.next_seq, (b.len() + b.removed_seqs.len()) as u64);
+            assert!(b.removed_seqs.len() <= 63.max(b.len()), "step {step}");
+        }
+    }
+
+    #[test]
+    fn chief1041_bookmark_remove_at_cap_order_and_export() {
+        // At the cap, toggle-off/remove free exactly one
+        // slot, survivor order is untouched, the freed slot
+        // refills at the end, and export follows items
+        // order (the persistence order profile save uses).
+        let mut b = Bookmarks::new();
+        b.restore(
+            (0..MAX_BOOKMARKS)
+                .map(|i| Bookmark {
+                    id: 0,
+                    title: format!("T{i}"),
+                    url: format!("https://e{i}.example/"),
+                    folder: String::new(),
+                    added: 1,
+                })
+                .collect(),
+        );
+        assert!(!b.toggle("T0", "https://e0.example/", 2));
+        assert_eq!(b.len(), MAX_BOOKMARKS - 1);
+        assert_eq!(b.items()[0].url, "https://e1.example/");
+        let mid_id = b.items()[MAX_BOOKMARKS / 2].id;
+        assert!(b.remove(mid_id));
+        assert!(!b.remove(mid_id));
+        assert_eq!(b.len(), MAX_BOOKMARKS - 2);
+        // Neighbours of the hole keep their relative order
+        // and stay reachable by URL and id.
+        let hole = MAX_BOOKMARKS / 2;
+        assert_eq!(
+            b.items()[hole - 1].url,
+            format!("https://e{}.example/", hole)
+        );
+        assert_eq!(
+            b.items()[hole].url,
+            format!("https://e{}.example/", hole + 2)
+        );
+        assert!(b.contains(&format!("https://e{}.example/", hole + 2)));
+        assert!(b.add("New", "https://new.example/", "", 3));
+        assert!(b.add("Newer", "https://newer.example/", "", 4));
+        assert_eq!(b.len(), MAX_BOOKMARKS);
+        assert_eq!(b.items()[MAX_BOOKMARKS - 2].url, "https://new.example/");
+        assert_eq!(b.items()[MAX_BOOKMARKS - 1].url, "https://newer.example/");
+        assert!(!b.add("Overflow", "https://overflow.example/", "", 5));
+        let html = b.export_html();
+        let first = html.find("https://e1.example/").unwrap();
+        let last = html.find("https://newer.example/").unwrap();
+        assert!(first < last);
+        assert!(!html.contains("https://e0.example/"));
+    }
+
+    #[test]
+    fn chief1041_bookmark_duplicate_keys_keep_old_semantics() {
+        // Duplicates are unreachable via add/restore, but
+        // if they ever existed toggle/remove must still
+        // delete every copy (the old retain semantics),
+        // not just the indexed first one.
+        let mk = |id: u64, url: &str| Bookmark {
+            id,
+            title: "T".to_string(),
+            url: url.to_string(),
+            folder: String::new(),
+            added: 1,
+        };
+        let mut b = Bookmarks::new();
+        b.items = vec![
+            mk(1, "https://dup.example/"),
+            mk(2, "https://keep.example/"),
+            mk(3, "https://dup.example/"),
+        ];
+        b.next_id = 4;
+        b.rebuild_index();
+        assert!(!b.toggle("T", "https://dup.example/", 2));
+        assert_eq!(b.len(), 1);
+        assert_eq!(b.items()[0].url, "https://keep.example/");
+        assert!(b.contains("https://keep.example/"));
+        assert!(!b.contains("https://dup.example/"));
+
+        let mut b = Bookmarks::new();
+        b.items = vec![
+            mk(7, "https://a.example/"),
+            mk(8, "https://keep.example/"),
+            mk(7, "https://b.example/"),
+        ];
+        b.next_id = 9;
+        b.rebuild_index();
+        assert!(b.remove(7));
+        assert_eq!(b.len(), 1);
+        assert_eq!(b.items()[0].url, "https://keep.example/");
+        assert!(b.contains_id(8));
+        assert!(!b.contains_id(7));
+        // And the store keeps working normally afterwards.
+        assert!(b.add("New", "https://new.example/", "", 3));
+        assert_eq!(b.items()[1].url, "https://new.example/");
+        assert!(b.contains("https://new.example/"));
     }
 
     #[test]
