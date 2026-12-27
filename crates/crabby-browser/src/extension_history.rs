@@ -878,7 +878,13 @@ impl ExtensionHistory {
 
     /// `history.search` over an explicit window.
     pub fn search(&self, query: &HistorySearchQuery) -> Result<Vec<HistoryItem>, String> {
-        if query.text.chars().count() > MAX_HISTORY_SEARCH_CHARS {
+        if query
+            .text
+            .chars()
+            .take(MAX_HISTORY_SEARCH_CHARS + 1)
+            .count()
+            > MAX_HISTORY_SEARCH_CHARS
+        {
             return Err(format!(
                 "search text is past the {MAX_HISTORY_SEARCH_CHARS}-character subset cap"
             ));

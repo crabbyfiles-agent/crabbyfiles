@@ -132,16 +132,26 @@ impl ReferrerPolicy {
     /// unrecognized values return `None` (caller keeps the
     /// inherited policy, per spec).
     pub fn parse_token(value: &str) -> Option<ReferrerPolicy> {
-        Some(match value.trim().to_ascii_lowercase().as_str() {
-            "no-referrer" => ReferrerPolicy::NoReferrer,
-            "no-referrer-when-downgrade" => ReferrerPolicy::NoReferrerWhenDowngrade,
-            "origin" => ReferrerPolicy::Origin,
-            "origin-when-cross-origin" => ReferrerPolicy::OriginWhenCrossOrigin,
-            "same-origin" => ReferrerPolicy::SameOrigin,
-            "strict-origin" => ReferrerPolicy::StrictOrigin,
-            "strict-origin-when-cross-origin" => ReferrerPolicy::StrictOriginWhenCrossOrigin,
-            "unsafe-url" => ReferrerPolicy::UnsafeUrl,
-            _ => return None,
+        let value = value.trim();
+        let is = |word: &str| value.eq_ignore_ascii_case(word);
+        Some(if is("no-referrer") {
+            ReferrerPolicy::NoReferrer
+        } else if is("no-referrer-when-downgrade") {
+            ReferrerPolicy::NoReferrerWhenDowngrade
+        } else if is("origin") {
+            ReferrerPolicy::Origin
+        } else if is("origin-when-cross-origin") {
+            ReferrerPolicy::OriginWhenCrossOrigin
+        } else if is("same-origin") {
+            ReferrerPolicy::SameOrigin
+        } else if is("strict-origin") {
+            ReferrerPolicy::StrictOrigin
+        } else if is("strict-origin-when-cross-origin") {
+            ReferrerPolicy::StrictOriginWhenCrossOrigin
+        } else if is("unsafe-url") {
+            ReferrerPolicy::UnsafeUrl
+        } else {
+            return None;
         })
     }
 
@@ -379,44 +389,40 @@ impl HstsStore {
                 Some((name, arg)) => (name.trim(), Some(arg.trim())),
                 None => (directive, None),
             };
-            match name.to_ascii_lowercase().as_str() {
-                "max-age" => {
-                    if max_age.is_some() {
-                        return false; // duplicate directive: invalid header
-                    }
-                    let Some(arg) = arg else { return false };
-                    let arg = arg
-                        .strip_prefix('"')
-                        .and_then(|a| a.strip_suffix('"'))
-                        .unwrap_or(arg);
-                    if arg.is_empty() || !arg.bytes().all(|b| b.is_ascii_digit()) {
-                        return false;
-                    }
-                    // Saturating parse: a 40-digit max-age is
-                    // clamped, not an overflow or a rejection.
-                    let mut secs: i64 = 0;
-                    for digit in arg.bytes() {
-                        secs = secs
-                            .saturating_mul(10)
-                            .saturating_add(i64::from(digit - b'0'));
-                        if secs >= MAX_HSTS_MAX_AGE_SECS {
-                            secs = MAX_HSTS_MAX_AGE_SECS;
-                            break;
-                        }
-                    }
-                    max_age = Some(secs);
+            if name.eq_ignore_ascii_case("max-age") {
+                if max_age.is_some() {
+                    return false; // duplicate directive: invalid header
                 }
-                "includesubdomains" => {
-                    if seen_include {
-                        return false;
-                    }
-                    seen_include = true;
-                    include_subdomains = true;
+                let Some(arg) = arg else { return false };
+                let arg = arg
+                    .strip_prefix('"')
+                    .and_then(|a| a.strip_suffix('"'))
+                    .unwrap_or(arg);
+                if arg.is_empty() || !arg.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
                 }
-                // `preload` and unknown directives are ignored
-                // (no preload list is shipped; see module docs).
-                _ => {}
+                // Saturating parse: a 40-digit max-age is
+                // clamped, not an overflow or a rejection.
+                let mut secs: i64 = 0;
+                for digit in arg.bytes() {
+                    secs = secs
+                        .saturating_mul(10)
+                        .saturating_add(i64::from(digit - b'0'));
+                    if secs >= MAX_HSTS_MAX_AGE_SECS {
+                        secs = MAX_HSTS_MAX_AGE_SECS;
+                        break;
+                    }
+                }
+                max_age = Some(secs);
+            } else if name.eq_ignore_ascii_case("includesubdomains") {
+                if seen_include {
+                    return false;
+                }
+                seen_include = true;
+                include_subdomains = true;
             }
+            // `preload` and unknown directives are ignored
+            // (no preload list is shipped; see module docs).
         }
         let Some(max_age) = max_age else {
             return false;
@@ -1031,11 +1037,19 @@ impl PermissionsPolicy {
     /// wins; absent that, the feature's default allowlist
     /// for the known subset; unknown features are allowed.
     pub fn feature_allowed(&self, feature: &str, document_url: &str, target_url: &str) -> bool {
-        let feature = feature.trim().to_ascii_lowercase();
-        if let Some((_, allowlist)) = self.features.iter().find(|(f, _)| *f == feature) {
+        let feature = feature.trim();
+        // Stored feature names are lowercased at parse time.
+        if let Some((_, allowlist)) = self
+            .features
+            .iter()
+            .find(|(f, _)| f.eq_ignore_ascii_case(feature))
+        {
             return allowlist_allows(allowlist, document_url, target_url);
         }
-        if DEFAULT_SELF_FEATURES.contains(&feature.as_str()) {
+        if DEFAULT_SELF_FEATURES
+            .iter()
+            .any(|f| feature.eq_ignore_ascii_case(f))
+        {
             return allowlist_allows(
                 &Allowlist::List(vec![AllowItem::SelfOrigin]),
                 document_url,

@@ -166,29 +166,38 @@ enum Source {
 }
 
 fn parse_source(token: &str) -> Source {
-    let lower = token.to_ascii_lowercase();
-    match lower.as_str() {
-        "'none'" => return Source::None_,
-        "'self'" => return Source::Self_,
-        "'unsafe-inline'" => return Source::UnsafeInline,
-        "'unsafe-eval'" => return Source::UnsafeEval,
-        "'unsafe-hashes'" => return Source::UnsafeHashes,
-        "'strict-dynamic'" => return Source::StrictDynamic,
-        _ => {}
-    }
-    if let Some(rest) = lower.strip_prefix("'nonce-") {
-        if let Some(value) = rest.strip_suffix('\'') {
-            // Nonce values are case-sensitive base64; keep
-            // the original token's value, not the lowered one.
-            let original = &token["'nonce-".len()..token.len() - 1];
-            let _ = value;
-            return Source::Nonce(original.to_string());
+    // Keyword tests fold ASCII case in place; no lowercased
+    // copy of the (hostile, policy-supplied) token.
+    for (keyword, source) in [
+        ("'none'", Source::None_),
+        ("'self'", Source::Self_),
+        ("'unsafe-inline'", Source::UnsafeInline),
+        ("'unsafe-eval'", Source::UnsafeEval),
+        ("'unsafe-hashes'", Source::UnsafeHashes),
+        ("'strict-dynamic'", Source::StrictDynamic),
+    ] {
+        if token.eq_ignore_ascii_case(keyword) {
+            return source;
         }
     }
-    for algo in ["sha256", "sha384", "sha512"] {
-        let prefix = format!("'{algo}-");
-        if lower.starts_with(&prefix) && lower.ends_with('\'') {
-            let original = &token[prefix.len()..token.len() - 1];
+    let has_prefix_ci = |prefix: &str| {
+        token.len() >= prefix.len()
+            && token.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    };
+    if has_prefix_ci("'nonce-") && token.ends_with('\'') && token.len() >= "'nonce-'".len() {
+        // Nonce values are case-sensitive base64; keep the
+        // original token's value, not a lowered one.
+        let original = &token["'nonce-".len()..token.len() - 1];
+        return Source::Nonce(original.to_string());
+    }
+    for (algo, prefix) in [
+        ("sha256", "'sha256-"),
+        ("sha384", "'sha384-"),
+        ("sha512", "'sha512-"),
+    ] {
+        // Every supported prefix is 8 bytes.
+        if token.len() >= 9 && has_prefix_ci(prefix) && token.ends_with('\'') {
+            let original = &token[8..token.len() - 1];
             return Source::Hash {
                 algo: algo.to_string(),
                 value: original.to_string(),
@@ -600,7 +609,10 @@ impl CspSet {
             return true;
         }
         // data:/blob: URLs have no ParsedUrl host form.
-        let lower = url.to_ascii_lowercase();
+        let has_prefix_ci = |prefix: &str| {
+            url.len() >= prefix.len()
+                && url.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        };
         let doc = parse_absolute(document_url);
         self.policies.iter().all(|policy| {
             let Some(sources) = policy.sources_for(kind) else {
@@ -623,8 +635,8 @@ impl CspSet {
                 {
                     return false;
                 }
-                if lower.starts_with("data:") || lower.starts_with("blob:") {
-                    let scheme = if lower.starts_with("data:") {
+                if has_prefix_ci("data:") || has_prefix_ci("blob:") {
+                    let scheme = if has_prefix_ci("data:") {
                         "data"
                     } else {
                         "blob"
@@ -943,60 +955,55 @@ fn header_values<'a>(headers: &'a [(String, String)], name: &str) -> Vec<&'a str
 }
 
 pub fn is_simple_method(method: &str) -> bool {
-    matches!(
-        method.to_ascii_uppercase().as_str(),
-        "GET" | "HEAD" | "POST"
-    )
+    ["GET", "HEAD", "POST"]
+        .iter()
+        .any(|m| method.eq_ignore_ascii_case(m))
 }
 
 /// CORS-safelisted request header (name + value rules).
 pub fn is_safelisted_header(name: &str, value: &str) -> bool {
-    match name.to_ascii_lowercase().as_str() {
-        "accept" | "accept-language" | "content-language" => {
-            value.len() <= 128
-                && value.bytes().all(|b| {
-                    (0x20..=0x7e).contains(&b)
-                        && !matches!(
-                            b,
-                            b'"' | b'('
-                                | b')'
-                                | b'<'
-                                | b'>'
-                                | b'?'
-                                | b'@'
-                                | b'['
-                                | b'\\'
-                                | b']'
-                                | b'{'
-                                | b'}'
-                                | 0x7f
-                        )
-                })
-        }
-        "content-type" => {
-            let mime = value
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            matches!(
-                mime.as_str(),
-                "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain"
-            )
-        }
-        "range" => {
-            // Single range only.
-            let v = value.trim();
-            v.starts_with("bytes=")
-                && !v.contains(',')
-                && v[6..].split_once('-').is_some_and(|(a, b)| {
-                    (!a.is_empty() || !b.is_empty())
-                        && a.bytes().all(|c| c.is_ascii_digit())
-                        && b.bytes().all(|c| c.is_ascii_digit())
-                })
-        }
-        _ => false,
+    let is = |words: &[&str]| words.iter().any(|w| name.eq_ignore_ascii_case(w));
+    if is(&["accept", "accept-language", "content-language"]) {
+        value.len() <= 128
+            && value.bytes().all(|b| {
+                (0x20..=0x7e).contains(&b)
+                    && !matches!(
+                        b,
+                        b'"' | b'('
+                            | b')'
+                            | b'<'
+                            | b'>'
+                            | b'?'
+                            | b'@'
+                            | b'['
+                            | b'\\'
+                            | b']'
+                            | b'{'
+                            | b'}'
+                            | 0x7f
+                    )
+            })
+    } else if is(&["content-type"]) {
+        let mime = value.split(';').next().unwrap_or("").trim();
+        [
+            "application/x-www-form-urlencoded",
+            "multipart/form-data",
+            "text/plain",
+        ]
+        .iter()
+        .any(|m| mime.eq_ignore_ascii_case(m))
+    } else if is(&["range"]) {
+        // Single range only.
+        let v = value.trim();
+        v.starts_with("bytes=")
+            && !v.contains(',')
+            && v[6..].split_once('-').is_some_and(|(a, b)| {
+                (!a.is_empty() || !b.is_empty())
+                    && a.bytes().all(|c| c.is_ascii_digit())
+                    && b.bytes().all(|c| c.is_ascii_digit())
+            })
+    } else {
+        false
     }
 }
 
@@ -1133,10 +1140,11 @@ pub fn filter_exposed_headers(
     headers
         .into_iter()
         .filter(|(name, _)| {
-            let lower = name.to_ascii_lowercase();
-            CORS_SAFELISTED_RESPONSE_HEADERS.contains(&lower.as_str())
+            CORS_SAFELISTED_RESPONSE_HEADERS
+                .iter()
+                .any(|h| name.eq_ignore_ascii_case(h))
                 || wildcard
-                || exposed.iter().any(|e| e.eq_ignore_ascii_case(&lower))
+                || exposed.iter().any(|e| e.eq_ignore_ascii_case(name))
         })
         .collect()
 }
@@ -1144,6 +1152,18 @@ pub fn filter_exposed_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_source_pins_empty_nonce_and_hash_values() {
+        assert!(matches!(parse_source("'nonce-'"), Source::Nonce(v) if v.is_empty()));
+        assert!(matches!(parse_source("'NONCE-AbC'"), Source::Nonce(v) if v == "AbC"));
+        assert!(matches!(
+            parse_source("'sha256-'"),
+            Source::Hash { algo, value } if algo == "sha256" && value.is_empty()
+        ));
+        assert!(matches!(parse_source("'SELF'"), Source::Self_));
+        assert!(matches!(parse_source("'bogus'"), Source::Other));
+    }
 
     fn set(policy: &str) -> CspSet {
         let mut s = CspSet::default();

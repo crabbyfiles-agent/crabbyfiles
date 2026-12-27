@@ -837,11 +837,11 @@ impl Document {
         let root = self
             .root
             .find_first("article")
-            .filter(|e| collapse_ws(&e.text_content()).chars().count() >= 200)
+            .filter(|e| collapse_ws(&e.text_content()).chars().take(200).count() >= 200)
             .or_else(|| {
                 self.root
                     .find_first("main")
-                    .filter(|e| collapse_ws(&e.text_content()).chars().count() >= 200)
+                    .filter(|e| collapse_ws(&e.text_content()).chars().take(200).count() >= 200)
             })
             .unwrap_or_else(|| self.body());
         collect_reader(self, &[root], &ComputedStyle::default(), &mut out);
@@ -881,7 +881,7 @@ impl Document {
             } else if el.tag == "link"
                 && el
                     .attr("rel")
-                    .map(|r| r.to_ascii_lowercase().contains("stylesheet"))
+                    .map(|r| contains_ascii_ci(r, "stylesheet"))
                     .unwrap_or(false)
             {
                 if let Some(href) = el.attr("href") {
@@ -1038,7 +1038,7 @@ impl Document {
             .iter()
             .any(|s| matches!(s, SheetSource::External(..)));
         let has_imports = sources.iter().any(|s| match s {
-            SheetSource::Inline(css, ..) => css.to_ascii_lowercase().contains("@import"),
+            SheetSource::Inline(css, ..) => contains_ascii_ci(css, "@import"),
             SheetSource::External(..) => false,
         });
         if !has_external && !has_imports {
@@ -1312,7 +1312,7 @@ impl Document {
                 let Some(raw_url) = &source.url else { continue };
                 let url_path = raw_url.split(['?', '#']).next().unwrap_or(raw_url);
                 if source.format.as_deref() == Some("woff2")
-                    || url_path.to_ascii_lowercase().ends_with(".woff2")
+                    || ends_with_ascii_ci(url_path, ".woff2")
                 {
                     last_error =
                         "WOFF2 needs a Brotli decoder, which the engine does not have yet (WEBFONTS.md)"
@@ -1323,11 +1323,10 @@ impl Document {
                     last_error = format!("source URL {raw_url} is not loadable");
                     continue;
                 };
-                let lower = url.to_ascii_lowercase();
-                if !(lower.starts_with("http://")
-                    || lower.starts_with("https://")
-                    || lower.starts_with("file://")
-                    || lower.starts_with("data:"))
+                if !(starts_with_ascii_ci(&url, "http://")
+                    || starts_with_ascii_ci(&url, "https://")
+                    || starts_with_ascii_ci(&url, "file://")
+                    || starts_with_ascii_ci(&url, "data:"))
                 {
                     last_error = "only http/https/file/data font sources load".into();
                     continue;
@@ -2037,6 +2036,32 @@ pub fn pick_srcset(srcset: &str) -> Option<String> {
     best.map(|(_, u)| u).or(first)
 }
 
+/// ASCII-case-insensitive substring test without allocating a
+/// lowercased copy of `haystack` (which can be a whole
+/// stylesheet). `needle` must already be lowercase ASCII; a
+/// non-ASCII haystack byte never folds, exactly as with
+/// `to_ascii_lowercase().contains(needle)`.
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn starts_with_ascii_ci(text: &str, prefix: &str) -> bool {
+    text.len() >= prefix.len()
+        && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+fn ends_with_ascii_ci(text: &str, suffix: &str) -> bool {
+    text.len() >= suffix.len()
+        && text.as_bytes()[text.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
 /// Resolved URL an `<img>` will load: `srcset` wins over `src`
 /// (per spec when both present and srcset is valid).
 pub fn image_url_for(el: &Element, base: &str) -> Option<String> {
@@ -2049,7 +2074,7 @@ pub fn image_url_for(el: &Element, base: &str) -> Option<String> {
         return None;
     }
     // data: image URLs are allowed for images (not navigation).
-    if raw.to_ascii_lowercase().starts_with("data:image/") {
+    if starts_with_ascii_ci(raw, "data:image/") {
         return Some(raw.to_string());
     }
     resolve_url(base, raw)
@@ -2101,7 +2126,7 @@ fn count_external_css(el: &Element) -> usize {
         el.tag == "link"
             && el
                 .attr("rel")
-                .map(|r| r.to_ascii_lowercase().contains("stylesheet"))
+                .map(|r| contains_ascii_ci(r, "stylesheet"))
                 .unwrap_or(false),
     );
     for child in &el.children {

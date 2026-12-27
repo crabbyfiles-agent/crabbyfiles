@@ -565,15 +565,16 @@ pub fn validate_tab_url(url: &str) -> Result<(), String> {
     if url.is_empty() {
         return Err("tab URL must not be empty".into());
     }
-    if url.chars().count() > MAX_TAB_URL_CHARS {
+    if url.chars().take(MAX_TAB_URL_CHARS + 1).count() > MAX_TAB_URL_CHARS {
         return Err(format!("tab URL exceeds {MAX_TAB_URL_CHARS} characters"));
     }
     if url.chars().any(|c| c.is_control() || c == ' ') {
         return Err("tab URL contains control characters or spaces".into());
     }
-    let lower = url.to_ascii_lowercase();
     for scheme in ["javascript:", "vbscript:", "data:text/html"] {
-        if lower.starts_with(scheme) {
+        if url.len() >= scheme.len()
+            && url.as_bytes()[..scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
+        {
             return Err(format!("tab URL scheme \"{scheme}\" is refused"));
         }
     }
@@ -600,7 +601,7 @@ pub fn validate_tab_url(url: &str) -> Result<(), String> {
 }
 
 fn validate_title(title: &str, what: &str) -> Result<(), String> {
-    if title.chars().count() > MAX_TAB_TITLE_CHARS {
+    if title.chars().take(MAX_TAB_TITLE_CHARS + 1).count() > MAX_TAB_TITLE_CHARS {
         return Err(format!("{what} exceeds {MAX_TAB_TITLE_CHARS} characters"));
     }
     if title.chars().any(|c| c.is_control()) {
@@ -637,32 +638,50 @@ fn validate_bounds(
 pub fn glob_match(pattern: &str, text: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
-    glob_at(&pattern, 0, &text, 0)
+    glob_at(&pattern, &text, |p, t| p == t)
 }
 
-fn glob_at(pattern: &[char], mut p: usize, text: &[char], mut t: usize) -> bool {
-    while p < pattern.len() {
-        if pattern[p] == '*' {
+/// Glob match where `pattern` is already ASCII-lowercased and
+/// `text` is folded per character, so callers need not allocate
+/// a lowercased copy of every tab/group title.
+fn glob_match_ascii_folded(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    glob_at(&pattern, &text, |p, t| p == t.to_ascii_lowercase())
+}
+
+/// Iterative `*`-glob match with single-star backtracking.
+/// The recursive form re-tried every split at every star, which
+/// is exponential on patterns like `*a*a*a*b` against a long
+/// non-matching title (a hostile query could hang the shell).
+fn glob_at(pattern: &[char], text: &[char], eq: impl Fn(char, char) -> bool) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    // Last star seen: pattern index just past it, and the text
+    // index its current expansion has consumed up to.
+    let (mut star_p, mut star_t) = (usize::MAX, 0usize);
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == '*' {
             while p < pattern.len() && pattern[p] == '*' {
                 p += 1;
             }
-            if p == pattern.len() {
-                return true;
-            }
-            for skip in t..=text.len() {
-                if glob_at(pattern, p, text, skip) {
-                    return true;
-                }
-            }
+            star_p = p;
+            star_t = t;
+        } else if p < pattern.len() && eq(pattern[p], text[t]) {
+            p += 1;
+            t += 1;
+        } else if star_p != usize::MAX {
+            // Let the last star swallow one more character.
+            p = star_p;
+            star_t += 1;
+            t = star_t;
+        } else {
             return false;
         }
-        if t >= text.len() || pattern[p] != text[t] {
-            return false;
-        }
-        p += 1;
-        t += 1;
     }
-    t == text.len()
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
 }
 
 /// Whether a query URL pattern matches a tab URL. Supports
@@ -1882,6 +1901,7 @@ impl ExtensionTabs {
     }
 
     pub fn query_tabs(&self, query: &TabQuery, current_window_id: Option<i64>) -> Vec<ExtTab> {
+        let title_pattern = query.title.as_ref().map(|t| t.to_ascii_lowercase());
         let current = current_window_id
             .filter(|id| self.windows.contains_key(id))
             .or(self.focused_window_id)
@@ -1917,8 +1937,8 @@ impl ExtensionTabs {
                 if query.status.is_some_and(|v| v != tab.status) {
                     return false;
                 }
-                if let Some(title) = &query.title {
-                    if !glob_match(&title.to_ascii_lowercase(), &tab.title.to_ascii_lowercase()) {
+                if let Some(title) = &title_pattern {
+                    if !glob_match_ascii_folded(title, &tab.title) {
                         return false;
                     }
                 }
@@ -2174,17 +2194,15 @@ impl ExtensionTabs {
     }
 
     pub fn query_groups(&self, query: &GroupQuery) -> Vec<ExtTabGroup> {
+        let title_pattern = query.title.as_ref().map(|t| t.to_ascii_lowercase());
         self.groups()
             .into_iter()
             .filter(|group| {
                 if query.window_id.is_some_and(|v| v != group.window_id) {
                     return false;
                 }
-                if let Some(title) = &query.title {
-                    if !glob_match(
-                        &title.to_ascii_lowercase(),
-                        &group.title.to_ascii_lowercase(),
-                    ) {
+                if let Some(title) = &title_pattern {
+                    if !glob_match_ascii_folded(title, &group.title) {
                         return false;
                     }
                 }
@@ -2761,6 +2779,21 @@ impl<'a> StateReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glob_match_many_stars_stays_fast_and_exact() {
+        // Exponential for the old recursive matcher.
+        let text = "a".repeat(200);
+        assert!(!glob_match("*a*a*a*a*a*a*a*a*b", &text));
+        assert!(glob_match("*a*a*a*a*a*a*a*a*", &text));
+        assert!(glob_match("**", ""));
+        assert!(!glob_match("*b*", &text));
+        assert!(glob_match("a*c", "abbbc"));
+        assert!(!glob_match("a*c", "abbbd"));
+        // ASCII-folded variant used for title queries.
+        assert!(glob_match_ascii_folded("*crab*", "My CRABBY tab"));
+        assert!(!glob_match_ascii_folded("*crab*", "My tab"));
+    }
 
     fn seeded() -> ExtensionTabs {
         let mut store = ExtensionTabs::new();

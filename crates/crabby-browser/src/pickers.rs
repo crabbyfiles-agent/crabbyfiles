@@ -194,11 +194,8 @@ pub fn list_dir(dir: &Path, accept: &str) -> Vec<FileEntry> {
             size: if is_dir { 0 } else { meta.len() },
         });
     }
-    out.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    // Fold each name once, not twice per comparison.
+    out.sort_by_cached_key(|e| (std::cmp::Reverse(e.is_dir), e.name.to_lowercase()));
     out
 }
 
