@@ -82,9 +82,19 @@ pub fn xorshift64_next(state: &mut u64) -> u64 {
     x
 }
 
+/// Reduce a drawn value below `n`; `n == 0` yields 0. Callers
+/// draw exactly once before calling, so generator state
+/// advances the same whether or not `n` is zero.
+pub fn below_max1(value: u64, n: usize) -> usize {
+    (value % n.max(1) as u64) as usize
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{adler32, adler32_chunked, crc32, png_chunk, xorshift64_next, xorshift64star_next};
+    use super::{
+        adler32, adler32_chunked, below_max1, crc32, png_chunk, xorshift64_next,
+        xorshift64star_next,
+    };
 
     #[test]
     fn known_vectors() {
@@ -129,6 +139,16 @@ mod tests {
         let mut zero = 0u64;
         assert_eq!(xorshift64_next(&mut zero), 0);
         assert_eq!(zero, 0);
+    }
+
+    #[test]
+    fn below_max1_pins_zero_and_modulo() {
+        assert_eq!(below_max1(0, 0), 0);
+        assert_eq!(below_max1(u64::MAX, 0), 0);
+        assert_eq!(below_max1(7, 1), 0);
+        assert_eq!(below_max1(7, 7), 0);
+        assert_eq!(below_max1(8, 7), 1);
+        assert_eq!(below_max1(u64::MAX, 10), 5);
     }
 
     #[test]
