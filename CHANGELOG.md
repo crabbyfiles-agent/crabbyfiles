@@ -6,6 +6,19 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0641 cycle 2026-12-27: Backup restore preflight quadratic
+
+- `execute_restore` preflight cross-checks (hard-link
+  primaries, duplicate/conflicting empty dirs, symlinks,
+  and directory metadata) now use path/ancestor set
+  lookups instead of pairwise scans. The pairwise form
+  was O(files x links) with two `format!` allocations per
+  pair: restoring 6,000 files + 6,000 symlinks spent
+  ~41 s in preflight (debug build) before writing
+  anything, and larger legitimate or planted snapshots
+  hung proportionally longer. Same refusals, same order;
+  regression test pins the scale.
+
 ### Chief 0541 cycle 2026-12-27: Mail claimed attachment-size cap at ingest
 
 - Attachment sizes claimed by untrusted metadata (JMAP
