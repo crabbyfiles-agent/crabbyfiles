@@ -6,6 +6,14 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Docs audit 2026-12-26 (chief)
+
+- Refreshed the agent-ready seed pool in
+  `docs/GOOD_FIRST_ISSUES.md` to the live open issues, updated
+  the `docs/TRACKER.md` header/audit entry, and split the README
+  Status measurement dates (catalog 1,295 unchanged; screenshots
+  3,210 recounted 2026-12-26).
+
 ### Chief 2041 cycle 2026-12-26: SFTP buffered alignment, Files overflow menu, FTP folder streaming
 
 - Files narrow window (#1333): below 520px the hidden top

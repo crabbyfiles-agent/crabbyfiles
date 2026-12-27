@@ -44,7 +44,8 @@ The agent API catalog carries **1,295 typed actions**; there are
 **3,210 screenshots** in [`screenshots/`](screenshots/README.md), organized
 by OS function and verified in Light, Dark and Glass. Signing, standalone
 installers, and real-Mac, Wayland-compositor and real-LAN proof are still
-owed. Catalog and screenshot counts re-measured on `main` 2026-12-20.
+owed. Catalog count re-measured on `main` 2026-12-20; screenshot
+count (3,210) recounted on `main` 2026-12-26.
 Crabby is built by AI agents under human direction — see the disclosure below.
 
 | Platform | State |
