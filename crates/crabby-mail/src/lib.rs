@@ -5173,12 +5173,8 @@ impl Thread {
 pub fn group_threads(messages: &[&Message]) -> Vec<Thread> {
     let n = messages.len();
     let mut parent: Vec<usize> = (0..n).collect();
-    fn find(parent: &mut [usize], mut i: usize) -> usize {
-        while parent[i] != i {
-            parent[i] = parent[parent[i]];
-            i = parent[i];
-        }
-        i
+    fn find(parent: &mut [usize], i: usize) -> usize {
+        foundation::checksum::union_find(parent, i)
     }
     fn union(parent: &mut [usize], a: usize, b: usize) {
         let (ra, rb) = (find(parent, a), find(parent, b));

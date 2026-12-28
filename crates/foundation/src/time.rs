@@ -103,12 +103,29 @@ pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// iCalendar UTC timestamp (`YYYYMMDDTHHMMSSZ`) from civil
+/// date/time fields. No clamping or validation: fields are
+/// formatted as given, as the per-crate copies did.
+pub fn utc_stamp(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> String {
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        year, month, day, hour, minute, second
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         civil_from_days, days_from_civil, days_in_month, freshness_label, is_leap_year, now_unix,
-        now_unix_u64, snapshot_age_secs, snapshot_is_stale,
+        now_unix_u64, snapshot_age_secs, snapshot_is_stale, utc_stamp,
     };
+
+    #[test]
+    fn utc_stamp_formats_icalendar_utc() {
+        assert_eq!(utc_stamp(2026, 12, 28, 4, 30, 5), "20261228T043005Z");
+        assert_eq!(utc_stamp(1970, 1, 1, 0, 0, 0), "19700101T000000Z");
+        assert_eq!(utc_stamp(999, 2, 3, 4, 5, 6), "09990203T040506Z");
+    }
 
     #[test]
     fn snapshot_trio_age_stale_and_labels() {
