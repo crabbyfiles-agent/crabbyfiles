@@ -1585,7 +1585,8 @@ fn sync_components(
     // Entries whose local item is gone: propagate the delete
     // (the GUI delete was confirmed; sync is explicit), or
     // conflict when the server copy moved meanwhile.
-    let local_keys: Vec<(&str, &str)> = locals.iter().map(|l| (l.kind, l.uid.as_str())).collect();
+    let local_keys: HashSet<(&str, &str)> =
+        locals.iter().map(|l| (l.kind, l.uid.as_str())).collect();
     for entry in state.entries.clone() {
         if refused_kinds.contains(&entry.kind.as_str()) {
             continue;

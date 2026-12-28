@@ -22,7 +22,7 @@
 //! - The planner never deletes on both-sides-changed: that is a
 //!   [`SyncAction::Conflict`] for the user to resolve.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -966,7 +966,9 @@ pub fn plan_sync(
     let remote_by_href: BTreeMap<&str, &RemoteResource> =
         remote.iter().map(|r| (r.href.as_str(), r)).collect();
     let mut actions = Vec::new();
-    let mut seen_remote: Vec<&str> = Vec::new();
+    // Membership only; duplicate local hrefs collapse,
+    // exactly as Vec::contains membership meant.
+    let mut seen_remote: HashSet<&str> = HashSet::new();
 
     for l in local {
         let r = l
@@ -974,7 +976,7 @@ pub fn plan_sync(
             .as_deref()
             .and_then(|h| remote_by_href.get(h).copied());
         if let Some(r) = r {
-            seen_remote.push(r.href.as_str());
+            seen_remote.insert(r.href.as_str());
         }
         match (l.deleted, l.dirty, &l.etag, r) {
             // Local tombstone, server copy still there.
@@ -1062,7 +1064,7 @@ pub fn plan_sync(
     // (some servers include it in sync-collection replies) and
     // non-calendar members (attachments) are not events.
     for r in remote {
-        if seen_remote.contains(&r.href.as_str()) || r.deleted || r.is_calendar {
+        if seen_remote.contains(r.href.as_str()) || r.deleted || r.is_calendar {
             continue;
         }
         if let Some(ct) = &r.content_type {
@@ -1157,6 +1159,69 @@ END:VCALENDAR</c:calendar-data>
         assert!(ms.resources[2].deleted);
         assert_eq!(ms.sync_token.as_deref(), Some("token-10"));
         assert!(parse_multistatus("<html>nope</html>").is_err());
+    }
+
+    #[test]
+    fn planner_duplicate_hrefs_seen_once() {
+        // Two local entries share one href; the remote listing
+        // repeats that href and an unknown href twice. The
+        // unknown href downloads exactly as many times as it
+        // is listed (seen-set only suppresses known hrefs),
+        // and the known href never downloads.
+        let local = vec![
+            LocalState {
+                uid: "a".into(),
+                href: Some("/c/a.ics".into()),
+                etag: Some("e1".into()),
+                dirty: false,
+                deleted: false,
+            },
+            LocalState {
+                uid: "a-copy".into(),
+                href: Some("/c/a.ics".into()),
+                etag: Some("e1".into()),
+                dirty: false,
+                deleted: false,
+            },
+        ];
+        let remote = vec![
+            RemoteResource {
+                href: "/c/a.ics".into(),
+                etag: Some("e1".into()),
+                ..Default::default()
+            },
+            RemoteResource {
+                href: "/c/a.ics".into(),
+                etag: Some("e1".into()),
+                ..Default::default()
+            },
+            RemoteResource {
+                href: "/c/new.ics".into(),
+                etag: Some("e2".into()),
+                ..Default::default()
+            },
+            RemoteResource {
+                href: "/c/new.ics".into(),
+                etag: Some("e2".into()),
+                ..Default::default()
+            },
+        ];
+        let plan = plan_sync(&local, &remote, false);
+        assert_eq!(
+            plan.iter()
+                .filter(|a| matches!(a, SyncAction::Download(_)))
+                .count(),
+            2,
+            "{plan:?}"
+        );
+        assert!(!plan.contains(&SyncAction::Download("/c/a.ics".into())));
+        assert_eq!(
+            plan.iter()
+                .filter(|a| matches!(a, SyncAction::Unchanged(_)))
+                .count(),
+            2,
+            "{plan:?}"
+        );
     }
 
     #[test]

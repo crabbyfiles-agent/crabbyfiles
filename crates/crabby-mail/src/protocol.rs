@@ -5647,7 +5647,10 @@ pub fn apply_mailbox_events(
                 // Resolve identities first (immutable store),
                 // then apply: only labels naming this folder
                 // under its synced validity may match.
-                let ids: Vec<String> = store
+                // Membership set, not a Vec scan per message:
+                // duplicate ids in the store collapse, which
+                // is exactly what `contains` membership meant.
+                let ids: std::collections::HashSet<String> = store
                     .messages
                     .iter()
                     .filter(|m| {
@@ -5678,8 +5681,11 @@ pub fn apply_mailbox_events(
                 report.needs_resync = true;
             }
             MailboxEvent::Vanished { uid_set, .. } => {
-                let uids = parse_uid_set(uid_set);
-                let gone: Vec<String> = store
+                // parse_uid_set caps at 100k UIDs; membership
+                // per message must not rescan that Vec.
+                let uids: std::collections::HashSet<u64> =
+                    parse_uid_set(uid_set).into_iter().collect();
+                let gone: std::collections::HashSet<String> = store
                     .messages
                     .iter()
                     .filter(|m| {
@@ -9208,7 +9214,17 @@ pub fn push_pending_server_changes_with_client<T: Transport>(
                 });
                 let conditional = match modseq {
                     Some(m) if client.condstore_active && !info.nomodseq => {
-                        let mut modified: Vec<u64> = Vec::new();
+                        // Membership-only, and bounded to this
+                        // chunk's UIDs below: a hostile/buggy
+                        // server returning millions of MODIFIED
+                        // or FETCH records for other UIDs must
+                        // not grow these past the 200-entry
+                        // chunk (non-chunk records were no-ops:
+                        // every later lookup is by chunk UID).
+                        let chunk_uids: std::collections::HashSet<u64> =
+                            chunk.iter().map(|e| e.uid).collect();
+                        let mut modified: std::collections::HashSet<u64> =
+                            std::collections::HashSet::new();
                         let mut records: Vec<(u64, Flags, Option<u64>)> = Vec::new();
                         let mut failure: Option<MailError> = None;
                         // A combined add+remove delta is two
@@ -9260,9 +9276,24 @@ pub fn push_pending_server_changes_with_client<T: Transport>(
                                                 slot.1 = *new;
                                             }
                                         }
-                                        modified.extend(result.modified);
-                                        records.extend(result.updated);
-                                        records.extend(result.conflict_state);
+                                        modified.extend(
+                                            result
+                                                .modified
+                                                .into_iter()
+                                                .filter(|u| chunk_uids.contains(u)),
+                                        );
+                                        records.extend(
+                                            result
+                                                .updated
+                                                .into_iter()
+                                                .filter(|(u, _, _)| chunk_uids.contains(u)),
+                                        );
+                                        records.extend(
+                                            result
+                                                .conflict_state
+                                                .into_iter()
+                                                .filter(|(u, _, _)| chunk_uids.contains(u)),
+                                        );
                                     }
                                     Err(e) => {
                                         failure = Some(e);
@@ -9335,9 +9366,17 @@ pub fn push_pending_server_changes_with_client<T: Transport>(
         }
     }
     if !done_flag_ids.is_empty() || !drop_flag_ids.is_empty() {
+        // Sets for the retain: duplicate ids in either Vec
+        // (same edit resolved twice) collapse, membership
+        // is unchanged.
+        let done: std::collections::HashSet<&str> =
+            done_flag_ids.iter().map(String::as_str).collect();
+        let drop: std::collections::HashSet<&str> =
+            drop_flag_ids.iter().map(String::as_str).collect();
         store.pending_flag_changes.retain(|c| {
             c.account_id != account_id
-                || !(done_flag_ids.contains(&c.message_id) || drop_flag_ids.contains(&c.message_id))
+                || !(done.contains(c.message_id.as_str())
+                    || drop.contains(c.message_id.as_str()))
         });
     }
     // Conflicted entries adopted server flags above; their
@@ -13210,6 +13249,67 @@ mod tests {
         );
         assert_eq!(report.flags_updated, 0);
         assert!(report.needs_resync);
+    }
+
+    #[test]
+    fn apply_mailbox_events_duplicate_ids_and_uids() {
+        // Duplicate local records sharing an id and label:
+        // a flag event applies to both (membership, not
+        // first-match), and a VANISHED set listing the UID
+        // twice removes both.
+        let mut store = crate::demo_mailbox(1_700_000_000);
+        let account = store.accounts[0].id.clone();
+        let inbox = store
+            .system_folder(&account, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let mut template = store
+            .messages
+            .iter()
+            .find(|m| m.folder_id == inbox)
+            .unwrap()
+            .clone();
+        template.id = "dup-id".into();
+        template.labels = vec!["imap:777:42".into()];
+        template.flags = Flags::default();
+        store.messages.retain(|m| m.folder_id != inbox);
+        store.messages.push(template.clone());
+        store.messages.push(template);
+        let report = apply_mailbox_events(
+            &mut store,
+            &account,
+            &inbox,
+            &[MailboxEvent::FlagsChanged {
+                seq: 1,
+                uid: Some(42),
+                flags: Flags {
+                    read: true,
+                    ..Flags::default()
+                },
+                modseq: Some(10),
+            }],
+        );
+        assert_eq!(report.flags_updated, 1);
+        assert_eq!(
+            store
+                .messages
+                .iter()
+                .filter(|m| m.id == "dup-id" && m.flags.read)
+                .count(),
+            2
+        );
+        let report = apply_mailbox_events(
+            &mut store,
+            &account,
+            &inbox,
+            &[MailboxEvent::Vanished {
+                uid_set: "42,42".into(),
+                earlier: false,
+            }],
+        );
+        assert_eq!(report.removed, 2);
+        assert!(store.messages.iter().all(|m| m.id != "dup-id"));
     }
 
     /// Mock advertising ENABLE/QRESYNC: QRESYNC SELECT answers

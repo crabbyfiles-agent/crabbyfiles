@@ -4797,18 +4797,18 @@ impl MailStore {
         account_id: &str,
         now_unix: i64,
     ) -> crate::sieve::VacationTriggerReport {
-        let inbox_ids: Vec<String> = self
+        let inbox_ids: std::collections::HashSet<&str> = self
             .folders
             .iter()
             .filter(|f| f.account_id == account_id && f.kind == FolderKind::Inbox)
-            .map(|f| f.id.clone())
+            .map(|f| f.id.as_str())
             .collect();
         // Newest first, so the bounded batch spends itself on
         // fresh arrivals rather than old Inbox backlog.
         let mut messages: Vec<Message> = self
             .messages
             .iter()
-            .filter(|m| m.account_id == account_id && inbox_ids.contains(&m.folder_id))
+            .filter(|m| m.account_id == account_id && inbox_ids.contains(m.folder_id.as_str()))
             .cloned()
             .collect();
         messages.sort_by(|a, b| b.date_unix.cmp(&a.date_unix));
@@ -4817,11 +4817,11 @@ impl MailStore {
         let config = self.vacation.clone();
         let mut ledger = std::mem::take(&mut self.vacation_replies);
         let mut next = 0usize;
-        let existing: Vec<String> = self
+        let existing: std::collections::HashSet<&str> = self
             .drafts
             .iter()
-            .map(|d| d.id.clone())
-            .chain(self.outbox_queue.iter().map(|q| q.draft_id.clone()))
+            .map(|d| d.id.as_str())
+            .chain(self.outbox_queue.iter().map(|q| q.draft_id.as_str()))
             .collect();
         let (drafts, mut report) = crate::sieve::run_vacation_trigger(
             &config,
@@ -4833,7 +4833,7 @@ impl MailStore {
             || loop {
                 next += 1;
                 let id = format!("vacation-{now_unix}-{next}");
-                if !existing.contains(&id) {
+                if !existing.contains(id.as_str()) {
                     break id;
                 }
             },
@@ -5210,10 +5210,15 @@ pub fn group_threads(messages: &[&Message]) -> Vec<Thread> {
                     .cmp(&messages[b].date_unix)
                     .then_with(|| messages[a].id.cmp(&messages[b].id))
             });
+            // First-appearance order in the Vec; mirror set
+            // so a huge thread does not rescan participants
+            // per message.
             let mut participants: Vec<String> = Vec::new();
+            let mut seen_participants: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for &i in &idxs {
                 let name = messages[i].from.display();
-                if !participants.contains(&name) {
+                if seen_participants.insert(name.clone()) {
                     participants.push(name);
                 }
             }
@@ -11527,6 +11532,28 @@ mod tests {
             normalize_subject("Re: Fwd: [list]  Hello   world"),
             "Hello world"
         );
+    }
+
+    #[test]
+    fn thread_participants_dedup_first_appearance_order() {
+        let mut store = MailStore::new();
+        let acc = store.add_account("D", "d@example.com");
+        let inbox = store.system_folder(&acc, FolderKind::Inbox).unwrap().id.clone();
+        for (from, at) in [("Maya", NOW), ("Alex", NOW + 1), ("Maya", NOW + 2), ("Alex", NOW + 3)] {
+            store.add_message(demo_msg(
+                &acc,
+                &inbox,
+                (from, "x@example.com"),
+                &[],
+                "Re: Hello",
+                at,
+                "body",
+                Flags::default(),
+            ));
+        }
+        let threads = store.threads_in_folder(&inbox);
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].participants, vec!["Maya", "Alex"]);
     }
 
     #[test]

@@ -873,7 +873,13 @@ fn safe_link_target(href: &str) -> Option<String> {
 
 /// Render inline children of `node` to markdown. `resources`
 /// resolves `<en-media>` by MD5 hash to an attachment embed.
-fn render_inline(node: &Node, resources: &[EnexResource], out: &mut String) {
+/// First resource per md5 hash wins, exactly as the old
+/// per-embed linear `find` resolved duplicate hashes;
+/// indexing once per note keeps a note with many embeds
+/// and many resources from rescanning resources per embed.
+type ResourceIndex<'a> = HashMap<&'a str, &'a EnexResource>;
+
+fn render_inline(node: &Node, resources: &ResourceIndex<'_>, out: &mut String) {
     for child in &node.children {
         match child {
             Child::Text(t) => {
@@ -899,7 +905,7 @@ fn render_inline(node: &Node, resources: &[EnexResource], out: &mut String) {
     }
 }
 
-fn render_inline_elem(el: &Node, resources: &[EnexResource], out: &mut String) {
+fn render_inline_elem(el: &Node, resources: &ResourceIndex<'_>, out: &mut String) {
     match el.name.as_str() {
         "script" | "style" | "head" | "title" => {}
         "br" => out.push('\n'),
@@ -956,7 +962,7 @@ fn render_inline_elem(el: &Node, resources: &[EnexResource], out: &mut String) {
     }
 }
 
-fn wrap_inline(el: &Node, resources: &[EnexResource], out: &mut String, marker: &str) {
+fn wrap_inline(el: &Node, resources: &ResourceIndex<'_>, out: &mut String, marker: &str) {
     let mut inner = String::new();
     render_inline(el, resources, &mut inner);
     let inner = inner.trim();
@@ -980,9 +986,9 @@ fn collect_text(node: &Node, out: &mut String) {
     }
 }
 
-fn media_embed(el: &Node, resources: &[EnexResource]) -> Option<String> {
+fn media_embed(el: &Node, resources: &ResourceIndex<'_>) -> Option<String> {
     let hash = el.attr("hash")?.to_ascii_lowercase();
-    let res = resources.iter().find(|r| r.md5_hex == hash)?;
+    let res = resources.get(hash.as_str()).copied()?;
     let mut label = String::new();
     escape_md_text(&res.file_name, &mut label);
     let dest = markdown_destination(&format!("attachments/{}", res.file_name));
@@ -995,7 +1001,7 @@ fn media_embed(el: &Node, resources: &[EnexResource]) -> Option<String> {
 
 /// Render block-level children, appending markdown blocks
 /// separated by blank lines.
-fn render_blocks(node: &Node, resources: &[EnexResource], out: &mut String, list_depth: usize) {
+fn render_blocks(node: &Node, resources: &ResourceIndex<'_>, out: &mut String, list_depth: usize) {
     for child in &node.children {
         match child {
             Child::Text(t) => {
@@ -1022,7 +1028,7 @@ fn push_block(out: &mut String, block: &str) {
     out.push('\n');
 }
 
-fn render_block_elem(el: &Node, resources: &[EnexResource], out: &mut String, list_depth: usize) {
+fn render_block_elem(el: &Node, resources: &ResourceIndex<'_>, out: &mut String, list_depth: usize) {
     match el.name.as_str() {
         "script" | "style" | "head" => {}
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
@@ -1134,7 +1140,7 @@ fn is_block_elem(name: &str) -> bool {
 
 fn render_list(
     list: &Node,
-    resources: &[EnexResource],
+    resources: &ResourceIndex<'_>,
     out: &mut String,
     depth: usize,
     ordered: bool,
@@ -1193,8 +1199,8 @@ fn render_list(
     }
 }
 
-fn render_table(table: &Node, resources: &[EnexResource]) -> Option<String> {
-    fn rows(node: &Node, out: &mut Vec<Vec<String>>, resources: &[EnexResource]) {
+fn render_table(table: &Node, resources: &ResourceIndex<'_>) -> Option<String> {
+    fn rows(node: &Node, out: &mut Vec<Vec<String>>, resources: &ResourceIndex<'_>) {
         for child in &node.children {
             if let Child::Elem(el) = child {
                 match el.name.as_str() {
@@ -1264,7 +1270,11 @@ fn enml_to_markdown(
     match parse_dom(content) {
         Ok(root) => {
             let mut out = String::new();
-            render_blocks(&root, resources, &mut out, 0);
+            let mut index: ResourceIndex<'_> = HashMap::new();
+            for resource in resources {
+                index.entry(resource.md5_hex.as_str()).or_insert(resource);
+            }
+            render_blocks(&root, &index, &mut out, 0);
             out.trim().to_string()
         }
         Err(e) => {
@@ -2456,6 +2466,30 @@ mod tests {
             vec!["attachments/my map.png".to_string()],
             "{body}"
         );
+    }
+
+    #[test]
+    fn duplicate_resource_hash_first_resource_wins_embed() {
+        // Two resources with identical bytes (same md5) but
+        // different names: the embed resolves to the first,
+        // as the old linear find did.
+        let bytes = b"IMG";
+        let hash = md5_hex(bytes);
+        let doc = format!(
+            "<en-export><note><title>t</title><content><![CDATA[<en-note>\
+             <div><en-media type=\"image/png\" hash=\"{hash}\"/></div></en-note>]]>\
+             </content>\
+             <resource><data encoding=\"base64\">{0}</data><mime>image/png</mime>\
+             <resource-attributes><file-name>first.png</file-name></resource-attributes></resource>\
+             <resource><data encoding=\"base64\">{0}</data><mime>image/png</mime>\
+             <resource-attributes><file-name>second.png</file-name></resource-attributes></resource>\
+             </note></en-export>",
+            base64_encode(bytes)
+        );
+        let import = parse_enex(&doc).unwrap();
+        let body = &import.notes[0].body_markdown;
+        assert!(body.contains("attachments/first.png"), "{body}");
+        assert!(!body.contains("second.png"), "{body}");
     }
 
     #[test]
