@@ -461,19 +461,27 @@ pub fn plan_batch_renames(
     // Pass 3: nested sources. Renaming /a and /a/b in one batch
     // makes the second path meaningless after the first rename,
     // in either order. Both rows are flagged so the user sees
-    // the pair. O(n^2) is bounded by MAX_BATCH_RENAMES; the
-    // ancestor check is component-wise via Path::starts_with.
+    // the pair. Ancestor-set lookup instead of the pairwise
+    // scan: a source is nested exactly when one of its
+    // component-wise ancestors (itself included, for the
+    // equal-path case) is another eligible row's source.
     let eligible: Vec<usize> = rows
         .iter()
         .filter(|r| r.issue.is_none())
         .map(|r| r.index)
         .collect();
+    let eligible_by_source: HashMap<&Path, usize> = eligible
+        .iter()
+        .map(|&i| (rows[i].from.as_path(), i))
+        .collect();
     let mut nested: HashSet<usize> = HashSet::new();
-    for &i in &eligible {
-        for &j in &eligible {
-            if i != j && rows[j].from.starts_with(&rows[i].from) {
-                nested.insert(i);
-                nested.insert(j);
+    for &j in &eligible {
+        for ancestor in rows[j].from.ancestors() {
+            if let Some(&i) = eligible_by_source.get(ancestor) {
+                if i != j {
+                    nested.insert(i);
+                    nested.insert(j);
+                }
             }
         }
     }
@@ -491,12 +499,15 @@ pub fn plan_batch_renames(
     // put and rows targeting it must be re-judged (cascade).
     // Each iteration either stabilizes or removes at least one
     // row from the moving set, so this terminates.
-    let eligible_rows: Vec<usize> = rows
+    // Hash set, not a vec: membership is probed per row per
+    // fixpoint pass, and a long collision chain runs many
+    // passes.
+    let eligible_rows: HashSet<usize> = rows
         .iter()
         .filter(|r| r.issue.is_none())
         .map(|r| r.index)
         .collect();
-    let mut will_move: HashSet<usize> = eligible_rows.iter().copied().collect();
+    let mut will_move: HashSet<usize> = eligible_rows.clone();
     loop {
         // Reset assignment outcomes for eligible rows.
         for row in rows.iter_mut() {
@@ -792,12 +803,14 @@ pub fn plan_batch_renames_fs(
         });
     }
     let mut parents: Vec<PathBuf> = Vec::new();
+    let mut seen_parents: HashSet<PathBuf> = HashSet::new();
     for r in requests {
         for path in [&r.from, &r.to] {
             if let Some(parent) = path.parent() {
-                let parent = parent.to_path_buf();
-                if !parents.contains(&parent) {
-                    parents.push(parent);
+                // First-seen order preserved; membership via set
+                // instead of rescanning every parent per endpoint.
+                if seen_parents.insert(parent.to_path_buf()) {
+                    parents.push(parent.to_path_buf());
                 }
             }
         }
@@ -4554,5 +4567,57 @@ mod chief1741_generated_tests {
             assert!(decode_journal(&text).is_err(), "flip at {pos} decoded");
             let _ = decode_journal_recover(&text);
         }
+    }
+
+    #[test]
+    fn chief0541_nested_ancestor_lookup_and_chain_cascade() {
+        fn req(from: &str, to: &str) -> RenameRequest {
+            RenameRequest::new(PathBuf::from(from), PathBuf::from(to))
+        }
+        fn plan(
+            requests: &[RenameRequest],
+            existing: &[&str],
+            collision: CollisionPolicy,
+        ) -> BatchRenamePlan {
+            plan_batch_renames(
+                requests,
+                &existing.iter().map(PathBuf::from).collect::<Vec<_>>(),
+                BatchRenameOptions {
+                    collision,
+                    ..BatchRenameOptions::default()
+                },
+            )
+            .unwrap()
+        }
+        // Many independent sources plus one nested pair deep
+        // in the list: only the pair is flagged.
+        let mut requests: Vec<RenameRequest> = (0..2000)
+            .map(|i| req(&format!("/d/f{i}.txt"), &format!("/d/g{i}.txt")))
+            .collect();
+        requests.push(req("/d/dir", "/d/dir2"));
+        requests.push(req("/d/dir/inner.txt", "/d/dir/other.txt"));
+        let mut existing: Vec<String> = (0..2000).map(|i| format!("/d/f{i}.txt")).collect();
+        existing.push("/d/dir".to_string());
+        existing.push("/d/dir/inner.txt".to_string());
+        let existing_refs: Vec<&str> = existing.iter().map(|s| s.as_str()).collect();
+        let p = plan(&requests, &existing_refs, CollisionPolicy::Fail);
+        assert!(p.rows[..2000].iter().all(|r| r.issue.is_none()));
+        assert_eq!(p.rows[2000].issue, Some(RenameIssue::NestedSource));
+        assert_eq!(p.rows[2001].issue, Some(RenameIssue::NestedSource));
+
+        // Long chain into an existing target: the cascade
+        // sticks every row (fixpoint membership via set).
+        let n = 500;
+        let requests: Vec<RenameRequest> = (0..n)
+            .map(|i| req(&format!("/d/c{i}"), &format!("/d/c{}", i + 1)))
+            .collect();
+        let existing: Vec<String> = (0..=n).map(|i| format!("/d/c{i}")).collect();
+        let existing_refs: Vec<&str> = existing.iter().map(|s| s.as_str()).collect();
+        let p = plan(&requests, &existing_refs, CollisionPolicy::Fail);
+        assert!(p
+            .rows
+            .iter()
+            .all(|r| r.issue == Some(RenameIssue::TargetExists)));
+        assert!(!p.can_execute());
     }
 }

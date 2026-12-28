@@ -16,7 +16,9 @@ no new dependencies.
   header probe (token/comment/number acceptance mirroring
   the full parser) and parses dictionaries only for matching
   candidates, newest first, instead of parsing every object
-  dictionary in the file per lookup; fresh-object allocation
+  dictionary in the file per lookup (comment skipping is
+  end-cached, so comment-embedded digit runs stay linear);
+  fresh-object allocation
   computes the defined-number set in one scan instead of a
   full-file scan per candidate. Metadata-stream error
   strings are unchanged, including the xref-offset case.
@@ -47,6 +49,11 @@ no new dependencies.
   image (only possible via overlapping extents repeating
   the same bytes) is refused with `LimitExceeded` instead
   of copying without bound on the direct read path.
+- Batch rename planning: nested-source detection uses an
+  ancestor-set lookup instead of the pairwise scan, fixpoint
+  membership is a hash set instead of a per-pass linear
+  `contains`, and parent-folder dedup is set-based
+  (first-seen order preserved).
 - ZIP crypto: the central-directory reservation is bounded
   by the declared directory size; directory mtime restore
   sorts by a cached depth key instead of recounting path

@@ -4437,10 +4437,6 @@ fn pdf_parse_indirect_full(
 }
 
 /// Locate the newest plain (uncompressed) definition of an object
-/// dictionary. Trailer-referenced objects (info, catalog) may not
-/// live in object streams, so a plain definition must exist;
-/// classic-xref offsets are tried first, then a header scan
-/// (newest definition last in the file wins).
 /// Cheap `n g obj` header probe at a digit offset: exactly the
 /// candidates for which [`pdf_parse_indirect_full`] can succeed,
 /// without parsing (and allocating) the dictionary that follows.
@@ -4454,6 +4450,51 @@ fn pdf_parse_indirect_full(
 /// object dictionaries costs one linear scan, not a full
 /// dictionary parse per digit.
 fn pdf_object_header_at(data: &[u8], at: usize) -> Option<(u32, u32)> {
+    pdf_object_header_at_cached(data, at, &mut None)
+}
+
+/// [`PdfParser::skip_ws_comments`] with a one-entry comment-end
+/// cache `(comment_start, end)`: a `%` starting inside the
+/// cached comment shares its end (the first newline at/after
+/// the cached start), so a hostile run like `1 % 1 % 1 % ...`
+/// with no newline -- every digit a probe, every probe's
+/// comment scanning to EOF -- stays linear instead of
+/// quadratic. Semantics are identical, including headers
+/// embedded in comments counting as candidates.
+fn pdf_skip_ws_comments(
+    data: &[u8],
+    mut pos: usize,
+    comment_end_cache: &mut Option<(usize, usize)>,
+) -> usize {
+    loop {
+        while pos < data.len() && matches!(data[pos], 0 | b'\t' | b'\n' | 0x0C | b'\r' | b' ') {
+            pos += 1;
+        }
+        if pos < data.len() && data[pos] == b'%' {
+            match *comment_end_cache {
+                Some((start, end)) if start <= pos && pos < end => {
+                    pos = end;
+                }
+                _ => {
+                    let start = pos;
+                    while pos < data.len() && !matches!(data[pos], b'\n' | b'\r') {
+                        pos += 1;
+                    }
+                    *comment_end_cache = Some((start, pos));
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn pdf_object_header_at_cached(
+    data: &[u8],
+    at: usize,
+    comment_end_cache: &mut Option<(usize, usize)>,
+) -> Option<(u32, u32)> {
     fn bare_token(data: &[u8], start: usize) -> &[u8] {
         let mut end = start;
         while end < data.len()
@@ -4496,13 +4537,12 @@ fn pdf_object_header_at(data: &[u8], at: usize) -> Option<(u32, u32)> {
     }
     let num_token = bare_token(data, at);
     let num = uint_token(num_token, false)?;
-    let mut parser = PdfParser::new(data, at + num_token.len());
-    parser.skip_ws_comments();
-    let gen_token = bare_token(data, parser.pos);
+    let mut pos = pdf_skip_ws_comments(data, at + num_token.len(), comment_end_cache);
+    let gen_token = bare_token(data, pos);
     let gen = uint_token(gen_token, true)?;
-    parser.pos += gen_token.len();
-    parser.skip_ws_comments();
-    if !data[parser.pos..].starts_with(b"obj") {
+    pos += gen_token.len();
+    pos = pdf_skip_ws_comments(data, pos, comment_end_cache);
+    if !data[pos..].starts_with(b"obj") {
         return None;
     }
     Some((num, gen))
@@ -4512,12 +4552,13 @@ fn pdf_object_header_at(data: &[u8], at: usize) -> Option<(u32, u32)> {
 /// (dictionary not yet parsed; see [`pdf_object_header_at`]).
 fn pdf_scan_object_offsets(data: &[u8], num: u32, gen: u32) -> Vec<usize> {
     let mut offsets = Vec::new();
+    let mut comment_end_cache = None;
     let mut i = 0usize;
     while i < data.len() {
         // Object headers start with a digit after whitespace/BOL.
         if data[i].is_ascii_digit()
             && (i == 0 || data[i - 1].is_ascii_whitespace())
-            && pdf_object_header_at(data, i) == Some((num, gen))
+            && pdf_object_header_at_cached(data, i, &mut comment_end_cache) == Some((num, gen))
         {
             offsets.push(i);
         }
@@ -4547,10 +4588,11 @@ fn pdf_defined_gen0_numbers(data: &[u8], trailer: &PdfTrailer, from: u32) -> Has
     // Candidate offsets per number, ascending; each dictionary
     // is parsed at most once, and only until one parses.
     let mut candidates: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut comment_end_cache = None;
     let mut i = 0usize;
     while i < data.len() {
         if data[i].is_ascii_digit() && (i == 0 || data[i - 1].is_ascii_whitespace()) {
-            if let Some((num, 0)) = pdf_object_header_at(data, i) {
+            if let Some((num, 0)) = pdf_object_header_at_cached(data, i, &mut comment_end_cache) {
                 if num >= from && !defined.contains(&num) {
                     candidates.entry(num).or_default().push(i);
                 }
@@ -4569,6 +4611,11 @@ fn pdf_defined_gen0_numbers(data: &[u8], trailer: &PdfTrailer, from: u32) -> Has
     defined
 }
 
+/// Locate the newest plain (uncompressed) definition of an object
+/// dictionary. Trailer-referenced objects (info, catalog) may not
+/// live in object streams, so a plain definition must exist;
+/// classic-xref offsets are tried first, then a header scan
+/// (newest definition last in the file wins).
 fn pdf_find_object_dict(
     data: &[u8],
     trailer: &PdfTrailer,
@@ -9247,5 +9294,30 @@ mod tests {
         assert!(rewritten.contains("KeepMe"), "{rewritten}");
         assert!(rewritten.contains("New"), "{rewritten}");
         assert!(!rewritten.contains("<dc:title>KeepMe"), "{rewritten}");
+    }
+
+    #[test]
+    fn chief0541_pdf_comment_embedded_digits_stay_linear_and_count() {
+        // A long comment full of digit/% probes with no
+        // newline until the real object: every probe's comment
+        // shares the cached end instead of rescanning to the
+        // newline. The real object after it still resolves,
+        // and a header split by comments still counts.
+        let mut data = Vec::new();
+        for _ in 0..50_000 {
+            data.extend_from_slice(b"1 % ");
+        }
+        data.extend_from_slice(b"\n7 % comment\n0 % comment\nobj << /Title (kept) >> endobj\n");
+        let trailer = PdfTrailer {
+            dict: Vec::new(),
+            startxref: 0,
+            xref_offsets: BTreeMap::new(),
+        };
+        let dict = pdf_find_object_dict(&data, &trailer, 7, 0).unwrap();
+        assert_eq!(pdf_info_string(&dict, "Title").as_deref(), Some("kept"));
+        // Defined-number scan over the same hostile prefix.
+        let defined = pdf_defined_gen0_numbers(&data, &trailer, 1);
+        assert!(defined.contains(&7));
+        assert!(!defined.contains(&1));
     }
 }
