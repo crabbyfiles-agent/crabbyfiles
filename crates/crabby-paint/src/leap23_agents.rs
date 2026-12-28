@@ -455,12 +455,8 @@ pub fn flock_metrics(flock: &BoidFlock, cluster_radius: f64) -> Option<FlockMetr
     // Pairwise nearest neighbours + union-find clusters.
     let mut nearest = vec![f64::INFINITY; n];
     let mut parent: Vec<usize> = (0..n).collect();
-    fn find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
+    fn find(parent: &mut [usize], x: usize) -> usize {
+        foundation::checksum::union_find(parent, x)
     }
     for i in 0..n {
         for j in (i + 1)..n {

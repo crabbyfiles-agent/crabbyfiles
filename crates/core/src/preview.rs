@@ -643,7 +643,7 @@ fn decode_pdf_text(bytes: &[u8]) -> String {
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+    foundation::text::find_bytes(haystack, needle)
 }
 
 // ---------------------------------------------------------------------------

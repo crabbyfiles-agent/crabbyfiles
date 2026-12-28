@@ -1174,6 +1174,14 @@ pub fn reminder_escalations(
     horizon_days: i64,
     states: &EscalationBook,
 ) -> Vec<ReminderEscalation> {
+    // First entry per key, indexed once: a linear find per
+    // reminder made events x escalation entries quadratic.
+    // Duplicate keys keep resolving to the first entry.
+    let mut first_by_key: std::collections::HashMap<&str, &EscalationEntry> =
+        std::collections::HashMap::with_capacity(states.entries.len());
+    for entry in &states.entries {
+        first_by_key.entry(entry.key.as_str()).or_insert(entry);
+    }
     let mut rows = Vec::new();
     for event in &store.events {
         if event.status == EventStatus::Cancelled {
@@ -1188,7 +1196,7 @@ pub fn reminder_escalations(
             };
             let trigger = event.start.add_minutes(-minutes_before);
             let key = EscalationBook::key(&event.id, minutes_before);
-            let (state, snooze_until, level) = match states.entries.iter().find(|e| e.key == key) {
+            let (state, snooze_until, level) = match first_by_key.get(key.as_str()).copied() {
                 Some(entry) if entry.dismissed => (EscalationState::Dismissed, None, entry.level),
                 Some(entry) if entry.snooze_until.is_some_and(|until| until > now) => {
                     (EscalationState::Snoozed, entry.snooze_until, entry.level)
@@ -1675,6 +1683,22 @@ mod tests {
         let mine: Vec<_> = rows.iter().filter(|r| r.event_id == "esc-1").collect();
         assert!(mine.iter().any(|r| r.state == EscalationState::Snoozed));
         assert!(mine.iter().any(|r| r.state == EscalationState::Dismissed));
+        // A duplicate key later in the book never shadows
+        // the first entry (dismissed above at level 0).
+        book.entries.push(EscalationEntry {
+            key: EscalationBook::key("esc-1", 15),
+            dismissed: false,
+            snooze_until: None,
+            level: 9,
+        });
+        let rows = reminder_escalations(&store, now, 7, &book);
+        let dismissed: Vec<_> = rows
+            .iter()
+            .filter(|r| r.event_id == "esc-1" && r.state == EscalationState::Dismissed)
+            .collect();
+        assert_eq!(dismissed.len(), 1, "{rows:?}");
+        assert_eq!(dismissed[0].level, 0);
+        book.entries.pop();
         let state = Leap33State {
             escalations: book,
             ..Leap33State::default()

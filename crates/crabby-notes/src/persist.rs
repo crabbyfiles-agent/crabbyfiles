@@ -2343,10 +2343,25 @@ pub fn import_markdown_dir_with_attachments(
     let mut done: HashSet<PathBuf> = HashSet::new();
     let mut attachment_count = 0usize;
     let mut attachment_total_bytes = 0u64;
+    // First note position per id, indexed once and extended
+    // as imports append: finding the imported note by
+    // scanning the whole store per attachment was
+    // attachments x notes. A pre-existing duplicate id
+    // still resolves to that first note, as the find did;
+    // positions never move (imports only append).
+    let mut first_pos_by_id: HashMap<Id, usize> = HashMap::with_capacity(store.notes.len());
+    for (i, note) in store.notes.iter().enumerate() {
+        first_pos_by_id.entry(note.id).or_insert(i);
+    }
     for imported in parsed {
         let recorded = imported.attachments.clone();
         let id = import_into(store, imported, now);
         report.note_ids.push(id);
+        let note_pos = *first_pos_by_id.entry(id).or_insert(store.notes.len() - 1);
+        // First attachment record per relative path in that
+        // note, built lazily on the first stamped hash
+        // (records only gain a hash below, never move).
+        let mut first_att_by_rel: Option<HashMap<String, usize>> = None;
         for att in &recorded {
             attachment_count += 1;
             let over_budget = attachment_count > MAX_IMPORT_ATTACHMENTS_TOTAL
@@ -2376,14 +2391,15 @@ pub fn import_markdown_dir_with_attachments(
             if done.insert(rel) {
                 report.attachments_copied.push(dest);
             }
-            if let Some(note) = store.notes.iter_mut().find(|n| n.id == id) {
-                if let Some(rec) = note
-                    .attachments
-                    .iter_mut()
-                    .find(|a| a.relative_path == att.relative_path)
-                {
-                    rec.sha256_hex = Some(hash);
+            let first_att_by_rel = first_att_by_rel.get_or_insert_with(|| {
+                let mut map: HashMap<String, usize> = HashMap::new();
+                for (i, rec) in store.notes[note_pos].attachments.iter().enumerate() {
+                    map.entry(rec.relative_path.clone()).or_insert(i);
                 }
+                map
+            });
+            if let Some(&att_pos) = first_att_by_rel.get(&att.relative_path) {
+                store.notes[note_pos].attachments[att_pos].sha256_hex = Some(hash);
             }
         }
     }
@@ -2867,6 +2883,28 @@ mod tests {
             std::fs::read(dest.join("attachments/chart.png")).unwrap(),
             b"different!"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_duplicate_attachment_path_stamps_record_once() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-notes-imp-dup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("export");
+        let dest = root.join("store");
+        std::fs::create_dir_all(src.join("attachments")).unwrap();
+        std::fs::write(src.join("attachments/chart.png"), b"png-bytes").unwrap();
+        std::fs::write(src.join("n.md"),
+            "---\ntitle: \"N\"\nattachment: \"attachments/chart.png\" (9 bytes, image/png)\nattachment: \"attachments/chart.png\" (9 bytes, image/png)\n---\n\nbody\n").unwrap();
+        let mut store = Store::new();
+        let report = import_markdown_dir_with_attachments(&mut store, &src, &dest, 100).unwrap();
+        // Duplicate recorded paths collapse to one record;
+        // it is hash-stamped and the file copied once.
+        let note = store.note(report.note_ids[0]).unwrap();
+        assert_eq!(note.attachments.len(), 1);
+        assert!(note.attachments[0].sha256_hex.is_some());
+        assert_eq!(report.attachments_copied.len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 

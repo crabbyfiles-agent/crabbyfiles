@@ -722,7 +722,7 @@ mod tests {
     use super::*;
 
     fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+        crate::text::hex_encode(bytes)
     }
     use crate::text::unhex;
     fn arr32(s: &str) -> [u8; 32] {

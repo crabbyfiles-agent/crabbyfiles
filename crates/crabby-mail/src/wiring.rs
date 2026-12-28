@@ -1616,13 +1616,24 @@ pub fn enqueue_pending_appends(
     raw_messages: &[String],
     now_unix: i64,
 ) -> usize {
+    if raw_messages.is_empty() {
+        return 0;
+    }
+    // Message-IDs already pending for this account, indexed
+    // once (and extended as entries queue, so within-batch
+    // duplicates dedupe too): rescanning the pending queue
+    // per raw message was quadratic in queue x batch.
+    let mut seen_ids: std::collections::HashSet<String> = store
+        .pending_appends
+        .iter()
+        .filter(|q| q.account_id == account_id)
+        .filter_map(|q| q.message_id.clone())
+        .collect();
     let mut queued = 0;
     for raw in raw_messages {
         let message_id = message_id_of_raw(raw);
         if let Some(mid) = &message_id {
-            if store.pending_appends.iter().any(|q| {
-                q.account_id == account_id && q.message_id.as_deref() == Some(mid.as_str())
-            }) {
+            if seen_ids.contains(mid) {
                 continue;
             }
         }
@@ -1631,6 +1642,9 @@ pub fn enqueue_pending_appends(
             now_unix,
             store.pending_appends.len() + queued + 1
         );
+        if let Some(mid) = &message_id {
+            seen_ids.insert(mid.clone());
+        }
         store.pending_appends.push(PendingAppend {
             id,
             account_id: account_id.to_string(),
@@ -3901,6 +3915,26 @@ mod tests {
             back.pending_appends[0].message_id.as_deref(),
             Some("x@example.com")
         );
+    }
+
+    #[test]
+    fn pending_append_dedupes_within_batch_but_not_across_accounts() {
+        let (mut store, acc) = configured_store_with_queue();
+        let raw = "Message-ID: <batch-1@example.com>\r\n\r\nbody\r\n".to_string();
+        let other = "Message-ID: <batch-2@example.com>\r\n\r\nbody\r\n".to_string();
+        // The same Message-ID twice in one batch queues once.
+        assert_eq!(
+            enqueue_pending_appends(&mut store, &acc, &[raw.clone(), raw.clone(), other], NOW),
+            2
+        );
+        assert_eq!(store.pending_appends.len(), 2);
+        // The same Message-ID under another account is a
+        // different pending append, not a duplicate.
+        assert_eq!(
+            enqueue_pending_appends(&mut store, "other-account", &[raw], NOW),
+            1
+        );
+        assert_eq!(store.pending_appends.len(), 3);
     }
 
     #[test]

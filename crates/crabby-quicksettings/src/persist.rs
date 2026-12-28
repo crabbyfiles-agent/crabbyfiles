@@ -164,7 +164,10 @@ pub fn serialize_with_tray_pins(state: &QuickState, pins: &[(String, String)]) -
             if bluetooth { "on" } else { "off" }
         ));
     }
-    let mut written: Vec<(String, String)> = Vec::new();
+    // Membership set (chief0211): the Vec contains rescanned
+    // every written pin per candidate, O(pins * MAX_TRAY_PINS)
+    // on a hostile pin list. Order and cap break unchanged.
+    let mut written: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     // Filter/dedupe before the cap (proof14): 4096 junk pins
     // crowded a valid pin out of the take(4096) prefix.
     for (service, path) in pins.iter() {
@@ -172,13 +175,12 @@ pub fn serialize_with_tray_pins(state: &QuickState, pins: &[(String, String)]) -
             break;
         }
         if let Some(pin) = clean_tray_pin(service, path) {
-            if !written.contains(&pin) {
+            if written.insert(pin.clone()) {
                 out.push_str(&format!(
                     "tray-pin {} {}\n",
                     esc_tray_id(&pin.0),
                     esc_tray_id(&pin.1)
                 ));
-                written.push(pin);
             }
         }
     }
@@ -1577,5 +1579,29 @@ mod proof156_tests {
         let (_state, repairs) =
             deserialize("crabby-quicksettings 1\n\n# note\u{202e}evil\ntoggle dnd on\n").unwrap();
         assert!(repairs.len() >= 2, "blank/spoof-comment noted: {repairs:?}");
+    }
+
+    #[test]
+    fn chief0211_tray_pin_dedup_semantics() {
+        let state = QuickState::default();
+        let pins: Vec<(String, String)> = vec![
+            ("org.example.App".into(), "/StatusNotifierItem".into()),
+            ("org.example.App".into(), "/StatusNotifierItem".into()),
+            ("org.example.Other".into(), "/StatusNotifierItem".into()),
+            ("org.example.App".into(), "/StatusNotifierItem".into()),
+        ];
+        let text = serialize_with_tray_pins(&state, &pins);
+        assert_eq!(
+            text.matches("tray-pin org.example.App /StatusNotifierItem")
+                .count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("tray-pin org.example.Other /StatusNotifierItem")
+                .count(),
+            1,
+            "{text}"
+        );
     }
 }
