@@ -179,11 +179,14 @@ pub fn parse_page_range(text: &str, total: usize) -> Result<Vec<usize>, String> 
     if text.is_empty() {
         return Ok((1..=total).collect());
     }
-    let mut pages: Vec<usize> = Vec::new();
-    // Membership set: `pages.contains` per page made a
-    // range list repeating a wide range ("1-5000,1-5000,...")
-    // quadratic in the page count.
-    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    // Collect clipped intervals first, then sort/merge and
+    // expand only the merged coverage. Expanding every part
+    // (even behind a seen-set) made a list repeating a wide
+    // range ("1-100000" x 100000) iterate pages x repeats;
+    // merging first bounds expansion by `total` and the rest
+    // by the part count. Validation below still runs per
+    // part in author order, so error precedence is unchanged.
+    let mut intervals: Vec<(usize, usize)> = Vec::new();
     for part in text.split(',') {
         let part = part.trim();
         if part.is_empty() {
@@ -220,13 +223,20 @@ pub fn parse_page_range(text: &str, total: usize) -> Result<Vec<usize>, String> 
         if lo > total {
             return Err(format!("Page {lo} is past the end ({total} pages)"));
         }
-        for n in lo..=hi.min(total) {
-            if seen.insert(n) {
-                pages.push(n);
-            }
+        intervals.push((lo, hi.min(total)));
+    }
+    intervals.sort_unstable();
+    let mut pages: Vec<usize> = Vec::new();
+    let mut covered_to = 0usize;
+    for (lo, hi) in intervals {
+        // Skip the already-covered prefix of this interval;
+        // a fully covered repeat expands nothing at all.
+        let start = lo.max(covered_to.saturating_add(1));
+        if start <= hi {
+            pages.extend(start..=hi);
+            covered_to = hi;
         }
     }
-    pages.sort_unstable();
     if pages.is_empty() {
         return Err("No pages selected".into());
     }
@@ -659,5 +669,28 @@ mod tests {
         // Replaced-char count accrues per written page
         // (title + URL euro signs, 2 pages).
         assert_eq!(out.replaced_chars, 4);
+    }
+
+    #[test]
+    fn chief0711_page_range_repeated_wide_ranges_skip_covered() {
+        // 100k repeats of a 100k-wide range: expanding every
+        // repeat (even behind a seen-set) is 10^10 iterations
+        // and infeasible; merged-interval expansion returns
+        // the 100k covered pages directly.
+        let text = vec!["1-100000"; 100_000].join(",");
+        let pages = parse_page_range(&text, 100_000).unwrap();
+        assert_eq!(pages.len(), 100_000);
+        assert_eq!(pages.first(), Some(&1));
+        assert_eq!(pages.last(), Some(&100_000));
+        // Partial overlaps / contained / adjacent intervals
+        // merge exactly, in sorted order.
+        assert_eq!(
+            parse_page_range("2-5,1-3,4-10,7,12,11", 20).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        );
+        assert_eq!(parse_page_range("5-6,1-2", 6).unwrap(), vec![1, 2, 5, 6]);
+        // Validation still runs for covered repeats.
+        assert!(parse_page_range("1-5,9-3", 10).is_err());
+        assert!(parse_page_range("1-5,99", 10).is_err());
     }
 }

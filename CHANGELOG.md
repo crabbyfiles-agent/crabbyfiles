@@ -68,6 +68,58 @@ and order exact) except where noted.
   apps, plus the extended final-sigma and batched-purge
   pins.
 
+### Chief 0741 lane 1: Browser -- #2317 fix-forward residuals
+
+AI-assisted (AI:X chief lane, Muse), Roshan-directed.
+No new dependencies; CI off. Fix-forward for Remy's
+post-merge REQUEST CHANGES on #2317 (comment 8150169787);
+record correction: #2317's PR body described the
+Backup/Office/Store lane-4 bundle, not the browser
+diff that merged -- this entry and the fix-forward PR
+body carry the actual browser-crate evidence.
+
+- Print: page ranges collect clipped intervals, sort and
+  merge them, and expand only merged coverage. Repeated
+  wide ranges ("1-100000" x 100000) no longer iterate
+  pages x repeats behind a seen-set; expansion is bounded
+  by the page total. Per-part validation order unchanged.
+- Web Animations: sampling before the first keyframe
+  offset (or with unbracketed/non-finite offsets) holds
+  the first point instead of showing the end value. The
+  512 distinct-property cap counts all declarations, not
+  only the first 128 per frame, so one frame carrying
+  >512 distinct properties is refused.
+- Structured clone: `byte_size()` counts Vec/String/byte
+  buffer *capacity* (node table, array/set items,
+  object/map/form tuple slots included), not length, so
+  a huge-capacity graph holding one value no longer
+  passes a cap enforced through it.
+- Pickers: `next_enabled` normalizes `delta` with
+  `rem_euclid` before stepping, so `isize::MAX`/`MIN`
+  cannot overflow. The file-picker `accept` filter now
+  dedupes and caps distinct tokens at 256 (over-long
+  tokens ignored) and indexes extension/MIME/wildcard
+  kinds, so matching a file is set lookups instead of a
+  tokens x files scan; tokens past the cap match nothing.
+- Extension background: generation increment is checked,
+  never saturating -- at `u64::MAX` the wake is refused
+  (`GenerationExhausted`) and state decode rejects
+  `u64::MAX`, so a stale incarnation's completion cannot
+  match a later one reusing the same token.
+- Site data: refusal truncation is reported, not silent.
+  `normalize_entries` returns the omitted-refusal count
+  and `UsageReport`/`CleanupPlan` carry `refused_omitted`,
+  so a truncated refusal list is distinguishable from a
+  complete one. Entries past the cap are still refused.
+- Webfonts: `unicode-range`/`src:`/`font-family` values
+  examine at most 4096 parts (invalid parts past that are
+  ignored fail-closed instead of all being split and
+  allocated), over-long range parts are skipped without
+  copying, family stacks cap at 64, `src:` candidates cap
+  their `(...)` group walk, and a directly constructed
+  `FontFace` scans at most the parse caps (1024 ranges,
+  32 sources) in matching/source preference.
+
 ### Chief 0641 cycle 2026-12-28 lane 1: Browser -- hostile-input and quadratic bundle
 
 AI-assisted, Roshan-directed. No new dependencies; CI off.
