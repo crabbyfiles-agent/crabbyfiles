@@ -93,7 +93,7 @@ fn bounded_unix16(unix: i64) -> bool {
 }
 
 fn finite_in16(value: f64, lo: f64, hi: f64) -> bool {
-    value.is_finite() && value >= lo && value <= hi
+    foundation::text::finite_in(value, lo, hi)
 }
 
 fn norm360_16(deg: f64) -> f64 {
