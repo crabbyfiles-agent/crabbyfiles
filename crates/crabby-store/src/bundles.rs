@@ -48,7 +48,7 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
 }
 
 pub fn money(cents: u64, currency: &str) -> String {
-    format!("{currency} {}.{:02}", cents / 100, cents % 100)
+    foundation::text::money(cents, currency)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
