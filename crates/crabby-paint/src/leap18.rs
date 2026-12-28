@@ -84,11 +84,7 @@ pub const MAX_BOOLEAN_POINTS: usize = 4_096;
 pub const MAX_COORD_18: f32 = 1.0e6;
 
 fn sane(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(lo, hi)
-    } else {
-        fallback
-    }
+    foundation::text::finite_clamp(v, lo, hi, fallback)
 }
 
 /// Checked product of work factors against [`MAX_LEAP18_WORK`].
