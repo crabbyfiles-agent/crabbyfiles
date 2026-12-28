@@ -651,6 +651,20 @@ pub fn json_quote(s: &str) -> String {
     out
 }
 
+/// Percent-encode `s` for a URL, leaving unreserved bytes as-is.
+pub fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -660,7 +674,7 @@ mod tests {
         fold_line, hex_encode, is_format_char, json_quote, one_of_field, parse_bool,
         parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
         parse_trimmed_canonical_u64_field, parse_u64_field, skip_ws, unescape_field, unhex,
-        utf8_len, valid_record_text, valid_record_text_short, valid_store_text,
+        url_encode, utf8_len, valid_record_text, valid_record_text_short, valid_store_text,
         valid_store_text_short, write_json_string, yes_no_field,
     };
 
@@ -696,6 +710,16 @@ mod tests {
         assert_eq!(json_quote("\u{1}"), "\"\\u0001\"");
         // DEL and non-ASCII pass through unescaped.
         assert_eq!(json_quote("\u{7f}é"), "\"\u{7f}é\"");
+    }
+
+    #[test]
+    fn url_encode_percent_encodes_reserved_bytes() {
+        assert_eq!(url_encode(""), "");
+        assert_eq!(url_encode("Az09-_.~"), "Az09-_.~");
+        assert_eq!(url_encode("a b+c/d%e=f&g"), "a%20b%2Bc%2Fd%25e%3Df%26g");
+        assert_eq!(url_encode("\u{0}\n"), "%00%0A");
+        // Non-ASCII encodes per UTF-8 byte, uppercase hex.
+        assert_eq!(url_encode("é"), "%C3%A9");
     }
 
     #[test]
