@@ -280,6 +280,9 @@ const EXTRA_REDIRECTION: u64 = 5;
 /// Spec: the header-size vint is at most 3 bytes, so a header is at
 /// most ~2 MiB. Allow some slack, reject absurd claims.
 const MAX_HEADER_SIZE: u64 = 16 * 1024 * 1024;
+/// Listing entry cap, matching the other archive listers: a
+/// header-only archive must not retain unbounded entries.
+const MAX_RAR_ENTRIES: usize = 100_000;
 /// Self-extracting archives carry a stub before the signature; RAR
 /// searches the first megabyte for it.
 const SFX_SEARCH_LIMIT: usize = 1024 * 1024;
@@ -1882,7 +1885,14 @@ fn parse_volume_rar4(
                 archive_solid = flags & MHD_SOLID != 0;
                 saw_main = true;
             }
-            HEAD3_FILE => entries.push(entry.expect("file entry parsed above")),
+            HEAD3_FILE => {
+                if entries.len() >= MAX_RAR_ENTRIES {
+                    return Err(ArchiveError::LimitExceeded(format!(
+                        "rar entry count exceeds {MAX_RAR_ENTRIES}"
+                    )));
+                }
+                entries.push(entry.expect("file entry parsed above"))
+            }
             HEAD3_SERVICE => {} // comment/recovery/etc: skipped
             HEAD3_ENDARC => {
                 more_volumes = flags & EARC_NEXT_VOLUME != 0;
@@ -2002,6 +2012,11 @@ fn parse_volume(data: &[u8], password: Option<&[u8]>) -> Result<VolumeParse> {
             }
             HEADER_FILE => {
                 if let Some(entry) = parse_file_header(&block, false)? {
+                    if entries.len() >= MAX_RAR_ENTRIES {
+                        return Err(ArchiveError::LimitExceeded(format!(
+                            "rar entry count exceeds {MAX_RAR_ENTRIES}"
+                        )));
+                    }
                     entries.push(entry);
                 }
             }
@@ -6818,6 +6833,11 @@ fn merge_volumes(parsed: Vec<VolumeParse>) -> Result<Vec<RarEntry>> {
                     if whole.unknown_size {
                         whole.size = whole.packed_size;
                     }
+                    if merged.len() >= MAX_RAR_ENTRIES {
+                        return Err(ArchiveError::LimitExceeded(format!(
+                            "rar entry count exceeds {MAX_RAR_ENTRIES}"
+                        )));
+                    }
                     merged.push(whole);
                 }
             } else {
@@ -6835,6 +6855,11 @@ fn merge_volumes(parsed: Vec<VolumeParse>) -> Result<Vec<RarEntry>> {
                     pending = Some(entry);
                 } else {
                     entry.split_complete = true;
+                    if merged.len() >= MAX_RAR_ENTRIES {
+                        return Err(ArchiveError::LimitExceeded(format!(
+                            "rar entry count exceeds {MAX_RAR_ENTRIES}"
+                        )));
+                    }
                     merged.push(entry);
                 }
             }
@@ -6929,10 +6954,14 @@ fn decode_all_in_session(
     let total: u64 = entries
         .iter()
         .filter(|e| !e.is_dir && e.link_target.is_none())
-        .map(|e| e.size)
-        .sum();
+        .fold(0u64, |acc, e| acc.saturating_add(e.size));
     let mut decoded = Vec::with_capacity(entries.len());
     let mut done: u64 = 0;
+    // Unknown-size entries declare packed size as their size, so
+    // the declared-size budget cannot see their decoded bytes.
+    // Charge actual decoded bytes against the same total/ratio
+    // budget as they materialize, before retaining them.
+    let mut actual_budget = ExtractionBudget::default();
     for (index, entry) in entries.iter().enumerate() {
         if entry.is_dir || entry.link_target.is_some() {
             decoded.push(None);
@@ -6940,8 +6969,10 @@ fn decode_all_in_session(
             if !progress(done / 2, total) {
                 return Err(ArchiveError::Cancelled { written: 0 });
             }
-            decoded.push(Some(session.read(volumes, entries, index, password)?));
-            done += entry.size;
+            let bytes = session.read(volumes, entries, index, password)?;
+            actual_budget.check_entry(bytes.len() as u64, Some(entry.packed_size))?;
+            done = done.saturating_add(bytes.len() as u64);
+            decoded.push(Some(bytes));
         }
     }
     Ok(decoded)
@@ -6979,8 +7010,7 @@ fn extract_entries(
     let total: u64 = entries
         .iter()
         .filter(|e| !e.is_dir && e.link_target.is_none())
-        .map(|e| e.size)
-        .sum();
+        .fold(0u64, |acc, e| acc.saturating_add(e.size));
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
@@ -6995,7 +7025,7 @@ fn extract_entries(
             continue;
         }
         // Write pass: second half of the reported bytes.
-        if !progress((total + done) / 2, total) {
+        if !progress(total.saturating_add(done) / 2, total) {
             return Err(ArchiveError::Cancelled {
                 written: written.len(),
             });
@@ -7011,7 +7041,7 @@ fn extract_entries(
             let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode & 0o777));
         }
         written.push(path);
-        done += entry.size;
+        done = done.saturating_add(entry.size);
     }
     let _ = progress(total, total);
     let (mtimes_restored, mtime_warnings) = mtimes.finish();

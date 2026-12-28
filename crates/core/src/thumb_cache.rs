@@ -245,14 +245,16 @@ impl<V> ThumbCache<V> {
     }
 
     fn insert_slot(&mut self, key: ThumbKey, value: Option<V>, bytes: usize) -> bool {
+        // A refused replace must not leave the stale entry
+        // serving for this key: drop any existing slot first.
+        if let Some(&old) = self.map.get(&key) {
+            self.bytes -= self.remove_slot(old);
+        }
         if bytes > self.budget_bytes {
             self.stats.oversized_rejected += 1;
             return false;
         }
-        if let Some(&old) = self.map.get(&key) {
-            self.bytes -= self.remove_slot(old);
-        }
-        self.bytes += bytes;
+        self.bytes = self.bytes.saturating_add(bytes);
         let slot = Slot {
             key: key.clone(),
             value,
@@ -680,5 +682,16 @@ mod tests {
         assert_eq!(cache.invalidate_path(Path::new("/photos/1.jpg")), 0);
         assert_eq!(cache.len(), 0);
         let _ = remaining;
+    }
+
+    #[test]
+    fn chief1011_oversized_replace_drops_stale_entry() {
+        let mut cache: ThumbCache<u32> = ThumbCache::new(1_000, 10);
+        assert!(cache.insert(key(1), 7, 100));
+        // Oversized replace is refused and must not keep
+        // serving the stale thumbnail for the key.
+        assert!(!cache.insert(key(1), 9, 2_000));
+        assert_eq!(cache.len(), 0);
+        assert!(cache.get(&key(1)).is_none());
     }
 }

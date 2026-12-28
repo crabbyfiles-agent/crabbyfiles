@@ -1201,12 +1201,7 @@ impl VersionVector17 {
 pub const UUID_EPOCH_OFFSET_100NS17: i64 = 122_192_928_000_000_000;
 
 fn hex_val17(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    }
+    foundation::text::hex_val(c)
 }
 
 /// Parse a canonical hyphenated UUID (any version) or a
