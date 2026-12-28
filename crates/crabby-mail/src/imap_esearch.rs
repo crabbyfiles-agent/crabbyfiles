@@ -914,7 +914,15 @@ impl ThreadTreeNode {
         out
     }
     pub fn node_count(&self) -> usize {
-        1 + self.children.iter().map(|c| c.node_count()).sum::<usize>()
+        // Iterative: the parser caps depth, but a hand-built
+        // tree must not overflow the stack by recursion.
+        let mut count = 0usize;
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            count = count.saturating_add(1);
+            stack.extend(node.children.iter());
+        }
+        count
     }
 }
 
@@ -1445,5 +1453,23 @@ mod tests {
                 bytes[i] = original;
             }
         }
+    }
+
+    #[test]
+    fn thread_node_count_iterative_on_deep_tree() {
+        let mut node = ThreadTreeNode {
+            id: Some(1),
+            children: Vec::new(),
+        };
+        for id in 2..=10_000u64 {
+            node = ThreadTreeNode {
+                id: Some(id),
+                children: vec![node],
+            };
+        }
+        assert_eq!(node.node_count(), 10_000);
+        assert_eq!(node.flatten().len(), 10_000);
+        // Avoid recursive Drop of the deep chain in the test.
+        std::mem::forget(node);
     }
 }

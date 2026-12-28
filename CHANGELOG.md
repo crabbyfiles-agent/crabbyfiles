@@ -6,6 +6,51 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1541 lane 3: Mail/Calendar/Notes -- hostile-input bounds and quadratic fixes
+
+AI-assisted. No new dependencies; CI off.
+
+- Mail: extreme-instant arithmetic saturates instead of
+  overflowing (mute/scheduled-send/follow-up deadlines,
+  send-later presets, retention/leap33/leap34 ages,
+  Autocrypt freshness, OAuth token expiry, outbox retry
+  labels, IDLE tick, undo-send, template reminders);
+  conversation-mute and thread-view preference
+  deserializers bound line/root sizes before copying and
+  stop scanning at their caps; duplicate scan no longer
+  reports truncation at exactly the scan cap; focus queue
+  indexes known correspondents once and waiting-on uses a
+  borrowed reply set instead of cloning/scanning all
+  references per sent message; template placeholder tokens
+  are length/count capped, deduped via hash set, and
+  subject/body are scanned without joining clones;
+  template validation counts chars boundedly; OAuth
+  `expires_in` digit runs are bounded; TNEF rejects
+  impossible dates (Feb 31), RTF group nesting is
+  depth-capped with correct skip semantics and the final
+  blank-line collapse streams instead of allocating per
+  line; IMAP THREAD `node_count` is iterative.
+- Calendar: month/week/agenda views bucket occurrences
+  by day in one pass (year view counts in one pass
+  without cloning per cell) instead of rescanning per
+  grid cell; agenda horizon caps at `MAX_AGENDA_DAYS`
+  (366); drag snapping/planning saturates at i64
+  extremes; ATTENDEE lines cap at
+  `MAX_ATTENDEE_LINE_BYTES` with capped address storage,
+  attendee/partstat examination caps at `MAX_ATTENDEES`;
+  share-list text caps total/line/field bytes
+  (`MAX_SHARE_TEXT_BYTES`/`MAX_SHARE_LINE_BYTES`/
+  `MAX_SHARE_FIELD_BYTES`) with bounded error snippets,
+  and grants refuse over-long fields; PARTICIPANT parse
+  caps whole lines and write mirrors the parse field/
+  extra caps; import apply enforces
+  `MAX_IMPORT_PREVIEW_ITEMS` like classify does.
+- Notes: editor undo/redo cursor restore clamps to a
+  char boundary through the shared helper, history byte
+  accounting saturates, and prefs selection/scroll
+  resolution scans the sorted list without collecting a
+  second id vector.
+
 ### Chief 1011/1111 cycles 2026-12-28 lane 2: Explorer/catalog -- hostile-input residuals
 
 AI-assisted, Roshan-directed. No new dependencies; CI off.

@@ -196,10 +196,14 @@ fn recommend(members: &[DuplicateMember]) -> (usize, String) {
 /// repeated in a near-duplicate group.
 pub fn detect_duplicates(messages: &[Message]) -> DuplicateReport {
     let scanned = messages.len().min(MAX_DUPLICATE_SCAN);
+    // Compare against the pre-slice length: exactly at the
+    // cap nothing was truncated, and the sliced length can
+    // never exceed the cap.
+    let truncated = messages.len() > MAX_DUPLICATE_SCAN;
     let messages = &messages[..scanned];
     let mut report = DuplicateReport {
         scanned,
-        truncated: messages.len() >= MAX_DUPLICATE_SCAN,
+        truncated,
         ..DuplicateReport::default()
     };
 
@@ -567,5 +571,16 @@ mod tests {
             .map(|m| m.id.as_str())
             .collect();
         assert_eq!(ids, ["1", "2"]);
+    }
+
+    #[test]
+    fn exactly_at_scan_cap_is_not_truncated() {
+        let messages = vec![msg("1", Some("a@x"), "S", "body", 100); MAX_DUPLICATE_SCAN];
+        let report = detect_duplicates(&messages);
+        assert_eq!(report.scanned, MAX_DUPLICATE_SCAN);
+        assert!(!report.truncated);
+        let mut over = messages;
+        over.push(msg("2", Some("b@x"), "S", "body", 100));
+        assert!(detect_duplicates(&over).truncated);
     }
 }
