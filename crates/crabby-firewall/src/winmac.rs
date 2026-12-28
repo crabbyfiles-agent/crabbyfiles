@@ -3512,6 +3512,22 @@ mod remy_mustfix_winmac_tests {
             format!("y:\u{967}\u{968}\u{969}a user@example.com alice:bb {s}"),
             format!("y:z~w user@example.com alice:bb {s}"),
             format!("1:123a user@example.com alice:bb {s}"),
+            // Letter-first alphanumeric value class:
+            // judged chain through identity, e-mail,
+            // bracket and host intermediates, at every
+            // head and tail spelling.
+            format!("y:a123 alice:smith alice:bb {s}"),
+            format!("y:a1 alice:smith alice:bb {s}"),
+            format!("y:ab12 alice:smith alice:bb {s}"),
+            format!("yy:a123 alice:smith alice:bb {s}"),
+            format!("1:a123 alice:smith alice:bb {s}"),
+            format!("colleague:a123 alice:smith alice:bb {s}"),
+            format!("y:a\u{967}\u{968}\u{969} alice:smith alice:bb {s}"),
+            format!("y:a123 user@example.com alice:bb {s}"),
+            format!("y:a123 a@b.co alice:bb {s}"),
+            format!("y:a123 [::1]:8080 alice:bb {s}"),
+            format!("y:a123 example.com:8080 alice:bb {s}"),
+            format!("y:a123 alice:smith alice:smith alice:bb {s}"),
         ] {
             assert!(has_secret_assignment(&case), "gate parity {case:?}");
             assert!(!sanitize_excerpt(&case, 300).contains(&s));
@@ -3704,6 +3720,11 @@ mod remy_mustfix_winmac_tests {
             "sealed:unknown alice:smith alice:bb",
             "12:30 paris",
             "12:30 alice:bb",
+            "y:a1 alice:bb",
+            "y:a123 alice:bb",
+            "y:a123 alice:smith paris",
+            "y:abc alice:smith alice:bb",
+            "y=a123 alice:smith alice:bb",
             "12:30:45 alice:bb",
             "[::1]:8080 alice:bb",
             "colleague: x: user@example.com alice:bb",
