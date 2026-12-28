@@ -94,7 +94,7 @@ impl ZipEncryption {
 
 /// One central-directory record, with the fields core's
 /// `ZipEntry` drops (flags, DOS time) that decryption needs.
-struct CentralEntry {
+pub(crate) struct CentralEntry {
     flags: u16,
     method: u16,
     dos_time: u16,
@@ -149,7 +149,7 @@ fn u32le(d: &[u8], o: usize) -> Result<u32> {
 /// are refused (core's lister refuses them too, so an
 /// `ArchiveDoc` never contains one; this keeps the standalone
 /// API equally honest).
-fn central_entries(data: &[u8]) -> Result<Vec<CentralEntry>> {
+pub(crate) fn central_entries(data: &[u8]) -> Result<Vec<CentralEntry>> {
     if data.len() < 22 {
         return Err(ArchiveError::Invalid("too small for zip"));
     }
@@ -348,6 +348,18 @@ pub fn decrypt_zip_entry(data: &[u8], index: usize, password: &[u8]) -> Result<V
     let entry = entries
         .get(index)
         .ok_or(ArchiveError::Invalid("archive entry index"))?;
+    decrypt_central_entry(data, entry, password)
+}
+
+/// Decrypt one already-parsed central entry. Extraction parses
+/// the central directory once for the whole archive instead of
+/// re-parsing (and identity-searching) it per encrypted entry,
+/// which was quadratic in entry count.
+pub(crate) fn decrypt_central_entry(
+    data: &[u8],
+    entry: &CentralEntry,
+    password: &[u8],
+) -> Result<Vec<u8>> {
     let kind = entry.encryption();
     match kind {
         ZipEncryption::Traditional | ZipEncryption::WinZipAes => {}

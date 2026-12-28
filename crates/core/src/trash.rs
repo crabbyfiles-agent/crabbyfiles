@@ -84,9 +84,40 @@ impl Trash {
     }
 
     pub(crate) fn ensure_dirs(&self) -> io::Result<()> {
+        // Refuse planted symlinks before creating anything:
+        // create_dir_all through a dangling `files -> ../x`
+        // would create the target directories first.
+        self.require_real_dirs()?;
         fs::create_dir_all(self.files_dir())?;
         fs::create_dir_all(self.info_dir())?;
+        self.require_real_dirs()
+    }
+
+    /// `files/` and `info/` must be real directories, never
+    /// symlinks: a planted per-volume trash (removable media
+    /// especially) with `files -> ../Documents` would
+    /// otherwise list, restore, and permanently delete the
+    /// target's contents as trash payloads. Missing dirs are
+    /// fine (empty trash); present-but-not-real is refused.
+    pub(crate) fn require_real_dirs(&self) -> io::Result<()> {
+        for dir in [self.files_dir(), self.info_dir()] {
+            match fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("trash directory {} is not a real directory", dir.display()),
+                    ))
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
         Ok(())
+    }
+
+    pub(crate) fn dirs_are_real(&self) -> bool {
+        self.require_real_dirs().is_ok()
     }
 
     /// A trash name is a single bare file name, never a path: a
@@ -460,7 +491,7 @@ impl Trash {
     /// revalidate a single item immediately before acting on
     /// it instead of trusting a listing snapshot.
     pub(crate) fn read_item(&self, name_os: &OsStr) -> Option<TrashItem> {
-        if Self::validate_name_os(name_os).is_err() {
+        if Self::validate_name_os(name_os).is_err() || !self.dirs_are_real() {
             return None;
         }
         let info_path = self.info_path_for_name(name_os);
@@ -595,6 +626,7 @@ impl Trash {
     /// [`Self::delete_item`] by byte-exact trash name.
     pub fn delete_item_os(&self, name_os: &OsStr) -> io::Result<()> {
         Self::validate_name_os(name_os)?;
+        self.require_real_dirs()?;
         let path = self.files_dir().join(name_os);
         // symlink_metadata: a symlink to a directory is removed
         // as a link, never recursed into its target.
@@ -618,6 +650,17 @@ impl Trash {
     /// — emptying must never report success over items it
     /// silently left behind.
     pub fn empty(&self) -> io::Result<usize> {
+        self.require_real_dirs()?;
+        // Snapshot the name sets up front: the sweeps below
+        // delete only what was present when emptying started,
+        // never an item trashed concurrently mid-empty.
+        let snapshot_names = |dir: PathBuf| -> std::collections::HashSet<OsString> {
+            fs::read_dir(dir)
+                .map(|entries| entries.flatten().map(|e| e.file_name()).collect())
+                .unwrap_or_default()
+        };
+        let payload_snapshot = snapshot_names(self.files_dir());
+        let info_snapshot = snapshot_names(self.info_dir());
         let items = self.list()?;
         let mut removed = 0usize;
         let mut failures: Vec<String> = Vec::new();
@@ -630,6 +673,9 @@ impl Trash {
         // Sweep orphaned payloads without usable info entries.
         if let Ok(entries) = fs::read_dir(self.files_dir()) {
             for entry in entries.flatten() {
+                if !payload_snapshot.contains(&entry.file_name()) {
+                    continue;
+                }
                 let p = entry.path();
                 let result = match fs::symlink_metadata(&p) {
                     Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
@@ -651,7 +697,9 @@ impl Trash {
         if let Ok(entries) = fs::read_dir(self.info_dir()) {
             for entry in entries.flatten() {
                 let file_name = entry.file_name();
-                if strip_os_suffix(&file_name, ".trashinfo").is_none() {
+                if !info_snapshot.contains(&file_name)
+                    || strip_os_suffix(&file_name, ".trashinfo").is_none()
+                {
                     continue;
                 }
                 // remove_file on a symlink removes the link,
@@ -872,13 +920,19 @@ fn strict_percent_decode_path(s: &str) -> Option<PathBuf> {
 /// unreserved chars) over the path's raw bytes, so non-UTF-8
 /// names encode byte-exactly instead of as U+FFFD.
 pub fn percent_encode_path(path: &Path) -> String {
-    let mut out = String::new();
-    for &b in os_str_bytes(path.as_os_str()).iter() {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let bytes = os_str_bytes(path.as_os_str());
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes.iter() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
                 out.push(b as char)
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0xF) as usize] as char);
+            }
         }
     }
     out
@@ -1548,6 +1602,50 @@ mod tests {
         let base = temp_dir("root");
         let trash = Trash::at(base.join("Trash"));
         assert!(trash.trash(Path::new("/")).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chief1011_symlinked_files_dir_never_deleted_through() {
+        // Planted trash: files/ is a symlink to a documents
+        // folder with a matching .trashinfo. Listing, delete,
+        // and empty must all refuse instead of treating the
+        // target's contents as trash payloads.
+        let base = temp_dir("chief1011-symlink-files");
+        let docs = base.join("Documents");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("keep.txt"), b"important").unwrap();
+        let trash = Trash::at(base.join("Trash"));
+        fs::create_dir_all(trash.info_dir()).unwrap();
+        std::os::unix::fs::symlink(&docs, trash.files_dir()).unwrap();
+        fs::write(
+            trash.info_dir().join("keep.txt.trashinfo"),
+            format!(
+                "[Trash Info]\nPath={}\nDeletionDate=2026-01-01T00:00:00\n",
+                percent_encode_path(&base.join("orig/keep.txt"))
+            ),
+        )
+        .unwrap();
+        assert!(trash.list().unwrap().is_empty());
+        assert!(trash.delete_item_os(OsStr::new("keep.txt")).is_err());
+        assert!(trash.empty().is_err());
+        assert_eq!(fs::read(docs.join("keep.txt")).unwrap(), b"important");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chief1111_dangling_symlink_files_dir_creates_nothing() {
+        // ensure_dirs must refuse a dangling planted symlink
+        // without create_dir_all creating its target first.
+        let base = temp_dir("chief1111-dangling-symlink");
+        let target = base.join("elsewhere");
+        let trash = Trash::at(base.join("Trash"));
+        fs::create_dir_all(trash.root()).unwrap();
+        std::os::unix::fs::symlink(&target, trash.files_dir()).unwrap();
+        assert!(trash.ensure_dirs().is_err());
+        assert!(!target.exists());
         let _ = fs::remove_dir_all(&base);
     }
 }

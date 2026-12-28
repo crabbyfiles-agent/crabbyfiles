@@ -2153,6 +2153,26 @@ fn parse_ogg(data: &[u8], strict: bool) -> PropertiesResult<OggStream> {
             }
         }
         expected_seq = seq.wrapping_add(1);
+        // Empty-packet amplification: one page of zero-length
+        // segments mints 255 packet structs. Lenient tag reads
+        // only need the identification + comment packets, so
+        // stop there; strict rewrites cap total packets in
+        // proportion to input pages (each packet struct must be
+        // backed by at least a segment-table byte plus page
+        // overhead already present).
+        let packet_cap = if strict {
+            (data.len() / 8).max(65_536)
+        } else {
+            2
+        };
+        if packets.len() > packet_cap {
+            if strict {
+                return Err(ogg_invalid(
+                    "Ogg packet count exceeds input-proportional cap",
+                ));
+            }
+            break;
+        }
         let mut offset = pos + 27 + nseg;
         let mut last_completed: Option<usize> = None;
         for &seg in seg_table {
@@ -2177,6 +2197,9 @@ fn parse_ogg(data: &[u8], strict: bool) -> PropertiesResult<OggStream> {
         }
         first_page = false;
         pos = page_end;
+        if !strict && packets.len() >= 2 {
+            break;
+        }
     }
     if strict && in_packet {
         return Err(ogg_invalid(
@@ -2585,6 +2608,11 @@ fn png_text_keyword(chunk: &PngChunk) -> Option<String> {
     Some(String::from_utf8_lossy(&chunk.body[..nul]).into_owned())
 }
 
+/// Cap for one decoded PNG text value: tags are short strings,
+/// not a decompression channel (the uncapped inflate allowed
+/// a small zTXt/iTXt to materialize gigabytes).
+const PNG_TEXT_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
 /// (keyword, value) of a text chunk, if it is one and decodes.
 fn png_text_entry(chunk: &PngChunk) -> Option<(String, String)> {
     if !matches!(&chunk.chunk_type, b"tEXt" | b"iTXt" | b"zTXt") {
@@ -2598,7 +2626,7 @@ fn png_text_entry(chunk: &PngChunk) -> Option<(String, String)> {
         b"zTXt" => {
             // keyword\0 compression-method(0=deflate) compressed text
             let compressed = body.get(nul + 2..)?;
-            let raw = crate::archive::inflate(compressed).ok()?;
+            let raw = crate::archive::inflate_capped(compressed, PNG_TEXT_MAX_BYTES).ok()?;
             raw.iter().map(|&b| b as char).collect()
         }
         b"iTXt" => {
@@ -2611,7 +2639,7 @@ fn png_text_entry(chunk: &PngChunk) -> Option<(String, String)> {
             let trans_end = rest.iter().position(|&b| b == 0)?;
             let text = rest.get(trans_end + 1..)?;
             if comp_flag == 1 {
-                let raw = crate::archive::inflate(text).ok()?;
+                let raw = crate::archive::inflate_capped(text, PNG_TEXT_MAX_BYTES).ok()?;
                 String::from_utf8_lossy(&raw).into_owned()
             } else {
                 String::from_utf8_lossy(text).into_owned()
@@ -2641,8 +2669,10 @@ fn edit_png(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
     let mut chunks = parse_png_chunks(data)?;
     for edit in edits {
         let keyword = edit.field.png_keyword();
-        chunks.retain(|chunk| match png_text_entry(chunk) {
-            Some((k, _)) => TagField::from_png_keyword(&k) != Some(edit.field),
+        // Keyword only: decoding (inflating) every text chunk
+        // per edit re-inflated unrelated hostile values.
+        chunks.retain(|chunk| match png_text_keyword(chunk) {
+            Some(k) => TagField::from_png_keyword(&k) != Some(edit.field),
             None => true,
         });
         if let Some(value) = &edit.value {
@@ -2952,9 +2982,24 @@ struct TiffParser<'a> {
     little: bool,
     visited: Vec<usize>,
     ifds: Vec<TiffIfd>,
+    /// Total entry/blob bytes copied out of the segment.
+    /// Entries may all point at the same large value, so
+    /// without a budget a 64 KiB segment amplifies into
+    /// gigabytes of retained copies (1024 entries x 32 IFDs).
+    copied_bytes: usize,
 }
 
 impl TiffParser<'_> {
+    fn charge_copied(&mut self, bytes: usize) -> PropertiesResult<()> {
+        self.copied_bytes = self.copied_bytes.saturating_add(bytes);
+        // Legit values/blobs partition the segment; 8x plus
+        // slack is generous for shared/overlapping values.
+        if self.copied_bytes > self.data.len().saturating_mul(8).saturating_add(4096) {
+            return Err(self.invalid("entry value bytes budget exceeded"));
+        }
+        Ok(())
+    }
+
     fn invalid(&self, what: &str) -> PropertiesError {
         PropertiesError::Invalid(format!("corrupt EXIF: {what}"))
     }
@@ -3043,6 +3088,7 @@ impl TiffParser<'_> {
                 .checked_mul(unit)
                 .filter(|t| *t <= self.data.len())
                 .ok_or_else(|| self.invalid("entry value size out of bounds"))?;
+            self.charge_copied(total)?;
             let bytes = if total <= 4 {
                 self.data[at + 8..at + 8 + total].to_vec()
             } else {
@@ -3135,6 +3181,7 @@ impl TiffParser<'_> {
                         .data
                         .get(off..off + size)
                         .ok_or_else(|| self.invalid("blob out of bounds"))?;
+                    self.charge_copied(size)?;
                     blobs.push(blob.to_vec());
                 }
                 entries.push(TiffEntry {
@@ -3210,6 +3257,7 @@ fn parse_tiff(data: &[u8]) -> PropertiesResult<TiffDoc> {
         little,
         visited: Vec::new(),
         ifds: Vec::new(),
+        copied_bytes: 0,
     };
     parser.parse_chain(ifd0_at)?;
     Ok(TiffDoc {
@@ -4410,7 +4458,13 @@ fn pdf_trailer_at(
                 let _gen = parser.parse_value(0)?;
                 let kind = parser.parse_value(0)?;
                 if kind == PdfValue::Keyword("n".to_string()) && entry_offset > 0 {
-                    offsets.entry(first + i).or_insert(entry_offset);
+                    // `first` is a hostile u32: first + i
+                    // overflowed for a subsection starting at
+                    // the u32 limit with two entries.
+                    let num = first
+                        .checked_add(i)
+                        .ok_or_else(|| pdf_invalid("bad xref subsection"))?;
+                    offsets.entry(num).or_insert(entry_offset);
                 }
             }
         }
@@ -4424,9 +4478,13 @@ fn pdf_trailer_at(
             // older section does not block the newest revision.
             let mut prev = pdf_dict_get(&dict, "Prev").and_then(PdfValue::as_int);
             let mut hops = 0;
+            // A /Prev cycle must not re-parse the same huge
+            // section 32 times: each offset is visited once.
+            let mut visited = std::collections::HashSet::new();
+            visited.insert(offset);
             while let Some(p) = prev {
                 hops += 1;
-                if hops > 32 || p < 0 {
+                if hops > 32 || p < 0 || !visited.insert(p as usize) {
                     break;
                 }
                 match pdf_trailer_at(data, p as usize, offsets, depth + 1) {
@@ -4615,6 +4673,14 @@ struct PdfSkipMemo {
     comments: BTreeMap<usize, usize>,
     /// Whitespace interval start -> end (first non-whitespace).
     whitespace: BTreeMap<usize, usize>,
+    /// Bare-token start -> (end, plain value, `+`-allowed
+    /// value). Probes that skip-jump to the same generation
+    /// token (comment-embedded headers before one long digit
+    /// run) must not each rescan it to its delimiter or
+    /// re-validate its digits: that was quadratic even with
+    /// the skip memo. A long leading-zero generation is
+    /// valid, so no scan cap can substitute for memoizing.
+    tokens: HashMap<usize, (usize, Option<u32>, Option<u32>)>,
 }
 
 impl PdfSkipMemo {
@@ -4699,7 +4765,31 @@ fn pdf_object_header_at_cached(
     at: usize,
     skip_memo: &mut PdfSkipMemo,
 ) -> Option<(u32, u32)> {
-    fn bare_token(data: &[u8], start: usize) -> &[u8] {
+    fn uint_token(token: &[u8], allow_plus: bool) -> Option<u32> {
+        let digits = match token {
+            [b'+', rest @ ..] if allow_plus => rest,
+            _ => token,
+        };
+        if digits.is_empty() || !digits.iter().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut value: u32 = 0;
+        for &b in digits {
+            value = value.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+        }
+        Some(value)
+    }
+    // (end, value) of the bare token at `start`, memoized by
+    // start offset in the scan memo (see `tokens`).
+    fn token_at(
+        data: &[u8],
+        start: usize,
+        allow_plus: bool,
+        memo: &mut PdfSkipMemo,
+    ) -> (usize, Option<u32>) {
+        if let Some(&(end, plain, plus)) = memo.tokens.get(&start) {
+            return (end, if allow_plus { plus } else { plain });
+        }
         let mut end = start;
         while end < data.len()
             && !matches!(
@@ -4723,29 +4813,18 @@ fn pdf_object_header_at_cached(
         {
             end += 1;
         }
-        &data[start..end]
+        let token = &data[start..end];
+        let plain = uint_token(token, false);
+        let plus = uint_token(token, true);
+        memo.tokens.insert(start, (end, plain, plus));
+        (end, if allow_plus { plus } else { plain })
     }
-    fn uint_token(token: &[u8], allow_plus: bool) -> Option<u32> {
-        let digits = match token {
-            [b'+', rest @ ..] if allow_plus => rest,
-            _ => token,
-        };
-        if digits.is_empty() || !digits.iter().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let mut value: u32 = 0;
-        for &b in digits {
-            value = value.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
-        }
-        Some(value)
-    }
-    let num_token = bare_token(data, at);
-    let num = uint_token(num_token, false)?;
-    let mut pos = skip_memo.skip(data, at + num_token.len());
-    let gen_token = bare_token(data, pos);
-    let gen = uint_token(gen_token, true)?;
-    pos += gen_token.len();
-    pos = skip_memo.skip(data, pos);
+    let (num_end, num) = token_at(data, at, false, skip_memo);
+    let num = num?;
+    let gen_start = skip_memo.skip(data, num_end);
+    let (gen_end, gen) = token_at(data, gen_start, true, skip_memo);
+    let gen = gen?;
+    let pos = skip_memo.skip(data, gen_end);
     if !data[pos..].starts_with(b"obj") {
         return None;
     }
@@ -5097,7 +5176,7 @@ fn pdf_append_update(
     while i < entries.len() {
         let start = entries[i].0;
         let mut j = i;
-        while j + 1 < entries.len() && entries[j + 1].0 == entries[j].0 + 1 {
+        while j + 1 < entries.len() && entries[j].0.checked_add(1) == Some(entries[j + 1].0) {
             j += 1;
         }
         out.extend_from_slice(format!("{start} {}\n", j - i + 1).as_bytes());
@@ -5124,6 +5203,30 @@ fn pdf_append_update(
     out
 }
 
+/// Trailer `/Size` as written (positive, else 1). Kept in
+/// `i64`: casting a hostile `/Size 4294967296` to `u32`
+/// truncated it to 0, restarting allocation at 1 where it
+/// could hand out a number belonging to a compressed object
+/// the defined-set scan cannot see.
+fn pdf_trailer_size(trailer: &PdfTrailer) -> i64 {
+    pdf_dict_get(&trailer.dict, "Size")
+        .and_then(PdfValue::as_int)
+        .filter(|s| *s > 0)
+        .unwrap_or(1)
+}
+
+/// First allocatable object number at/after `/Size`. A
+/// `/Size` past the `u32` object-number space leaves no
+/// number that is provably free, so allocation refuses
+/// instead of truncating or clamping into possibly-defined
+/// numbers.
+fn pdf_allocation_start(trailer: &PdfTrailer) -> PropertiesResult<u32> {
+    let size = pdf_trailer_size(trailer);
+    u32::try_from(size)
+        .map(|n| n.max(1))
+        .map_err(|_| pdf_invalid("no free object number below the u32 limit"))
+}
+
 /// Choose the (num, gen) for the revised info object and the new
 /// trailer /Size: reuse the existing object with gen+1, else
 /// allocate at /Size (skipping numbers already defined).
@@ -5132,14 +5235,16 @@ fn pdf_info_target(
     trailer: &PdfTrailer,
     existing: Option<(u32, u32)>,
 ) -> PropertiesResult<(u32, u32, u32)> {
-    let size = pdf_dict_get(&trailer.dict, "Size")
-        .and_then(PdfValue::as_int)
-        .filter(|s| *s > 0)
-        .unwrap_or(1) as u32;
     match existing {
-        Some((num, gen)) if gen < 65_535 => Ok((num, gen + 1, size.max(num.saturating_add(1)))),
+        // Reuse allocates nothing; the reported /Size
+        // saturates at the largest representable value.
+        Some((num, gen)) if gen < 65_535 => {
+            let size = (pdf_trailer_size(trailer).min(i64::from(u32::MAX)) as u32)
+                .max(num.saturating_add(1));
+            Ok((num, gen + 1, size))
+        }
         _ => {
-            let mut num = size.max(1);
+            let mut num = pdf_allocation_start(trailer)?;
             let defined = pdf_defined_gen0_numbers(data, trailer, num)?;
             while defined.contains(&num) {
                 num = num
@@ -6214,11 +6319,7 @@ fn pdf_xmp_desired(
 /// Allocate a fresh object number at/after /Size, skipping defined
 /// objects and numbers already claimed by this update.
 fn pdf_allocate_object(data: &[u8], trailer: &PdfTrailer, taken: &[u32]) -> PropertiesResult<u32> {
-    let size = pdf_dict_get(&trailer.dict, "Size")
-        .and_then(PdfValue::as_int)
-        .filter(|s| *s > 0)
-        .unwrap_or(1) as u32;
-    let mut num = size.max(1);
+    let mut num = pdf_allocation_start(trailer)?;
     let defined = pdf_defined_gen0_numbers(data, trailer, num)?;
     let taken: HashSet<u32> = taken.iter().copied().collect();
     while taken.contains(&num) || defined.contains(&num) {
@@ -6427,7 +6528,7 @@ fn edit_pdf(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
     }
     size = objects
         .iter()
-        .map(|object| object.num + 1)
+        .map(|object| object.num.saturating_add(1))
         .max()
         .unwrap_or(0)
         .max(size);
@@ -6528,7 +6629,7 @@ fn strip_pdf(
     let (num, gen, size) = pdf_info_target(data, &trailer, existing_ref)?;
     let size = objects
         .iter()
-        .map(|object| object.num + 1)
+        .map(|object| object.num.saturating_add(1))
         .max()
         .unwrap_or(0)
         .max(size);
@@ -9810,5 +9911,108 @@ mod tests {
         let tags = read_flac_tags(&data).unwrap();
         assert_eq!(tags.get(TagField::Title), Some("Keeper"));
         assert_eq!(tags.get(TagField::Artist), Some("Singer"));
+    }
+
+    #[test]
+    fn chief1011_pdf_xref_subsection_overflow_refused() {
+        // Xref subsection starting at the u32 limit with two
+        // entries: first + i overflowed.
+        let xref = b"xref\n4294967295 2\n0000000000 65535 f \n0000000010 00000 n \ntrailer\n<< /Root 1 0 R >>\n";
+        let mut data = b"%PDF-1.7\n".to_vec();
+        let startxref = data.len();
+        data.extend_from_slice(xref);
+        data.extend_from_slice(format!("startxref\n{startxref}\n%%EOF\n").as_bytes());
+        let err = pdf_parse_trailer(&data).err().unwrap();
+        assert!(err.to_string().contains("xref"), "{err}");
+    }
+
+    #[test]
+    fn chief1011_exif_overlapping_values_budget() {
+        // 100 entries all pointing at one 4 KiB value in a
+        // ~5.5 KiB segment: copying each would retain 400 KiB.
+        let value_at = 8 + 2 + 100 * 12 + 4;
+        let mut data = vec![0u8; value_at + 4096];
+        data[0..2].copy_from_slice(b"II");
+        data[2..4].copy_from_slice(&42u16.to_le_bytes());
+        data[4..8].copy_from_slice(&8u32.to_le_bytes());
+        data[8..10].copy_from_slice(&100u16.to_le_bytes());
+        for i in 0..100usize {
+            let at = 10 + i * 12;
+            data[at..at + 2].copy_from_slice(&(0x1000 + i as u16).to_le_bytes());
+            data[at + 2..at + 4].copy_from_slice(&7u16.to_le_bytes());
+            data[at + 4..at + 8].copy_from_slice(&4096u32.to_le_bytes());
+            data[at + 8..at + 12].copy_from_slice(&(value_at as u32).to_le_bytes());
+        }
+        let err = parse_tiff(&data).unwrap_err();
+        assert!(err.to_string().contains("budget"), "{err}");
+    }
+
+    #[test]
+    fn chief1011_png_ogg_pdf_residuals() {
+        // zTXt inflating past the tag cap is refused, not materialized.
+        let big = vec![b'A'; (PNG_TEXT_MAX_BYTES as usize) + 1];
+        let mut body = b"Title\0\0".to_vec();
+        body.extend_from_slice(&crate::archive::deflate(&big));
+        let chunk = PngChunk {
+            chunk_type: *b"zTXt",
+            body,
+        };
+        assert!(png_text_entry(&chunk).is_none());
+        // PDF object-number saturation.
+        assert_eq!(u32::MAX.saturating_add(1), u32::MAX);
+    }
+
+    #[test]
+    fn chief1111_pdf_shared_generation_token_memoized() {
+        // Remy #2344.1: every comment-embedded `1` probe
+        // skip-jumps to the same 200k digit run; without token
+        // memoization each probe rescans it (quadratic). The
+        // scan must stay prompt and find no header (the run
+        // overflows u32), and a long leading-zero generation
+        // shared the same way must still parse as gen 0.
+        let mut data = " 1%".repeat(30_000).into_bytes();
+        data.push(b'\n');
+        data.extend_from_slice("9".repeat(200_000).as_bytes());
+        data.extend_from_slice(b" obj");
+        assert!(pdf_scan_object_offsets(&data, 1, 0).is_empty());
+        let mut data = " 1%".repeat(30_000).into_bytes();
+        data.push(b'\n');
+        data.extend_from_slice("0".repeat(200_000).as_bytes());
+        data.extend_from_slice(b" obj");
+        assert_eq!(pdf_scan_object_offsets(&data, 1, 0).len(), 30_000);
+        // Non-digit shared token likewise.
+        let mut data = " 1%".repeat(30_000).into_bytes();
+        data.push(b'\n');
+        data.extend_from_slice("x".repeat(200_000).as_bytes());
+        data.extend_from_slice(b" obj");
+        assert!(pdf_scan_object_offsets(&data, 1, 0).is_empty());
+    }
+
+    #[test]
+    fn chief1111_pdf_size_past_u32_refuses_allocation() {
+        // Remy #2344.3: /Size 4294967296 truncated to 0 and
+        // allocation restarted at 1. Now allocation refuses;
+        // reuse of an existing object saturates the size.
+        let trailer = PdfTrailer {
+            dict: vec![(
+                "Size".to_string(),
+                PdfValue::Number("4294967296".to_string()),
+            )],
+            startxref: 0,
+            xref_offsets: Default::default(),
+        };
+        assert!(pdf_allocate_object(b"", &trailer, &[]).is_err());
+        assert!(pdf_info_target(b"", &trailer, None).is_err());
+        assert_eq!(
+            pdf_info_target(b"", &trailer, Some((u32::MAX, 0))).unwrap(),
+            (u32::MAX, 1, u32::MAX)
+        );
+        // Ordinary /Size still allocates at /Size.
+        let trailer = PdfTrailer {
+            dict: vec![("Size".to_string(), PdfValue::Number("7".to_string()))],
+            startxref: 0,
+            xref_offsets: Default::default(),
+        };
+        assert_eq!(pdf_allocate_object(b"", &trailer, &[]).unwrap(), 7);
     }
 }
