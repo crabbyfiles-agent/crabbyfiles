@@ -1982,7 +1982,11 @@ impl CompletionCycle {
         let mut seen: HashSet<String> = HashSet::with_capacity(options.len());
         let mut deduped: Vec<String> = Vec::new();
         for option in options {
-            if option != original && seen.insert(option.clone()) {
+            // Contains-then-insert: duplicates (the
+            // repeat-heavy case) allocate nothing; only
+            // first occurrences clone into the set.
+            if option != original && !seen.contains(&option) {
+                seen.insert(option.clone());
                 deduped.push(option);
             }
         }
@@ -2814,6 +2818,29 @@ mod tests {
         assert_eq!(cycle.next(), Some("/d/f0"));
         assert_eq!(cycle.next(), Some("/d/f1"));
         assert_eq!(cycle.prev(), Some("/d/f0"));
+    }
+
+    #[test]
+    fn completion_cycle_dedup_case_variants_and_empty() {
+        // Dedup is exact/case-sensitive: A.txt and a.txt are
+        // distinct stops, exact repeats and the original drop.
+        let mut cycle = CompletionCycle::new(
+            "/d/A",
+            vec![
+                "/d/A.txt".into(),
+                "/d/a.txt".into(),
+                "/d/A.txt".into(),
+                "/d/A".into(),
+            ],
+        );
+        assert_eq!(cycle.len(), 2);
+        assert_eq!(cycle.next(), Some("/d/A.txt"));
+        assert_eq!(cycle.next(), Some("/d/a.txt"));
+        // Empty options: empty cycle, no stops either way.
+        let mut empty = CompletionCycle::new("/d", Vec::new());
+        assert!(empty.is_empty());
+        assert_eq!(empty.next(), None);
+        assert_eq!(empty.prev(), None);
     }
 
     #[test]

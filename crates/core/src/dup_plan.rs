@@ -158,6 +158,22 @@ impl DuplicatePlan {
             .iter()
             .any(|g| g.remove.iter().any(|p| p == path))
     }
+
+    /// Every removal path as a borrowed set, for callers
+    /// probing many paths against one plan (the duplicate
+    /// view marks each visible row per draw; `removes`
+    /// rescans the whole plan per row). Membership is
+    /// exactly `removes`: a path in several groups is one
+    /// set member, path equality is `Path` equality.
+    pub fn remove_set(&self) -> HashSet<&Path> {
+        let mut set = HashSet::with_capacity(self.files_to_remove());
+        set.extend(
+            self.groups
+                .iter()
+                .flat_map(|g| g.remove.iter().map(|p| p.as_path())),
+        );
+        set
+    }
 }
 
 /// Modified time as Unix seconds, `None` when unavailable (the
@@ -787,6 +803,43 @@ mod tests {
         };
         assert_eq!(plan.reclaimable_bytes(), u64::MAX);
         assert_eq!(reclaimable_report(&plan).reclaimable_bytes, u64::MAX);
+    }
+
+    #[test]
+    fn remove_set_matches_removes() {
+        let group = |keep: &str, remove: &[&str]| PlanGroup {
+            size: 1,
+            sha256_hex: "00".into(),
+            keep: PathBuf::from(keep),
+            remove: remove.iter().map(PathBuf::from).collect(),
+            protected: Vec::new(),
+        };
+        // Same path in two groups is one member; case
+        // variants stay distinct; keepers are not members.
+        let plan = DuplicatePlan {
+            rule: KeepRule::Newest,
+            groups: vec![
+                group("/a/keep", &["/a/dup", "/a/Dup"]),
+                group("/b/keep", &["/a/dup", "/b/dup"]),
+            ],
+        };
+        let set = plan.remove_set();
+        assert_eq!(set.len(), 3);
+        for path in ["/a/dup", "/a/Dup", "/b/dup", "/a/keep", "/b/keep", "/nope"] {
+            assert_eq!(
+                set.contains(Path::new(path)),
+                plan.removes(Path::new(path)),
+                "{path}"
+            );
+        }
+        // Path normalization equivalence carries over.
+        assert!(set.contains(Path::new("/a//dup")));
+        // Empty plan, empty set.
+        let empty = DuplicatePlan {
+            rule: KeepRule::Newest,
+            groups: Vec::new(),
+        };
+        assert!(empty.remove_set().is_empty());
     }
 
     #[test]

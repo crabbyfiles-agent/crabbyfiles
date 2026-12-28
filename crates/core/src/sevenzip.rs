@@ -353,6 +353,25 @@ fn parse_folder(cur: &mut Cursor) -> Result<Folder> {
     })
 }
 
+/// Refuse a declared substream total past the file cap
+/// before anything allocates in proportion to it: a few
+/// header bytes must not amplify into unbounded vectors
+/// (substreams correspond to files with streams, so
+/// `MAX_FILES` is the natural bound). Checked at the
+/// allocation points (`K_CRC`, the default-fill loop), not
+/// on read, so a later `K_NUM_UNPACK_STREAM` overwriting an
+/// earlier huge value is still accepted exactly as before.
+fn check_substream_total(sub_num: &[u64]) -> Result<()> {
+    let mut total: u64 = 0;
+    for &n in sub_num {
+        total = total
+            .checked_add(n)
+            .filter(|&t| t <= MAX_FILES)
+            .ok_or(ArchiveError::Invalid("7z substream count"))?;
+    }
+    Ok(())
+}
+
 fn parse_streams_info(cur: &mut Cursor) -> Result<StreamsInfo> {
     let mut info = StreamsInfo::default();
     loop {
@@ -434,6 +453,7 @@ fn parse_streams_info(cur: &mut Cursor) -> Result<StreamsInfo> {
                             }
                         }
                         K_CRC => {
+                            check_substream_total(&info.sub_num)?;
                             // Digests for every substream except folders
                             // with a single substream whose folder digest
                             // is already defined.
@@ -471,6 +491,7 @@ fn parse_streams_info(cur: &mut Cursor) -> Result<StreamsInfo> {
     if info.sub_sizes.is_empty() {
         info.sub_sizes = vec![Vec::new(); info.folders.len()];
     }
+    check_substream_total(&info.sub_num)?;
     for (i, folder) in info.folders.iter().enumerate() {
         let n = info.sub_num[i] as usize;
         let known: u64 = info.sub_sizes[i].iter().sum();
@@ -2574,6 +2595,82 @@ mod tests {
         );
         assert_eq!(read_7z_entry(&data, &entries[1]).unwrap(), b"");
         assert!(entries[2].is_dir);
+    }
+
+    #[test]
+    fn substream_count_capped_before_allocation() {
+        // One Copy folder, unpack size 10, then a substreams
+        // section built from `sections`.
+        let streams = |sections: &[u8]| -> Vec<u8> {
+            let mut data = vec![
+                K_UNPACK_INFO,
+                K_FOLDER,
+                1,
+                0, // one folder, inline
+                1,
+                1,
+                0, // one coder, 1-byte id, Copy
+                K_CODERS_UNPACK_SIZE,
+                10,
+                K_END,
+                K_SUB_STREAMS_INFO,
+            ];
+            data.extend_from_slice(sections);
+            data.extend_from_slice(&[K_END, K_END]);
+            data
+        };
+        let num = |n: u64| -> Vec<u8> {
+            let mut v = vec![K_NUM_UNPACK_STREAM];
+            push_vint(&mut v, n);
+            v
+        };
+        // Huge declared count, no sizes/digests: refused at
+        // the fill loop instead of allocating ∝ count.
+        let data = streams(&num(1 << 40));
+        let mut cur = Cursor::new(&data);
+        assert!(matches!(
+            parse_streams_info(&mut cur),
+            Err(ArchiveError::Invalid("7z substream count"))
+        ));
+        // Huge count reaching K_CRC: refused before digest
+        // vectors are built (no digest bytes follow).
+        let mut section = num(1 << 40);
+        section.push(K_CRC);
+        let data = streams(&section);
+        let mut cur = Cursor::new(&data);
+        assert!(matches!(
+            parse_streams_info(&mut cur),
+            Err(ArchiveError::Invalid("7z substream count"))
+        ));
+        // Huge-then-overwritten-small still parses, exactly
+        // as before the cap (validation is not on read).
+        let mut section = num(1 << 40);
+        section.extend(num(2));
+        section.extend([K_SIZE, 4]);
+        let data = streams(&section);
+        let mut cur = Cursor::new(&data);
+        let info = parse_streams_info(&mut cur).unwrap();
+        assert_eq!(info.sub_sizes, [vec![4, 6]]);
+        // Valid multi-substream defaults: last takes the rest.
+        let mut section = num(3);
+        section.extend([K_SIZE, 2, 3]);
+        let data = streams(&section);
+        let mut cur = Cursor::new(&data);
+        assert_eq!(
+            parse_streams_info(&mut cur).unwrap().sub_sizes,
+            [vec![2, 3, 5]]
+        );
+        // Zero substreams keeps its old shape.
+        let data = streams(&num(0));
+        let mut cur = Cursor::new(&data);
+        let info = parse_streams_info(&mut cur).unwrap();
+        assert_eq!(info.sub_num, [0]);
+        assert_eq!(info.sub_sizes, [Vec::<u64>::new()]);
+        // Cap arithmetic: at cap ok, past cap / overflow refused.
+        assert!(check_substream_total(&[MAX_FILES]).is_ok());
+        assert!(check_substream_total(&[MAX_FILES, 1]).is_err());
+        assert!(check_substream_total(&[u64::MAX, 1]).is_err());
+        assert!(check_substream_total(&[]).is_ok());
     }
 
     #[test]

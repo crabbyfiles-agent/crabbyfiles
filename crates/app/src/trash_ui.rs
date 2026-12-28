@@ -163,8 +163,13 @@ impl TrashDlg {
         if self.checked.is_empty() {
             return;
         }
-        let live: std::collections::HashSet<crabby_core::TrashEntryKey> =
-            self.entries.iter().map(|e| e.key()).collect();
+        // Pre-sized from the listing length; `TrashEntryKey`
+        // derives Hash and Eq over the same fields
+        // (root/name/name_os), so set membership here is
+        // exactly the old per-entry `key() == key` test.
+        let mut live: std::collections::HashSet<crabby_core::TrashEntryKey> =
+            std::collections::HashSet::with_capacity(self.entries.len());
+        live.extend(self.entries.iter().map(|e| e.key()));
         self.checked.retain(|key| live.contains(key));
     }
 
@@ -1150,6 +1155,24 @@ mod tests {
         assert!(dlg.checked.is_empty());
         dlg.retain_checked();
         assert!(dlg.checked.is_empty());
+    }
+
+    #[test]
+    fn retain_checked_key_identity_fields() {
+        // TrashEntryKey derives Hash+Eq over root/name/name_os:
+        // a rebuilt equal key is retained, while a lossy twin
+        // (same display name, different name_os) and a
+        // same-name key on another root are not the live item.
+        let mut dlg = TrashDlg::new(vec![entry_on("/home-trash", "a")]);
+        let live = entry_on("/home-trash", "a").key();
+        let mut twin = live.clone();
+        twin.name_os = std::ffi::OsString::from("a\u{fffd}");
+        let other_root = entry_on("/usb-trash", "a").key();
+        dlg.checked.insert(live.clone());
+        dlg.checked.insert(twin);
+        dlg.checked.insert(other_root);
+        dlg.retain_checked();
+        assert_eq!(dlg.checked, std::collections::HashSet::from([live]));
     }
 
     #[test]
