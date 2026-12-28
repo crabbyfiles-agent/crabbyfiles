@@ -3274,11 +3274,25 @@ pub fn clean_notification_text(text: &str, max_chars: usize) -> String {
 }
 
 pub fn xml_escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    // Single pass (the replace chain rescanned and
+    // reallocated five times), and XML-1.0-invalid control
+    // characters become U+FFFD: raw, they make LoadXml
+    // reject the whole toast, and as character references
+    // they are still invalid. Tab/LF/CR are valid XML and
+    // pass through, unlike the fontconfig escaper.
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() && !matches!(c, '\t' | '\n' | '\r') => out.push('\u{fffd}'),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Escape for a PowerShell single-quoted string literal.
@@ -5489,5 +5503,26 @@ mod chief1111_tests {
             .validate()
             .iter()
             .any(|e| e.message.contains("unknown focus profile")));
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5b_tests {
+    use super::*;
+
+    #[test]
+    fn chief1541_xml_escape_invalid_controls_become_replacement() {
+        // XML-1.0-invalid controls (incl. VT/FF/DEL) must not
+        // reach LoadXml raw; tab/LF/CR are valid XML and stay.
+        assert_eq!(
+            xml_escape("\u{1}\u{b}\u{c}\u{7f}<&>\"'\t\n\r"),
+            "\u{fffd}\u{fffd}\u{fffd}\u{fffd}&lt;&amp;&gt;&quot;&apos;\t\n\r"
+        );
+        let script = windows_toast_script("Mail", "Hi\u{1}there", "body\u{2}");
+        assert!(
+            !script.contains('\u{1}') && !script.contains('\u{2}'),
+            "{script}"
+        );
+        assert!(script.contains("Hi\u{fffd}there"), "{script}");
     }
 }

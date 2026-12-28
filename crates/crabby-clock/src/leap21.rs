@@ -75,7 +75,7 @@ pub const MAX_UNIX_MAGNITUDE21: i64 = 1_000_000_000_000;
 pub const MAX_TEXT21: usize = 256;
 
 fn finite_in21(value: f64, lo: f64, hi: f64) -> bool {
-    value.is_finite() && value >= lo && value <= hi
+    foundation::text::finite_in(value, lo, hi)
 }
 
 fn ok21(value: f64) -> Option<f64> {

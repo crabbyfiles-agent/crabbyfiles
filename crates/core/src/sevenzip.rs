@@ -1544,6 +1544,36 @@ pub fn extract_7z_with_password_progress_with_report(
         safe_join(dest, &entry.name)?;
         budget.check_entry(if entry.is_dir { 0 } else { entry.size }, None)?;
     }
+    // Charge each referenced folder's unreferenced gap: an
+    // anti/directory substream sharing a folder with one tiny
+    // file is charged ~0 by entry sizes, but decoding
+    // materializes the whole folder stream. The gap binds
+    // against the total cap and the whole-archive ratio
+    // below, before any folder is decoded.
+    if let Some(info) = &parsed.streams {
+        let mut folder_entry_bytes = vec![0u64; info.folders.len()];
+        let mut folder_referenced = vec![false; info.folders.len()];
+        for entry in &parsed.entries {
+            if entry.is_anti || entry.is_dir || !entry.has_stream {
+                continue;
+            }
+            if let Some(folder_idx) = entry.folder_index {
+                if let Some(slot) = folder_entry_bytes.get_mut(folder_idx) {
+                    *slot = slot.saturating_add(entry.size);
+                    folder_referenced[folder_idx] = true;
+                }
+            }
+        }
+        for (folder_idx, folder) in info.folders.iter().enumerate() {
+            if folder_referenced[folder_idx] {
+                budget.charge_decoded_gap(
+                    folder
+                        .unpack_size()
+                        .saturating_sub(folder_entry_bytes[folder_idx]),
+                )?;
+            }
+        }
+    }
     budget.check_archive_ratio(budget.total_bytes(), data.len() as u64)?;
     let total: u64 = parsed
         .entries
@@ -1565,6 +1595,20 @@ pub fn extract_7z_with_password_progress_with_report(
         Some(info) => folder_packed_offsets(info),
         None => Vec::new(),
     };
+    // Evict each decoded folder after its last referencing
+    // entry instead of retaining every folder to the end.
+    let mut folder_remaining = vec![0usize; folder_cache.len()];
+    for entry in &parsed.entries {
+        if entry.is_anti || entry.is_dir || !entry.has_stream {
+            continue;
+        }
+        if let Some(slot) = entry
+            .folder_index
+            .and_then(|idx| folder_remaining.get_mut(idx))
+        {
+            *slot += 1;
+        }
+    }
     for entry in &parsed.entries {
         if entry.is_anti {
             continue;
@@ -1593,7 +1637,12 @@ pub fn extract_7z_with_password_progress_with_report(
             }
             let folder_data = folder_cache[folder_idx].as_ref().unwrap();
             let (from, to) = entry_folder_range(entry, folder_data.len())?;
-            folder_data[from..to].to_vec()
+            let slice = folder_data[from..to].to_vec();
+            folder_remaining[folder_idx] = folder_remaining[folder_idx].saturating_sub(1);
+            if folder_remaining[folder_idx] == 0 {
+                folder_cache[folder_idx] = None;
+            }
+            slice
         } else {
             Vec::new()
         };

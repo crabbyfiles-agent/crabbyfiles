@@ -56,7 +56,7 @@ pub struct ConversationViewState {
 
 impl ConversationViewState {
     pub fn toggle_thread(&mut self, root: &str) {
-        if !self.collapsed.remove(root) {
+        if !self.collapsed.remove(root) && root.len() <= 1024 && self.collapsed.len() < 4096 {
             self.collapsed.insert(root.to_string());
         }
     }
@@ -72,13 +72,23 @@ impl ConversationViewState {
     }
 
     pub fn deserialize(text: &str) -> ConversationViewState {
+        // Bounded before copying: at most 4096 roots, each
+        // at most 1024 bytes (message ids), and the scan
+        // stops once the cap is full instead of walking a
+        // hostile multi-megabyte preference string whole.
+        // Over-long roots are dropped, never truncated into
+        // a different thread's id.
         let mut parts = text.split('\t');
         let enabled = parts.next() == Some("1");
-        let collapsed = parts
-            .filter(|s| !s.is_empty())
-            .take(4096)
-            .map(str::to_string)
-            .collect();
+        let mut collapsed = BTreeSet::new();
+        for part in parts {
+            if collapsed.len() >= 4096 {
+                break;
+            }
+            if !part.is_empty() && part.len() <= 1024 {
+                collapsed.insert(part.to_string());
+            }
+        }
         ConversationViewState { enabled, collapsed }
     }
 }
@@ -242,5 +252,24 @@ mod tests {
             "rows: {:?}",
             view.rows
         );
+    }
+
+    #[test]
+    fn deserialize_drops_overlong_roots_and_caps_count() {
+        let long = "x".repeat(2_000);
+        let state = ConversationViewState::deserialize(&format!("1\t{long}\tok"));
+        assert_eq!(state.collapsed.len(), 1);
+        assert!(state.collapsed.contains("ok"));
+        let many = format!(
+            "1{}",
+            (0..5_000).map(|i| format!("\tr{i}")).collect::<String>()
+        );
+        assert_eq!(
+            ConversationViewState::deserialize(&many).collapsed.len(),
+            4096
+        );
+        let mut state = ConversationViewState::default();
+        state.toggle_thread(&long);
+        assert!(state.collapsed.is_empty());
     }
 }

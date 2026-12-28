@@ -30,6 +30,14 @@ use crate::model::{CalendarStore, Event, EventStatus};
 
 pub const MAX_ATTENDEES: usize = 5_000;
 pub const MAX_SHARE_GRANTS: usize = 512;
+/// Longest ATTENDEE content line parsed; longer lines are
+/// refused whole rather than split into unbounded params.
+pub const MAX_ATTENDEE_LINE_BYTES: usize = 8 * 1024;
+/// Bounds for the share-list text format: total size, one
+/// line, and the calendar-id / grantee fields.
+pub const MAX_SHARE_TEXT_BYTES: usize = 256 * 1024;
+pub const MAX_SHARE_LINE_BYTES: usize = 2 * 1024;
+pub const MAX_SHARE_FIELD_BYTES: usize = 512;
 const MAX_TEXT: usize = 512;
 
 /// RFC 5545 `PARTSTAT` for a `VEVENT` attendee.
@@ -243,6 +251,9 @@ fn param_value(value: &str) -> String {
 /// the rich model. Unknown parameters are ignored; a line
 /// with neither an address nor a CN is `None`.
 pub fn parse_attendee_line(line: &str) -> Option<Attendee> {
+    if line.len() > MAX_ATTENDEE_LINE_BYTES {
+        return None;
+    }
     let (head, value) = split_unquoted_colon(line)?;
     let mut parts = split_unquoted(head, ';').into_iter();
     let name = parts.next()?;
@@ -275,12 +286,13 @@ pub fn parse_attendee_line(line: &str) -> Option<Attendee> {
             }
             "RSVP" => attendee.rsvp_requested = raw.eq_ignore_ascii_case("TRUE"),
             "DELEGATED-TO" => {
-                attendee.delegated_to = Some(normalize_address(raw));
+                attendee.delegated_to =
+                    Some(normalize_address(raw).chars().take(MAX_TEXT).collect());
             }
             _ => {}
         }
     }
-    let addr = normalize_address(value);
+    let addr: String = normalize_address(value).chars().take(MAX_TEXT).collect();
     if addr.contains('@') {
         attendee.address = addr;
     } else if let Some(cn) = &attendee.display_name {
@@ -337,14 +349,17 @@ pub fn attendees_of(event: &Event) -> Vec<Attendee> {
     // dedupe -- quadratic at the 5,000-attendee cap.
     let mut partstat_by_addr: std::collections::HashMap<String, &str> =
         std::collections::HashMap::new();
-    for (addr, partstat) in &event.attendee_partstats {
+    // Examine at most the attendee cap on each side: a
+    // hand-built event with millions of duplicate entries
+    // must not be scanned (and lowercased) whole.
+    for (addr, partstat) in event.attendee_partstats.iter().take(MAX_ATTENDEES) {
         partstat_by_addr
             .entry(addr.to_ascii_lowercase())
             .or_insert(partstat.as_str());
     }
     let mut out: Vec<Attendee> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for raw in &event.attendees {
+    for raw in event.attendees.iter().take(MAX_ATTENDEES) {
         if out.len() >= MAX_ATTENDEES {
             break;
         }
@@ -373,6 +388,7 @@ pub fn store_attendee_states(event: &mut Event, attendees: &[Attendee]) {
         .collect();
     event.attendee_partstats = attendees
         .iter()
+        .take(MAX_ATTENDEES)
         .filter(|a| a.partstat != PartStat::NeedsAction)
         .map(|a| (a.address.clone(), a.partstat.ics_name().to_string()))
         .collect();
@@ -604,6 +620,9 @@ impl ShareList {
         now_unix: i64,
         expires_at_unix: Option<i64>,
     ) -> bool {
+        if calendar_id.len() > MAX_SHARE_FIELD_BYTES || grantee.len() > MAX_SHARE_FIELD_BYTES {
+            return false;
+        }
         let grantee = normalize_address(grantee);
         // Owner is never a local grant (ownership transfer is
         // a server/account operation); refuse here so every
@@ -731,6 +750,9 @@ impl ShareList {
     }
 
     pub fn from_text(text: &str) -> Result<ShareList, String> {
+        if text.len() > MAX_SHARE_TEXT_BYTES {
+            return Err(format!("shares text exceeds {MAX_SHARE_TEXT_BYTES} bytes"));
+        }
         fn unesc(v: &str) -> Result<String, String> {
             let mut out = String::new();
             let mut chars = v.chars();
@@ -751,14 +773,26 @@ impl ShareList {
         let mut lines = text.lines();
         match lines.next() {
             Some("crabby-shares 1") => {}
-            other => return Err(format!("bad shares header: {other:?}")),
+            // Bounded snippet: never echo a hostile header
+            // whole into an error/log.
+            other => {
+                return Err(format!(
+                    "bad shares header: {:?}",
+                    other.map(|h| h.chars().take(80).collect::<String>())
+                ))
+            }
         }
         let mut list = ShareList::new();
         for line in lines {
             if line.is_empty() {
                 continue;
             }
-            let fields: Vec<&str> = line.split('\t').collect();
+            if line.len() > MAX_SHARE_LINE_BYTES {
+                return Err(format!("shares line exceeds {MAX_SHARE_LINE_BYTES} bytes"));
+            }
+            // splitn caps the field Vec: a line of tabs must
+            // not materialise unbounded fields.
+            let fields: Vec<&str> = line.splitn(7, '\t').collect();
             if fields.len() != 6 || fields[0] != "grant" {
                 return Err(format!(
                     "bad shares line: {}",
@@ -768,8 +802,12 @@ impl ShareList {
             if list.grants.len() >= MAX_SHARE_GRANTS {
                 return Err("too many share grants".into());
             }
-            let permission = SharePermission::parse(fields[3])
-                .ok_or_else(|| format!("bad share permission {:?}", fields[3]))?;
+            let permission = SharePermission::parse(fields[3]).ok_or_else(|| {
+                format!(
+                    "bad share permission {:?}",
+                    fields[3].chars().take(80).collect::<String>()
+                )
+            })?;
             let granted_at_unix: i64 = fields[4]
                 .parse()
                 .map_err(|_| "bad granted time".to_string())?;
@@ -784,6 +822,11 @@ impl ShareList {
             };
             let calendar_id = unesc(fields[1])?;
             let grantee = normalize_address(&unesc(fields[2])?);
+            if calendar_id.len() > MAX_SHARE_FIELD_BYTES || grantee.len() > MAX_SHARE_FIELD_BYTES {
+                return Err(format!(
+                    "share grant field exceeds {MAX_SHARE_FIELD_BYTES} bytes"
+                ));
+            }
             if calendar_id.trim().is_empty() || !grantee.contains('@') {
                 return Err("share grant with empty calendar or bad grantee".into());
             }
@@ -792,7 +835,10 @@ impl ShareList {
                 .iter()
                 .any(|g| g.calendar_id == calendar_id && g.grantee == grantee)
             {
-                return Err(format!("duplicate share grant for {grantee}"));
+                return Err(format!(
+                    "duplicate share grant for {}",
+                    grantee.chars().take(80).collect::<String>()
+                ));
             }
             list.grants.push(ShareGrant {
                 calendar_id,
@@ -1181,5 +1227,41 @@ mod tests {
             SharePermission::Editor.next_grantable(),
             SharePermission::FreeBusyOnly
         );
+    }
+
+    #[test]
+    fn hostile_share_text_and_attendee_lines_bounded() {
+        // Over-long ATTENDEE line refused whole.
+        let long = format!("ATTENDEE;CN={}:mailto:a@example.com", "x".repeat(9_000));
+        assert!(parse_attendee_line(&long).is_none());
+        // Address storage is capped like CN already was.
+        let line = format!("ATTENDEE:mailto:{}@example.com", "a".repeat(2_000));
+        let attendee = parse_attendee_line(&line).unwrap();
+        assert!(attendee.address.chars().count() <= MAX_TEXT);
+        // Share text: total/line/field caps, bounded errors.
+        assert!(ShareList::from_text(&"x".repeat(MAX_SHARE_TEXT_BYTES + 1)).is_err());
+        let bad_header = "x".repeat(5_000);
+        let err = ShareList::from_text(&bad_header).unwrap_err();
+        assert!(err.len() < 200, "{err}");
+        let long_line = format!(
+            "crabby-shares 1\ngrant\t{}\ta@example.com\tviewer\t1\t-\n",
+            "c".repeat(3_000)
+        );
+        assert!(ShareList::from_text(&long_line).is_err());
+        let long_field = format!(
+            "crabby-shares 1\ngrant\t{}\ta@example.com\tviewer\t1\t-\n",
+            "c".repeat(MAX_SHARE_FIELD_BYTES + 1)
+        );
+        assert!(ShareList::from_text(&long_field).is_err());
+        // Grant refuses over-long fields before copying.
+        let mut list = ShareList::new();
+        assert!(!list.grant(
+            &"c".repeat(MAX_SHARE_FIELD_BYTES + 1),
+            "a@example.com",
+            SharePermission::Viewer,
+            0,
+            None
+        ));
+        assert!(list.grants().is_empty());
     }
 }

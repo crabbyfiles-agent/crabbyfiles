@@ -1260,28 +1260,43 @@ impl CannedTemplate {
         if self.id.trim().is_empty() || self.id.len() > 128 {
             problems.push("template id is empty or too long".into());
         }
-        if self.name.trim().is_empty() || self.name.chars().count() > 120 {
+        // Bounded counts: chars().count() scanned a hostile
+        // field whole just to learn it exceeds the cap.
+        if self.name.trim().is_empty() || self.name.chars().take(121).count() > 120 {
             problems.push("template name is empty or too long".into());
         }
-        if self.category.chars().count() > 64 {
+        if self.category.chars().take(65).count() > 64 {
             problems.push("template category is too long".into());
         }
-        if self.subject.chars().count() > 300 {
+        if self.subject.chars().take(301).count() > 300 {
             problems.push("template subject is too long".into());
         }
         if self.body.len() > MAX_TEMPLATE_BYTES {
             problems.push("template body exceeds the size cap".into());
         }
-        for unknown in unknown_placeholders(&format!("{} {}", self.subject, self.body)) {
-            problems.push(format!("unknown placeholder {{{unknown}}}"));
+        // Subject and body scanned separately: joining them
+        // cloned the whole body, and a placeholder cannot
+        // span the joining space (space is not a token char).
+        let mut reported: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for unknown in unknown_placeholders(&self.subject)
+            .into_iter()
+            .chain(unknown_placeholders(&self.body))
+        {
+            if reported.insert(unknown.clone()) {
+                problems.push(format!("unknown placeholder {{{unknown}}}"));
+            }
         }
         problems
     }
 
     pub fn placeholders(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for token in placeholder_tokens(&format!("{} {}", self.subject, self.body)) {
-            if !out.contains(&token) {
+        let mut out: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for token in placeholder_tokens(&self.subject)
+            .into_iter()
+            .chain(placeholder_tokens(&self.body))
+        {
+            if seen.insert(token.clone()) {
                 out.push(token);
             }
         }
@@ -1311,6 +1326,13 @@ impl CannedTemplate {
     }
 }
 
+/// Longest placeholder token considered; known placeholders
+/// are far shorter, and an unbounded token cloned/scanned
+/// whole per brace pair.
+const MAX_PLACEHOLDER_TOKEN_BYTES: usize = 64;
+/// Most distinct unknown placeholders reported.
+const MAX_UNKNOWN_PLACEHOLDERS: usize = 128;
+
 fn placeholder_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = text;
@@ -1319,7 +1341,10 @@ fn placeholder_tokens(text: &str) -> Vec<String> {
             break;
         };
         let token = &rest[open + 1..open + close_rel];
-        if !token.is_empty() && token.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+        if !token.is_empty()
+            && token.len() <= MAX_PLACEHOLDER_TOKEN_BYTES
+            && token.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        {
             out.push(token.to_string());
         }
         rest = &rest[open + close_rel + 1..];
@@ -1328,9 +1353,13 @@ fn placeholder_tokens(text: &str) -> Vec<String> {
 }
 
 pub fn unknown_placeholders(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for token in placeholder_tokens(text) {
-        if !TEMPLATE_PLACEHOLDERS.contains(&token.as_str()) && !out.contains(&token) {
+        if out.len() >= MAX_UNKNOWN_PLACEHOLDERS {
+            break;
+        }
+        if !TEMPLATE_PLACEHOLDERS.contains(&token.as_str()) && seen.insert(token.clone()) {
             out.push(token);
         }
     }
@@ -1749,10 +1778,8 @@ pub fn assess_reminders(
     // candidates kept in original message order.
     let mut root_by_id: std::collections::HashMap<&str, (&str, usize)> =
         std::collections::HashMap::new();
-    let mut roots_by_id: std::collections::HashMap<
-        &str,
-        std::collections::HashSet<&str>,
-    > = std::collections::HashMap::new();
+    let mut roots_by_id: std::collections::HashMap<&str, std::collections::HashSet<&str>> =
+        std::collections::HashMap::new();
     for thread in &plan.threads {
         let size = thread.nodes.iter().filter(|n| !n.placeholder).count();
         for node in &thread.nodes {
@@ -1796,7 +1823,7 @@ pub fn assess_reminders(
             ReminderState::Upcoming
         } else if resurfaced {
             ReminderState::Resurfaced
-        } else if now_unix - due <= DUE_WINDOW_SECS {
+        } else if now_unix.saturating_sub(due) <= DUE_WINDOW_SECS {
             ReminderState::Due
         } else {
             ReminderState::Overdue
@@ -2378,5 +2405,41 @@ mod tests {
             assert_eq!(b64_decode(&b64_encode(data)).unwrap(), data);
         }
         assert!(b64_decode("!!!").is_err());
+    }
+
+    #[test]
+    fn placeholder_tokens_bounded_and_deduped() {
+        // Over-long tokens are ignored, not cloned whole.
+        let long = format!("{{{}}}", "a".repeat(500));
+        assert!(unknown_placeholders(&long).is_empty());
+        assert_eq!(
+            unknown_placeholders("{bogus} {bogus} {name}"),
+            vec!["bogus".to_string()]
+        );
+        // Distinct unknowns are capped.
+        let many: String = (0..500)
+            .map(|i| {
+                let token: String = (0..3)
+                    .map(|k| char::from(b'a' + ((i / 26usize.pow(k)) % 26) as u8))
+                    .collect();
+                format!("{{u{token}}} ")
+            })
+            .collect();
+        assert_eq!(unknown_placeholders(&many).len(), MAX_UNKNOWN_PLACEHOLDERS);
+        // Same unknown in subject and body is reported once.
+        let template = CannedTemplate {
+            id: "t".into(),
+            name: "T".into(),
+            category: String::new(),
+            subject: "Hi {bogus}".into(),
+            body: "Again {bogus} and {name}".into(),
+        };
+        let problems = template.validate();
+        assert_eq!(
+            problems.iter().filter(|p| p.contains("bogus")).count(),
+            1,
+            "{problems:?}"
+        );
+        assert_eq!(template.placeholders(), vec!["bogus", "name"]);
     }
 }

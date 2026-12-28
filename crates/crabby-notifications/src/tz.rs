@@ -231,7 +231,7 @@ fn rule_instant(year: i64, rule: &DstRule, std_off: i32, dst_off: i32, is_start:
 }
 
 pub fn is_leap_year(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    foundation::time::is_leap_year(year)
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date
@@ -1770,5 +1770,22 @@ mod resume_extreme_tests {
             LocalClock::FixedOffsetMin(-840)
         );
         assert_eq!(format_utc_offset(i32::MIN), "UTC-596523:14:08");
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5b_tests {
+    use super::*;
+
+    #[test]
+    fn chief1541_is_leap_year_delegates_to_foundation() {
+        for year in [-400i64, -100, -4, 0, 1900, 2000, 2023, 2024, 2100, 2400] {
+            assert_eq!(
+                is_leap_year(year),
+                foundation::time::is_leap_year(year),
+                "{year}"
+            );
+        }
+        assert!(is_leap_year(2000) && !is_leap_year(1900) && is_leap_year(2024));
     }
 }

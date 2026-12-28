@@ -45,6 +45,111 @@ truncated/refused as noted.
   compaction examine bounded widgets on forged over-cap
   boards; env offset parsing refuses over-long values
   before scanning.
+### Fix-forward on #2412 review: folder-gap, RAR, quadratic, trash, PNG caps
+
+AI-assisted. CAB/7z extraction charges the unreferenced
+solid-folder gap against the extraction budget (and 7z
+evicts folders after last use); RAR unknown-size decoding
+caps output by the remaining extraction budget during
+decode; `RootSet` depth filtering counts only `.` segments
+and tracks depth incrementally, and collection root dedupe
+sorts instead of comparing all pairs; trash emptying gates
+deletion on its snapshot and rechecks pairing before orphan
+sweeps; PNG text reads run under a cumulative decoded-text
+budget with failed fields marked attempted, post-inflate
+Latin-1/lossy expansion counted against the cap, and empty
+values not suppressing a later non-empty value.
+
+### Chief 1541 lane 5: Shell/Settings/Search/notifications/quicksettings
+
+AI-assisted. No new dependencies; CI off.
+Hostile-input bounds and foundation dedup, avoiding
+concurrently edited host_next*/host_exec files entirely.
+Semantics preserved except where a hostile input is now
+refused or truncated by an explicit bound, noted below.
+
+- Dedup to shared foundation helpers where body-identical:
+  family-gate `now_epoch_secs`, Settings `json_str`,
+  settings-env `utf8_len`, search `now_unix` and
+  `canonical_i64`/`canonical_u64`, notifications
+  `is_leap_year` now delegate to `foundation::time` /
+  `foundation::text`.
+- Toast XML escaping (Settings notifications and the
+  notifications platform bridge) is single-pass instead
+  of a five-replace chain, and XML-1.0-invalid control
+  characters become U+FFFD instead of reaching LoadXml
+  raw and rejecting the whole toast; tab/LF/CR stay.
+- Accounts: `parse_passwd` bounds lines scanned (65,536)
+  and row length, pulling fields from the iterator
+  instead of collecting per row (colon-flood rows no
+  longer allocate); `parse_admin_members` likewise, with
+  a 10-digit gid bound and 4,096 members kept per group;
+  `parse_effective_uid` bounds lines/fields/id length.
+  `AccountsSettings::parse` only tracks known keys in
+  its seen-set (unknown/credential-shaped keys are never
+  ingested, and a unique-unknown-key flood no longer
+  grows memory), bounds lines scanned and key length,
+  and caps items scanned in family/email/agent-allowed
+  list values before filtering.
+- Search installed-apps: `parse_desktop_entry` and
+  `parse_info_plist` enforce the 256 KiB entry cap in
+  the parser itself (over-cap text refused whole, not
+  parsed truncated), show-in environment matching
+  streams the caller-supplied env list instead of
+  collecting it into an unbounded set (a match at the
+  end of either list still applies),
+  and `xdg_data_app_dirs` keeps at most 64 roots with
+  bounded segment length.
+- Quicksettings probe: `parse_loadavg` refuses over-long
+  lines before collecting fields, and `canon_u64`
+  refuses digit runs past 20 without scanning them.
+- Regression tests for every fix above
+  (`chief1541_lane5b_tests` in each touched file).
+
+### Chief 1541 lane 3: Mail/Calendar/Notes -- hostile-input bounds and quadratic fixes
+
+AI-assisted. No new dependencies; CI off.
+
+- Mail: extreme-instant arithmetic saturates instead of
+  overflowing (mute/scheduled-send/follow-up deadlines,
+  send-later presets, retention/leap33/leap34 ages,
+  Autocrypt freshness, OAuth token expiry, outbox retry
+  labels, IDLE tick, undo-send, template reminders);
+  conversation-mute and thread-view preference
+  deserializers bound line/root sizes before copying and
+  stop scanning at their caps; duplicate scan no longer
+  reports truncation at exactly the scan cap; focus queue
+  indexes known correspondents once and waiting-on uses a
+  borrowed reply set instead of cloning/scanning all
+  references per sent message; template placeholder tokens
+  are length/count capped, deduped via hash set, and
+  subject/body are scanned without joining clones;
+  template validation counts chars boundedly; OAuth
+  `expires_in` digit runs are bounded; TNEF rejects
+  impossible dates (Feb 31), RTF group nesting is
+  depth-capped with correct skip semantics and the final
+  blank-line collapse streams instead of allocating per
+  line; IMAP THREAD `node_count` is iterative.
+- Calendar: month/week/agenda views bucket occurrences
+  by day in one pass (year view counts in one pass
+  without cloning per cell) instead of rescanning per
+  grid cell; agenda horizon caps at `MAX_AGENDA_DAYS`
+  (366); drag snapping/planning saturates at i64
+  extremes; ATTENDEE lines cap at
+  `MAX_ATTENDEE_LINE_BYTES` with capped address storage,
+  attendee/partstat examination caps at `MAX_ATTENDEES`;
+  share-list text caps total/line/field bytes
+  (`MAX_SHARE_TEXT_BYTES`/`MAX_SHARE_LINE_BYTES`/
+  `MAX_SHARE_FIELD_BYTES`) with bounded error snippets,
+  and grants refuse over-long fields; PARTICIPANT parse
+  caps whole lines and write mirrors the parse field/
+  extra caps; import apply enforces
+  `MAX_IMPORT_PREVIEW_ITEMS` like classify does.
+- Notes: editor undo/redo cursor restore clamps to a
+  char boundary through the shared helper, history byte
+  accounting saturates, and prefs selection/scroll
+  resolution scans the sorted list without collecting a
+  second id vector.
 
 ### Chief 1011/1111 cycles 2026-12-28 lane 2: Explorer/catalog -- hostile-input residuals
 
@@ -424,6 +529,21 @@ Semantics preserved except the hostile-input refusals noted.
   API. Autofill profile deserialize bounds scan and value
   length; IPv6 loopback origins allow autofill again and
   userinfo cannot spoof localhost. DOM arena shadow/template
+  allocation respects the node cap; picker directory listing
+  caps at 10,000 entries. Follow-up from the same audit:
+  autofill loopback judged on the parsed host (userinfo/
+  backslash spellings cannot spoof it), snapshot form-secret
+  filter judges the cleaned name/label it stores, local-search
+  host rules see through userinfo/port, HTML entity decoding
+  searches only the entity window (was quadratic), empty
+  Service-Worker-Allowed no longer widens scope to root, and
+  service-worker hex decode is byte-wise (non-ASCII crafted
+  state panicked on a UTF-8 boundary).
+  Editor focus cycling saturates on crafted extremes. JS
+  lexer line continuations accept every LineTerminator
+  (CR/CRLF/U+2028/U+2029, not just LF), and header entry
+  lists built from the network/construction cap entry
+  count at `MAX_ARRAY` like the `append()` method.
 
 ### Chief 1011 cycle 2026-12-28 lane 4: Backup/Office/Store -- #2340 fix-forward
 
