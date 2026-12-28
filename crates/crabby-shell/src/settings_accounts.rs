@@ -326,12 +326,10 @@ pub fn parse_admin_members(group_text: &str) -> BTreeSet<String> {
     let mut poisoned: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for line in group_text.lines().take(65_536) {
         // Iterator fields, not a collect (chief1541): a
-        // colon-flood line must not allocate per row, and an
-        // over-long line can only be a member flood (kept
-        // members are capped below), never a real group row.
-        if line.len() > 65_536 {
-            continue;
-        }
+        // colon-flood line must not allocate per row. No line
+        // length skip here: a member flood is capped below
+        // (4,096 kept), and skipping the whole row would
+        // also drop the legitimate members at its head.
         let mut fields = line.split(':');
         let f: [&str; 4] = match (
             fields.next(),
