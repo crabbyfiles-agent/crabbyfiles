@@ -17,7 +17,9 @@ and tracks depth incrementally, and collection root dedupe
 sorts instead of comparing all pairs; trash emptying gates
 deletion on its snapshot and rechecks pairing before orphan
 sweeps; PNG text reads run under a cumulative decoded-text
-budget with failed fields marked attempted.
+budget with failed fields marked attempted, post-inflate
+Latin-1/lossy expansion counted against the cap, and empty
+values not suppressing a later non-empty value.
 
 ### Chief 1011/1111 cycles 2026-12-28 lane 2: Explorer/catalog -- hostile-input residuals
 

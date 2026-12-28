@@ -2618,10 +2618,30 @@ const PNG_TEXT_MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// chunks each inflate to the cap sequentially.
 const PNG_TEXT_TOTAL_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Byte length `String::from_utf8_lossy` would produce,
+/// counted without materializing it (each invalid sequence
+/// becomes one 3-byte U+FFFD).
+fn lossy_utf8_len(raw: &[u8]) -> u64 {
+    let mut total: u64 = 0;
+    let mut rest = raw;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(s) => return total + s.len() as u64,
+            Err(e) => {
+                total += e.valid_up_to() as u64 + 3;
+                match e.error_len() {
+                    Some(n) => rest = &rest[e.valid_up_to() + n..],
+                    None => return total,
+                }
+            }
+        }
+    }
+}
+
 /// (keyword, value) of a text chunk, if it is one and decodes.
 /// `cap` bounds this value's decoded size (the caller's
 /// remaining cumulative budget, at most the per-value cap).
-fn png_text_entry_capped(chunk: &PngChunk, cap: u64) -> Option<(String, String)> {
+fn png_text_entry_capped(chunk: &PngChunk, cap: u64) -> Option<(String, String, u64)> {
     if !matches!(&chunk.chunk_type, b"tEXt" | b"iTXt" | b"zTXt") {
         return None;
     }
@@ -2644,6 +2664,12 @@ fn png_text_entry_capped(chunk: &PngChunk, cap: u64) -> Option<(String, String)>
             // keyword\0 compression-method(0=deflate) compressed text
             let compressed = body.get(nul + 2..)?;
             let raw = crate::archive::inflate_capped(compressed, cap).ok()?;
+            // Latin-1 collection doubles high bytes: the cap
+            // bounds the retained value, not just the inflate.
+            let expanded: u64 = raw.iter().map(|&b| if b < 0x80 { 1 } else { 2 }).sum();
+            if expanded > cap {
+                return None;
+            }
             raw.iter().map(|&b| b as char).collect()
         }
         b"iTXt" => {
@@ -2657,6 +2683,12 @@ fn png_text_entry_capped(chunk: &PngChunk, cap: u64) -> Option<(String, String)>
             let text = rest.get(trans_end + 1..)?;
             if comp_flag == 1 {
                 let raw = crate::archive::inflate_capped(text, cap).ok()?;
+                // Lossy conversion triples invalid bytes to
+                // U+FFFD: bound the retained value, counted
+                // without materializing the expansion.
+                if lossy_utf8_len(&raw) > cap {
+                    return None;
+                }
                 String::from_utf8_lossy(&raw).into_owned()
             } else {
                 // Uncompressed iTXt: lossy conversion can expand
@@ -2673,12 +2705,13 @@ fn png_text_entry_capped(chunk: &PngChunk, cap: u64) -> Option<(String, String)>
         }
         _ => return None,
     };
-    Some((keyword, value.trim().to_string()))
+    let decoded_len = value.len() as u64;
+    Some((keyword, value.trim().to_string(), decoded_len))
 }
 
 #[cfg(test)]
 fn png_text_entry(chunk: &PngChunk) -> Option<(String, String)> {
-    png_text_entry_capped(chunk, PNG_TEXT_MAX_BYTES)
+    png_text_entry_capped(chunk, PNG_TEXT_MAX_BYTES).map(|(k, v, _)| (k, v))
 }
 
 fn build_itxt(keyword: &str, value: &str) -> PngChunk {
@@ -2742,12 +2775,17 @@ fn read_png_tags(data: &[u8]) -> PropertiesResult<TagSet> {
         }
         let cap = PNG_TEXT_MAX_BYTES.min(remaining);
         match png_text_entry_capped(chunk, cap) {
-            Some((_, value)) => {
-                decoded_total = decoded_total.saturating_add(value.len() as u64);
+            Some((_, value, decoded_len)) => {
+                // Charge pre-trim decoded length: a
+                // whitespace-only value trims to empty but
+                // still burned its inflate.
+                decoded_total = decoded_total.saturating_add(decoded_len);
+                // Empty burns no budget and does not mark
+                // attempted: first-non-empty wins, so a
+                // leading empty chunk must not suppress a
+                // later keeper for the same field.
                 if !value.is_empty() {
                     fields.push((field, value));
-                } else {
-                    attempted.push(field);
                 }
             }
             None => {
@@ -10052,6 +10090,64 @@ mod tests {
         .is_none());
         let big_itxt = build_itxt("Author", &"B".repeat((PNG_TEXT_MAX_BYTES as usize) + 1));
         assert!(png_text_entry(&big_itxt).is_none());
+        // Compressed branches: expansion after inflate
+        // counts against the cap. zTXt inflating to exactly
+        // cap of 0xE9 would retain 2x cap Latin-1; refused.
+        let mut body = b"Title\0\0".to_vec();
+        body.extend_from_slice(&crate::archive::deflate(&vec![
+            0xE9u8;
+            PNG_TEXT_MAX_BYTES as usize
+        ]));
+        assert!(png_text_entry(&PngChunk {
+            chunk_type: *b"zTXt",
+            body
+        })
+        .is_none());
+        // Compressed iTXt inflating to cap of 0xFF would
+        // retain 3x cap lossy; refused, per field and
+        // cumulatively across Title+Author.
+        let comp_itxt = |keyword: &str| {
+            let mut body = keyword.as_bytes().to_vec();
+            body.extend_from_slice(&[0, 1, 0, 0, 0]);
+            body.extend_from_slice(&crate::archive::deflate(&vec![
+                0xFFu8;
+                PNG_TEXT_MAX_BYTES as usize
+            ]));
+            PngChunk {
+                chunk_type: *b"iTXt",
+                body,
+            }
+        };
+        assert!(png_text_entry(&comp_itxt("Title")).is_none());
+        let chunks = vec![
+            PngChunk {
+                chunk_type: *b"IHDR",
+                body: vec![0; 13],
+            },
+            comp_itxt("Title"),
+            comp_itxt("Author"),
+            PngChunk {
+                chunk_type: *b"IEND",
+                body: Vec::new(),
+            },
+        ];
+        let tags = read_png_tags(&write_png(&chunks)).unwrap();
+        assert!(tags.fields.is_empty());
+        // Empty first Title does not block the keeper.
+        let chunks = vec![
+            PngChunk {
+                chunk_type: *b"IHDR",
+                body: vec![0; 13],
+            },
+            build_itxt("Title", ""),
+            build_itxt("Title", "PNG Keeper"),
+            PngChunk {
+                chunk_type: *b"IEND",
+                body: Vec::new(),
+            },
+        ];
+        let tags = read_png_tags(&write_png(&chunks)).unwrap();
+        assert!(tags.fields.iter().any(|(_, v)| v == "PNG Keeper"));
         // PDF object-number saturation.
         assert_eq!(u32::MAX.saturating_add(1), u32::MAX);
     }
