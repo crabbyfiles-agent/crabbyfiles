@@ -961,7 +961,8 @@ impl Store {
             .collect();
         if mine.len() > MAX_REVISIONS_PER_NOTE {
             mine.sort_unstable();
-            let drop: Vec<Id> = mine[..mine.len() - MAX_REVISIONS_PER_NOTE].to_vec();
+            let drop: std::collections::HashSet<Id> =
+                mine[..mine.len() - MAX_REVISIONS_PER_NOTE].iter().copied().collect();
             self.revisions.retain(|r| !drop.contains(&r.id));
         }
         Some(id)
@@ -1376,15 +1377,18 @@ impl Store {
     }
 
     pub fn empty_trash(&mut self) -> usize {
-        let purged: Vec<Id> = self
-            .notes
-            .iter()
-            .filter(|n| n.trashed)
-            .map(|n| n.id)
-            .collect();
+        // Set for the revision retain (duplicate trashed ids
+        // collapse for membership; count is of trashed
+        // notes, as before).
+        let mut purged: std::collections::HashSet<Id> = std::collections::HashSet::new();
+        let mut purged_count = 0usize;
+        for note in self.notes.iter().filter(|n| n.trashed) {
+            purged.insert(note.id);
+            purged_count += 1;
+        }
         self.notes.retain(|n| !n.trashed);
         self.revisions.retain(|r| !purged.contains(&r.note_id));
-        purged.len()
+        purged_count
     }
 
     /// Duplicate a note's current content. Revision history is not
@@ -2293,6 +2297,29 @@ mod tests {
         assert_eq!(s.delete_tag("done", 400).notes_changed, 3);
         assert!(s.tag_counts().is_empty());
         assert_eq!(s.delete_tag("done", 500).notes_changed, 0);
+    }
+
+    #[test]
+    fn empty_trash_removes_only_trashed_revisions_and_counts_notes() {
+        let mut s = Store::new();
+        let live = s.create_note("Live", "keep", None, 100);
+        let gone1 = s.create_note("Gone1", "drop", None, 100);
+        let gone2 = s.create_note("Gone2", "drop", None, 100);
+        for id in [live, gone1, gone2] {
+            s.snapshot_revision(id, 110);
+            s.set_body(id, "edited", 120);
+            s.snapshot_revision(id, 130);
+        }
+        s.trash(gone1, 140);
+        s.trash(gone2, 140);
+        assert_eq!(s.empty_trash(), 2);
+        assert!(s.note(live).is_some());
+        assert!(s.note(gone1).is_none() && s.note(gone2).is_none());
+        assert!(
+            s.revisions.iter().all(|r| r.note_id == live),
+            "live revisions kept, trashed revisions gone"
+        );
+        assert_eq!(s.empty_trash(), 0, "second empty is a no-op");
     }
 
     #[test]

@@ -404,7 +404,9 @@ pub fn apply_itip(
     dtstamp_utc: DateTime,
 ) -> Result<Vec<ItipOutcome>, String> {
     let message = parse_itip(text, calendar_id)?;
-    let sibling_rids: Vec<(String, DateTime)> = message
+    // Membership only (duplicate sibling components
+    // collapse, as the old linear `any` scan meant).
+    let sibling_rids: std::collections::HashSet<(String, DateTime)> = message
         .events
         .iter()
         .filter_map(|e| e.recurrence_id.map(|rid| (e.uid().to_string(), rid)))
@@ -545,7 +547,7 @@ fn upsert_component(
     incoming: &Event,
     existing: Option<&Event>,
     calendar_id: &str,
-    sibling_rids: &[(String, DateTime)],
+    sibling_rids: &std::collections::HashSet<(String, DateTime)>,
 ) -> Event {
     let uid = incoming.uid().to_string();
     let mut event = incoming.clone();
@@ -573,7 +575,11 @@ fn upsert_component(
         // Master landed: drop overrides the new master
         // EXDATEs (unless the same message re-supplies them),
         // and EXDATE-link the overrides that remain.
-        let exdates = stored.exdates.clone();
+        // Membership sets: a hostile master can carry
+        // thousands of EXDATEs and sibling overrides;
+        // per-event linear scans were quadratic in both.
+        let exdates: std::collections::HashSet<DateTime> =
+            stored.exdates.iter().copied().collect();
         let doomed: Vec<String> = store
             .events
             .iter()
@@ -587,7 +593,7 @@ fn upsert_component(
                         )
                         .unwrap_or(rid);
                         exdates.contains(&wall)
-                            && !sibling_rids.iter().any(|(u, r)| u == &uid && *r == rid)
+                            && !sibling_rids.contains(&(uid.clone(), rid))
                     })
             })
             .map(|e| e.id.clone())
@@ -645,7 +651,7 @@ fn apply_one(
     my_address: &str,
     dtstamp_utc: DateTime,
     warnings: &[String],
-    sibling_rids: &[(String, DateTime)],
+    sibling_rids: &std::collections::HashSet<(String, DateTime)>,
 ) -> ItipOutcome {
     let uid = incoming.uid().to_string();
     let exact = stored_component(store, &uid, incoming.recurrence_id).cloned();

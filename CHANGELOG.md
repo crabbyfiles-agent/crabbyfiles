@@ -6,6 +6,56 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0141 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- index/bound quadratic scans
+
+AI-assisted, Roshan-directed. Semantics-preserving
+(output order, first-match, and duplicate handling
+unchanged); no new dependencies.
+
+- `crabby-mail` protocol: mailbox-event flag/vanished
+  handling and pending-flag cleanup use membership sets
+  instead of rescanning id/UID Vecs per message (the
+  VANISHED set alone can hold 100k UIDs). Conditional
+  flag push bounds its MODIFIED/record tracking to the
+  200-UID chunk, so a hostile server returning records
+  for other UIDs cannot grow it without bound (non-chunk
+  records were no-ops).
+- `crabby-mail` JMAP sync: server-mailbox, pruned-folder,
+  protected-edit, settled/conflicted, and remaining-edit
+  membership are sets; initial-sync id dedup keeps
+  first-seen fetch order with a mirror set instead of
+  rescanning every fetched id per page.
+- `crabby-mail`: mbox import dedupes against a
+  Message-ID index built once (per account, imported
+  messages inserted as they land) instead of rescanning
+  the store per message; Sent-recipient and
+  thread-participant dedup keep first-appearance order
+  with mirror sets; vacation-trigger Inbox/existing-id
+  membership are sets (host and agent paths).
+- `crabby-calendar`: CalDAV planner seen-href and
+  component-sync local-key membership are sets; iTIP
+  sibling-override and EXDATE membership are sets;
+  task dependency checks share one first-task-per-uid
+  index across `ready_tasks`; VTIMEZONE definition
+  check/serialization index by TZID (first definition
+  wins, one record per TZID, conflicts still refused).
+- `crabby-notes`: revision-prune and empty-trash
+  revision cleanup use id sets; ENEX media embeds
+  resolve through a first-resource-per-hash index built
+  once per note instead of rescanning resources per
+  embed.
+- New duplicate/edge pinning tests: duplicate message
+  ids/UIDs in mailbox events, duplicate server mailbox
+  id in JMAP pruning, case-variant Sent recipients,
+  within-batch and per-account mbox dedup, thread
+  participant order, duplicate CalDAV hrefs, duplicate
+  task uids (first wins, both orders), duplicate ENEX
+  resource hash (first wins), empty-trash revision
+  cleanup, and exactly one VTIMEZONE record per shared
+  TZID. Remaining sites are covered by the existing
+  conditional-flag-push, JMAP paging/edit-push,
+  vacation-trigger, iTIP, and CalDAV sync tests.
+
 ### Chief 0041 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- #2217 cross-review fix-forward
 
 Fix-forward for the post-merge cross-review of #2217

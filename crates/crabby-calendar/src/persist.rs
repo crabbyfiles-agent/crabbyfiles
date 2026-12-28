@@ -325,7 +325,10 @@ fn event_zones(event: &Event) -> Vec<&TimeZone> {
 /// would likewise save a store the loader refuses. Erroring
 /// before anything is written keeps the previous store intact.
 fn check_vtimezone_definitions(store: &CalendarStore) -> Result<()> {
-    let mut seen: Vec<&VTimeZone> = Vec::new();
+    // First definition per TZID (the one later definitions
+    // are compared against, as the old linear find did);
+    // rescanning per event/zone was quadratic in events.
+    let mut seen: HashMap<&str, &VTimeZone> = HashMap::new();
     for event in &store.events {
         for zone in event_zones(event) {
             if zone.kind != TzKind::VTimeZoneDefined {
@@ -343,7 +346,7 @@ fn check_vtimezone_definitions(store: &CalendarStore) -> Result<()> {
                     zone.id, definition.tzid
                 )));
             }
-            match seen.iter().find(|d| d.tzid == definition.tzid) {
+            match seen.get(definition.tzid.as_str()) {
                 Some(previous) if *previous != definition => {
                     return Err(fmt_err(format!(
                         "conflicting VTIMEZONE definitions for {:?}: the store format holds one definition per TZID; refusing to save and drop one",
@@ -351,7 +354,9 @@ fn check_vtimezone_definitions(store: &CalendarStore) -> Result<()> {
                     )));
                 }
                 Some(_) => {}
-                None => seen.push(definition),
+                None => {
+                    seen.insert(definition.tzid.as_str(), definition);
+                }
             }
         }
     }
@@ -497,11 +502,16 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
     // sharing a TZID cannot both be held — `save_store*` refuses
     // such a store up front (`check_vtimezone_definitions`)
     // rather than letting this first-wins dedup drop one.
+    // First-appearance order in the Vec (output order);
+    // mirror set so serialization is not quadratic in
+    // events x distinct zones. First definition per TZID
+    // wins, as before.
     let mut definitions: Vec<&VTimeZone> = Vec::new();
+    let mut seen_tzids: HashSet<&str> = HashSet::new();
     for event in &store.events {
         for zone in event_zones(event) {
             if let Some(definition) = zone.vtimezone.as_deref() {
-                if !definitions.iter().any(|d| d.tzid == definition.tzid) {
+                if seen_tzids.insert(definition.tzid.as_str()) {
                     definitions.push(definition);
                 }
             }
@@ -2259,6 +2269,13 @@ mod tests {
         // one record serves both zones.
         store.events[1].recurrence_id_timezone = TimeZone::vtimezone_defined(definition(-5));
         save_store(&store, &path).unwrap();
+        // Exactly one definition record for the shared TZID.
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            saved.lines().filter(|l| l.starts_with("vtimezone\t")).count(),
+            1,
+            "{saved}"
+        );
         assert_eq!(load_store(&path).unwrap(), store);
 
         // A vtimezone-kind zone carrying no definition would

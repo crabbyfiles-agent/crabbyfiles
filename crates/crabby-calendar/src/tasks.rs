@@ -1038,10 +1038,28 @@ pub fn busy_minutes_in_working_hours(
 /// whose target is missing or still open. A completed or
 /// cancelled dependency no longer blocks.
 pub fn task_blocked_by(tasks: &[Task], task: &Task) -> Vec<String> {
+    blocked_by_indexed(&first_task_by_uid(tasks), task)
+}
+
+/// First task per uid wins, exactly as the old
+/// `tasks.iter().find(...)` per relation resolved
+/// duplicate uids.
+fn first_task_by_uid(tasks: &[Task]) -> std::collections::HashMap<&str, &Task> {
+    let mut by_uid: std::collections::HashMap<&str, &Task> = std::collections::HashMap::new();
+    for task in tasks {
+        by_uid.entry(task.uid.as_str()).or_insert(task);
+    }
+    by_uid
+}
+
+fn blocked_by_indexed(
+    by_uid: &std::collections::HashMap<&str, &Task>,
+    task: &Task,
+) -> Vec<String> {
     task.relations
         .iter()
         .filter(|r| r.reltype == TaskRelType::DependsOn)
-        .filter(|r| match tasks.iter().find(|t| t.uid == r.uid) {
+        .filter(|r| match by_uid.get(r.uid.as_str()) {
             Some(dep) => dep.status.is_open(),
             None => true, // missing dependency blocks, named
         })
@@ -1052,9 +1070,13 @@ pub fn task_blocked_by(tasks: &[Task], task: &Task) -> Vec<String> {
 /// Open tasks with no unmet dependency, in due order
 /// ([`sorted_tasks`] order) — the "what can I start now" list.
 pub fn ready_tasks<'a>(tasks: &'a [Task], now: DateTime) -> Vec<&'a Task> {
+    // One uid index for the whole list: calling
+    // task_blocked_by per task rescanned all tasks per
+    // relation (quadratic in task count).
+    let by_uid = first_task_by_uid(tasks);
     sorted_tasks(tasks, now)
         .into_iter()
-        .filter(|t| t.status.is_open() && task_blocked_by(tasks, t).is_empty())
+        .filter(|t| t.status.is_open() && blocked_by_indexed(&by_uid, t).is_empty())
         .collect()
 }
 
@@ -1408,6 +1430,39 @@ mod tests {
         assert!(written.contains("X-CUSTOM-THING:keep-me"));
         // No UID/summary: skipped, not half-imported.
         assert!(parse_tasks("BEGIN:VTODO\r\nSUMMARY:No uid\r\nEND:VTODO\r\n", "c").is_empty());
+    }
+
+    #[test]
+    fn blocked_by_duplicate_uid_first_task_wins() {
+        let now = dt(2026, 12, 18, 12, 0);
+        let mut dependent = Task::new("main", "c", "Main");
+        dependent.relations = vec![
+            TaskRelation {
+                reltype: TaskRelType::DependsOn,
+                uid: "dep".into(),
+            },
+            TaskRelation {
+                reltype: TaskRelType::DependsOn,
+                uid: "missing".into(),
+            },
+        ];
+        // First "dep" is completed, duplicate is open: the
+        // first match wins, so only the missing dep blocks.
+        let mut done_first = Task::new("dep", "c", "Done copy");
+        done_first.complete(now);
+        let open_copy = Task::new("dep", "c", "Open copy");
+        let tasks = vec![done_first, open_copy, dependent.clone()];
+        assert_eq!(task_blocked_by(&tasks, &dependent), vec!["missing".to_string()]);
+        // Reversed: first "dep" open blocks even though a
+        // later duplicate is completed.
+        let mut done_copy = Task::new("dep", "c", "Done copy");
+        done_copy.complete(now);
+        let tasks = vec![Task::new("dep", "c", "Open copy"), done_copy, dependent.clone()];
+        assert_eq!(
+            task_blocked_by(&tasks, &dependent),
+            vec!["dep".to_string(), "missing".to_string()]
+        );
+        assert!(ready_tasks(&tasks, now).iter().all(|t| t.uid != "main"));
     }
 
     #[test]
