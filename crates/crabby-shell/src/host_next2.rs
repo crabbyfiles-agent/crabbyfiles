@@ -59,7 +59,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use crate::host_deep::dbus_wire;
-use crate::host_exec::{ensure_dir, hash_hex, journal, scoped_dir};
+use crate::host_exec::{ensure_dir, hash_hex, journal};
 use crate::host_next;
 use crate::settings_applet_backends::write_atomic_0600;
 
