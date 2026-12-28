@@ -728,6 +728,11 @@ pub fn valid_object_path(path: &str) -> bool {
             .all(|el| !el.is_empty() && el.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
 }
 
+/// True for a word character: alphanumeric (Unicode) or `_`.
+pub fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -735,7 +740,7 @@ mod tests {
         canonical_u32_option, canonical_u64_len20_option, canonical_u64_option,
         canonical_usize_option, clean_line, escape_field, escape_field_replace_chain,
         escape_pipe_comma_field, escape_pipe_field, find_bytes, finite_clamp, fold_line,
-        hex_encode, is_format_char, json_quote, money, one_of_field, parse_bool,
+        hex_encode, is_format_char, is_word_char, json_quote, money, one_of_field, parse_bool,
         parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
         parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, reject_duplicate, skip_ws,
         unescape_field, unhex, url_encode, utf8_len, valid_object_path, valid_record_text,
@@ -1272,6 +1277,16 @@ mod tests {
             assert!(!valid_object_path(bad), "{bad}");
         }
         assert!(!valid_object_path(&format!("/{}", "a".repeat(255))));
+    }
+
+    #[test]
+    fn is_word_char_pins_unicode_alphanumeric_and_underscore() {
+        for ok in ['a', 'Z', '0', '_', 'é', 'ß'] {
+            assert!(is_word_char(ok), "{ok}");
+        }
+        for bad in [' ', '-', '.', '/', '\n', '\u{300}'] {
+            assert!(!is_word_char(bad), "{bad:?}");
+        }
     }
 
     #[test]
