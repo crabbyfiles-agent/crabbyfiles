@@ -282,11 +282,13 @@ impl Reviews {
         {
             match review.state {
                 ReviewState::Approved => {
-                    summary.approved += 1;
-                    stars_total += u64::from(review.stars);
                     // Directly constructed stars outside 1..=5
-                    // must not panic this read path.
+                    // count toward nothing: approved, total,
+                    // and distribution stay consistent and the
+                    // average stays within 1..=5.
                     if (1..=5).contains(&review.stars) {
+                        summary.approved += 1;
+                        stars_total += u64::from(review.stars);
                         summary.distribution[usize::from(review.stars - 1)] += 1;
                     }
                 }
@@ -709,9 +711,13 @@ mod tests {
         let app = "app".to_string();
         let summary = book.summary_for(&app);
         assert_eq!(summary.distribution, [0; 5]);
-        book.entries[0].stars = 6;
+        assert_eq!(summary.approved, 0);
+        assert_eq!(summary.average, None);
+        book.entries[0].stars = 255;
         let summary = book.summary_for(&app);
         assert_eq!(summary.distribution, [0; 5]);
+        assert_eq!(summary.approved, 0);
+        assert_eq!(summary.average, None);
     }
 
     #[test]

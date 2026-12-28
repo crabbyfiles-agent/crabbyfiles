@@ -790,9 +790,7 @@ pub fn dbus_live_probe(socket: &Path, timeout_ms: u64) -> Result<DbusLiveOutcome
 fn dbus_encode_string_reply(serial: u32, reply_serial: u32, value: &str) -> Vec<u8> {
     // Method-return with signature "s", own-code wire subset.
     fn pad(buf: &mut Vec<u8>, align: usize) {
-        while buf.len() % align != 0 {
-            buf.push(0);
-        }
+        foundation::text::pad_align(buf, align)
     }
     fn put_u32(buf: &mut Vec<u8>, v: u32) {
         buf.extend_from_slice(&v.to_le_bytes());
