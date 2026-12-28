@@ -253,37 +253,81 @@ pub fn mime_for_ext(ext: &str) -> Option<&'static str> {
 /// millions of entries must not materialize unbounded.
 pub const MAX_PICKER_ENTRIES: usize = 10_000;
 
-pub fn list_dir(dir: &Path, accept: &str) -> Vec<FileEntry> {
+/// Examined-entries bound for `list_dir`: hidden and
+/// accept-filtered entries count toward it, so a directory of
+/// millions of non-matching files is not iterated in full.
+/// Four times the retained cap leaves room for filtering.
+pub const MAX_PICKER_EXAMINED_ENTRIES: usize = MAX_PICKER_ENTRIES * 4;
+
+/// One raw directory candidate before hidden/accept
+/// filtering. `meta` is `None` for hidden entries (never
+/// stat-ed) and unreadable ones; both are dropped, but both
+/// count as examined.
+struct PickerCandidate {
+    name: String,
+    path: PathBuf,
+    meta: Option<(bool, u64)>,
+}
+
+fn collect_picker_entries(
+    candidates: impl Iterator<Item = PickerCandidate>,
+    filter: &AcceptFilter,
+) -> Vec<FileEntry> {
     let mut out = Vec::new();
-    let filter = AcceptFilter::parse(accept);
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return out;
-    };
-    for entry in read.flatten() {
+    for cand in candidates {
         if out.len() >= MAX_PICKER_ENTRIES {
             break;
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
+        if cand.name.starts_with('.') {
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
+        let Some((is_dir, size)) = cand.meta else {
             continue;
         };
-        let is_dir = meta.is_dir();
-        if !is_dir && !filter.matches(&name) {
+        if !is_dir && !filter.matches(&cand.name) {
             continue;
         }
         out.push(FileEntry {
-            name,
-            path: entry.path(),
+            name: cand.name,
+            path: cand.path,
             is_dir,
-            size: if is_dir { 0 } else { meta.len() },
+            size: if is_dir { 0 } else { size },
         });
     }
     // Fold each name once, not twice per comparison.
     out.sort_by_cached_key(|e| (std::cmp::Reverse(e.is_dir), e.name.to_lowercase()));
     out
+}
+
+pub fn list_dir(dir: &Path, accept: &str) -> Vec<FileEntry> {
+    let filter = AcceptFilter::parse(accept);
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let candidates = read.map(|entry| match entry {
+        Ok(entry) => {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let meta = if name.starts_with('.') {
+                None
+            } else {
+                entry
+                    .metadata()
+                    .ok()
+                    .map(|meta| (meta.is_dir(), meta.len()))
+            };
+            PickerCandidate {
+                name,
+                path: entry.path(),
+                meta,
+            }
+        }
+        Err(_) => PickerCandidate {
+            name: String::new(),
+            path: PathBuf::new(),
+            meta: None,
+        },
+    });
+    collect_picker_entries(candidates, &filter)
 }
 
 /// Where the file picker opens: Downloads when it exists, else
@@ -319,6 +363,47 @@ mod tests {
         std::fs::write(dir.join("a.txt"), b"x").unwrap();
         assert_eq!(list_dir(&dir, "").len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_dir_examined_entries_bounded() {
+        // Hidden entries count as examined: the iterator must
+        // not be drained past the examined bound, and a visible
+        // entry beyond it is not reached.
+        let pulled = std::cell::Cell::new(0usize);
+        let total = MAX_PICKER_EXAMINED_ENTRIES + 5_000;
+        let candidates = (0..total).map(|i| {
+            pulled.set(pulled.get() + 1);
+            if i + 1 == total {
+                PickerCandidate {
+                    name: "visible.txt".to_string(),
+                    path: PathBuf::from("visible.txt"),
+                    meta: Some((false, 1)),
+                }
+            } else {
+                PickerCandidate {
+                    name: format!(".hidden{i}"),
+                    path: PathBuf::new(),
+                    meta: None,
+                }
+            }
+        });
+        let out = collect_picker_entries(candidates, &AcceptFilter::parse(""));
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(pulled.get(), MAX_PICKER_EXAMINED_ENTRIES);
+        // Accept-filtered entries count as examined too.
+        let pulled = std::cell::Cell::new(0usize);
+        let candidates = (0..total).map(|i| {
+            pulled.set(pulled.get() + 1);
+            PickerCandidate {
+                name: format!("file{i}.bin"),
+                path: PathBuf::new(),
+                meta: Some((false, 1)),
+            }
+        });
+        let out = collect_picker_entries(candidates, &AcceptFilter::parse(".png"));
+        assert!(out.is_empty());
+        assert_eq!(pulled.get(), MAX_PICKER_EXAMINED_ENTRIES);
     }
 
     #[test]
