@@ -108,11 +108,19 @@ pub fn below_with(n: usize, draw: impl FnOnce() -> u64) -> usize {
     }
 }
 
+/// Map a drawn value to a uniform `f64` in `0.0..1.0` from
+/// its top 53 bits, matching the local `unit`/`next_f64`
+/// copies this replaces. Callers draw exactly once before
+/// calling, so generator state advances the same.
+pub fn unit_f64(value: u64) -> f64 {
+    (value >> 11) as f64 / (1u64 << 53) as f64
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        adler32, adler32_chunked, below_max1, below_with, crc32, png_chunk, xorshift64_below,
-        xorshift64_next, xorshift64star_next,
+        adler32, adler32_chunked, below_max1, below_with, crc32, png_chunk, unit_f64,
+        xorshift64_below, xorshift64_next, xorshift64star_next,
     };
 
     #[test]
@@ -196,6 +204,15 @@ mod tests {
         assert_eq!(below_with(1, || 7), 0);
         assert_eq!(below_with(7, || 8), 1);
         assert_eq!(below_with(10, || u64::MAX), 5);
+    }
+
+    #[test]
+    fn unit_f64_pins_top_53_bits() {
+        assert_eq!(unit_f64(0), 0.0);
+        // Low 11 bits are dropped.
+        assert_eq!(unit_f64((1 << 11) - 1), 0.0);
+        assert_eq!(unit_f64(1 << 63), 0.5);
+        assert_eq!(unit_f64(u64::MAX), 1.0 - 1.0 / (1u64 << 53) as f64);
     }
 
     #[test]
