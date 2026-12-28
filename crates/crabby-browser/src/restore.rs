@@ -68,6 +68,16 @@ pub const MAX_SNAPSHOT_TABS: usize = 500;
 pub const MAX_FORM_FIELDS: usize = 50;
 pub const MAX_FORM_NAME_CHARS: usize = 128;
 pub const MAX_FORM_VALUE_CHARS: usize = 4_096;
+/// Judgement bounds, fail closed: a name/label/autocomplete
+/// component past this many bytes is dropped whole rather
+/// than judged by prefix (a prefix judgement is the cap
+/// bug), and one sanitize call judges at most this many
+/// component bytes in total, so a hostile page with many
+/// or long-labelled fields cannot stall snapshot capture.
+/// Both are far above legitimate field metadata (stored
+/// names cap at 128 chars).
+const MAX_FORM_JUDGED_COMPONENT_BYTES: usize = 4_096;
+const MAX_FORM_JUDGED_TOTAL_BYTES: usize = 256 * 1024;
 const MAX_RESTORE_BYTES: usize = 16 * 1024 * 1024;
 /// Default periodic snapshot cadence for the host scheduler.
 pub const DEFAULT_SNAPSHOT_INTERVAL_SECS: i64 = 30;
@@ -252,21 +262,372 @@ fn judgement_ignored(c: char) -> bool {
             | '\u{20d0}'..='\u{20ff}'
             | '\u{3099}'..='\u{309a}'
             | '\u{fe20}'..='\u{fe2f}'
+            // Modifier letters (spacing modifiers, modifier
+            // capitals/small letters, tone letters): they
+            // decorate a neighbouring letter, so dropping
+            // them means "pass\u{2b0}word" judges as the
+            // keyword it visually splits.
+            | '\u{2b0}'..='\u{2ff}'
+            | '\u{1d2c}'..='\u{1d6a}'
+            | '\u{a700}'..='\u{a71f}'
     )
 }
 
+/// Confusable-skeleton fold for one already-lowercased
+/// character: visually identical or near-identical
+/// spellings of an ASCII letter/digit judge as that ASCII
+/// character, so a homoglyph "password" (Cyrillic/Greek
+/// lookalikes, accented Latin, circled/math/small-cap
+/// compatibility letters) cannot persist a secret.
+/// Returns the ASCII replacement, or `None` to keep the
+/// character as itself. Judgement-only; stored/display
+/// text is unchanged, and scripts with no Latin
+/// lookalikes (CJK, Hebrew, Arabic, ...) are untouched.
+fn skeleton_fold(c: char) -> Option<&'static str> {
+    // Compatibility blocks with arithmetic layouts.
+    let cp = c as u32;
+    let ascii = |b: u8| -> Option<&'static str> {
+        // SAFETY of the trick: every byte produced below
+        // is an ASCII letter/digit; leak-free lookup via a
+        // static table instead of formatting.
+        const TABLE: [&str; 62] = [
+            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f", "g",
+            "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x",
+            "y", "z", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O",
+            "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+        ];
+        let idx = match b {
+            b'0'..=b'9' => (b - b'0') as usize,
+            b'a'..=b'z' => 10 + (b - b'a') as usize,
+            b'A'..=b'Z' => 36 + (b - b'A') as usize,
+            _ => return None,
+        };
+        Some(TABLE[idx])
+    };
+    match cp {
+        // Fullwidth ASCII letters/digits (punctuation stays
+        // a separator in the judgement form).
+        0xff10..=0xff19 | 0xff21..=0xff3a | 0xff41..=0xff5a => {
+            return ascii((cp - 0xff01 + 0x21) as u8)
+        }
+        // Circled / parenthesized small letters.
+        0x24d0..=0x24e9 => return ascii(b'a' + (cp - 0x24d0) as u8),
+        0x249c..=0x24b5 => return ascii(b'a' + (cp - 0x249c) as u8),
+        // Squared / negative-circled / negative-squared
+        // capitals (lowercasing may leave these unchanged).
+        0x1f130..=0x1f149 => return ascii(b'a' + (cp - 0x1f130) as u8),
+        0x1f150..=0x1f169 => return ascii(b'a' + (cp - 0x1f150) as u8),
+        0x1f170..=0x1f189 => return ascii(b'a' + (cp - 0x1f170) as u8),
+        // Circled digits.
+        0x2460..=0x2468 => return ascii(b'1' + (cp - 0x2460) as u8),
+        0x24ea => return Some("0"),
+        _ => {}
+    }
+    // Mathematical alphanumeric blocks: thirteen styles,
+    // each 26 capitals + 26 small letters (a few reserved
+    // slots fold anyway, harmlessly). Input is already
+    // lowercased, so the small-letter half is the norm.
+    const MATH_BLOCKS: [u32; 13] = [
+        0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0, 0x1d504, 0x1d538, 0x1d56c, 0x1d5a0, 0x1d5d4,
+        0x1d608, 0x1d63c, 0x1d670,
+    ];
+    for start in MATH_BLOCKS {
+        if (start..start + 52).contains(&cp) {
+            return ascii(b'a' + ((cp - start) % 26) as u8);
+        }
+    }
+    // Mathematical digits: five styles of ten.
+    if (0x1d7ce..0x1d7ce + 50).contains(&cp) {
+        return ascii(b'0' + ((cp - 0x1d7ce) % 10) as u8);
+    }
+    Some(match c {
+        // Latin-1 and Latin Extended: accented/decorated
+        // letters fold to their base letter. Ligatures
+        // fold to the first letter (judgement only), so
+        // "p\u{e6}ssword" judges as the keyword it reads as.
+        'à'..='å'
+        | 'æ'
+        | 'ā'
+        | 'ă'
+        | 'ą'
+        | 'ǎ'
+        | 'ȁ'
+        | 'ȃ'
+        | 'ạ'
+        | 'ả'
+        | 'ấ'
+        | 'ầ'
+        | 'ẩ'
+        | 'ẫ'
+        | 'ậ'
+        | 'ắ'
+        | 'ằ'
+        | 'ẳ'
+        | 'ẵ'
+        | 'ặ'
+        | 'ª'
+        | 'ɑ' => "a",
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+        'ď' | 'đ' | 'ð' => "d",
+        'è'..='ë'
+        | 'ē'
+        | 'ĕ'
+        | 'ė'
+        | 'ę'
+        | 'ě'
+        | 'ȅ'
+        | 'ȇ'
+        | 'ẹ'
+        | 'ẻ'
+        | 'ẽ'
+        | 'ế'
+        | 'ề'
+        | 'ể'
+        | 'ễ'
+        | 'ệ'
+        | 'ɛ' => "e",
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+        'ĥ' | 'ħ' => "h",
+        'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ǐ' | 'ȉ' | 'ȋ' | 'ị' | 'ỉ' | 'ɪ' => {
+            "i"
+        }
+        'ĳ' => "ij",
+        'ĵ' => "j",
+        'ķ' | 'ĸ' => "k",
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' | 'ℓ' => "l",
+        'ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' | 'ŋ' => "n",
+        'ò'..='ö'
+        | 'ø'
+        | 'ō'
+        | 'ŏ'
+        | 'ő'
+        | 'œ'
+        | 'ơ'
+        | 'ǒ'
+        | 'ȍ'
+        | 'ȏ'
+        | 'ọ'
+        | 'ỏ'
+        | 'ố'
+        | 'ồ'
+        | 'ổ'
+        | 'ỗ'
+        | 'ộ'
+        | 'ớ'
+        | 'ờ'
+        | 'ở'
+        | 'ỡ'
+        | 'ợ'
+        | 'ɔ' => "o",
+        'ŕ' | 'ŗ' | 'ř' => "r",
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ș' | 'ſ' => "s",
+        'ß' => "ss",
+        'ţ' | 'ť' | 'ŧ' | 'ț' => "t",
+        'ù'..='ü'
+        | 'ũ'
+        | 'ū'
+        | 'ŭ'
+        | 'ů'
+        | 'ű'
+        | 'ų'
+        | 'ư'
+        | 'ǔ'
+        | 'ȕ'
+        | 'ȗ'
+        | 'ụ'
+        | 'ủ'
+        | 'ứ'
+        | 'ừ'
+        | 'ử'
+        | 'ữ'
+        | 'ự' => "u",
+        'ŵ' => "w",
+        'ý' | 'ÿ' | 'ŷ' | 'ỳ' | 'ỵ' | 'ỷ' | 'ỹ' => "y",
+        'ź' | 'ż' | 'ž' => "z",
+        'þ' => "p",
+        'ƒ' => "f",
+        // Cyrillic lookalikes.
+        'а' => "a",
+        'е' | 'ё' | 'є' => "e",
+        'о' => "o",
+        'р' => "p",
+        'с' => "c",
+        'у' => "y",
+        'х' => "x",
+        'і' | 'ї' => "i",
+        'ј' => "j",
+        'ѕ' => "s",
+        'һ' => "h",
+        'ԁ' => "d",
+        'ԝ' => "w",
+        'ԛ' => "q",
+        // Greek lookalikes.
+        'α' => "a",
+        'β' => "b",
+        'ε' => "e",
+        'η' => "n",
+        'ι' | 'ί' | 'ϊ' => "i",
+        'κ' => "k",
+        'ν' => "v",
+        'ο' | 'ό' => "o",
+        'ρ' => "p",
+        'τ' => "t",
+        'υ' | 'ύ' | 'ϋ' => "u",
+        'χ' => "x",
+        'ω' => "w",
+        'ϲ' => "c",
+        'ϳ' => "j",
+        'Ϲ' => "c",
+        // Armenian / Georgian single lookalikes.
+        'օ' => "o",
+        'ա' => "a",
+        // Small-cap letters (phonetic extensions).
+        'ᴀ' => "a",
+        'ʙ' => "b",
+        'ᴄ' => "c",
+        'ᴅ' => "d",
+        'ᴇ' => "e",
+        'ꜰ' => "f",
+        'ɢ' => "g",
+        'ʜ' => "h",
+        'ᴊ' => "j",
+        'ᴋ' => "k",
+        'ʟ' => "l",
+        'ᴍ' => "m",
+        'ɴ' => "n",
+        'ᴏ' => "o",
+        'ᴘ' => "p",
+        'ꞯ' => "q",
+        'ʀ' => "r",
+        'ꜱ' => "s",
+        'ᴛ' => "t",
+        'ᴜ' => "u",
+        'ᴠ' => "v",
+        'ᴡ' => "w",
+        'ʏ' => "y",
+        'ᴢ' => "z",
+        // Letterlike symbols.
+        'ℯ' => "e",
+        'ℊ' => "g",
+        'ℴ' => "o",
+        'ℂ' => "c",
+        'ℍ' => "h",
+        'ℕ' => "n",
+        'ℙ' => "p",
+        'ℚ' => "q",
+        'ℝ' => "r",
+        'ℤ' => "z",
+        _ => return None,
+    })
+}
+
+/// A non-ASCII letter from a script/block that contains
+/// Latin lookalikes. Used as a single-character wildcard
+/// in secret-hint matching (below), so a lookalike the
+/// skeleton table does not name still cannot split a
+/// keyword -- while scripts without Latin lookalikes
+/// (CJK, Hebrew, Arabic, Devanagari, Thai, Hangul) never
+/// wildcard, so their labels keep persisting.
+fn confusable_candidate(c: char) -> bool {
+    !c.is_ascii()
+        && c.is_alphabetic()
+        && matches!(
+            c as u32,
+            0x00c0..=0x024f
+                | 0x0250..=0x02af
+                | 0x0370..=0x03ff
+                | 0x0400..=0x052f
+                | 0x0530..=0x058f
+                | 0x10a0..=0x10ff
+                | 0x13a0..=0x13ff
+                | 0x1c80..=0x1c8f
+                | 0x1d00..=0x1d7f
+                | 0x1e00..=0x1eff
+                | 0x2100..=0x214f
+                | 0x2460..=0x24ff
+                | 0x2c00..=0x2c5f
+                | 0xa640..=0xa69f
+                | 0xa720..=0xa7ff
+                | 0xab30..=0xab6f
+                | 0x1d400..=0x1d7ff
+                | 0x1f100..=0x1f1ff
+        )
+}
+
+/// Whether the joined judgement form contains a secret
+/// hint: exact substring, leetspeak/digit-split spellings
+/// ("passw0rd", "pass1word"), or a hint window where the
+/// non-exact positions are confusable-candidate letters
+/// and at least half the window matches exactly -- so one
+/// or a few homoglyph substitutions count, but a wholly
+/// non-Latin label (no exact positions) never matches.
+fn joined_contains_secret(joined: &str) -> bool {
+    if SECRET_NAME_HINTS.iter().any(|h| joined.contains(h)) {
+        return true;
+    }
+    let leet: String = joined
+        .chars()
+        .map(|c| match c {
+            '0' => 'o',
+            '1' => 'l',
+            '3' => 'e',
+            '4' => 'a',
+            '5' => 's',
+            '7' => 't',
+            '8' => 'b',
+            c => c,
+        })
+        .collect();
+    if SECRET_NAME_HINTS.iter().any(|h| leet.contains(h)) {
+        return true;
+    }
+    let nodigit: String = joined.chars().filter(|c| !c.is_ascii_digit()).collect();
+    if SECRET_NAME_HINTS.iter().any(|h| nodigit.contains(h)) {
+        return true;
+    }
+    if !joined.chars().any(confusable_candidate) {
+        return false;
+    }
+    let chars: Vec<char> = joined.chars().collect();
+    for hint in SECRET_NAME_HINTS {
+        let hint: Vec<char> = hint.chars().collect();
+        if hint.len() > chars.len() {
+            continue;
+        }
+        for window in chars.windows(hint.len()) {
+            let mut exact = 0usize;
+            let mut wild = 0usize;
+            for (c, h) in window.iter().zip(&hint) {
+                if c == h {
+                    exact += 1;
+                } else if confusable_candidate(*c) {
+                    wild += 1;
+                } else {
+                    break;
+                }
+            }
+            if wild > 0 && exact + wild == hint.len() && exact * 2 >= hint.len() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The form a name/label/autocomplete value is judged in:
-/// full length (never the capped stored prefix, so a keyword
-/// past the storage cap or split by it still counts),
-/// lowercased, format/combining characters dropped,
-/// fullwidth folded to ASCII, common Latin-1 accents folded
-/// to their base letter, every separator (punctuation,
-/// symbols, whitespace, controls) folded to one space, and
-/// camelCase boundaries split ("creditCard" -> "credit
-/// card", "PINCode" -> "pin code"). Matching then runs on
-/// both this spaced form (the autofill classifier) and its
-/// joined form (the secret hints), so no separator or
-/// boundary spelling of a keyword survives.
+/// full length within the judgement bounds (never the
+/// capped stored prefix, so a keyword past the storage
+/// cap or split by it still counts), lowercased,
+/// format/combining/modifier characters dropped,
+/// confusable/compatibility spellings skeleton-folded to
+/// ASCII (see [`skeleton_fold`]), every separator
+/// (punctuation, symbols, whitespace, controls) folded to
+/// one space, and camelCase boundaries split
+/// ("creditCard" -> "credit card", "PINCode" -> "pin
+/// code"). Matching then runs on both this spaced form
+/// (the autofill classifier) and its joined form (the
+/// secret hints), so no separator, boundary, or homoglyph
+/// spelling of a keyword survives.
 fn judgement_form(text: &str) -> String {
     #[derive(Clone, Copy, PartialEq)]
     enum Prev {
@@ -282,21 +643,9 @@ fn judgement_form(text: &str) -> String {
         if judgement_ignored(raw) {
             continue;
         }
-        // Fullwidth ASCII folds to ASCII before classifying.
-        let c = match raw {
-            '\u{ff01}'..='\u{ff5e}' => char::from_u32(raw as u32 - 0xff01 + 0x21).unwrap_or(raw),
-            c => c,
-        };
-        if !c.is_alphanumeric() {
-            if !out.is_empty() && !out.ends_with(' ') {
-                out.push(' ');
-            }
-            prev = Prev::None;
-            continue;
-        }
-        let class = if c.is_lowercase() {
+        let class = if raw.is_lowercase() {
             Prev::Lower
-        } else if c.is_uppercase() {
+        } else if raw.is_uppercase() {
             Prev::Upper
         } else {
             Prev::Other
@@ -309,32 +658,46 @@ fn judgement_form(text: &str) -> String {
             && chars
                 .peek()
                 .is_some_and(|next| !judgement_ignored(*next) && next.is_lowercase());
-        if (prev == Prev::Lower && class == Prev::Upper) || acronym_end {
-            if !out.ends_with(' ') {
-                out.push(' ');
-            }
-        }
-        for lower in c.to_lowercase() {
+        // Lowercase first, then skeleton-fold: uppercase
+        // compatibility/Cyrillic/Greek letters lowercase to
+        // the small forms the fold table names. A character
+        // that produces nothing judgement-worthy (separator,
+        // symbol, punctuation) folds to one space.
+        let mut produced = false;
+        for lower in raw.to_lowercase() {
             if judgement_ignored(lower) {
                 continue;
             }
-            // Latin-1 accented letters fold to the base
-            // letter, so a precomposed spelling judges like
-            // its decomposed (combining-mark) twin.
-            match lower {
-                'à'..='å' => out.push('a'),
-                'è'..='ë' => out.push('e'),
-                'ì'..='ï' => out.push('i'),
-                'ò'..='ö' => out.push('o'),
-                'ù'..='ü' => out.push('u'),
-                'ý' | 'ÿ' => out.push('y'),
-                'ñ' => out.push('n'),
-                'ç' => out.push('c'),
-                'ß' => out.push_str("ss"),
-                c => out.push(c),
+            if let Some(folded) = skeleton_fold(lower) {
+                if !produced
+                    && ((prev == Prev::Lower && class == Prev::Upper) || acronym_end)
+                    && !out.is_empty()
+                    && !out.ends_with(' ')
+                {
+                    out.push(' ');
+                }
+                out.push_str(folded);
+                produced = true;
+            } else if lower.is_alphanumeric() {
+                if !produced
+                    && ((prev == Prev::Lower && class == Prev::Upper) || acronym_end)
+                    && !out.is_empty()
+                    && !out.ends_with(' ')
+                {
+                    out.push(' ');
+                }
+                out.push(lower);
+                produced = true;
             }
         }
-        prev = class;
+        if produced {
+            prev = class;
+        } else {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            prev = Prev::None;
+        }
     }
     while out.ends_with(' ') {
         out.pop();
@@ -354,6 +717,17 @@ fn safe_form_kind(input_type: &str) -> Option<&'static str> {
 
 fn field_is_form_safe(stored_name: &str, input: &FormFieldInput) -> Option<&'static str> {
     if input.hidden || stored_name.is_empty() {
+        return None;
+    }
+    // Fail-closed judgement bound: an over-long component
+    // drops the field whole. Judging only a prefix would
+    // reopen the cap bug; judging unbounded length lets a
+    // hostile label stall capture. Length checks are O(1).
+    if input.name.len() > MAX_FORM_JUDGED_COMPONENT_BYTES
+        || input.label.len() > MAX_FORM_JUDGED_COMPONENT_BYTES
+        || input.autocomplete.len() > MAX_FORM_JUDGED_COMPONENT_BYTES
+        || input.input_type.len() > 64
+    {
         return None;
     }
     let kind = safe_form_kind(&input.input_type)?;
@@ -411,7 +785,7 @@ fn field_is_form_safe(stored_name: &str, input: &FormFieldInput) -> Option<&'sta
         .flat_map(|part| part.chars())
         .filter(|c| *c != ' ' && *c != '-')
         .collect();
-    if SECRET_NAME_HINTS.iter().any(|h| joined.contains(h)) {
+    if joined_contains_secret(&joined) {
         return None;
     }
     Some(kind)
@@ -423,8 +797,38 @@ fn field_is_form_safe(stored_name: &str, input: &FormFieldInput) -> Option<&'sta
 /// matching how a re-rendered form would read).
 pub fn sanitize_form_fields(inputs: &[FormFieldInput]) -> Vec<SafeFormField> {
     let mut out: Vec<SafeFormField> = Vec::new();
+    // Total judgement budget: every examined field charges
+    // a fixed overhead plus its judged component bytes, so
+    // neither many fields nor long labels can make capture
+    // scan unbounded hostile metadata. Past the budget the
+    // remaining fields drop whole (fail closed); fields
+    // already kept stay. An over-long component drops in
+    // O(1) and charges only the overhead.
+    let mut judged_bytes = 0usize;
     for input in inputs {
+        if judged_bytes >= MAX_FORM_JUDGED_TOTAL_BYTES {
+            break;
+        }
+        judged_bytes += 64;
+        if input.name.len() > MAX_FORM_JUDGED_COMPONENT_BYTES
+            || input.label.len() > MAX_FORM_JUDGED_COMPONENT_BYTES
+            || input.autocomplete.len() > MAX_FORM_JUDGED_COMPONENT_BYTES
+            || input.input_type.len() > 64
+        {
+            continue;
+        }
+        judged_bytes += input.name.len()
+            + input.label.len()
+            + input.autocomplete.len()
+            + input.input_type.len();
         let name: String = clean_display_text(&input.name, MAX_FORM_NAME_CHARS);
+        // Once the kept-field cap is full, a field whose
+        // stored name is not already kept can never be
+        // kept, so it is not judged at all. A duplicate
+        // name still judges and replaces (last wins).
+        if out.len() >= MAX_FORM_FIELDS && !out.iter().any(|f| f.name == name) {
+            continue;
+        }
         let Some(kind) = field_is_form_safe(&name, input) else {
             continue;
         };
@@ -2310,6 +2714,181 @@ mod tests {
         ]);
         assert_eq!(kept.len(), 4, "{kept:?}");
         assert_eq!(kept[3].name.chars().count(), MAX_FORM_NAME_CHARS);
+    }
+
+    #[test]
+    fn form_secret_homoglyph_spellings_drop_and_judgement_is_bounded() {
+        // Confusable/modifier/compatibility spellings of a
+        // secret keyword judge as the keyword: Cyrillic and
+        // Greek lookalikes, accented Latin, modifier-letter
+        // splits, circled/math-bold/small-cap letters, an
+        // Armenian lookalike the skeleton table also names,
+        // leetspeak and digit splits.
+        let dropped_names = [
+            "p\u{430}ssword",
+            "p\u{3b1}ssword",
+            "t\u{3bf}ken",
+            "s\u{435}cret",
+            "\u{43e}tp",
+            "p\u{101}ssword",
+            "passw\u{f8}rd",
+            "p\u{e6}ssword",
+            "pass\u{2b0}word",
+            "pass\u{2e2}word",
+            "\u{24df}\u{24d0}\u{24e2}\u{24e2}\u{24e6}\u{24de}\u{24e1}\u{24d3}",
+            "\u{1d429}\u{1d41a}\u{1d42c}\u{1d42c}\u{1d430}\u{1d428}\u{1d42b}\u{1d41d}",
+            "\u{1d18}\u{1d00}\u{a731}\u{a731}\u{1d21}\u{1d0f}\u{280}\u{1d05}",
+            "t\u{585}ken",
+            "passw0rd",
+            "pass1word",
+        ];
+        for name in dropped_names {
+            let fields = sanitize_form_fields(&[FormFieldInput {
+                name: name.into(),
+                input_type: "text".into(),
+                value: "hunter2".into(),
+                ..Default::default()
+            }]);
+            assert!(fields.is_empty(), "persisted homoglyph name {name:?}");
+        }
+        // Homoglyph label and autocomplete drop too.
+        for input in [
+            FormFieldInput {
+                name: "x".into(),
+                input_type: "text".into(),
+                label: "p\u{430}ssword".into(),
+                value: "hunter2".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "x".into(),
+                input_type: "text".into(),
+                autocomplete: "current-p\u{430}ssword".into(),
+                value: "hunter2".into(),
+                ..Default::default()
+            },
+        ] {
+            assert!(sanitize_form_fields(&[input]).is_empty());
+        }
+        // Benign non-ASCII neighbours still persist,
+        // including wholly Cyrillic/Greek labels (no exact
+        // hint positions, so the wildcard never matches).
+        let kept = sanitize_form_fields(&[
+            FormFieldInput {
+                name: "cafe".into(),
+                input_type: "text".into(),
+                label: "caf\u{e9}".into(),
+                value: "draft".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "note".into(),
+                input_type: "text".into(),
+                label: "\u{5907}\u{6ce8}".into(),
+                value: "draft".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "comment_ru".into(),
+                input_type: "text".into(),
+                label:
+                    "\u{43a}\u{43e}\u{43c}\u{43c}\u{435}\u{43d}\u{442}\u{430}\u{440}\u{438}\u{439}"
+                        .into(),
+                value: "draft".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "comment_el".into(),
+                input_type: "text".into(),
+                label: "\u{3cc}\u{3bd}\u{3bf}\u{3bc}\u{3b1}".into(),
+                value: "draft".into(),
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(kept.len(), 4, "{kept:?}");
+        // Judgement bounds fail closed: a 1,000,000-char
+        // label and 200 x 10,000-char labels drop whole in
+        // O(1) per field; a benign label at the bound still
+        // persists, one past it drops.
+        let huge = sanitize_form_fields(&[FormFieldInput {
+            name: "comment".into(),
+            input_type: "text".into(),
+            label: "a".repeat(1_000_000),
+            value: "draft".into(),
+            ..Default::default()
+        }]);
+        assert!(huge.is_empty());
+        let many: Vec<FormFieldInput> = (0..200)
+            .map(|i| FormFieldInput {
+                name: format!("field{i}"),
+                input_type: "text".into(),
+                label: "a".repeat(10_000),
+                value: "draft".into(),
+                ..Default::default()
+            })
+            .collect();
+        assert!(sanitize_form_fields(&many).is_empty());
+        let at_bound = sanitize_form_fields(&[FormFieldInput {
+            name: "comment".into(),
+            input_type: "text".into(),
+            label: "a".repeat(MAX_FORM_JUDGED_COMPONENT_BYTES),
+            value: "draft".into(),
+            ..Default::default()
+        }]);
+        assert_eq!(at_bound.len(), 1);
+        let past_bound = sanitize_form_fields(&[FormFieldInput {
+            name: "comment".into(),
+            input_type: "text".into(),
+            label: "a".repeat(MAX_FORM_JUDGED_COMPONENT_BYTES + 1),
+            value: "draft".into(),
+            ..Default::default()
+        }]);
+        assert!(past_bound.is_empty());
+        // Total budget: enough judged bytes of dropped
+        // fields exhaust it and later fields drop whole
+        // rather than being judged.
+        let mut flood: Vec<FormFieldInput> = (0..100)
+            .map(|i| FormFieldInput {
+                name: format!("password{i}"),
+                input_type: "text".into(),
+                label: "a".repeat(4_000),
+                value: "hunter2".into(),
+                ..Default::default()
+            })
+            .collect();
+        flood.push(FormFieldInput {
+            name: "comment".into(),
+            input_type: "text".into(),
+            value: "draft".into(),
+            ..Default::default()
+        });
+        assert!(sanitize_form_fields(&flood).is_empty());
+        // At the kept-field cap, new names are unkeepable
+        // and unjudged, but a duplicate name still replaces.
+        let mut capped: Vec<FormFieldInput> = (0..MAX_FORM_FIELDS)
+            .map(|i| FormFieldInput {
+                name: format!("field{i}"),
+                input_type: "text".into(),
+                value: "draft".into(),
+                ..Default::default()
+            })
+            .collect();
+        capped.push(FormFieldInput {
+            name: "brand_new".into(),
+            input_type: "text".into(),
+            value: "draft".into(),
+            ..Default::default()
+        });
+        capped.push(FormFieldInput {
+            name: "field0".into(),
+            input_type: "text".into(),
+            value: "updated".into(),
+            ..Default::default()
+        });
+        let capped = sanitize_form_fields(&capped);
+        assert_eq!(capped.len(), MAX_FORM_FIELDS);
+        assert_eq!(capped[0].value, "updated");
+        assert!(capped.iter().all(|f| f.name != "brand_new"));
     }
 
     #[test]

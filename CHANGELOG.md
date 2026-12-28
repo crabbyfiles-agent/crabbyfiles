@@ -30,6 +30,23 @@ AI-assisted. No new dependencies.
   stale index entry, so ignore-error network builders can
   keep appending safely. Response/Request clone state
   retains only the capped header view.
+- Form-secret judgement also skeleton-folds confusable
+  and compatibility spellings (Cyrillic/Greek lookalikes,
+  accented Latin, modifier-letter splits, circled,
+  math-bold, and small-cap letters) and matches secret
+  hints with confusable wildcards, leetspeak, and digit
+  splits, so a homoglyph "password" label drops while
+  benign non-ASCII labels (including wholly Cyrillic or
+  Greek ones) still persist. Judgement work is bounded
+  fail-closed: components over 4 KiB drop whole instead
+  of being judged by prefix, one sanitize call judges at
+  most 256 KiB of field metadata, and fields that can no
+  longer be kept at the 50-field cap are not judged.
+- Headers append/set/get/has/delete/getSetCookie now use
+  a maintained name index and byte total instead of
+  rescanning the entry list per call, so building to the
+  10,000-entry cap by mutation is linear like bulk
+  construction and equivalent to it.
 
 ### Fix-forward on #2412 review: folder-gap, RAR, quadratic, trash, PNG caps
 
