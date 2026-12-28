@@ -2646,7 +2646,9 @@ impl PrivacySecuritySettings {
         let mut issues = Vec::new();
         // First value wins for scalar keys: an appended
         // duplicate must not weaken an earlier strict value.
-        let mut seen_scalars: Vec<String> = Vec::new();
+        // Seen-set: unknown keys inserted too; even bounded
+        // at 8192 lines the Vec scan was quadratic.
+        let mut seen_scalars: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (lineno, raw) in text.lines().take(8192).enumerate() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -2661,14 +2663,14 @@ impl PrivacySecuritySettings {
             };
             let (key, value) = (key.trim(), value.trim());
             if key != "app_permission" && key != "agent_permission" {
-                if seen_scalars.iter().any(|k| k == key) {
+                if seen_scalars.contains(key) {
                     issues.push(Issue::warn(
                         "config-duplicate-key",
                         format!("duplicate {key} ignored; first value wins"),
                     ));
                     continue;
                 }
-                seen_scalars.push(key.to_string());
+                seen_scalars.insert(key.to_string());
             }
             let bool_field = |slot: &mut bool, issues: &mut Vec<Issue>| match parse_bool(value) {
                 Some(b) => *slot = b,

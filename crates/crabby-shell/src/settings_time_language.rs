@@ -2389,7 +2389,8 @@ impl TimeLanguageSettings {
         // the action parser is case-insensitive, so a case
         // alias is the same key. A garbage first value still
         // claims its key (fail-closed, proof29 rule).
-        let mut seen_keys: Vec<String> = Vec::new();
+        // Seen-set: unknown keys inserted too (quadratic Vec).
+        let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut dup_errs: Vec<ValidationError> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
@@ -2407,14 +2408,14 @@ impl TimeLanguageSettings {
                 Some(action) => format!("agent.permission.{}", action.as_str()),
                 None => k.to_string(),
             };
-            if seen_keys.contains(&canon) {
+            if seen_keys.contains(canon.as_str()) {
                 dup_errs.push(ValidationError::new(
                     "config.duplicate",
                     format!("duplicate key {k:?} ignored; first value wins"),
                 ));
                 continue;
             }
-            seen_keys.push(canon);
+            seen_keys.insert(canon);
             match k {
                 "time.timezone" => {
                     if valid_timezone(v) {

@@ -203,6 +203,10 @@ impl PinStore {
     /// Drop pins whose app is no longer installed. Returns the
     /// removed app ids so the shell can tell the user once.
     pub fn prune(&mut self, installed: &[&str]) -> Vec<String> {
+        if self.pins.is_empty() {
+            // Nothing stored: do not walk the installed list.
+            return Vec::new();
+        }
         // Installed ids canonicalize like pin ids, or a padded
         // installed list prunes every real pin. Only pin ids
         // (at most MAX_PINS) can match, so scan the installed
@@ -489,6 +493,10 @@ impl JumpLists {
         clean_id(app_id).is_some_and(|id| self.by_app.remove(&id).is_some())
     }
     pub fn prune(&mut self, installed: &[&str]) -> usize {
+        if self.by_app.is_empty() {
+            // Nothing stored: do not walk the installed list.
+            return 0;
+        }
         // Same matched-set scan as `PinStore::prune`: at most
         // MAX_JUMP_LIST_APPS stored ids can match, so one pass
         // over the installed list replaces a cleaned-String
@@ -710,10 +718,14 @@ impl TaskbarGroup {
     /// clicks while one of the group stays focused.
     pub fn primary_click(&self) -> ClickAction {
         // Dedupe forged windows; foreign focus focuses the
-        // first window instead of cycling (proof24).
+        // first window instead of cycling (proof24). Seen-set
+        // beside the Vec: `windows` is a pub field, so a forged
+        // duplicate-heavy list made the Vec scan quadratic.
+        // First occurrence order is unchanged.
+        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut windows: Vec<u64> = Vec::new();
         for w in &self.windows {
-            if !windows.contains(w) {
+            if seen.insert(*w) {
                 windows.push(*w);
             }
         }
@@ -1265,5 +1277,42 @@ mod chief0741_tests {
         assert!(lists.get("mail").is_some());
         assert!(lists.get("gone").is_none());
         assert_eq!(lists.prune(&[]), 2);
+    }
+}
+
+#[cfg(test)]
+mod chief1011_tests {
+    use super::*;
+
+    #[test]
+    fn chief1011_empty_stored_prune_and_click_dedupe() {
+        // Empty stored state prunes nothing, however large the
+        // installed list (early return, no walk).
+        let installed: Vec<String> = (0..20_000).map(|i| format!("app{i}")).collect();
+        let refs: Vec<&str> = installed.iter().map(|s| s.as_str()).collect();
+        let mut pins = PinStore::new();
+        assert!(pins.prune(&refs).is_empty());
+        let mut lists = JumpLists::new();
+        assert_eq!(lists.prune(&refs), 0);
+        // Duplicate-heavy forged windows: first occurrence
+        // order decides focus/cycle exactly as before.
+        let mut windows = vec![7u64; 20_000];
+        windows.push(9);
+        windows.extend(vec![7u64; 20_000]);
+        windows.push(11);
+        let g = TaskbarGroup {
+            app_id: "a".into(),
+            windows,
+            focused_window: Some(9),
+            urgent: false,
+            all_minimized: false,
+        };
+        assert_eq!(g.primary_click(), ClickAction::CycleTo(11));
+        let g = TaskbarGroup {
+            windows: vec![5; 20_000],
+            focused_window: Some(5),
+            ..g
+        };
+        assert_eq!(g.primary_click(), ClickAction::Minimize(5));
     }
 }

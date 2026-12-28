@@ -383,7 +383,9 @@ impl RemoteSettings {
         // Scalar keys are single-assignment: an appended
         // duplicate must not flip enabled/NLA/password
         // posture last-wins. allowed_user stays repeatable.
-        let mut seen_scalars: Vec<&str> = Vec::new();
+        // Seen-set: every non-allowed_user key is inserted,
+        // known or not (quadratic Vec scan).
+        let mut seen_scalars: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for line in text.lines() {
             if let Some((key, _)) = line.trim().split_once('=') {
                 if key != "remote.desktop.allowed_user"
@@ -393,7 +395,7 @@ impl RemoteSettings {
                     return Err(RemoteError::DuplicateKey(key.to_string()));
                 }
                 if key != "remote.desktop.allowed_user" {
-                    seen_scalars.push(key);
+                    seen_scalars.insert(key);
                 }
             }
             let line = line.trim();
