@@ -820,11 +820,11 @@ fn recency_score(modified_unix: i64, now_unix: i64) -> i64 {
     // round-trips) get a day of grace, then decay like age:
     // a file dated years ahead must not pin recency at the
     // maximum and outrank everything genuinely recent.
-    let delta = now_unix - modified_unix;
+    let delta = now_unix.saturating_sub(modified_unix);
     let age_secs = if delta >= 0 {
         delta
     } else {
-        (-delta - 86_400).max(0)
+        (delta.saturating_neg().saturating_sub(86_400)).max(0)
     };
     let age_days = age_secs as f64 / 86_400.0;
     (120.0 / (1.0 + age_days / 14.0)) as i64
@@ -876,7 +876,7 @@ impl IndexStatus {
     /// Age of the stored crawl in seconds at `now_unix`
     /// (never negative: a clock step backwards reads as fresh).
     pub fn age_secs(&self, now_unix: i64) -> i64 {
-        (now_unix - self.built_unix).max(0)
+        now_unix.saturating_sub(self.built_unix).max(0)
     }
     /// True when the crawl is older than the app's daily
     /// full-refresh threshold.
@@ -956,8 +956,7 @@ impl FileIndex {
         self.entries
             .iter()
             .filter(|e| !e.is_dir())
-            .map(|e| e.size)
-            .sum()
+            .fold(0u64, |acc, e| acc.saturating_add(e.size))
     }
     /// Files with indexed contents (searchable via `content:`).
     pub fn content_doc_count(&self) -> usize {
@@ -1160,7 +1159,34 @@ impl FileIndex {
     /// from the inverted index (all phrases must match); results
     /// are ranked by match count, then name. Without content terms
     /// this is the plain name/operator search, sorted by name.
-    pub fn search_hits_limit(&self, query_text: &str, limit: usize) -> (Vec<SearchHit<'_>>, usize) {
+    /// Exact match count for a query, optionally restricted
+    /// to collection roots, in one scan with no result
+    /// collection or sorting. The saved-search manager
+    /// previously ran a capped search per visible row per
+    /// draw and root-filtered only the first 100k hits, so
+    /// counts past the cap silently undercounted.
+    pub fn count_matching(
+        &self,
+        query_text: &str,
+        roots: Option<&crate::library::RootSet<'_>>,
+    ) -> usize {
+        let mut count = 0usize;
+        self.scan_matches(query_text, |_, entry, _| {
+            if roots.is_none_or(|roots| roots.contains(&entry.path)) {
+                count += 1;
+            }
+        });
+        count
+    }
+
+    /// Visit every entry matching `query_text` (same match
+    /// semantics as [`FileIndex::search_hits_limit`]),
+    /// returning the content phrases for snippet building.
+    fn scan_matches<'a>(
+        &'a self,
+        query_text: &str,
+        mut visit: impl FnMut(u32, &'a IndexedEntry, usize),
+    ) -> Vec<Vec<String>> {
         let query = parse_query(query_text);
         let phrases = query.content_phrases();
         let excluded = self.content_excluded_entries(&query.negated_content_phrases());
@@ -1170,32 +1196,37 @@ impl FileIndex {
         } else {
             Some(self.content_match_scores(&phrases))
         };
-        let mut scored: Vec<(u32, &IndexedEntry, usize)> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| {
-                let name = e.name();
-                let extension = e.extension();
-                query.matches_fields(&MatchFields {
-                    name: &name,
-                    path: &e.path,
-                    is_dir: e.is_dir(),
-                    size: e.size,
-                    modified_unix: e.modified_unix,
-                    extension: &extension,
-                })
-            })
-            .filter_map(|(i, e)| {
-                if excluded.contains(&(i as u32)) {
-                    return None;
-                }
-                match &content_scores {
-                    None => Some((i as u32, e, 0)),
-                    Some(scores) => scores.get(&(i as u32)).map(|&s| (i as u32, e, s)),
-                }
-            })
-            .collect();
+        for (i, e) in self.entries.iter().enumerate() {
+            let name = e.name();
+            let extension = e.extension();
+            if !query.matches_fields(&MatchFields {
+                name: &name,
+                path: &e.path,
+                is_dir: e.is_dir(),
+                size: e.size,
+                modified_unix: e.modified_unix,
+                extension: &extension,
+            }) {
+                continue;
+            }
+            if excluded.contains(&(i as u32)) {
+                continue;
+            }
+            let score = match &content_scores {
+                None => 0,
+                Some(scores) => match scores.get(&(i as u32)) {
+                    Some(&s) => s,
+                    None => continue,
+                },
+            };
+            visit(i as u32, e, score);
+        }
+        phrases.iter().map(|phrase| phrase.to_vec()).collect()
+    }
+
+    pub fn search_hits_limit(&self, query_text: &str, limit: usize) -> (Vec<SearchHit<'_>>, usize) {
+        let mut scored: Vec<(u32, &IndexedEntry, usize)> = Vec::new();
+        let phrases = self.scan_matches(query_text, |i, e, score| scored.push((i, e, score)));
         let total = scored.len();
         let by_rank = |(_, a, sa): &(u32, &IndexedEntry, usize),
                        (_, b, sb): &(u32, &IndexedEntry, usize)| {
@@ -1212,15 +1243,16 @@ impl FileIndex {
         }
         scored.sort_by(by_rank);
         scored.truncate(limit);
+        let phrase_refs: Vec<&[String]> = phrases.iter().map(|phrase| phrase.as_slice()).collect();
         let hits = scored
             .into_iter()
             .enumerate()
             .map(|(i, (entry_idx, entry, _))| SearchHit {
                 entry,
-                snippet: if phrases.is_empty() {
+                snippet: if phrase_refs.is_empty() {
                     None
                 } else {
-                    self.snippet_for(entry_idx, &entry.path, &phrases, i < 60)
+                    self.snippet_for(entry_idx, &entry.path, &phrase_refs, i < 60)
                 },
             })
             .collect();
@@ -1408,10 +1440,11 @@ impl FileIndex {
             let count = positions
                 .iter()
                 .filter(|&&start| {
-                    others
-                        .iter()
-                        .enumerate()
-                        .all(|(i, pos)| pos.binary_search(&(start + 1 + i as u32)).is_ok())
+                    others.iter().enumerate().all(|(i, pos)| {
+                        start
+                            .checked_add(1 + i as u32)
+                            .is_some_and(|want| pos.binary_search(&want).is_ok())
+                    })
                 })
                 .count();
             if count > 0 {
@@ -1555,15 +1588,23 @@ impl FileIndex {
             )));
         }
         let mut roots = Vec::with_capacity(root_count as usize);
+        let mut root_bytes = 0usize;
         for _ in 0..root_count {
-            roots.push(PathBuf::from(r.string(MAX_PATH_STRING_BYTES)?));
+            let root = r.string(MAX_PATH_STRING_BYTES)?;
+            root_bytes = root_bytes.saturating_add(root.len());
+            if root_bytes > MAX_INDEXED_PATH_BYTES {
+                return Err(IndexError::Corrupt(
+                    "index roots exceed path byte budget".into(),
+                ));
+            }
+            roots.push(PathBuf::from(root));
         }
         // Entries: keep at most the default cap (and path-byte
         // budget); parse through and drop the rest.
         let entry_count = r.u32()?;
         let mut entries: Vec<IndexedEntry> =
             Vec::with_capacity((entry_count as usize).min(DEFAULT_MAX_ENTRIES));
-        let mut path_bytes = 0usize;
+        let mut path_bytes = root_bytes;
         let mut truncated = false;
         for _ in 0..entry_count {
             let path = r.string(MAX_PATH_STRING_BYTES)?;
@@ -1656,12 +1697,16 @@ impl FileIndex {
             content
                 .docs
                 .reserve((doc_count as usize).min(DEFAULT_MAX_CONTENT_DOCS));
-            content
-                .doc_terms
-                .reserve((doc_count as usize * 128).min(MAX_CONTENT_TERM_PAIRS));
-            content
-                .positions
-                .reserve((doc_count as usize * 256).min(MAX_CONTENT_POSITIONS));
+            content.doc_terms.reserve(
+                (doc_count as usize)
+                    .saturating_mul(128)
+                    .min(MAX_CONTENT_TERM_PAIRS),
+            );
+            content.positions.reserve(
+                (doc_count as usize)
+                    .saturating_mul(256)
+                    .min(MAX_CONTENT_POSITIONS),
+            );
             if version < 3 {
                 content.interner.reserve(32_768);
             }
@@ -2252,7 +2297,7 @@ fn crawl(
                 let prev = &old[i];
                 let current = &entries[dir_idx as usize];
                 if prev.is_dir()
-                    && prev.modified_unix < built_unix - 1
+                    && prev.modified_unix < built_unix.saturating_sub(1)
                     && current.modified_unix == prev.modified_unix
                     && current.modified_nanos == prev.modified_nanos
                 {
@@ -3158,5 +3203,47 @@ mod chief1611_tests {
         for junk in JUNK_DIRS {
             assert!(is_junk_dir_name(junk), "{junk}");
         }
+    }
+
+    #[test]
+    fn chief1011_count_matching_exact_with_roots() {
+        let dir = TempDir::new("index-chief1011-count");
+        dir.write("downloads/report-2026.pdf", b"x");
+        dir.write("downloads/report-draft.pdf", b"x");
+        dir.write("photos/cat.jpg", b"x");
+        dir.write("photos/nested/dog.png", b"x");
+        dir.write("notes.txt", b"x");
+        let (index, _) = FileIndex::build(&[dir.path().to_path_buf()]);
+        assert_eq!(index.count_matching("ext:pdf;jpg;png;txt", None), 5);
+        let roots = vec![dir.path().join("photos")];
+        let root_set = crate::library::RootSet::new(&roots);
+        assert_eq!(
+            index.count_matching("ext:pdf;jpg;png;txt", Some(&root_set)),
+            2
+        );
+        // Agrees with the search total it replaces.
+        let (_, total) = index.search_limit("report", 1);
+        assert_eq!(index.count_matching("report", None), total);
+    }
+
+    #[test]
+    fn chief1011_index_hostile_arithmetic() {
+        let status = IndexStatus {
+            roots: Vec::new(),
+            root_count: 0,
+            entries: 0,
+            files: 0,
+            folders: 0,
+            symlinks: 0,
+            hidden: 0,
+            total_bytes: 0,
+            content_docs: 0,
+            content_terms: 0,
+            built_unix: i64::MIN,
+            truncated: false,
+            estimated_memory_bytes: 0,
+        };
+        assert_eq!(status.age_secs(0), i64::MAX);
+        assert_eq!(recency_score(i64::MIN + 1, i64::MAX), 0);
     }
 }

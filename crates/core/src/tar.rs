@@ -245,6 +245,9 @@ impl EffectivePax<'_> {
     fn get(&self, key: &str) -> Option<&str> {
         pax_get(self.pending, key).or_else(|| self.global.scalars.get(key).map(String::as_str))
     }
+    fn from_global(&self, key: &str) -> bool {
+        pax_get(self.pending, key).is_none() && self.global.scalars.contains_key(key)
+    }
     fn has_sparse_offset(&self) -> bool {
         self.global.scalars.contains_key("GNU.sparse.offset")
             || self.pending.iter().any(|(k, _)| k == "GNU.sparse.offset")
@@ -282,6 +285,12 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
     // scaling with the input size never refuses them; only
     // global re-expansion can exhaust this.
     let mut sparse_records_left = (data.len() / 8).max(65_536);
+    // Same cumulative idea for the other global re-expansions:
+    // a global GNU.sparse.map is reparsed/retained per entry and
+    // global path/linkpath cloned per entry. Charge map numbers
+    // and cloned global name bytes against an input-scaled
+    // budget; per-file values are already proportional.
+    let mut global_expansion_left = data.len().saturating_mul(4).max(1 << 20);
     // Lazily computed last nonzero offset, so a run of zero blocks
     // does not rescan the whole tail per block (quadratic on a
     // hostile mostly-zero archive).
@@ -373,6 +382,16 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
             name = long;
         }
         if let Some(path) = pax.get("path") {
+            if pax.from_global("path") {
+                global_expansion_left =
+                    global_expansion_left
+                        .checked_sub(path.len())
+                        .ok_or_else(|| {
+                            ArchiveError::LimitExceeded(
+                                "tar global pax expansion budget exceeded".to_string(),
+                            )
+                        })?;
+            }
             name = path.to_string();
         }
 
@@ -388,6 +407,15 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
             link_name = Some(long);
         }
         if let Some(linkpath) = pax.get("linkpath") {
+            if pax.from_global("linkpath") {
+                global_expansion_left = global_expansion_left
+                    .checked_sub(linkpath.len())
+                    .ok_or_else(|| {
+                        ArchiveError::LimitExceeded(
+                            "tar global pax expansion budget exceeded".to_string(),
+                        )
+                    })?;
+            }
             link_name = Some(linkpath.to_string());
         }
 
@@ -462,7 +490,7 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
             }
             entry_data_offset = ext_pos;
             size = real_size;
-            stored_size = map.iter().map(|(_, l)| l).sum();
+            stored_size = sparse_stored_size(&map)?;
             sparse = Some(map);
             entries.push(TarEntry {
                 name,
@@ -497,7 +525,7 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
                     let map = parse_sparse_map_text(&data[data_start..data_end])?;
                     let map_bytes = sparse_map_text_len(&data[data_start..data_end])?;
                     entry_data_offset = data_start + map_bytes.div_ceil(BLOCK) * BLOCK;
-                    stored_size = map.iter().map(|(_, l)| l).sum();
+                    stored_size = sparse_stored_size(&map)?;
                     sparse = Some(map);
                 }
                 _ => {
@@ -515,6 +543,15 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
                     .map_err(|_| ArchiveError::Invalid("sparse size"))?;
             }
             let map_str = pax.get("GNU.sparse.map").unwrap();
+            if pax.from_global("GNU.sparse.map") {
+                global_expansion_left = global_expansion_left
+                    .checked_sub(map_str.len())
+                    .ok_or_else(|| {
+                        ArchiveError::LimitExceeded(
+                            "tar global pax expansion budget exceeded".to_string(),
+                        )
+                    })?;
+            }
             let nums: Vec<u64> = map_str
                 .split(',')
                 .map(|s| s.trim().parse())
@@ -524,7 +561,7 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
                 return Err(ArchiveError::Invalid("GNU.sparse.map odd length"));
             }
             let map: Vec<(u64, u64)> = nums.chunks(2).map(|c| (c[0], c[1])).collect();
-            stored_size = map.iter().map(|(_, l)| l).sum();
+            stored_size = sparse_stored_size(&map)?;
             sparse = Some(map);
         } else if pax.has_sparse_offset() {
             // 0.0: repeated offset/numbytes record pairs.
@@ -563,7 +600,7 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
                     _ => {}
                 }
             }
-            stored_size = map.iter().map(|(_, l)| l).sum();
+            stored_size = sparse_stored_size(&map)?;
             sparse = Some(map);
         }
 
@@ -584,6 +621,16 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
     Ok(entries)
 }
 
+/// Total stored chunk bytes of a sparse map. Chunk lengths
+/// are hostile u64s; a plain sum overflowed at list time
+/// (panic in debug, wrap past the extraction ratio budget
+/// in release).
+fn sparse_stored_size(map: &[(u64, u64)]) -> Result<u64> {
+    map.iter()
+        .try_fold(0u64, |a, &(_, len)| a.checked_add(len))
+        .ok_or(ArchiveError::Invalid("sparse stored size overflow"))
+}
+
 fn sparse_map_text_len(data: &[u8]) -> Result<usize> {
     // Lines: count, then 2*count numbers. Return bytes through the last
     // newline of the map.
@@ -597,7 +644,10 @@ fn sparse_map_text_len(data: &[u8]) -> Result<usize> {
                     .ok()
                     .and_then(|s| s.trim().parse().ok())
                     .ok_or(ArchiveError::Invalid("sparse map count"))?;
-                needed = 1 + count * 2;
+                needed = count
+                    .checked_mul(2)
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or(ArchiveError::Invalid("sparse map count"))?;
             }
             if lines == needed {
                 return Ok(i + 1);
@@ -659,11 +709,14 @@ pub fn read_tar_entry(data: &[u8], entry: &TarEntry) -> Result<Vec<u8>> {
                     .checked_add(len as usize)
                     .filter(|&e| e <= data.len())
                     .ok_or(ArchiveError::Invalid("tar truncated in sparse data"))?;
-                let dst_end = (off + len) as usize;
-                if dst_end > out.len() {
-                    return Err(ArchiveError::Invalid("sparse chunk past end of file"));
-                }
-                out[off as usize..dst_end].copy_from_slice(&data[src..src_end]);
+                let dst_start = usize::try_from(off)
+                    .map_err(|_| ArchiveError::Invalid("sparse chunk past end of file"))?;
+                let dst_end = off
+                    .checked_add(len)
+                    .and_then(|end| usize::try_from(end).ok())
+                    .filter(|&end| end <= out.len())
+                    .ok_or(ArchiveError::Invalid("sparse chunk past end of file"))?;
+                out[dst_start..dst_end].copy_from_slice(&data[src..src_end]);
                 src = src_end;
             }
             Ok(out)
@@ -717,8 +770,7 @@ pub fn extract_tar_progress_with_report(
     let total: u64 = entries
         .iter()
         .filter(|e| e.kind == TarKind::File)
-        .map(|e| e.size)
-        .sum();
+        .fold(0u64, |acc, e| acc.saturating_add(e.size));
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
@@ -753,7 +805,7 @@ pub fn extract_tar_progress_with_report(
                                 .checked_add(len as usize)
                                 .filter(|&e| e <= data.len())
                                 .ok_or(ArchiveError::Invalid("tar truncated in sparse data"))?;
-                            if off + len > entry.size {
+                            if off.checked_add(len).is_none_or(|end| end > entry.size) {
                                 return Err(ArchiveError::Invalid("sparse chunk past end of file"));
                             }
                             file.seek(SeekFrom::Start(off))?;
@@ -777,7 +829,7 @@ pub fn extract_tar_progress_with_report(
                     }
                 }
                 written.push(path);
-                done += entry.size;
+                done = done.saturating_add(entry.size);
             }
             _ => {
                 // Links/devices/fifos: deliberately not created.
@@ -2115,5 +2167,30 @@ mod tests {
             }
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn chief1011_sparse_overflow_refused() {
+        // Stored-size sum overflow at list time.
+        assert!(sparse_stored_size(&[(0, u64::MAX), (0, 1)]).is_err());
+        assert_eq!(sparse_stored_size(&[(0, 3), (9, 4)]).unwrap(), 7);
+        // Sparse map text count whose 2*count+1 overflows.
+        let text = format!("{}\n0\n1\n", usize::MAX);
+        assert!(sparse_map_text_len(text.as_bytes()).is_err());
+        // Chunk offset+length overflow in read: hand-built
+        // entry with a wrapping chunk must error, not panic
+        // slicing the output.
+        let entry = TarEntry {
+            name: "x".into(),
+            kind: TarKind::File,
+            size: 16,
+            mode: 0o644,
+            mtime: 0,
+            link_name: None,
+            data_offset: 0,
+            stored_size: 2,
+            sparse: Some(vec![(u64::MAX - 1, 2)]),
+        };
+        assert!(read_tar_entry(b"ab", &entry).is_err());
     }
 }

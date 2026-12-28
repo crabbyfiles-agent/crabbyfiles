@@ -52,6 +52,74 @@ refused or truncated by an explicit bound, noted below.
 - Regression tests for every fix above
   (`chief1541_lane5b_tests` in each touched file).
 
+### Chief 1011/1111 cycles 2026-12-28 lane 2: Explorer/catalog -- hostile-input residuals
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Offline/headless evidence only; real-hardware proof owed.
+Self-audit fix-forward on #2344 (including Remy's post-merge
+request-changes: PDF shared generation-token memoization,
+7z substream size-sum overflow, PDF /Size truncation past
+u32, single-root trash prune root check) plus archive/
+metadata/search/trash/thumbnail/catalog hostile-input
+audit, resumed and completed in the 1111 cycle. Semantics
+preserved except where a hostile input is now refused by an
+explicit bound, noted below.
+
+- Archives: 7z declared file/substream/digest counts must be
+  backed by remaining header bytes before per-item vectors
+  allocate; folder/substream stream-count and size sums are
+  checked (repeated size sections must partition the folder).
+  TAR sparse stored-size/chunk sums are checked and global
+  pax sparse-map/path/linkpath re-expansion is budget-capped.
+  ISO shared directory extents run under walked-record and
+  entry-path-byte budgets. Encrypted ZIP extraction parses
+  the central directory once instead of per entry. RAR
+  listing is entry-capped and unknown-size extraction charges
+  actual decoded bytes to the budget. CAB extraction decodes
+  folders only to the furthest referencing entry and evicts
+  after last use. XZ output is cumulatively capped across
+  blocks/streams; bzip2/xz/zstd gained capped decoders used
+  by DEB/RPM/single-file/7z-bzip2 paths so member budgets
+  bind during decoding, not after materialization; XZ caps
+  thread into the first filter and LZMA-alone gained a
+  capped decoder for DEB/RPM, closing the unknown-size
+  materialization residual. Extraction progress totals
+  saturate.
+- Metadata/preview: PDF xref subsection and object-number
+  overflow are checked/saturating and `/Prev` cycles visit
+  each offset once. EXIF copied value/blob bytes are budgeted
+  against TIFF size; preview EXIF labels are first-wins with
+  capped ASCII. PNG zTXt/iTXt values inflate under a 4 MiB
+  tag cap and edits match keywords without inflating. Ogg
+  tag reads stop after the comment packet and strict rewrites
+  cap packet count. CFB duplicate streams/FAT sectors are
+  deduped and FAT size is file-bounded. XML tag-name scans,
+  font name decode, MP4 box guards, SVG slice boundaries,
+  torrent totals, and Spotlight date slicing are bounded/
+  saturating instead of quadratic or panicking.
+- Search/index/collections: query term nesting is depth-
+  capped, negated content phrases tokenize once, loaded-index
+  arithmetic saturates, index roots count toward the path
+  budget, collection evaluation dedupes/nests roots under an
+  entry cap, collection roots are deduped/capped on parse,
+  and `RootSet` handles prefix-only/empty roots, shallow-root
+  depth probing, and duplicate roots without huge
+  preallocation. Saved-search counts are exact and root-aware
+  (no 100k-hit undercount), though still computed per visible
+  row on draw.
+- Trash/thumbnails: symlinked `files/`/`info/` parents are
+  refused, prune identity binds type/file/dir counts and
+  fails closed on truncated sizing, single-root apply checks
+  candidate root, duplicate candidates are consumed, orphan
+  purge rechecks pairing, and empty sweeps only its snapshot.
+  Sort/fingerprint allocation is cached/streamed. Oversized
+  thumbnail replacement drops the stale entry.
+- Known residuals: trash pathname check-then-delete is
+  narrowed but not quarantine/inode-bound; alias trash roots
+  are not canonicalized; RAR4 VM-filter and solid-window
+  quadratics and saved-search count caching remain for a
+  later cycle.
+
 ### Chief 1411 lane 2: Mail/Calendar/Notes -- hostile-input bounds and quadratic fixes
 
 AI-assisted, Roshan-directed. No new dependencies; CI off.
@@ -517,7 +585,6 @@ ordering, first-wins and dropped/error counts are pinned.
   validation, and taskbar primary-click window dedupe --
   all places unknown or forged entries were inserted into
   a Vec and rescanned per line/row.
-
 
 ### Chief 0741 cycle 2026-12-28 lane 2: Explorer/catalog -- XMP/PDF quadratics, collections, trash prune
 

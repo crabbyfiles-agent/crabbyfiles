@@ -91,6 +91,16 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Value of one hex digit byte, either case; `None` otherwise.
+pub fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Hex decoding for test fixtures: two digits per byte, panicking
 /// on malformed input exactly as the local test helpers did.
 pub fn unhex(s: &str) -> Vec<u8> {
@@ -665,6 +675,11 @@ pub fn url_encode(s: &str) -> String {
     out
 }
 
+/// Whether `value` is finite and inside `[lo, hi]`.
+pub fn finite_in(value: f64, lo: f64, hi: f64) -> bool {
+    value.is_finite() && value >= lo && value <= hi
+}
+
 /// Clamp finite `v` into `[lo, hi]`; non-finite values yield `fallback`.
 pub fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
     if v.is_finite() {
@@ -774,12 +789,13 @@ mod tests {
         canonical_u32_option, canonical_u64_len20_option, canonical_u64_option,
         canonical_usize_option, clamp_boundary, clean_line, escape_field,
         escape_field_replace_chain, escape_pipe_comma_field, escape_pipe_field, find_bytes,
-        finite_clamp, fold_line, hex_encode, is_format_char, is_word_char, json_quote, money,
-        one_of_field, parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
-        parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, reject_duplicate, skip_ws,
-        truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode, utf8_len,
-        valid_object_path, valid_record_text, valid_record_text_short, valid_store_text,
-        valid_store_text_short, wide, write_json_string, yes_no_field,
+        finite_clamp, finite_in, fold_line, hex_encode, hex_val, is_format_char, is_word_char,
+        json_quote, money, one_of_field, parse_bool, parse_canonical_u64_field,
+        parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
+        plain_uint, reject_duplicate, skip_ws, truncate_bytes, truncate_bytes_string,
+        unescape_field, unhex, url_encode, utf8_len, valid_object_path, valid_record_text,
+        valid_record_text_short, valid_store_text, valid_store_text_short, wide, write_json_string,
+        yes_no_field,
     };
 
     #[test]
@@ -1245,6 +1261,20 @@ mod tests {
     }
 
     #[test]
+    fn finite_in_pins_bounds_and_rejects_non_finite() {
+        assert!(finite_in(0.0, 0.0, 1.0));
+        assert!(finite_in(1.0, 0.0, 1.0));
+        assert!(finite_in(0.5, 0.0, 1.0));
+        assert!(!finite_in(-0.5, 0.0, 1.0));
+        assert!(!finite_in(1.5, 0.0, 1.0));
+        assert!(!finite_in(f64::NAN, 0.0, 1.0));
+        assert!(!finite_in(f64::INFINITY, 0.0, 1.0));
+        assert!(!finite_in(f64::NEG_INFINITY, 0.0, 1.0));
+        // Empty range admits nothing, as in the copies this replaces.
+        assert!(!finite_in(0.5, 1.0, 0.0));
+    }
+
+    #[test]
     fn finite_clamp_clamps_finite_and_falls_back_otherwise() {
         assert_eq!(finite_clamp(0.5, 0.0, 1.0, 0.25), 0.5);
         assert_eq!(finite_clamp(-1.0, 0.0, 1.0, 0.25), 0.0);
@@ -1341,6 +1371,19 @@ mod tests {
         assert_eq!(truncate_bytes_string("aé", 2), "a");
         assert_eq!(truncate_bytes_string("aé", 3), "aé");
         assert_eq!(truncate_bytes_string("", 0), "");
+    }
+
+    #[test]
+    fn hex_val_pins_digit_ranges_and_rejects_others() {
+        assert_eq!(hex_val(b'0'), Some(0));
+        assert_eq!(hex_val(b'9'), Some(9));
+        assert_eq!(hex_val(b'a'), Some(10));
+        assert_eq!(hex_val(b'f'), Some(15));
+        assert_eq!(hex_val(b'A'), Some(10));
+        assert_eq!(hex_val(b'F'), Some(15));
+        for bad in [b'g', b'G', b'/', b':', b' ', 0, 255] {
+            assert_eq!(hex_val(bad), None, "{bad}");
+        }
     }
 
     #[test]

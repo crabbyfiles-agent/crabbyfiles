@@ -244,7 +244,7 @@ pub use archive::{
     DeflateStreamWriter, ExtractionBudget, ExtractionLimits, ExtractionReport, MtimeRestorer,
     MtimeWarning, ZipEntry, ZipStreamWriter, ZipWriter,
 };
-pub use bzip2::{decode_bzip2, is_bzip2};
+pub use bzip2::{decode_bzip2, decode_bzip2_capped, is_bzip2};
 pub use cab::{is_cab, list_cab, read_cab_entry, CabCompression, CabEntry};
 pub use checksum::{
     build_manifest, create_manifest, find_manifest, format_manifest, is_manifest_name,
@@ -436,8 +436,8 @@ pub use tar::{
     gzip_filename, gzip_mtime, is_gzip, list_tar, list_tar_gz, looks_like_tar, read_tar_entry,
     write_tar_file, write_tar_gz_file, TarEntry, TarKind, TarWriter,
 };
-pub use xz::{decode_xz, encode_xz, is_xz};
-pub use zstd::{decode_zstd, is_zstd};
+pub use xz::{decode_xz, decode_xz_capped, encode_xz, is_xz};
+pub use zstd::{decode_zstd, decode_zstd_capped, is_zstd};
 
 pub use preview::{
     detect_encoding, image_metadata, metadata_for, metadata_from_bytes, mp4_metadata, parse_exif,

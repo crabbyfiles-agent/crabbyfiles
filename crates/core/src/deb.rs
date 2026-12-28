@@ -170,10 +170,10 @@ fn decode_tar_member(bytes: &[u8], compression: &str, cap: u64) -> Result<Vec<u8
     let inner = match compression {
         "none" => bytes.to_vec(),
         "gzip" => crate::tar::gunzip_capped(bytes, limit)?,
-        "bzip2" => crate::bzip2::decode_bzip2(bytes)?,
-        "xz" => crate::xz::decode_xz(bytes)?,
-        "lzma" => crate::lzma::decode_lzma_alone(bytes)?,
-        "zstd" => crate::zstd::decode_zstd(bytes)?,
+        "bzip2" => crate::bzip2::decode_bzip2_capped(bytes, limit)?,
+        "xz" => crate::xz::decode_xz_capped(bytes, limit)?,
+        "lzma" => crate::lzma::decode_lzma_alone_capped(bytes, limit)?,
+        "zstd" => crate::zstd::decode_zstd_capped(bytes, limit)?,
         _ => return Err(ArchiveError::Unsupported("deb member compression")),
     };
     if inner.len() as u64 > cap {

@@ -508,10 +508,10 @@ pub fn rpm_payload(data: &[u8]) -> Result<Vec<u8>> {
     let compressor = package.info.payload_compressor.as_deref().unwrap_or("gzip");
     let inner = match compressor {
         "gzip" => crate::tar::gunzip_capped(payload, cap)?,
-        "bzip2" => crate::bzip2::decode_bzip2(payload)?,
-        "xz" => crate::xz::decode_xz(payload)?,
-        "lzma" => crate::lzma::decode_lzma_alone(payload)?,
-        "zstd" => crate::zstd::decode_zstd(payload)?,
+        "bzip2" => crate::bzip2::decode_bzip2_capped(payload, cap)?,
+        "xz" => crate::xz::decode_xz_capped(payload, cap)?,
+        "lzma" => crate::lzma::decode_lzma_alone_capped(payload, cap)?,
+        "zstd" => crate::zstd::decode_zstd_capped(payload, cap)?,
         "lz4" => crate::lz4::decode_lz4_capped(payload, cap)?,
         "none" | "" => payload.to_vec(),
         _ => return Err(ArchiveError::Unsupported("rpm payload compressor")),
