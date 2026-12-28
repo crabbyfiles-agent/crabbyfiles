@@ -274,7 +274,7 @@ fn collect_picker_entries(
     filter: &AcceptFilter,
 ) -> Vec<FileEntry> {
     let mut out = Vec::new();
-    for cand in candidates {
+    for cand in candidates.take(MAX_PICKER_EXAMINED_ENTRIES) {
         if out.len() >= MAX_PICKER_ENTRIES {
             break;
         }
