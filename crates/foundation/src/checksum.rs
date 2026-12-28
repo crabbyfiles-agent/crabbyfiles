@@ -97,11 +97,22 @@ pub fn below_max1(value: u64, n: usize) -> usize {
     (value % n.max(1) as u64) as usize
 }
 
+/// Draw once and reduce below `n`; `n == 0` yields 0 without
+/// drawing, so generator state does not advance, matching
+/// the local `below` copies this replaces.
+pub fn below_with(n: usize, draw: impl FnOnce() -> u64) -> usize {
+    if n == 0 {
+        0
+    } else {
+        (draw() % n as u64) as usize
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        adler32, adler32_chunked, below_max1, crc32, png_chunk, xorshift64_below, xorshift64_next,
-        xorshift64star_next,
+        adler32, adler32_chunked, below_max1, below_with, crc32, png_chunk, xorshift64_below,
+        xorshift64_next, xorshift64star_next,
     };
 
     #[test]
@@ -169,6 +180,22 @@ mod tests {
         assert_eq!(below_max1(7, 7), 0);
         assert_eq!(below_max1(8, 7), 1);
         assert_eq!(below_max1(u64::MAX, 10), 5);
+    }
+
+    #[test]
+    fn below_with_never_draws_on_zero_and_pins_modulo() {
+        let mut draws = 0;
+        assert_eq!(
+            below_with(0, || {
+                draws += 1;
+                u64::MAX
+            }),
+            0
+        );
+        assert_eq!(draws, 0);
+        assert_eq!(below_with(1, || 7), 0);
+        assert_eq!(below_with(7, || 8), 1);
+        assert_eq!(below_with(10, || u64::MAX), 5);
     }
 
     #[test]
