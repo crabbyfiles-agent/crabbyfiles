@@ -406,9 +406,13 @@ pub(crate) fn parse_http_listing(html: &str) -> Vec<RemoteEntry> {
         if name.is_empty() || name.contains('/') || name == "." || name == ".." {
             continue;
         }
-        if !seen.insert(name.clone()) {
+        // Contains-then-insert: duplicates (the repeat-heavy
+        // hostile case) allocate nothing; only first
+        // occurrences clone into the set.
+        if seen.contains(&name) {
             continue;
         }
+        seen.insert(name.clone());
         out.push(RemoteEntry {
             name,
             is_dir,
@@ -5321,6 +5325,22 @@ mod tests {
     }
 
     #[test]
+    fn http_listing_dedup_case_variants_and_empty() {
+        // Dedup is exact/case-sensitive: A.txt and a.txt are
+        // distinct children on a case-sensitive server, both
+        // kept in first-occurrence order; exact repeats drop.
+        let html = "<a href=\"A.txt\">x</a><a href=\"a.txt\">x</a>\
+                    <a href=\"A.txt\">x</a><a href=\"a.txt/\">x</a>";
+        let entries = parse_http_listing(html);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["A.txt", "a.txt"]);
+        assert!(entries.iter().all(|e| !e.is_dir));
+        // Empty / link-free pages list nothing.
+        assert!(parse_http_listing("").is_empty());
+        assert!(parse_http_listing("<html>no links</html>").is_empty());
+    }
+
+    #[test]
     fn unique_new_folder_name_probes_in_order() {
         let numbered = |n: usize| format!("New folder ({n})");
         assert_eq!(
@@ -5334,6 +5354,11 @@ mod tests {
                 numbered
             ),
             "New folder (4)"
+        );
+        // Empty listing: the base name is free.
+        assert_eq!(
+            unique_new_folder_name([].into_iter(), "New folder".into(), numbered),
+            "New folder"
         );
         // A gap is used, not skipped: (2) free while (3) taken.
         assert_eq!(

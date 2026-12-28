@@ -444,7 +444,8 @@ impl App {
         // a pointer drag can hover), excluding the dragged items.
         // Dragged paths go in a set first: selecting most of a
         // huge folder must not scan the selection per subfolder.
-        let dragged: HashSet<&Path> = paths.iter().map(|p| p.as_path()).collect();
+        let mut dragged: HashSet<&Path> = HashSet::with_capacity(paths.len());
+        dragged.extend(paths.iter().map(|p| p.as_path()));
         let mut subs: Vec<PathBuf> = self
             .tab_ref()
             .visible

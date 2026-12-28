@@ -345,13 +345,21 @@ impl JsonParser<'_> {
                 if self.chars.peek() == Some(&'}') {
                     self.chars.next();
                 } else {
+                    // Duplicate keys refused by set, not a
+                    // rescan per key: a hostile 1 MiB manifest
+                    // object with tens of thousands of keys
+                    // must not parse quadratically. The error
+                    // still fires before the duplicate's value
+                    // is parsed, exactly as the scan did.
+                    let mut seen_keys: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
                     loop {
                         self.skip_ws();
                         let key = match self.value()? {
                             Json::Str(s) => s,
                             _ => return invalid("object key must be a string"),
                         };
-                        if pairs.iter().any(|(k, _): &(String, Json)| *k == key) {
+                        if !seen_keys.insert(key.clone()) {
                             return invalid(format!("duplicate object key {key:?}"));
                         }
                         self.expect(':')?;
@@ -1136,6 +1144,26 @@ mod tests {
         assert!(parse_json(b"{\"a\":1.5}").is_err()); // floats refused
         assert!(parse_json(b"{\"a\":1,\"a\":2}").is_err()); // dup keys
         assert!(parse_json(b"{\"a\":}").is_err());
+        // Case-variant keys are distinct; nested objects get
+        // their own duplicate scope; empty object parses.
+        assert!(parse_json(b"{\"a\":1,\"A\":2}").is_ok());
+        assert!(parse_json(b"{\"a\":{\"a\":1},\"b\":{\"a\":2}}").is_ok());
+        assert!(parse_json(b"{\"a\":{\"x\":1,\"x\":2}}").is_err());
+        assert_eq!(parse_json(b"{}").unwrap(), Json::Object(Vec::new()));
+        // Duplicate error fires before the duplicate's value
+        // is parsed, exactly as the old scan did.
+        let err = parse_json(b"{\"a\":1,\"a\":}").unwrap_err();
+        assert!(err.to_string().contains("duplicate object key"), "{err}");
+        // Many keys parse (set, not quadratic rescan).
+        let mut text = String::from("{");
+        for i in 0..5_000 {
+            if i > 0 {
+                text.push(',');
+            }
+            text.push_str(&format!("\"k{i}\":{i}"));
+        }
+        text.push('}');
+        assert!(parse_json(text.as_bytes()).is_ok());
     }
 
     fn temp_dir(name: &str) -> PathBuf {

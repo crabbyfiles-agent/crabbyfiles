@@ -950,18 +950,22 @@ impl App {
         if buffer.chars().count() > 64 {
             buffer = buffer.chars().take(64).collect();
         }
-        let names: Vec<String> = {
+        // Borrowed names: cloning every visible name per
+        // keystroke is O(folder) allocations in a huge
+        // folder; only the matched name is cloned, and the
+        // borrows end before selection mutates state.
+        let (hit, matched) = {
             let tab = self.tab_ref();
-            tab.visible
+            let refs: Vec<&str> = tab
+                .visible
                 .iter()
                 .filter_map(|&i| tab.entries.get(i))
-                .map(|e| e.name.clone())
-                .collect()
+                .map(|e| e.name.as_str())
+                .collect();
+            let hit = typeahead_match(&refs, &buffer, tab.anchor);
+            let matched = hit.map(|vi| refs[vi].to_string());
+            (hit, matched)
         };
-        let refs: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
-        let current = self.tab_ref().anchor;
-        let hit = typeahead_match(&refs, &buffer, current);
-        let matched = hit.map(|vi| names[vi].clone());
         if let Some(vi) = hit {
             self.select_click(vi, Modifiers::NONE);
             self.sync_kb_focus_row(vi);

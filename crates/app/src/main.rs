@@ -933,6 +933,11 @@ struct App {
     /// execution needs the two-step Enter confirmation below.
     dup_rule: crabby_core::KeepRule,
     dup_plan: Option<crabby_core::DuplicatePlan>,
+    /// Removal paths of `dup_plan`, cached when the plan is
+    /// rebuilt so drawing keep/trash markers is a set probe
+    /// per visible row, not a whole-plan scan per row.
+    /// Cleared wherever `dup_plan` is cleared.
+    dup_remove_set: HashSet<PathBuf>,
     /// True after the first Enter in the duplicate view: the
     /// plan is shown as a confirmation prompt and a second Enter
     /// executes it. Any rule change or Esc disarms it.
@@ -1158,6 +1163,7 @@ impl App {
             dup_view: None,
             dup_rule: crabby_core::KeepRule::default(),
             dup_plan: None,
+            dup_remove_set: HashSet::new(),
             dup_confirm: false,
             dup_job: None,
             dup_detect: None,

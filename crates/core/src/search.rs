@@ -692,6 +692,12 @@ fn parse_term(raw: &str, allow_content: bool) -> Option<Term> {
                 list.push(ext.to_string());
             }
         }
+        // Sorted for binary-search membership per entry (a
+        // long ext: list over a large index must not be a
+        // linear scan per entry). Membership is the only
+        // observable: reordered ext: terms are the same
+        // constraint and now also collapse as duplicates.
+        list.sort_unstable();
         return Some(if list.is_empty() {
             Term::Never
         } else {
@@ -864,6 +870,10 @@ pub(crate) struct MatchFields<'a> {
 struct MatchCache {
     name_lower: Option<String>,
     day: Option<String>,
+    /// Lowercased, backslash-normalized path, shared by
+    /// every `path:` term (incl. negated/OR recursion)
+    /// instead of recomputed per term per entry.
+    path_normalized: Option<String>,
 }
 
 impl Term {
@@ -881,18 +891,21 @@ impl Term {
                     .name_lower
                     .get_or_insert_with(|| entry.name.to_lowercase()),
             ),
-            Term::PathSubstring(term) => {
-                let lossy = entry.path.to_string_lossy();
-                let lower = lower_cow(&lossy);
-                // `replace` allocates even with nothing to
-                // replace; only pay for it when a backslash is
-                // actually present. Result is identical either way.
-                if lower.contains('\\') {
-                    lower.replace('\\', "/").contains(term.as_str())
-                } else {
-                    lower.contains(term.as_str())
-                }
-            }
+            Term::PathSubstring(term) => cache
+                .path_normalized
+                .get_or_insert_with(|| {
+                    let lossy = entry.path.to_string_lossy();
+                    let lower = lower_cow(&lossy);
+                    // `replace` allocates even with nothing to
+                    // replace; only pay for it when a backslash
+                    // is actually present. Identical either way.
+                    if lower.contains('\\') {
+                        lower.replace('\\', "/")
+                    } else {
+                        lower.into_owned()
+                    }
+                })
+                .contains(term.as_str()),
             // Negated content is deferred to the caller's content
             // check (like positive content); every other negated
             // term inverts its inner match.
@@ -900,7 +913,10 @@ impl Term {
                 matches!(**inner, Term::Content(_)) || !inner.matches_cached(entry, cache)
             }
             Term::Or(parts) => parts.iter().any(|t| t.matches_cached(entry, cache)),
-            Term::Ext(exts) => exts.iter().any(|e| e == entry.extension),
+            // Sorted at parse time; binary-search membership.
+            Term::Ext(exts) => exts
+                .binary_search_by(|e| e.as_str().cmp(entry.extension))
+                .is_ok(),
             Term::Size(filter) => match filter {
                 SizeFilter::GreaterThan(v) => entry.size > *v,
                 SizeFilter::LessThan(v) => entry.size < *v,
@@ -1762,6 +1778,50 @@ mod tests {
         );
         assert!(names(index.search("folder:")).contains(&"empty-folder".to_string()));
         assert!(names(index.search("empty: file:")).contains(&"notes.txt".to_string()));
+    }
+
+    #[test]
+    fn ext_sorted_membership_and_path_cache_semantics() {
+        let (_dir, index) = sample_index();
+        // Long ext list: match buried among many, duplicates
+        // and case variants collapse, order does not matter.
+        // (Kept under MAX_QUERY_TERM_CHARS: past the cap the
+        // whole term is Never by design.)
+        let mut exts: Vec<String> = (0..200).map(|i| format!("e{i}")).collect();
+        exts.push("PDF".into());
+        exts.push("pdf".into());
+        exts.extend((0..200).rev().map(|i| format!("e{i}")));
+        let query = format!("ext:{}", exts.join(";"));
+        assert_eq!(
+            names(index.search(&query)),
+            ["report-2026.pdf", "report-draft.pdf"]
+        );
+        assert_eq!(names(index.search("ext:png;jpg")), ["cat.jpg", "dog.png"]);
+        // Reordered ext terms are the same constraint and
+        // collapse as duplicates.
+        assert_eq!(
+            parse_query("ext:jpg;png ext:png;jpg"),
+            parse_query("ext:png;jpg")
+        );
+        // Empty / wildcard ext still matches nothing.
+        assert!(index.search("ext:;").is_empty());
+        assert!(index.search("ext:*").is_empty());
+        assert!(index.search("ext:zzz").is_empty());
+        // Multiple path terms share the normalized path:
+        // backslashes, case, negation, and OR all agree.
+        let fields = MatchFields {
+            name: "Report.PDF",
+            path: Path::new(r"C:\Users\Demo\Report.PDF"),
+            is_dir: false,
+            size: 1,
+            modified_unix: 0,
+            extension: "pdf",
+        };
+        assert!(parse_query(r"path:users/demo path:report.pdf").matches_fields(&fields));
+        assert!(parse_query(r"path:USERS\DEMO !path:secret").matches_fields(&fields));
+        assert!(!parse_query("path:demo !path:report").matches_fields(&fields));
+        assert!(parse_query("(path:secret|path:demo) path:report").matches_fields(&fields));
+        assert!(!parse_query("path:demo path:secret").matches_fields(&fields));
     }
 
     #[test]

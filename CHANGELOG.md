@@ -6,6 +6,46 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0041 cycle 2026-12-28 lane 2: Explorer/catalog -- hostile-amplification and quadratic bundle
+
+Semantics-preserving throughout (AI-assisted,
+Roshan-directed); each site has a pinning test. Also closes
+the non-blocking cross-review notes on merged #2216.
+
+- Cross-review residuals (#2216): cleanup category counts
+  are computed lazily on the first visible header and the
+  bucket/count arrays derive their size from
+  `CleanupCategory::ALL`; HTTP-listing and completion dedup
+  clone only on first occurrence; trash/depth/shelf/tag
+  sets pre-size from known lengths; case-variant,
+  empty-input, path-normalization, and trash-key
+  Hash/Eq identity pins added.
+- 7z reader: a declared substream total past the file cap
+  is refused before any allocation proportional to it
+  (CRC digests, default-size fill); a huge count later
+  overwritten by a small one still parses.
+- Debian `md5sums` verification: duplicate-path detection
+  and payload lookup are indexed (first eligible regular
+  file wins, report order unchanged) instead of two
+  quadratic scans at the 100k-line cap.
+- Search: `ext:` lists sort at parse time for binary-search
+  membership per entry (reordered terms collapse as the
+  same constraint); `path:` terms share one normalized
+  path per entry instead of recomputing it per term.
+- Update manifest JSON: duplicate object keys are refused
+  by set instead of a rescan per key (error still fires
+  before the duplicate's value parses).
+- Duplicate view: keep/trash markers probe a removal set
+  cached when the plan is rebuilt (`DuplicatePlan::
+  remove_set`) instead of rescanning the whole plan per
+  visible row per draw.
+- Watch row updates index the folder's wanted rows once
+  (first duplicate entry wins; batch order, re-stat, and
+  reload escalation unchanged) instead of a listing scan
+  per edited path per tab.
+- Type-ahead borrows visible names instead of cloning
+  every name per keystroke; only the match is cloned.
+
 ### Chief 2341 cycle 2026-12-27 lane 5: Shell/Search/notifications -- quadratic and hostile-amplification bundle
 
 Semantics-preserving throughout (AI-assisted,

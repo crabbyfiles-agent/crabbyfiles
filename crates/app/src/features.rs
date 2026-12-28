@@ -2568,6 +2568,7 @@ impl App {
         });
         self.dup_view = Some(Vec::new());
         self.dup_plan = None;
+        self.dup_remove_set.clear();
         self.dup_detect = None;
         self.dup_confirm = false;
         self.overlay_scroll = 0.0;
@@ -2597,6 +2598,7 @@ impl App {
         if report.cancelled {
             self.dup_view = None;
             self.dup_plan = None;
+            self.dup_remove_set.clear();
             self.dup_detect = None;
             self.tab().status = i18n::t("dup.cancelled");
             return true;
@@ -2676,13 +2678,19 @@ impl App {
     /// confirmed no longer exists.
     pub(crate) fn rebuild_dup_plan(&mut self) {
         if let Some(groups) = &self.dup_view {
-            self.dup_plan = Some(build_plan(
+            let plan = build_plan(
                 groups,
                 &PlanOptions {
                     rule: self.dup_rule,
                     ..Default::default()
                 },
-            ));
+            );
+            self.dup_remove_set = plan
+                .remove_set()
+                .into_iter()
+                .map(|p| p.to_path_buf())
+                .collect();
+            self.dup_plan = Some(plan);
         }
         self.dup_confirm = false;
         self.rebuild_dup_detect();
@@ -2792,6 +2800,7 @@ impl App {
         }
         self.dup_view = None;
         self.dup_plan = None;
+        self.dup_remove_set.clear();
         self.dup_detect = None;
         self.reload();
     }
@@ -3125,7 +3134,9 @@ impl App {
                     // Keep/trash marker from the cleanup plan so
                     // the confirmation shows exactly what moves.
                     let (marker, color) = match &self.dup_plan {
-                        Some(plan) if plan.removes(path) => (i18n::t("dup.marker_trash"), t.danger),
+                        Some(_) if self.dup_remove_set.contains(path) => {
+                            (i18n::t("dup.marker_trash"), t.danger)
+                        }
                         Some(_) => (i18n::t("dup.marker_keep"), t.accent),
                         None => (String::new(), t.text),
                     };
@@ -5543,6 +5554,7 @@ impl App {
                 }
                 self.dup_view = None;
                 self.dup_plan = None;
+                self.dup_remove_set.clear();
                 self.dup_detect = None;
                 self.dup_confirm = false;
                 self.treemap = None;
@@ -5974,5 +5986,42 @@ mod shortcut_docs_tests {
                  in docs/USER_GUIDE.md"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod dup_remove_cache_tests {
+    use crate::App;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    #[test]
+    fn rebuild_dup_plan_refreshes_remove_cache() {
+        let mut app = App::new();
+        app.dup_view = Some(vec![crabby_core::DuplicateGroup {
+            size: 10,
+            sha256_hex: "00".into(),
+            paths: vec![
+                PathBuf::from("/a/x.bin"),
+                PathBuf::from("/b/x.bin"),
+                PathBuf::from("/c/x.bin"),
+            ],
+        }]);
+        app.rebuild_dup_plan();
+        let plan = app.dup_plan.as_ref().unwrap();
+        let expected: HashSet<PathBuf> = plan
+            .remove_set()
+            .into_iter()
+            .map(|p| p.to_path_buf())
+            .collect();
+        assert_eq!(expected.len(), 2);
+        assert_eq!(app.dup_remove_set, expected);
+        assert!(!app.dup_remove_set.contains(&plan.groups[0].keep));
+        // Rebuilding over an empty view empties the cache
+        // with the plan, never leaving stale trash markers.
+        app.dup_view = Some(Vec::new());
+        app.rebuild_dup_plan();
+        assert!(app.dup_plan.as_ref().unwrap().is_empty());
+        assert!(app.dup_remove_set.is_empty());
     }
 }

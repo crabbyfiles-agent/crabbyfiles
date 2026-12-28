@@ -14,6 +14,12 @@ use std::sync::Arc;
 
 const CLEAN_VISIBLE: usize = 11;
 const CLEAN_ROW_H: f32 = 34.0;
+/// Bucket/count array size, derived from the category list
+/// itself: adding a category grows the arrays with `ALL`
+/// (and the exhaustive `category_slot` match then fails to
+/// compile until its slot is added) instead of `zip(ALL, …)`
+/// silently dropping the new category.
+const CATEGORY_COUNT: usize = CleanupCategory::ALL.len();
 
 /// One flattened row: a category header (Space toggles the
 /// whole category) or one candidate (Space toggles the item).
@@ -66,7 +72,7 @@ impl CleanupDlg {
         // scan-per-category form). rows() runs on every draw,
         // click, and keypress, so it must not rescan a large
         // candidate list once per category.
-        let mut buckets: [Vec<usize>; 8] = std::array::from_fn(|_| Vec::new());
+        let mut buckets: [Vec<usize>; CATEGORY_COUNT] = std::array::from_fn(|_| Vec::new());
         for (i, cand) in report.candidates.iter().enumerate() {
             buckets[Self::category_slot(cand.category)].push(i);
         }
@@ -83,8 +89,8 @@ impl CleanupDlg {
     /// `(listed, checked)` candidate counts per category slot
     /// (ALL order), in one pass. The draw path used to rescan
     /// every candidate twice per visible category header.
-    fn category_counts(&self) -> [(usize, usize); 8] {
-        let mut counts = [(0usize, 0usize); 8];
+    fn category_counts(&self) -> [(usize, usize); CATEGORY_COUNT] {
+        let mut counts = [(0usize, 0usize); CATEGORY_COUNT];
         if let Some(report) = &self.report {
             for cand in &report.candidates {
                 let slot = &mut counts[Self::category_slot(cand.category)];
@@ -393,7 +399,10 @@ impl App {
             }
         }
         let rows = dlg.rows();
-        let category_counts = dlg.category_counts();
+        // Lazy: counts scan every candidate, so only pay for
+        // them when a category header is actually visible
+        // (a page of plain items needs no counts at all).
+        let mut category_counts: Option<[(usize, usize); CATEGORY_COUNT]> = None;
         for visible_row in 0..CLEAN_VISIBLE {
             let row_idx = dlg.scroll + visible_row;
             let Some(row) = rows.get(row_idx).copied() else {
@@ -408,8 +417,9 @@ impl App {
             match row {
                 CleanRow::Category(category) => {
                     let total = report.total_for(category);
-                    let (listed_in_cat, checked_in_cat) =
-                        category_counts[CleanupDlg::category_slot(category)];
+                    let (listed_in_cat, checked_in_cat) = category_counts
+                        .get_or_insert_with(|| dlg.category_counts())
+                        [CleanupDlg::category_slot(category)];
                     let mark = if checked_in_cat == 0 {
                         "[ ]"
                     } else if checked_in_cat == listed_in_cat {

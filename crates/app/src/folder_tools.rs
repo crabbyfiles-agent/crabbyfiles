@@ -1073,5 +1073,23 @@ mod tests {
         assert_eq!(map[Path::new("/b/x")], Path::new("/a/x"));
         assert_eq!(map[Path::new("/b/y")], Path::new("/a/y"));
         assert!(!map.contains_key(Path::new("/b/z")));
+        // Empty plan indexes to an empty map.
+        assert!(first_source_by_dest(std::iter::empty()).is_empty());
+        // Path Hash/Eq normalization is load-bearing: a
+        // destination spelled with a repeated separator is
+        // the same key (first move still wins), and lookup
+        // by either spelling finds it.
+        let moves = [
+            (PathBuf::from("/a/x"), PathBuf::from("/b//x")),
+            (PathBuf::from("/a/z"), PathBuf::from("/b/x")),
+        ];
+        let map = first_source_by_dest(
+            moves
+                .iter()
+                .map(|(from, to)| (from.as_path(), to.as_path())),
+        );
+        assert_eq!(map.len(), 1);
+        assert_eq!(map[Path::new("/b/x")], Path::new("/a/x"));
+        assert_eq!(map[Path::new("/b//x")], Path::new("/a/x"));
     }
 }

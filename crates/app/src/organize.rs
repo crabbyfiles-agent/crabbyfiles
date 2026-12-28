@@ -238,11 +238,9 @@ const SHELF_H: f32 = 168.0;
 /// as the old `contains` scan left them.
 pub(crate) fn shelf_add(shelf: &mut Vec<PathBuf>, paths: &[PathBuf]) -> usize {
     // Decide first (the set borrows the shelf), then push.
-    let mut seen: HashSet<&Path> = shelf.iter().map(|p| p.as_path()).collect();
-    let to_add: Vec<&PathBuf> = paths
-        .iter()
-        .filter(|p| seen.insert(p.as_path()))
-        .collect();
+    let mut seen: HashSet<&Path> = HashSet::with_capacity(shelf.len() + paths.len());
+    seen.extend(shelf.iter().map(|p| p.as_path()));
+    let to_add: Vec<&PathBuf> = paths.iter().filter(|p| seen.insert(p.as_path())).collect();
     let added = to_add.len();
     shelf.extend(to_add.into_iter().cloned());
     added
@@ -257,7 +255,8 @@ pub(crate) fn shelf_remove_paths(
     shelf_sel: &mut HashSet<PathBuf>,
     paths: &[PathBuf],
 ) {
-    let remove: HashSet<&Path> = paths.iter().map(|p| p.as_path()).collect();
+    let mut remove: HashSet<&Path> = HashSet::with_capacity(paths.len());
+    remove.extend(paths.iter().map(|p| p.as_path()));
     shelf.retain(|p| !remove.contains(p.as_path()));
     shelf_sel.retain(|p| !remove.contains(p.as_path()));
 }
@@ -283,8 +282,8 @@ pub(crate) fn common_tags(
     let mut rest = rest.into_iter();
     while !common.is_empty() {
         let Some(tags) = rest.next() else { break };
-        let present: HashSet<String> =
-            tags.iter().map(|t| t.to_ascii_lowercase()).collect();
+        let mut present: HashSet<String> = HashSet::with_capacity(tags.len());
+        present.extend(tags.iter().map(|t| t.to_ascii_lowercase()));
         common.retain(|(_, lower)| present.contains(lower));
     }
     common.into_iter().map(|(t, _)| t).collect()
@@ -2041,6 +2040,16 @@ mod tests {
         assert_eq!(sel, ["/c", "/z"].map(PathBuf::from).into());
         shelf_remove_paths(&mut shelf, &mut sel, &[]);
         assert_eq!(shelf.len(), 3);
+
+        // Path Hash/Eq normalization: /data//keep is the same
+        // shelf entry as /data/keep for add and remove.
+        let mut shelf = vec![PathBuf::from("/data/keep")];
+        assert_eq!(shelf_add(&mut shelf, &[PathBuf::from("/data//keep")]), 0);
+        assert_eq!(shelf.len(), 1);
+        let mut sel: HashSet<PathBuf> = [PathBuf::from("/data/keep")].into();
+        shelf_remove_paths(&mut shelf, &mut sel, &[PathBuf::from("/data//keep")]);
+        assert!(shelf.is_empty());
+        assert!(sel.is_empty());
 
         // Common tags: first list's order/casing/duplicates,
         // ASCII-case-insensitive membership, non-ASCII exact.
