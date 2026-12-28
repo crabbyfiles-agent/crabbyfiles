@@ -413,13 +413,18 @@ impl ConfigTree {
         } else {
             format!("{prefix}.")
         };
+        // Hash-set dedup over borrowed segments: the Vec
+        // contains scan was entries x children (4096 keys),
+        // and it allocated a String per entry even for
+        // duplicates. Sorted output is unchanged.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut out: Vec<String> = Vec::new();
         for (path, _) in &self.entries {
             if let Some(rest) = path.strip_prefix(&dotted) {
                 if !rest.is_empty() {
-                    let child = rest.split('.').next().unwrap_or(rest).to_string();
-                    if !out.contains(&child) {
-                        out.push(child);
+                    let child = rest.split('.').next().unwrap_or(rest);
+                    if seen.insert(child) {
+                        out.push(child.to_string());
                     }
                 }
             }
@@ -431,6 +436,21 @@ impl ConfigTree {
     /// Case-insensitive substring search over paths and string
     /// values, bounded result count.
     pub fn search(&self, query: &str, limit: usize) -> Vec<String> {
+        if limit == 0 {
+            // Do not fold a (possibly hostile, unbounded)
+            // query for a result nobody will read.
+            return Vec::new();
+        }
+        if query.is_empty() {
+            // Empty needle contains-matches every entry, as
+            // before, without folding every path/value.
+            return self
+                .entries
+                .iter()
+                .take(limit)
+                .map(|(p, _)| p.clone())
+                .collect();
+        }
         let q = query.to_lowercase();
         self.entries
             .iter()
@@ -446,7 +466,9 @@ impl ConfigTree {
         // Forged entries must not inject lines or duplicate
         // keys into the export: valid paths/values only,
         // first copy of a path wins, capped like set().
-        let mut seen: Vec<&str> = Vec::new();
+        // Hash set, not a Vec scan: export was quadratic in
+        // the key count. First-valid-copy-wins is unchanged.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         self.entries
             .iter()
             .filter(|(p, v)| {
@@ -462,10 +484,7 @@ impl ConfigTree {
                     // import and could leak system values.
                     && !is_protected(p)
                     && validate_value(v).is_ok();
-                let first = valid && !seen.contains(&p.as_str());
-                if first {
-                    seen.push(p.as_str());
-                }
+                let first = valid && seen.insert(p.as_str());
                 first
             })
             .take(MAX_KEYS)
@@ -859,6 +878,29 @@ impl ConfigEditorSettings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chief0041_children_export_search_dedup_semantics() {
+        let tree = ConfigTree {
+            entries: vec![
+                ("ui.theme".into(), ConfigValue::Str("dark".into())),
+                ("ui.font".into(), ConfigValue::Str("mono".into())),
+                ("ui.theme".into(), ConfigValue::Str("light".into())),
+                ("audio.volume".into(), ConfigValue::Number(5)),
+                ("audio.muted".into(), ConfigValue::Bool(true)),
+            ],
+        };
+        assert_eq!(tree.children(""), vec!["audio", "ui"]);
+        assert_eq!(tree.children("ui"), vec!["font", "theme"]);
+        // First valid copy wins in export, as before.
+        let exported = tree.export();
+        assert!(exported.contains("ui.theme=str:dark"), "{exported}");
+        assert!(!exported.contains("light"), "{exported}");
+        assert_eq!(exported.lines().count(), 4);
+        // Empty query matches all (bounded); zero limit none.
+        assert_eq!(tree.search("", 2), vec!["ui.theme", "ui.font"]);
+        assert!(tree.search("theme", 0).is_empty());
+        assert_eq!(tree.search("DARK", 10), vec!["ui.theme"]);
+    }
     #[test]
     fn chief1341_protected_prefix_segment_boundary() {
         // Exact roots and dotted children stay protected.

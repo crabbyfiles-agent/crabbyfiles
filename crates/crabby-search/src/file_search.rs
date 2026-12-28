@@ -987,10 +987,9 @@ impl SavedSearchStore {
 }
 
 fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('\t', "\\t")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
+    // Shared foundation field escape (byte-identical
+    // replace chain, delegated so copies cannot drift).
+    foundation::text::escape_field_replace_chain(s)
 }
 
 fn unescape(s: &str) -> Option<String> {
@@ -1040,6 +1039,16 @@ mod tests {
         std::fs::write(dir.join("notes.md"), b"quarterly numbers and fox fox fox\n").unwrap();
         std::fs::write(dir.join("photo.jpg"), [0u8; 64]).unwrap();
         dir
+    }
+
+    #[test]
+    fn chief0041_escape_delegation_round_trip() {
+        assert_eq!(escape("a\tb\nc\\d\re"), "a\\tb\\nc\\\\d\\re");
+        assert_eq!(
+            unescape(&escape("a\tb\nc\\d\re")).as_deref(),
+            Some("a\tb\nc\\d\re")
+        );
+        assert_eq!(escape("plain"), "plain");
     }
 
     #[test]

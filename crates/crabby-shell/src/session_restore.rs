@@ -702,25 +702,35 @@ pub fn plan_session_restore(
     // Dependency levels (Kahn). Edges only count when the
     // dependency itself restores; a dependency on a skipped
     // or absent app warns and does not block.
-    let restoring: BTreeSet<String> = candidates
-        .iter()
-        .map(|c| c.window.app_id.to_ascii_lowercase())
-        .collect();
+    // Index candidates by folded app id once: resolving
+    // each dependency with a full candidate rescan was
+    // candidates x deps x candidates. The index lists every
+    // window of an app (duplicates included), exactly the
+    // set the rescan matched; self is still excluded.
+    let mut by_app: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (i, c) in candidates.iter().enumerate() {
+        by_app
+            .entry(c.window.app_id.to_ascii_lowercase())
+            .or_default()
+            .push(i);
+    }
+    let restoring: BTreeSet<String> = by_app.keys().cloned().collect();
     let n = candidates.len();
     let mut level = vec![0usize; n];
     let mut deps: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     for (i, c) in candidates.iter().enumerate() {
         for dep in &c.window.depends_on {
             let dep_l = dep.to_ascii_lowercase();
-            if !restoring.contains(&dep_l) {
+            let Some(matches) = by_app.get(&dep_l) else {
                 plan.warnings.push(format!(
                     "{:?} depends on {:?}, which is not restoring; launching without it",
                     c.window.app_id, dep
                 ));
                 continue;
-            }
-            for (j, other) in candidates.iter().enumerate() {
-                if j != i && other.window.app_id.eq_ignore_ascii_case(dep) {
+            };
+            for &j in matches {
+                if j != i {
                     deps[i].insert(j);
                 }
             }
@@ -764,14 +774,20 @@ pub fn plan_session_restore(
     // (no process start, no pacing cost).
     let cap = policy.max_parallel_launches.max(1);
     let max_level = level.iter().copied().max().unwrap_or(0);
+    // Bucket candidate indices by level once instead of
+    // rescanning every candidate per level (levels x
+    // candidates on a long dependency chain). Candidate
+    // order within a level is unchanged.
+    let mut by_level: Vec<Vec<usize>> = vec![Vec::new(); max_level + 1];
+    for (i, &lv) in level.iter().enumerate() {
+        by_level[lv].push(i);
+    }
     let mut wave_index = 0u32;
-    for lv in 0..=max_level {
+    for bucket in by_level {
         let mut launches: Vec<SessionStep> = Vec::new();
         let mut placements: Vec<SessionStep> = Vec::new();
-        for (i, c) in candidates.iter().enumerate() {
-            if level[i] != lv {
-                continue;
-            }
+        for i in bucket {
+            let c = &candidates[i];
             match &c.step {
                 SessionStep::Launch { .. } => launches.push(c.step.clone()),
                 _ => placements.push(c.step.clone()),
@@ -822,9 +838,15 @@ pub fn plan_session_restore(
     }
     let mut mru_seen: BTreeSet<String> = BTreeSet::new();
     for app in &session.mru_apps {
+        // Once every restoring app is listed, nothing later
+        // in a (possibly forged, unbounded) MRU list can be
+        // pushed; stop instead of sanitizing the whole tail.
+        if mru_seen.len() >= restoring.len() {
+            break;
+        }
         let id = sanitize_id(app);
-        if restoring.contains(&id.to_ascii_lowercase()) && mru_seen.insert(id.to_ascii_lowercase())
-        {
+        let folded = id.to_ascii_lowercase();
+        if restoring.contains(&folded) && mru_seen.insert(folded) {
             plan.mru_apps.push(id);
         }
     }
@@ -1461,6 +1483,30 @@ mod tests {
         let plan = plan_session_restore(&s, &env(), &SessionRestorePolicy::default());
         assert_eq!(plan.launches(), 1);
         assert!(plan.warnings.iter().any(|w| w.contains("depends on")));
+    }
+
+    #[test]
+    fn chief0041_dep_index_duplicates_case_and_mru_tail() {
+        // Two windows of one app, a case-variant dependency
+        // on it, and a self-dependency: the index must match
+        // both windows (terminal waits a wave) and exclude
+        // only the dependent itself.
+        let mut term = win("terminal", 0);
+        term.depends_on = vec!["VPN".into(), "terminal".into()];
+        let mut vpn_a = win("vpn", 1);
+        vpn_a.title = "vpn a".into();
+        let mut vpn_b = win("vpn", 2);
+        vpn_b.title = "vpn b".into();
+        let mut s = session(vec![term, vpn_a, vpn_b]);
+        s.mru_apps = vec!["VPN".into(), "terminal".into(), "vpn".into(), "gone".into()];
+        let plan = plan_session_restore(&s, &env(), &SessionRestorePolicy::default());
+        assert_eq!(plan.launches(), 3);
+        assert_eq!(plan.waves.len(), 2);
+        assert_eq!(plan.waves[0].steps.len(), 2);
+        assert!(plan.waves[0].steps.iter().all(|st| st.app_id() == "vpn"));
+        assert_eq!(plan.waves[1].steps[0].app_id(), "terminal");
+        assert_eq!(plan.mru_apps, vec!["VPN", "terminal"]);
+        assert!(!plan.warnings.iter().any(|w| w.contains("depends on")));
     }
 
     #[test]

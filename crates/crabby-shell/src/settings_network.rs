@@ -3495,12 +3495,9 @@ impl AuditLog {
     }
     /// Tab-separated, escaped, one entry per line (log-file friendly).
     pub fn to_text(&self) -> String {
-        let esc = |s: &str| {
-            s.replace('\\', "\\\\")
-                .replace('\t', "\\t")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
-        };
+        // Shared foundation field escape (byte-identical
+        // replace chain, delegated so copies cannot drift).
+        let esc = foundation::text::escape_field_replace_chain;
         self.entries
             .iter()
             .map(|e| {
@@ -5487,6 +5484,26 @@ mod tests {
         assert_eq!(audit.entries().len(), 5);
         assert!(audit.entries().windows(2).all(|w| w[1].seq == w[0].seq + 1));
         assert!(audit.to_text().contains("network.firewall.set"));
+    }
+
+    #[test]
+    fn chief0041_audit_to_text_escape_delegation() {
+        let audit = AuditLog {
+            entries: vec![AuditEntry {
+                seq: 7,
+                timestamp_unix: 42,
+                actor: "a\tb".into(),
+                action_id: "network.test",
+                summary: "line1\nline2\\end\r".into(),
+                outcome: "ok".into(),
+            }],
+            next_seq: 8,
+            max_entries: 500,
+        };
+        assert_eq!(
+            audit.to_text(),
+            "7\t42\ta\\tb\tnetwork.test\tline1\\nline2\\\\end\\r\tok"
+        );
     }
 
     #[test]

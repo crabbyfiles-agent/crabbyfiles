@@ -1839,17 +1839,31 @@ impl Engine {
         let Some(first) = copies.first() else {
             return Ok(None);
         };
-        let equivalent = |a: &SearchItem, b: &SearchItem| {
-            a.action == b.action
-                && a.category == b.category
-                && a.sensitive == b.sensitive
-                && target_meta(a) == target_meta(b)
-        };
-        if copies.iter().any(|c| !equivalent(c, first)) {
+        // Compute the first copy's target meta once: the
+        // equivalence closure rebuilt (and re-sorted) it for
+        // every copy. Pick the most-live copy with a fold
+        // instead of sorting all copies; first copy wins
+        // status ties, exactly like the stable sort did.
+        let first_meta = target_meta(first);
+        if copies.iter().any(|c| {
+            c.action != first.action
+                || c.category != first.category
+                || c.sensitive != first.sensitive
+                || target_meta(c) != first_meta
+        }) {
             return Err(());
         }
-        copies.sort_by_key(|c| std::cmp::Reverse(status_rank(c.status)));
-        Ok(copies.into_iter().next())
+        let mut best: Option<SearchItem> = None;
+        for copy in copies {
+            let better = match &best {
+                None => true,
+                Some(b) => status_rank(copy.status) > status_rank(b.status),
+            };
+            if better {
+                best = Some(copy);
+            }
+        }
+        Ok(best)
     }
 
     /// Find an item by id. Ambiguous duplicate ids (copies
@@ -2610,6 +2624,25 @@ mod hardening_tests {
             ItemAction::Info,
         )]))]);
         assert!(engine.find(&long_id).is_some());
+    }
+
+    #[test]
+    fn chief0041_find_first_live_tie_and_meta_order() {
+        // Equivalent copies (target meta in different order)
+        // with equal status: the first copy wins, as the
+        // stable sort chose.
+        let mut a = mk("files:dup", "First", false, ItemAction::Info);
+        a.preview.meta = vec![
+            ("Entry".into(), "/tmp/x".into()),
+            ("Kind".into(), "file".into()),
+        ];
+        let mut b = mk("files:dup", "Second", false, ItemAction::Info);
+        b.preview.meta = vec![
+            ("Kind".into(), "file".into()),
+            ("Entry".into(), "/tmp/x".into()),
+        ];
+        let engine = Engine::new(vec![Box::new(Fixed(vec![a, b]))]);
+        assert_eq!(engine.find("files:dup").unwrap().title, "First");
     }
 
     #[test]

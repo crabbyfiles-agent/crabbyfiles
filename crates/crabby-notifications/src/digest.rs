@@ -620,40 +620,47 @@ impl DigestQueue {
     pub fn status(&self, now_unix: i64, focus_active: bool) -> DigestStatus {
         let now_unix = clamp_timestamp(now_unix);
         let cutoff = now_unix.saturating_sub(self.policy.effective_max_age_secs());
-        let live: Vec<&DigestEntry> = self
-            .entries
-            .iter()
-            .filter(|e| e.queued_unix >= cutoff)
-            .collect();
-        let mut apps: Vec<&str> = Vec::new();
-        for e in &live {
-            if !apps.contains(&e.app_id.as_str()) {
-                apps.push(&e.app_id);
+        // One pass, no live Vec: the old body collected live
+        // refs, deduped apps with a Vec contains scan
+        // (entries x apps), then rescanned for critical /
+        // oldest / newest / next-due. Values are identical.
+        let mut queued = 0usize;
+        let mut critical = 0usize;
+        let mut apps: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut oldest_unix: Option<i64> = None;
+        let mut newest_unix: Option<i64> = None;
+        for e in &self.entries {
+            if e.queued_unix < cutoff {
+                continue;
             }
+            queued += 1;
+            if e.urgency == Urgency::Critical {
+                critical += 1;
+            }
+            apps.insert(e.app_id.as_str());
+            oldest_unix = Some(oldest_unix.map_or(e.queued_unix, |o| o.min(e.queued_unix)));
+            newest_unix = Some(newest_unix.map_or(e.queued_unix, |n| n.max(e.queued_unix)));
         }
         // Due/next-due over live entries only: aged-out
         // entries must not report due while take_due prunes
         // them and returns None.
-        let live_next_due = if !self.policy.enabled || live.is_empty() {
+        let live_next_due = if !self.policy.enabled || queued == 0 {
             None
-        } else if live.len() >= self.policy.effective_threshold() {
-            live.iter().map(|e| e.queued_unix).min()
+        } else if queued >= self.policy.effective_threshold() {
+            oldest_unix
         } else {
-            live.iter().map(|e| e.queued_unix).min().map(|oldest| {
+            oldest_unix.map(|oldest| {
                 clamp_timestamp(oldest.saturating_add(self.policy.effective_interval_secs()))
             })
         };
         let due = live_next_due.is_some_and(|d| now_unix >= d);
         DigestStatus {
             enabled: self.policy.enabled,
-            queued: live.len(),
-            critical: live
-                .iter()
-                .filter(|e| e.urgency == Urgency::Critical)
-                .count(),
+            queued,
+            critical,
             apps: apps.len(),
-            oldest_unix: live.iter().map(|e| e.queued_unix).min(),
-            newest_unix: live.iter().map(|e| e.queued_unix).max(),
+            oldest_unix,
+            newest_unix,
             interval_secs: self.policy.effective_interval_secs(),
             flush_threshold: self.policy.effective_threshold(),
             max_age_secs: self.policy.effective_max_age_secs(),
@@ -835,6 +842,28 @@ mod tests {
             urgency: Urgency::Normal,
             queued_unix: queued,
         }
+    }
+
+    #[test]
+    fn chief0041_status_single_pass_counts() {
+        let mut q = DigestQueue::default();
+        assert!(q.enqueue(entry(1, "mail", "Hi", 1_000), 1_000));
+        let mut crit = entry(2, "chat", "Urgent", 2_000);
+        crit.urgency = Urgency::Critical;
+        assert!(q.enqueue(crit, 2_000));
+        assert!(q.enqueue(entry(3, "mail", "Again", 3_000), 3_000));
+        let st = q.status(3_000, true);
+        assert_eq!(st.queued, 3);
+        assert_eq!(st.critical, 1);
+        assert_eq!(st.apps, 2);
+        assert_eq!(st.oldest_unix, Some(1_000));
+        assert_eq!(st.newest_unix, Some(3_000));
+        // Aged-out view: everything past max age is excluded.
+        let aged = q.status(3_000 + 8 * 24 * 3600, false);
+        assert_eq!(aged.queued, 0);
+        assert_eq!(aged.apps, 0);
+        assert_eq!(aged.oldest_unix, None);
+        assert!(!aged.due);
     }
 
     #[test]

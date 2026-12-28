@@ -522,16 +522,15 @@ impl PairingList {
     /// group, stronger signal first, then name.
     pub fn sorted(&self) -> Vec<&BluetoothDevice> {
         let mut v: Vec<&BluetoothDevice> = self.devices.iter().collect();
-        v.sort_by(|a, b| {
-            a.state
-                .rank()
-                .cmp(&b.state.rank())
-                .then(b.rssi_dbm.unwrap_or(-127).cmp(&a.rssi_dbm.unwrap_or(-127)))
-                .then(
-                    a.name
-                        .to_ascii_lowercase()
-                        .cmp(&b.name.to_ascii_lowercase()),
-                )
+        // Cached key: the comparator lowercased both names
+        // on every comparison (eagerly, via `then`). Stable
+        // sort, so full ties keep input order as before.
+        v.sort_by_cached_key(|d| {
+            (
+                d.state.rank(),
+                std::cmp::Reverse(d.rssi_dbm.unwrap_or(-127)),
+                d.name.to_ascii_lowercase(),
+            )
         });
         v
     }
@@ -3542,6 +3541,33 @@ mod tests {
             battery_pct: None,
             source: "test".into(),
         }
+    }
+
+    #[test]
+    fn chief0041_pairing_sorted_cached_key_order() {
+        let mk = |name: &str, state: PairingState, rssi: Option<i16>| BluetoothDevice {
+            address: format!("AA:BB:CC:DD:EE:{name}"),
+            name: name.into(),
+            kind: BluetoothKind::Unknown,
+            state,
+            rssi_dbm: rssi,
+            battery_pct: None,
+            trusted: false,
+            last_seen_unix: 0,
+            failure: None,
+        };
+        let list = PairingList {
+            devices: vec![
+                mk("beta", PairingState::Discovered, Some(-40)),
+                mk("Alpha", PairingState::Discovered, Some(-40)),
+                mk("gamma", PairingState::Connected, Some(-90)),
+                mk("delta", PairingState::Discovered, None),
+            ],
+        };
+        let names: Vec<&str> = list.sorted().iter().map(|d| d.name.as_str()).collect();
+        // Connected first; then stronger signal; folded name
+        // breaks the -40 tie; missing RSSI sorts as -127.
+        assert_eq!(names, vec!["gamma", "Alpha", "beta", "delta"]);
     }
 
     #[test]
