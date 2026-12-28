@@ -35,7 +35,7 @@
 //!   writes another OS's bin metadata, and the app still sends
 //!   deletions through the OS on Windows/macOS.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
