@@ -4187,10 +4187,7 @@ impl VacationConfig {
     }
 
     fn esc(s: &str) -> String {
-        s.replace('\\', "\\\\")
-            .replace('\t', "\\t")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r")
+        foundation::text::escape_field_replace_chain(s)
     }
     fn unesc(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
