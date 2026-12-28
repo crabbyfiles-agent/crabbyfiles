@@ -105,7 +105,7 @@ fn focus_score_indexed(
     }
     let age_days = now.saturating_sub(msg.date_unix).max(0) / 86_400;
     if !msg.flags.read && age_days >= 1 {
-        let pts = (age_days * 2).min(30);
+        let pts = age_days.saturating_mul(2).min(30);
         score += pts;
         reasons.push(format!("unread {age_days}d +{pts}"));
     }
@@ -523,7 +523,11 @@ mod tests {
     use crate::{demo_mailbox, Address, Attachment, Flags};
 
     fn msg(id: &str, folder: &str, subject: &str, date: i64) -> Message {
-        let mut m = demo_mailbox(date).messages.into_iter().next().unwrap();
+        let mut m = demo_mailbox(1_800_000_000)
+            .messages
+            .into_iter()
+            .next()
+            .unwrap();
         m.id = id.into();
         m.folder_id = folder.into();
         m.subject = subject.into();
