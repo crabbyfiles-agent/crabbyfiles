@@ -6,6 +6,50 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0841 lane 1: Browser -- #2332 fix-forward + hostile-input audit
+
+AI-assisted (AI:X chief lane, Muse), Roshan-directed.
+No new dependencies; CI off. Fix-forward for Remy's
+post-merge REQUEST CHANGES on #2332 (comment
+8151611575), plus a same-class audit bundle in
+`crates/crabby-browser/**`.
+
+- Extension background: `u64::MAX` generation is reserved,
+  never issued. Wake from `MAX - 1` now refuses
+  (`GenerationExhausted`) instead of issuing a generation
+  `encode_state` wrote but `decode_state` rejected whole,
+  losing every tracked extension on restore. The refused
+  state and the last issuable generation (`MAX - 1`)
+  both round-trip, pinned by test.
+- Counter exhaustion coherence, same class: install-flow
+  audit seq, menu sequence/auto-id, bookmark ids, and
+  extension-download ids reserve their max value.
+  Crafted state at the boundary no longer panics
+  (debug) / wraps to a duplicate (release) / overwrites
+  a live bookmark node; exhaustion refuses fail-closed
+  (install audit entries drop, accounted in
+  `audit_dropped`) and issued state always round-trips.
+- Declarative net: `regexSubstitution` templates cap at
+  2,048 chars at parse, and substituted output caps at
+  16,384 chars with checked precomputation -- repeated
+  whole-URL capture references fail closed (empty
+  target) instead of amplifying to gigabytes or
+  truncating a redirect. Candidate-index hits dedup by
+  generation stamp as they arrive and each automaton
+  node's outputs emit once per request, so 30k rules
+  sharing one literal over an 8k URL no longer build a
+  ~245M-entry raw hit list.
+- Find-in-page: whole-word checks use the match's actual
+  end offset (case folding changes byte length; Kelvin
+  sign queries panicked slicing by query length).
+  Case-insensitive search is KMP-linear instead of
+  quadratic on repetitive text/query pairs, and retained
+  matches cap at 100,000.
+- Webfonts: `font-weight` range parsing examines at most
+  4,096 tokens and stops after two numbers instead of
+  collecting/lowercasing every token in a hostile value.
+
+
 ### Chief 0741 lane 1: Browser -- #2317 fix-forward residuals
 
 AI-assisted (AI:X chief lane, Muse), Roshan-directed.

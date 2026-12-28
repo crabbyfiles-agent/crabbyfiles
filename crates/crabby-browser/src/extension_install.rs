@@ -779,10 +779,20 @@ impl ExtensionInstallFlow {
     }
 
     fn record(&mut self, at_ms: u64, event: AuditEvent, id: Option<&str>, detail: &str) {
+        // u64::MAX is reserved, never issued: crafted state
+        // at MAX made `+= 1` panic in debug / wrap to a
+        // duplicate seq 0 in release, and issuing MAX from
+        // MAX-1 would persist state decode must reject.
+        // Exhaustion drops the entry, accounted in
+        // audit_dropped, instead of reusing a seq.
+        if self.next_seq >= u64::MAX - 1 {
+            self.audit_dropped = self.audit_dropped.saturating_add(1);
+            return;
+        }
         self.next_seq += 1;
         if self.audit.len() >= MAX_INSTALL_AUDIT_ENTRIES {
             self.audit.remove(0);
-            self.audit_dropped += 1;
+            self.audit_dropped = self.audit_dropped.saturating_add(1);
         }
         self.audit.push(AuditEntry {
             seq: self.next_seq,
@@ -1669,7 +1679,9 @@ impl ExtensionInstallFlow {
         }
         flow.policy.allowlist = allowlist;
         flow.policy.validate()?;
-        if flow.next_seq < last_seq {
+        if flow.next_seq < last_seq || flow.next_seq == u64::MAX {
+            // MAX is the reserved never-issued seq; state
+            // carrying it cannot round-trip honestly.
             return Err("next-seq is behind the audit log".into());
         }
         Ok(flow)
@@ -2581,5 +2593,26 @@ mod tests {
             );
             assert_eq!(registry.len(), usize::from(should_install), "round {round}");
         }
+    }
+
+    #[test]
+    fn chief0841_audit_seq_exhaustion_never_reuses_or_panics() {
+        let mut flow = ExtensionInstallFlow::default();
+        flow.next_seq = u64::MAX - 2;
+        flow.record(1_000, AuditEvent::Proposed, None, "last");
+        assert_eq!(flow.audit().last().unwrap().seq, u64::MAX - 1);
+        // Reserved MAX is never issued; the entry drops
+        // accounted, and the state still round-trips.
+        flow.record(2_000, AuditEvent::Proposed, None, "dropped");
+        assert_eq!(flow.audit().len(), 1);
+        assert_eq!(flow.audit_dropped(), 1);
+        let restored = ExtensionInstallFlow::from_state(&flow.save_state()).unwrap();
+        assert_eq!(restored.audit().len(), 1);
+        // Crafted next-seq at MAX refuses whole.
+        let bad = flow.save_state().replace(
+            &format!("next-seq\t{}", u64::MAX - 1),
+            &format!("next-seq\t{}", u64::MAX),
+        );
+        assert!(ExtensionInstallFlow::from_state(&bad).is_err());
     }
 }
