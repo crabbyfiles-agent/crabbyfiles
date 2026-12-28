@@ -1091,10 +1091,7 @@ fn first_task_by_uid(tasks: &[Task]) -> std::collections::HashMap<&str, &Task> {
     by_uid
 }
 
-fn blocked_by_indexed(
-    by_uid: &std::collections::HashMap<&str, &Task>,
-    task: &Task,
-) -> Vec<String> {
+fn blocked_by_indexed(by_uid: &std::collections::HashMap<&str, &Task>, task: &Task) -> Vec<String> {
     task.relations
         .iter()
         .filter(|r| r.reltype == TaskRelType::DependsOn)
@@ -1145,78 +1142,79 @@ pub fn task_dependency_cycles(tasks: &[Task]) -> Vec<Vec<String>> {
     }
     let mut marks: BTreeMap<&str, Mark> = BTreeMap::new();
     let mut cycles: Vec<Vec<String>> = Vec::new();
-    // Mirror set for cycle dedupe and a stack-position
-    // index: scanning the DFS stack per back edge, and
-    // comparing whole cycle paths per candidate, was
-    // quadratic on a long dependency chain with many
-    // back edges. Discovery order and the 64-cycle cap
-    // are unchanged.
-    // Dedupe key is the stack slice itself (borrowed uids):
-    // the reported cycle is that slice plus its first uid
-    // repeated, so slice identity is cycle identity.
-    // Materialising a Vec<String> per back edge cloned the
-    // whole path even for duplicates and after the cap.
-    let mut seen_cycles: std::collections::HashSet<Vec<&str>> = std::collections::HashSet::new();
-    #[allow(clippy::too_many_arguments)]
-    fn dfs<'a>(
-        node: &'a str,
-        edges: &std::collections::BTreeMap<&'a str, Vec<&'a str>>,
-        marks: &mut std::collections::BTreeMap<&'a str, Mark>,
-        stack: &mut Vec<&'a str>,
-        stack_pos: &mut std::collections::HashMap<&'a str, usize>,
-        cycles: &mut Vec<Vec<String>>,
-        seen_cycles: &mut std::collections::HashSet<Vec<&'a str>>,
-    ) {
-        marks.insert(node, Mark::Visiting);
-        stack_pos.insert(node, stack.len());
-        stack.push(node);
-        if let Some(nexts) = edges.get(node) {
-            for next in nexts {
-                if !edges.contains_key(next) {
-                    continue; // missing target: blocked, not a cycle
-                }
-                match marks.get(next) {
-                    Some(Mark::Visiting) => {
-                        // Cap first: past 64 nothing is
-                        // recorded, so a hostile graph with
-                        // many back edges over a long chain
-                        // must not pay path-length work per
-                        // edge. Under the cap, dedupe hashes
-                        // the borrowed stack slice; strings
-                        // are cloned only for an accepted
-                        // cycle. Discovery order unchanged.
-                        if cycles.len() < 64 {
-                            if let Some(&pos) = stack_pos.get(next) {
-                                if !seen_cycles.contains(&stack[pos..]) {
-                                    seen_cycles.insert(stack[pos..].to_vec());
-                                    let mut cycle: Vec<String> =
-                                        stack[pos..].iter().map(|n| n.to_string()).collect();
-                                    cycle.push(next.to_string());
-                                    cycles.push(cycle);
-                                }
+    // Dedupe key is the (node, next) edge pair, not the
+    // cycle path: a node is processed in one DFS activation
+    // with a fixed ancestor stack, so the pair determines
+    // the stack slice (and equal slices share their last
+    // and first uids, i.e. the pair). Hashing the slice
+    // itself paid O(path) per duplicate back edge: with
+    // duplicates concentrated at a deep node (chain edge
+    // first, then k back edges to the root) the cap has
+    // not filled, so k duplicates each hashed a path of
+    // length ~n for O(k n) work on O(n + k) input (Remy
+    // review of #2341). Pair hashing
+    // is input-proportional (the two uids are the edge),
+    // the cap is checked before any dedupe work, and
+    // strings are cloned only for an accepted cycle (at
+    // most 64, each the size of the reported output).
+    // Discovery order and the 64-cycle cap are unchanged.
+    let mut seen_cycles: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
+    // Iterative DFS with an explicit frame stack: the
+    // recursive form overflowed the call stack on a long
+    // dependency chain (hostile or merely large), which
+    // is a crash, not a bounded result. Frame order is
+    // exactly the recursive pre-order: roots in uid
+    // order, edges in relation order.
+    let mut stack: Vec<&str> = Vec::new();
+    let mut stack_pos: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut frames: Vec<(&str, usize)> = Vec::new();
+    for root in edges.keys() {
+        if marks.contains_key(root) {
+            continue;
+        }
+        marks.insert(root, Mark::Visiting);
+        stack_pos.insert(root, stack.len());
+        stack.push(root);
+        frames.push((root, 0));
+        while let Some(&(node, index)) = frames.last() {
+            let nexts = &edges[node];
+            if index >= nexts.len() {
+                frames.pop();
+                stack.pop();
+                stack_pos.remove(node);
+                marks.insert(node, Mark::Done);
+                continue;
+            }
+            frames.last_mut().expect("frame present").1 += 1;
+            let next = nexts[index];
+            if !edges.contains_key(next) {
+                continue; // missing target: blocked, not a cycle
+            }
+            match marks.get(next) {
+                Some(Mark::Visiting) => {
+                    // Cap first: past 64 nothing is
+                    // recorded, so a hostile graph with
+                    // many back edges over a long chain
+                    // pays no dedupe or path work per edge.
+                    if cycles.len() < 64 {
+                        if let Some(&pos) = stack_pos.get(next) {
+                            if seen_cycles.insert((node, next)) {
+                                let mut cycle: Vec<String> =
+                                    stack[pos..].iter().map(|n| n.to_string()).collect();
+                                cycle.push(next.to_string());
+                                cycles.push(cycle);
                             }
                         }
                     }
-                    Some(Mark::Done) => {}
-                    None => dfs(next, edges, marks, stack, stack_pos, cycles, seen_cycles),
+                }
+                Some(Mark::Done) => {}
+                None => {
+                    marks.insert(next, Mark::Visiting);
+                    stack_pos.insert(next, stack.len());
+                    stack.push(next);
+                    frames.push((next, 0));
                 }
             }
-        }
-        stack.pop();
-        stack_pos.remove(node);
-        marks.insert(node, Mark::Done);
-    }
-    for uid in edges.keys() {
-        if !marks.contains_key(uid) {
-            dfs(
-                uid,
-                &edges,
-                &mut marks,
-                &mut Vec::new(),
-                &mut std::collections::HashMap::new(),
-                &mut cycles,
-                &mut seen_cycles,
-            );
         }
     }
     cycles
@@ -1538,12 +1536,19 @@ mod tests {
         done_first.complete(now);
         let open_copy = Task::new("dep", "c", "Open copy");
         let tasks = vec![done_first, open_copy, dependent.clone()];
-        assert_eq!(task_blocked_by(&tasks, &dependent), vec!["missing".to_string()]);
+        assert_eq!(
+            task_blocked_by(&tasks, &dependent),
+            vec!["missing".to_string()]
+        );
         // Reversed: first "dep" open blocks even though a
         // later duplicate is completed.
         let mut done_copy = Task::new("dep", "c", "Done copy");
         done_copy.complete(now);
-        let tasks = vec![Task::new("dep", "c", "Open copy"), done_copy, dependent.clone()];
+        let tasks = vec![
+            Task::new("dep", "c", "Open copy"),
+            done_copy,
+            dependent.clone(),
+        ];
         assert_eq!(
             task_blocked_by(&tasks, &dependent),
             vec!["dep".to_string(), "missing".to_string()]
@@ -1950,6 +1955,65 @@ mod tests {
     }
 
     #[test]
+    fn chief1011_dependency_cycles_duplicate_back_edge_chain() {
+        // Remy #2341 must-fix shape: chain n0 -> ... ->
+        // n9999, every node also depending on n0 eight
+        // times with the back edges listed before the
+        // chain edge. Duplicate back edges dedupe on the
+        // (node, next) pair, so work stays proportional
+        // to the edge list; the iterative DFS also walks
+        // the 10k-deep chain without call-stack growth.
+        // Exact discovery: at depth i the first back edge
+        // reports [n0, n1, ..., ni, n0]; the cap fills at
+        // i = 64 and every later edge is cap-skipped.
+        let rel = |uid: String| TaskRelation {
+            reltype: TaskRelType::DependsOn,
+            uid,
+        };
+        let mut tasks: Vec<Task> = Vec::new();
+        for i in 0..10_000usize {
+            let mut t = Task::new(&format!("n{i:05}"), "c", "T");
+            if i > 0 {
+                for _ in 0..8 {
+                    t.relations.push(rel("n00000".into()));
+                }
+            }
+            if i + 1 < 10_000 {
+                t.relations.push(rel(format!("n{:05}", i + 1)));
+            }
+            tasks.push(t);
+        }
+        let cycles = task_dependency_cycles(&tasks);
+        assert_eq!(cycles.len(), 64, "cap holds under duplicate back edges");
+        assert_eq!(
+            cycles[0],
+            vec![
+                "n00000".to_string(),
+                "n00001".to_string(),
+                "n00000".to_string()
+            ]
+        );
+        assert_eq!(cycles[63].len(), 66);
+        assert_eq!(cycles[63][0], "n00000");
+        assert_eq!(cycles[63][1], "n00001");
+        assert_eq!(cycles[63][64], "n00064");
+        assert_eq!(cycles[63][65], "n00000");
+        let unique: std::collections::HashSet<_> = cycles.iter().collect();
+        assert_eq!(unique.len(), cycles.len(), "no duplicate cycles");
+        // A long acyclic chain is a DAG verdict, not a
+        // stack overflow.
+        let mut chain: Vec<Task> = Vec::new();
+        for i in 0..20_000usize {
+            let mut t = Task::new(&format!("n{i:05}"), "c", "T");
+            if i + 1 < 20_000 {
+                t.relations.push(rel(format!("n{:05}", i + 1)));
+            }
+            chain.push(t);
+        }
+        assert!(task_dependency_cycles(&chain).is_empty());
+    }
+
+    #[test]
     fn chief0741_task_exdate_many_duplicate_lines() {
         // Binary-search merge: thousands of duplicate
         // EXDATE lines add nothing and stay sorted; a
@@ -2042,5 +2106,33 @@ mod tests {
         );
         assert!(matches!(plan[1], TaskSyncAction::Download { .. }));
         assert!(matches!(&plan[2], TaskSyncAction::Delete { uid, .. } if uid == "gone"));
+    }
+
+    #[test]
+    fn chief1241_dependency_cycles_deep_duplicate_back_edges() {
+        // Chain edge first, duplicates concentrated at the
+        // deepest node: cap has not filled, so this is the
+        // shape that paid O(path) hashing per duplicate.
+        let rel = |uid: String| TaskRelation {
+            reltype: TaskRelType::DependsOn,
+            uid,
+        };
+        let mut tasks: Vec<Task> = Vec::new();
+        for i in 0..2_000usize {
+            let mut t = Task::new(&format!("n{i:05}"), "c", "T");
+            if i + 1 < 2_000 {
+                t.relations.push(rel(format!("n{:05}", i + 1)));
+            } else {
+                for _ in 0..5_000 {
+                    t.relations.push(rel("n00000".into()));
+                }
+            }
+            tasks.push(t);
+        }
+        let cycles = task_dependency_cycles(&tasks);
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(cycles[0].len(), 2_001);
+        assert_eq!(cycles[0][0], "n00000");
+        assert_eq!(cycles[0][2_000], "n00000");
     }
 }

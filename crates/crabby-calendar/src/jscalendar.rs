@@ -672,13 +672,22 @@ fn ranged_list<T>(
     losses: &mut Vec<String>,
 ) -> Vec<T>
 where
-    T: TryFrom<i64>,
+    T: TryFrom<i64> + Copy + Eq + std::hash::Hash,
 {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut dropped = 0usize;
     for n in values {
         match valid(n).then(|| T::try_from(n).ok()).flatten() {
-            Some(v) => out.push(v),
+            // Dedupe (first wins): duplicate BY values are
+            // semantically inert but made describe() cubic
+            // and every BY scan pay per duplicate. ICS
+            // parse_rrule already dedupes.
+            Some(v) => {
+                if seen.insert(v) {
+                    out.push(v);
+                }
+            }
             None => dropped += 1,
         }
     }
@@ -764,10 +773,13 @@ pub fn parse_recurrence_rule(j: &JVal, losses: &mut Vec<String>) -> JsCalResult<
                     "nthOfPeriod is only valid with monthly/yearly frequency".into(),
                 ));
             }
-            rule.by_weekday.push(WeekdayRule {
+            let entry = WeekdayRule {
                 weekday: wd,
                 ordinal,
-            });
+            };
+            if !rule.by_weekday.contains(&entry) {
+                rule.by_weekday.push(entry);
+            }
         }
     }
     rule.by_month_day = ranged_list(
@@ -784,7 +796,11 @@ pub fn parse_recurrence_rule(j: &JVal, losses: &mut Vec<String>) -> JsCalResult<
                     .ok()
                     .filter(|n| (1..=12).contains(n) && s == n.to_string())
             }) {
-                Some(n) => rule.by_month.push(n),
+                Some(n) => {
+                    if !rule.by_month.contains(&n) {
+                        rule.by_month.push(n);
+                    }
+                }
                 _ => losses.push("byMonth leap-month value not representable locally".into()),
             }
         }

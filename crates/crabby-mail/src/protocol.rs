@@ -5375,7 +5375,10 @@ fn partition_conditional_fetch(
     // A future unsorted caller would fail open (conflicts
     // misclassified as updated); pin the invariant in
     // debug builds (Remy #2315 residual).
-    debug_assert!(modified.is_sorted(), "modified must be sorted for binary search");
+    debug_assert!(
+        modified.is_sorted(),
+        "modified must be sorted for binary search"
+    );
     let mut updated = Vec::new();
     let mut conflict_state = Vec::new();
     for record in records {
@@ -7247,7 +7250,10 @@ impl<T: Transport> SmtpClient<T> {
                 return proto("SMTP reply exceeds 256 KiB cap");
             }
             let line = String::from_utf8_lossy(&raw).into_owned();
-            if line.len() < 3 || !line[..3].chars().all(|c| c.is_ascii_digit()) {
+            // Byte checks, never &line[..3]: a hostile reply
+            // starting with multibyte chars splits a char at
+            // byte 3 and panicked the client.
+            if line.len() < 3 || !line.as_bytes()[..3].iter().all(u8::is_ascii_digit) {
                 return proto(format!("malformed SMTP reply: {}", scrub(&line, None)));
             }
             let code: u16 = line[..3].parse().unwrap();
@@ -7266,7 +7272,7 @@ impl<T: Transport> SmtpClient<T> {
                 _ => {}
             }
             let sep = line.as_bytes().get(3).copied();
-            lines.push(line[4.min(line.len())..].to_string());
+            lines.push(line.get(4..).unwrap_or("").to_string());
             if lines.len() > 64 {
                 return proto("SMTP reply exceeds 64 lines");
             }
@@ -9500,8 +9506,7 @@ pub fn push_pending_server_changes_with_client<T: Transport>(
             drop_flag_ids.iter().map(String::as_str).collect();
         store.pending_flag_changes.retain(|c| {
             c.account_id != account_id
-                || !(done.contains(c.message_id.as_str())
-                    || drop.contains(c.message_id.as_str()))
+                || !(done.contains(c.message_id.as_str()) || drop.contains(c.message_id.as_str()))
         });
     }
     // Conflicted entries adopted server flags above; their
@@ -16076,10 +16081,7 @@ mod tests {
                     // applies last); UID 99 is a no-op.
                     send(w, "* 1 FETCH (UID 41 FLAGS (\\Flagged) MODSEQ (950))\r\n");
                     send(w, "* 2 FETCH (UID 99 FLAGS (\\Seen) MODSEQ (9999))\r\n");
-                    send(
-                        w,
-                        "* 1 FETCH (UID 41 FLAGS (\\Answered) MODSEQ (940))\r\n",
-                    );
+                    send(w, "* 1 FETCH (UID 41 FLAGS (\\Answered) MODSEQ (940))\r\n");
                     send(w, "* 1 FETCH (UID 41 FLAGS () MODSEQ (960))\r\n");
                     send(w, "* 1 FETCH (UID 41 FLAGS (\\Draft) MODSEQ (960))\r\n");
                     send(w, "* 1 FETCH (UID 41 FLAGS (\\Flagged))\r\n");

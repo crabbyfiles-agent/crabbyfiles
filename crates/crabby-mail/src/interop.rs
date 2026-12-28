@@ -356,12 +356,27 @@ pub fn messages_to_mbox(messages: &[&Message]) -> String {
 /// Split mbox text into raw messages (mboxo/mboxrd `>From `
 /// unescaping, `X-Status`/`Status` flag letters honoured).
 pub fn parse_mbox(text: &str) -> Vec<(String, Flags)> {
+    parse_mbox_capped(text, usize::MAX)
+}
+
+/// [`parse_mbox`] stopping after `max_messages` messages:
+/// the import path caps at [`MAX_IMPORT_MESSAGES`], and
+/// materialising every message (with a header parse each)
+/// before that cap let a separator-stuffed import file
+/// build millions of messages that were then discarded.
+pub fn parse_mbox_capped(text: &str, max_messages: usize) -> Vec<(String, Flags)> {
     let mut messages: Vec<(String, Flags)> = Vec::new();
     let mut current: Option<String> = None;
     for line in text.lines() {
+        if messages.len() >= max_messages {
+            break;
+        }
         if line.starts_with("From ") && is_mbox_separator(line) {
             if let Some(raw) = current.take() {
                 messages.push(finish_mbox_message(raw));
+                if messages.len() >= max_messages {
+                    return messages;
+                }
             }
             current = Some(String::new());
             continue;
@@ -460,7 +475,7 @@ impl MailStore {
             }
             Some(_) => {}
         }
-        let raws = parse_mbox(text);
+        let raws = parse_mbox_capped(text, MAX_IMPORT_MESSAGES);
         if raws.is_empty() {
             return Err("no messages found in the import text".into());
         }
@@ -476,7 +491,7 @@ impl MailStore {
             .filter(|m| m.account_id == account_id)
             .filter_map(|m| m.message_id_header.clone())
             .collect();
-        for (raw, mbox_flags) in raws.into_iter().take(MAX_IMPORT_MESSAGES) {
+        for (raw, mbox_flags) in raws {
             let parsed = parse_mime_message(&raw);
             if parsed.from.is_none() && parsed.subject.is_empty() && parsed.body_text.is_empty() {
                 report.skipped_unparseable += 1;
@@ -898,6 +913,21 @@ mod tests {
     use crate::{demo_mailbox, FolderKind};
 
     #[test]
+    fn chief1111_parse_mbox_capped_boundaries() {
+        let mbox = "From a@b Mon Jan  1 00:00:00 2024\nSubject: one\n\nfirst\n\
+                    From a@b Mon Jan  1 00:00:00 2024\nSubject: two\n\nsecond\n\
+                    From a@b Mon Jan  1 00:00:00 2024\nSubject: three\n\nthird\n";
+        assert_eq!(parse_mbox(mbox).len(), 3);
+        assert_eq!(parse_mbox_capped(mbox, 0).len(), 0);
+        assert_eq!(parse_mbox_capped(mbox, 1).len(), 1);
+        assert_eq!(parse_mbox_capped(mbox, 3).len(), 3);
+        assert_eq!(parse_mbox_capped(mbox, 99).len(), 3);
+        // Capped prefix is identical to parse-all-then-take.
+        assert_eq!(parse_mbox_capped(mbox, 2), parse_mbox(mbox)[..2].to_vec());
+        assert!(parse_mbox_capped(mbox, 2)[1].0.contains("second"));
+    }
+
+    #[test]
     fn eml_round_trips_through_the_mime_parser() {
         let store = demo_mailbox(1_800_000_000);
         let msg = store
@@ -971,7 +1001,9 @@ mod tests {
                       From: a@b.example\nSubject: one\nMessage-ID: <dup@b.example>\n\nfirst\n\
                       From a@b.example Thu, 17 Dec 2026 11:00:00 +0000\n\
                       From: a@b.example\nSubject: two\nMessage-ID: <dup@b.example>\n\nsecond\n";
-        let report = store.import_mail_text(&acc, &inbox, mbox, 1_800_000_100).unwrap();
+        let report = store
+            .import_mail_text(&acc, &inbox, mbox, 1_800_000_100)
+            .unwrap();
         assert_eq!(report.imported, 1, "{report:?}");
         assert_eq!(report.skipped_duplicates, 1, "{report:?}");
         // A different account holding the same Message-ID does
@@ -985,7 +1017,9 @@ mod tests {
         foreign.account_id = "other-account".into();
         foreign.message_id_header = Some("dup@b.example".into());
         store.messages.push(foreign);
-        let report = store.import_mail_text(&acc, &inbox, mbox, 1_800_000_200).unwrap();
+        let report = store
+            .import_mail_text(&acc, &inbox, mbox, 1_800_000_200)
+            .unwrap();
         assert_eq!(report.imported, 1, "{report:?}");
         assert_eq!(report.skipped_duplicates, 1, "{report:?}");
     }

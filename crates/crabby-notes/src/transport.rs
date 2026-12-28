@@ -65,6 +65,17 @@ const MAX_KNOWN_IDS: usize = 100_000;
 /// applied; attachment copies past it report as missing.
 const MAX_PULL_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_SYNC_ATTACHMENTS_TOTAL: usize = 10_000;
+/// Most missing-attachment paths one sync round retains
+/// (the attachment budget caps copies, but every
+/// over-budget attachment was still cloned into the
+/// missing list).
+pub const MAX_MISSING_ATTACHMENT_PATHS: usize = 10_000;
+
+fn push_missing(missing: &mut Vec<String>, path: &str) {
+    if missing.len() < MAX_MISSING_ATTACHMENT_PATHS {
+        missing.push(path.to_string());
+    }
+}
 const MAX_SYNC_ATTACHMENT_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Default)]
@@ -509,6 +520,8 @@ pub fn parse_blob(text: &str) -> Result<(Note, Option<String>)> {
             ["attachment", name, mime, size, sha, rel] => {
                 if note.attachments.len() >= MAX_BLOB_ATTACHMENTS
                     || name.len() > MAX_FIELD_BYTES
+                    || mime.len() > MAX_FIELD_BYTES
+                    || sha.len() > MAX_FIELD_BYTES
                     || rel.len() > MAX_FIELD_BYTES
                 {
                     return Err(err("blob attachments over cap"));
@@ -529,7 +542,12 @@ pub fn parse_blob(text: &str) -> Result<(Note, Option<String>)> {
                     relative_path: unesc(rel)?,
                 });
             }
-            _ => return Err(err(format!("malformed blob line: {line:?}"))),
+            _ => {
+                // Snippet only: a malformed line can be
+                // blob-sized, and the error must not copy it.
+                let snippet: String = line.chars().take(128).collect();
+                return Err(err(format!("malformed blob line: {snippet:?}")));
+            }
         }
     }
     if !(seen_title && seen_notebook && seen_flags && seen_times) {
@@ -597,7 +615,7 @@ pub fn publish_folder(
         if let Some(base) = attach_base {
             for att in &note.attachments {
                 if !budget.allow(att) || !copy_attachment(base, &dir.join("attachments"), att) {
-                    missing.push(att.relative_path.clone());
+                    push_missing(&mut missing, &att.relative_path);
                 }
             }
         }
@@ -611,9 +629,12 @@ pub fn publish_folder(
 
 /// Read + hash-verify one remote blob. A blob whose content
 /// does not hash to the manifest record is refused outright.
-fn read_blob(dir: &Path, hash: &str) -> Result<(Note, Option<String>, u64)> {
+/// `remaining_budget` caps the read itself: checking the
+/// pull total only after reading+parsing+hashing retained
+/// a whole extra blob past the budget.
+fn read_blob(dir: &Path, hash: &str, remaining_budget: u64) -> Result<(Note, Option<String>, u64)> {
     let path = blob_path(dir, hash);
-    let text = read_bounded_text(&path, MAX_BLOB_BYTES, "blob")?;
+    let text = read_bounded_text(&path, MAX_BLOB_BYTES.min(remaining_budget), "blob")?;
     let bytes = text.len() as u64;
     let (note, notebook) = parse_blob(&text)?;
     let actual = note_content_hash(&note, notebook.as_deref());
@@ -728,7 +749,8 @@ pub fn sync_with_folder(
         if let Some(sync_id) = sync_id {
             if let Some(record) = remote.records.get(sync_id) {
                 if !record.deleted {
-                    let (note, notebook, bytes) = read_blob(dir, &record.content_hash)?;
+                    let remaining = MAX_PULL_TOTAL_BYTES.saturating_sub(pull_total_bytes);
+                    let (note, notebook, bytes) = read_blob(dir, &record.content_hash, remaining)?;
                     pull_total_bytes = pull_total_bytes.saturating_add(bytes);
                     if pull_total_bytes > MAX_PULL_TOTAL_BYTES {
                         return Err(err(format!(
@@ -759,7 +781,7 @@ pub fn sync_with_folder(
         for note in remote_notes.values() {
             for att in &note.attachments {
                 if !budget.allow(att) || !copy_attachment(&dir.join("attachments"), base_dir, att) {
-                    missing.push(att.relative_path.clone());
+                    push_missing(&mut missing, &att.relative_path);
                 }
             }
         }
@@ -892,7 +914,8 @@ mod tests {
         assert!(missing.is_empty());
         assert_eq!(manifest.records.len(), 1);
         let record = manifest.records.values().next().unwrap();
-        let (_note, notebook, _bytes) = read_blob(&dir, &record.content_hash).unwrap();
+        let (_note, notebook, _bytes) =
+            read_blob(&dir, &record.content_hash, MAX_PULL_TOTAL_BYTES).unwrap();
         assert_eq!(notebook.as_deref(), Some("First"));
         let _ = std::fs::remove_dir_all(&dir);
     }

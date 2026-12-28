@@ -514,9 +514,13 @@ impl<T: Transport> Pop3Client<T> {
         let raw = self.read_multiline(MAX_POP3_LISTING * 128)?;
         let text = String::from_utf8(raw)
             .map_err(|_| MailError::Protocol("POP3 listing is not UTF-8".into()))?;
+        // Cap during collection: collecting first let a
+        // hostile listing allocate tens of millions of
+        // Strings before the entry cap was checked.
         let lines: Vec<String> = text
             .split("\r\n")
             .filter(|l| !l.is_empty())
+            .take(MAX_POP3_LISTING + 1)
             .map(|l| l.to_string())
             .collect();
         if lines.len() > MAX_POP3_LISTING {

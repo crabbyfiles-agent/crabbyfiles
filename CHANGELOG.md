@@ -6,6 +6,55 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1411 lane 2: Mail/Calendar/Notes -- hostile-input bounds and quadratic fixes
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Semantics preserved except where a hostile input is now
+refused or truncated by an explicit bound, noted below.
+
+- Calendar: ICS/JSCalendar import warnings are formatted
+  lazily under the existing cap with bounded snippets of
+  attacker text (a ~1-4 MiB TZID/title no longer amplifies
+  into gigabytes of dropped warning text); emitted
+  parameter values are RFC 6868 caret-encoded; import/merge
+  indexes the store once instead of rescanning per event,
+  and attendee partstat lookup is indexed. Recurrence:
+  duplicate BY values are deduped (describe() was cubic),
+  BYDAY/BYMONTHDAY month candidates are computed as
+  intersected day sets instead of rule-clone recursion,
+  extreme years are never substituted and year arithmetic
+  saturates. Scheduling: busy-slot search uses an indexed
+  sweep proven against the scan form, and returned slots
+  are capped. Tasks: dependency-cycle detection is indexed
+  and duplicate back-edges stay linear. Store load now
+  enforces the same per-event caps save does (256
+  categories/reminders, 5,000 attendees/partstats, 10,000
+  exdates/rdates) and refuses over-cap records by name
+  instead of loading lists that can never re-save.
+- Mail: filter-rule validation/evaluation is bounded on
+  crafted oversize rule/condition/action sets with
+  diagnostics; mbox import is capped during splitting
+  (`parse_mbox_capped`, hostile Content-Length cannot
+  over-allocate); POP3 listings cap during collection;
+  snooze queue caps count and id bytes
+  (`MAX_SNOOZED_MESSAGES`, `MAX_SNOOZED_ID_BYTES`); Sieve
+  `:matches` glob matching is DP instead of backtracking
+  (star bombs), `:contains` uses KMP, and captures cap
+  before copying; S/MIME time parsing requires ASCII
+  digits before slicing (multibyte zone panicked);
+  fingerprinting multibyte input no longer panics.
+- Notes: dedup candidate generation runs under a pair-work
+  budget and merge plans enforce note/tag/line/attachment
+  caps; ENEX import warnings are byte-bounded with bounded
+  snippets; wiki-link resolution uses a shared title index
+  (ambiguous ids shared, rename expansion capped at the
+  body limit); markdown link/autolink scanning is indexed
+  instead of rescanning per bracket; date picker crafted
+  extremes saturate instead of overflowing; persist,
+  reminder daemon, search, sync, transport, attachments
+  and model paths cap counts/bytes before materialising
+  and use saturating arithmetic on crafted values.
+
 ### Chief 0741 cycle 2026-12-28 lane 2: Explorer/catalog -- XMP/PDF quadratics, collections, trash prune
 
 AI-assisted, Roshan-directed. No new dependencies; CI off.

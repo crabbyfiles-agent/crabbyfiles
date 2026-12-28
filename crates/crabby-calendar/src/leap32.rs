@@ -942,8 +942,16 @@ pub fn year_heatmap(
     today: Date,
     category_filter: Option<&str>,
 ) -> YearHeatmap {
+    // Any i32 year is a real year here (Date covers the
+    // full range); never substitute another year's data.
+    // Only year+1 needs care at i32::MAX, and the day loop
+    // below is a fixed count because add_days clamps at
+    // the representable edge instead of advancing.
     let jan1 = Date::new(year, 1, 1).unwrap_or(today);
-    let next_jan1 = Date::new(year + 1, 1, 1).unwrap_or(today);
+    let next_jan1 = year
+        .checked_add(1)
+        .and_then(|y| Date::new(y, 1, 1))
+        .unwrap_or_else(|| jan1.add_days(366));
     let mut counts: std::collections::BTreeMap<i64, usize> = std::collections::BTreeMap::new();
     let category_of: std::collections::HashMap<&str, &[String]> = store
         .events
@@ -980,7 +988,12 @@ pub fn year_heatmap(
     let max_count = counts.values().copied().max().unwrap_or(0);
     let mut days = Vec::new();
     let mut cursor = jan1;
-    while cursor.year == year {
+    let year_days = if crate::datetime::days_in_month(year, 2) == 29 {
+        366
+    } else {
+        365
+    };
+    for _ in 0..year_days {
         let count = counts.get(&cursor.to_days()).copied().unwrap_or(0);
         let intensity = if count == 0 || max_count == 0 {
             0
@@ -1231,5 +1244,17 @@ mod tests {
         ]);
         assert_eq!(records.len(), 2);
         assert!(records[0].validate().is_empty());
+    }
+
+    #[test]
+    fn chief1241_heatmap_extreme_years_not_substituted() {
+        let store = CalendarStore::default();
+        let today = Date::new(2026, 1, 1).unwrap();
+        for year in [i32::MIN, -1, 0, 10_000, i32::MAX] {
+            let heat = year_heatmap(&store, year, today, None);
+            assert_eq!(heat.year, year);
+            assert!((365..=366).contains(&heat.days.len()), "{year}");
+            assert_eq!(heat.days[0].date.year, year);
+        }
     }
 }

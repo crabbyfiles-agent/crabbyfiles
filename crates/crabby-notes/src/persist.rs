@@ -1710,9 +1710,22 @@ impl ImportIndexes {
 }
 
 /// Insert an imported note, creating its notebook if needed.
+///
+/// Single-import cheap path: building batch
+/// [`ImportIndexes`] here cloned and hashed every
+/// notebook name and hashed every note id for one note
+/// (allocation churn per call; a pub-API loop over a
+/// large store paid it per note). One import instead
+/// scans: first notebook whose name matches
+/// ASCII-case-insensitively (exactly the folded-index
+/// equality -- ASCII lowercasing preserves length and
+/// non-ASCII bytes, so `eq_ignore_ascii_case` decides
+/// the same pairs, untrimmed query included), and the
+/// first position of the allocated id. Both scans are
+/// allocation-free with early exit; batch callers keep
+/// the shared indexes.
 pub fn import_into(store: &mut Store, imported: ImportedNote, now: i64) -> Id {
-    let mut indexes = ImportIndexes::new(store);
-    import_into_indexed(store, imported, now, &mut indexes)
+    import_into_inner(store, imported, now, None)
 }
 
 /// [`import_into`] sharing batch [`ImportIndexes`].
@@ -1722,24 +1735,50 @@ pub(crate) fn import_into_indexed(
     now: i64,
     indexes: &mut ImportIndexes,
 ) -> Id {
-    let notebook_id = imported.notebook_name.as_ref().map(|name| {
-        if let Some(id) = indexes
-            .notebook_by_folded_name
-            .get(&name.to_ascii_lowercase())
-        {
-            return *id;
+    import_into_inner(store, imported, now, Some(indexes))
+}
+
+fn import_into_inner(
+    store: &mut Store,
+    imported: ImportedNote,
+    now: i64,
+    mut indexes: Option<&mut ImportIndexes>,
+) -> Id {
+    let notebook_id = match &imported.notebook_name {
+        None => None,
+        Some(name) => {
+            let existing = match &indexes {
+                Some(indexes) => indexes
+                    .notebook_by_folded_name
+                    .get(&name.to_ascii_lowercase())
+                    .copied(),
+                None => store
+                    .notebooks
+                    .iter()
+                    .find(|nb| nb.name.eq_ignore_ascii_case(name))
+                    .map(|nb| nb.id),
+            };
+            Some(match existing {
+                Some(id) => id,
+                None => {
+                    let id = store.create_notebook(name, 0x64748b);
+                    if let Some(indexes) = &mut indexes {
+                        // `create_notebook` trims the stored
+                        // name; index that form (first wins)
+                        // so a trimmed query finds the first
+                        // such notebook while an untrimmed
+                        // query still misses, as the old scan
+                        // behaved.
+                        indexes
+                            .notebook_by_folded_name
+                            .entry(name.trim().to_ascii_lowercase())
+                            .or_insert(id);
+                    }
+                    id
+                }
+            })
         }
-        let id = store.create_notebook(name, 0x64748b);
-        // `create_notebook` trims the stored name; index
-        // that form (first wins) so a trimmed query finds
-        // the first such notebook while an untrimmed query
-        // still misses, as the old scan behaved.
-        indexes
-            .notebook_by_folded_name
-            .entry(name.trim().to_ascii_lowercase())
-            .or_insert(id);
-        id
-    });
+    };
     // Notebook id is indexed or just created, so it is
     // known to exist; `create_note`'s existence rescan
     // per import is skipped.
@@ -1749,10 +1788,20 @@ pub(crate) fn import_into_indexed(
     // or `u64::MAX` saturation) the old id-based mutations
     // hit the FIRST note with that id, not the appended
     // one; the index preserves that exactly.
-    let position = *indexes
-        .first_pos_by_id
-        .entry(id)
-        .or_insert(store.notes.len() - 1);
+    let position = match &mut indexes {
+        Some(indexes) => *indexes
+            .first_pos_by_id
+            .entry(id)
+            .or_insert(store.notes.len() - 1),
+        // First position of the allocated id: an earlier
+        // note with the same id (collision) wins over the
+        // appended one, exactly as the index resolved it.
+        None => store
+            .notes
+            .iter()
+            .position(|note| note.id == id)
+            .unwrap_or(store.notes.len() - 1),
+    };
     for tag in &imported.tags {
         store.add_tag_at(position, tag, now);
     }
@@ -1823,15 +1872,12 @@ pub(crate) fn import_into_indexed(
 /// (0600 on Unix) and fsynced; earlier exports are never
 /// overwritten.
 fn write_markdown_export(
-    notebook_names: &HashMap<Id, &str>,
+    notebook_name: Option<&str>,
     dir: &Path,
     used: &mut HashSet<String>,
     note: &Note,
 ) -> Result<PathBuf> {
     let base = slugify(note.display_title());
-    let notebook_name = note
-        .notebook_id
-        .and_then(|id| notebook_names.get(&id).copied());
     let bytes = export_note_markdown_named(note, notebook_name);
     let mut n = 1u64;
     loop {
@@ -1860,12 +1906,14 @@ fn write_markdown_export(
 /// Returns the path actually written.
 pub fn export_note_markdown_to_new_file(store: &Store, note: &Note, dir: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    write_markdown_export(
-        &store.notebook_name_index(),
-        dir,
-        &mut HashSet::new(),
-        note,
-    )
+    // One note needs one notebook name: first-match scan
+    // with early exit instead of hashing every notebook
+    // id into an index (batch exports keep the index).
+    let notebook_name = note
+        .notebook_id
+        .and_then(|id| store.notebook(id))
+        .map(|nb| nb.name.as_str());
+    write_markdown_export(notebook_name, dir, &mut HashSet::new(), note)
 }
 
 fn export_notes_markdown<'a>(
@@ -1878,7 +1926,10 @@ fn export_notes_markdown<'a>(
     let mut used: HashSet<String> = HashSet::new();
     let mut written = Vec::new();
     for note in notes {
-        written.push(write_markdown_export(&notebook_names, dir, &mut used, note)?);
+        let notebook_name = note
+            .notebook_id
+            .and_then(|id| notebook_names.get(&id).copied());
+        written.push(write_markdown_export(notebook_name, dir, &mut used, note)?);
     }
     Ok(written)
 }
@@ -2037,7 +2088,10 @@ fn export_notes_with_attachments<'a>(
     let mut attachment_total_bytes = 0u64;
     let notebook_names = store.notebook_name_index();
     for note in notes {
-        let path = write_markdown_export(&notebook_names, dir, &mut used, note)?;
+        let notebook_name = note
+            .notebook_id
+            .and_then(|id| notebook_names.get(&id).copied());
+        let path = write_markdown_export(notebook_name, dir, &mut used, note)?;
         report.notes.push(path);
         let Some(root) = source_root else { continue };
         for att in &note.attachments {
@@ -2457,9 +2511,7 @@ pub fn import_markdown_dir_with_attachments(
         let recorded = imported.attachments.clone();
         let id = import_into_indexed(store, imported, now, &mut indexes);
         report.note_ids.push(id);
-        let note_pos = indexes
-            .note_position(id)
-            .unwrap_or(store.notes.len() - 1);
+        let note_pos = indexes.note_position(id).unwrap_or(store.notes.len() - 1);
         // First attachment record per relative path in that
         // note, built lazily on the first stamped hash
         // (records only gain a hash below, never move).
@@ -2909,6 +2961,79 @@ mod tests {
         assert_eq!(store.notes[0].tags, vec!["a".to_string()]);
         assert!(store.notes[1].tags.is_empty());
         assert_eq!(store.notes[2].tags, vec!["b".to_string()]);
+    }
+
+    #[test]
+    fn chief1011_single_import_and_export_cheap_paths() {
+        // Single import_into scans instead of building
+        // batch indexes: notebook resolution must keep
+        // first-wins ASCII-folded semantics, the untrimmed
+        // query must still miss, and non-ASCII names match
+        // only byte-exactly (ASCII folding leaves them).
+        fn imported(title: &str, notebook: Option<&str>) -> ImportedNote {
+            ImportedNote {
+                title: title.into(),
+                body: "hello".into(),
+                notebook_name: notebook.map(str::to_string),
+                tags: Vec::new(),
+                pinned: false,
+                archived: false,
+                created_at: None,
+                updated_at: None,
+                attachments: Vec::new(),
+                reminder: None,
+            }
+        }
+        let mut store = Store::new();
+        let first = store.create_notebook("Work", 0x111111);
+        store.create_notebook("WORK", 0x222222);
+        let cafe = store.create_notebook("Caf\u{e9}", 0x333333);
+        for i in 0..200 {
+            store.create_note(&format!("Existing {i}"), "body", None, 100);
+        }
+        let a = import_into(&mut store, imported("A", Some("wOrK")), 200);
+        assert_eq!(store.note(a).unwrap().notebook_id, Some(first));
+        assert_eq!(store.notebooks.len(), 3);
+        let b = import_into(&mut store, imported("B", Some(" Work ")), 200);
+        assert_eq!(
+            store.notebooks.len(),
+            4,
+            "untrimmed query misses and creates"
+        );
+        assert_ne!(store.note(b).unwrap().notebook_id, Some(first));
+        let c = import_into(&mut store, imported("C", Some("caf\u{e9}")), 200);
+        assert_eq!(store.note(c).unwrap().notebook_id, Some(cafe));
+        let d = import_into(&mut store, imported("D", Some("CAF\u{c9}")), 200);
+        assert_eq!(store.notebooks.len(), 5, "non-ASCII case does not fold");
+        assert_ne!(store.note(d).unwrap().notebook_id, Some(cafe));
+
+        // Single-note export resolves the notebook name by
+        // first-match scan: duplicate notebook ids keep
+        // the first name, a missing notebook omits the
+        // field, exactly as the index resolved them.
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-notes-chief1011-single-export-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::new();
+        let nb = store.create_notebook("First Name", 0x111111);
+        store.create_notebook("Second Name", 0x222222);
+        store.notebooks[1].id = nb;
+        let id = store.create_note("Solo", "body", Some(nb), 100);
+        let note = store.note(id).unwrap().clone();
+        let path = export_note_markdown_to_new_file(&store, &note, &dir).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("notebook: \"First Name\""), "{text}");
+        let orphan = {
+            let mut note = note.clone();
+            note.notebook_id = Some(999_999);
+            note
+        };
+        let path = export_note_markdown_to_new_file(&store, &orphan, &dir).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("notebook:"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
