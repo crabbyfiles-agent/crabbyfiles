@@ -6,6 +6,45 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0641 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- #2300 must-fix + next quadratic bundle
+
+AI-assisted, Roshan-directed. Semantics-preserving
+(output order, first-match, duplicate handling, and
+error order unchanged); no new dependencies.
+
+- `crabby-notes` (Remy post-merge must-fix on #2300):
+  merge indexes no longer diverge from `known_ids`
+  when an inserted note's allocated id collides with
+  an existing mapping (forged/stale `next_id`, or
+  saturation at `u64::MAX`). `MergeIndexes::record`
+  evicts the overwritten sync mapping (smallest
+  remaining local id kept) and its `ids_by_sync`
+  entry, and pulled/imported notes mutate the first
+  note with the allocated id on collision, exactly as
+  the old id-based calls did -- so the 0311 entry's
+  "duplicate handling unchanged" claim holds again.
+  Conflict-copy prefix lookups are cached between
+  records instead of re-collecting/re-sorting per
+  Conflict action.
+- `crabby-mail`: conditional-STORE FETCH records are
+  partitioned by binary search over the sorted
+  MODIFIED set instead of a linear `contains` per
+  line; deferral-queue conflicts group pending sends
+  by target instead of rescanning/reallocating the
+  pending list per snooze; outbox recipient/entry
+  duplicate checks use membership sets.
+- `crabby-calendar`: task sync planning indexes
+  remote resources by UID (first twin wins) instead
+  of scanning the collection per local task;
+  dependency-cycle DFS uses a stack-position index
+  and a cycle mirror set instead of stack scans and
+  whole-path comparisons per back edge; task and
+  availability EXDATE/RDATE lines are counted before
+  parsing (over-cap hostile lines stay verbatim in
+  `extra` without materialising) and deduped by set.
+- New `chief0641_*` pinning tests per site, including
+  Remy's exact collision repro, `u64::MAX` repeated
+  inserts/imports, and batch duplicate/order cases.
 ### Chief 0641 cycle 2026-12-28 lane 2: Explorer/catalog -- hostile-amplification bundle
 
 AI-assisted (Muse chief lane), Roshan-directed.
