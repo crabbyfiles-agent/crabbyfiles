@@ -47,6 +47,76 @@ Roshan-directed); each site has a pinning test.
   loop iteration (history-cap truncation preserved);
   selection pruning skips the app-id set when nothing is
   collapsed.
+### Chief 2341 cycle 2026-12-27 lane 4: Backup+Office+Store -- quadratic scans indexed
+
+Semantics-preserving throughout (first-match / first-spelling /
+first-wins verdicts unchanged, backup repair intersection and
+verification untouched); each site has a pinning test.
+
+- `crabby-backup` repair execution matches the caller's plan
+  against the fresh plan and the target manifest through
+  indexes built once, instead of rescanning fresh actions,
+  manifest files, empty dirs and symlinks per plan entry
+  (quadratic in manifest size). Source scanning answers
+  "excluded dir kept by a kept descendant" from a maintained
+  kept-ancestor set instead of rescanning kept dirs with a
+  fresh prefix string per excluded directory.
+- `crabby-office` XML import decides duplicate attributes
+  with a name set instead of rescanning prior attributes
+  (a hostile part can declare millions of attributes on one
+  element within the part cap). Consolidation groups values
+  by folded label in one pass and probes a folded
+  (source, label) presence set for coverage, instead of
+  per-label and per-(label, source) row rescans.
+  `sanitize_merges` decides overlap against an
+  active-interval index with expiry instead of rescanning
+  kept ranges per candidate, and XLSX export computes
+  covered-by-merge flags in one sweep instead of rescanning
+  every merge per cell.
+- `crabby-store` remote-catalog merge applies merged
+  release notes as one prepend per app instead of an
+  index-0 insert (whole-list memmove) per merged version;
+  latest-first order over pre-existing notes is unchanged.
+### Chief 2341 cycle 2026-12-27 lane 3: Mail/Calendar/Notes -- quadratic sync/contact scans indexed
+
+Semantics-preserving throughout (same outputs, order, and
+first-match wins); each site has a pinning test.
+
+- `crabby-mail` contacts: `duplicate_candidates` no longer
+  scans all ~200M contact pairs at the 20,000-contact cap
+  (re-cloning labels and re-normalizing e-mails per pair,
+  on GUI render paths). Candidate pairs are generated from
+  shared normalized-e-mail / ASCII-folded-label indexes and
+  judged in the original order with the original rules.
+- `crabby-mail` CardDAV planning: base state is indexed by
+  UID and href (first entry wins), deletion markers and
+  state-only UIDs are sets -- planning a 20,000-resource
+  listing no longer rescans state/UID/marker lists per item.
+- `crabby-calendar` CalDAV sync: component-listing merge by
+  href, multiget download membership, listing-ETag fallback,
+  and applied-href tracking use sets/maps instead of linear
+  scans per resource (hostile-server-controlled sizes).
+- `crabby-calendar` contact birthdays: duplicate detection
+  uses a once-built id set + folded-title list (updated as
+  events are created) instead of rescanning and
+  re-lowercasing every event title per contact.
+- `crabby-notes` sync manifest build and folder publish:
+  notebook names are indexed once (first duplicate id wins)
+  instead of rescanning all notebooks per note.
+### Chief 2341 cycle 2026-12-27: Explorer/catalog linear-time bundle
+
+- Quadratic scans removed, semantics preserved: HTTP autoindex
+  listing dedup and remote "New folder" name probing
+  (`crates/app/src/network.rs`), Trash checked-set pruning on
+  refresh (`crates/app/src/trash_ui.rs`), staged organize-move
+  undo-source recovery (`crates/app/src/folder_tools.rs`),
+  address-bar completion-cycle dedup
+  (`crates/core/src/path_input.rs`), keyboard-drag destination
+  exclusion (`crates/app/src/depth_ui.rs`), and cleanup dialog
+  row grouping plus per-category checked counts, which run on
+  every draw/click/keypress (`crates/app/src/cleanup_ui.rs`).
+  First-occurrence/first-move wins and all orderings unchanged;
+  pinning tests added per site. No new dependencies.
 ### Chief 2341 cycle 2026-12-27: Browser -- array/encoding amplification caps, merge sort, typed-array length overflow
 
 - Next hostile-page sites in the own JS engine

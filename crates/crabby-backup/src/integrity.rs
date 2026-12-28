@@ -31,7 +31,7 @@
 //! interrupted prunes and single-file tampering — the failures that
 //! actually happen to local backups.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -683,19 +683,58 @@ pub fn execute_repair(job: &BackupJob, plan: &RepairPlan) -> Result<RepairReport
         ..Default::default()
     };
     let store = job.chunk_store_dir();
+    // Index the fresh plan and the target manifest once.
+    // A damaged snapshot can carry as many repair actions,
+    // empty dirs and symlinks as its manifest has records,
+    // so matching the caller's plan against the fresh plan
+    // (and each action against the manifest) by rescanning
+    // was quadratic in the manifest size. First match wins
+    // exactly as the old linear `find` did, and a fresh
+    // action is not consumed by matching: a duplicated
+    // caller action still matches the same fresh action,
+    // exactly as before. The intersection verdict itself --
+    // only actions in both plans run -- is unchanged.
+    let mut fresh_by_key: HashMap<(&str, &str, u64), &RepairAction> =
+        HashMap::with_capacity(fresh.actions.len());
+    for a in &fresh.actions {
+        fresh_by_key
+            .entry((a.rel_path.as_str(), a.expected_sha256.as_str(), a.size))
+            .or_insert(a);
+    }
+    let mut manifest_by_path: HashMap<&str, &crate::FileEntry> =
+        HashMap::with_capacity(target.manifest.files.len());
+    for f in &target.manifest.files {
+        manifest_by_path.entry(f.rel_path.as_str()).or_insert(f);
+    }
+    let fresh_empty_dirs: HashSet<&str> = fresh
+        .empty_dirs_to_recreate
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let fresh_links: HashSet<(&str, &str)> = fresh
+        .symlinks_to_recreate
+        .iter()
+        .map(|l| (l.rel_path.as_str(), l.target.as_str()))
+        .collect();
     // The files/ root itself must be real before any legacy
     // rewrite / empty-dir / symlink recreation below it.
     ensure_real_dir(&target.dir.join("files"))?;
     for action in &plan.actions {
-        let Some(fresh_action) = fresh.actions.iter().find(|a| {
-            a.rel_path == action.rel_path
-                && a.expected_sha256 == action.expected_sha256
-                && a.size == action.size
-        }) else {
+        let Some(fresh_action) = fresh_by_key
+            .get(&(
+                action.rel_path.as_str(),
+                action.expected_sha256.as_str(),
+                action.size,
+            ))
+            .copied()
+        else {
             report.skipped_stale += 1;
             continue;
         };
-        let Some(entry) = target.manifest.get(&fresh_action.rel_path) else {
+        let Some(entry) = manifest_by_path
+            .get(fresh_action.rel_path.as_str())
+            .copied()
+        else {
             report.skipped_stale += 1;
             continue;
         };
@@ -847,7 +886,7 @@ pub fn execute_repair(job: &BackupJob, plan: &RepairPlan) -> Result<RepairReport
         }
     }
     for dir in &plan.empty_dirs_to_recreate {
-        if !fresh.empty_dirs_to_recreate.contains(dir) {
+        if !fresh_empty_dirs.contains(dir.as_str()) {
             report.skipped_stale += 1;
             continue;
         }
@@ -860,11 +899,7 @@ pub fn execute_repair(job: &BackupJob, plan: &RepairPlan) -> Result<RepairReport
         }
     }
     for link in &plan.symlinks_to_recreate {
-        if !fresh
-            .symlinks_to_recreate
-            .iter()
-            .any(|l| l.rel_path == link.rel_path && l.target == link.target)
-        {
+        if !fresh_links.contains(&(link.rel_path.as_str(), link.target.as_str())) {
             report.skipped_stale += 1;
             continue;
         }
@@ -1263,6 +1298,69 @@ mod tests {
         let report = execute_repair(&job, &plan).unwrap();
         assert_eq!(report.files_repaired, 0);
         assert_eq!(report.skipped_stale, 1);
+    }
+
+    #[test]
+    fn execute_repair_indexed_matching_keeps_duplicate_and_stale_verdicts() {
+        // Pinning for the indexed fresh-plan matching: a
+        // duplicated caller action matches the same fresh
+        // action twice (the index does not consume it), and
+        // fabricated empty-dir / symlink entries are stale
+        // exactly as the old linear scans judged them.
+        let (_tmp, job, _first, second) = two_snapshot_job();
+        let legacy_id = "20200101-000000";
+        let legacy_dir = job.snapshots_dir().join(legacy_id);
+        fs::create_dir_all(legacy_dir.join("files/0-docs")).unwrap();
+        fs::write(legacy_dir.join("files/0-docs/a.txt"), "alpha").unwrap();
+        let legacy_manifest = SnapshotManifest {
+            version: MANIFEST_VERSION,
+            snapshot_id: legacy_id.into(),
+            job_id: job.id.clone(),
+            job_name: job.name.clone(),
+            created_unix: 1_577_836_800,
+            parent_id: None,
+            parent_manifest_sha256: None,
+            sources: vec![],
+            empty_dirs: vec![],
+            symlinks: vec![],
+            dirs: vec![],
+            files: vec![FileEntry {
+                rel_path: "0-docs/a.txt".into(),
+                size: 5,
+                modified_unix: 1,
+                sha256_hex: crate::hex(&foundation::crypto::sha256(b"alpha")),
+                chunks: Vec::new(),
+                mode: None,
+                hardlink_of: None,
+            }],
+        };
+        fs::write(
+            legacy_dir.join(crate::MANIFEST_NAME),
+            legacy_manifest.to_text(),
+        )
+        .unwrap();
+        let manifests = crate::list_snapshots(&job);
+        let second_manifest = &manifests.iter().find(|s| s.id == second).unwrap().manifest;
+        let a_chunk = dedup::chunk_path(
+            &job.chunk_store_dir(),
+            &second_manifest.get("0-docs/a.txt").unwrap().chunks[0].sha256_hex,
+        )
+        .unwrap();
+        fs::remove_file(&a_chunk).unwrap();
+        let mut plan = plan_repair(&job, &second).unwrap();
+        assert_eq!(plan.actions.len(), 1);
+        plan.actions.push(plan.actions[0].clone());
+        plan.empty_dirs_to_recreate.push("0-docs/ghost".into());
+        plan.symlinks_to_recreate.push(SymlinkEntry {
+            rel_path: "0-docs/ghost-link".into(),
+            target: "a.txt".into(),
+            target_kind: crate::LinkTargetKind::File,
+            stored: true,
+        });
+        let report = execute_repair(&job, &plan).unwrap();
+        assert_eq!(report.files_repaired, 2, "{}", report.summary());
+        assert_eq!(report.skipped_stale, 2, "{}", report.summary());
+        assert_eq!(fs::read(&a_chunk).unwrap(), b"alpha");
     }
 
     #[test]

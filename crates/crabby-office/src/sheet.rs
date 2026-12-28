@@ -2540,17 +2540,44 @@ pub(crate) fn sanitize_merges(merges: &[(CellAddr, CellAddr)]) -> Vec<(CellAddr,
         })
         .collect();
     sorted.sort_unstable();
+    // Overlap verdicts against an active-interval index
+    // instead of rescanning every kept range per candidate
+    // (quadratic at the merge cap, on every export/save).
+    // Candidates arrive with non-decreasing `lo.col`, so a
+    // kept range can only overlap a candidate while its
+    // `hi.col >= lo.col`; those active ranges all contain
+    // the candidate's `lo.col`, hence are pairwise
+    // row-disjoint, so keying them by `lo.row` and probing
+    // the predecessor of `hi.row` decides overlap exactly:
+    // any active range starting at or before `hi.row` and
+    // ending at or after `lo.row` is that predecessor (or
+    // an earlier range ending before it starts). Expired
+    // ranges leave via a min-heap on `hi.col`. Kept order
+    // and first-wins verdicts are unchanged.
     let mut kept: Vec<(CellAddr, CellAddr)> = Vec::new();
+    let mut active: BTreeMap<u32, u32> = BTreeMap::new(); // lo.row -> hi.row
+    let mut expiry: std::collections::BinaryHeap<std::cmp::Reverse<(u32, u32)>> =
+        std::collections::BinaryHeap::new(); // (hi.col, lo.row)
     for (lo, hi) in sorted {
         if kept.len() >= MAX_MERGES_PER_SHEET {
             break;
         }
-        if kept
-            .iter()
-            .any(|(x, y)| lo.col <= y.col && hi.col >= x.col && lo.row <= y.row && hi.row >= x.row)
-        {
+        while let Some(&std::cmp::Reverse((hi_col, lo_row))) = expiry.peek() {
+            if hi_col >= lo.col {
+                break;
+            }
+            expiry.pop();
+            active.remove(&lo_row);
+        }
+        let overlaps = active
+            .range(..=hi.row)
+            .next_back()
+            .is_some_and(|(_, &active_hi_row)| active_hi_row >= lo.row);
+        if overlaps {
             continue;
         }
+        active.insert(lo.row, hi.row);
+        expiry.push(std::cmp::Reverse((hi.col, lo.row)));
         kept.push((lo, hi));
     }
     kept
@@ -18253,6 +18280,62 @@ mod tests {
         assert!(t.undo(), "undo reaches the last set, no merge checkpoint");
         assert_eq!(t.input(at(16_383, 0)), "");
         assert_eq!(t.input(at(16_384, 0)), "keep");
+    }
+
+    #[test]
+    fn sanitize_merges_indexed_sweep_matches_naive_first_wins() {
+        // Equivalence pinning for the active-interval sweep:
+        // deterministic pseudo-random range soup (including
+        // inverted, single-cell and out-of-grid ranges) must
+        // keep exactly what the naive sorted-first-wins
+        // rescan kept.
+        let at = CellAddr::new;
+        let mut state: u32 = 0x2545_F491;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for _round in 0..40 {
+            let ranges: Vec<(CellAddr, CellAddr)> = (0..300)
+                .map(|_| (at(next() % 24, next() % 24), at(next() % 24, next() % 24)))
+                .collect();
+            let mut sorted: Vec<(CellAddr, CellAddr)> = ranges
+                .iter()
+                .copied()
+                .filter(|(lo, hi)| {
+                    lo.col <= hi.col
+                        && lo.row <= hi.row
+                        && lo != hi
+                        && hi.col <= 16_383
+                        && hi.row <= 1_048_575
+                })
+                .collect();
+            sorted.sort_unstable();
+            let mut naive: Vec<(CellAddr, CellAddr)> = Vec::new();
+            for (lo, hi) in sorted {
+                if naive.len() >= MAX_MERGES_PER_SHEET {
+                    break;
+                }
+                if naive.iter().any(|(x, y)| {
+                    lo.col <= y.col && hi.col >= x.col && lo.row <= y.row && hi.row >= x.row
+                }) {
+                    continue;
+                }
+                naive.push((lo, hi));
+            }
+            assert_eq!(sanitize_merges(&ranges), naive);
+        }
+        // Tall thin ranges sharing a column stack: expiry by
+        // hi.col must not drop a still-active neighbour.
+        let stacked: Vec<(CellAddr, CellAddr)> = (0..500u32)
+            .map(|r| (at(0, r * 2), at(3, r * 2)))
+            .chain([(at(1, 0), at(1, 999)), (at(4, 0), at(4, 999))])
+            .collect();
+        let kept = sanitize_merges(&stacked);
+        assert_eq!(kept.len(), 501, "500 stacked rows plus the disjoint column");
+        assert!(kept.contains(&(at(4, 0), at(4, 999))));
     }
 
     #[test]

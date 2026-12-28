@@ -238,6 +238,14 @@ pub fn build_manifest(
     previous: Option<&SyncManifest>,
     now: i64,
 ) -> SyncManifest {
+    // Notebook names indexed once (first notebook with an id
+    // wins, as the per-note linear find did): rescanning all
+    // notebooks for every note was notes x notebooks on a
+    // large library, on every manifest build.
+    let mut notebook_names: std::collections::HashMap<u64, &str> = std::collections::HashMap::new();
+    for notebook in &store.notebooks {
+        notebook_names.entry(notebook.id).or_insert(&notebook.name);
+    }
     let mut records: BTreeMap<String, SyncRecord> = BTreeMap::new();
     for note in &store.notes {
         let sync_id = known_ids
@@ -246,8 +254,7 @@ pub fn build_manifest(
             .unwrap_or_else(|| mint_sync_id(device_id, note.id));
         let notebook_name = note
             .notebook_id
-            .and_then(|id| store.notebooks.iter().find(|n| n.id == id))
-            .map(|n| n.name.as_str());
+            .and_then(|id| notebook_names.get(&id).copied());
         let hash = note_content_hash(note, notebook_name);
         let prev = previous.and_then(|p| p.records.get(&sync_id));
         let mut clock = prev.map(|r| r.clock.clone()).unwrap_or_default();
@@ -1108,6 +1115,38 @@ mod tests {
             .collect();
         let m2 = build_manifest(&store, "laptop", &known, Some(&m), 1_700_000_200);
         assert_eq!(m2.records, m.records);
+    }
+
+    #[test]
+    fn manifest_notebook_index_first_duplicate_id_wins() {
+        // Duplicate notebook ids (corrupt store): the hash
+        // must use the first notebook's name, as the old
+        // per-note linear find did; a note pointing at a
+        // missing notebook hashes with no name.
+        let mut store = Store::new();
+        store.notebooks.push(crate::model::Notebook {
+            id: 7,
+            name: "First".into(),
+            color_rgb: 0,
+        });
+        store.notebooks.push(crate::model::Notebook {
+            id: 7,
+            name: "Second".into(),
+            color_rgb: 0,
+        });
+        let filed = store.create_note("Filed", "body", Some(7), 100);
+        let orphan = store.create_note("Orphan", "body", Some(99), 100);
+        let m = build_manifest(&store, "laptop", &BTreeMap::new(), None, 200);
+        let filed_note = store.notes.iter().find(|n| n.id == filed).unwrap();
+        let orphan_note = store.notes.iter().find(|n| n.id == orphan).unwrap();
+        assert_eq!(
+            m.records[&mint_sync_id("laptop", filed)].content_hash,
+            note_content_hash(filed_note, Some("First"))
+        );
+        assert_eq!(
+            m.records[&mint_sync_id("laptop", orphan)].content_hash,
+            note_content_hash(orphan_note, None)
+        );
     }
 
     #[test]

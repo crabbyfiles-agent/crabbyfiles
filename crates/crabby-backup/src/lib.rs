@@ -2545,16 +2545,35 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
                 rest = parent;
             }
         }
+        // Ancestors of every kept directory, maintained as
+        // `kept` grows: "some kept dir is under this one" is
+        // exactly "this dir is an ancestor of a kept dir",
+        // and rescanning all kept dirs (with a fresh
+        // `format!` prefix) per excluded dir was quadratic
+        // on trees with many excluded directories.
+        let mut kept_ancestors: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for dir in &kept {
+            let mut rest = dir.as_str();
+            while let Some((parent, _)) = rest.rsplit_once('/') {
+                kept_ancestors.insert(parent.to_string());
+                rest = parent;
+            }
+        }
         let mut deepest_first: Vec<&DirEntry> = dirs.iter().collect();
         deepest_first.sort_by_key(|d| std::cmp::Reverse(d.rel_path.matches('/').count()));
         for dir in deepest_first {
             if kept.contains(&dir.rel_path) {
                 continue;
             }
-            let under = format!("{}/", dir.rel_path);
             let keeps_something = content_ancestors.contains(dir.rel_path.as_str())
-                || kept.iter().any(|k| k.starts_with(&under));
+                || kept_ancestors.contains(dir.rel_path.as_str());
             if keeps_something {
+                let mut rest = dir.rel_path.as_str();
+                while let Some((parent, _)) = rest.rsplit_once('/') {
+                    kept_ancestors.insert(parent.to_string());
+                    rest = parent;
+                }
                 kept.insert(dir.rel_path.clone());
             }
         }
@@ -11750,6 +11769,35 @@ mod tests {
         );
         assert!(scan.empty_dirs.is_empty(), "{:?}", scan.empty_dirs);
         assert_eq!(scan.skipped_excluded, 1, "junk.bin counted individually");
+    }
+
+    #[test]
+    fn excluded_directory_kept_only_by_kept_descendant_dir() {
+        // Pinning for the kept-ancestor index: an excluded
+        // directory whose only kept descendant is an empty
+        // kept directory (no kept file/link under it) is
+        // still recorded, while a same-prefix sibling
+        // (`build2x`) does not keep `build2` alive.
+        let tmp = TempDir::new("excludes-kept-descendant");
+        let src = tmp.path().join("documents");
+        write(&src.join("build/inner/junk.bin"), "junk");
+        write(&src.join("build2/junk.bin"), "junk");
+        fs::create_dir_all(src.join("build2x/inner")).unwrap();
+        let mut job = BackupJob::new("Documents", vec![src], tmp.path().join("backups"));
+        job.excludes = vec![
+            "build/".into(),
+            "build2/".into(),
+            "!build/inner/".into(),
+            "!build2/absent.txt".into(),
+        ];
+        let scan = scan_sources(&job).unwrap();
+        let dirs: Vec<&str> = scan.dirs.iter().map(|d| d.rel_path.as_str()).collect();
+        assert!(
+            dirs.contains(&"0-documents/build") && dirs.contains(&"0-documents/build/inner"),
+            "{dirs:?}"
+        );
+        assert!(!dirs.contains(&"0-documents/build2"), "{dirs:?}");
+        assert!(dirs.contains(&"0-documents/build2x/inner"), "{dirs:?}");
     }
 
     #[test]

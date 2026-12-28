@@ -1195,6 +1195,13 @@ fn parse_start_tag(text: &str, pos: usize, part: &str) -> Result<(Xml, bool, usi
         return Err(err("bad element name"));
     }
     let mut attrs: Vec<(String, String)> = Vec::new();
+    // Duplicate-attribute verdicts via a name set: a
+    // hostile part can declare millions of attributes on
+    // one element within the part byte cap, and rescanning
+    // every prior attribute per new one was quadratic in
+    // that count. The set holds exactly the names already
+    // in `attrs`, so the refusal point is unchanged.
+    let mut attr_names: HashSet<String> = HashSet::new();
     loop {
         let ws_start = i;
         while i < b.len() && b[i].is_ascii_whitespace() {
@@ -1251,7 +1258,7 @@ fn parse_start_tag(text: &str, pos: usize, part: &str) -> Result<(Xml, bool, usi
         if !valid_xml_name(&a_name) {
             return Err(err("bad attribute name"));
         }
-        if attrs.iter().any(|(n, _)| n == &a_name) {
+        if !attr_names.insert(a_name.clone()) {
             return Err(err("duplicate attribute"));
         }
         while i < b.len() && b[i].is_ascii_whitespace() {
@@ -7610,6 +7617,26 @@ mod tests {
             utf16.extend_from_slice(&unit.to_le_bytes());
         }
         assert_eq!(parse_xml(&utf16, "t.xml").unwrap().text_all(), "café");
+        // Many distinct attributes parse; a duplicate at the
+        // end is still refused (indexed duplicate check), and
+        // the duplicate verdict precedes the missing-value
+        // verdict for the repeated name, as before.
+        let mut many = String::from("<a");
+        for i in 0..5_000 {
+            many.push_str(&format!(" a{i}=\"{i}\""));
+        }
+        many.push_str("/>");
+        let root = parse_xml(many.as_bytes(), "t.xml").unwrap();
+        assert_eq!(root.attr("a4999"), Some("4999"));
+        let dup = many.replace("/>", " a0=\"again\"/>");
+        assert!(matches!(
+            parse_xml(dup.as_bytes(), "t.xml"),
+            Err(ImportError::InvalidXml { message, .. }) if message == "duplicate attribute"
+        ));
+        assert!(matches!(
+            parse_xml(b"<a x=\"1\" x/>", "t.xml"),
+            Err(ImportError::InvalidXml { message, .. }) if message == "duplicate attribute"
+        ));
     }
 
     #[test]

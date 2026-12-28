@@ -155,6 +155,19 @@ impl TrashDlg {
         }
     }
 
+    /// Drop checked keys the refreshed listing no longer
+    /// contains. Live keys are collected once: the old retain
+    /// rescanned every entry (allocating its key) per checked
+    /// item, quadratic on a large trash with a large check set.
+    fn retain_checked(&mut self) {
+        if self.checked.is_empty() {
+            return;
+        }
+        let live: std::collections::HashSet<crabby_core::TrashEntryKey> =
+            self.entries.iter().map(|e| e.key()).collect();
+        self.checked.retain(|key| live.contains(key));
+    }
+
     fn total_bytes(&self) -> u64 {
         self.entries.iter().map(|e| e.entry.size.bytes).sum()
     }
@@ -180,8 +193,7 @@ impl App {
             dlg.confirm = None;
             dlg.prune = None;
             dlg.health_armed = false;
-            dlg.checked
-                .retain(|key| dlg.entries.iter().any(|e| &e.key() == key));
+            dlg.retain_checked();
             dlg.note = note;
             dlg.clamp();
         }
@@ -1118,6 +1130,26 @@ mod tests {
         dlg.checked.clear();
         dlg.entries.clear();
         assert!(dlg.action_keys().is_empty());
+    }
+
+    #[test]
+    fn retain_checked_keeps_only_live_keys_per_root() {
+        let mut dlg = TrashDlg::new(vec![entry_on("/home-trash", "a"), entry("b")]);
+        dlg.checked.insert(entry_on("/home-trash", "a").key());
+        // Same name, other root: not in the refreshed listing.
+        dlg.checked.insert(entry_on("/usb-trash", "a").key());
+        dlg.checked.insert(entry("gone").key());
+        dlg.retain_checked();
+        assert_eq!(
+            dlg.checked,
+            std::collections::HashSet::from([entry_on("/home-trash", "a").key()])
+        );
+        // Empty check set stays empty; empty listing drops all.
+        dlg.entries.clear();
+        dlg.retain_checked();
+        assert!(dlg.checked.is_empty());
+        dlg.retain_checked();
+        assert!(dlg.checked.is_empty());
     }
 
     #[test]
