@@ -870,6 +870,34 @@ mod tests {
     }
 
     #[test]
+    fn publish_folder_first_duplicate_notebook_id_wins() {
+        // Pin for the indexed notebook-name lookup in
+        // publish_folder (#2217 cross-review): with two
+        // notebooks sharing an id (corrupt/hand-edited store),
+        // the first name is the one published in the blob --
+        // and it must agree with the manifest hash, which is
+        // built through the same first-wins index, or
+        // read_blob would refuse the published blob.
+        let dir = temp_dir("dup-notebook");
+        let mut store = Store::new();
+        let nb = store.create_notebook("First", 0x111111);
+        store.notebooks.push(crate::model::Notebook {
+            id: nb,
+            name: "Second".into(),
+            color_rgb: 0x222222,
+        });
+        store.create_note("T", "body", Some(nb), 100);
+        let (manifest, missing) =
+            publish_folder(&store, &BTreeMap::new(), None, &dir, "dev", 110, None).unwrap();
+        assert!(missing.is_empty());
+        assert_eq!(manifest.records.len(), 1);
+        let record = manifest.records.values().next().unwrap();
+        let (_note, notebook, _bytes) = read_blob(&dir, &record.content_hash).unwrap();
+        assert_eq!(notebook.as_deref(), Some("First"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn blob_and_state_round_trip() {
         let mut store = Store::new();
         let nb = store.create_notebook("Work\tNotes", 0x123456);

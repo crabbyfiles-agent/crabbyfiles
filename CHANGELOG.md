@@ -6,6 +6,39 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0041 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- #2217 cross-review fix-forward
+
+Fix-forward for the post-merge cross-review of #2217
+(AI-assisted, Roshan-directed); semantics unchanged.
+
+- `crabby-mail` contacts: `duplicate_candidates` candidate
+  generation is keyed by (ASCII-folded label, e-mail domain)
+  and streamed per contact, so intermediate memory is
+  bounded by output size. Previously the label index
+  materialized every same-label pair -- 20,000 contacts
+  sharing one label on distinct domains built ~200M pairs
+  with zero output. Pinned by a 20,000-contact
+  same-label/distinct-domain test, plus case-variant
+  shared-e-mail reporting and non-ASCII labels not folding.
+- Pinning tests added where #2217 had none: CalDAV ETag
+  fallback (first listing entry with no ETag shadows a later
+  duplicate that has one), full-listing component merge
+  dedup by href (first wins), applied-href tracking (one
+  applied resource satisfies duplicate downloads; an omitted
+  listed resource holds the sync token), notes
+  `publish_folder` first-duplicate-notebook-id, and CardDAV
+  `base_by_href` first-duplicate-href resolution.
+- `crabby-calendar` CalDAV sync: the full-listing merge set
+  is built once instead of per component query; known
+  component-href partition and local-UID membership use
+  sets instead of linear scans per listed resource / sync
+  state.
+- Correction: the lane-3 entry below claimed a pinning test
+  per site; the CalDAV and notes sites above had none until
+  this fix-forward, and the birthday site still compares
+  folded titles per contact (allocations removed, not the
+  scan).
+
 ### Chief 2341 cycle 2026-12-27 lane 5: Shell/Search/notifications -- quadratic and hostile-amplification bundle
 
 Semantics-preserving throughout (AI-assisted,
@@ -80,7 +113,9 @@ verification untouched); each site has a pinning test.
 ### Chief 2341 cycle 2026-12-27 lane 3: Mail/Calendar/Notes -- quadratic sync/contact scans indexed
 
 Semantics-preserving throughout (same outputs, order, and
-first-match wins); each site has a pinning test.
+first-match wins). Pinning tests cover contacts, CardDAV,
+and birthdays; CalDAV/notes pins landed in the 2026-12-28
+fix-forward above.
 
 - `crabby-mail` contacts: `duplicate_candidates` no longer
   scans all ~200M contact pairs at the 20,000-contact cap
