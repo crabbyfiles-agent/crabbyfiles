@@ -58,7 +58,7 @@ use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 
-use crate::host_exec::{ensure_dir, hash_hex, journal, scoped_dir};
+use crate::host_exec::{ensure_dir, hash_hex, journal};
 use crate::settings_applet_backends::write_atomic_0600;
 
 fn write_scoped(path: &Path, text: &str) -> Result<(), String> {
