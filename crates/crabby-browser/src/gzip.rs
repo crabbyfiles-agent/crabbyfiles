@@ -71,7 +71,7 @@ fn inflate_with_dictionary_consumed(
             }
             1 => {
                 let (lit, dist) = fixed_tables();
-                inflate_block(&mut reader, &lit, &dist, &mut out, base_len, max_output)?;
+                inflate_block(&mut reader, lit, dist, &mut out, base_len, max_output)?;
             }
             2 => {
                 let (lit, dist) = dynamic_tables(&mut reader)?;
@@ -342,6 +342,9 @@ pub fn decode_content_encoding_with_dictionary(
 ) -> Result<Vec<u8>, String> {
     let encoding = encoding.trim();
     if encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") {
+        // The cap binds identity too: returning an
+        // over-cap copy defeated the caller's memory guard.
+        check_cap(body.len(), max_output)?;
         return Ok(body.to_vec());
     }
     if encoding.eq_ignore_ascii_case("gzip") || encoding.eq_ignore_ascii_case("x-gzip") {
@@ -512,17 +515,24 @@ impl Huffman {
     }
 }
 
-fn fixed_tables() -> (Huffman, Huffman) {
-    let mut lit_lengths = [0u8; 288];
-    lit_lengths[0..144].fill(8);
-    lit_lengths[144..256].fill(9);
-    lit_lengths[256..280].fill(7);
-    lit_lengths[280..288].fill(8);
-    let dist_lengths = [5u8; 32];
-    (
-        Huffman::new(&lit_lengths).expect("fixed literal table"),
-        Huffman::new(&dist_lengths).expect("fixed distance table"),
-    )
+/// Fixed-Huffman tables, built once: rebuilding them per
+/// block let a stream of empty fixed blocks (10 bits each,
+/// zero output) force two allocations plus table scans per
+/// block -- amplification `max_output` cannot bound.
+fn fixed_tables() -> &'static (Huffman, Huffman) {
+    static TABLES: std::sync::OnceLock<(Huffman, Huffman)> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut lit_lengths = [0u8; 288];
+        lit_lengths[0..144].fill(8);
+        lit_lengths[144..256].fill(9);
+        lit_lengths[256..280].fill(7);
+        lit_lengths[280..288].fill(8);
+        let dist_lengths = [5u8; 32];
+        (
+            Huffman::new(&lit_lengths).expect("fixed literal table"),
+            Huffman::new(&dist_lengths).expect("fixed distance table"),
+        )
+    })
 }
 
 fn dynamic_tables(reader: &mut BitReader) -> Result<(Huffman, Huffman), String> {
@@ -1061,5 +1071,36 @@ mod tests {
         let last = bad_trailer.len() - 1;
         bad_trailer[last] ^= 0xff;
         assert!(unzlib_with_dictionary(&bad_trailer, 1 << 20, Some(DICT)).is_err());
+    }
+
+    #[test]
+    fn chief0641b_identity_cap_and_empty_fixed_blocks() {
+        // Identity honors max_output like every other path.
+        assert_eq!(
+            decode_content_encoding("identity", b"abc", 3).unwrap(),
+            b"abc"
+        );
+        assert!(decode_content_encoding("identity", b"abcd", 3).is_err());
+        assert!(decode_content_encoding("", b"abcd", 3).is_err());
+        // Many empty fixed-Huffman blocks decode to empty
+        // (tables built once, not per block). Bit-packed:
+        // non-final fixed block with only end-of-block is
+        // bits 0,01 then EOB code 0000000 (7 bits).
+        let mut bits: Vec<bool> = Vec::new();
+        for _ in 0..100_000 {
+            bits.extend([false, true, false]);
+            bits.extend([false; 7]);
+        }
+        bits.extend([true, true, false]);
+        bits.extend([false; 7]);
+        let mut bytes = vec![0u8; bits.len().div_ceil(8)];
+        for (i, bit) in bits.iter().enumerate() {
+            if *bit {
+                bytes[i / 8] |= 1 << (i % 8);
+            }
+        }
+        assert_eq!(inflate(&bytes, 1024).unwrap(), Vec::<u8>::new());
+        // Fixed tables are the same instance across calls.
+        assert!(std::ptr::eq(fixed_tables(), fixed_tables()));
     }
 }

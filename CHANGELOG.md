@@ -6,6 +6,90 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0641 cycle 2026-12-28 lane 1: Browser -- hostile-input and quadratic bundle
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Semantics preserved except where a hostile input is now
+refused/coalesced by an explicit bound, noted below.
+
+- Web Animations: zero duration x infinite iterations no
+  longer yields NaN progress that panicked sampling
+  (page-triggerable via `element.animate`); NaN progress
+  samples empty and the segment lookup is fallible.
+  `properties()` uses a membership set, sampling builds
+  per-property points and base values in one pass instead
+  of rescanning every frame per property, effects refuse
+  over 512 distinct animated properties, and the
+  finish/cancel event queue caps at 1024 (a synchronous
+  play/cancel loop previously grew it unboundedly; excess
+  events coalesce).
+- Webfonts: `unicode-range` caps at 1024 ranges and `src:`
+  at 32 candidates per face (matching scanned ranges per
+  codepoint, so 100k ranges made matching quadratic).
+- Structured clone: `byte_size()` counts the full
+  `CloneData` slot plus heap bytes with saturating sums;
+  it previously undercounted resident size several-fold,
+  so caps enforced through it admitted oversized graphs.
+- Site data: the refusal list caps at 4096 records and
+  over-bound inventories stop scanning once it fills;
+  site origin counting is one pass instead of
+  sites x origins.
+- Print: page-range dedupe uses a seen-set (repeated wide
+  ranges were quadratic); PDF rendering pairs pages with
+  their numbers so a selected 0 no longer underflows and
+  out-of-range selections no longer shift footer page
+  numbers; header/footer escaping and title trimming are
+  hoisted out of per-page/per-paragraph loops (replaced
+  counts unchanged).
+- Local search: result extraction bounds examined anchors
+  (1000) and title source bytes (16 KiB); nested-anchor
+  soup whose titles collapse under 3 chars previously
+  re-stripped the shared tail per anchor, quadratic in
+  page size.
+- Pickers: `next_enabled` terminates for delta 0 or a
+  delta sharing a factor with the option count (previously
+  an infinite loop); `dropdown_scroll` saturates on a
+  hostile highlight; the `accept` filter parses once per
+  directory listing instead of per file.
+- i18n: the chrome message catalog builds once
+  (`OnceLock`) instead of 700 hash inserts per label
+  lookup per paint.
+- Web APIs: base64 decode enforces its size cap while
+  collecting instead of copying the whole over-cap input
+  first (whitespace and trailing-`=` rules unchanged;
+  over-cap now reports the cap before a bad remainder);
+  `btoa` enforces the encoded-size cap before allocating.
+- URLPattern: dot-segment removal collects segments once
+  (slash-heavy paths were quadratic); non-ASCII host
+  labels over 64 chars refuse before quadratic punycode
+  (valid IDNA labels encode to at most 63 bytes);
+  duplicate group-name check uses a set (many-group
+  patterns rescanned prior names, before the regex cap
+  could reject them).
+- Gzip: fixed-Huffman tables build once (`OnceLock`)
+  instead of per block (empty fixed blocks forced two
+  allocations each at zero output); `identity`/empty
+  content-encoding now honors `max_output` like every
+  other path.
+- Extension background: `update()` enforces the same
+  granted-permission cap as `register()` (shared
+  validation before clone/sort and before any state
+  mutation; it previously stored an unbounded list that
+  wake scans walked and state encoding emitted past
+  decode's own cap); generation/deadline arithmetic
+  saturates instead of overflowing on crafted state.
+- Permission planner: parent origins cap at the 16
+  nearest and slice the host instead of re-joining
+  labels (1000-label hosts made parents and per-parent
+  lookups quadratic, x512 in a batch; farther ancestors
+  no longer inherit, the deny-by-default direction).
+- Pinning tests: 15 new `chief0641b` tests covering the
+  animation panic/queue/property bounds, font list caps,
+  clone byte size, site-data refusal bound and origin
+  counts, print range/PDF selection, anchor soup, picker
+  termination, catalog stability, base64/btoa caps,
+  URLPattern hostile inputs, gzip identity/empty blocks,
+  extension update caps, and parent-origin capping.
 ### Chief 0641 cycle 2026-12-28 lane 4: Backup+Office+Store -- quadratic-scan bundle
 
 AI-assisted, Roshan-directed. Semantics-preserving

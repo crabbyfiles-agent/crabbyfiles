@@ -296,8 +296,20 @@ fn find_ascii_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
         .map(|rel| from + rel)
 }
 
+/// Anchors examined per result page. The 50-result cap
+/// alone did not bound work: nested/unclosed anchors whose
+/// stripped title stays under 3 chars (a huge tag soup
+/// collapsing to nothing) never reach the cap, and each
+/// one re-strips the shared tail -- quadratic in page size.
+const MAX_EXAMINED_ANCHORS: usize = 1_000;
+/// Title source bytes stripped per anchor; real result
+/// titles are far shorter, and the stored title is
+/// display text, not page content.
+const MAX_TITLE_SOURCE_BYTES: usize = 16 * 1024;
+
 pub fn extract_results(html: &str, engine_name: &str, engine_host: &str) -> Vec<SearchResult> {
     let mut out = Vec::new();
+    let mut examined = 0usize;
     let mut pos = 0usize;
     // Absolute index of the next `</a>` at or after the last
     // search point. `pos` only moves forward, so a cached
@@ -305,7 +317,11 @@ pub fn extract_results(html: &str, engine_name: &str, engine_host: &str) -> Vec<
     // keeps nested/unclosed anchors (hostile result pages)
     // from rescanning the same tail per anchor.
     let mut close_cache: Option<usize> = None;
-    while let Some(start) = find_ascii_ci(html, "<a ", pos) {
+    while examined < MAX_EXAMINED_ANCHORS {
+        let Some(start) = find_ascii_ci(html, "<a ", pos) else {
+            break;
+        };
+        examined += 1;
         let Some(tag_end) = html[start..].find('>').map(|rel| start + rel) else {
             break;
         };
@@ -335,7 +351,12 @@ pub fn extract_results(html: &str, engine_name: &str, engine_host: &str) -> Vec<
         let Some(close) = close else {
             break;
         };
-        let title = strip_tags(&html[pos..close]);
+        // Cap the stripped source on a char boundary.
+        let mut title_end = close.min(pos + MAX_TITLE_SOURCE_BYTES);
+        while title_end > pos && !html.is_char_boundary(title_end) {
+            title_end -= 1;
+        }
+        let title = strip_tags(&html[pos..title_end]);
         if title.chars().count() < 3 {
             continue;
         }
@@ -453,5 +474,30 @@ mod tests {
             "http://user@example.com:8080/Path?b=2&a=1"
         );
         assert_eq!(percent_encode_query("a+b\u{1f600}"), "a%2Bb%F0%9F%98%80");
+    }
+
+    #[test]
+    fn chief0641b_extract_results_hostile_anchor_soup_bounded() {
+        // Thousands of nested anchors sharing one close,
+        // each title collapsing under 3 chars: extraction
+        // must terminate via the examined-anchor budget and
+        // still find a later real result only within budget.
+        let mut html = String::new();
+        for i in 0..5_000 {
+            html.push_str(&format!(
+                "<a href=\"https://x{i}.example/\"><span {}>",
+                "y".repeat(200)
+            ));
+        }
+        html.push_str("x</a>");
+        let out = extract_results(&html, "E", "engine.example");
+        assert!(out.len() <= 50);
+        // Normal page still extracts in order.
+        let page = "<a href=\"https://a.example/\">Alpha result</a> \
+                    <a href=\"https://b.example/\">Beta result</a>";
+        let out = extract_results(page, "E", "engine.example");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].title, "Alpha result");
+        assert_eq!(out[1].rank, 1);
     }
 }

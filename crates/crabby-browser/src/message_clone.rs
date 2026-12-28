@@ -123,42 +123,53 @@ impl CloneGraph {
     /// fixed per-value overhead; it is a bound check, not a
     /// wire format, so it only needs to be conservative.
     pub fn byte_size(&self) -> usize {
+        // Conservative: every value counts its full enum
+        // slot (`size_of::<CloneData>()`, sized by the
+        // largest variant) plus heap bytes, and sums
+        // saturate. Counting scalars as 16 undercounted
+        // resident size several-fold, so a cap enforced
+        // through this admitted graphs far past the cap.
+        const SLOT: usize = std::mem::size_of::<CloneData>();
         fn data_size(data: &CloneData) -> usize {
-            match data {
-                CloneData::Str(text) => text.len() + 8,
-                CloneData::RegExp { source, flags } => source.len() + flags.len() + 8,
-                CloneData::ArrayBuffer(bytes) | CloneData::DataView(bytes) => bytes.len() + 8,
-                CloneData::TypedArray { kind, bytes } => kind.len() + bytes.len() + 8,
-                CloneData::Blob { bytes, mime, file } => {
-                    bytes.len() + mime.len() + file.as_ref().map_or(0, |(n, _)| n.len()) + 8
+            let heap = match data {
+                CloneData::Str(text) => text.len(),
+                CloneData::RegExp { source, flags } => source.len().saturating_add(flags.len()),
+                CloneData::ArrayBuffer(bytes) | CloneData::DataView(bytes) => bytes.len(),
+                CloneData::TypedArray { kind, bytes } => kind.len().saturating_add(bytes.len()),
+                CloneData::Blob { bytes, mime, file } => bytes
+                    .len()
+                    .saturating_add(mime.len())
+                    .saturating_add(file.as_ref().map_or(0, |(n, _)| n.len())),
+                CloneData::DomException { name, message } => {
+                    name.len().saturating_add(message.len())
                 }
-                CloneData::DomException { name, message } => name.len() + message.len() + 8,
-                CloneData::FormData(entries) => {
-                    entries.iter().map(|(k, v)| k.len() + v.len() + 8).sum()
-                }
-                _ => 16,
-            }
+                CloneData::FormData(entries) => entries.iter().fold(0usize, |acc, (k, v)| {
+                    acc.saturating_add(k.len())
+                        .saturating_add(v.len())
+                        .saturating_add(2 * std::mem::size_of::<String>())
+                }),
+                _ => 0,
+            };
+            SLOT.saturating_add(heap)
         }
         let mut total = data_size(&self.root);
         for node in &self.nodes {
-            total += 16;
-            match node {
-                CloneNode::Array(items) | CloneNode::Set(items) => {
-                    total += items.iter().map(data_size).sum::<usize>();
-                }
-                CloneNode::Object(pairs) => {
-                    total += pairs
-                        .iter()
-                        .map(|(key, value)| key.len() + 8 + data_size(value))
-                        .sum::<usize>();
-                }
-                CloneNode::Map(entries) => {
-                    total += entries
-                        .iter()
-                        .map(|(key, value)| data_size(key) + data_size(value))
-                        .sum::<usize>();
-                }
-            }
+            total = total.saturating_add(std::mem::size_of::<CloneNode>());
+            let node_bytes = match node {
+                CloneNode::Array(items) | CloneNode::Set(items) => items
+                    .iter()
+                    .fold(0usize, |acc, item| acc.saturating_add(data_size(item))),
+                CloneNode::Object(pairs) => pairs.iter().fold(0usize, |acc, (key, value)| {
+                    acc.saturating_add(key.len())
+                        .saturating_add(std::mem::size_of::<String>())
+                        .saturating_add(data_size(value))
+                }),
+                CloneNode::Map(entries) => entries.iter().fold(0usize, |acc, (key, value)| {
+                    acc.saturating_add(data_size(key))
+                        .saturating_add(data_size(value))
+                }),
+            };
+            total = total.saturating_add(node_bytes);
         }
         total
     }
@@ -226,5 +237,23 @@ mod tests {
             nodes: vec![CloneNode::Object(vec![("self".into(), CloneData::Ref(0))])],
         };
         assert!(cyclic.is_well_formed());
+    }
+
+    #[test]
+    fn chief0641b_byte_size_counts_full_slots() {
+        let graph = CloneGraph {
+            root: CloneData::Ref(0),
+            nodes: vec![CloneNode::Array(vec![CloneData::Undefined; 1000])],
+        };
+        assert!(
+            graph.byte_size() >= 1000 * std::mem::size_of::<CloneData>(),
+            "{}",
+            graph.byte_size()
+        );
+        let form = CloneGraph {
+            root: CloneData::FormData(vec![(String::new(), String::new()); 100]),
+            nodes: Vec::new(),
+        };
+        assert!(form.byte_size() >= 100 * 2 * std::mem::size_of::<String>());
     }
 }

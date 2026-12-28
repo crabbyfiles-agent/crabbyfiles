@@ -54,6 +54,12 @@ use crate::permission_planner::{canonical_origin, parent_origins};
 /// Hard bound on entries in one plan, so a hostile or buggy
 /// host inventory cannot make planning unbounded.
 pub const MAX_SITE_DATA_ENTRIES: usize = 4096;
+/// Refusals recorded per normalize pass. The entry cap
+/// bounds accepted entries, but a hostile inventory could
+/// still force one refusal record per input entry
+/// (millions); past this bound refusals are counted by
+/// omission -- the list is truncated, entries still refused.
+pub const MAX_REFUSED_ENTRIES: usize = 4096;
 /// Sanity cap on one bucket's reported size (1 TiB). A store
 /// claiming more is corrupt, not large.
 pub const MAX_ENTRY_BYTES: u64 = 1 << 40;
@@ -339,29 +345,50 @@ pub fn normalize_entries(
     for (index, entry) in entries.iter().enumerate() {
         let refuse = |reason| RefusedEntry { index, reason };
         if index >= MAX_SITE_DATA_ENTRIES {
-            refused.push(refuse(RefuseReason::OverEntryBound));
-            continue;
+            // Every remaining entry is over-bound; record
+            // refusals up to the cap and stop scanning a
+            // potentially huge hostile inventory.
+            for over in index..entries.len() {
+                if refused.len() >= MAX_REFUSED_ENTRIES {
+                    break;
+                }
+                refused.push(RefusedEntry {
+                    index: over,
+                    reason: RefuseReason::OverEntryBound,
+                });
+            }
+            break;
         }
         if entry.bytes > MAX_ENTRY_BYTES {
-            refused.push(refuse(RefuseReason::BytesTooLarge));
+            if refused.len() < MAX_REFUSED_ENTRIES {
+                refused.push(refuse(RefuseReason::BytesTooLarge));
+            }
             continue;
         }
         if entry.item_count > MAX_ENTRY_ITEMS {
-            refused.push(refuse(RefuseReason::TooManyItems));
+            if refused.len() < MAX_REFUSED_ENTRIES {
+                refused.push(refuse(RefuseReason::TooManyItems));
+            }
             continue;
         }
         if !plausible(entry.last_accessed, now)
             || entry.last_interaction.is_some_and(|t| !plausible(t, now))
         {
-            refused.push(refuse(RefuseReason::ImplausibleTimestamp));
+            if refused.len() < MAX_REFUSED_ENTRIES {
+                refused.push(refuse(RefuseReason::ImplausibleTimestamp));
+            }
             continue;
         }
         let Some(canon) = canonical_origin(&entry.origin) else {
-            refused.push(refuse(RefuseReason::InvalidOrigin));
+            if refused.len() < MAX_REFUSED_ENTRIES {
+                refused.push(refuse(RefuseReason::InvalidOrigin));
+            }
             continue;
         };
         if canon.had_credentials {
-            refused.push(refuse(RefuseReason::OriginHadCredentials));
+            if refused.len() < MAX_REFUSED_ENTRIES {
+                refused.push(refuse(RefuseReason::OriginHadCredentials));
+            }
             continue;
         }
         let partition = match &entry.partitioned_under {
@@ -373,7 +400,9 @@ pub fn normalize_entries(
                 // refused rather than guessed at.
                 Some(c) if c.origin == canon.origin => None,
                 _ => {
-                    refused.push(refuse(RefuseReason::InvalidPartition));
+                    if refused.len() < MAX_REFUSED_ENTRIES {
+                        refused.push(refuse(RefuseReason::InvalidPartition));
+                    }
                     continue;
                 }
             },
@@ -525,8 +554,17 @@ pub fn usage_report(entries: &[SiteDataEntry], policy: &SiteDataPolicy, now: i64
         usage.headroom_bytes = usage.quota_bytes.saturating_sub(usage.first_party_bytes);
         usage.over_quota = usage.first_party_bytes > usage.quota_bytes;
     }
+    // One counting pass (was sites x origins rescans).
+    let mut origins_per_site: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    for origin in origins.values() {
+        *origins_per_site.entry(origin.site.as_str()).or_insert(0) += 1;
+    }
     for site in sites.values_mut() {
-        site.origins = origins.values().filter(|o| o.site == site.site).count();
+        site.origins = origins_per_site
+            .get(site.site.as_str())
+            .copied()
+            .unwrap_or(0);
     }
     // Largest first, origin name as the deterministic tiebreak.
     let mut origin_list: Vec<OriginUsage> = origins.into_values().collect();
@@ -1574,5 +1612,32 @@ mod tests {
         );
         assert_eq!(first.actions.len(), 3);
         assert_eq!(first, second);
+    }
+    #[test]
+    fn chief0641b_refused_list_bounded_and_site_origin_counts() {
+        // Hostile inventory far past the entry bound: the
+        // refusal list itself stays bounded.
+        let entries: Vec<_> = (0..MAX_SITE_DATA_ENTRIES + 100_000)
+            .map(|_| entry("https://example.com", BucketKind::Cookies, 1))
+            .collect();
+        let (normalized, refused) = normalize_entries(&entries, NOW);
+        assert_eq!(normalized.len(), 1);
+        assert!(refused.len() <= MAX_REFUSED_ENTRIES, "{}", refused.len());
+        // Site origin counts: two origins, one site.
+        let report = usage_report(
+            &[
+                entry("https://a.example.com", BucketKind::Cookies, 10),
+                entry("https://b.example.com", BucketKind::Cookies, 20),
+                entry("https://other.org", BucketKind::Cookies, 30),
+            ],
+            &SiteDataPolicy::default(),
+            NOW,
+        );
+        let example = report
+            .sites
+            .iter()
+            .find(|s| s.site.contains("example.com"))
+            .expect("example site");
+        assert_eq!(example.origins, 2);
     }
 }
