@@ -183,16 +183,22 @@ struct WarningBudget {
     kept: Vec<String>,
     kept_bytes: usize,
     suppressed: usize,
+    bytes_exhausted: bool,
 }
 
 impl WarningBudget {
     fn push(&mut self, make: impl FnOnce() -> String) {
-        if self.kept.len() >= MAX_ENEX_WARNINGS {
+        // Past either cap, count without formatting: the
+        // byte cap can bind long before the count cap, and
+        // formatting every dropped warning is the churn
+        // this budget exists to prevent.
+        if self.bytes_exhausted || self.kept.len() >= MAX_ENEX_WARNINGS {
             self.suppressed += 1;
             return;
         }
         let warning = make();
         if self.kept_bytes.saturating_add(warning.len()) > MAX_ENEX_WARNING_BYTES {
+            self.bytes_exhausted = true;
             self.suppressed += 1;
             return;
         }
@@ -1334,6 +1340,8 @@ fn enml_to_markdown(
     warnings: &mut WarningBudget,
     title: &str,
 ) -> String {
+    let title = warn_snippet(title);
+    let title = title.as_ref();
     if content.len() > MAX_ENML_BYTES {
         warnings.push(|| format!("note {title:?}: ENML over {MAX_ENML_BYTES} bytes, truncated"));
     }
@@ -1466,6 +1474,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
             warnings.push(|| format!("note title over {MAX_TITLE_BYTES} bytes, truncated"));
         }
         let title = trunc_bytes(raw_title, MAX_TITLE_BYTES);
+        let title_warn = warn_snippet(&title);
         let mut tags: Vec<String> = note
             .child_elems("tag")
             .map(|n| normalize_tag(&n.text()))
@@ -1475,7 +1484,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
         tags.dedup();
         if tags.len() > MAX_TAGS_PER_NOTE {
             warnings.push(|| {
-                format!("note {title:?}: more than {MAX_TAGS_PER_NOTE} tags, extras dropped")
+                format!("note {title_warn:?}: more than {MAX_TAGS_PER_NOTE} tags, extras dropped")
             });
             tags.truncate(MAX_TAGS_PER_NOTE);
         }
@@ -1483,7 +1492,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
             let node = note.first(name)?;
             let parsed = parse_enex_date(&node.text());
             if parsed.is_none() {
-                warnings.push(|| format!("note {title:?}: {name} date unparseable, dropped"));
+                warnings.push(|| format!("note {title_warn:?}: {name} date unparseable, dropped"));
             }
             parsed
         };
@@ -1498,7 +1507,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
                 let safe = safe_link_target(&u);
                 if safe.is_none() {
                     warnings.push(|| {
-                        format!("note {title:?}: source-url dropped (not http/https/mailto)")
+                        format!("note {title_warn:?}: source-url dropped (not http/https/mailto)")
                     });
                 }
                 safe
@@ -1506,14 +1515,16 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
         let reminder = attrs.and_then(|a| {
             let node = a.first("reminder-time")?;
             let Some(at) = parse_enex_date(&node.text()) else {
-                warnings.push(|| format!("note {title:?}: reminder-time unparseable, dropped"));
+                warnings
+                    .push(|| format!("note {title_warn:?}: reminder-time unparseable, dropped"));
                 return None;
             };
             let done = a.first("reminder-done-time").is_some();
             if done {
                 None
             } else if !crate::model::valid_reminder_at(at) {
-                warnings.push(|| format!("note {title:?}: reminder-time out of range, dropped"));
+                warnings
+                    .push(|| format!("note {title_warn:?}: reminder-time out of range, dropped"));
                 None
             } else {
                 Some(Reminder {
@@ -1528,7 +1539,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
         let resource_nodes: Vec<&Node> = note.child_elems("resource").collect();
         if resource_nodes.len() > MAX_ENEX_RESOURCES_PER_NOTE {
             return Err(EnexError::TooLarge(format!(
-                "note {title:?} has more than {MAX_ENEX_RESOURCES_PER_NOTE} resources"
+                "note {title_warn:?} has more than {MAX_ENEX_RESOURCES_PER_NOTE} resources"
             )));
         }
         let mut resources: Vec<EnexResource> = Vec::new();
@@ -1542,7 +1553,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
                     } else {
                         warnings.push(|| {
                             format!(
-                                "note {title:?}: resource {} mime {:?} invalid, \
+                                "note {title_warn:?}: resource {} mime {:?} invalid, \
                              recorded as application/octet-stream",
                                 idx + 1,
                                 warn_snippet(&raw)
@@ -1554,15 +1565,19 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
                 None => "application/octet-stream".to_string(),
             };
             let Some(data) = res.first("data") else {
-                warnings
-                    .push(|| format!("note {title:?}: resource {} has no data, skipped", idx + 1));
+                warnings.push(|| {
+                    format!(
+                        "note {title_warn:?}: resource {} has no data, skipped",
+                        idx + 1
+                    )
+                });
                 continue;
             };
             let encoding = data.attr("encoding").unwrap_or("base64");
             if !encoding.eq_ignore_ascii_case("base64") {
                 warnings.push(|| {
                     format!(
-                        "note {title:?}: resource {} encoding {:?} unsupported, skipped",
+                        "note {title_warn:?}: resource {} encoding {:?} unsupported, skipped",
                         idx + 1,
                         warn_snippet(encoding)
                     )
@@ -2533,16 +2548,29 @@ mod tests {
             total_bytes <= MAX_ENEX_WARNING_BYTES + 64,
             "kept warning bytes {total_bytes}"
         );
-        assert!(
-            import.warnings.len() < MAX_ENEX_WARNINGS + 1,
-            "byte cap must bind before count cap: {}",
-            import.warnings.len()
-        );
+        // Titles are snippeted, so warnings stay small and
+        // the count cap binds; kept bytes stay bounded.
+        assert_eq!(import.warnings.len(), MAX_ENEX_WARNINGS + 1);
+        for warning in &import.warnings {
+            assert!(warning.len() < 512, "warning {} bytes", warning.len());
+        }
         let suppressed = 3 * 256 * 2 - (import.warnings.len() - 1);
         assert_eq!(
             import.warnings.last().map(String::as_str),
             Some(format!("{suppressed} further ENEX warnings suppressed").as_str())
         );
+        // Past the byte cap, warnings are counted without
+        // formatting: make() must not run again.
+        let mut budget = WarningBudget::default();
+        let calls = std::cell::Cell::new(0usize);
+        for _ in 0..10 {
+            budget.push(|| {
+                calls.set(calls.get() + 1);
+                "x".repeat(MAX_ENEX_WARNING_BYTES)
+            });
+        }
+        assert_eq!(calls.get(), 2);
+        assert_eq!(budget.suppressed, 9);
         // Export warnings snippet-truncate a crafted
         // store's huge title and file name.
         let mut store = Store::new();

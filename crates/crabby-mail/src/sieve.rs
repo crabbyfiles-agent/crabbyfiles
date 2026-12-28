@@ -2971,6 +2971,30 @@ fn sieve_matches_dp(pat: &[u8], val: &[u8], casemap: bool) -> bool {
     }
     let n = val.len();
     let words = n / 64 + 1;
+    // Bound mask memory and DP work: distinct-literal
+    // masks cost distinct x words u64s and each token row
+    // costs words operations. Past the budget, fail
+    // closed like the oversize-value case above.
+    let distinct = {
+        let mut seen = [false; 256];
+        let mut d = 0usize;
+        for tok in &toks {
+            if let Tok::Lit(c) = tok {
+                if !seen[*c as usize] {
+                    seen[*c as usize] = true;
+                    d += 1;
+                }
+            }
+        }
+        d
+    };
+    const MAX_MASK_WORDS: usize = 1 << 20; // 8 MiB of masks
+    const MAX_DP_WORD_OPS: usize = 1 << 26;
+    if distinct.saturating_mul(words) > MAX_MASK_WORDS
+        || toks.len().saturating_mul(words) > MAX_DP_WORD_OPS
+    {
+        return false;
+    }
     let mut masks: Vec<Option<Vec<u64>>> = (0..256).map(|_| None).collect();
     for tok in &toks {
         if let Tok::Lit(c) = tok {
@@ -5672,6 +5696,16 @@ mod tests {
             &format!("{}B", "a".repeat(100_000)),
             &format!("{}b", "A".repeat(1000)),
             &Comparator::AsciiCasemap
+        ));
+        // Mask budget: many distinct literals over a large
+        // value fail closed instead of allocating a mask
+        // per distinct byte at value/8 bytes each.
+        let tail: String = (33u8..233).map(|b| b as char).collect();
+        let pat = format!("*{}b{tail}", "a".repeat(2000));
+        assert!(!sieve_matches(
+            &pat,
+            &"a".repeat(4 * 1024 * 1024),
+            &Comparator::Octet
         ));
     }
 

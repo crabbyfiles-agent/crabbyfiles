@@ -5355,6 +5355,15 @@ impl Sheet {
         if matches!(rule.kind, CfKind::Formula(_)) && area > MAX_CF_RANGE_CELLS {
             return 0;
         }
+        // Directly constructed Formula expressions past the
+        // operand bound add_cf_rule enforces are refused:
+        // otherwise per-cell translated copies of a huge
+        // expression fill the memo with huge keys.
+        if let CfKind::Formula(expr) = &rule.kind {
+            if expr.is_empty() || expr.len() > 4_096 {
+                return 0;
+            }
+        }
         if let CfKind::Formula(expr) = &rule.kind {
             // Bounded memo on the translated text: a
             // constant or absolute-ref formula translates
@@ -22963,6 +22972,16 @@ mod lane3_pinning_tests {
             stop_if_true: false,
         };
         assert_eq!(s.cf_match_count(&formula), 3);
+        // Over-long directly constructed Formula expression
+        // is refused, not memoised per cell.
+        let long = CfRule {
+            lo: a("A1"),
+            hi: a("C1"),
+            kind: CfKind::Formula(format!("TRUE{}", " ".repeat(5_000))),
+            style: CfStyle::default(),
+            stop_if_true: false,
+        };
+        assert_eq!(s.cf_match_count(&long), 0);
     }
 
     #[test]
