@@ -44,13 +44,22 @@ pub const MAX_FAVICON_CANDIDATE_BYTES_TOTAL: usize =
 
 type CandidateScore = (u32, i64, u32, usize);
 
-/// Prune retained candidates to the best 64 by score;
-/// returns aggregate retained URL bytes.
+/// Prune retained candidates to the best 64 by score and
+/// within the aggregate byte budget, dropping worst-scored
+/// first; returns aggregate retained URL bytes. A pruned
+/// URL that reappears with a better score re-inserts, so
+/// dropping worst-first cannot lose a future top-8 entry
+/// that is declared again.
 fn prune_candidates(best: &mut std::collections::HashMap<String, CandidateScore>) -> usize {
     let mut kept: Vec<(String, CandidateScore)> = best.drain().collect();
     kept.sort_by(|a, b| a.1.cmp(&b.1));
     kept.truncate(64);
-    let retained = kept.iter().map(|(url, _)| url.len()).sum();
+    let mut retained: usize = kept.iter().map(|(url, _)| url.len()).sum();
+    while retained > MAX_FAVICON_CANDIDATE_BYTES_TOTAL && kept.len() > 1 {
+        if let Some((url, _)) = kept.pop() {
+            retained -= url.len();
+        }
+    }
     *best = kept.into_iter().collect();
     retained
 }
@@ -227,6 +236,7 @@ pub fn discover_candidates(doc: &Document) -> Vec<String> {
     // down to the best 64 changes nothing observable.
     let mut best: std::collections::HashMap<String, CandidateScore> =
         std::collections::HashMap::new();
+    let mut retained_bytes = 0usize;
     let mut order = 0usize;
     // Iterative preorder walk (same visit/order sequence as
     // the old recursion, whose depth a hostile DOM could
@@ -279,9 +289,12 @@ pub fn discover_candidates(doc: &Document) -> Vec<String> {
                                     }
                                 }
                                 None => {
+                                    retained_bytes += url.len();
                                     best.insert(url, score);
-                                    if best.len() > 512 {
-                                        prune_candidates(&mut best);
+                                    if best.len() > 512
+                                        || retained_bytes > MAX_FAVICON_CANDIDATE_BYTES_TOTAL
+                                    {
+                                        retained_bytes = prune_candidates(&mut best);
                                     }
                                 }
                             }
