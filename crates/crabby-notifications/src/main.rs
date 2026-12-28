@@ -3514,11 +3514,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         }
     }
     fn dup(seen: bool, name: &str) -> Result<(), String> {
-        if seen {
-            Err(format!("{name} given more than once"))
-        } else {
-            Ok(())
-        }
+        foundation::text::reject_duplicate(seen, name)
     }
     let mut seen_post_fields: Vec<&'static str> = Vec::new();
     // Sub-fields alone must not silently become a --post

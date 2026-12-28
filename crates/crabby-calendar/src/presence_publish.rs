@@ -194,9 +194,13 @@ fn ics_escape(s: &str) -> String {
 }
 
 fn utc_stamp(dt: DateTime) -> String {
-    format!(
-        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
-        dt.date.year, dt.date.month, dt.date.day, dt.time.hour, dt.time.minute, dt.time.second
+    foundation::time::utc_stamp(
+        dt.date.year,
+        dt.date.month,
+        dt.date.day,
+        dt.time.hour,
+        dt.time.minute,
+        dt.time.second,
     )
 }
 
