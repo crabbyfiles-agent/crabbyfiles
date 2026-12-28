@@ -2079,6 +2079,11 @@ fn draw_inbox(
         .sum();
     app.scroll = app.scroll.clamp(0.0, (total - h).max(0.0));
     p.push_clip(Rect::new(lx - 4.0, y - 4.0, lw + 8.0, h + 8.0));
+    // Live-item index by id, built lazily on the first
+    // visible card: a linear `center.get` plus a full clone
+    // per shown id (visible or not) made every repaint
+    // quadratic in the inbox size.
+    let mut item_index: Option<std::collections::HashMap<u64, usize>> = None;
     let mut cy = y - app.scroll;
     for group in &groups {
         if cy + group_h > y - 4.0 && cy < y + h {
@@ -2199,10 +2204,22 @@ fn draw_inbox(
         let collapsed = app.collapsed_groups.contains(&group.app_id);
         let shown_ids: &[u64] = group.visible_ids(collapsed);
         for nid in shown_ids {
-            let Some(n) = app.center.get(*nid).cloned() else {
-                continue;
-            };
             if cy + card_h > y - 4.0 && cy < y + h {
+                let index = item_index.get_or_insert_with(|| {
+                    let mut map = std::collections::HashMap::new();
+                    for (i, item) in app.center.items().iter().enumerate() {
+                        map.entry(item.id).or_insert(i);
+                    }
+                    map
+                });
+                let Some(n) = index
+                    .get(nid)
+                    .and_then(|&i| app.center.items().get(i))
+                    .cloned()
+                else {
+                    cy += card_h + space_token(8.0);
+                    continue;
+                };
                 draw_notification_card(
                     app,
                     text,
