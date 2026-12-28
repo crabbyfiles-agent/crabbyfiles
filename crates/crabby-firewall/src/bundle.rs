@@ -8439,6 +8439,16 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
             generic_next = true;
             status_next = true;
             credential_next = true;
+            // Judged chain head reading as a nested
+            // label spelling: the chain arms
+            // through the intermediate exactly like
+            // the status / replaced spellings,
+            // separator placement must not decide
+            // which arming flags the head carries.
+            if judged_chain_token(token) {
+                judged_chain_next = true;
+                key_next = true;
+            }
             out.push_str(token);
             continue;
         }
@@ -8500,15 +8510,52 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
             // stand: protection keeps those tokens
             // placeholdered, and no judged chain
             // arms here).
+            // Equals-class assignment and
+            // separator-only intermediates behind a
+            // judged value under an outer label
+            // (`colleague: y:a123 y=z alice:bb`,
+            // `colleague: y:a123 ~ alice:bb`,
+            // `colleague: hunterx y=z alice:bb`,
+            // nested digit-first
+            // `colleague: x/y:123a y=z alice:bb`
+            // leaked the follower while the
+            // no-outer spelling and the identity /
+            // e-mail / bracket intermediates judged
+            // it): the intermediate re-arms follower
+            // judgement exactly like the identity
+            // intermediate, in either tail order or
+            // script; an ordinary follower stands
+            // (`colleague: y:a123 y=z paris` keeps
+            // sequence protection whole). A plain
+            // ordinary intermediate that itself
+            // reads segmented-credential (`y=z`,
+            // `alice=bb`) redacts exactly like the
+            // no-outer key-position spelling; a
+            // status / numeric / exponent
+            // intermediate (`1=2`, `y=1e2`,
+            // `sealed:1`), an ordinary assignment
+            // (`theme=dark`) and the separator
+            // spelling stand like the identity
+            // intermediate: follower judgement
+            // expiring was the leak, not the
+            // intermediate needing redaction
+            // (`colleague: y:a123 1=2 paris`
+            // stands whole).
             if judged_chain_next
-                && !colon_segmented_credential_value(token)
+                && (!colon_segmented_credential_value(token) || assignment_intermediate(token))
                 && (is_placeholder_token(token, placeholder)
-                    || ordinary_identity_intermediate(token))
+                    || ordinary_identity_intermediate(token)
+                    || assignment_intermediate(token)
+                    || separator_only_token(token).0)
             {
                 generic_next = true;
                 status_next = true;
                 credential_next = true;
-                out.push_str(token);
+                if plain_ordinary_assignment(token) && colon_segmented_credential_value(token) {
+                    out.push_str(placeholder);
+                } else {
+                    out.push_str(token);
+                }
                 continue;
             }
             // Colon-segmented credential value behind
@@ -8836,6 +8883,22 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
                 generic_status_key = false;
                 out.push_str(token);
                 key_next = true;
+                // Judged chain head reading as a
+                // status value in a digit-script
+                // spelling (`colleague:
+                // y:\u{967}=\u{968} y=1e2 alice:bb`
+                // redacted the head while the
+                // follower stood, where the ASCII
+                // spelling `y:1=2` judged all
+                // three): the chain arms through
+                // the intermediate exactly like the
+                // status-assignment spelling, a
+                // plain status value (`colleague:
+                // sealed:1 alice:bb`) arms nothing.
+                if judged_chain_token(token) {
+                    judged_chain_next = true;
+                    credential_next = true;
+                }
                 continue;
             }
             // Joined colon label (`colleague: paris`)
@@ -9598,7 +9661,7 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
             // key-position follower judgement.
             out.push_str(token);
             key_next = true;
-            if joined_follower_rearm(token, false) || alphanumeric_mixed_chain_token(token) {
+            if joined_follower_rearm(token, false) || judged_chain_token(token) {
                 // Letter-first spelling (`y:a123
                 // user@example.com alice:bb`,
                 // `y:a123 [::1]:8080 alice:bb` stood
@@ -10712,7 +10775,7 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
                 // alone does not judge it, only
                 // the intermediate re-arm does),
                 // and an ordinary follower stands.
-                if alphanumeric_mixed_chain_token(token) {
+                if judged_chain_token(token) {
                     credential_next = true;
                     // Key position exactly like the
                     // ASCII status spelling, whose
@@ -10800,7 +10863,7 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
             // intermediate, without generic follower
             // judgement for the direct spelling
             // (`y:a1 alice:bb` stands).
-            if (joined_follower_rearm(token, false) || alphanumeric_mixed_chain_token(token))
+            if (joined_follower_rearm(token, false) || judged_chain_token(token))
                 && assignment_label_core(token).is_none()
                 && joined_label_core(
                     token,
@@ -10946,7 +11009,7 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
             status_next = true;
             credential_next = true;
             judged_chain_next = true;
-        } else if alphanumeric_mixed_chain_token(token) {
+        } else if judged_chain_token(token) {
             // Letter-first alphanumeric-mixed token
             // standing in the supplement outside the
             // status spelling (`y:a\u{967}\u{968}\u{969}
@@ -12364,6 +12427,158 @@ fn alphanumeric_mixed_chain_token(token: &str) -> bool {
     })
 }
 
+/// Nested-assignment judged head (`y:1=2`,
+/// `x=y:1=2`, `y:12=34`, `x=1=2`, `y:a=b`,
+/// `theme=dark=1`): a nested assignment whose
+/// final segment is numeric, or a single
+/// alphabetic segment behind a colon group, is
+/// judged in label context exactly like the
+/// alphanumeric-mixed head (`colleague: y:1=2
+/// alice:bb` judges both, and the no-outer
+/// spelling judges through an intermediate),
+/// so the judged chain arms through an ordinary
+/// intermediate instead of expiring by nested
+/// spelling (`colleague: y:1=2 y=1e2 alice:bb`
+/// and `colleague: y:1=2 user@example.com
+/// alice:bb` stood whole while the `1=2` /
+/// `y=z` / identity intermediates and the
+/// `y:a123` head judged). The remaining
+/// segments are ordinary material, whatever
+/// their class, script or length; an ordinary
+/// nested config spelling keeps its judgement
+/// (`theme=dark=blue`, `y:dark=blue`,
+/// `y:alice:smith`, `version=1.2.3` stand: the
+/// final segment is an ordinary word, or the
+/// only assignment group is the equals config
+/// spelling), and an ordinary follower behind
+/// the intermediate stands (`colleague: y:1=2
+/// y=1e2 paris`).
+fn nested_assignment_chain_token(token: &str) -> bool {
+    if !token.contains(['%', '&', '\\'])
+        && !token.chars().any(|c| {
+            matches!(crabby_redact::fold_char(c), ':' | '=')
+                || matches!(unicode_joiner(c), Some(':' | '='))
+        })
+    {
+        return false;
+    }
+    memo_bool(16, token, || nested_assignment_chain_token_uncached(token))
+}
+
+fn nested_assignment_chain_token_uncached(token: &str) -> bool {
+    let mut decoded = token.to_string();
+    for _ in 0..3 {
+        if !decoded.contains(['%', '&', '\\']) {
+            break;
+        }
+        let next = decode_key_escapes(&percent_decode_key(&decoded));
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
+    let assignment_class = |c: char| {
+        matches!(crabby_redact::fold_char(c), ':' | '=')
+            || matches!(unicode_joiner(c), Some(':' | '='))
+    };
+    let colon_class =
+        |c: char| crabby_redact::fold_char(c) == ':' || unicode_joiner(c) == Some(':');
+    // Cores and separator groups in one linear
+    // pass, exactly like the assignment
+    // intermediate parse; segment judgement is
+    // cached by spelling so a nested flood token
+    // (`y:1=2` repeated) stays bounded work.
+    let mut cores: Vec<&str> = Vec::new();
+    let mut core_start: Option<usize> = None;
+    let mut assignment_groups = 0usize;
+    let mut separator_groups = 0usize;
+    let mut colon_group = false;
+    let mut first_assignment_colon = false;
+    let mut cores_before_first_assignment = 0usize;
+    let mut in_separator_run = false;
+    let mut run_assignment = false;
+    let mut run_colon = false;
+    for (at, c) in decoded.char_indices() {
+        if label_separator_material(c) {
+            if let Some(start) = core_start.take() {
+                cores.push(&decoded[start..at]);
+            }
+            if !in_separator_run {
+                in_separator_run = true;
+                run_assignment = false;
+                run_colon = false;
+                separator_groups += 1;
+            }
+            if assignment_class(c) {
+                run_assignment = true;
+                run_colon |= colon_class(c);
+            }
+        } else {
+            if in_separator_run {
+                if run_assignment {
+                    if assignment_groups == 0 {
+                        cores_before_first_assignment = cores.len();
+                        first_assignment_colon = run_colon;
+                    }
+                    assignment_groups += 1;
+                    colon_group |= run_colon;
+                }
+                in_separator_run = false;
+            }
+            if core_start.is_none() {
+                core_start = Some(at);
+            }
+        }
+    }
+    if let Some(start) = core_start {
+        cores.push(&decoded[start..]);
+    }
+    if in_separator_run && run_assignment {
+        if assignment_groups == 0 {
+            cores_before_first_assignment = cores.len();
+            first_assignment_colon = run_colon;
+        }
+        assignment_groups += 1;
+        colon_group |= run_colon;
+    }
+    if assignment_groups == 0
+        || separator_groups < 2
+        || (assignment_groups < 2 && !first_assignment_colon)
+        || cores_before_first_assignment == 0
+        || cores.len() <= cores_before_first_assignment + 1
+    {
+        return false;
+    }
+    let remaining = &cores[cores_before_first_assignment..];
+    let seg_count = cores.len();
+    let mut segment_cache: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+    if !remaining.iter().all(|core| {
+        if let Some(&judged) = segment_cache.get(core) {
+            return judged;
+        }
+        let judged = ordinary_assignment_segment(core, seg_count);
+        segment_cache.insert(core, judged);
+        judged
+    }) {
+        return false;
+    }
+    let final_core = remaining[remaining.len() - 1];
+    final_core.chars().all(|c| c.is_numeric())
+        || (colon_group
+            && assignment_groups == 2
+            && final_core.chars().count() == 1
+            && final_core.chars().all(|c| c.is_alphabetic()))
+}
+
+/// Judged chain head in either spelling: the
+/// alphanumeric-mixed colon assignment and the
+/// nested-assignment head arm follower
+/// judgement through an ordinary intermediate
+/// exactly alike, in every sink.
+fn judged_chain_token(token: &str) -> bool {
+    alphanumeric_mixed_chain_token(token) || nested_assignment_chain_token(token)
+}
+
 /// Digit-script spelling of a token the foundation
 /// already judges in its ASCII-digit spelling
 /// (`yyy:\u{661}\u{662}\u{663}a` for `yyy:123a`):
@@ -13254,6 +13469,340 @@ fn ordinary_identity_intermediate(token: &str) -> bool {
         && !credential_shaped_value(&decoded)
 }
 
+/// Ordinary segment of an assignment intermediate
+/// (`theme`, `dark`, `200`, `a1`, `1a`, `1e2`,
+/// `a1b2`, a non-ASCII word / digit spelling):
+/// judged by segment class, never by a length or
+/// script table. A pure numeric segment carries
+/// at any length or digit script, an alphabetic
+/// segment is an ordinary / status / marker /
+/// weak-config word in any script, and a mixed
+/// segment is the short acronym / unit / exponent
+/// / alternating spelling (`sha256`, `2fa`,
+/// `14px`, `1e10`, `a1b2`) the ordinary-value
+/// judgement already stands. A non-ordinary word
+/// segment (`hunterx`, `password`) is credential
+/// material, not an intermediate segment.
+fn ordinary_assignment_segment(core: &str, seg_count: usize) -> bool {
+    if core.is_empty() {
+        return false;
+    }
+    if core.chars().all(|c| c.is_numeric()) {
+        return true;
+    }
+    // Fold digit script / symbol letters to the
+    // ASCII spelling for class judgement only
+    // (`a\u{967}\u{968}`, `\u{2460}a`, `\u{24b6}1`
+    // judge like `a12`, `1a`, `a1`).
+    let folded: String = core
+        .chars()
+        .map(|c| {
+            if c.is_numeric() {
+                '1'
+            } else {
+                crabby_redact::fold_char(c).to_ascii_lowercase()
+            }
+        })
+        .collect();
+    if folded.bytes().all(|b| b.is_ascii_alphabetic()) {
+        if ordinary_word_segment(&folded)
+            || status_value(&folded)
+            || weak_ordinary_value(&folded)
+            || is_marker_word(&folded)
+            || is_visibility_word(&folded)
+        {
+            return true;
+        }
+        // Natural-word shape at any length: the
+        // 24-char cap in `ordinary_word_segment`
+        // is a work bound there, and judgement
+        // must not expire by segment length here.
+        // The shape checks themselves (vowel /
+        // cluster / `q` / final-`x`, no strong
+        // secret compound) run over the whole
+        // segment, so a long credential compound
+        // keeps its judgement.
+        if folded.len() <= 24
+            || SECRET_SEGMENTS.iter().any(|secret| {
+                !WEAK_SEGMENTS.contains(secret)
+                    && folded.len() > secret.len()
+                    && (folded.starts_with(secret) || folded.ends_with(secret))
+            })
+        {
+            return false;
+        }
+        let bytes = folded.as_bytes();
+        let vowel = |b: u8| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y');
+        let mut cluster = 0usize;
+        let mut vowel_cluster = 0usize;
+        for (idx, b) in bytes.iter().enumerate() {
+            if idx >= 2 && bytes[idx - 2] == bytes[idx - 1] && bytes[idx - 1] == *b {
+                return false;
+            }
+            if *b == b'q'
+                && bytes
+                    .get(idx + 1)
+                    .is_some_and(|next| !matches!(next, b'u' | b'a' | b'i' | b'o' | b'w'))
+            {
+                return false;
+            }
+            if vowel(*b) {
+                cluster = 0;
+                vowel_cluster += 1;
+                if vowel_cluster > 5 {
+                    return false;
+                }
+            } else {
+                vowel_cluster = 0;
+                cluster += 1;
+                if cluster > 5 {
+                    return false;
+                }
+            }
+        }
+        return bytes.iter().any(|b| vowel(*b))
+            && !(bytes.last() == Some(&b'x')
+                && !matches!(
+                    bytes[bytes.len() - 2],
+                    b'a' | b'e' | b'i' | b'o' | b'u' | b'y' | b'n' | b'l'
+                ));
+    }
+    if core.chars().all(|c| c.is_alphabetic()) {
+        // Non-ASCII word segment, any script or
+        // length (`\u{fe}`, a Cyrillic / CJK word):
+        // script cannot exempt the intermediate
+        // the ASCII spelling carries.
+        return true;
+    }
+    if folded.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        // Exponent spelling, any digit length
+        // (`1e2`, `1e10`, `12e3`): numeric
+        // material, not a word+digit credential.
+        let exponent = {
+            let bytes = folded.as_bytes();
+            bytes.iter().filter(|b| **b == b'e').count() == 1
+                && folded.split_once('e').is_some_and(|(head, tail)| {
+                    !head.is_empty()
+                        && !tail.is_empty()
+                        && head.bytes().all(|b| b.is_ascii_digit())
+                        && tail.bytes().all(|b| b.is_ascii_digit())
+                })
+        };
+        // Numeric / unit / hex spelling
+        // (`12a34`, `0x10`, `0xdeadbeef`): a
+        // single letter between digit runs, or a
+        // radix prefix carrying hex digits, is
+        // numeric material exactly like the
+        // exponent spelling.
+        let numeric_unit = {
+            let bytes = folded.as_bytes();
+            let head_digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+            head_digits > 0
+                && bytes
+                    .get(head_digits)
+                    .is_some_and(|b| b.is_ascii_alphabetic())
+                && bytes[head_digits + 1..].iter().all(|b| b.is_ascii_digit())
+                && !bytes[head_digits + 1..].is_empty()
+                || (folded.starts_with("0x")
+                    && folded.len() > 2
+                    && folded[2..].bytes().all(|b| b.is_ascii_hexdigit()))
+                || (folded.starts_with("0b")
+                    && folded.len() > 2
+                    && folded[2..].bytes().all(|b| matches!(b, b'0' | b'1')))
+                || (folded.starts_with("0o")
+                    && folded.len() > 2
+                    && folded[2..].bytes().all(|b| (b'0'..=b'7').contains(&b)))
+        };
+        // Short alternating spelling (`a1b2`,
+        // `1a2b`), the mixed segment the
+        // ordinary-value judgement stands behind
+        // an equals key (`colleague=a1b2`).
+        let alternating = folded.len() <= 4
+            && folded
+                .bytes()
+                .zip(folded.bytes().skip(1))
+                .all(|(a, b)| a.is_ascii_alphabetic() != b.is_ascii_alphabetic());
+        return exponent
+            || numeric_unit
+            || alternating
+            || ordinary_digit_run(&folded)
+            || digit_config_segment(&folded, seg_count);
+    }
+    // Mixed non-ASCII segment (`\u{fe}1`,
+    // `\u{fe}123456`, `1111\u{fe}`,
+    // `\u{fe}1\u{fe}1\u{fe}1`, a Cyrillic word
+    // carrying a digit tail): alphabetic +
+    // numeric material is the mixed segment
+    // class at any run length or count, exactly
+    // like the ASCII spelling carries the chain
+    // (`a123456=2`, `1111a=2`, `y=a1a1a1`
+    // judge the follower). The run-length table
+    // (letters/digits each at most 5, digits at
+    // most 3 before a letter, alternating runs
+    // at most 4) expired the judged chain by
+    // script alone: `colleague: y:a123
+    // \u{fe}123456=2 alice:bb` stood whole and
+    // `colleague: hunterx y=\u{fe}1\u{fe}1\u{fe}1
+    // alice:bb` leaked the follower, while the
+    // short spellings (`\u{fe}12345=2`,
+    // `y=\u{fe}1\u{fe}1`) carried it.
+    core.chars().any(|c| c.is_alphabetic()) && core.chars().any(|c| c.is_numeric())
+}
+
+/// Assignment intermediate behind a judged value
+/// (`y=z`, `theme=dark`, `1=2`, `y=1`, `a1=2`,
+/// `1e2=3`, `y=1e2`, `sealed:1`, `y:11`): an
+/// ordinary / status / numeric assignment whose
+/// segments are ordinary material, whatever
+/// segment class, length, script or outer
+/// spelling carries it. The segmented-credential
+/// judgement reads a short tail as a credential
+/// value (`y=z`, `1=2` and `y:1` alike), so the
+/// chain scan and the supplement intermediate
+/// branch expired on it behind an outer label
+/// (`colleague: y:a123 1=2 alice:bb` stood whole
+/// while `12=34`, `y=12`, `1=z` and the encoded /
+/// fullwidth spellings judged the follower, and
+/// `colleague: hunterx 1=2 alice:bb` leaked it in
+/// display while contains judged). Gating on the
+/// plain-ordinary assignment exempted every
+/// status / numeric / exponent spelling, because
+/// a status value is never plain-ordinary: the
+/// intermediate judgement is the assignment
+/// shape itself. An equals-class assignment
+/// carries with ordinary segments in either
+/// order (`alice=bb` included: it redacts in
+/// chain position like `y=z`); a colon-class
+/// assignment carries only with a status /
+/// numeric value (`sealed:1`, `12:30`), because
+/// a colon assignment with an ordinary short
+/// tail (`alice:bb`, `y:z`) is the credential
+/// follower itself. A credential-bearing
+/// assignment (`password=hunterx`,
+/// `colleague=hunterx`, `x=y:z`) is not an
+/// intermediate and keeps its own judgement.
+fn assignment_intermediate(token: &str) -> bool {
+    // Cheap gate before decoding / parsing: no
+    // assignment separator spelling (literal,
+    // folded, colon-like or encoded) is no
+    // assignment intermediate. Flood tokens are
+    // judged once per spelling through the memo;
+    // a long flood token parses in one linear
+    // pass with segment judgement cached by
+    // spelling, so repeated cores (`a=` x32768)
+    // stay bounded work.
+    if !token.contains(['%', '&', '\\'])
+        && !token.chars().any(|c| {
+            matches!(crabby_redact::fold_char(c), ':' | '=')
+                || matches!(unicode_joiner(c), Some(':' | '='))
+        })
+    {
+        return false;
+    }
+    memo_bool(15, token, || assignment_intermediate_uncached(token))
+}
+
+fn assignment_intermediate_uncached(token: &str) -> bool {
+    let mut decoded = token.to_string();
+    for _ in 0..3 {
+        if !decoded.contains(['%', '&', '\\']) {
+            break;
+        }
+        let next = decode_key_escapes(&percent_decode_key(&decoded));
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
+    let assignment_class = |c: char| {
+        matches!(crabby_redact::fold_char(c), ':' | '=')
+            || matches!(unicode_joiner(c), Some(':' | '='))
+    };
+    let colon_class =
+        |c: char| crabby_redact::fold_char(c) == ':' || unicode_joiner(c) == Some(':');
+    // Cores and assignment groups in one linear
+    // pass: a core is alphanumeric material that
+    // is not separator material, an assignment
+    // group is a separator run carrying an
+    // assignment class (`=`, `==`, `:=`, a
+    // fullwidth / colon-like spelling).
+    let mut cores: Vec<&str> = Vec::new();
+    let mut core_start: Option<usize> = None;
+    let mut groups: Vec<bool> = Vec::new();
+    let mut in_separator_run = false;
+    let mut run_assignment = false;
+    let mut run_colon = false;
+    let mut cores_before_first_group = 0usize;
+    for (at, c) in decoded.char_indices() {
+        if label_separator_material(c) {
+            if let Some(start) = core_start.take() {
+                cores.push(&decoded[start..at]);
+            }
+            if !in_separator_run {
+                in_separator_run = true;
+                run_assignment = false;
+                run_colon = false;
+            }
+            if assignment_class(c) {
+                if !run_assignment && groups.is_empty() {
+                    cores_before_first_group = cores.len();
+                }
+                run_assignment = true;
+                run_colon |= colon_class(c);
+            }
+        } else {
+            if in_separator_run {
+                if run_assignment {
+                    groups.push(run_colon);
+                }
+                in_separator_run = false;
+            }
+            if core_start.is_none() {
+                core_start = Some(at);
+            }
+        }
+    }
+    if let Some(start) = core_start {
+        cores.push(&decoded[start..]);
+    }
+    if in_separator_run && run_assignment {
+        groups.push(run_colon);
+    }
+    if groups.is_empty() || cores_before_first_group == 0 || cores.len() <= cores_before_first_group
+    {
+        return false;
+    }
+    let seg_count = cores.len();
+    let mut segment_cache: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+    if !cores.iter().all(|core| {
+        if let Some(&judged) = segment_cache.get(core) {
+            return judged;
+        }
+        let judged = ordinary_assignment_segment(core, seg_count);
+        segment_cache.insert(core, judged);
+        judged
+    }) {
+        return false;
+    }
+    if groups.iter().all(|colon| !colon) {
+        // Equals-class assignment, any ordinary
+        // segment class / length / script, one
+        // group or several (`y=1=2`,
+        // `theme=dark=blue` carry like `y=z`).
+        return true;
+    }
+    // Colon-class assignment: status / numeric
+    // value only, one group (`sealed:1`, `y:11`,
+    // `y:y`, `12:30` carry like `sealed=1`; a
+    // nested assignment `y:1=2` and a colon tail
+    // behind equals `x=y:z` keep their own
+    // credential judgement).
+    groups.len() == 1
+        && cores[cores_before_first_group..]
+            .iter()
+            .all(|core| core.chars().all(|c| c.is_numeric()) || status_value(core))
+}
+
 /// Credential follower behind ordinary intermediates
 /// (`y:123a user@example.com alice:bb`,
 /// `y:z~w a@b.co alice:bb` stood whole while
@@ -13292,14 +13841,38 @@ fn judged_chain_follower_credential(tail: &str, require_intermediate: bool) -> b
         // also reads as a plain ordinary
         // assignment; skipping it expired the
         // chain exactly like the e-mail
-        // intermediate did).
-        if colon_segmented_credential_value(next) {
+        // intermediate did). An ordinary /
+        // status / numeric assignment
+        // intermediate (`y=z`, `1=2`, `y=1e2`,
+        // `sealed:1`) is not that follower: its
+        // short tail reads segmented-credential
+        // by shape, but assignment shape is the
+        // judgement, exactly like the
+        // longer-core `theme=dark` intermediate
+        // that already carried the chain behind
+        // an outer label, whatever segment
+        // class, length or script spells it.
+        if colon_segmented_credential_value(next) && !assignment_intermediate(next) {
             return saw_intermediate || !require_intermediate;
         }
         if separator_only_token(next).0 {
+            // Separator intermediate (`~`, `-`,
+            // `=` behind a judged value): the
+            // chain carries through it exactly
+            // like an identity intermediate
+            // (`y:a123 ~ alice:bb` judged both,
+            // `colleague: y:a123 ~ alice:bb`
+            // leaked the follower, and
+            // `note: y:a\u{b2} = alice:bb` the
+            // same one outer spelling over).
+            // An ordinary follower behind the
+            // separator still stands
+            // (`colleague: y:a123 ~ paris`).
+            saw_intermediate = true;
             continue;
         }
         if ordinary_identity_intermediate(next)
+            || assignment_intermediate(next)
             || (!next.contains(['=', ':'])
                 && ordinary_value_shape(next)
                 && !generic_assignment_value(next)
@@ -13621,7 +14194,29 @@ fn protect_plain_identities(text: &str, placeholder_base: &str) -> (String, Vec<
                         // sequence protection
                         // (`colleague: y:a123
                         // [::1]:8080 paris`).
-                        && !(alphanumeric_mixed_chain_token(value)
+                        && !(judged_chain_token(value)
+                            && judged_chain_follower_credential(after_value, true))
+                        // Joined re-arm value behind an
+                        // outer label (`colleague:
+                        // example.com:8080 y=1e2
+                        // alice:bb`, `colleague:
+                        // example.com:8080
+                        // user@example.com alice:bb`
+                        // stood whole while the direct
+                        // follower judged both): the
+                        // same chain through an
+                        // intermediate, whatever joined
+                        // spelling the judged head
+                        // carries. An ordinary follower
+                        // keeps sequence protection
+                        // (`colleague: example.com:8080
+                        // y=1e2 paris`), and a plain
+                        // inner label keeps its sequence
+                        // judgement in the supplement
+                        // (`colleague: x:
+                        // user@example.com alice:bb`
+                        // stands).
+                        && !(joined_follower_rearm(value, true)
                             && judged_chain_follower_credential(after_value, true))
                         && !prev_judged_chain
                         && !follower_chains(after_value, placeholder_base)
@@ -13773,7 +14368,16 @@ fn protect_plain_identities(text: &str, placeholder_base: &str) -> (String, Vec<
                     }
                 })
         };
+        // Assignment intermediate (`1=2`, `y=1e2`,
+        // `sealed:1`) carries the judged chain in
+        // protection exactly like the identity
+        // intermediate: expiring it here protected
+        // the credential follower behind a
+        // placeholder while the supplement judged
+        // the inner token (`colleague: y:a123
+        // y=1e2 alice:bb`).
         let ordinary_intermediate = ordinary_identity_intermediate(&cleaned_token)
+            || assignment_intermediate(&cleaned_token)
             || (!cleaned_token.contains(['=', ':'])
                 && ordinary_value_shape(&cleaned_token)
                 && !generic_assignment_value(&cleaned_token)
@@ -13802,7 +14406,7 @@ fn protect_plain_identities(text: &str, placeholder_base: &str) -> (String, Vec<
         // the placeholder only where an
         // intermediate carries the chain to a
         // credential follower.
-        let chain_token = alphanumeric_mixed_chain_token(&cleaned_token);
+        let chain_token = judged_chain_token(&cleaned_token);
         let next_judged_chain = judged_token
             || chain_token
             || (prev_judged_chain
@@ -25582,6 +26186,318 @@ mod remy_mustfix_bundle_tests {
             "example.com:8080 alice:bb",
             "y=a123 alice:smith alice:bb",
         ] {
+            assert_eq!(
+                redact_secret_tokens(innocent),
+                innocent,
+                "display {innocent:?}"
+            );
+            assert!(!contains_secret(innocent), "contains {innocent:?}");
+            assert_eq!(
+                redact_before_cap(innocent, 300),
+                innocent,
+                "capped {innocent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remy_2404_outer_equals_separator_chain() {
+        // Outer label + equals / separator
+        // intermediate: judged-chain arming must
+        // not expire by outer-label or nested-head
+        // spelling, in either tail order or script,
+        // exactly like the no-outer spelling and
+        // the identity / e-mail / bracket
+        // intermediates. The equals assignment /
+        // separator intermediate stands like the
+        // identity intermediate; the credential
+        // follower judges in every sink.
+        for case in [
+            "colleague: y:a123 y=z alice:bb",
+            "colleague: y:a123 ~ alice:bb",
+            "colleague: y:a\u{b2} y=z alice:bb",
+            "colleague: y:a\u{ff11}\u{ff12} y=z alice:bb",
+            "colleague: y:a\u{967}\u{968}\u{969} y=z alice:bb",
+            "colleague: \u{fe}y:a123 y=z alice:bb",
+            "colleague: y:a123\u{fe} y=z alice:bb",
+            "x: y:a\u{b2} ~ alice:bb",
+            "note: y:a\u{b2} = alice:bb",
+            "colleague: x/y:123a y=z alice:bb",
+            "colleague: x~y:123a y=z alice:bb",
+            "colleague: x=y:123a y=z alice:bb",
+            "colleague: x/y:a123 y=z alice:bb",
+            "colleague: x~y:a123 y=z alice:bb",
+            "colleague: x=y:a123 y=z alice:bb",
+            "colleague y:a123 y=z alice:bb",
+            "colleague: y:123a y=z alice:bb",
+            "colleague: y:a123 yy=zz alice:bb",
+            "colleague: y:a123 y=zz alice:bb",
+            "colleague: y:a123 yy=z alice:bb",
+            "colleague: y:a123 - alice:bb",
+            "colleague: y:a123 = alice:bb",
+            "colleague: hunterx y=z alice:bb",
+            "colleague: hunterx ~ alice:bb",
+            "colleague: y:a123 alice:smith y=z alice:bb",
+            "colleague: y:a123 y=z y=w alice:bb",
+            "colleague: y:a123 ~ ~ alice:bb",
+        ] {
+            assert!(
+                !redact_secret_tokens(case).contains("alice:bb"),
+                "display {case:?} -> {:?}",
+                redact_secret_tokens(case)
+            );
+            assert!(contains_secret(case), "contains {case:?}");
+            assert!(
+                !redact_before_cap(case, 300).contains("alice:bb"),
+                "capped {case:?} -> {:?}",
+                redact_before_cap(case, 300)
+            );
+        }
+        // Long head under the outer label, either
+        // tail order: judgement must not expire
+        // by head length.
+        for tail in ["a123", "123a"] {
+            let long = format!("colleague: {}:{tail} y=z alice:bb", "y".repeat(300));
+            assert!(
+                !redact_secret_tokens(&long).contains("alice:bb"),
+                "long display {tail}"
+            );
+            assert!(contains_secret(&long), "long contains {tail}");
+            assert!(
+                !redact_before_cap(&long, 300).contains("alice:bb"),
+                "long capped {tail}"
+            );
+        }
+        for innocent in [
+            "y:a.1 alice:bb",
+            "y:a123 alice:bb",
+            "y:a1 alice:bb",
+            "colleague: y:a123 y=z paris",
+            "colleague: y:a123 ~ paris",
+            "colleague: y:a123 = paris",
+            "colleague: y:a123 paris",
+            "y:a123 y=z paris",
+        ] {
+            assert_eq!(
+                redact_secret_tokens(innocent),
+                innocent,
+                "display {innocent:?}"
+            );
+            assert!(!contains_secret(innocent), "contains {innocent:?}");
+            assert_eq!(
+                redact_before_cap(innocent, 300),
+                innocent,
+                "capped {innocent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remy_2411_numeric_equals_intermediate() {
+        // Pure-ASCII-numeric equals intermediate
+        // expires the judged chain: an equals-class
+        // ordinary assignment intermediate carries
+        // follower judgement regardless of segment
+        // class (letter / digit / mixed, either
+        // order, any script or length), exactly
+        // like the identity intermediate. The
+        // numeric intermediate itself stands; an
+        // ordinary follower behind it stands.
+        for case in [
+            "colleague: y:a123 1=2 alice:bb",
+            "colleague: y:a123 y=1 alice:bb",
+            "colleague: y:a123 a1=2 alice:bb",
+            "colleague: y:a123 1a=2 alice:bb",
+            "colleague: y:a123 00=00 alice:bb",
+            "colleague: y:a123 1e2=3 alice:bb",
+            "colleague: y:a123 y=1e2 alice:bb",
+            "colleague: y:a123 1=2 hunterx",
+            "colleague: hunterx 1=2 alice:bb",
+            "colleague: y:123a y=1 alice:bb",
+            "colleague: y:a\u{b2} 1=2 alice:bb",
+            "colleague: y:a\u{967}\u{968}\u{969} y=1 alice:bb",
+            "colleague: \u{fe}y:a123 1=2 alice:bb",
+            "colleague: y:a123\u{fe} 1=2 alice:bb",
+            "colleague: x/y:123a 1=2 alice:bb",
+            "colleague: yyy:123.456 1=2 alice:bb",
+            // Contrasts that already judged, and
+            // segment-class neighbours: judgement
+            // must not expire by segment length,
+            // repetition, exponent length, decimal
+            // spelling or separator class.
+            "colleague: y:a123 12=34 alice:bb",
+            "colleague: y:a123 y=12 alice:bb",
+            "colleague: y:a123 1=z alice:bb",
+            "colleague: y:a123 y=a1 alice:bb",
+            "colleague: y:a123 y=1a alice:bb",
+            "colleague: y:a123 \u{967}=\u{968} alice:bb",
+            "colleague: y:a123 y=\u{967} alice:bb",
+            "colleague: y:a123 1%3d2 alice:bb",
+            "colleague: y:a123 1\u{ff1d}2 alice:bb",
+            "colleague: y:a123 1=2=3 alice:bb",
+            "colleague: y:a123 y=1=2 alice:bb",
+            "colleague: y:a123 111=222 alice:bb",
+            "colleague: y:a123 123a=2 alice:bb",
+            "colleague: y:a123 a123=2 alice:bb",
+            "colleague: y:a123 y=a1b2 alice:bb",
+            "colleague: y:a123 y=1a2b alice:bb",
+            "colleague: y:a123 y=1e10 alice:bb",
+            "colleague: y:a123 y=12e3 alice:bb",
+            "colleague: y:a123 y=12a34 alice:bb",
+            "colleague: y:a123 y=0x10 alice:bb",
+            "colleague: y:a123 1.5=2 alice:bb",
+            "colleague: y:a123 y=1.5 alice:bb",
+            "colleague: y:a123 y:1 alice:bb",
+            "colleague: y:a123 y:11 alice:bb",
+            "colleague: y:a123 sealed:1 alice:bb",
+            "colleague: y:a123 sealed=1 alice:bb",
+            "colleague: y:a123 hidden=1 alice:bb",
+            "colleague: y:a123 code=2 alice:bb",
+            "colleague: y:a123 1=2 y=3 alice:bb",
+            "colleague: y:a123 1=2 3=4 alice:bb",
+            "colleague: y:a123 12345678901234567890=2 alice:bb",
+            "colleague: y:a123 y=12345678901234567890 alice:bb",
+        ] {
+            assert!(
+                !redact_secret_tokens(case).contains("alice:bb")
+                    && !redact_secret_tokens(case).ends_with("hunterx"),
+                "display {case:?} -> {:?}",
+                redact_secret_tokens(case)
+            );
+            assert!(contains_secret(case), "contains {case:?}");
+            assert!(
+                !redact_before_cap(case, 300).contains("alice:bb")
+                    && !redact_before_cap(case, 300).ends_with("hunterx"),
+                "capped {case:?} -> {:?}",
+                redact_before_cap(case, 300)
+            );
+        }
+        // The numeric intermediate stands behind a
+        // judged value; only the follower judges.
+        assert_eq!(
+            redact_secret_tokens("colleague: hunterx 1=2 paris"),
+            "colleague: [redacted] 1=2 paris"
+        );
+        for innocent in [
+            "y:a123 alice:bb",
+            "y:a1 alice:bb",
+            "colleague: y:a123 1=2 paris",
+            "colleague: y:a123 y=1 paris",
+            "colleague: y:a123 1e2=3 paris",
+            "colleague: y:a123 y=1e2 paris",
+            "colleague: y:a123 y:1 paris",
+            "colleague: y:a123 paris",
+            "y:a123 1=2 paris",
+        ] {
+            assert_eq!(
+                redact_secret_tokens(innocent),
+                innocent,
+                "display {innocent:?}"
+            );
+            assert!(!contains_secret(innocent), "contains {innocent:?}");
+            assert_eq!(
+                redact_before_cap(innocent, 300),
+                innocent,
+                "capped {innocent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remy_2417_nonascii_segment_nested_head() {
+        // Non-ASCII mixed segment judgement must not
+        // expire by run length / count where the
+        // ASCII spelling carries the judged chain,
+        // and a nested-assignment judged head arms
+        // the chain through an ordinary intermediate
+        // exactly like `y:a123`. The intermediate
+        // stands like the identity intermediate; the
+        // credential follower judges in every sink.
+        for case in [
+            // Non-ASCII mixed segment, either run
+            // order, alternating, any length.
+            "colleague: y:a123 \u{fe}123456=2 alice:bb",
+            "colleague: y:a123 1111\u{fe}=2 alice:bb",
+            "colleague: y:a123 1234\u{fe}\u{fe}\u{fe}\u{fe}=2 alice:bb",
+            "colleague: y:a123 \u{fe}123456=2 hunterx",
+            "y:a123 \u{fe}123456=2 alice:bb",
+            "colleague: hunterx y=\u{fe}1\u{fe}1\u{fe}1 alice:bb",
+            "colleague: y:123a y=\u{fe}1\u{fe}1\u{fe}1 alice:bb",
+            "colleague: hunterx y=\u{fe}1\u{fe}1\u{fe}1\u{fe}1 alice:bb",
+            "colleague: hunterx y=\u{fe}1\u{fe}1\u{fe}1\u{fe}1\u{fe}1\u{fe}1 alice:bb",
+            // ASCII contrasts that already judged.
+            "colleague: y:a123 a123456=2 alice:bb",
+            "colleague: y:a123 1111a=2 alice:bb",
+            "colleague: hunterx y=a1a1a1 alice:bb",
+            "colleague: y:a123 \u{fe}12345=2 alice:bb",
+            "colleague: hunterx y=\u{fe}1\u{fe}1 alice:bb",
+            // Nested-assignment judged head through
+            // exponent / e-mail intermediates, and
+            // its segment / separator neighbours.
+            "colleague: y:1=2 y=1e2 alice:bb",
+            "colleague: y:1=2 user@example.com alice:bb",
+            "colleague: x=y:1=2 y=1e2 alice:bb",
+            "colleague: x=y:1=2 user@example.com alice:bb",
+            "colleague: y:12=34 y=1e2 alice:bb",
+            "colleague: 1:2=3 y=1e2 alice:bb",
+            "colleague: y:1=2=3 y=1e2 alice:bb",
+            "colleague: x=1=2 y=1e2 alice:bb",
+            "colleague: y:a=b y=1e2 alice:bb",
+            "colleague: y:1~2 y=1e2 alice:bb",
+            "colleague: y:\u{967}=\u{968} y=1e2 alice:bb",
+            "colleague: y:1\u{ff1d}2 y=1e2 alice:bb",
+            "colleague: y%3a1%3d2 y=1e2 alice:bb",
+            "colleague: theme=dark=1 y=1e2 alice:bb",
+            "colleague: example.com:8080 y=1e2 alice:bb",
+            "colleague: example.com:8080 user@example.com alice:bb",
+            "colleague: y:1=2 \u{fe}123456=2 alice:bb",
+            "colleague: y:1=2 y=\u{fe}1\u{fe}1\u{fe}1 alice:bb",
+        ] {
+            assert!(
+                !redact_secret_tokens(case).contains("alice:bb")
+                    && !redact_secret_tokens(case).ends_with("hunterx"),
+                "display {case:?} -> {:?}",
+                redact_secret_tokens(case)
+            );
+            assert!(contains_secret(case), "contains {case:?}");
+            assert!(
+                !redact_before_cap(case, 300).contains("alice:bb")
+                    && !redact_before_cap(case, 300).ends_with("hunterx"),
+                "capped {case:?} -> {:?}",
+                redact_before_cap(case, 300)
+            );
+        }
+        for innocent in [
+            "y:a123 alice:bb",
+            "y:a1 alice:bb",
+            "colleague: y:a123 \u{fe}123456=2 paris",
+            "colleague: hunterx y=\u{fe}1\u{fe}1\u{fe}1 paris",
+            "colleague: y:1=2 y=1e2 paris",
+            "colleague: y:1=2 user@example.com paris",
+            "colleague: x=y:1=2 y=1e2 paris",
+            "colleague: theme=dark=blue y=1e2 alice:bb",
+            "colleague: y:dark=blue y=1e2 alice:bb",
+            "colleague: y:alice:smith y=1e2 alice:bb",
+            "colleague: x=theme=v2 y=1e2 alice:bb",
+            "colleague: example.com:8080 y=1e2 paris",
+            "city: paris alice:bb",
+            "colleague: x: user@example.com alice:bb",
+        ] {
+            // The hunterx-headed innocent redacts
+            // the judged head itself; the ordinary
+            // follower and intermediate stand.
+            if innocent.starts_with("colleague: hunterx") {
+                assert_eq!(
+                    redact_secret_tokens(innocent),
+                    "colleague: [redacted] y=\u{fe}1\u{fe}1\u{fe}1 paris"
+                );
+                assert!(contains_secret(innocent), "contains {innocent:?}");
+                assert_eq!(
+                    redact_before_cap(innocent, 300),
+                    "colleague: [redacted] y=\u{fe}1\u{fe}1\u{fe}1 paris"
+                );
+                continue;
+            }
             assert_eq!(
                 redact_secret_tokens(innocent),
                 innocent,
