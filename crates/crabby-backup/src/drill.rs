@@ -69,7 +69,7 @@
 //! range-validated, and the policy text codec refuses
 //! unknown/duplicate keys and oversized input.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::coverage::{FindingSeverity, LocationClass};
 
@@ -175,7 +175,7 @@ impl DrillPolicy {
             ));
         }
         let mut policy = Self::default();
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         for line in text.lines() {
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -194,10 +194,9 @@ impl DrillPolicy {
             if key.trim() != key || value.trim() != value {
                 return Err(format!("padded drill policy line {line:?}"));
             }
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!("duplicate drill policy key {key:?}"));
             }
-            seen.push(key);
             let num = |v: &str| -> Result<u64, String> {
                 parse_policy_u64(v)
                     .ok_or(())

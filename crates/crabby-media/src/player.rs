@@ -283,11 +283,7 @@ impl Rng {
         foundation::checksum::xorshift64star_next(&mut self.0)
     }
     pub fn below(&mut self, n: usize) -> usize {
-        if n == 0 {
-            0
-        } else {
-            (self.next_u64() % n as u64) as usize
-        }
+        foundation::checksum::below_with(n, || self.next_u64())
     }
     pub fn shuffle<T>(&mut self, items: &mut [T]) {
         for i in (1..items.len()).rev() {

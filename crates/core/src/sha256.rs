@@ -33,11 +33,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 pub fn to_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
+    foundation::text::hex_encode(bytes)
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {

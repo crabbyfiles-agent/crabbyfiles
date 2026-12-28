@@ -12,6 +12,7 @@
 //! atomic owner-only (0600); symlink / corrupt / oversized
 //! files are refused and bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -277,12 +278,10 @@ impl SlideMasterBook {
         if self.layouts.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} layouts; refusing"));
         }
-        for (i, layout) in self.layouts.iter().enumerate() {
+        let mut seen_layouts_name: HashSet<String> = HashSet::new();
+        for layout in &self.layouts {
             layout.validate()?;
-            if self.layouts[..i]
-                .iter()
-                .any(|l| l.name.eq_ignore_ascii_case(&layout.name))
-            {
+            if !seen_layouts_name.insert(layout.name.to_ascii_lowercase()) {
                 return Err(format!(
                     "slide master layout {:?} is recorded twice; refusing",
                     layout.name

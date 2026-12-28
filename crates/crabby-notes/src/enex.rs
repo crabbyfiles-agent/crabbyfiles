@@ -1558,14 +1558,31 @@ fn rewrite_attachment_embeds(body: &str, renames: &[(String, String)]) -> String
     let mut out = String::with_capacity(body.len());
     let mut rest = body;
     loop {
-        let plain = rest.find("](attachments/");
-        let angle = rest.find("](<attachments/");
-        let (idx, angle_form) = match (plain, angle) {
-            (Some(p), Some(a)) if a < p => (a, true),
-            (Some(p), _) => (p, false),
-            (None, Some(a)) => (a, true),
-            (None, None) => break,
+        // One scan for the shared opener instead of two
+        // finds: when only one destination form appears, the
+        // other find rescanned to end-of-body per embed,
+        // quadratic in embed count. Earliest opener wins,
+        // exactly as the two-find form chose; a "](" that
+        // opens neither form is skipped one byte at a time
+        // so overlapping openers are still found.
+        let mut search_from = 0;
+        let (idx, angle_form) = loop {
+            let Some(rel) = rest[search_from..].find("](") else {
+                break (usize::MAX, false);
+            };
+            let at = search_from + rel;
+            let after = &rest[at + 2..];
+            if after.starts_with("attachments/") {
+                break (at, false);
+            }
+            if after.starts_with("<attachments/") {
+                break (at, true);
+            }
+            search_from = at + 1;
         };
+        if idx == usize::MAX {
+            break;
+        }
         let name_start = idx
             + if angle_form {
                 "](<attachments/".len()
@@ -2670,5 +2687,35 @@ mod tests {
             "{body}"
         );
         assert!(!body.contains('|'), "{body}");
+    }
+
+    #[test]
+    fn rewrite_attachment_embeds_forms_and_overlaps_pinned() {
+        let renames = vec![
+            ("a.png".to_string(), "a-1.png".to_string()),
+            ("b.png".to_string(), "b-1.png".to_string()),
+            // Duplicate old name: first rename wins.
+            ("a.png".to_string(), "a-2.png".to_string()),
+        ];
+        // Plain and angle forms, earliest first; unrenamed
+        // embeds and non-embed links pass through untouched.
+        let body = "![x](attachments/a.png) ![y](<attachments/b.png>) \
+                    ![z](attachments/c.png) [w](https://example.com/)";
+        assert_eq!(
+            rewrite_attachment_embeds(body, &renames),
+            "![x](attachments/a-1.png) ![y](attachments/b-1.png) \
+             ![z](attachments/c.png) [w](https://example.com/)"
+        );
+        // A "](" that opens neither form does not hide a
+        // later (or overlapping) real opener.
+        let body = "[a](other) ]](attachments/a.png) ](x](attachments/b.png)";
+        assert_eq!(
+            rewrite_attachment_embeds(body, &renames),
+            "[a](other) ]](attachments/a-1.png) ](x](attachments/b-1.png)"
+        );
+        // Unterminated embed: left as-is.
+        let body = "![x](attachments/a.png";
+        assert_eq!(rewrite_attachment_embeds(body, &renames), body);
+        assert_eq!(rewrite_attachment_embeds(body, &[]), body);
     }
 }

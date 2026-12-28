@@ -10727,7 +10727,11 @@ fn array_prop(items: Rc<RefCell<Vec<Value>>>, name: &str) -> Value {
                         }
                     }
                 } else {
-                    snapshot.sort_by(|a, b| a.to_js_string().cmp(&b.to_js_string()));
+                    // Cached key: stringify once per element,
+                    // not once per comparison. Stable, so
+                    // equal keys keep their original order,
+                    // exactly as `sort_by` did.
+                    snapshot.sort_by_cached_key(|v| v.to_js_string());
                 }
                 *items.borrow_mut() = snapshot;
                 Ok(Value::Array(items.clone()))
@@ -22687,6 +22691,29 @@ mod tests {
              <h1 id=\"h\">before</h1><p class=\"note\">n</p>\
              <ul id=\"list\"></ul><script>{script}</script></body></html>"
         )
+    }
+
+    #[test]
+    fn array_default_sort_string_keys_and_stable_ties() {
+        let (doc, report) = run(&page(
+            r#"
+            const nums = [10, 9, 80, 100]; nums.sort();
+            const objs = [{id: 3}, {id: 1}, {id: 2}]; objs.sort();
+            const nested = [[2], [10], [1]]; nested.sort();
+            document.getElementById("h").textContent =
+              nums.join(",") + "|" + objs.map(o => o.id).join(",") +
+              "|" + nested.map(a => a[0]).join(",");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        // Lexicographic string keys (10 < 100 < 80 < 9; nested
+        // arrays key on their join), and equal keys
+        // ("[object Object]") keep their original order.
+        assert!(
+            doc.plain_text().contains("10,100,80,9|3,1,2|1,10,2"),
+            "{}",
+            doc.plain_text()
+        );
     }
 
     #[test]

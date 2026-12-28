@@ -15,6 +15,7 @@
 //! owner-only (0600) write, symlink / corrupt / oversized
 //! files refused.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -589,17 +590,15 @@ impl MergeJobs {
         if self.entries.len() > MAX_JOBS {
             return Err(format!("merge jobs file is full ({MAX_JOBS}); refusing"));
         }
-        for (i, job) in self.entries.iter().enumerate() {
+        let mut seen_entries_name: HashSet<String> = HashSet::new();
+        for job in &self.entries {
             valid_label(&job.name, "name")?;
             valid_label(&job.template_label, "template label")?;
             valid_label(&job.source_label, "source label")?;
             if !job.mapping_spec.is_empty() {
                 valid_label_max(&job.mapping_spec, "mapping", 2_048)?;
             }
-            if self.entries[..i]
-                .iter()
-                .any(|j| j.name.eq_ignore_ascii_case(&job.name))
-            {
+            if !seen_entries_name.insert(job.name.to_ascii_lowercase()) {
                 return Err(format!("merge job {:?} already exists", job.name));
             }
         }

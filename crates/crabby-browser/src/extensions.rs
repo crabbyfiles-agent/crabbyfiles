@@ -501,7 +501,7 @@ pub fn parse_match_pattern(raw: &str) -> Result<MatchPattern, String> {
     if raw.is_empty() {
         return Err("match pattern is empty".into());
     }
-    if raw.chars().count() > 2048 {
+    if raw.chars().take(2048 + 1).count() > 2048 {
         return Err("match pattern past the length cap".into());
     }
     if raw == "<all_urls>" {
@@ -1136,7 +1136,7 @@ pub(crate) fn validate_resource_path(raw: &str) -> Result<String, String> {
     if raw.is_empty() {
         return Err("resource path is empty".into());
     }
-    if raw.chars().count() > 1024 {
+    if raw.chars().take(1024 + 1).count() > 1024 {
         return Err("resource path past the length cap".into());
     }
     if raw.starts_with('/') || raw.starts_with('\\') {
@@ -1635,13 +1635,13 @@ pub fn parse_manifest(input: &str) -> ManifestReport {
     if m.name.trim().is_empty() {
         v.error("$.name", "\"name\" must not be empty");
     }
-    if m.name.chars().count() > 45 && msg_placeholders(&m.name).is_empty() {
+    if m.name.chars().take(45 + 1).count() > 45 && msg_placeholders(&m.name).is_empty() {
         v.warn("$.name", "name is over the 45-character store limit");
     }
     check_i18n(&mut v, &m.name.clone(), "$.name", has_locale);
     m.short_name = v.string_field(&root, "short_name", "$", false);
     if let Some(short) = &m.short_name {
-        if short.chars().count() > 12 && msg_placeholders(short).is_empty() {
+        if short.chars().take(12 + 1).count() > 12 && msg_placeholders(short).is_empty() {
             v.warn(
                 "$.short_name",
                 "short_name is over the recommended 12 characters",
@@ -1651,7 +1651,9 @@ pub fn parse_manifest(input: &str) -> ManifestReport {
     }
     m.description = v.string_field(&root, "description", "$", false);
     if let Some(description) = &m.description {
-        if description.chars().count() > 132 && msg_placeholders(description).is_empty() {
+        if description.chars().take(132 + 1).count() > 132
+            && msg_placeholders(description).is_empty()
+        {
             v.warn(
                 "$.description",
                 "description is over the 132-character store limit",
@@ -2118,7 +2120,7 @@ pub fn parse_manifest(input: &str) -> ManifestReport {
         for (name, spec) in pairs.iter().take(MAX_COMMANDS) {
             let path = format!("$.commands.{name}");
             if name.is_empty()
-                || name.chars().count() > 128
+                || name.chars().take(128 + 1).count() > 128
                 || name.chars().any(|c| c.is_control() || c.is_whitespace())
             {
                 v.error(&path, "command name must be one word of at most 128 chars");
@@ -2146,7 +2148,7 @@ pub fn parse_manifest(input: &str) -> ManifestReport {
             }
             def.description = v.string_field(spec, "description", &path, false);
             if let Some(desc) = &def.description {
-                if desc.chars().count() > 512 || desc.chars().any(char::is_control) {
+                if desc.chars().take(512 + 1).count() > 512 || desc.chars().any(char::is_control) {
                     v.error(
                         &format!("{path}.description"),
                         "command description past the length cap or carries controls",

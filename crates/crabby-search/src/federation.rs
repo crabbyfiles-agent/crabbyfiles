@@ -2070,3 +2070,94 @@ mod chief1341_lane2_tests {
         assert!(p.flat.is_empty());
     }
 }
+
+#[cfg(test)]
+mod chief2141_lane3_tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_372_330;
+
+    fn cand(source: Source, id: &str, subtitle: &str) -> Candidate {
+        let mut c = Candidate::new(source, id, "Terminal");
+        c.subtitle = subtitle.into();
+        c
+    }
+    fn plan(cands: &[Candidate]) -> FederationPlan {
+        plan_federation(
+            "terminal",
+            cands,
+            &PrivacyPolicy::default(),
+            Caps::default(),
+            NOW,
+        )
+    }
+    fn ids(p: &FederationPlan) -> Vec<&str> {
+        p.flat.iter().map(|r| r.id.as_str()).collect()
+    }
+
+    #[test]
+    fn dedup_survivor_is_first_kept_across_all_predicates() {
+        // Key points at kept[0]; id and title+subtitle point
+        // at kept[1]. The first kept row survives.
+        let mut a = cand(Source::Apps, "a", "one");
+        a.pinned = true;
+        a.dedup_key = Some("k1".into());
+        let mut b = cand(Source::Files, "b", "two");
+        b.pinned = true;
+        let mut x = cand(Source::Settings, "b", "two");
+        x.dedup_key = Some("k1".into());
+        let p = plan(&[x, b, a]);
+        assert_eq!(ids(&p), ["a", "b"]);
+        assert_eq!(p.duplicates_removed, 1);
+        assert_eq!(p.flat[0].merged_sources, [Source::Settings]);
+        assert!(p.flat[1].merged_sources.is_empty());
+
+        // Reverse: key points at kept[1]; id and
+        // title+subtitle point at kept[0]. Still kept[0]:
+        // survivor choice is by kept order, not by which
+        // predicate is checked first.
+        let mut a = cand(Source::Apps, "a", "one");
+        a.pinned = true;
+        a.dedup_key = Some("other".into());
+        let mut b = cand(Source::Files, "b", "two");
+        b.pinned = true;
+        b.dedup_key = Some("k1".into());
+        let mut x = cand(Source::Settings, "a", "one");
+        x.dedup_key = Some("k1".into());
+        let p = plan(&[x, b, a]);
+        assert_eq!(ids(&p), ["a", "b"]);
+        assert_eq!(p.duplicates_removed, 1);
+        assert_eq!(p.flat[0].merged_sources, [Source::Settings]);
+        assert!(p.flat[1].merged_sources.is_empty());
+    }
+
+    #[test]
+    fn dedup_recent_title_both_directions_and_empty_subtitle() {
+        // Recent kept first, canonical row merges into it.
+        let mut recent = cand(Source::Recent, "r", "");
+        recent.pinned = true;
+        let p = plan(&[cand(Source::Apps, "a", ""), recent]);
+        assert_eq!(ids(&p), ["r"]);
+        assert_eq!(p.flat[0].merged_sources, [Source::Apps]);
+
+        // Canonical kept first, Recent merges into it.
+        let mut app = cand(Source::Apps, "a", "");
+        app.pinned = true;
+        let p = plan(&[cand(Source::Recent, "r", ""), app]);
+        assert_eq!(ids(&p), ["a"]);
+        assert_eq!(p.flat[0].merged_sources, [Source::Recent]);
+
+        // Two Recent rows with the same title collapse.
+        let mut recent = cand(Source::Recent, "r1", "");
+        recent.pinned = true;
+        let p = plan(&[cand(Source::Recent, "r2", ""), recent]);
+        assert_eq!(ids(&p), ["r1"]);
+        assert_eq!(p.duplicates_removed, 1);
+
+        // Same title with an empty subtitle is not a
+        // title+subtitle duplicate: both non-Recent rows stay.
+        let p = plan(&[cand(Source::Files, "f", ""), cand(Source::Apps, "a", "")]);
+        assert_eq!(ids(&p), ["a", "f"]);
+        assert_eq!(p.duplicates_removed, 0);
+    }
+}

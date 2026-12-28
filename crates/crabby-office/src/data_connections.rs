@@ -11,6 +11,7 @@
 //! symlink / corrupt / oversized files are refused and
 //! bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -157,9 +158,10 @@ impl DataConnectionsBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} connections; refusing"));
         }
-        for (i, e) in self.entries.iter().enumerate() {
+        let mut seen_names: HashSet<&str> = HashSet::new();
+        for e in &self.entries {
             e.validate()?;
-            if self.entries[..i].iter().any(|x| x.name == e.name) {
+            if !seen_names.insert(e.name.as_str()) {
                 return Err(format!(
                     "connection {:?} is recorded twice; refusing duplicate",
                     e.name

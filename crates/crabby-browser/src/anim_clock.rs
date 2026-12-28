@@ -1289,7 +1289,8 @@ mod tests {
         .unwrap();
         let anim = Rc::new(RefCell::new(WebAnimation::new(1, effect, 0.0)));
         let mut rt = AnimationRuntime::new();
-        assert_eq!(rt.adopt_web_animations(&[anim.clone()]), 1);
+        // Duplicate offer within one call adopts once.
+        assert_eq!(rt.adopt_web_animations(&[anim.clone(), anim.clone()]), 1);
         assert_eq!(rt.adopt_web_animations(&[anim.clone()]), 0); // idempotent
         rt.tick(&d, 0.0);
         assert!(rt.has_active(0.0));

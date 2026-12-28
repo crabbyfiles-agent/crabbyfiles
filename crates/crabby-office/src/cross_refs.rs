@@ -12,6 +12,7 @@
 //! symlink / corrupt / oversized files are refused and
 //! bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -186,12 +187,10 @@ impl CrossRefsBook {
         if self.targets.len() + self.refs.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} entries; refusing"));
         }
-        for (i, target) in self.targets.iter().enumerate() {
+        let mut seen_targets_id: HashSet<String> = HashSet::new();
+        for target in &self.targets {
             target.validate()?;
-            if self.targets[..i]
-                .iter()
-                .any(|t| t.id.eq_ignore_ascii_case(&target.id))
-            {
+            if !seen_targets_id.insert(target.id.to_ascii_lowercase()) {
                 return Err(format!(
                     "cross-ref target {:?} is recorded twice; refusing",
                     target.id

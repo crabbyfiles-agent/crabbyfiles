@@ -679,14 +679,18 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                     .get(&id)
                     .ok_or_else(|| at(format!("note-tag for unknown note {id}")))?;
                 let note = &mut store.notes[idx];
-                if !note.tags.contains(&tag) {
+                // Tags stay sorted as records load; binary
+                // search finds the duplicate/insertion point
+                // instead of a linear scan plus a full sort
+                // per tag record. A duplicate at the cap is
+                // still accepted (skipped), as before.
+                if let Err(pos) = note.tags.binary_search(&tag) {
                     if note.tags.len() >= MAX_TAGS_PER_RECORD {
                         return Err(at(format!(
                             "more than {MAX_TAGS_PER_RECORD} tags on note {id}"
                         )));
                     }
-                    note.tags.push(tag);
-                    note.tags.sort();
+                    note.tags.insert(pos, tag);
                 }
             }
             "revision" if fields.len() == 7 => {
@@ -727,14 +731,13 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                     .get(&id)
                     .ok_or_else(|| at(format!("revision-tag for unknown revision {id}")))?;
                 let revision = &mut store.revisions[idx];
-                if !revision.tags.contains(&tag) {
+                if let Err(pos) = revision.tags.binary_search(&tag) {
                     if revision.tags.len() >= MAX_TAGS_PER_RECORD {
                         return Err(at(format!(
                             "more than {MAX_TAGS_PER_RECORD} tags on revision {id}"
                         )));
                     }
-                    revision.tags.push(tag);
-                    revision.tags.sort();
+                    revision.tags.insert(pos, tag);
                 }
             }
             "revision-attachment" if fields.len() == 8 => {
@@ -1520,6 +1523,10 @@ pub fn parse_imported_markdown(text: &str, fallback_title: &str) -> ImportedNote
     let mut created_at = None;
     let mut updated_at = None;
     let mut attachments: Vec<ImportedAttachment> = Vec::new();
+    // First record per relative path wins; indexed so a
+    // front-matter block full of attachment lines (cap
+    // MAX_ATTACHMENTS_PER_NOTE) is not a quadratic scan.
+    let mut attachment_paths: HashSet<String> = HashSet::new();
     let mut body = text;
 
     if let Some(rest) = text
@@ -1576,10 +1583,7 @@ pub fn parse_imported_markdown(text: &str, fallback_title: &str) -> ImportedNote
                                 // here so import can report them as
                                 // missing; import_into refuses to
                                 // register them in the store.
-                                if !attachments
-                                    .iter()
-                                    .any(|a| a.relative_path == att.relative_path)
-                                {
+                                if attachment_paths.insert(att.relative_path.clone()) {
                                     attachments.push(att);
                                 }
                             }
@@ -2122,15 +2126,20 @@ fn check_import_fits(store: &Store, parsed: &[ImportedNote]) -> Result<()> {
             parsed.len()
         )));
     }
+    // Existing names folded once: rescanning every notebook
+    // per imported note was quadratic in library size.
+    // ASCII-fold set membership is eq_ignore_ascii_case.
+    let existing_notebooks: HashSet<String> = store
+        .notebooks
+        .iter()
+        .map(|n| n.name.to_ascii_lowercase())
+        .collect();
     let mut new_notebooks: HashSet<String> = HashSet::new();
     for imported in parsed {
         if let Some(name) = &imported.notebook_name {
-            if !store
-                .notebooks
-                .iter()
-                .any(|n| n.name.eq_ignore_ascii_case(name))
-            {
-                new_notebooks.insert(name.to_ascii_lowercase());
+            let folded = name.to_ascii_lowercase();
+            if !existing_notebooks.contains(&folded) {
+                new_notebooks.insert(folded);
             }
         }
     }
@@ -3420,5 +3429,69 @@ mod tests {
         bad.next_id += 1;
         bad.revisions.push(other_rev);
         assert!(deserialize_store(&serialize_store(&bad)).is_err());
+    }
+
+    #[test]
+    fn tag_records_load_sorted_deduped_pinned() {
+        // Out-of-order and duplicate note-tag/revision-tag
+        // records load as one sorted, deduped list.
+        let text = "crabby-notes-store\tv2\nnext-id\t3\n\
+            note\t1\t-\t0\t0\t0\t100\t100\t\tTitle\n\
+            body\t1\ttext\n\
+            note-tag\t1\tzeta\nnote-tag\t1\talpha\n\
+            note-tag\t1\tzeta\nnote-tag\t1\tmid\n\
+            revision\t2\t1\t100\t-\tTitle\ttext\n\
+            revision-tag\t2\tbeta\nrevision-tag\t2\talpha\n\
+            revision-tag\t2\tbeta\n";
+        let store = deserialize_store(text).unwrap();
+        assert_eq!(store.notes[0].tags, vec!["alpha", "mid", "zeta"]);
+        assert_eq!(store.revisions[0].tags, vec!["alpha", "beta"]);
+        // A duplicate tag record at the cap is skipped, not
+        // an error; one new tag past the cap is.
+        let mut text = String::from(
+            "crabby-notes-store\tv2\nnext-id\t2\n\
+             note\t1\t-\t0\t0\t0\t100\t100\t\tTitle\nbody\t1\ttext\n",
+        );
+        for i in 0..MAX_TAGS_PER_RECORD {
+            text.push_str(&format!("note-tag\t1\ttag{i:03}\n"));
+        }
+        text.push_str("note-tag\t1\ttag000\n");
+        assert!(deserialize_store(&text).is_ok());
+        text.push_str("note-tag\t1\tone-too-many\n");
+        assert!(deserialize_store(&text).is_err());
+    }
+
+    #[test]
+    fn front_matter_attachment_first_record_wins_pinned() {
+        let imported = parse_imported_markdown(
+            "---\ntitle: \"N\"\n\
+             attachment: \"attachments/a.png\" (9 bytes, image/png)\n\
+             attachment: \"attachments/a.png\" (99 bytes, image/jpeg)\n\
+             attachment: \"attachments/b.png\" (3 bytes, image/png)\n---\n\nbody\n",
+            "fallback",
+        );
+        assert_eq!(imported.attachments.len(), 2);
+        assert_eq!(imported.attachments[0].relative_path, "attachments/a.png");
+        assert_eq!(imported.attachments[0].size_bytes, 9, "first record wins");
+        assert_eq!(imported.attachments[1].relative_path, "attachments/b.png");
+    }
+
+    #[test]
+    fn import_preflight_notebook_case_match_pinned() {
+        // Store at the notebook cap: importing into an
+        // existing notebook under a case variant fits (not a
+        // new notebook); a genuinely new name refuses.
+        let mut store = Store::new();
+        store.create_notebook("Work", 0x2f6fed);
+        for i in 1..MAX_NOTEBOOKS {
+            store.create_notebook(&format!("nb{i}"), 0);
+        }
+        assert_eq!(store.notebooks.len(), MAX_NOTEBOOKS);
+        let mut existing = parse_imported_markdown("# One\n", "one");
+        existing.notebook_name = Some("WORK".into());
+        assert!(check_import_fits(&store, &[existing]).is_ok());
+        let mut fresh = parse_imported_markdown("# Two\n", "two");
+        fresh.notebook_name = Some("Brand New".into());
+        assert!(check_import_fits(&store, &[fresh]).is_err());
     }
 }

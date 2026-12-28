@@ -142,11 +142,26 @@ impl RangeSet {
             None => self.derived_gate(),
         }
     }
+    /// Membership in [`Self::effective_gate`] without
+    /// materialising the set: the derived gate is
+    /// exactly the parts of comparators naming a
+    /// prerelease. Hot paths (`matches_version` per
+    /// candidate version) previously allocated a
+    /// `BTreeSet` per prerelease check.
+    fn gate_contains(&self, parts: &[u64; 3]) -> bool {
+        match &self.gate {
+            Some(gate) => gate.contains(parts),
+            None => self
+                .comparators
+                .iter()
+                .any(|c| !c.version.prerelease.is_empty() && c.version.parts == *parts),
+        }
+    }
     fn matches_version(&self, version: &Version) -> bool {
         self.comparators
             .iter()
             .all(|c| c.op.test(version.cmp(&c.version)))
-            && (version.prerelease.is_empty() || self.effective_gate().contains(&version.parts))
+            && (version.prerelease.is_empty() || self.gate_contains(&version.parts))
     }
     /// Strongest lower bound (`>`/`>=`), if any: the highest
     /// version, `>` winning a tie.
@@ -265,7 +280,7 @@ impl RangeSet {
                         .flatten()
                         .all(|bound| bound.op.test(comparator.version.cmp(&bound.version)))
                         && (comparator.version.prerelease.is_empty()
-                            || self.effective_gate().contains(&comparator.version.parts))
+                            || self.gate_contains(&comparator.version.parts))
                 }
                 Op::Eq => unreachable!("handled above"),
             };
@@ -679,14 +694,22 @@ impl VersionRange {
     /// `>=0.0.0 <0.0.0`, never to `*`.
     pub fn simplify(&self) -> Self {
         let mut alternatives: Vec<RangeSet> = Vec::new();
+        // Each accepted alternative's gate, computed once
+        // instead of rebuilding both gates (allocating
+        // `BTreeSet`s) per duplicate comparison.
+        let mut gates: Vec<BTreeSet<[u64; 3]>> = Vec::new();
         for set in &self.alternatives {
             if let Some(simplified) = set.simplified() {
-                let duplicate = alternatives.iter().any(|existing: &RangeSet| {
-                    existing.comparators == simplified.comparators
-                        && existing.effective_gate() == simplified.effective_gate()
-                });
+                let gate = simplified.effective_gate();
+                let duplicate = alternatives
+                    .iter()
+                    .zip(&gates)
+                    .any(|(existing, existing_gate)| {
+                        existing.comparators == simplified.comparators && *existing_gate == gate
+                    });
                 if !duplicate {
                     alternatives.push(simplified);
+                    gates.push(gate);
                 }
             }
         }
@@ -718,17 +741,28 @@ impl VersionRange {
     /// — refused, never silently truncated.
     pub fn union(&self, other: &Self) -> Option<Self> {
         let mut alternatives: Vec<RangeSet> = Vec::new();
+        // Accepted gates cached as in `simplify`; the
+        // cap is also checked as soon as it is exceeded
+        // (the deduplicated count only grows), so a
+        // hand-built range far past the cap is refused
+        // without deduplicating all of it first. The
+        // result is the same `None`.
+        let mut gates: Vec<BTreeSet<[u64; 3]>> = Vec::new();
         for set in self.alternatives.iter().chain(&other.alternatives) {
-            let duplicate = alternatives.iter().any(|existing: &RangeSet| {
-                existing.comparators == set.comparators
-                    && existing.effective_gate() == set.effective_gate()
-            });
+            let gate = set.effective_gate();
+            let duplicate = alternatives
+                .iter()
+                .zip(&gates)
+                .any(|(existing, existing_gate)| {
+                    existing.comparators == set.comparators && *existing_gate == gate
+                });
             if !duplicate {
                 alternatives.push(set.clone());
+                gates.push(gate);
+                if alternatives.len() > MAX_UNION_ALTERNATIVES {
+                    return None;
+                }
             }
-        }
-        if alternatives.len() > MAX_UNION_ALTERNATIVES {
-            return None;
         }
         let joined = Self {
             alternatives,
@@ -844,7 +878,7 @@ impl VersionRange {
                 .filter(|c| !c.op.test(version.cmp(&c.version)))
                 .map(|c| format!("{}{}", c.op.label(), c.version.raw))
                 .collect();
-            if !version.prerelease.is_empty() && !set.effective_gate().contains(&version.parts) {
+            if !version.prerelease.is_empty() && !set.gate_contains(&version.parts) {
                 failures.push(format!(
                     "prerelease of {}.{}.{} not admitted by this range",
                     version.parts[0], version.parts[1], version.parts[2]
@@ -2309,6 +2343,52 @@ mod tests {
             .intersect(&VersionRange::parse("^2.0.0").unwrap())
             .unwrap();
         assert!(both.is_empty(), "{}", both.canonical());
+    }
+
+    #[test]
+    fn gate_membership_union_dedup_and_cap() {
+        // Prerelease gate: only triples named by a
+        // prerelease comparator admit prereleases.
+        let range = VersionRange::parse(">=1.0.0-alpha <2.0.0").unwrap();
+        assert!(range.matches(&v("1.0.0-beta")));
+        assert!(!range.matches(&v("1.5.0-beta")));
+        assert!(range.matches(&v("1.5.0")));
+        let text = range.explain_mismatch(&v("1.5.0-beta")).unwrap();
+        assert!(text.contains("prerelease of 1.5.0 not admitted"), "{text}");
+        // Union deduplicates identical alternatives
+        // (comparators and gate), first occurrence wins,
+        // and refuses past the alternative cap.
+        let a = VersionRange::parse("^1.0.0 || ^1.0.0 || ^2.0.0").unwrap();
+        let b = VersionRange::parse("^2.0.0 || ^3.0.0").unwrap();
+        assert_eq!(
+            a.union(&b).unwrap().canonical(),
+            VersionRange::parse("^1.0.0 || ^2.0.0 || ^3.0.0")
+                .unwrap()
+                .simplify()
+                .canonical()
+        );
+        // Build up to the union cap one alternative at a
+        // time (parsing caps alternatives lower).
+        let single = |i: usize| VersionRange::parse(&format!("={i}.0.0")).unwrap();
+        let mut full = single(0);
+        for i in 1..MAX_UNION_ALTERNATIVES {
+            full = full.union(&single(i)).unwrap();
+        }
+        // A duplicate does not count toward the cap; one
+        // more distinct alternative refuses.
+        assert!(full.union(&single(0)).is_some());
+        assert!(full.union(&single(MAX_UNION_ALTERNATIVES)).is_none());
+        // Simplify collapses duplicate alternatives.
+        assert_eq!(
+            VersionRange::parse("^1.0.0 || ^1.0.0")
+                .unwrap()
+                .simplify()
+                .canonical(),
+            VersionRange::parse("^1.0.0")
+                .unwrap()
+                .simplify()
+                .canonical()
+        );
     }
 
     #[test]

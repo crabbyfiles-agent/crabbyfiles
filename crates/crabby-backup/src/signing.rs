@@ -36,6 +36,7 @@
 //!   It does not encrypt anything; `.crabenc` stays the
 //!   confidentiality layer.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -767,6 +768,7 @@ pub fn plan_key_rotation(job: &BackupJob, new_public_key: [u8; 32]) -> RotationP
     let new_key_id = key_id(&new_public_key);
     let mut rows = Vec::new();
     let mut current_key_ids: Vec<String> = Vec::new();
+    let mut seen_key_ids: HashSet<String> = HashSet::new();
     let mut unsigned = 0usize;
     let mut problems = Vec::new();
     let mut fingerprint_lines: Vec<String> = vec![
@@ -826,7 +828,7 @@ pub fn plan_key_rotation(job: &BackupJob, new_public_key: [u8; 32]) -> RotationP
             }
         };
         if let Some(id) = &current_key_id {
-            if !current_key_ids.contains(id) {
+            if seen_key_ids.insert(id.clone()) {
                 current_key_ids.push(id.clone());
             }
         }

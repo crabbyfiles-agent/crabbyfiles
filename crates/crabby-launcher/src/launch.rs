@@ -98,7 +98,7 @@ pub(crate) fn quote(s: &str) -> String {
 /// cannot spoof extra log lines or flood an error surface.
 pub(crate) fn safe_label(s: &str) -> String {
     let mut capped: String = s.chars().take(80).collect();
-    if s.chars().count() > 80 {
+    if s.chars().take(81).count() > 80 {
         capped.push('\u{2026}');
     }
     if capped
@@ -131,30 +131,68 @@ const SECRET_WORDS: &[&str] = &[
     "auth-key",
 ];
 
+/// ASCII case-insensitive prefix test without allocating a
+/// lowered copy. `pat` must be ASCII (every call site's is):
+/// for ASCII patterns this matches exactly what comparing
+/// `s.to_ascii_lowercase()` against `pat` would.
+fn starts_with_ascii_ci(s: &str, pat: &str) -> bool {
+    s.get(..pat.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(pat))
+}
+
+/// ASCII case-insensitive substring test, allocation-free
+/// (see [`starts_with_ascii_ci`] for the equivalence).
+fn contains_ascii_ci(s: &str, pat: &str) -> bool {
+    !pat.is_empty()
+        && s.as_bytes()
+            .windows(pat.len())
+            .any(|w| w.eq_ignore_ascii_case(pat.as_bytes()))
+}
+
 /// True when `arg` is a flag naming a secret (`--token`,
 /// `--password=x`, `API_KEY=x`, a URL with userinfo, a
 /// `Bearer ...` value). Returns the redacted display form.
+/// Secret-word match on an already dash-trimmed key, with
+/// the old normalisation (`_` reads as `-`, ASCII case
+/// folded) applied char-by-char instead of allocating a
+/// lowered, replaced copy per argument. `suffix` also
+/// accepts a `-word` ending (`x-api-key`).
+fn secret_word_match(key: &str, suffix: bool) -> bool {
+    let norm = |c: char| {
+        if c == '_' {
+            '-'
+        } else {
+            c.to_ascii_lowercase()
+        }
+    };
+    SECRET_WORDS.iter().any(|w| {
+        let eq = |s: &str| {
+            s.chars().count() == w.len() && s.chars().zip(w.chars()).all(|(a, b)| norm(a) == b)
+        };
+        eq(key)
+            || (suffix
+                && key.len() > w.len()
+                && key.get(key.len() - w.len() - 1..).is_some_and(|tail| {
+                    let mut chars = tail.chars();
+                    chars.next().is_some_and(|c| norm(c) == '-')
+                        && chars.zip(w.chars()).all(|(a, b)| norm(a) == b)
+                }))
+    })
+}
+
 fn redacted_arg(arg: &str) -> Option<String> {
-    let lower = arg.to_ascii_lowercase();
     // URL userinfo: scheme://user:pass@host
-    if let Some((_, rest)) = lower.split_once("://") {
+    if let Some((_, rest)) = arg.split_once("://") {
         if rest.split('/').next().is_some_and(|a| a.contains('@')) {
             return Some("<redacted-url>".into());
         }
     }
-    if lower.starts_with("bearer ") || lower.starts_with("basic ") {
+    if starts_with_ascii_ci(arg, "bearer ") || starts_with_ascii_ci(arg, "basic ") {
         return Some("<redacted>".into());
     }
     // KEY=value where KEY names a secret (env assignments too).
     if let Some((key, _)) = arg.split_once('=') {
-        let k = key
-            .trim_start_matches('-')
-            .to_ascii_lowercase()
-            .replace('_', "-");
-        if SECRET_WORDS
-            .iter()
-            .any(|w| k == *w || k.ends_with(&format!("-{w}")))
-        {
+        if secret_word_match(key.trim_start_matches('-'), true) {
             return Some(format!("{key}=<redacted>"));
         }
     }
@@ -167,11 +205,7 @@ fn is_secret_flag(arg: &str) -> bool {
     if !arg.starts_with('-') || arg.contains('=') {
         return false;
     }
-    let name = arg
-        .trim_start_matches('-')
-        .to_ascii_lowercase()
-        .replace('_', "-");
-    SECRET_WORDS.contains(&name.as_str())
+    secret_word_match(arg.trim_start_matches('-'), false)
 }
 
 /// Display form of an argv tail: quoted, secret-shaped args
@@ -214,17 +248,19 @@ fn shell_basename(program: &str) -> String {
     // Strip executable/script extensions repeatedly, so
     // `cmd.exe.exe`, `powershell.bat` and `sh.cmd` still
     // normalise to the shell they invoke on Windows.
-    let mut base = base.as_str();
+    let mut len = base.len();
     loop {
         let stripped = [".exe", ".com", ".bat", ".cmd", ".ps1", ".scr"]
             .iter()
-            .find_map(|ext| base.strip_suffix(ext));
+            .find_map(|ext| base[..len].strip_suffix(ext));
         match stripped {
-            Some(s) => base = s.trim_end_matches(['.', ' ']),
+            Some(s) => len = s.trim_end_matches(['.', ' ']).len(),
             None => break,
         }
     }
-    base.to_string()
+    let mut base = base;
+    base.truncate(len);
+    base
 }
 
 const SHELLS: &[&str] = &[
@@ -267,24 +303,24 @@ fn has_shell_payload(program: &str, args: &[String]) -> bool {
         if arg == "--" {
             break; // everything after is a positional operand
         }
-        let a = arg.to_ascii_lowercase();
+        let a = arg;
         let hit = match shell.as_str() {
-            "cmd" | "command" => a.starts_with("/c") || a.starts_with("/k"),
+            "cmd" | "command" => starts_with_ascii_ci(a, "/c") || starts_with_ascii_ci(a, "/k"),
             "powershell" | "pwsh" => {
                 let name = a.trim_start_matches(['-', '/']);
                 !name.is_empty()
                     && a.starts_with('-')
-                    && ("command".starts_with(name)
-                        || "encodedcommand".starts_with(name)
-                        || name.starts_with("command")
-                        || name.starts_with("encodedcommand"))
+                    && (starts_with_ascii_ci("command", name)
+                        || starts_with_ascii_ci("encodedcommand", name)
+                        || starts_with_ascii_ci(name, "command")
+                        || starts_with_ascii_ci(name, "encodedcommand"))
             }
             "fish" => {
-                a == "-c"
-                    || a == "--command"
-                    || a.starts_with("--command=")
-                    || a == "--init-command"
-                    || a.starts_with("--init-command=")
+                a.eq_ignore_ascii_case("-c")
+                    || a.eq_ignore_ascii_case("--command")
+                    || starts_with_ascii_ci(a, "--command=")
+                    || a.eq_ignore_ascii_case("--init-command")
+                    || starts_with_ascii_ci(a, "--init-command=")
             }
             _ => {
                 // POSIX-style combined short flags: -lc, -ic, -cl.
@@ -295,13 +331,13 @@ fn has_shell_payload(program: &str, args: &[String]) -> bool {
                     && a.starts_with('-')
                     && !a.starts_with("--")
                     && a[1..].chars().all(|c| c.is_ascii_alphabetic())
-                    && a[1..].contains('c'))
-                    || a == "--command"
-                    || a.starts_with("--command=")
-                    || a == "--rcfile"
-                    || a.starts_with("--rcfile=")
-                    || a == "--init-file"
-                    || a.starts_with("--init-file=")
+                    && a[1..].chars().any(|c| c == 'c' || c == 'C'))
+                    || a.eq_ignore_ascii_case("--command")
+                    || starts_with_ascii_ci(a, "--command=")
+                    || a.eq_ignore_ascii_case("--rcfile")
+                    || starts_with_ascii_ci(a, "--rcfile=")
+                    || a.eq_ignore_ascii_case("--init-file")
+                    || starts_with_ascii_ci(a, "--init-file=")
             }
         };
         if hit {
@@ -316,33 +352,33 @@ fn has_shell_payload(program: &str, args: &[String]) -> bool {
 /// `env KEY=value ...` wrapper (or inheriting one, see
 /// [`execute`]) is a wrong-target / code-injection vector.
 fn is_dangerous_env_key(key: &str) -> bool {
-    let k = key.to_ascii_uppercase();
-    k.starts_with("LD_")
-        || k.starts_with("DYLD_")
-        || matches!(
-            k.as_str(),
-            "PATH"
-                | "PYTHONPATH"
-                | "PYTHONSTARTUP"
-                | "PYTHONHOME"
-                | "NODE_OPTIONS"
-                | "NODE_PATH"
-                | "RUBYOPT"
-                | "RUBYLIB"
-                | "PERL5OPT"
-                | "PERL5LIB"
-                | "BASH_ENV"
-                | "ENV"
-                | "ZDOTDIR"
-                | "JAVA_TOOL_OPTIONS"
-                | "_JAVA_OPTIONS"
-                | "JDK_JAVA_OPTIONS"
-                | "CLASSPATH"
-                | "SSLKEYLOGFILE"
-                | "OPENSSL_CONF"
-                | "GCONV_PATH"
-                | "LOCPATH"
-        )
+    starts_with_ascii_ci(key, "LD_")
+        || starts_with_ascii_ci(key, "DYLD_")
+        || [
+            "PATH",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "PYTHONHOME",
+            "NODE_OPTIONS",
+            "NODE_PATH",
+            "RUBYOPT",
+            "RUBYLIB",
+            "PERL5OPT",
+            "PERL5LIB",
+            "BASH_ENV",
+            "ENV",
+            "ZDOTDIR",
+            "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS",
+            "JDK_JAVA_OPTIONS",
+            "CLASSPATH",
+            "SSLKEYLOGFILE",
+            "OPENSSL_CONF",
+            "GCONV_PATH",
+            "LOCPATH",
+        ]
+        .iter()
+        .any(|k| key.eq_ignore_ascii_case(k))
 }
 
 /// Wrapper programs that run another program named in their
@@ -353,10 +389,24 @@ fn is_dangerous_env_key(key: &str) -> bool {
 /// operand to the OS handler, so the operand *is* the target
 /// and is refused like a URL program.
 fn wrapper_shell_payload(program: &str, args: &[String]) -> bool {
-    wrapper_payload_depth(program, args, 0)
+    let mut memo = std::collections::HashMap::new();
+    wrapper_payload_depth(program, args, 0, 0, &mut memo)
 }
 
-fn wrapper_payload_depth(program: &str, args: &[String], depth: usize) -> bool {
+/// Memoised wrapper scan. `offset` is the index of `args[0]`
+/// in the root argv, so a nested call is fully identified by
+/// `(offset, depth)`: its program is the root arg just
+/// before the offset. Without the memo a crafted argv of
+/// nothing but wrapper names (`env env env ...`) re-scans
+/// every suffix at every depth — exponential in the depth
+/// cap — even though each suffix/depth pair has one answer.
+fn wrapper_payload_depth(
+    program: &str,
+    args: &[String],
+    depth: usize,
+    offset: usize,
+    memo: &mut std::collections::HashMap<(usize, usize), bool>,
+) -> bool {
     // Nested wrappers (`sudo env timeout ...`) are scanned
     // recursively; cap the depth so a crafted argv of nothing
     // but wrapper names cannot blow up the scan, and refuse
@@ -364,20 +414,39 @@ fn wrapper_payload_depth(program: &str, args: &[String], depth: usize) -> bool {
     if depth > 4 {
         return true;
     }
+    if let Some(&hit) = memo.get(&(offset, depth)) {
+        return hit;
+    }
+    let hit = wrapper_payload_uncached(program, args, depth, offset, memo);
+    memo.insert((offset, depth), hit);
+    hit
+}
+
+fn wrapper_payload_uncached(
+    program: &str,
+    args: &[String],
+    depth: usize,
+    offset: usize,
+    memo: &mut std::collections::HashMap<(usize, usize), bool>,
+) -> bool {
     let base = shell_basename(program);
-    let lower: Vec<String> = args.iter().map(|a| a.to_ascii_lowercase()).collect();
+    // Flag/operand probes compare in place: lowercasing the
+    // whole argv (and formatting `name=` per probe) allocated
+    // per arg per recursion level.
     let has_flag = |names: &[&str]| {
-        lower.iter().any(|a| {
-            names
-                .iter()
-                .any(|n| a == n || a.starts_with(&format!("{n}=")))
+        args.iter().any(|a| {
+            names.iter().any(|n| {
+                a.eq_ignore_ascii_case(n)
+                    || (a.as_bytes().get(n.len()) == Some(&b'=') && starts_with_ascii_ci(a, n))
+            })
         })
     };
-    let operands: Vec<&String> = args
+    let mut operand_iter = args
         .iter()
         .take_while(|a| a.as_str() != "--")
-        .filter(|a| !a.starts_with('-'))
-        .collect();
+        .filter(|a| !a.starts_with('-'));
+    let first_operand = operand_iter.next();
+    let second_operand = operand_iter.next();
     match base.as_str() {
         // OS-handler launchers: operand decides the real target.
         "xdg-open" | "open" | "explorer" | "rundll32" | "mshta" | "wscript" | "cscript"
@@ -385,28 +454,23 @@ fn wrapper_payload_depth(program: &str, args: &[String], depth: usize) -> bool {
             return !args.is_empty();
         }
         "gio" => {
-            return operands
-                .first()
-                .is_some_and(|a| matches!(a.as_str(), "open" | "launch"));
+            return first_operand.is_some_and(|a| matches!(a.as_str(), "open" | "launch"));
         }
         // Package runners fetch and execute code by name.
-        "npx" | "bunx" | "uvx" => return !operands.is_empty(),
+        "npx" | "bunx" | "uvx" => return first_operand.is_some(),
         "npm" | "pnpm" | "yarn" => {
-            if operands
-                .first()
-                .is_some_and(|a| matches!(a.as_str(), "exec" | "dlx" | "x"))
-            {
+            if first_operand.is_some_and(|a| matches!(a.as_str(), "exec" | "dlx" | "x")) {
                 return true;
             }
         }
         "pipx" => {
-            if operands.first().is_some_and(|a| a.as_str() == "run") {
+            if first_operand.is_some_and(|a| a.as_str() == "run") {
                 return true;
             }
         }
         // watch runs its operand through a shell; script/flock
         // -c is a command string.
-        "watch" => return !operands.is_empty(),
+        "watch" => return first_operand.is_some(),
         "script" | "flock" => {
             if has_flag(&["-c", "--command"]) {
                 return true;
@@ -415,10 +479,9 @@ fn wrapper_payload_depth(program: &str, args: &[String], depth: usize) -> bool {
         // ssh: ProxyCommand runs locally; host + command runs
         // remotely. A bare host (interactive) stays a plan.
         "ssh" | "mosh" => {
-            if lower
-                .iter()
-                .any(|a| a.contains("proxycommand") || a.contains("localcommand"))
-                || operands.len() >= 2
+            if args.iter().any(|a| {
+                contains_ascii_ci(a, "proxycommand") || contains_ascii_ci(a, "localcommand")
+            }) || second_operand.is_some()
             {
                 return true;
             }
@@ -432,15 +495,12 @@ fn wrapper_payload_depth(program: &str, args: &[String], depth: usize) -> bool {
             }
         }
         "docker" | "podman" => {
-            if operands
-                .first()
-                .is_some_and(|a| matches!(a.as_str(), "run" | "exec" | "create"))
-            {
+            if first_operand.is_some_and(|a| matches!(a.as_str(), "run" | "exec" | "create")) {
                 return true;
             }
         }
         "systemd-run" => {
-            if lower.iter().any(|a| a.contains("execstart")) {
+            if args.iter().any(|a| contains_ascii_ci(a, "execstart")) {
                 return true;
             }
         }
@@ -476,7 +536,7 @@ fn wrapper_payload_depth(program: &str, args: &[String], depth: usize) -> bool {
         "wsl" => {
             // `wsl <cmd>` / `wsl -e <cmd>` runs a command in
             // the distro; bare `wsl` is an interactive shell.
-            if has_flag(&["-e", "--exec"]) || !operands.is_empty() {
+            if has_flag(&["-e", "--exec"]) || first_operand.is_some() {
                 return true;
             }
         }
@@ -536,7 +596,7 @@ fn wrapper_payload_depth(program: &str, args: &[String], depth: usize) -> bool {
             return true;
         }
         // Nested wrapper: `sudo env sh -c ...`, `timeout 5 env -S ...`
-        if wrapper_payload_depth(arg, &args[i + 1..], depth + 1) {
+        if wrapper_payload_depth(arg, &args[i + 1..], depth + 1, offset + i + 1, memo) {
             return true;
         }
     }
@@ -598,12 +658,15 @@ fn interpreter_payload(program: &str, args: &[String]) -> bool {
             if arg == "--" {
                 break;
             }
-            let a = arg.to_ascii_lowercase();
-            if a == "-f" || a == "--file" || a.starts_with("--file=") || a == "--from-file" {
+            if arg.eq_ignore_ascii_case("-f")
+                || arg.eq_ignore_ascii_case("--file")
+                || starts_with_ascii_ci(arg, "--file=")
+                || arg.eq_ignore_ascii_case("--from-file")
+            {
                 script_file = true;
-            } else if a == "-e" || a.starts_with("--expression") {
+            } else if arg.eq_ignore_ascii_case("-e") || starts_with_ascii_ci(arg, "--expression") {
                 return true;
-            } else if !a.starts_with('-') {
+            } else if !arg.starts_with('-') {
                 // First operand: program text, or data when a
                 // script file was already named.
                 return !script_file;
@@ -637,17 +700,24 @@ fn interpreter_payload(program: &str, args: &[String]) -> bool {
         if arg == "-" {
             return true;
         }
-        let a = arg.to_ascii_lowercase();
-        if matches!(
-            a.as_str(),
-            "--eval" | "--execute" | "--run" | "--command" | "--require" | "--import" | "--preload"
-        ) || a.starts_with("--eval=")
-            || a.starts_with("--run=")
-            || a.starts_with("--require=")
-            || a.starts_with("--import=")
-            || (a.len() >= 2
-                && a.starts_with('-')
-                && !a.starts_with("--")
+        if [
+            "--eval",
+            "--execute",
+            "--run",
+            "--command",
+            "--require",
+            "--import",
+            "--preload",
+        ]
+        .iter()
+        .any(|f| arg.eq_ignore_ascii_case(f))
+            || starts_with_ascii_ci(arg, "--eval=")
+            || starts_with_ascii_ci(arg, "--run=")
+            || starts_with_ascii_ci(arg, "--require=")
+            || starts_with_ascii_ci(arg, "--import=")
+            || (arg.len() >= 2
+                && arg.starts_with('-')
+                && !arg.starts_with("--")
                 && arg[1..]
                     .chars()
                     .take_while(|c| c.is_ascii_alphabetic())
@@ -657,7 +727,7 @@ fn interpreter_payload(program: &str, args: &[String]) -> bool {
         }
         // First non-flag operand is the script; flags after it
         // belong to the script, not the interpreter.
-        if !a.starts_with('-') {
+        if !arg.starts_with('-') {
             break;
         }
     }
@@ -715,8 +785,11 @@ const HANDLER_EXTENSIONS: &[&str] = &[
 
 fn has_handler_extension(program: &str) -> bool {
     let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
-    base.rsplit_once('.')
-        .is_some_and(|(_, ext)| HANDLER_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+    base.rsplit_once('.').is_some_and(|(_, ext)| {
+        HANDLER_EXTENSIONS
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known))
+    })
 }
 
 /// Path-component tricks that make the displayed target differ
@@ -742,10 +815,12 @@ fn path_shape_bad(path: &str, allow_drive: bool) -> bool {
         if comp == "." || comp == ".." || comp.ends_with(['.', ' ']) {
             return true;
         }
-        let stem = comp.split('.').next().unwrap_or(comp).to_ascii_uppercase();
-        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        let stem = comp.split('.').next().unwrap_or(comp);
+        if ["CON", "PRN", "AUX", "NUL"]
+            .iter()
+            .any(|d| stem.eq_ignore_ascii_case(d))
             || (stem.len() == 4
-                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && (starts_with_ascii_ci(stem, "COM") || starts_with_ascii_ci(stem, "LPT"))
                 && stem[3..].chars().all(|c| c.is_ascii_digit()))
         {
             return true;
@@ -758,9 +833,15 @@ fn path_shape_bad(path: &str, allow_drive: bool) -> bool {
 /// program, or `$TERMINAL`): same rules everywhere so no path
 /// into `Command::new` skips them.
 fn validate_program(program: &str) -> Result<(), String> {
-    if program.trim().is_empty()
+    // Byte-length guard first: more than 4 bytes per allowed
+    // char means the char cap is already exceeded, so a
+    // hostile megabyte program is refused without walking it
+    // (trim/count/any below only see bounded input). Every
+    // condition here is the same error, so order is free.
+    if program.len() > MAX_PROGRAM_CHARS * 4
+        || program.trim().is_empty()
         || program.trim() != program
-        || program.chars().count() > MAX_PROGRAM_CHARS
+        || program.chars().take(MAX_PROGRAM_CHARS + 1).count() > MAX_PROGRAM_CHARS
         || program.chars().any(|c| c.is_control() || format_char(c))
     {
         return Err("invalid program".into());
@@ -807,9 +888,10 @@ fn validate_program(program: &str) -> Result<(), String> {
 }
 
 fn validate_working_dir(dir: &str) -> Result<(), String> {
-    if dir.trim().is_empty()
+    if dir.len() > MAX_WORKING_DIR_CHARS * 4
+        || dir.trim().is_empty()
         || dir.trim() != dir
-        || dir.chars().count() > MAX_WORKING_DIR_CHARS
+        || dir.chars().take(MAX_WORKING_DIR_CHARS + 1).count() > MAX_WORKING_DIR_CHARS
         || dir.chars().any(|c| c.is_control() || format_char(c))
         || is_unc(dir)
         || has_scheme(dir)
@@ -829,8 +911,12 @@ fn validate_args(program: &str, args: &[String]) -> Result<(), String> {
     }
     let mut total = 0usize;
     for a in args {
-        let n = a.chars().count();
-        if a.contains('\0') || n > MAX_PLAN_ARG_CHARS {
+        // Bounded count first: an oversize hostile arg is
+        // refused after cap+1 chars, and the NUL scan only
+        // runs on args within the cap. `n` is exact whenever
+        // it is within the cap, so totals are unchanged.
+        let n = a.chars().take(MAX_PLAN_ARG_CHARS + 1).count();
+        if n > MAX_PLAN_ARG_CHARS || a.contains('\0') {
             return Err("invalid or oversize argument".into());
         }
         total = total.saturating_add(n);
@@ -885,8 +971,8 @@ pub fn plan_for(app: &AppEntry, extra_args: &[String]) -> Result<LaunchPlan, Str
     }
     let mut total = 0usize;
     for a in entry_args.iter().chain(extra_args.iter()) {
-        let n = a.chars().count();
-        if a.contains('\0') || n > MAX_PLAN_ARG_CHARS {
+        let n = a.chars().take(MAX_PLAN_ARG_CHARS + 1).count();
+        if n > MAX_PLAN_ARG_CHARS || a.contains('\0') {
             return Err(format!("{name}: invalid or oversize argument"));
         }
         total = total.saturating_add(n);
@@ -1700,5 +1786,84 @@ mod depth_tests {
             ..shell
         };
         assert!(execute(&bare).is_err());
+    }
+}
+
+#[cfg(test)]
+mod lane4_tests {
+    use super::*;
+
+    #[test]
+    fn lane4_wrapper_memo_and_ci_probes_unchanged() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Deep wrapper nesting is still refused (depth cap),
+        // and the memoised scan answers the same as the
+        // exponential one did.
+        let deep: Vec<String> = std::iter::repeat_n("env".to_string(), 40)
+            .chain(["tool".to_string()])
+            .collect();
+        assert!(wrapper_shell_payload("env", &deep));
+        assert!(wrapper_shell_payload(
+            "sudo",
+            &args(&["env", "sh", "-c", "id"])
+        ));
+        assert!(!wrapper_shell_payload("sudo", &args(&["tool", "--flag"])));
+        assert!(wrapper_shell_payload(
+            "ssh",
+            &args(&["-oProxyCommand=id", "host"])
+        ));
+        assert!(!wrapper_shell_payload("ssh", &args(&["host"])));
+        assert!(has_shell_payload("fish", &args(&["-C", "id"])));
+        assert!(interpreter_payload("awk", &args(&["{print}"])));
+        assert!(!interpreter_payload("awk", &args(&["-F", ":", "{print}"])));
+        assert!(is_dangerous_env_key("ld_preload"));
+        assert!(!is_dangerous_env_key("HOME"));
+    }
+
+    #[test]
+    fn lane4_secret_redaction_unchanged() {
+        let shown = display_args(&[
+            "--API_KEY=xyz".into(),
+            "--token".into(),
+            "abc".into(),
+            "Bearer xyz".into(),
+            "https://user:pass@host/x".into(),
+            "plain".into(),
+        ]);
+        assert!(!shown.contains("xyz"), "{shown}");
+        assert!(!shown.contains("abc"), "{shown}");
+        assert!(!shown.contains("pass"), "{shown}");
+        assert!(shown.contains("plain"), "{shown}");
+    }
+
+    #[test]
+    fn bounded_validation_caps_pinned() {
+        // safe_label ellipsis boundary.
+        assert_eq!(safe_label(&"a".repeat(80)), "a".repeat(80));
+        assert!(safe_label(&"a".repeat(81)).ends_with('\u{2026}'));
+        assert!(safe_label(&"a".repeat(1_000_000)).chars().count() <= 81);
+        // Program/working-dir char caps: multibyte text at
+        // the cap is judged by chars, not bytes, and a
+        // hostile oversize string is the same error.
+        let at_cap = format!("/{}", "\u{e9}".repeat(MAX_PROGRAM_CHARS - 1));
+        assert_eq!(at_cap.chars().count(), MAX_PROGRAM_CHARS);
+        assert!(validate_program(&at_cap).is_ok());
+        assert!(validate_program(&format!("{at_cap}x")).is_err());
+        assert!(validate_program(&"a".repeat(1_000_000)).is_err());
+        assert!(
+            validate_program(" /bin/true").is_err(),
+            "padding still refused"
+        );
+        let dir_at_cap = format!("/{}", "a".repeat(MAX_WORKING_DIR_CHARS - 1));
+        assert!(validate_working_dir(&dir_at_cap).is_ok());
+        assert!(validate_working_dir(&format!("{dir_at_cap}x")).is_err());
+        assert!(validate_working_dir(&"a".repeat(1_000_000)).is_err());
+        // Arg caps: exact cap passes, one over and NUL refuse.
+        let ok = vec!["a".repeat(MAX_PLAN_ARG_CHARS)];
+        assert!(validate_args("/bin/true", &ok).is_ok());
+        let over = vec!["a".repeat(MAX_PLAN_ARG_CHARS + 1)];
+        assert!(validate_args("/bin/true", &over).is_err());
+        assert!(validate_args("/bin/true", &["a\0b".to_string()]).is_err());
+        assert!(validate_args("/bin/true", &["a".repeat(1_000_000)]).is_err());
     }
 }

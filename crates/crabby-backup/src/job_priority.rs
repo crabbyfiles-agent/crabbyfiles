@@ -11,6 +11,7 @@
 //! atomic owner-only (0600); symlink / corrupt /
 //! oversized files are refused and bounds refuse.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -163,9 +164,10 @@ impl JobPriorityBook {
         if self.jobs.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} priority jobs; refusing"));
         }
-        for (i, job) in self.jobs.iter().enumerate() {
+        let mut seen_jobs: HashSet<&str> = HashSet::new();
+        for job in &self.jobs {
             job.validate()?;
-            if self.jobs[..i].iter().any(|j| j.job == job.job) {
+            if !seen_jobs.insert(job.job.as_str()) {
                 return Err(format!(
                     "priority job {:?} is recorded twice; refusing",
                     job.job

@@ -129,7 +129,7 @@
 //! the shell; cookies/cache are real (see above).
 //! Nothing here uses a webview, C library, or external crate.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -837,11 +837,11 @@ impl Document {
         let root = self
             .root
             .find_first("article")
-            .filter(|e| collapse_ws(&e.text_content()).chars().count() >= 200)
+            .filter(|e| collapse_ws(&e.text_content()).chars().take(200).count() >= 200)
             .or_else(|| {
                 self.root
                     .find_first("main")
-                    .filter(|e| collapse_ws(&e.text_content()).chars().count() >= 200)
+                    .filter(|e| collapse_ws(&e.text_content()).chars().take(200).count() >= 200)
             })
             .unwrap_or_else(|| self.body());
         collect_reader(self, &[root], &ComputedStyle::default(), &mut out);
@@ -881,7 +881,7 @@ impl Document {
             } else if el.tag == "link"
                 && el
                     .attr("rel")
-                    .map(|r| r.to_ascii_lowercase().contains("stylesheet"))
+                    .map(|r| contains_ascii_ci(r, "stylesheet"))
                     .unwrap_or(false)
             {
                 if let Some(href) = el.attr("href") {
@@ -915,7 +915,7 @@ impl Document {
             coep: Coep,
             referrer_policy: ReferrerPolicy,
             depth: usize,
-            visited: &mut Vec<String>,
+            visited: &mut HashSet<String>,
             sheets: &mut Vec<StyleSheet>,
             loaded: &mut usize,
             failed: &mut usize,
@@ -942,7 +942,7 @@ impl Document {
                     if visited.contains(&visit_key) || sheets.len() + imported_sheets.len() >= 32 {
                         continue;
                     }
-                    visited.push(visit_key);
+                    visited.insert(visit_key);
                     // @import is a stylesheet load of the
                     // document: CSP style-src + mixed content
                     // apply exactly as for <link>.
@@ -1038,7 +1038,7 @@ impl Document {
             .iter()
             .any(|s| matches!(s, SheetSource::External(..)));
         let has_imports = sources.iter().any(|s| match s {
-            SheetSource::Inline(css, ..) => css.to_ascii_lowercase().contains("@import"),
+            SheetSource::Inline(css, ..) => contains_ascii_ci(css, "@import"),
             SheetSource::External(..) => false,
         });
         if !has_external && !has_imports {
@@ -1046,7 +1046,7 @@ impl Document {
         }
         let mut sheets = Vec::new();
         let (mut loaded, mut failed) = (0usize, 0usize);
-        let mut visited: Vec<String> = Vec::new();
+        let mut visited: HashSet<String> = HashSet::new();
         for source in sources {
             match source {
                 SheetSource::Inline(css, media, nonce) => {
@@ -1312,7 +1312,7 @@ impl Document {
                 let Some(raw_url) = &source.url else { continue };
                 let url_path = raw_url.split(['?', '#']).next().unwrap_or(raw_url);
                 if source.format.as_deref() == Some("woff2")
-                    || url_path.to_ascii_lowercase().ends_with(".woff2")
+                    || ends_with_ascii_ci(url_path, ".woff2")
                 {
                     last_error =
                         "WOFF2 needs a Brotli decoder, which the engine does not have yet (WEBFONTS.md)"
@@ -1323,11 +1323,10 @@ impl Document {
                     last_error = format!("source URL {raw_url} is not loadable");
                     continue;
                 };
-                let lower = url.to_ascii_lowercase();
-                if !(lower.starts_with("http://")
-                    || lower.starts_with("https://")
-                    || lower.starts_with("file://")
-                    || lower.starts_with("data:"))
+                if !(starts_with_ascii_ci(&url, "http://")
+                    || starts_with_ascii_ci(&url, "https://")
+                    || starts_with_ascii_ci(&url, "file://")
+                    || starts_with_ascii_ci(&url, "data:"))
                 {
                     last_error = "only http/https/file/data font sources load".into();
                     continue;
@@ -2037,6 +2036,32 @@ pub fn pick_srcset(srcset: &str) -> Option<String> {
     best.map(|(_, u)| u).or(first)
 }
 
+/// ASCII-case-insensitive substring test without allocating a
+/// lowercased copy of `haystack` (which can be a whole
+/// stylesheet). `needle` must already be lowercase ASCII; a
+/// non-ASCII haystack byte never folds, exactly as with
+/// `to_ascii_lowercase().contains(needle)`.
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn starts_with_ascii_ci(text: &str, prefix: &str) -> bool {
+    text.len() >= prefix.len()
+        && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+fn ends_with_ascii_ci(text: &str, suffix: &str) -> bool {
+    text.len() >= suffix.len()
+        && text.as_bytes()[text.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
 /// Resolved URL an `<img>` will load: `srcset` wins over `src`
 /// (per spec when both present and srcset is valid).
 pub fn image_url_for(el: &Element, base: &str) -> Option<String> {
@@ -2049,7 +2074,7 @@ pub fn image_url_for(el: &Element, base: &str) -> Option<String> {
         return None;
     }
     // data: image URLs are allowed for images (not navigation).
-    if raw.to_ascii_lowercase().starts_with("data:image/") {
+    if starts_with_ascii_ci(raw, "data:image/") {
         return Some(raw.to_string());
     }
     resolve_url(base, raw)
@@ -2101,7 +2126,7 @@ fn count_external_css(el: &Element) -> usize {
         el.tag == "link"
             && el
                 .attr("rel")
-                .map(|r| r.to_ascii_lowercase().contains("stylesheet"))
+                .map(|r| contains_ascii_ci(r, "stylesheet"))
                 .unwrap_or(false),
     );
     for child in &el.children {
@@ -2751,19 +2776,63 @@ impl AttrSelector {
         ];
         let insensitive =
             self.insensitive || HTML_CASE_INSENSITIVE_ATTRS.contains(&self.name.as_str());
-        let (actual, value) = if insensitive {
-            (actual.to_ascii_lowercase(), self.value.to_ascii_lowercase())
-        } else {
-            (actual.to_string(), self.value.clone())
+        // Allocation-free equivalent of lowercasing both sides
+        // (when insensitive) and comparing: ASCII lowercasing
+        // is bytewise and length-preserving, and never folds a
+        // non-ASCII byte, so byte-slice `eq_ignore_ascii_case`
+        // windows give identical results for every operator,
+        // including values that split a multi-byte character
+        // (the folded bytes simply do not match).
+        let value = self.value.as_str();
+        let eq = |a: &str, b: &str| {
+            if insensitive {
+                a.eq_ignore_ascii_case(b)
+            } else {
+                a == b
+            }
+        };
+        let starts = |a: &str, b: &str| {
+            a.len() >= b.len()
+                && if insensitive {
+                    a.as_bytes()[..b.len()].eq_ignore_ascii_case(b.as_bytes())
+                } else {
+                    a.starts_with(b)
+                }
+        };
+        let ends = |a: &str, b: &str| {
+            a.len() >= b.len()
+                && if insensitive {
+                    a.as_bytes()[a.len() - b.len()..].eq_ignore_ascii_case(b.as_bytes())
+                } else {
+                    a.ends_with(b)
+                }
+        };
+        let contains = |a: &str, b: &str| {
+            if insensitive {
+                !b.is_empty()
+                    && a.len() >= b.len()
+                    && a.as_bytes()
+                        .windows(b.len())
+                        .any(|w| w.eq_ignore_ascii_case(b.as_bytes()))
+            } else {
+                a.contains(b)
+            }
         };
         match self.op {
             AttrOp::Exists => true,
-            AttrOp::Equals => actual == value,
-            AttrOp::Includes => !value.is_empty() && actual.split_whitespace().any(|w| w == value),
-            AttrOp::DashMatch => actual == value || actual.starts_with(&format!("{value}-")),
-            AttrOp::Prefix => !value.is_empty() && actual.starts_with(&value),
-            AttrOp::Suffix => !value.is_empty() && actual.ends_with(&value),
-            AttrOp::Substring => !value.is_empty() && actual.contains(&value),
+            AttrOp::Equals => eq(actual, value),
+            AttrOp::Includes => {
+                !value.is_empty() && actual.split_whitespace().any(|w| eq(w, value))
+            }
+            AttrOp::DashMatch => {
+                eq(actual, value)
+                    || (actual.len() > value.len()
+                        && starts(actual, value)
+                        && actual.as_bytes()[value.len()] == b'-')
+            }
+            AttrOp::Prefix => !value.is_empty() && starts(actual, value),
+            AttrOp::Suffix => !value.is_empty() && ends(actual, value),
+            AttrOp::Substring => !value.is_empty() && contains(actual, value),
         }
     }
 }
@@ -19100,6 +19169,67 @@ mod tests {
         let doc = parse_html(html, base);
         let layout = layout_document(&doc, 900.0, 1.0, &approx_measure);
         (doc, layout)
+    }
+
+    #[test]
+    fn attr_selector_ops_allocation_free_semantics() {
+        let el = |name: &str, value: &str| Element {
+            tag: "div".into(),
+            attrs: vec![(name.into(), value.into())],
+            children: Vec::new(),
+        };
+        let sel = |name: &str, op: AttrOp, value: &str, insensitive: bool| AttrSelector {
+            name: name.into(),
+            op,
+            value: value.into(),
+            insensitive,
+        };
+        let m = |actual: &str, op: AttrOp, value: &str, insensitive: bool| {
+            sel("data-x", op, value, insensitive).matches(&el("data-x", actual))
+        };
+        // Equals: ASCII fold only under `i` (or the HTML list);
+        // non-ASCII letters never fold.
+        assert!(m("AbC", AttrOp::Equals, "aBc", true));
+        assert!(!m("AbC", AttrOp::Equals, "aBc", false));
+        assert!(!m("\u{c4}BC", AttrOp::Equals, "\u{e4}bc", true));
+        assert!(m("\u{c4}BC", AttrOp::Equals, "\u{c4}bc", true));
+        assert!(sel("type", AttrOp::Equals, "TEXT", false).matches(&el("type", "text")));
+        assert!(!sel("data-x", AttrOp::Exists, "", false).matches(&el("other", "1")));
+        // Includes: whole whitespace-separated word, empty
+        // value never matches.
+        assert!(m("warm HOT cold", AttrOp::Includes, "hot", true));
+        assert!(!m("warm HOT cold", AttrOp::Includes, "hot", false));
+        assert!(!m("warm hot", AttrOp::Includes, "", true));
+        assert!(!m("warm hot", AttrOp::Includes, "warm hot", true));
+        // DashMatch: exact, or value followed by '-'; the
+        // empty value matches "" and a leading '-'.
+        assert!(m("en-US", AttrOp::DashMatch, "EN", true));
+        assert!(m("en-", AttrOp::DashMatch, "en", false));
+        assert!(!m("enUS", AttrOp::DashMatch, "en", false));
+        assert!(m("-x", AttrOp::DashMatch, "", false));
+        assert!(m("", AttrOp::DashMatch, "", false));
+        assert!(!m("x", AttrOp::DashMatch, "", false));
+        // Prefix / suffix / substring, incl. non-ASCII edges:
+        // a value splitting or folding a multi-byte character
+        // does not match; empty values never match.
+        let actual = "\u{c4}pfel-KUCHEN";
+        assert!(m(actual, AttrOp::Prefix, "\u{c4}PF", true));
+        assert!(!m(actual, AttrOp::Prefix, "\u{e4}pf", true));
+        assert!(m(actual, AttrOp::Suffix, "kuchen", true));
+        assert!(m(actual, AttrOp::Substring, "FEL-KU", true));
+        assert!(!m(actual, AttrOp::Substring, "fel-ku", false));
+        assert!(!m("\u{e9}clair", AttrOp::Prefix, "\u{c9}", true));
+        for op in [AttrOp::Prefix, AttrOp::Suffix, AttrOp::Substring] {
+            assert!(!m(actual, op, "", true));
+            assert!(!m("", op, "x", true));
+        }
+        // The shared ASCII-CI substring helper behind the
+        // @import / rel=stylesheet probes.
+        assert!(contains_ascii_ci("@IMPORT url(x);", "@import"));
+        assert!(contains_ascii_ci("alternate StyleSheet", "stylesheet"));
+        assert!(contains_ascii_ci("stylesheetx", "stylesheet"));
+        assert!(!contains_ascii_ci("style sheet", "stylesheet"));
+        assert!(!contains_ascii_ci("", "@import"));
     }
 
     #[test]

@@ -12,6 +12,7 @@
 //! symlink / corrupt / oversized files are refused and
 //! bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -238,12 +239,10 @@ impl ThemeVariantsBook {
         if self.variants.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} variants; refusing"));
         }
-        for (i, variant) in self.variants.iter().enumerate() {
+        let mut seen_variants_name: HashSet<String> = HashSet::new();
+        for variant in &self.variants {
             variant.validate()?;
-            if self.variants[..i]
-                .iter()
-                .any(|v| v.name.eq_ignore_ascii_case(&variant.name))
-            {
+            if !seen_variants_name.insert(variant.name.to_ascii_lowercase()) {
                 return Err(format!(
                     "theme variant {:?} is recorded twice; refusing",
                     variant.name

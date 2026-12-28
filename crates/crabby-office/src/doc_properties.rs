@@ -10,6 +10,7 @@
 //! symlink / corrupt / oversized files are refused and
 //! bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -169,12 +170,10 @@ impl DocPropertiesBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} properties; refusing"));
         }
-        for (i, entry) in self.entries.iter().enumerate() {
+        let mut seen_entries_name: HashSet<String> = HashSet::new();
+        for entry in &self.entries {
             entry.validate()?;
-            if self.entries[..i]
-                .iter()
-                .any(|e| e.name.eq_ignore_ascii_case(&entry.name))
-            {
+            if !seen_entries_name.insert(entry.name.to_ascii_lowercase()) {
                 return Err(format!(
                     "property {:?} is recorded twice; refusing duplicate",
                     entry.name

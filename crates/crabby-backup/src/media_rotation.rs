@@ -15,6 +15,7 @@
 //! (0600) beside one job; symlink / corrupt / oversized
 //! files are refused and bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -251,14 +252,13 @@ impl MediaRotationBook {
         if self.items.len() > MAX_MEDIA {
             return Err(format!("already {MAX_MEDIA} media items; refusing"));
         }
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for item in &self.items {
             item.validate()?;
             let key = item.id.to_ascii_lowercase();
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!("media {:?} repeats; refusing a duplicate", item.id));
             }
-            seen.push(key);
         }
         Ok(())
     }

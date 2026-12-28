@@ -456,7 +456,7 @@ pub struct ReportingStats {
 
 fn valid_group_name(name: &str) -> bool {
     !name.is_empty()
-        && name.chars().count() <= MAX_GROUP_NAME_CHARS
+        && name.chars().take(MAX_GROUP_NAME_CHARS + 1).count() <= MAX_GROUP_NAME_CHARS
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -526,7 +526,7 @@ pub fn normalize_origin(raw: &str) -> Option<String> {
 }
 
 fn cap_chars(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
+    if text.chars().take(max + 1).count() <= max {
         text.to_string()
     } else {
         text.chars().take(max).collect()
@@ -559,9 +559,10 @@ pub fn redact_report_url(raw: &str, document_origin: &str) -> String {
     if has_control(raw) || raw.len() > MAX_ENDPOINT_URL_BYTES {
         return String::new();
     }
-    let lower = raw.to_ascii_lowercase();
     for scheme in ["data:", "blob:", "filesystem:"] {
-        if lower.starts_with(scheme) {
+        if raw.len() >= scheme.len()
+            && raw.as_bytes()[..scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
+        {
             return scheme.trim_end_matches(':').to_string();
         }
     }
@@ -1128,24 +1129,20 @@ pub fn extract_csp_reporting(policy: &str) -> CspReporting {
     for directive in policy.split(';') {
         let mut parts = directive.split_whitespace();
         let Some(name) = parts.next() else { continue };
-        match name.to_ascii_lowercase().as_str() {
-            "report-to" if out.report_to_group.is_none() => {
-                if let Some(group) = parts.next() {
-                    if valid_group_name(group) {
-                        out.report_to_group = Some(group.to_string());
-                    }
+        if name.eq_ignore_ascii_case("report-to") && out.report_to_group.is_none() {
+            if let Some(group) = parts.next() {
+                if valid_group_name(group) {
+                    out.report_to_group = Some(group.to_string());
                 }
             }
-            "report-uri" => {
-                for uri in parts {
-                    if out.report_uris.len() < MAX_ENDPOINTS_PER_GROUP
-                        && !out.report_uris.iter().any(|u| u == uri)
-                    {
-                        out.report_uris.push(uri.to_string());
-                    }
+        } else if name.eq_ignore_ascii_case("report-uri") {
+            for uri in parts {
+                if out.report_uris.len() < MAX_ENDPOINTS_PER_GROUP
+                    && !out.report_uris.iter().any(|u| u == uri)
+                {
+                    out.report_uris.push(uri.to_string());
                 }
             }
-            _ => {}
         }
     }
     out

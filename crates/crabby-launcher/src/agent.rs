@@ -414,31 +414,38 @@ impl std::fmt::Debug for AgentApi {
 /// next to the real one. (Format characters already disqualify
 /// an entry outright, so they need no handling here.)
 fn shadow_key(name: &str) -> String {
-    name.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+    // Join in one pass into one buffer (was a Vec collect,
+    // a join allocation, then the fold allocation). The
+    // fold itself stays a str fold (final-sigma handling).
+    let mut joined = String::with_capacity(name.len());
+    for word in name.split_whitespace() {
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.push_str(word);
+    }
+    joined.to_lowercase()
 }
 
 fn entry_shape_ok(e: &AppEntry) -> bool {
     clean_app_id(&e.id).is_some()
         && !e.name.trim().is_empty()
-        && e.name.chars().count() <= MAX_NAME_CHARS
+        && e.name.chars().take(MAX_NAME_CHARS + 1).count() <= MAX_NAME_CHARS
         && !e
             .name
             .chars()
             .any(|c| c.is_control() || crate::is_format_spoof(c))
-        && e.description.chars().count() <= MAX_TEXT_CHARS
-        && e.keywords.chars().count() <= MAX_TEXT_CHARS
-        && e.note.chars().count() <= MAX_TEXT_CHARS
-        && e.icon_name.chars().count() <= MAX_NAME_CHARS
+        && e.description.chars().take(MAX_TEXT_CHARS + 1).count() <= MAX_TEXT_CHARS
+        && e.keywords.chars().take(MAX_TEXT_CHARS + 1).count() <= MAX_TEXT_CHARS
+        && e.note.chars().take(MAX_TEXT_CHARS + 1).count() <= MAX_TEXT_CHARS
+        && e.icon_name.chars().take(MAX_NAME_CHARS + 1).count() <= MAX_NAME_CHARS
         && e.argv.len() <= MAX_PLAN_ARGS + 1
         && e.argv
             .iter()
-            .all(|a| a.chars().count() <= MAX_PLAN_ARG_CHARS)
-        && e.working_dir
-            .as_ref()
-            .is_none_or(|d| d.chars().count() <= MAX_WORKING_DIR_CHARS)
+            .all(|a| a.chars().take(MAX_PLAN_ARG_CHARS + 1).count() <= MAX_PLAN_ARG_CHARS)
+        && e.working_dir.as_ref().is_none_or(|d| {
+            d.chars().take(MAX_WORKING_DIR_CHARS + 1).count() <= MAX_WORKING_DIR_CHARS
+        })
 }
 
 /// Sanitise a handed-in registry (see module docs). Deterministic:
@@ -452,13 +459,16 @@ fn sanitize_registry(input: Registry) -> Registry {
     // Suite first, canonicalised: a present suite id always
     // resolves to the catalog entry, whatever argv/name the
     // handed-in registry claimed for it.
+    // Suite ids present in the input, collected once: the
+    // per-catalog-entry rescan was catalog x input apps.
+    let present_suite: HashSet<&str> = input
+        .apps
+        .iter()
+        .filter(|e| e.source == AppSource::Suite)
+        .map(|e| e.id.as_str())
+        .collect();
     for canon in &canonical {
-        if input
-            .apps
-            .iter()
-            .any(|e| e.source == AppSource::Suite && e.id == canon.id)
-            && seen.insert(canon.id.clone())
-        {
+        if present_suite.contains(canon.id.as_str()) && seen.insert(canon.id.clone()) {
             apps.push(canon.clone());
         }
     }
@@ -489,11 +499,12 @@ fn sanitize_registry(input: Registry) -> Registry {
     }
     let live: HashSet<&str> = apps.iter().map(|e| e.id.as_str()).collect();
     let mut pinned: Vec<String> = Vec::new();
+    let mut pinned_seen: HashSet<String> = HashSet::new();
     for id in input.pinned {
         if pinned.len() >= MAX_PINS {
             break;
         }
-        if live.contains(id.as_str()) && !pinned.contains(&id) {
+        if live.contains(id.as_str()) && pinned_seen.insert(id.clone()) {
             pinned.push(id);
         }
     }
@@ -641,7 +652,10 @@ impl AgentApi {
     }
 
     fn validate_query(query: &str) -> Result<(), String> {
-        if query.chars().count() > MAX_QUERY_CHARS {
+        // Bounded count: a hostile megabyte query is refused
+        // after cap+1 chars, not walked whole first. The
+        // length error still precedes the control-char error.
+        if query.chars().take(MAX_QUERY_CHARS + 1).count() > MAX_QUERY_CHARS {
             return Err(format!(
                 "invalid search query: longer than {MAX_QUERY_CHARS} characters"
             ));
@@ -900,13 +914,28 @@ impl AgentApi {
             );
             return Err("invalid app id".into());
         }
-        let total_arg_chars: usize = extra_args.iter().map(|a| a.chars().count()).sum();
-        if extra_args.len() > MAX_EXTRA_ARGS
-            || total_arg_chars > MAX_EXTRA_ARGS_TOTAL_CHARS
-            || extra_args
-                .iter()
-                .any(|a| a.contains('\0') || a.chars().count() > MAX_EXTRA_ARG_CHARS)
-        {
+        // One bounded pass: the old form summed every arg's
+        // full char count (unbounded on a hostile arg) and
+        // then counted each arg again. Refusal outcome and
+        // error are unchanged; counting stops at cap+1 and
+        // the NUL scan only runs on args within the cap.
+        let mut total_arg_chars = 0usize;
+        let mut args_over_caps = extra_args.len() > MAX_EXTRA_ARGS;
+        if !args_over_caps {
+            for a in extra_args {
+                let n = a.chars().take(MAX_EXTRA_ARG_CHARS + 1).count();
+                if n > MAX_EXTRA_ARG_CHARS || a.contains('\0') {
+                    args_over_caps = true;
+                    break;
+                }
+                total_arg_chars = total_arg_chars.saturating_add(n);
+                if total_arg_chars > MAX_EXTRA_ARGS_TOTAL_CHARS {
+                    args_over_caps = true;
+                    break;
+                }
+            }
+        }
+        if args_over_caps {
             self.log(
                 now,
                 action,
@@ -1838,5 +1867,59 @@ mod proof61_tests {
         let detail = &api.audit().last().unwrap().detail;
         assert!(!detail.contains('\n'), "{detail:?}");
         assert!(!detail.contains('\u{202e}'), "{detail:?}");
+    }
+
+    #[test]
+    fn validate_query_caps_and_error_precedence_pinned() {
+        // Exactly at the cap passes; one over is the length
+        // error, including multibyte text (chars, not bytes).
+        assert!(AgentApi::validate_query(&"a".repeat(MAX_QUERY_CHARS)).is_ok());
+        assert!(AgentApi::validate_query(&"\u{e9}".repeat(MAX_QUERY_CHARS)).is_ok());
+        let err = AgentApi::validate_query(&"a".repeat(MAX_QUERY_CHARS + 1)).unwrap_err();
+        assert!(err.contains("longer than"), "{err}");
+        // Length error precedes the control-char error even
+        // when a control char comes first in a huge query.
+        let huge = format!("\u{1}{}", "a".repeat(1_000_000));
+        let err = AgentApi::validate_query(&huge).unwrap_err();
+        assert!(err.contains("longer than"), "{err}");
+        let err = AgentApi::validate_query("a\u{1}b").unwrap_err();
+        assert!(err.contains("control or format"), "{err}");
+    }
+
+    #[test]
+    fn extra_arg_caps_boundaries_pinned() {
+        let mut api = AgentApi::new(
+            Registry::with_suite(),
+            AgentPermissions {
+                can_read: true,
+                can_launch: true,
+                can_launch_discovered: false,
+                can_pin: true,
+                require_confirmation: true,
+            },
+        );
+        const NOW: i64 = 1_797_372_330;
+        // Exactly at the per-arg and total caps: not refused
+        // by the extra-args gate.
+        let at_caps = vec!["a".repeat(MAX_EXTRA_ARG_CHARS); 4];
+        assert_eq!(
+            at_caps.iter().map(|a| a.chars().count()).sum::<usize>(),
+            MAX_EXTRA_ARGS_TOTAL_CHARS
+        );
+        if let Err(e) = api.preview_launch("suite:files", &at_caps, NOW) {
+            assert!(!e.contains("invalid extra arguments"), "{e}");
+        }
+        // One char over per-arg, over total, NUL, too many,
+        // and a hostile megabyte arg all refuse identically.
+        for args in [
+            vec!["a".repeat(MAX_EXTRA_ARG_CHARS + 1)],
+            vec!["a".repeat(MAX_EXTRA_ARG_CHARS); 5],
+            vec!["a\0b".to_string()],
+            vec!["x".to_string(); MAX_EXTRA_ARGS + 1],
+            vec!["a".repeat(1_000_000)],
+        ] {
+            let err = api.preview_launch("suite:files", &args, NOW).unwrap_err();
+            assert!(err.contains("invalid extra arguments"), "{err}");
+        }
     }
 }

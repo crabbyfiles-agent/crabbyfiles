@@ -12,6 +12,7 @@
 //! owner-only (0600); symlink / corrupt / oversized
 //! files are refused and bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -152,8 +153,9 @@ impl RestoreComparePoint {
             for tag in &tags {
                 valid_text(tag, "restore point tag", 60)?;
             }
-            for (i, t) in tags.iter().enumerate() {
-                if tags[..i].contains(t) {
+            let mut seen_tags: HashSet<&str> = HashSet::new();
+            for t in &tags {
+                if !seen_tags.insert(t) {
                     return Err(format!(
                         "restore point tag {t:?} repeats; refusing duplicate"
                     ));
@@ -248,9 +250,10 @@ impl RestoreCompareBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} restore points; refusing"));
         }
-        for (i, e) in self.entries.iter().enumerate() {
+        let mut seen_points: HashSet<&str> = HashSet::new();
+        for e in &self.entries {
             e.validate()?;
-            if self.entries[..i].iter().any(|x| x.point == e.point) {
+            if !seen_points.insert(e.point.as_str()) {
                 return Err(format!(
                     "restore point {:?} is recorded twice; refusing duplicate",
                     e.point

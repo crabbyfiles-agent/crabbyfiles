@@ -16,6 +16,7 @@
 //! oversized files are refused and bounds refuse rather
 //! than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -108,17 +109,16 @@ impl JobTemplate {
                 self.name
             ));
         }
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for source in &self.sources {
             valid_label(source, "source")?;
             let key = source.to_ascii_lowercase();
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!(
                     "job template {:?} repeats source {source:?}; refusing",
                     self.name
                 ));
             }
-            seen.push(key);
         }
         if self.exclusions > MAX_EXCLUSIONS {
             return Err(format!(
@@ -180,17 +180,16 @@ impl JobTemplates {
                 self.templates.len()
             ));
         }
-        let mut names: Vec<String> = Vec::new();
+        let mut names: HashSet<String> = HashSet::new();
         for template in &self.templates {
             template.validate()?;
             let key = template.name.to_ascii_lowercase();
-            if names.contains(&key) {
+            if !names.insert(key) {
                 return Err(format!(
                     "job templates repeat template {:?}; refusing",
                     template.name
                 ));
             }
-            names.push(key);
         }
         Ok(())
     }

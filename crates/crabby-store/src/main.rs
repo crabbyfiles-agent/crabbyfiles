@@ -13537,10 +13537,15 @@ fn parse_relation_specs(args: &[String]) -> Result<Vec<AppRelations>, String> {
         return Err("too many relation specs; refusing".into());
     }
     let mut rows: Vec<AppRelations> = Vec::new();
-    let row_for = |rows: &mut Vec<AppRelations>, app: &str| -> usize {
-        match rows.iter().position(|r| r.app_id == app) {
-            Some(i) => i,
+    // First-seen row index instead of a linear position
+    // rescan per spec (up to MAX_RELATIONS specs);
+    // row order and merging are unchanged.
+    let mut row_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut row_for = |rows: &mut Vec<AppRelations>, app: &str| -> usize {
+        match row_index.get(app) {
+            Some(&i) => i,
             None => {
+                row_index.insert(app.to_string(), rows.len());
                 rows.push(AppRelations {
                     app_id: app.to_string(),
                     depends_on: Vec::new(),
@@ -14664,9 +14669,16 @@ fn run_cli(args: &[String]) -> Option<i32> {
                     report.cleared.iter().map(|c| c.app_id.clone()).collect();
                 apps.sort();
                 apps.dedup();
+                // Recorded-id set built once instead of
+                // rescanning the snapshot per cleared
+                // app; `measure_and_record` only replaces
+                // or appends the app it records (already
+                // deduped here), so verdicts are unchanged.
+                let recorded: std::collections::HashSet<String> =
+                    usage.entries.iter().map(|e| e.app_id.clone()).collect();
                 let mut changed = false;
                 for app in apps {
-                    if usage.entries.iter().any(|e| e.app_id == app)
+                    if recorded.contains(&app)
                         && measure_and_record(&mut usage, &home, &app, now).is_ok()
                     {
                         changed = true;
@@ -18098,6 +18110,40 @@ mod gui_wiring_tests {
         assert_eq!(app.scroll_rows, 0);
         app.set_query("x".repeat(500));
         assert_eq!(app.query.chars().count(), 128);
+    }
+
+    #[test]
+    fn parse_relation_specs_first_seen_row_order_many_apps() {
+        // Rows keep first-seen order and later specs for
+        // an earlier app merge into its row, however
+        // many distinct apps intervene.
+        let mut args: Vec<String> = Vec::new();
+        for i in 0..50 {
+            args.push("--depends".into());
+            args.push(format!("app{i:02}:lib{i:02}"));
+        }
+        args.push("--conflicts".into());
+        args.push("app00:legacy".into());
+        args.push("--depends".into());
+        args.push("app49:util@1.0.0".into());
+        args.push("--conflicts".into());
+        args.push("app25:old".into());
+        let rows = parse_relation_specs(&args).unwrap();
+        assert_eq!(rows.len(), 50);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.app_id, format!("app{i:02}"));
+        }
+        assert_eq!(rows[0].depends_on.len(), 1);
+        assert_eq!(rows[0].conflicts_with, vec!["legacy".to_string()]);
+        assert_eq!(rows[49].depends_on.len(), 2);
+        assert_eq!(rows[49].depends_on[1].app_id, "util");
+        assert_eq!(rows[25].conflicts_with, vec!["old".to_string()]);
+        // Case variants are distinct rows (exact identity).
+        let args: Vec<String> = ["--depends", "app:lib", "--depends", "APP:lib"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(parse_relation_specs(&args).unwrap().len(), 2);
     }
 
     #[test]

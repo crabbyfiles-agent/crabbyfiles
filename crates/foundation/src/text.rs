@@ -21,6 +21,19 @@ pub fn escape_field(s: &str) -> String {
     out
 }
 
+/// Same field escape as [`escape_field`], spelled as the
+/// verbatim replace chain several stores already use, so
+/// migrating those copies preserves their performance
+/// characteristics exactly. Backslash is escaped first so
+/// the backslashes the later replacements introduce are not
+/// themselves re-escaped.
+pub fn escape_field_replace_chain(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
 /// Inverse of [`escape_field`]. Unknown escapes are refused
 /// with a `bad escape` error rather than silently kept, so a
 /// corrupted or hand-edited store fails closed.
@@ -603,16 +616,66 @@ pub fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
+/// Append `s` to `out` as a quoted, escaped JSON string.
+pub fn write_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Return `s` as a quoted, escaped JSON string.
+pub fn json_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Percent-encode `s` for a URL, leaving unreserved bytes as-is.
+pub fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         bounded_field, canonical_i32_option, canonical_i64_option, canonical_u32_option,
         canonical_u64_len20_option, canonical_u64_option, canonical_usize_option, clean_line,
-        escape_field, escape_pipe_comma_field, escape_pipe_field, fold_line, hex_encode,
-        is_format_char, one_of_field, parse_bool, parse_canonical_u64_field,
-        parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
-        skip_ws, unescape_field, unhex, utf8_len, valid_record_text, valid_record_text_short,
-        valid_store_text, valid_store_text_short, yes_no_field,
+        escape_field, escape_field_replace_chain, escape_pipe_comma_field, escape_pipe_field,
+        fold_line, hex_encode, is_format_char, json_quote, one_of_field, parse_bool,
+        parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
+        parse_trimmed_canonical_u64_field, parse_u64_field, skip_ws, unescape_field, unhex,
+        url_encode, utf8_len, valid_record_text, valid_record_text_short, valid_store_text,
+        valid_store_text_short, write_json_string, yes_no_field,
     };
 
     #[test]
@@ -621,6 +684,42 @@ mod tests {
             assert_eq!(unescape_field(&escape_field(raw)).unwrap(), raw);
         }
         assert_eq!(escape_field("a\tb\nc"), "a\\tb\\nc");
+    }
+
+    #[test]
+    fn escape_field_replace_chain_matches_escape_field() {
+        for raw in ["plain", "a\tb", "a\nb", "a\rb", "a\\b", "\\t\\n", ""] {
+            assert_eq!(escape_field_replace_chain(raw), escape_field(raw));
+            assert_eq!(
+                unescape_field(&escape_field_replace_chain(raw)).unwrap(),
+                raw
+            );
+        }
+        assert_eq!(escape_field_replace_chain("a\tb\nc"), "a\\tb\\nc");
+    }
+
+    #[test]
+    fn json_quote_and_write_json_string_escape() {
+        for raw in ["plain", "a\"b", "a\\b", "a\nb\rc\td", "\u{1}\u{1f}", ""] {
+            let mut out = String::from("x=");
+            write_json_string(&mut out, raw);
+            assert_eq!(out, format!("x={}", json_quote(raw)));
+        }
+        assert_eq!(json_quote(""), "\"\"");
+        assert_eq!(json_quote("a\"b\\c\nd"), "\"a\\\"b\\\\c\\nd\"");
+        assert_eq!(json_quote("\u{1}"), "\"\\u0001\"");
+        // DEL and non-ASCII pass through unescaped.
+        assert_eq!(json_quote("\u{7f}é"), "\"\u{7f}é\"");
+    }
+
+    #[test]
+    fn url_encode_percent_encodes_reserved_bytes() {
+        assert_eq!(url_encode(""), "");
+        assert_eq!(url_encode("Az09-_.~"), "Az09-_.~");
+        assert_eq!(url_encode("a b+c/d%e=f&g"), "a%20b%2Bc%2Fd%25e%3Df%26g");
+        assert_eq!(url_encode("\u{0}\n"), "%00%0A");
+        // Non-ASCII encodes per UTF-8 byte, uppercase hex.
+        assert_eq!(url_encode("é"), "%C3%A9");
     }
 
     #[test]
