@@ -6,6 +6,52 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0641 cycle 2026-12-28 lane 2: Explorer/catalog -- hostile-amplification bundle
+
+AI-assisted (Muse chief lane), Roshan-directed.
+Semantics-preserving; no new dependencies; CI off.
+
+- TZif parser: negative/oversized header counts are rejected
+  before allocation and block-length arithmetic is checked
+  (a negative count cast to `usize` could overflow the
+  length computation -- panic in debug, wrap in release).
+- Open-with: `.desktop` `Name[locale]=` duplicate detection
+  is a hash set and only the exact-locale/language values
+  are unescaped and kept (tens of thousands of locale lines
+  fit the 1 MiB cap); `mimeapps.list` merge dedups via a
+  membership set instead of rescanning per id; handler
+  sorting uses a cached lowercase key instead of allocating
+  per comparison.
+- Thumbnail cache: intrusive index-linked LRU replaces the
+  VecDeque order (linear position scan + memmove on every
+  get/re-insert/invalidate); touch/evict/remove are O(1),
+  eviction order unchanged.
+- Trash prune: the live listing is hashed once per root
+  instead of rescanned per candidate -- multi-root apply
+  previously re-listed and re-sized a root's whole trash
+  for every candidate. Match keys are consumed only on
+  successful deletion, so duplicate/changed candidates
+  fail exactly as before.
+- Watch session: index-root ancestor dedup checks only the
+  last kept root (sorted disjoint roots: only it can be an
+  ancestor) instead of every kept root per input root.
+- Saved-search XML: entity decoding caches the next
+  semicolon instead of rescanning per `&` (quadratic on
+  `&&&&...;`), byte-identical output including unknown
+  entities; XML escaping is one pass instead of four
+  chained replaces.
+- Clipboard: best file target is chosen in one pass over
+  the offered list instead of one rescan per wanted target.
+- Collections: root membership via an ancestor hash set
+  (O(depth) per result) in core evaluate and the
+  saved-search manager count, instead of results x roots;
+  empty and `..`-component roots keep exact prefix
+  semantics.
+- Tag reading: FLAC/Ogg/PNG first-non-empty dedup is
+  checked before decoding/inflating the value, so repeated
+  keys with huge values are discarded by keyword alone.
+
+
 ### Chief 0541 cycle 2026-12-28 lane 5: Backup+Office+Store -- quadratic-scan bundle
 
 AI-assisted, Roshan-directed. Semantics-preserving
