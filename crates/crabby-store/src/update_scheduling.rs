@@ -299,7 +299,15 @@ impl UpdateSchedulingBook {
             lines.push("empty: no per-app update schedules recorded".into());
         }
         for e in &self.entries {
-            let (start, end) = parse_window(&e.window).unwrap();
+            // Directly constructed malformed window: report,
+            // never panic this read path.
+            let Ok((start, end)) = parse_window(&e.window) else {
+                lines.push(format!(
+                    "invalid-window: {} window {:?} does not parse",
+                    e.app, e.window
+                ));
+                continue;
+            };
             if end < start {
                 lines.push(format!(
                     "overnight-window: {} updates {} across midnight",
@@ -610,6 +618,17 @@ mod tests {
             "update_scheduling file is too large"
         );
     }
+    #[test]
+    fn chief1111_findings_invalid_window_no_panic() {
+        let mut book = UpdateSchedulingBook::demo();
+        book.entries[0].window = "not-a-window".into();
+        let findings = book.findings();
+        assert!(
+            findings.iter().any(|f| f.starts_with("invalid-window:")),
+            "{findings:?}"
+        );
+    }
+
     #[test]
     fn chief1441_validate_duplicate_entry_refuses() {
         let mut book = UpdateSchedulingBook::demo();

@@ -6,6 +6,54 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1111 cycle 2026-12-28 lane 3: Backup/Office/Store hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Hostile directly constructed / crafted-import inputs now
+refuse, saturate, or read the smaller domain instead of
+panicking, wrapping, or scanning declared ranges; every
+fix pinned by a test.
+
+- Backup: JSON `\uXXXX` decoding is linear (direct slice,
+  not per-escape `skip`); catalog refresh validates before
+  pattern matching; queue/media/restore totals saturate,
+  restore deltas widen-and-clamp, quiet-window arithmetic
+  cannot underflow; directly constructed time-zone offsets
+  clamp to the valid range instead of panicking in
+  `abs()` / overflowing the DST addition.
+- Office sheet: over-cap directly constructed Formula CF
+  rules are refused in `cf_match_count` (closing the
+  #2359 disclosed gap; lint does not call them stale),
+  at-cap counts stay exact with a bounded translated-text
+  memo (volatile `RAND` never memoizes); AutoFilter is
+  bounded to the Excel grid on install, read, export, and
+  own-format save, and shifts with row/column insert and
+  delete; `range_stats` reads the cache for huge
+  rectangles; cumulative formula expansion is capped
+  (SUM/SUMPRODUCT/TEXTJOIN); CF percent/percentile/num
+  thresholds revalidate; `insert_row` at row `u32::MAX`
+  is a no-op instead of wrapping; CSV import streams
+  fields bounded to the grid and 1M non-empty cells.
+- Office regex: group-nesting and matcher-depth caps,
+  iterative single-char repeats and literal runs, so
+  hostile patterns/text error instead of overflowing the
+  stack; zero-width repeats keep general semantics.
+- Office import/own-format: PPTX duplicate slide parts
+  refuse and PPTX/ODP shapes are cumulatively capped;
+  CRABDECK/CRABDOC readers gain 64 MiB input and
+  slide/shape/chart-point/block/run/table-cell count caps;
+  chart specs revalidate forecast/intercept/error bounds;
+  `i64::MIN` thresholds refuse via `unsigned_abs` (CF
+  manager, solver, sparklines); UNIQUE/MODE.MULT use hash
+  indexes preserving first-appearance order.
+- Store: bundle apply-update checks the paid total before
+  mutating (no wrap-to-zero, book unchanged on refusal);
+  gift-code length refuses before scanning; preorder
+  reserve/release revalidate the offer (deposit over
+  price refuses); review summary and update-scheduling
+  findings no longer panic on directly constructed
+  invalid stars/windows; auto-update next-window scan is
+  computed once per plan, not per deferred update.
 ### Chief 1241 lane 5: Compat/installer/recovery/redact hostile-input audit
 
 AI-assisted, Roshan-directed. No new dependencies; CI off.
@@ -166,8 +214,6 @@ Semantics preserved except the hostile-input refusals noted.
   API. Autofill profile deserialize bounds scan and value
   length; IPv6 loopback origins allow autofill again and
   userinfo cannot spoof localhost. DOM arena shadow/template
-  allocation respects the node cap; picker directory listing
-  caps at 10,000 entries.
 
 ### Chief 1011 cycle 2026-12-28 lane 4: Backup/Office/Store -- #2340 fix-forward
 

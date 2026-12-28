@@ -355,7 +355,7 @@ impl MediaRotationBook {
             .iter()
             .filter(|i| i.state != MediaState::Retired)
             .map(|i| i.capacity_gb)
-            .sum();
+            .fold(0u64, u64::saturating_add);
         lines.push(format!(
             "Pool capacity (recorded, retired excluded): {total_gb} GB across {} item(s).",
             self.items.len()
@@ -646,6 +646,16 @@ pub fn save_media_rotation(dir: &Path, book: &MediaRotationBook) -> Result<PathB
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_extreme_capacities_saturate() {
+        let mut book = MediaRotationBook::demo();
+        for item in &mut book.items {
+            item.capacity_gb = u64::MAX;
+        }
+        let lines = book.next_plan(19_010).join("\n");
+        assert!(lines.contains(&format!("{} GB", u64::MAX)), "{lines}");
+    }
 
     #[test]
     #[cfg(unix)]
