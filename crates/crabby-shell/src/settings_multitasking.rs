@@ -2052,7 +2052,8 @@ impl MultitaskingSettings {
             "false" => Some(false),
             _ => None,
         };
-        let mut seen_keys: Vec<&str> = Vec::new();
+        // Seen-set: unknown keys inserted too (quadratic Vec).
+        let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -2062,10 +2063,9 @@ impl MultitaskingSettings {
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
-            if seen_keys.contains(&k) {
+            if !seen_keys.insert(k) {
                 continue;
             }
-            seen_keys.push(k);
             match k {
                 "snap.enabled" => {
                     if let Some(b) = bool_of(v) {

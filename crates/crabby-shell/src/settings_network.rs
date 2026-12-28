@@ -1129,7 +1129,8 @@ impl NetworkSettings {
         let mut cfg = NetworkSettings::default();
         let mut issues: Vec<ValidationError> = Vec::new();
         let mut section = String::new();
-        let mut seen: Vec<String> = Vec::new();
+        // Seen-set: unknown keys inserted too (quadratic Vec).
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         // Indexed collections under construction.
         let mut saved: BTreeMap<usize, SavedWifi> = BTreeMap::new();
         let mut vpns: BTreeMap<usize, VpnProfile> = BTreeMap::new();
@@ -1183,11 +1184,11 @@ impl NetworkSettings {
                 ));
                 continue;
             }
-            if seen.contains(&full) {
+            if seen.contains(full.as_str()) {
                 issues.push(ValidationError::new(&full, "duplicate key"));
                 continue;
             }
-            seen.push(full.clone());
+            seen.insert(full.clone());
 
             // Typed value extraction helpers (record issue, keep default).
             let as_bool = |issues: &mut Vec<ValidationError>| -> Option<bool> {

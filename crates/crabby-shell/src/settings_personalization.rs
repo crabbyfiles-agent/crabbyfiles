@@ -2369,12 +2369,13 @@ impl PersonalizationSettings {
         // Duplicate keys: first value wins (proof30), so an
         // appended duplicate cannot expose lock-screen
         // notifications / recent apps or disable reduce-motion.
-        let mut seen_keys: Vec<&str> = Vec::new();
+        // Seen-set: pairs are caller-supplied and unknown
+        // keys are inserted too (quadratic Vec scan).
+        let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for (key, value) in pairs {
-            if seen_keys.contains(&key) {
+            if !seen_keys.insert(key) {
                 continue;
             }
-            seen_keys.push(key);
             let v = value.trim();
             match key {
                 "personalization.theme" => {

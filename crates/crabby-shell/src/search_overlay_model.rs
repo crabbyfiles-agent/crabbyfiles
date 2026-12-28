@@ -2177,5 +2177,22 @@ mod chief0741_tests {
         text.push_str("Budget\nreport\n");
         let h = SearchHistory::parse(&text);
         assert_eq!(h.entries(), ["Report", "Budget"]);
+        // Cap asserted, not just claimed: more distinct valid
+        // entries than MAX_HISTORY stop at the cap, in file
+        // order, and duplicates before them consume no slot.
+        let mut text = String::from("# crabby search history v1\n");
+        for _ in 0..1_000 {
+            text.push_str("dup\nDUP\n");
+        }
+        for i in 0..MAX_HISTORY + 10 {
+            text.push_str(&format!("q{i}\n"));
+        }
+        let h = SearchHistory::parse(&text);
+        assert_eq!(h.entries().len(), MAX_HISTORY);
+        assert_eq!(h.entries()[0], "dup");
+        assert_eq!(
+            h.entries()[MAX_HISTORY - 1],
+            format!("q{}", MAX_HISTORY - 2)
+        );
     }
 }

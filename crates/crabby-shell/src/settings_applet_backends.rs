@@ -1862,12 +1862,14 @@ fn replay_overrides(
     overrides: &StoredOverrides,
     mut apply: impl FnMut(&str, ReplayAction),
 ) -> Result<(), String> {
-    let mut seen: Vec<String> = Vec::new();
+    // Seen-set: rows are page-generated, but a page with many
+    // dynamic rows made the Vec scan quadratic in row count.
+    // First row per id still wins.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (id, kind) in rows {
-        if seen.contains(&id) {
+        if !seen.insert(id.clone()) {
             continue;
         }
-        seen.push(id.clone());
         let Some(value) = overrides.get(&id) else {
             continue;
         };
@@ -1946,17 +1948,32 @@ fn text_overlay_known(
     extra_prefixes: &[&str],
 ) -> String {
     let mut lines: Vec<String> = default_text.lines().map(str::to_string).collect();
+    if overrides.0.is_empty() {
+        // Nothing will consult the index; do not build it.
+        return lines.join("\n");
+    }
+    // First line index per trimmed key, built once and
+    // extended on append (same shape as the registry
+    // text_overlay): each override used to rescan and
+    // re-split every line, so overrides x lines. First
+    // matching line is still the one translated against and
+    // replaced; an appended extra-prefix line is findable by
+    // a later override for the same key, as before.
+    let mut first_line: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (i, line) in lines.iter().enumerate() {
+        if let Some((k, _)) = line.split_once('=') {
+            first_line.entry(k.trim().to_string()).or_insert(i);
+        }
+    }
     for (key, value) in &overrides.0 {
-        let pos = lines
-            .iter()
-            .position(|l| l.split_once('=').map(|(k, _)| k.trim()) == Some(key.as_str()));
-        match pos {
+        match first_line.get(key.as_str()).copied() {
             Some(i) => {
                 let existing = lines[i].clone();
                 let translated = translate_override(key, value, Some(&existing));
                 lines[i] = format!("{key}={translated}");
             }
             None if extra_prefixes.iter().any(|p| key.starts_with(p)) => {
+                first_line.insert(key.clone(), lines.len());
                 lines.push(format!("{key}={value}"));
             }
             None => {}
@@ -3943,5 +3960,61 @@ mod proof28_tests {
             "garbage override reset existing backend value: {:?}",
             state_scalars(&r, "fonts")
         );
+    }
+}
+
+#[cfg(test)]
+mod chief1011_tests {
+    use super::*;
+
+    #[test]
+    fn chief1011_text_overlay_known_index_semantics() {
+        // First duplicate default line replaced/translated,
+        // unknown non-extra keys ignored, extra-prefix keys
+        // appended once and then replaced by a later override
+        // for the same key (the appended line is findable).
+        let overrides = StoredOverrides(vec![
+            ("enabled".into(), "on".into()),
+            ("unknown".into(), "x".into()),
+            ("monitor.a".into(), "1".into()),
+            ("monitor.a".into(), "2".into()),
+            ("level".into(), "50%".into()),
+        ]);
+        let out = text_overlay_known(
+            "enabled=false\nenabled=false\nlevel=10",
+            &overrides,
+            &["monitor."],
+        );
+        assert_eq!(out, "enabled=true\nenabled=false\nlevel=50\nmonitor.a=2");
+        // Empty overrides: normalised text only, no index.
+        assert_eq!(
+            text_overlay_known("a=1\n", &StoredOverrides(Vec::new()), &[]),
+            "a=1"
+        );
+        // Replay: first row per id wins; duplicate row ignored
+        // even when it would apply.
+        let rows = vec![
+            (
+                "wifi".to_string(),
+                ReplayKind::Toggle {
+                    on: true,
+                    locked: false,
+                },
+            ),
+            (
+                "wifi".to_string(),
+                ReplayKind::Toggle {
+                    on: false,
+                    locked: false,
+                },
+            ),
+        ];
+        let overrides = StoredOverrides(vec![("wifi".into(), "on".into())]);
+        let mut applied = Vec::new();
+        replay_overrides("test", rows, &overrides, |id, _| {
+            applied.push(id.to_string())
+        })
+        .unwrap();
+        assert!(applied.is_empty(), "{applied:?}");
     }
 }

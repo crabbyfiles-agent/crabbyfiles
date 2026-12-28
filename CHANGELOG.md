@@ -59,6 +59,45 @@ refused by an explicit bound, noted below.
   `chief1011_*` tests; full crate suite offline:
   1,182 lib + 21 bin passed, 1 ignored. Headless/offline
   proof only; hardware proof still owed.
+### Chief 1011 cycle 2026-12-28 lane 5: Shell/Settings/Search/notifications/quicksettings -- review notes closed, parser quadratics
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Closes Remy's post-merge notes on #2337 and continues the
+same hostile-input audit. Semantics preserved throughout;
+ordering, first-wins and dropped/error counts are pinned.
+
+- Pins added: registry `replay_overrides` first-row-wins,
+  sound `device_by_id` duplicate-id first-wins (through a
+  validate path that actually checks devices, both ways),
+  controller exact-name dedupe (case variants kept), and
+  the notifications inbox stale-index revalidation, now a
+  pure `indexed_notification` helper the draw path calls.
+- Empty-stored prunes (launch history, taskbar pins, jump
+  lists) return without walking the installed list; the
+  registry text-overlay, registry replay, applet
+  text-overlay and sound device indexes are only built
+  when something will consult them.
+- CUPS/mimeapps dedupe is contains-then-insert, so a
+  duplicate line allocates nothing. Wording corrected: the
+  tray sigma sweep pins classification against the std
+  probe for every char in its ranges and stream folding
+  for the non-spoof, non-whitespace subset; the
+  search-history cap is now asserted, not just claimed.
+- Same-class quadratics fixed: applet `text_overlay_known`
+  first-line index (appended extra-prefix lines stay
+  findable), applet replay seen-set, accounts passwd
+  indexed live set with tombstones (poison frees the name,
+  not the uid; cap counts live entries), settings passwd
+  bounded collection (512 smallest uids, no
+  cap-after-collect), scheduler indexed id grouping, and
+  seen-sets in the accounts/multitasking/storage/
+  personalization/time-language/system-update/network/
+  privacy/remote/search settings parsers, `parse_ip_brief`,
+  `parse_timedatectl_show`, `parse_os_release`, display
+  validation, and taskbar primary-click window dedupe --
+  all places unknown or forged entries were inserted into
+  a Vec and rescanned per line/row.
+
 
 ### Chief 0741 cycle 2026-12-28 lane 2: Explorer/catalog -- XMP/PDF quadratics, collections, trash prune
 
