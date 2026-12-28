@@ -598,7 +598,9 @@ pub fn parse_token_response(
         refresh_token: json_string(json, "refresh_token")
             .filter(|t| !t.is_empty())
             .or(previous_refresh),
-        expires_at_unix: now_unix + expires_in,
+        // Hostile token endpoint: expires_in near i64::MAX
+        // must not overflow the expiry instant.
+        expires_at_unix: now_unix.saturating_add(expires_in),
         scope: json_string(json, "scope").unwrap_or_default(),
     })
 }
@@ -631,10 +633,17 @@ fn json_number(json: &str, key: &str) -> Option<i64> {
     let needle = format!("\"{key}\"");
     let at = json.find(&needle)? + needle.len();
     let rest = json[at..].trim_start().strip_prefix(':')?.trim_start();
+    // Bounded: an i64 needs at most 20 chars; collecting a
+    // hostile megabyte digit run just to fail parsing is
+    // wasted allocation. A longer run is not a valid i64.
     let digits: String = rest
         .chars()
+        .take(21)
         .take_while(|c| c.is_ascii_digit() || *c == '-')
         .collect();
+    if digits.len() > 20 {
+        return None;
+    }
     digits.parse::<i64>().ok()
 }
 
@@ -1440,5 +1449,19 @@ mod tests {
         // Yahoo combined refuses instead of inventing a scope.
         assert!(sign_in_plan(&YAHOO, ScopeSet::MailAndCalendar).is_err());
         assert!(sign_in_plan(&YAHOO, ScopeSet::Mail).is_ok());
+    }
+
+    #[test]
+    fn token_expiry_extremes_saturate() {
+        let json = "{\"access_token\":\"tok\",\"expires_in\":9223372036854775807}";
+        let set = parse_token_response(json, i64::MAX - 10, None).unwrap();
+        assert_eq!(set.expires_at_unix, i64::MAX);
+        // An over-long digit run is not a valid i64: default applies.
+        let json = format!(
+            "{{\"access_token\":\"tok\",\"expires_in\":{}}}",
+            "9".repeat(500)
+        );
+        let set = parse_token_response(&json, 1_000, None).unwrap();
+        assert_eq!(set.expires_at_unix, 1_000 + 3600);
     }
 }

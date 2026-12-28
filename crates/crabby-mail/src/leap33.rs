@@ -442,7 +442,7 @@ impl FolderPolicyBook {
             ) {
                 continue;
             }
-            let age_days = (now_unix - msg.date_unix).div_euclid(86_400);
+            let age_days = now_unix.saturating_sub(msg.date_unix).div_euclid(86_400);
             if age_days < 0 {
                 continue; // future-dated: never affected
             }
