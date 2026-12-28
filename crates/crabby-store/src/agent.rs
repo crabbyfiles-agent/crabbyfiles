@@ -887,9 +887,17 @@ impl AgentApi {
             let mut apps: Vec<String> = report.cleared.iter().map(|c| c.app_id.clone()).collect();
             apps.sort();
             apps.dedup();
+            // Recorded-id set built once instead of
+            // rescanning the snapshot per cleared app.
+            // `measure_and_record` only replaces or
+            // appends the app it records (already
+            // deduped here), so the snapshot set gives
+            // the same verdicts as the live rescan.
+            let recorded: std::collections::HashSet<String> =
+                usage.entries.iter().map(|e| e.app_id.clone()).collect();
             let mut changed = false;
             for app in apps {
-                if usage.entries.iter().any(|e| e.app_id == app)
+                if recorded.contains(&app)
                     && crate::storage_usage::measure_and_record(
                         &mut usage,
                         &home,
@@ -7029,6 +7037,42 @@ mod tests {
         assert!(keyless.preview_manifest(&good, now).is_err());
         assert_eq!(keyless.audit().len(), 1);
         assert!(!keyless.audit()[0].ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_clear_cache_refreshes_only_recorded_apps() {
+        // Clearing every app refreshes the recorded
+        // snapshot entry and does not invent one for an
+        // app that was never recorded.
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-agent-storage-refresh-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        for app in ["com.crabbyfiles.notes", "com.crabbyfiles.mail"] {
+            let cache = dir.join(format!("app-storage/{app}/cache"));
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::write(cache.join("a.bin"), vec![b'x'; 32]).unwrap();
+        }
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(None, "stable", perms).with_store_home(dir.clone());
+        api.storage_measure("com.crabbyfiles.notes", true, 12)
+            .unwrap();
+        api.storage_clear_cache("", true, 14).unwrap();
+        let usage = crate::storage_usage::load_usage(&dir)
+            .unwrap()
+            .expect("snapshot exists");
+        assert_eq!(usage.entries.len(), 1, "{usage:?}");
+        assert_eq!(usage.entries[0].app_id, "com.crabbyfiles.notes");
+        assert!(
+            usage.entries[0].sizes.iter().all(|(_, bytes)| *bytes == 0),
+            "{usage:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

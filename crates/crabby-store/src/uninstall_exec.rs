@@ -318,10 +318,15 @@ fn preflight_target(home: &Path, app_id: &str, version: &Version) -> Result<(), 
 
 fn kept_counts(home: &Path, state: &StoreState, removed: &[(String, Version)]) -> (usize, usize) {
     let audit = audit_library(home, state, None);
+    // Exact-id set instead of rescanning `removed` per
+    // finding; duplicate removal rows and case-variant
+    // ids behave exactly as the linear scan did.
+    let removed_ids: std::collections::HashSet<&str> =
+        removed.iter().map(|(a, _)| a.as_str()).collect();
     let mut superseded = 0;
     let mut staged = 0;
     for f in &audit.findings {
-        if !removed.iter().any(|(a, _)| a == &f.app_id) {
+        if !removed_ids.contains(f.app_id.as_str()) {
             continue;
         }
         match f.role {
@@ -566,6 +571,32 @@ mod tests {
         assert_eq!(state.installed.len(), 1);
         assert!(state.installed.contains_key("app.c"));
         assert!(!uninstall_txn_path(&home).exists());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn kept_counts_exact_id_duplicates_and_case_variants() {
+        let home = temp_home("kept");
+        state_with(&home, &[("app.a", "1.0.0"), ("app.b", "1.0.0")]);
+        // Superseded copies kept for reclaim.
+        install_fixture(&home, "app.a", "0.9.0");
+        install_fixture(&home, "app.b", "0.9.0");
+        let state = load_state(&home).unwrap().unwrap();
+        let v = |s: &str| Version::parse(s).unwrap();
+        // Duplicate removal rows count once per finding;
+        // a case-variant id does not name app.b's copies.
+        let removed = vec![
+            ("app.a".to_string(), v("1.0.0")),
+            ("app.a".to_string(), v("1.0.0")),
+            ("APP.B".to_string(), v("1.0.0")),
+        ];
+        assert_eq!(kept_counts(&home, &state, &removed), (1, 0));
+        let removed = vec![
+            ("app.a".to_string(), v("1.0.0")),
+            ("app.b".to_string(), v("1.0.0")),
+        ];
+        assert_eq!(kept_counts(&home, &state, &removed), (2, 0));
+        assert_eq!(kept_counts(&home, &state, &[]), (0, 0));
         let _ = fs::remove_dir_all(home);
     }
 

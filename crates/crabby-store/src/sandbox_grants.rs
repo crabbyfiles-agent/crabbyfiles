@@ -266,22 +266,22 @@ impl SandboxGrantsBook {
         if self.grants.len() > MAX_GRANTS {
             return Err(format!("already {MAX_GRANTS} grants; refusing"));
         }
-        let mut seen: Vec<String> = Vec::new();
+        // Seen-set of (folded app id, permission) instead
+        // of a linear rescan over a formatted key string
+        // per grant; error order/message unchanged
+        // (validated app ids cannot contain `|`, so the
+        // tuple key names exactly the old string key).
+        let mut seen: std::collections::HashSet<(String, &'static str)> =
+            std::collections::HashSet::new();
         for grant in &self.grants {
             grant.validate()?;
-            let key = format!(
-                "{}|{}",
-                grant.app_id.to_ascii_lowercase(),
-                grant.permission.key()
-            );
-            if seen.contains(&key) {
+            if !seen.insert((grant.app_id.to_ascii_lowercase(), grant.permission.key())) {
                 return Err(format!(
                     "sandbox grant {} {} repeats; refusing a duplicate",
                     grant.app_id,
                     grant.permission.key()
                 ));
             }
-            seen.push(key);
         }
         Ok(())
     }
@@ -735,6 +735,44 @@ mod tests {
             .is_err());
         book.apply_record("com.example.app|camera|read|granted|0")
             .unwrap();
+    }
+
+    #[test]
+    fn validate_duplicate_grant_case_variant_and_error_order() {
+        let grant = |app: &str, permission: Permission| SandboxGrant {
+            app_id: app.into(),
+            permission,
+            scope: GrantScope::Read,
+            state: GrantState::Pending,
+            expires_day: 0,
+        };
+        // Same app (case-variant) + same permission repeats;
+        // same app with a different permission does not.
+        let mut grants: Vec<SandboxGrant> = (0..50)
+            .map(|i| grant(&format!("com.example.app{i}"), Permission::Camera))
+            .collect();
+        grants.push(grant("com.example.app0", Permission::Network));
+        assert!(SandboxGrantsBook {
+            grants: grants.clone()
+        }
+        .validate()
+        .is_ok());
+        grants.push(grant("COM.EXAMPLE.APP0", Permission::Camera));
+        assert_eq!(
+            SandboxGrantsBook { grants }.validate().unwrap_err(),
+            "sandbox grant COM.EXAMPLE.APP0 camera repeats; refusing a duplicate"
+        );
+        // An invalid grant before the repeat errors first.
+        let err = SandboxGrantsBook {
+            grants: vec![
+                grant("com.example.a", Permission::Camera),
+                grant("bad id!", Permission::Camera),
+                grant("COM.EXAMPLE.A", Permission::Camera),
+            ],
+        }
+        .validate()
+        .unwrap_err();
+        assert!(err.contains("wants letters"), "{err}");
     }
 
     #[test]

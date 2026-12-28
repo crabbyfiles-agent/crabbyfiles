@@ -539,13 +539,19 @@ pub fn execute_install_batch(
             ..Default::default()
         });
     }
-    // Exactly one artifact per app to install.
+    // Exactly one artifact per app to install. The
+    // to-install id set is built once instead of
+    // rescanning the batch per artifact; error order
+    // (duplicate before extra, in artifact order) is
+    // unchanged.
+    let to_install_ids: std::collections::HashSet<&str> =
+        to_install.iter().map(|a| a.app_id.as_str()).collect();
     let mut artifact_map: BTreeMap<&str, &Path> = BTreeMap::new();
     for (app_id, path) in artifacts {
         if artifact_map.insert(app_id.as_str(), path).is_some() {
             return Err(format!("duplicate artifact for {app_id}"));
         }
-        if !to_install.iter().any(|a| &a.app_id == app_id) {
+        if !to_install_ids.contains(app_id.as_str()) {
             return Err(format!(
                 "artifact for {app_id} is not part of this batch (extra artifacts refuse)"
             ));
@@ -553,13 +559,42 @@ pub fn execute_install_batch(
     }
     // Preflight everything before the journal: entries,
     // artifact bytes, target directories, disk space.
+    // Larger batches index the manifest once (first
+    // match per app+version, as the linear `find`
+    // picked) instead of rescanning every entry per
+    // app; small batches keep the direct scan. Version
+    // equality is by parts+prerelease, the index key.
+    let entry_index: Option<
+        std::collections::HashMap<(&str, [u64; 3], &[String]), &ManifestEntry>,
+    > = (to_install.len() > 8).then(|| {
+        let mut index = std::collections::HashMap::with_capacity(manifest.entries.len());
+        for entry in &manifest.entries {
+            index
+                .entry((
+                    entry.app_id.as_str(),
+                    entry.version.parts,
+                    entry.version.prerelease.as_slice(),
+                ))
+                .or_insert(entry);
+        }
+        index
+    });
     let mut entries: Vec<&ManifestEntry> = Vec::new();
     for app in &to_install {
-        let entry = manifest
-            .entries
-            .iter()
-            .find(|e| e.app_id == app.app_id && e.version == app.version)
-            .ok_or_else(|| format!("no signed entry for {} v{}", app.app_id, app.version.raw))?;
+        let entry = match &entry_index {
+            Some(index) => index
+                .get(&(
+                    app.app_id.as_str(),
+                    app.version.parts,
+                    app.version.prerelease.as_slice(),
+                ))
+                .copied(),
+            None => manifest
+                .entries
+                .iter()
+                .find(|e| e.app_id == app.app_id && e.version == app.version),
+        }
+        .ok_or_else(|| format!("no signed entry for {} v{}", app.app_id, app.version.raw))?;
         let path = artifact_map.get(app.app_id.as_str()).ok_or_else(|| {
             format!(
                 "missing artifact for {} v{} (batch refuses whole)",
@@ -1048,6 +1083,65 @@ mod tests {
         let report = run_batch(&home, &root, &["app.c"]).unwrap();
         assert_eq!(report.installed.len(), 1);
         assert_eq!(load_state(&home).unwrap().unwrap().installed.len(), 3);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn large_batch_indexed_entries_and_artifact_error_order() {
+        // More than eight apps: the manifest entry index
+        // path. Every app installs; an extra artifact
+        // and a duplicate artifact refuse in artifact
+        // order, whichever comes first.
+        let root = temp_home("large");
+        let home = root.join("home");
+        let apps: Vec<String> = (0..12).map(|i| format!("app.{i:02}")).collect();
+        let manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-18T00:00:00Z".into(),
+            expires_at: None,
+            rollout_percent: None,
+            entries: apps
+                .iter()
+                .map(|app| entry(app, "1.0.0", format!("bytes-{app}").as_bytes(), &[]))
+                .collect(),
+        };
+        let relations = relations_from_manifest(&manifest);
+        let artifacts: Vec<(String, PathBuf)> = apps
+            .iter()
+            .map(|app| {
+                let path = root.join(format!("{app}.bin"));
+                fs::write(&path, format!("bytes-{app}")).unwrap();
+                (app.clone(), path)
+            })
+            .collect();
+        let run = |home: &Path, artifacts: &[(String, PathBuf)]| {
+            execute_install_batch(
+                home,
+                &apps,
+                &manifest,
+                &relations,
+                &[],
+                &OptionalPolicy::new(),
+                artifacts,
+                200,
+            )
+        };
+        // Extra first, duplicate second: extra refuses.
+        let mut bad = vec![("app.extra".to_string(), root.join("app.00.bin"))];
+        bad.extend(artifacts.iter().cloned());
+        bad.push(artifacts[0].clone());
+        let err = run(&home, &bad).unwrap_err();
+        assert!(err.contains("app.extra is not part of this batch"), "{err}");
+        // Duplicate first, extra second: duplicate refuses.
+        let mut bad = artifacts.clone();
+        bad.push(artifacts[0].clone());
+        bad.push(("app.extra".to_string(), root.join("app.00.bin")));
+        let err = run(&home, &bad).unwrap_err();
+        assert_eq!(err, "duplicate artifact for app.00");
+        // The clean batch installs all twelve.
+        let report = run(&home, &artifacts).unwrap();
+        assert_eq!(report.installed.len(), 12);
+        assert_eq!(load_state(&home).unwrap().unwrap().installed.len(), 12);
         let _ = fs::remove_dir_all(root);
     }
 
