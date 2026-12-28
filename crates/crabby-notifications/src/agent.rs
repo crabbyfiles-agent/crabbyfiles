@@ -1140,7 +1140,7 @@ impl AgentApi {
                 .schedules
                 .schedules()
                 .iter()
-                .find(|s| crate::schedule::schedule_name_key(&s.name) == name_key)
+                .find(|s| crate::schedule::schedule_name_key_eq(&s.name, &name_key))
                 .is_some_and(|old| {
                     old.enabled
                         && (!schedule.enabled
@@ -1177,13 +1177,11 @@ impl AgentApi {
         now: i64,
     ) -> Result<bool, String> {
         let name_key = crate::schedule::schedule_name_key(name);
-        let weakening = name.len() <= 256
-            && self
-                .center
-                .schedules
-                .schedules()
-                .iter()
-                .any(|s| s.enabled && crate::schedule::schedule_name_key(&s.name) == name_key);
+        let weakening =
+            name.len() <= 256
+                && self.center.schedules.schedules().iter().any(|s| {
+                    s.enabled && crate::schedule::schedule_name_key_eq(&s.name, &name_key)
+                });
         self.gate(
             "remove_schedule",
             self.permissions.can_manage_focus,
