@@ -5534,6 +5534,76 @@ fn apply_server_flags(msg: &mut Message, flags: Flags, modseq: Option<u64>) -> b
     changed
 }
 
+/// Bounded summary of the server flag records for one UID,
+/// folded as records arrive so a hostile/buggy server
+/// repeating FETCH records for a chunk UID cannot grow the
+/// retained set past two records per UID. Only two records
+/// can ever matter when the sequence is replayed by the
+/// conditional flag push, under either adoption branch
+/// (modified: [`apply_server_flags`]; not modified: adopt
+/// the modseq only, and only when newer), for any starting
+/// flags/modseq:
+///
+/// - the first record carrying the maximum modseq: a
+///   modseq record applies only when it exceeds every
+///   modseq before it (the stored modseq after any prefix
+///   is the max of the starting modseq and the prefix
+///   max), so non-record-high records never apply, and
+///   when the maximum record itself is stale every modseq
+///   record is; the final stored modseq is the max of the
+///   starting modseq and this maximum either way;
+/// - the last record without a modseq: those always apply
+///   (in the modified branch), so earlier ones are always
+///   overwritten, and the last one is the final flags
+///   exactly when no later maximum record applies.
+///
+/// Positions are the arrival order across the whole chunk
+/// push, retained so representatives keep their relative
+/// order against other UIDs' records.
+#[derive(Default)]
+struct FlagRecordSummary {
+    last_unsequenced: Option<(usize, Flags)>,
+    max_modseq: Option<(usize, Flags, u64)>,
+}
+
+impl FlagRecordSummary {
+    fn fold(&mut self, position: usize, flags: Flags, modseq: Option<u64>) {
+        match modseq {
+            Some(modseq) => {
+                if self
+                    .max_modseq
+                    .is_none_or(|(_, _, current)| modseq > current)
+                {
+                    self.max_modseq = Some((position, flags, modseq));
+                }
+            }
+            None => self.last_unsequenced = Some((position, flags)),
+        }
+    }
+}
+
+/// Collapse folded per-UID summaries back into a record
+/// list, at most two records per UID, in arrival order of
+/// the representative records.
+fn collapsed_flag_records(
+    summaries: std::collections::HashMap<u64, FlagRecordSummary>,
+) -> Vec<(u64, Flags, Option<u64>)> {
+    let mut positioned: Vec<(usize, u64, Flags, Option<u64>)> = Vec::new();
+    for (uid, summary) in summaries {
+        if let Some((position, flags)) = summary.last_unsequenced {
+            positioned.push((position, uid, flags, None));
+        }
+        if let Some((position, flags, modseq)) = summary.max_modseq {
+            positioned.push((position, uid, flags, Some(modseq)));
+        }
+    }
+    positioned.sort_by_key(|(position, _, _, _)| *position);
+    positioned
+        .into_iter()
+        .map(|(_, uid, flags, modseq)| (uid, flags, modseq))
+        .collect()
+}
+
 /// UID a sync label claims for the folder `folder_id`, or `None`
 /// when the label names a different (or unidentifiable) remote
 /// folder. A bare UID is only unique inside one mailbox under
@@ -9217,15 +9287,21 @@ pub fn push_pending_server_changes_with_client<T: Transport>(
                         // Membership-only, and bounded to this
                         // chunk's UIDs below: a hostile/buggy
                         // server returning millions of MODIFIED
-                        // or FETCH records for other UIDs must
-                        // not grow these past the 200-entry
-                        // chunk (non-chunk records were no-ops:
-                        // every later lookup is by chunk UID).
+                        // or FETCH records -- for other UIDs or
+                        // repeating a chunk UID -- must not
+                        // grow these past the 200-entry chunk
+                        // (non-chunk records were no-ops: every
+                        // later lookup is by chunk UID, and
+                        // repeated chunk-UID records fold into
+                        // a two-record summary per UID, see
+                        // FlagRecordSummary).
                         let chunk_uids: std::collections::HashSet<u64> =
                             chunk.iter().map(|e| e.uid).collect();
                         let mut modified: std::collections::HashSet<u64> =
                             std::collections::HashSet::new();
-                        let mut records: Vec<(u64, Flags, Option<u64>)> = Vec::new();
+                        let mut summaries: std::collections::HashMap<u64, FlagRecordSummary> =
+                            std::collections::HashMap::new();
+                        let mut record_position = 0usize;
                         let mut failure: Option<MailError> = None;
                         // A combined add+remove delta is two
                         // STOREs; the first bumps each applied
@@ -9240,6 +9316,16 @@ pub fn push_pending_server_changes_with_client<T: Transport>(
                         // applies, the whole delta stays pending.
                         let mut current: Vec<(u64, u64)> =
                             chunk.iter().map(|e| (e.uid, m)).collect();
+                        // First slot per UID (the slot the old
+                        // linear find updated), so tracking a
+                        // repeated/non-chunk record stream is
+                        // one hash lookup per record, not a
+                        // chunk scan.
+                        let mut current_slot: std::collections::HashMap<u64, usize> =
+                            std::collections::HashMap::new();
+                        for (slot, (uid, _)) in current.iter().enumerate() {
+                            current_slot.entry(*uid).or_insert(slot);
+                        }
                         for (mode, flags) in
                             [(FlagStoreMode::Add, &add), (FlagStoreMode::Remove, &remove)]
                         {
@@ -9268,12 +9354,19 @@ pub fn push_pending_server_changes_with_client<T: Transport>(
                                     .store_flags_unchanged_since(&group_set, mode, flags, cm)
                                 {
                                     Ok(result) => {
+                                        // Filter to chunk UIDs
+                                        // before any per-record
+                                        // work, and fold repeats
+                                        // into the bounded
+                                        // per-UID summary in
+                                        // arrival order (updated
+                                        // records, then conflict
+                                        // records, as before).
                                         for (uid, _, new_modseq) in &result.updated {
-                                            if let (Some(slot), Some(new)) = (
-                                                current.iter_mut().find(|(u, _)| u == uid),
-                                                new_modseq,
-                                            ) {
-                                                slot.1 = *new;
+                                            if let (Some(slot), Some(new)) =
+                                                (current_slot.get(uid), new_modseq)
+                                            {
+                                                current[*slot].1 = *new;
                                             }
                                         }
                                         modified.extend(
@@ -9282,18 +9375,18 @@ pub fn push_pending_server_changes_with_client<T: Transport>(
                                                 .into_iter()
                                                 .filter(|u| chunk_uids.contains(u)),
                                         );
-                                        records.extend(
-                                            result
-                                                .updated
-                                                .into_iter()
-                                                .filter(|(u, _, _)| chunk_uids.contains(u)),
-                                        );
-                                        records.extend(
-                                            result
-                                                .conflict_state
-                                                .into_iter()
-                                                .filter(|(u, _, _)| chunk_uids.contains(u)),
-                                        );
+                                        for (uid, flags, modseq) in
+                                            result.updated.into_iter().chain(result.conflict_state)
+                                        {
+                                            if chunk_uids.contains(&uid) {
+                                                summaries.entry(uid).or_default().fold(
+                                                    record_position,
+                                                    flags,
+                                                    modseq,
+                                                );
+                                                record_position += 1;
+                                            }
+                                        }
                                     }
                                     Err(e) => {
                                         failure = Some(e);
@@ -9305,7 +9398,7 @@ pub fn push_pending_server_changes_with_client<T: Transport>(
                                 break;
                             }
                         }
-                        Some((modified, records, failure))
+                        Some((modified, collapsed_flag_records(summaries), failure))
                     }
                     _ => None,
                 };
@@ -15905,6 +15998,27 @@ mod tests {
                     // not the original 900.
                     send(w, "* 1 FETCH (UID 41 FLAGS (\\Flagged) MODSEQ (960))\r\n");
                     send(w, &format!("{tag} OK conditional store done\r\n"));
+                } else if upper.contains("UID STORE") && upper.contains("UNCHANGEDSINCE 901") {
+                    // Hostile/buggy repeat stream for chunk
+                    // UID 41 plus a non-chunk UID 99 record:
+                    // replaying it in order adopts Flagged at
+                    // modseq 960 (950 applies, 940 is stale,
+                    // 960 clears, the equal-960 repeat is
+                    // stale, the unsequenced Flagged record
+                    // applies last); UID 99 is a no-op.
+                    send(w, "* 1 FETCH (UID 41 FLAGS (\\Flagged) MODSEQ (950))\r\n");
+                    send(w, "* 2 FETCH (UID 99 FLAGS (\\Seen) MODSEQ (9999))\r\n");
+                    send(
+                        w,
+                        "* 1 FETCH (UID 41 FLAGS (\\Answered) MODSEQ (940))\r\n",
+                    );
+                    send(w, "* 1 FETCH (UID 41 FLAGS () MODSEQ (960))\r\n");
+                    send(w, "* 1 FETCH (UID 41 FLAGS (\\Draft) MODSEQ (960))\r\n");
+                    send(w, "* 1 FETCH (UID 41 FLAGS (\\Flagged))\r\n");
+                    send(
+                        w,
+                        &format!("{tag} OK [MODIFIED 41] conditional store done\r\n"),
+                    );
                 } else if upper.contains("UID STORE") && upper.contains("UNCHANGEDSINCE") {
                     // Another client touched UID 41 first:
                     // conflict record + [MODIFIED 41].
@@ -16263,6 +16377,59 @@ mod tests {
         let joined = transcript.lock().unwrap().join("\n");
         assert!(
             joined.contains("UID STORE 41 (UNCHANGEDSINCE 900) +FLAGS (\\Seen)"),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn conditional_flag_push_hostile_repeat_records_fold() {
+        // A buggy/hostile server repeats FETCH records for
+        // the chunk UID (plus a non-chunk UID) in its
+        // conditional-STORE reply. Retained records fold to
+        // at most two per UID, but adoption must match
+        // replaying the whole stream: 950 applies, 940 and
+        // the equal-960 repeat are stale, 960 clears, and
+        // the unsequenced Flagged record applies last.
+        let state = move_state("IMAP4rev1 UIDPLUS CONDSTORE ENABLE");
+        let (port, transcript, server) = mock_server(move_handler(state));
+        let (mut store, acc) = incremental_store();
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let keep = seeded_message(&mut store, &acc, &inbox, 41, "imap:777:41");
+        store.message_mut(&keep).unwrap().modseq = Some(901);
+        assert!(store.mark_read(&keep, true));
+        assert_eq!(store.pending_flag_changes.len(), 1);
+
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        client.login("demo@crabby.local", &secret).unwrap();
+        client.capability().unwrap();
+        let remote = vec![RemoteFolder {
+            name: "INBOX".into(),
+            delimiter: Some("/".into()),
+            attributes: Vec::new(),
+            kind: FolderKind::Inbox,
+            status: None,
+        }];
+        let report =
+            push_pending_server_changes_with_client(&mut store, &acc, &mut client, &remote);
+        assert_eq!(report.conflicts, 1, "{report:?}");
+        assert_eq!(report.flags_pushed, 0, "{report:?}");
+        assert_eq!(store.pending_flag_changes.len(), 1);
+        let msg = store.message(&keep).unwrap();
+        assert_eq!(msg.modseq, Some(960));
+        // Server Flagged adopted; local read delta reapplied
+        // on top; stale Answered/Draft records never landed.
+        assert!(msg.flags.flagged && msg.flags.read, "{:?}", msg.flags);
+        assert!(!msg.flags.answered && !msg.flags.draft, "{:?}", msg.flags);
+        client.logout().unwrap();
+        server.join().unwrap();
+        let joined = transcript.lock().unwrap().join("\n");
+        assert!(
+            joined.contains("UID STORE 41 (UNCHANGEDSINCE 901) +FLAGS (\\Seen)"),
             "{joined}"
         );
     }

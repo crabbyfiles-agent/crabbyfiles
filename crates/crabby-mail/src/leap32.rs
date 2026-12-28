@@ -639,7 +639,11 @@ pub fn plan_mailbox_import(
         capped: raws.len() >= MAX_IMPORT_PLAN_MESSAGES,
         ..ImportPlan::default()
     };
-    let mut seen_ids: Vec<String> = store
+    // Message-IDs already in the account (and, as the loop
+    // runs, earlier in the file), indexed once: a linear
+    // scan per imported message was quadratic in
+    // account size x import size.
+    let mut seen_ids: std::collections::HashSet<String> = store
         .messages
         .iter()
         .filter(|m| m.account_id == account_id)
@@ -671,7 +675,7 @@ pub fn plan_mailbox_import(
             continue;
         }
         if let Some(mid) = &parsed.message_id {
-            if seen_ids.iter().any(|s| s == mid) {
+            if seen_ids.contains(mid) {
                 plan.duplicates += 1;
                 plan.rows.push(ImportRow {
                     verdict: "duplicate",
@@ -680,7 +684,7 @@ pub fn plan_mailbox_import(
                 });
                 continue;
             }
-            seen_ids.push(mid.clone());
+            seen_ids.insert(mid.clone());
         }
         let mut detail = String::new();
         if parsed.from.is_none() {
@@ -1543,6 +1547,25 @@ mod tests {
         let raws = split_mbox_content_length(&mbox);
         assert_eq!(raws.len(), 3);
         assert!(raws[0].contains("From the team"));
+    }
+
+    #[test]
+    fn import_plan_dedupes_within_file_and_scopes_to_account() {
+        // Same Message-ID twice in one file: first imports,
+        // second is a duplicate. A Message-ID held only by
+        // another account is not a duplicate here.
+        let mut store = crate::demo_mailbox(1_700_000_000);
+        let account = store.accounts[0].id.clone();
+        for message in &mut store.messages {
+            message.message_id_header = None;
+        }
+        store.messages[0].account_id = "other-account".into();
+        store.messages[0].message_id_header = Some("shared@example.com".into());
+        let mbox = "From a@example.com Thu Dec 17 13:03:05 2026\nFrom: a@example.com\nSubject: One\nMessage-ID: <shared@example.com>\n\nbody\nFrom b@example.com Thu Dec 17 13:04:05 2026\nFrom: b@example.com\nSubject: Two\nMessage-ID: <shared@example.com>\n\nbody\nFrom c@example.com Thu Dec 17 13:05:05 2026\nFrom: c@example.com\nSubject: Three\nMessage-ID: <new@example.com>\n\nbody\n";
+        let plan = plan_mailbox_import(&store, &account, mbox).unwrap();
+        assert_eq!(plan.importable, 2, "{}", plan.summary());
+        assert_eq!(plan.duplicates, 1);
+        assert_eq!(plan.rows[1].verdict, "duplicate");
     }
 
     #[test]

@@ -200,12 +200,24 @@ pub fn apply_focus_action(
 ) -> (usize, usize) {
     let mut done = 0usize;
     let mut skipped = 0usize;
+    // First position per message id, indexed once: a linear
+    // find per requested id (and a second one for MarkRead)
+    // was quadratic in ids x mailbox size. Positions stay
+    // valid across the loop -- none of the actions removes
+    // or reorders messages -- and a duplicate id in the
+    // store keeps resolving to its first message, as the
+    // old find did.
+    let mut position_by_id: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(store.messages.len());
+    for (position, msg) in store.messages.iter().enumerate() {
+        position_by_id.entry(msg.id.clone()).or_insert(position);
+    }
     for id in ids.iter().take(MAX_FOCUS_ROWS) {
-        let Some(msg) = store.messages.iter().find(|m| &m.id == id) else {
+        let Some(&position) = position_by_id.get(id.as_str()) else {
             skipped += 1;
             continue;
         };
-        let account_id = msg.account_id.clone();
+        let account_id = store.messages[position].account_id.clone();
         let ok = match action {
             FocusAction::Archive => match store.system_folder(&account_id, FolderKind::Archive) {
                 Some(f) => {
@@ -216,12 +228,8 @@ pub fn apply_focus_action(
             },
             FocusAction::Flag => store.set_flagged(id, true),
             FocusAction::MarkRead => {
-                if let Some(m) = store.messages.iter_mut().find(|m| &m.id == id) {
-                    m.flags.read = true;
-                    true
-                } else {
-                    false
-                }
+                store.messages[position].flags.read = true;
+                true
             }
             FocusAction::SnoozeTomorrow => {
                 store.snoozed.snooze(id, now + 86_400);
@@ -563,6 +571,38 @@ mod tests {
         let kind = folder_kind(&store, &store.messages[1]);
         assert_eq!(kind, Some(FolderKind::Archive));
         assert!(FocusAction::parse("delete").is_err());
+    }
+
+    #[test]
+    fn focus_action_duplicate_ids_resolve_to_first_message() {
+        // Duplicate store ids keep resolving to the first
+        // message (the old linear find), and a repeated
+        // requested id is applied and counted each time.
+        let now = 1_800_000_000;
+        let mut store = demo_mailbox(now);
+        let inbox = store
+            .system_folder(&store.accounts[0].id.clone(), FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        store.messages = vec![
+            msg("dup", &inbox, "First", now),
+            msg("dup", &inbox, "Second", now),
+        ];
+        for message in &mut store.messages {
+            message.flags.read = false;
+        }
+        assert_eq!(
+            apply_focus_action(
+                &mut store,
+                FocusAction::MarkRead,
+                &["dup".into(), "dup".into(), "nope".into()],
+                now
+            ),
+            (2, 1)
+        );
+        assert!(store.messages[0].flags.read);
+        assert!(!store.messages[1].flags.read);
     }
 
     #[test]

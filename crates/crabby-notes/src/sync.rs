@@ -745,15 +745,123 @@ pub struct ApplyReport {
     pub skipped: Vec<(String, String)>,
 }
 
-fn notebook_by_name(store: &mut Store, name: Option<&String>) -> Option<u64> {
-    name.map(|name| {
-        store
-            .notebooks
-            .iter()
-            .find(|n| n.name.eq_ignore_ascii_case(name))
-            .map(|n| n.id)
-            .unwrap_or_else(|| store.create_notebook(name, 0x64748b))
-    })
+/// Indexes over the store and `known_ids`, built once per
+/// merge-plan application and maintained as notes and
+/// notebooks are inserted. Resolving each action by
+/// scanning `known_ids`, the notes, and the notebooks was
+/// quadratic in plan size x library size. Every index
+/// preserves the old scans' first-match answers: the
+/// smallest local id mapped to a sync id, the first note
+/// or notebook with a given id, and the first notebook
+/// whose name matches ASCII-case-insensitively.
+struct MergeIndexes {
+    note_position: std::collections::HashMap<u64, usize>,
+    local_by_sync: std::collections::HashMap<String, u64>,
+    ids_by_sync: BTreeMap<String, Vec<u64>>,
+    notebook_id_by_folded_name: std::collections::HashMap<String, u64>,
+    notebook_name_by_id: std::collections::HashMap<u64, String>,
+}
+
+impl MergeIndexes {
+    fn new(store: &Store, known_ids: &BTreeMap<u64, String>) -> Self {
+        let mut note_position = std::collections::HashMap::with_capacity(store.notes.len());
+        for (position, note) in store.notes.iter().enumerate() {
+            note_position.entry(note.id).or_insert(position);
+        }
+        let mut local_by_sync = std::collections::HashMap::with_capacity(known_ids.len());
+        let mut ids_by_sync: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        // `known_ids` iterates in ascending local-id order,
+        // so the first mapping seen per sync id is the one
+        // the old scan returned.
+        for (local_id, sync_id) in known_ids {
+            local_by_sync.entry(sync_id.clone()).or_insert(*local_id);
+            ids_by_sync
+                .entry(sync_id.clone())
+                .or_default()
+                .push(*local_id);
+        }
+        let mut notebook_id_by_folded_name =
+            std::collections::HashMap::with_capacity(store.notebooks.len());
+        let mut notebook_name_by_id =
+            std::collections::HashMap::with_capacity(store.notebooks.len());
+        for notebook in &store.notebooks {
+            notebook_id_by_folded_name
+                .entry(notebook.name.to_ascii_lowercase())
+                .or_insert(notebook.id);
+            notebook_name_by_id
+                .entry(notebook.id)
+                .or_insert_with(|| notebook.name.clone());
+        }
+        Self {
+            note_position,
+            local_by_sync,
+            ids_by_sync,
+            notebook_id_by_folded_name,
+            notebook_name_by_id,
+        }
+    }
+
+    fn local_of(&self, sync_id: &str) -> Option<u64> {
+        self.local_by_sync.get(sync_id).copied()
+    }
+
+    fn record(&mut self, local_id: u64, sync_id: &str, position: usize) {
+        self.note_position.entry(local_id).or_insert(position);
+        self.local_by_sync
+            .entry(sync_id.to_string())
+            .and_modify(|current| *current = (*current).min(local_id))
+            .or_insert(local_id);
+        self.ids_by_sync
+            .entry(sync_id.to_string())
+            .or_default()
+            .push(local_id);
+    }
+
+    /// Notebook id for a remote notebook name, creating the
+    /// notebook when no ASCII-case-insensitive match exists
+    /// (the old `notebook_by_name` behaviour, indexed).
+    fn notebook_id(&mut self, store: &mut Store, name: Option<&String>) -> Option<u64> {
+        let name = name?;
+        if let Some(id) = self
+            .notebook_id_by_folded_name
+            .get(&name.to_ascii_lowercase())
+        {
+            return Some(*id);
+        }
+        let id = store.create_notebook(name, 0x64748b);
+        // `create_notebook` trims the stored name; index the
+        // stored form so a later untrimmed query still
+        // misses (and creates) exactly as the old scan did,
+        // while a trimmed query finds the first notebook
+        // with that folded name.
+        let stored = name.trim().to_string();
+        self.notebook_id_by_folded_name
+            .entry(stored.to_ascii_lowercase())
+            .or_insert(id);
+        self.notebook_name_by_id.entry(id).or_insert(stored);
+        Some(id)
+    }
+
+    /// Local ids whose sync id starts with `prefix`, in
+    /// ascending local-id order (the old `known_ids` scan
+    /// order). The prefix ends in `-`, so the matching
+    /// sync ids form the contiguous range up to the same
+    /// prefix with that byte incremented.
+    fn ids_with_sync_prefix(&self, prefix: &str) -> Vec<u64> {
+        let mut upper = prefix.to_string();
+        upper.pop();
+        upper.push('.');
+        let mut ids: Vec<u64> = self
+            .ids_by_sync
+            .range((
+                std::ops::Bound::Included(prefix.to_string()),
+                std::ops::Bound::Excluded(upper),
+            ))
+            .flat_map(|(_, local_ids)| local_ids.iter().copied())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
 }
 
 /// Validate a fetched remote note before it touches the local
@@ -842,21 +950,22 @@ fn validate_remote_note(
 /// Replace a note's attachments with the remote records,
 /// allocating fresh local ids (remote attachment ids are
 /// device-local and would collide with local ids, corrupting
-/// the store's unique-id invariant).
-fn apply_remote_attachments(store: &mut Store, note_id: u64, remote: &Note) {
-    if let Some(note) = store.notes.iter_mut().find(|n| n.id == note_id) {
+/// the store's unique-id invariant). `position` is the
+/// note's index in `store.notes`.
+fn apply_remote_attachments(store: &mut Store, position: usize, remote: &Note) {
+    if let Some(note) = store.notes.get_mut(position) {
         note.attachments.clear();
     }
     for att in &remote.attachments {
-        if let Some(att_id) = store.add_attachment(
-            note_id,
+        if let Some(att_id) = store.add_attachment_at(
+            position,
             &att.file_name,
             att.size_bytes,
             att.sha256_hex.clone(),
             &att.relative_path,
             remote.updated_at,
         ) {
-            if let Some(note) = store.notes.iter_mut().find(|n| n.id == note_id) {
+            if let Some(note) = store.notes.get_mut(position) {
                 if let Some(rec) = note.attachments.iter_mut().find(|a| a.id == att_id) {
                     rec.mime = att.mime.clone();
                 }
@@ -867,28 +976,36 @@ fn apply_remote_attachments(store: &mut Store, note_id: u64, remote: &Note) {
 
 fn insert_remote(
     store: &mut Store,
+    indexes: &mut MergeIndexes,
     remote: &Note,
     title: &str,
     notebook_name: Option<&String>,
     now: i64,
-) -> u64 {
-    let notebook_id = notebook_by_name(store, notebook_name);
+) -> (u64, usize) {
+    let notebook_id = indexes.notebook_id(store, notebook_name);
     let id = store.create_note(title, &remote.body, notebook_id, now);
+    // `create_note` appends, so the new note is last; every
+    // mutation below addresses it by position instead of
+    // rescanning the library per tag/attachment.
+    let position = store.notes.len() - 1;
     for tag in &remote.tags {
-        store.add_tag(id, tag, now);
+        store.add_tag_at(position, tag, now);
     }
-    store.set_pinned(id, remote.pinned);
+    store.notes[position].pinned = remote.pinned;
     if remote.archived {
-        store.set_archived(id, true, now);
+        // `Store::set_archived(true)` field effects.
+        let note = &mut store.notes[position];
+        note.archived = true;
+        note.trashed = false;
+        note.updated_at = now;
     }
-    apply_remote_attachments(store, id, remote);
-    if let Some(note) = store.notes.iter_mut().find(|n| n.id == id) {
-        note.created_at = remote.created_at;
-        note.updated_at = remote.updated_at;
-        note.trashed = remote.trashed;
-        note.reminder = remote.reminder;
-    }
-    id
+    apply_remote_attachments(store, position, remote);
+    let note = &mut store.notes[position];
+    note.created_at = remote.created_at;
+    note.updated_at = remote.updated_at;
+    note.trashed = remote.trashed;
+    note.reminder = remote.reminder;
+    (id, position)
 }
 
 /// Apply the local half of a merge plan. `remote_notes` maps
@@ -923,13 +1040,9 @@ pub fn apply_merge_plan(
     known_ids.retain(|local_id, _| live_ids.contains(local_id));
     // A stale mapping must also not shadow a live note with the
     // same sync id, or every Pull would insert another duplicate.
-    let local_of = |known: &BTreeMap<u64, String>, sync_id: &str, store: &Store| {
-        known
-            .iter()
-            .filter(|(_, v)| v.as_str() == sync_id)
-            .map(|(k, _)| *k)
-            .find(|id| store.note(*id).is_some())
-    };
+    // Indexes are built after the prune, so every mapped
+    // local id is live, as the old existence check required.
+    let mut indexes = MergeIndexes::new(store, known_ids);
     for action in plan {
         match action {
             MergeAction::Pull(sync_id) => {
@@ -947,11 +1060,12 @@ pub fn apply_merge_plan(
                     }
                 };
                 let remote = &remote;
-                match local_of(known_ids, sync_id, store) {
+                match indexes.local_of(sync_id) {
                     Some(local_id) => {
                         store.snapshot_revision(local_id, now);
-                        let notebook_id = notebook_by_name(store, remote_notebooks.get(sync_id));
-                        if let Some(note) = store.notes.iter_mut().find(|n| n.id == local_id) {
+                        let notebook_id = indexes.notebook_id(store, remote_notebooks.get(sync_id));
+                        if let Some(&position) = indexes.note_position.get(&local_id) {
+                            let note = &mut store.notes[position];
                             note.title = remote.title.clone();
                             note.body = remote.body.clone();
                             note.notebook_id = notebook_id;
@@ -961,28 +1075,34 @@ pub fn apply_merge_plan(
                             note.trashed = remote.trashed;
                             note.reminder = remote.reminder;
                             note.updated_at = remote.updated_at;
-                        }
-                        apply_remote_attachments(store, local_id, remote);
-                        if let Some(note) = store.notes.iter_mut().find(|n| n.id == local_id) {
-                            note.updated_at = remote.updated_at;
+                            apply_remote_attachments(store, position, remote);
+                            store.notes[position].updated_at = remote.updated_at;
                         }
                     }
                     None => {
-                        let id = insert_remote(
+                        let (id, position) = insert_remote(
                             store,
+                            &mut indexes,
                             remote,
                             &remote.title,
                             remote_notebooks.get(sync_id),
                             now,
                         );
                         known_ids.insert(id, sync_id.clone());
+                        indexes.record(id, sync_id, position);
                     }
                 }
                 report.pulled.push(sync_id.clone());
             }
-            MergeAction::PullDelete(sync_id) => match local_of(known_ids, sync_id, store) {
+            MergeAction::PullDelete(sync_id) => match indexes.local_of(sync_id) {
                 Some(local_id) => {
-                    store.trash(local_id, now);
+                    // `Store::trash` field effects, by position.
+                    if let Some(&position) = indexes.note_position.get(&local_id) {
+                        let note = &mut store.notes[position];
+                        note.trashed = true;
+                        note.archived = false;
+                        note.updated_at = now;
+                    }
                     report.pull_deleted.push(sync_id.clone());
                 }
                 None => report
@@ -1018,36 +1138,42 @@ pub fn apply_merge_plan(
                 let prefix = format!("{sync_id}-conflict-");
                 let remote_hash =
                     note_content_hash(remote, remote_notebooks.get(sync_id).map(String::as_str));
-                let existing = known_ids
-                    .iter()
-                    .filter(|(_, v)| v.starts_with(&prefix))
-                    .map(|(k, _)| *k)
+                let existing = indexes
+                    .ids_with_sync_prefix(&prefix)
+                    .into_iter()
                     .find(|id| {
-                        store.note(*id).is_some_and(|n| {
-                            if n.title != *conflict_copy_name {
-                                return false;
-                            }
-                            let mut normalised = n.clone();
-                            normalised.title = remote.title.clone();
-                            let notebook_name = normalised
-                                .notebook_id
-                                .and_then(|nb| store.notebooks.iter().find(|b| b.id == nb))
-                                .map(|b| b.name.as_str());
-                            note_content_hash(&normalised, notebook_name) == remote_hash
-                        })
+                        indexes
+                            .note_position
+                            .get(id)
+                            .map(|&position| &store.notes[position])
+                            .is_some_and(|n| {
+                                if n.title != *conflict_copy_name {
+                                    return false;
+                                }
+                                let mut normalised = n.clone();
+                                normalised.title = remote.title.clone();
+                                let notebook_name = normalised
+                                    .notebook_id
+                                    .and_then(|nb| indexes.notebook_name_by_id.get(&nb))
+                                    .map(String::as_str);
+                                note_content_hash(&normalised, notebook_name) == remote_hash
+                            })
                     });
                 if let Some(existing_id) = existing {
                     report.conflicts.push((sync_id.clone(), existing_id));
                     continue;
                 }
-                let id = insert_remote(
+                let (id, position) = insert_remote(
                     store,
+                    &mut indexes,
                     remote,
                     conflict_copy_name,
                     remote_notebooks.get(sync_id),
                     now,
                 );
-                known_ids.insert(id, format!("{sync_id}-conflict-{id}"));
+                let conflict_sync_id = format!("{sync_id}-conflict-{id}");
+                known_ids.insert(id, conflict_sync_id.clone());
+                indexes.record(id, &conflict_sync_id, position);
                 report.conflicts.push((sync_id.clone(), id));
             }
             MergeAction::Push(_)
@@ -1286,6 +1412,86 @@ mod tests {
         assert_eq!(store.note(local).unwrap().body, "remote edit");
         assert!(!store.revisions_for(local).is_empty());
     }
+    #[test]
+    fn apply_plan_batch_indexes_first_match_and_reuses_notebook() {
+        // Batch pulls resolve through the indexes: a sync
+        // id mapped to two local notes updates the smallest
+        // local id (the old scan order), notebook names
+        // reuse ASCII-case-insensitively, re-applying the
+        // same pulls updates in place instead of inserting
+        // duplicates, and a repeated conflict in one plan
+        // finds the copy the first one inserted.
+        let mut store = Store::new();
+        let first = store.create_note("Dup", "first local", None, 100);
+        let second = store.create_note("Dup", "second local", None, 100);
+        let mut known: BTreeMap<u64, String> =
+            [(second, "dup".into()), (first, "dup".into())].into();
+        let mut remote_store = Store::new();
+        let mut remote_notes: BTreeMap<String, Note> = BTreeMap::new();
+        let mut notebooks: BTreeMap<String, String> = BTreeMap::new();
+        let dup_remote = remote_store.create_note("Dup", "remote body", None, 200);
+        remote_notes.insert("dup".into(), remote_store.note(dup_remote).unwrap().clone());
+        let mut plan = vec![MergeAction::Pull("dup".into())];
+        for i in 0..30 {
+            let remote_id = remote_store.create_note(&format!("Note {i}"), "body", None, 200);
+            remote_notes.insert(
+                format!("s{i}"),
+                remote_store.note(remote_id).unwrap().clone(),
+            );
+            notebooks.insert(
+                format!("s{i}"),
+                if i % 2 == 0 {
+                    "Work".into()
+                } else {
+                    "work".into()
+                },
+            );
+            plan.push(MergeAction::Pull(format!("s{i}")));
+        }
+        let report = apply_merge_plan(
+            &mut store,
+            &mut known,
+            &plan,
+            &remote_notes,
+            &notebooks,
+            300,
+        );
+        assert_eq!(report.pulled.len(), 31);
+        assert_eq!(store.note(first).unwrap().body, "remote body");
+        assert_eq!(store.note(second).unwrap().body, "second local");
+        assert_eq!(store.notes.len(), 32);
+        assert_eq!(store.notebooks.len(), 1);
+        assert_eq!(store.notebooks[0].name, "Work");
+        // Re-apply: updates in place, no duplicates.
+        let report = apply_merge_plan(
+            &mut store,
+            &mut known,
+            &plan,
+            &remote_notes,
+            &notebooks,
+            400,
+        );
+        assert_eq!(report.pulled.len(), 31);
+        assert_eq!(store.notes.len(), 32);
+        assert_eq!(store.notebooks.len(), 1);
+        // Same conflict twice in one plan: one copy.
+        let conflict = MergeAction::Conflict {
+            sync_id: "dup".into(),
+            conflict_copy_name: "Dup (conflict from phone 2026-12-17)".into(),
+        };
+        let report = apply_merge_plan(
+            &mut store,
+            &mut known,
+            &[conflict.clone(), conflict],
+            &remote_notes,
+            &BTreeMap::new(),
+            500,
+        );
+        assert_eq!(report.conflicts.len(), 2);
+        assert_eq!(report.conflicts[0].1, report.conflicts[1].1);
+        assert_eq!(store.notes.len(), 33);
+    }
+
     #[test]
     fn manifest_rejects_traversal_ids_and_device_anomalies() {
         let store = demo_store(1_700_000_000);
