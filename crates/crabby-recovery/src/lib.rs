@@ -16,6 +16,7 @@
 //! at a reviewed plan: execution needs a privileged helper that does
 //! not exist yet, so claiming otherwise would be dishonest.
 
+use crabby_suite_ui::png::BitWriter;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -6593,46 +6594,6 @@ fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     foundation::checksum::png_chunk(out, kind, data)
 }
 
-struct BitWriter {
-    out: Vec<u8>,
-    acc: u32,
-    nbits: u32,
-}
-
-impl BitWriter {
-    fn new() -> Self {
-        Self {
-            out: Vec::new(),
-            acc: 0,
-            nbits: 0,
-        }
-    }
-    fn bits(&mut self, value: u32, n: u32) {
-        self.acc |= value << self.nbits;
-        self.nbits += n;
-        while self.nbits >= 8 {
-            self.out.push((self.acc & 0xff) as u8);
-            self.acc >>= 8;
-            self.nbits -= 8;
-        }
-    }
-    fn code(&mut self, code: u32, n: u32) {
-        let mut rev = 0u32;
-        for i in 0..n {
-            if code & (1 << (n - 1 - i)) != 0 {
-                rev |= 1 << i;
-            }
-        }
-        self.bits(rev, n);
-    }
-    fn finish(mut self) -> Vec<u8> {
-        if self.nbits > 0 {
-            self.out.push((self.acc & 0xff) as u8);
-        }
-        self.out
-    }
-}
-
 const LENGTH_BASE: [u16; 29] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
     163, 195, 227, 258,
@@ -6649,6 +6610,9 @@ const DIST_EXTRA: [u32; 30] = [
     13,
 ];
 
+// Shared BitWriter::code differs from the former local manual loop
+// only at n=0 (no-op there); every call site below passes a constant
+// n in {5, 7, 8, 9}, never 0, so output is unchanged.
 fn deflate_fixed(data: &[u8]) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.bits(1, 1);
