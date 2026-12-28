@@ -978,6 +978,12 @@ impl SearchHistory {
             return SearchHistory::new();
         }
         let mut history = SearchHistory::new();
+        // Folded forms of accepted entries, maintained once:
+        // checking duplicates by refolding every entry per
+        // candidate line made a duplicate-heavy planted file
+        // (up to the 100k-line scan bound) refold the same
+        // entries 100k times. First occurrence still wins.
+        let mut seen_folded: std::collections::HashSet<String> = std::collections::HashSet::new();
         for line in lines.take(100_000) {
             if history.entries.len() >= MAX_HISTORY {
                 break;
@@ -993,7 +999,7 @@ impl SearchHistory {
                 continue;
             };
             let folded = fold(&q);
-            if history.entries.iter().any(|e| fold(e) == folded) {
+            if !seen_folded.insert(folded) {
                 continue;
             }
             history.entries.push(q);
@@ -2152,5 +2158,24 @@ mod federation_bounds_tests {
         assert!(tokens(&"x".repeat(1_000_000)).is_empty());
         assert!(!valid_row_id(&"x".repeat(1_000_000)));
         assert!(valid_row_id("display.brightness"));
+    }
+}
+
+#[cfg(test)]
+mod chief0741_tests {
+    use super::*;
+
+    #[test]
+    fn chief0741_history_parse_duplicate_heavy() {
+        // Duplicate-heavy planted history: first occurrence
+        // (original casing) wins, later distinct entries
+        // still land in file order, cap still applies.
+        let mut text = String::from("# crabby search history v1\nReport\n");
+        for _ in 0..20_000 {
+            text.push_str("report\nREPORT\n");
+        }
+        text.push_str("Budget\nreport\n");
+        let h = SearchHistory::parse(&text);
+        assert_eq!(h.entries(), ["Report", "Budget"]);
     }
 }

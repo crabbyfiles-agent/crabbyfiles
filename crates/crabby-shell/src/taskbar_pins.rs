@@ -204,11 +204,29 @@ impl PinStore {
     /// removed app ids so the shell can tell the user once.
     pub fn prune(&mut self, installed: &[&str]) -> Vec<String> {
         // Installed ids canonicalize like pin ids, or a padded
-        // installed list prunes every real pin.
-        let installed: Vec<String> = installed.iter().filter_map(|id| clean_id(id)).collect();
+        // installed list prunes every real pin. Only pin ids
+        // (at most MAX_PINS) can match, so scan the installed
+        // list once against that set instead of allocating a
+        // cleaned String per installed id and rescanning it
+        // per pin: a trimmed entry equal to a stored pin id
+        // is exactly the entry `clean_id` would map to it
+        // (stored ids are already clean), and every other
+        // entry is irrelevant however it canonicalizes.
+        let pin_ids: std::collections::HashSet<&str> =
+            self.pins.iter().map(|p| p.app_id.as_str()).collect();
+        let mut matched: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for id in installed {
+            let id = id.trim();
+            if pin_ids.contains(id) {
+                matched.insert(id);
+                if matched.len() == pin_ids.len() {
+                    break;
+                }
+            }
+        }
         let mut removed = Vec::new();
         self.pins.retain(|p| {
-            let keep = installed.iter().any(|id| id == &p.app_id);
+            let keep = matched.contains(p.app_id.as_str());
             if !keep {
                 removed.push(p.app_id.clone());
             }
@@ -471,10 +489,24 @@ impl JumpLists {
         clean_id(app_id).is_some_and(|id| self.by_app.remove(&id).is_some())
     }
     pub fn prune(&mut self, installed: &[&str]) -> usize {
-        let installed: Vec<String> = installed.iter().filter_map(|id| clean_id(id)).collect();
+        // Same matched-set scan as `PinStore::prune`: at most
+        // MAX_JUMP_LIST_APPS stored ids can match, so one pass
+        // over the installed list replaces a cleaned-String
+        // allocation per entry plus a rescan per stored app.
+        let stored: std::collections::HashSet<&str> =
+            self.by_app.keys().map(|id| id.as_str()).collect();
+        let mut matched: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for id in installed {
+            let id = id.trim();
+            if stored.contains(id) {
+                matched.insert(id);
+                if matched.len() == stored.len() {
+                    break;
+                }
+            }
+        }
         let before = self.by_app.len();
-        self.by_app
-            .retain(|id, _| installed.iter().any(|keep| keep == id));
+        self.by_app.retain(|id, _| matched.contains(id.as_str()));
         before - self.by_app.len()
     }
     pub fn serialize(&self) -> String {
@@ -1189,5 +1221,49 @@ mod proof24_tests {
             ClickAction::Focus(1),
             "foreign focus cycled to second"
         );
+    }
+}
+
+#[cfg(test)]
+mod chief0741_tests {
+    use super::*;
+
+    #[test]
+    fn chief0741_prune_matched_set_semantics() {
+        // Padded installed entries still match, duplicates and
+        // invalid/look-alike entries change nothing, removed
+        // pins keep pin order, and a huge installed list with
+        // the matches at the end prunes exactly the same.
+        let mut pins = PinStore::new();
+        for id in ["files", "mail", "chat", "gone"] {
+            pins.pin(id, id, None).unwrap();
+        }
+        let mut installed: Vec<String> = (0..20_000).map(|i| format!("other{i}")).collect();
+        installed.push("  mail  ".into());
+        installed.push("files".into());
+        installed.push("files".into());
+        installed.push("chat\u{200b}".into());
+        installed.push(" chat ".into());
+        let refs: Vec<&str> = installed.iter().map(|s| s.as_str()).collect();
+        assert_eq!(pins.prune(&refs), ["gone"]);
+        assert_eq!(
+            pins.pins()
+                .iter()
+                .map(|p| p.app_id.as_str())
+                .collect::<Vec<_>>(),
+            ["files", "mail", "chat"]
+        );
+        // Empty installed list prunes every pin (unchanged).
+        assert_eq!(pins.prune(&[]), ["files", "mail", "chat"]);
+
+        let mut lists = JumpLists::new();
+        lists.record_recent("files", "/a");
+        lists.record_recent("mail", "/b");
+        lists.record_recent("gone", "/c");
+        assert_eq!(lists.prune(&refs), 1);
+        assert!(lists.get("files").is_some());
+        assert!(lists.get("mail").is_some());
+        assert!(lists.get("gone").is_none());
+        assert_eq!(lists.prune(&[]), 2);
     }
 }

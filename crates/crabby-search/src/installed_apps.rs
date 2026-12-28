@@ -465,13 +465,17 @@ pub fn parse_desktop_entry(
         return None;
     }
     if let Some(env) = desktop_env {
-        let envs: Vec<&str> = env.split(':').filter(|e| !e.is_empty()).collect();
+        // Membership set: OnlyShowIn/NotShowIn are uncapped
+        // (a match past any count must still apply) and the
+        // environment list is caller-supplied, so the nested
+        // scan was list x envs on a hostile pair.
+        let envs: HashSet<&str> = env.split(':').filter(|e| !e.is_empty()).collect();
         if let Some(only) = &only_show_in {
-            if !only.iter().any(|w| envs.iter().any(|e| e == w)) {
+            if !only.iter().any(|w| envs.contains(w.as_str())) {
                 return None;
             }
         }
-        if not_show_in.iter().any(|w| envs.iter().any(|e| e == w)) {
+        if not_show_in.iter().any(|w| envs.contains(w.as_str())) {
             return None;
         }
     }
@@ -1631,5 +1635,40 @@ mod search6_tests {
         );
         let app = parse_info_plist(&plist, Path::new("/Applications/X.app")).unwrap();
         assert_eq!(app.name, "&".repeat(256));
+    }
+}
+
+#[cfg(test)]
+mod chief0741_tests {
+    use super::*;
+
+    #[test]
+    fn chief0741_show_in_env_set_semantics() {
+        // Match at the very end of both a long show-in list
+        // and a long environment list still applies, for
+        // OnlyShowIn (shows) and NotShowIn (hides); empty env
+        // segments are ignored exactly as before.
+        let fillers = (0..5_000)
+            .map(|i| format!("Env{i}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        let env = format!(
+            "::{}:GNOME:",
+            (0..5_000)
+                .map(|i| format!("Other{i}"))
+                .collect::<Vec<_>>()
+                .join(":")
+        );
+        let only = format!(
+            "[Desktop Entry]\nType=Application\nName=X\nExec=x\nOnlyShowIn={fillers};GNOME;\n"
+        );
+        assert!(parse_desktop_entry(&only, Path::new("/tmp/x.desktop"), Some(&env)).is_some());
+        let not = format!(
+            "[Desktop Entry]\nType=Application\nName=X\nExec=x\nNotShowIn={fillers};GNOME;\n"
+        );
+        assert!(parse_desktop_entry(&not, Path::new("/tmp/x.desktop"), Some(&env)).is_none());
+        let only_miss =
+            format!("[Desktop Entry]\nType=Application\nName=X\nExec=x\nOnlyShowIn={fillers};\n");
+        assert!(parse_desktop_entry(&only_miss, Path::new("/tmp/x.desktop"), Some(&env)).is_none());
     }
 }

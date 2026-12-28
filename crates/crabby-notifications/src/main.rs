@@ -2212,9 +2212,14 @@ fn draw_inbox(
                     }
                     map
                 });
+                // Revalidate the indexed id: if the center is
+                // ever mutated mid-draw (dismiss/remove inline
+                // in a card), a stale index must miss rather
+                // than draw the wrong card.
                 let Some(n) = index
                     .get(nid)
                     .and_then(|&i| app.center.items().get(i))
+                    .filter(|item| item.id == *nid)
                     .cloned()
                 else {
                     cy += card_h + space_token(8.0);
