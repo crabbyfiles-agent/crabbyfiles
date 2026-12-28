@@ -166,7 +166,11 @@ impl TargetHealth {
 
     pub fn used_percent(&self) -> Option<u64> {
         match (self.capacity_bytes, self.used_bytes) {
-            (Some(cap), Some(used)) if cap > 0 => Some(used.saturating_mul(100) / cap),
+            // u128: saturating the u64 product first made
+            // a hand-built full u64::MAX target read 1%.
+            (Some(cap), Some(used)) if cap > 0 => {
+                Some(u64::try_from(used as u128 * 100 / cap as u128).unwrap_or(u64::MAX))
+            }
             _ => None,
         }
     }
@@ -806,5 +810,15 @@ mod tests {
             assert!(save_target_health(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1011_used_percent_exact_at_u64_extremes() {
+        let mut target = parse_target_spec("a|A|local|/tmp|1000|800|-|7").unwrap();
+        target.capacity_bytes = Some(u64::MAX);
+        target.used_bytes = Some(u64::MAX);
+        assert_eq!(target.used_percent(), Some(100));
+        target.used_bytes = Some(u64::MAX / 2);
+        assert_eq!(target.used_percent(), Some(49));
     }
 }

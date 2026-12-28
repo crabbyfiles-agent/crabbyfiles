@@ -569,11 +569,7 @@ pub struct EnvSettings {
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
-    match s {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
+    foundation::text::parse_bool(s)
 }
 
 impl Default for EnvSettings {

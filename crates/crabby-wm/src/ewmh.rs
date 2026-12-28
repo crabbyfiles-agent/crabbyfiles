@@ -649,6 +649,11 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
     if wm.windows.len() > crate::shell::MAX_SHELL_SCAN
         || wm.workspaces.len() > crate::shell::MAX_SHELL_SCAN
         || wm.monitors.len() > crate::shell::MAX_SHELL_SCAN
+        // chief1141: forged MRU/z lists were uncapped;
+        // every stale close_window retains over both, so
+        // a million-entry list made sync quadratic in it.
+        || wm.mru.len() > crate::shell::MAX_SHELL_SCAN
+        || wm.z_order.len() > crate::shell::MAX_SHELL_SCAN
     {
         return;
     }
@@ -755,6 +760,8 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
     // quadratic in a forged model.
     let ws_ids: std::collections::HashSet<u64> = wm.workspaces.iter().map(|w| w.id).collect();
     let mon_ids: std::collections::HashSet<u64> = wm.monitors.iter().map(|m| m.id).collect();
+    // Ids whose upsert actually landed (chief1141).
+    let mut landed: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for win in windows {
         // Known desktop within the existing workspaces
         // lands there; sticky/unknown/out-of-range lands
@@ -784,7 +791,7 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
         // snapshot's megabyte strings must not be cloned
         // into the model (upsert sanitises again, bounded).
         let title = crate::shell::sanitize_display_text(&win.title, 256);
-        wm.upsert_external_window(crate::model::ExternalWindow {
+        let upserted = wm.upsert_external_window(crate::model::ExternalWindow {
             id: win.id,
             title: if title.is_empty() {
                 "(untitled)".to_string()
@@ -804,15 +811,25 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
             fullscreen: win.fullscreen,
             always_on_top: win.always_on_top,
         });
+        if upserted {
+            landed.insert(win.id);
+        } else {
+            // chief1141: refusals the pre-check above does
+            // not cover (ambiguous workspace/monitor, no
+            // monitor, duplicate existing records, window
+            // cap) left the stale twin in the model, and
+            // the existence filter below then counted it
+            // as synced/focusable. Quarantine it like an
+            // absent window; `landed` excludes it even
+            // when close refuses an ambiguous duplicate.
+            let _ = wm.close_window(win.id);
+        }
     }
     // Windows refused by upsert (contradictory flags, id
     // collisions) must leave no dangling z/mru/focus
     // entries (proof18): stacking/focus use only windows
     // that actually landed in the model.
-    let live: Vec<u64> = live
-        .into_iter()
-        .filter(|id| wm.window(*id).is_some())
-        .collect();
+    let live: Vec<u64> = live.into_iter().filter(|id| landed.contains(id)).collect();
     let live_set: std::collections::HashSet<u64> = live.iter().copied().collect();
     // Stacking: snapshot order is bottom-to-top and is the
     // whole truth, so rebuild rather than retain/sort the
@@ -2500,5 +2517,76 @@ mod wm9_tests {
         let names_after: Vec<String> = wm.workspaces.iter().map(|w| w.name.clone()).collect();
         assert_eq!(names_before, names_after);
         assert!(s2.summary().contains("? desktop(s)"), "{}", s2.summary());
+    }
+
+    #[test]
+    fn chief1141_sync_refuses_overcap_mru_z_and_quarantines_refused_upsert() {
+        let snapshot = |windows: Vec<EwmhWindow>, active: Option<u64>| EwmhSnapshot {
+            display: ":0".into(),
+            supported: true,
+            wm_name: None,
+            active_window: active,
+            current_desktop: Some(0),
+            desktop_count: Some(1),
+            desktop_names: vec!["one".into()],
+            workareas: Vec::new(),
+            windows,
+        };
+        // MRU or z one past the scan cap: refuse whole,
+        // model untouched.
+        for over_mru in [true, false] {
+            let mut wm = crate::model::demo_wm();
+            let before: Vec<u64> = wm.windows.iter().map(|w| w.id).collect();
+            if over_mru {
+                wm.mru = vec![999_999; crate::shell::MAX_SHELL_SCAN + 1];
+            } else {
+                wm.z_order = vec![999_999; crate::shell::MAX_SHELL_SCAN + 1];
+            }
+            let mru_before = wm.mru.clone();
+            let z_before = wm.z_order.clone();
+            sync_into(&mut wm, &snapshot(vec![win(101, Some(0))], Some(101)));
+            assert_eq!(
+                wm.windows.iter().map(|w| w.id).collect::<Vec<_>>(),
+                before,
+                "over_mru={over_mru}"
+            );
+            assert_eq!(wm.mru, mru_before);
+            assert_eq!(wm.z_order, z_before);
+            assert!(wm.window(101).is_none());
+        }
+        // Exactly at the cap sync proceeds and rebuilds.
+        let mut wm = crate::model::demo_wm();
+        wm.mru = vec![999_999; crate::shell::MAX_SHELL_SCAN];
+        sync_into(&mut wm, &snapshot(vec![win(101, Some(0))], Some(101)));
+        assert_eq!(wm.mru, vec![101]);
+        assert_eq!(wm.z_order, vec![101]);
+        assert_eq!(wm.focused, Some(101));
+
+        // Refused upsert (no monitor to place on): the
+        // stale twin must not survive as synced/focused.
+        let mut wm = crate::model::demo_wm();
+        let stale_id = wm.windows[0].id;
+        wm.monitors.clear();
+        wm.focused = Some(stale_id);
+        sync_into(
+            &mut wm,
+            &snapshot(vec![win(stale_id, Some(0))], Some(stale_id)),
+        );
+        assert!(wm.window(stale_id).is_none(), "stale twin kept");
+        assert!(!wm.mru.contains(&stale_id));
+        assert!(!wm.z_order.contains(&stale_id));
+        assert_ne!(wm.focused, Some(stale_id));
+
+        // Duplicate existing records: close refuses the
+        // ambiguous id, but it still must not enter
+        // MRU/z/focus as if it had landed.
+        let mut wm = crate::model::demo_wm();
+        let dup_id = wm.windows[0].id;
+        let twin = wm.windows[0].clone();
+        wm.windows.push(twin);
+        sync_into(&mut wm, &snapshot(vec![win(dup_id, Some(0))], Some(dup_id)));
+        assert!(!wm.mru.contains(&dup_id), "dup in mru {:?}", wm.mru);
+        assert!(!wm.z_order.contains(&dup_id));
+        assert_ne!(wm.focused, Some(dup_id));
     }
 }

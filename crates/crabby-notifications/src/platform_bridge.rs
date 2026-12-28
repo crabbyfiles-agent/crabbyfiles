@@ -596,13 +596,16 @@ pub fn parse_session_bus_address(addr: &str) -> Option<String> {
             return None;
         }
         let mut socket: Option<String> = None;
-        let mut seen_keys: Vec<&str> = Vec::new();
+        // Hash set (chief1111): one address part carries
+        // unbounded key=value pairs; the Vec scan was
+        // quadratic in a hostile DBUS address.
+        let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for kv in rest.split(',') {
             let (key, value) = kv.split_once('=')?;
             if !valid_name(key) || value.is_empty() || seen_keys.contains(&key) {
                 return None;
             }
-            seen_keys.push(key);
+            seen_keys.insert(key);
             match (is_unix, key) {
                 (true, "path" | "abstract") => {
                     if socket.is_some() || value.len() > 1024 {
@@ -1448,5 +1451,24 @@ mod depth2_bridge_hardening_tests {
             mac_payload(&notif(1, vec![], Some("im.received"))).category_identifier,
             "crabby.cat.im-received"
         );
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_bus_address_many_keys_duplicate_refused() {
+        let mut addr = String::from("unix:path=/run/user/1000/bus");
+        for i in 0..300 {
+            addr.push_str(&format!(",k{i}=v"));
+        }
+        assert_eq!(
+            parse_session_bus_address(&addr).as_deref(),
+            Some("/run/user/1000/bus")
+        );
+        addr.push_str(",k0=v2");
+        assert_eq!(parse_session_bus_address(&addr), None);
     }
 }

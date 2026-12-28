@@ -399,6 +399,7 @@ impl PreorderBook {
         let offer = self.get(app_id).ok_or_else(|| {
             format!("no preorder offer {app_id:?} recorded; refusing to guess one")
         })?;
+        offer.validate()?;
         if offer.state != OfferState::Open {
             return Err(format!(
                 "preorder offer {:?} is {}; only open offers can be reserved, refusing",
@@ -481,6 +482,7 @@ impl PreorderBook {
         let offer = self.get(app_id).ok_or_else(|| {
             format!("no preorder offer {app_id:?} recorded; refusing to guess one")
         })?;
+        offer.validate()?;
         let mut lines = vec![
             format!(
                 "Release plan for {:?} ({:?}): releases {}, state {}, price {}, deposit {}.",
@@ -876,5 +878,16 @@ mod tests {
                 .unwrap_err()
                 .contains("duplicate live reservations"));
         }
+    }
+
+    #[test]
+    fn chief1111_deposit_over_price_refuses_not_wraps() {
+        let mut book = PreorderBook::demo();
+        book.offers[0].deposit_cents = book.offers[0].price_cents + 1;
+        let app = book.offers[0].app_id.clone();
+        let reservations_before = book.reservations.len();
+        assert!(book.reserve(&app, "standard", false).is_err());
+        assert_eq!(book.reservations.len(), reservations_before);
+        assert!(book.release_plan(&app, "2026-12-28").is_err());
     }
 }

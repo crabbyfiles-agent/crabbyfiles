@@ -2394,6 +2394,20 @@ impl<'a> Cursor<'a> {
 /// model must not claim it tiled them — and focus follows
 /// a single activated, non-minimized toplevel.
 pub fn sync_into(wm: &mut Wm, snap: &ToplevelSnapshot) {
+    // chief1141: mirror EWMH sync's forged-model cap.
+    // Without it a model far past every real cap made
+    // sync hash/clone every window key, close stale
+    // windows quadratically, and retain/sort a forged
+    // z_order of any length. Refuse whole, before any
+    // mutation, like an over-cap snapshot.
+    if wm.windows.len() > crate::shell::MAX_SHELL_SCAN
+        || wm.workspaces.len() > crate::shell::MAX_SHELL_SCAN
+        || wm.monitors.len() > crate::shell::MAX_SHELL_SCAN
+        || wm.mru.len() > crate::shell::MAX_SHELL_SCAN
+        || wm.z_order.len() > crate::shell::MAX_SHELL_SCAN
+    {
+        return;
+    }
     let monitor = wm.primary_monitor().map(|m| m.id).unwrap_or(0);
     let current_ws = wm
         .primary_monitor()
@@ -2445,10 +2459,20 @@ pub fn sync_into(wm: &mut Wm, snap: &ToplevelSnapshot) {
     // either side there is no honest way to say which
     // window kept which workspace, so nothing is preserved
     // for that pair.
+    // chief1141: a forged model window's app/title can
+    // be megabyte strings; hashing/cloning them whole as
+    // map keys is unbounded work. A key past the snapshot
+    // caps (128/256 chars) can never equal a capped
+    // snapshot key, so skipping it preserves matching.
+    let key_within_caps = |w: &crate::model::Window| {
+        !w.app.is_empty()
+            && w.app.chars().take(129).count() <= 128
+            && w.title.chars().take(257).count() <= 256
+    };
     let mut previous_counts: std::collections::HashMap<(&str, &str), usize> =
         std::collections::HashMap::new();
     for w in &wm.windows {
-        if !w.app.is_empty() {
+        if key_within_caps(w) {
             *previous_counts
                 .entry((w.app.as_str(), w.title.as_str()))
                 .or_default() += 1;
@@ -2467,7 +2491,7 @@ pub fn sync_into(wm: &mut Wm, snap: &ToplevelSnapshot) {
         std::collections::HashMap::new();
     for w in &wm.windows {
         let key = (w.app.as_str(), w.title.as_str());
-        if !w.app.is_empty()
+        if key_within_caps(w)
             && previous_counts.get(&key) == Some(&1)
             && snapshot_counts.get(&key) == Some(&1)
         {
@@ -2492,6 +2516,8 @@ pub fn sync_into(wm: &mut Wm, snap: &ToplevelSnapshot) {
         let _ = wm.close_window(id);
     }
     let mut seen_handles = std::collections::BTreeSet::new();
+    // Ids whose upsert actually landed (chief1141).
+    let mut landed: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for (top, (app, title)) in toplevels
         .iter()
         .zip(&capped)
@@ -2504,7 +2530,7 @@ pub fn sync_into(wm: &mut Wm, snap: &ToplevelSnapshot) {
                 .remove(&(app.clone(), title.clone()))
                 .unwrap_or((current_ws, monitor))
         };
-        wm.upsert_external_window(ExternalWindow {
+        let upserted = wm.upsert_external_window(ExternalWindow {
             id: u64::from(top.handle),
             title: title.clone(),
             app: app.clone(),
@@ -2518,28 +2544,28 @@ pub fn sync_into(wm: &mut Wm, snap: &ToplevelSnapshot) {
             fullscreen: top.fullscreen,
             always_on_top: false,
         });
+        if upserted {
+            landed.insert(u64::from(top.handle));
+        } else {
+            // chief1141: a refused upsert left the stale
+            // twin in the model and the existence filter
+            // counted it as synced. Quarantine it like an
+            // absent window; `landed` excludes it even
+            // when close refuses an ambiguous duplicate.
+            let _ = wm.close_window(u64::from(top.handle));
+        }
     }
     // Quarantine refused records (proof21, mirroring EWMH
     // sync): a toplevel upsert refused (contradictory flags,
     // zero/colliding handle, unknown workspace/monitor) never
     // landed, so it must not enter z-order/MRU/focus.
-    live.retain(|id| wm.window(*id).is_some());
+    live.retain(|id| landed.contains(id));
     let live_set: std::collections::HashSet<u64> = live.iter().copied().collect();
-    // No stacking order in the protocol: enumeration order.
-    // Rank map + set membership keep this linear; a
-    // `contains`/`position` scan per window was quadratic
-    // on a forged snapshot.
-    let rank: std::collections::HashMap<u64, usize> =
-        live.iter().enumerate().map(|(i, id)| (*id, i)).collect();
-    wm.z_order.retain(|id| live_set.contains(id));
-    let in_z: std::collections::HashSet<u64> = wm.z_order.iter().copied().collect();
-    for id in &live {
-        if !in_z.contains(id) {
-            wm.z_order.push(*id);
-        }
-    }
-    wm.z_order
-        .sort_by_key(|id| rank.get(id).copied().unwrap_or(usize::MAX));
+    // No stacking order in the protocol: enumeration order
+    // is the whole truth, so rebuild z_order exactly
+    // (chief1141): retain+sort kept a forged z_order's
+    // duplicate entries for live ids.
+    wm.z_order = live.clone();
     // Focus evidence: exactly one activated toplevel and
     // it is not minimized. Several activated flags are
     // ambiguous — never guess one of them — and a
@@ -3510,6 +3536,77 @@ mod tests {
         feed(&mut t, msg(H2, 6, &[])).unwrap();
         sync_into(&mut wm, &t.toplevel_snapshot().unwrap());
         assert_eq!(wm.windows.len(), 1);
+    }
+
+    #[test]
+    fn chief1141_wayland_sync_caps_forged_model_and_quarantines_refused() {
+        let top = |handle: u32, minimized: bool, maximized: bool| WaylandToplevel {
+            handle,
+            app_id: "app".into(),
+            title: "Title".into(),
+            maximized,
+            minimized,
+            activated: true,
+            fullscreen: false,
+            outputs: Vec::new(),
+        };
+        let snap = |toplevels: Vec<WaylandToplevel>| ToplevelSnapshot {
+            toplevels,
+            outputs: Vec::new(),
+            seat: None,
+        };
+        // Over-cap forged MRU/z/windows: refuse whole,
+        // before any mutation.
+        for which in 0..3 {
+            let mut wm = crate::model::demo_wm();
+            let before: Vec<u64> = wm.windows.iter().map(|w| w.id).collect();
+            match which {
+                0 => wm.mru = vec![999_999; crate::shell::MAX_SHELL_SCAN + 1],
+                1 => wm.z_order = vec![999_999; crate::shell::MAX_SHELL_SCAN + 1],
+                _ => {
+                    let proto = wm.windows[0].clone();
+                    while wm.windows.len() <= crate::shell::MAX_SHELL_SCAN {
+                        let mut w = proto.clone();
+                        w.id = 900_000 + wm.windows.len() as u64;
+                        wm.windows.push(w);
+                    }
+                }
+            }
+            let windows_before = wm.windows.len();
+            sync_into(&mut wm, &snap(vec![top(H1, false, false)]));
+            assert_eq!(wm.windows.len(), windows_before, "which={which}");
+            assert!(wm.window(u64::from(H1)).is_none(), "which={which}");
+            if which == 2 {
+                assert_eq!(wm.windows[..before.len()].len(), before.len());
+            }
+        }
+        // Forged z duplicates for a live id are rebuilt
+        // away; enumeration order is the stacking truth.
+        let mut wm = crate::model::demo_wm();
+        wm.z_order = vec![u64::from(H1); 100];
+        sync_into(&mut wm, &snap(vec![top(H1, false, false)]));
+        assert_eq!(wm.z_order, vec![u64::from(H1)]);
+        assert_eq!(wm.focused, Some(u64::from(H1)));
+
+        // Refused upsert (contradictory flags) with a stale
+        // twin under the same handle: quarantined, never
+        // focused/MRU/z as if it had landed.
+        let mut wm = crate::model::demo_wm();
+        wm.windows[0].id = u64::from(H1);
+        wm.focused = Some(u64::from(H1));
+        sync_into(&mut wm, &snap(vec![top(H1, true, true)]));
+        assert!(wm.window(u64::from(H1)).is_none(), "stale twin kept");
+        assert!(!wm.mru.contains(&u64::from(H1)));
+        assert!(!wm.z_order.contains(&u64::from(H1)));
+        assert_ne!(wm.focused, Some(u64::from(H1)));
+
+        // Over-cap previous app/title keys never match and
+        // do not block a normal sync.
+        let mut wm = crate::model::demo_wm();
+        wm.windows[0].app = "a".repeat(100_000);
+        wm.windows[0].title = "t".repeat(100_000);
+        sync_into(&mut wm, &snap(vec![top(H1, false, false)]));
+        assert!(wm.window(u64::from(H1)).is_some());
     }
 
     #[test]

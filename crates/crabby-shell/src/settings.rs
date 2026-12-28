@@ -1233,14 +1233,23 @@ pub fn parse_passwd(text: &str) -> Vec<Account> {
         if f.len() < 4 {
             continue;
         }
-        let name_claimed = !claimed_names.insert(f[0]);
+        // Only identities that could ever be accepted need
+        // claiming (chief1111): an empty/control/whitespace
+        // name and an out-of-range uid are rejected on every
+        // later row too, so claiming them only grew the sets
+        // with the hostile file. Claimed uids are now
+        // bounded by the accepted 1000..60000 range; valid
+        // names from malformed rows still claim, as before.
+        let name_claimed = !f[0].is_empty()
+            && !f[0].chars().any(|c| c.is_control() || c.is_whitespace())
+            && !claimed_names.insert(f[0]);
         let ids = match (canonical(f[2]), canonical(f[3])) {
             (Some(uid), Some(gid)) => Some((uid, gid)),
             _ => None,
         };
         let uid_claimed = match ids {
-            Some((uid, _)) => !claimed_uids.insert(uid),
-            None => false,
+            Some((uid, _)) if (1000..60000).contains(&uid) => !claimed_uids.insert(uid),
+            _ => false,
         };
         if f.len() != 7 || name_claimed || uid_claimed {
             continue;
@@ -1267,6 +1276,15 @@ pub fn parse_passwd(text: &str) -> Vec<Account> {
             home: f[5].to_string(),
             shell: shell.to_string(),
         });
+        // Bounded collection: the 512 cap used to apply only
+        // after collecting (and allocating) every accepted
+        // row in a hostile file. Accepted uids are unique
+        // (claimed above), so periodically keeping the 512
+        // smallest uids is exactly the final sort+truncate.
+        if out.len() >= 1024 {
+            out.sort_by_key(|a| a.uid);
+            out.truncate(512);
+        }
     }
     out.sort_by_key(|a| a.uid);
     out.truncate(512);
@@ -1375,7 +1393,10 @@ pub fn parse_cups_printers(text: &str) -> Vec<String> {
         {
             if let Some(name) = rest.strip_suffix('>') {
                 let name = name.trim();
-                if !name.is_empty() && seen.insert(name.to_string()) {
+                // Contains-then-insert: a duplicate line must
+                // not allocate a String just to be dropped.
+                if !name.is_empty() && !seen.contains(name) {
+                    seen.insert(name.to_string());
                     out.push(name.to_string());
                 }
             }
@@ -1422,7 +1443,9 @@ pub fn parse_mimeapps(text: &str) -> Vec<(String, String)> {
             // (proof30); consumers must not see a twin that a
             // last-wins reader would resolve differently.
             let k = k.trim();
-            if !k.is_empty() && !id.is_empty() && seen.insert(k.to_string()) {
+            // Contains-then-insert, as in parse_cups_printers.
+            if !k.is_empty() && !id.is_empty() && !seen.contains(k) {
+                seen.insert(k.to_string());
                 out.push((k.to_string(), id.to_string()));
             }
         }
@@ -1934,9 +1957,8 @@ pub fn snapshot() -> Snapshot {
         }
     }
     // Printers (CUPS).
-    let cups_conf =
-        crate::read_text_capped(Path::new("/etc/cups/printers.conf"), 4 * 1024 * 1024)
-            .unwrap_or_default();
+    let cups_conf = crate::read_text_capped(Path::new("/etc/cups/printers.conf"), 4 * 1024 * 1024)
+        .unwrap_or_default();
     let printers = parse_cups_printers(&cups_conf);
     let system_default_printer = [
         home.join(".cups/lpoptions"),
@@ -1944,8 +1966,7 @@ pub fn snapshot() -> Snapshot {
     ]
     .iter()
     .find_map(|p| {
-        crate::read_text_capped(p, 1024 * 1024)
-            .and_then(|t| parse_lpoptions_default(&t))
+        crate::read_text_capped(p, 1024 * 1024).and_then(|t| parse_lpoptions_default(&t))
     });
     // Startup entries (user autostart; system count for context).
     let mut autostart = Vec::new();
@@ -2050,17 +2071,16 @@ pub fn snapshot() -> Snapshot {
         .ok()
         .filter(|v| !v.trim().is_empty())
         .or_else(|| {
-            crate::read_text_capped(Path::new("/etc/locale.conf"), 64 * 1024)
-                .and_then(|t| {
-                    t.lines().find_map(|l| {
-                        l.trim()
-                            .strip_prefix("LANG=")
-                            .map(|v| v.trim().trim_matches('"').to_string())
-                    })
+            crate::read_text_capped(Path::new("/etc/locale.conf"), 64 * 1024).and_then(|t| {
+                t.lines().find_map(|l| {
+                    l.trim()
+                        .strip_prefix("LANG=")
+                        .map(|v| v.trim().trim_matches('"').to_string())
                 })
+            })
         });
-    let keymap = crate::read_text_capped(Path::new("/etc/vconsole.conf"), 64 * 1024)
-        .and_then(|t| {
+    let keymap =
+        crate::read_text_capped(Path::new("/etc/vconsole.conf"), 64 * 1024).and_then(|t| {
             t.lines().find_map(|l| {
                 l.trim()
                     .strip_prefix("KEYMAP=")
@@ -5246,11 +5266,9 @@ pub fn set_default_app_mimes(mimes: &[&str], desktop_id: &str) -> std::io::Resul
     // Present-but-unreadable/oversize must not fall back to
     // empty and be overwritten, wiping every other default;
     // only a missing mimeapps.list starts empty.
-    let Some(mut text) = crate::read_text_capped(&path, 1024 * 1024).or_else(|| {
-        std::fs::symlink_metadata(&path)
-            .is_err()
-            .then(String::new)
-    }) else {
+    let Some(mut text) = crate::read_text_capped(&path, 1024 * 1024)
+        .or_else(|| std::fs::symlink_metadata(&path).is_err().then(String::new))
+    else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "mimeapps.list unreadable or oversize; refusing to overwrite it",
@@ -5269,11 +5287,9 @@ pub fn reset_default_apps() -> std::io::Result<()> {
     // Present-but-unreadable/oversize must not fall back to
     // empty and be overwritten, wiping every other default;
     // only a missing mimeapps.list starts empty.
-    let Some(mut text) = crate::read_text_capped(&path, 1024 * 1024).or_else(|| {
-        std::fs::symlink_metadata(&path)
-            .is_err()
-            .then(String::new)
-    }) else {
+    let Some(mut text) = crate::read_text_capped(&path, 1024 * 1024)
+        .or_else(|| std::fs::symlink_metadata(&path).is_err().then(String::new))
+    else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "mimeapps.list unreadable or oversize; refusing to overwrite it",
@@ -8863,5 +8879,79 @@ mod chief0741_tests {
         let controllers = parse_controllers(&dev);
         assert_eq!(controllers.len(), 20_000);
         assert_eq!(controllers[0], "Xbox pad 0");
+    }
+}
+
+#[cfg(test)]
+mod chief1011_tests {
+    use super::*;
+
+    #[test]
+    fn chief1011_controller_case_variant_dedupe() {
+        // Controller dedupe is exact-name: case variants are
+        // distinct rows (both kept, original spelling), exact
+        // duplicates collapse to the first, and a
+        // non-controller name is never marked seen (a later
+        // identical line is judged the same way). CUPS/mimeapps
+        // duplicate lines likewise keep the first only.
+        let text = "N: Name=\"Xbox Pad\"\n\
+                    N: Name=\"XBOX PAD\"\n\
+                    N: Name=\"Xbox Pad\"\n\
+                    N: Name=\"Keyboard\"\n\
+                    N: Name=\"Keyboard\"\n\
+                    N: Name=\"xbox pad\"\n";
+        assert_eq!(
+            parse_controllers(text),
+            ["Xbox Pad", "XBOX PAD", "xbox pad"]
+        );
+        assert_eq!(
+            parse_cups_printers("<Printer A>\n<Printer A>\n<Printer a>\n"),
+            ["A", "a"]
+        );
+        assert_eq!(
+            parse_mimeapps(
+                "[Default Applications]\ntext/html=a.desktop\ntext/html=b.desktop\nText/Html=c.desktop\n"
+            ),
+            [
+                ("text/html".to_string(), "a".to_string()),
+                ("Text/Html".to_string(), "c".to_string())
+            ]
+        );
+        // Bounded passwd collection: 512 smallest uids win,
+        // however many accepted rows follow.
+        let mut text = String::new();
+        for i in (0..5_000u32).rev() {
+            text.push_str(&format!(
+                "u{i}:x:{}:{}:U:/home/u{i}:/bin/bash\n",
+                1000 + i,
+                1000 + i
+            ));
+        }
+        let accounts = parse_passwd(&text);
+        assert_eq!(accounts.len(), 512);
+        assert_eq!(accounts[0].uid, 1000);
+        assert_eq!(accounts[511].uid, 1511);
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_passwd_claimed_identities() {
+        // A valid name on a malformed/out-of-range row still
+        // claims the name; a duplicate in-range uid claims
+        // against the later row; out-of-range uids never
+        // become acceptable by repetition.
+        let text = "claimed:x:10:10:C:/home/c:/bin/bash\n\
+                    claimed:x:1000:1000:C:/home/c:/bin/bash\n\
+                    first:x:1001:1001:F:/home/f:/bin/bash\n\
+                    second:x:1001:1001:S:/home/s:/bin/bash\n\
+                    low:x:10:10:L:/home/l:/bin/bash\n\
+                    low2:x:10:10:L:/home/l:/bin/bash\n";
+        let accounts = parse_passwd(text);
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].name, "first");
     }
 }

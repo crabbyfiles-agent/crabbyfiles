@@ -1736,6 +1736,22 @@ fn toggle(
     r
 }
 
+/// Look up `nid` through a previously built id->index map,
+/// revalidating the indexed slot: if the center was mutated
+/// after the index was built (dismiss/remove inline in a
+/// card), a stale index misses rather than returning the
+/// wrong notification.
+fn indexed_notification<'a>(
+    items: &'a [Notification],
+    index: &std::collections::HashMap<u64, usize>,
+    nid: u64,
+) -> Option<&'a Notification> {
+    index
+        .get(&nid)
+        .and_then(|&i| items.get(i))
+        .filter(|item| item.id == nid)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_inbox(
     app: &mut App,
@@ -2212,16 +2228,10 @@ fn draw_inbox(
                     }
                     map
                 });
-                // Revalidate the indexed id: if the center is
-                // ever mutated mid-draw (dismiss/remove inline
-                // in a card), a stale index must miss rather
-                // than draw the wrong card.
-                let Some(n) = index
-                    .get(nid)
-                    .and_then(|&i| app.center.items().get(i))
-                    .filter(|item| item.id == *nid)
-                    .cloned()
-                else {
+                // Revalidate the indexed id (see
+                // `indexed_notification`): a stale index must
+                // miss rather than draw the wrong card.
+                let Some(n) = indexed_notification(app.center.items(), index, *nid).cloned() else {
                     cy += card_h + space_token(8.0);
                     continue;
                 };
@@ -6474,5 +6484,55 @@ mod control_token_tests {
                 nominal * 2.0
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod chief1011_tests {
+    use super::*;
+
+    #[test]
+    fn chief1011_indexed_notification_revalidates_stale_index() {
+        // The draw-path index is revalidated against the live
+        // items: a fresh index resolves, an index built before
+        // a removal/reorder misses instead of returning the
+        // wrong card, and an out-of-range slot misses.
+        let app = App::new(
+            ThemeKind::Light,
+            true,
+            None,
+            None,
+            LocalClock::FixedOffsetMin(-300),
+            true,
+        );
+        let items: Vec<Notification> = app.center.items().to_vec();
+        assert!(items.len() >= 2, "demo seed too small");
+        let index: std::collections::HashMap<u64, usize> =
+            items.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+        for n in &items {
+            assert_eq!(
+                indexed_notification(&items, &index, n.id).map(|x| x.id),
+                Some(n.id)
+            );
+        }
+        assert!(indexed_notification(&items, &index, u64::MAX).is_none());
+        // Mutated after indexing: first item removed, every
+        // later slot now holds a different notification.
+        let shifted = &items[1..];
+        for n in shifted {
+            // Every shifted slot holds the *next* notification
+            // (or is out of range), so a revalidated lookup
+            // misses outright -- never the wrong card.
+            assert!(
+                indexed_notification(shifted, &index, n.id).is_none(),
+                "stale index returned the wrong card for {}",
+                n.id
+            );
+        }
+        assert!(indexed_notification(shifted, &index, items[0].id).is_none());
+        // Forged out-of-range slot.
+        let mut forged = index.clone();
+        forged.insert(items[0].id, usize::MAX);
+        assert!(indexed_notification(&items, &forged, items[0].id).is_none());
     }
 }

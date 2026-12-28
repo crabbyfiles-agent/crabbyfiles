@@ -820,7 +820,19 @@ pub fn lint_sheets(sheets: &[Sheet], policy: &LintPolicy) -> Result<LintReport, 
                     );
                 }
             }
-            if sheet.cf_match_count(rule) == 0 {
+            // An over-cap directly constructed Formula rule
+            // is refused by cf_match_count (0 is "not
+            // counted", not "matches nothing"), so it must
+            // not be reported stale.
+            let formula_over_cap = matches!(rule.kind, crate::sheet::CfKind::Formula(_))
+                && (u64::from(rule.hi.col).saturating_sub(u64::from(rule.lo.col)) + 1)
+                    .saturating_mul(
+                        u64::from(rule.hi.row).saturating_sub(u64::from(rule.lo.row)) + 1,
+                    )
+                    > crate::sheet::MAX_CF_RANGE_CELLS
+                && rule.hi.col >= rule.lo.col
+                && rule.hi.row >= rule.lo.row;
+            if !formula_over_cap && sheet.cf_match_count(rule) == 0 {
                 finding(
                     &mut out,
                     LintKind::EmptySheet,
@@ -856,14 +868,10 @@ pub fn lint_sheets(sheets: &[Sheet], policy: &LintPolicy) -> Result<LintReport, 
             }
             for rule in &sheet.dv_rules {
                 if let crate::sheet::DvKind::ListRange { lo, hi } = &rule.kind {
-                    let any = (lo.row..=hi.row).any(|row| {
-                        (lo.col..=hi.col).any(|col| {
-                            !matches!(
-                                sheet.value(crate::sheet::CellAddr::new(col, row)),
-                                CellValue::Empty
-                            )
-                        })
-                    });
+                    // Smaller domain: an over-cap directly
+                    // constructed list range must not scan
+                    // the grid for one present value.
+                    let any = sheet.range_has_present_value(*lo, *hi);
                     if !any {
                         finding(
                             &mut out,

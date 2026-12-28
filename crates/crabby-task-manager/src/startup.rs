@@ -1627,6 +1627,11 @@ pub fn parse_desktop_entry(text: &str) -> Option<ParsedDesktop> {
 /// otherwise the key is inserted right after the group header.
 /// A file with no `[Desktop Entry]` group gets one prepended.
 pub fn set_desktop_key(text: &str, key: &str, value: &str) -> String {
+    // A BOM must not hide the group header here either: the
+    // parser strips it, so a rewrite that prepended a second
+    // group would leave the original key winning on reparse
+    // while reporting success. The BOM itself is preserved
+    // in the output lines below.
     let new_line = format!("{key}={value}");
     // First pass: does the group already carry the key? If not,
     // the new line goes right after the group header so a human
@@ -1634,7 +1639,7 @@ pub fn set_desktop_key(text: &str, key: &str, value: &str) -> String {
     let mut in_group = false;
     let mut key_exists = false;
     for raw in text.lines() {
-        let line = raw.trim();
+        let line = raw.trim().strip_prefix('\u{FEFF}').unwrap_or(raw.trim());
         if line.starts_with('[') && line.ends_with(']') {
             in_group = line == "[Desktop Entry]";
             continue;
@@ -1650,7 +1655,7 @@ pub fn set_desktop_key(text: &str, key: &str, value: &str) -> String {
     let mut saw_group = false;
     let mut written = false;
     for raw in text.lines() {
-        let line = raw.trim();
+        let line = raw.trim().strip_prefix('\u{FEFF}').unwrap_or(raw.trim());
         if line.starts_with('[') && line.ends_with(']') {
             in_group = line == "[Desktop Entry]";
             saw_group |= in_group;
@@ -2047,7 +2052,11 @@ fn decode_xml_entities(text: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         let tail = &rest[at..];
-        let Some(end) = tail.find(';').filter(|e| *e <= 12) else {
+        // Search only the entity window: scanning the whole
+        // tail for ';' per '&' is quadratic on a string of
+        // bare ampersands (valid entities end within 12).
+        let window = &tail.as_bytes()[..tail.len().min(13)];
+        let Some(end) = window.iter().position(|b| *b == b';') else {
             out.push('&');
             rest = &tail[1..];
             continue;
@@ -3590,7 +3599,9 @@ pub fn set_plist_disabled(text: &str, disabled: bool) -> Result<String, String> 
     // `Disabled` key spelled with entities/CDATA still counts,
     // and a non-boolean value is refused even if the byte
     // scanner below would not recognise the key spelling.
+    let mut parsed_disabled_keys = 0usize;
     if let Some(dict) = parse_plist_dict(text) {
+        parsed_disabled_keys = dict.iter().filter(|(k, _)| k == "Disabled").count();
         if let Some(v) = plist_get(&dict, "Disabled") {
             if v.as_bool().is_none() {
                 return Err("the Disabled key does not hold a boolean; refusing to edit it".into());
@@ -3686,6 +3697,12 @@ pub fn set_plist_disabled(text: &str, disabled: bool) -> Result<String, String> 
         }
         pos = at + end_rel + 1;
     }
+    if occurrences.len() != parsed_disabled_keys {
+        // The parser sees a Disabled key the byte scanner
+        // cannot rewrite (entity/CDATA/attribute spelling):
+        // inserting another would create duplicate keys.
+        return Err("could not rewrite the Disabled key unambiguously; refusing to edit it".into());
+    }
     if occurrences.is_empty() {
         // Insert before the root dict's own close tag (found
         // structurally above), never before a `</dict>`
@@ -3697,7 +3714,12 @@ pub fn set_plist_disabled(text: &str, disabled: bool) -> Result<String, String> 
         out.push_str(&text[..root_close]);
         out.push_str(&format!("\t<key>Disabled</key>\n\t{want}\n"));
         out.push_str(&text[root_close..]);
-        return Ok(out);
+        return match parse_launch_agent(&out) {
+            Some(p) if p.disabled == disabled => Ok(out),
+            _ => {
+                Err("could not rewrite the Disabled key unambiguously; refusing to edit it".into())
+            }
+        };
     }
     // Rewrite back to front so earlier offsets stay valid:
     // first occurrence gets the new value, duplicates are cut.
@@ -3727,17 +3749,25 @@ pub fn set_plist_disabled(text: &str, disabled: bool) -> Result<String, String> 
 /// Case-insensitive substring filter over name, comment, exec
 /// and id — the same fields the tab shows.
 pub fn filter_startup<'a>(entries: &'a [StartupEntry], query: &str) -> Vec<&'a StartupEntry> {
-    let q = query.trim().to_ascii_lowercase();
+    // Bounded query and bounded field prefixes, like the
+    // process filter: an injected huge field must not be
+    // lowercased whole per entry per keystroke.
+    let q = crate::bounded::truncate_chars(query.trim(), 256).to_ascii_lowercase();
     if q.is_empty() {
         return entries.iter().collect();
     }
+    let contains = |field: &str| {
+        crate::bounded::truncate_chars(field, 8_192)
+            .to_ascii_lowercase()
+            .contains(&q)
+    };
     entries
         .iter()
         .filter(|e| {
-            e.name.to_ascii_lowercase().contains(&q)
-                || e.comment.to_ascii_lowercase().contains(&q)
-                || e.exec.to_ascii_lowercase().contains(&q)
-                || e.id.to_ascii_lowercase().contains(&q)
+            contains(&e.name)
+                || contains(&e.comment)
+                || contains(&e.exec)
+                || contains(&e.id)
                 || e.kind.label().to_ascii_lowercase().contains(&q)
         })
         .collect()
@@ -6163,5 +6193,44 @@ mod tests {
                 &[],
             );
         }
+    }
+
+    #[test]
+    fn chief1141_xml_entities_bare_ampersands_linear() {
+        let text = "&".repeat(200_000);
+        assert_eq!(decode_xml_entities(&text), text);
+        assert_eq!(
+            decode_xml_entities("&amp;&lt;&#65;&#x42;&bogus;"),
+            "&<AB&bogus;"
+        );
+        assert_eq!(decode_xml_entities("a & b; c"), "a & b; c");
+    }
+
+    #[test]
+    fn chief1141_bom_desktop_toggle_takes() {
+        let text = "\u{FEFF}[Desktop Entry]\nName=X\nExec=x\nHidden=true\n";
+        let out = set_desktop_key(text, "Hidden", "false");
+        assert_eq!(out.matches("Hidden=").count(), 1);
+        assert!(!parse_desktop_entry(&out).unwrap().hidden);
+        assert!(out.starts_with('\u{FEFF}'));
+    }
+
+    #[test]
+    fn chief1141_plist_disabled_entity_spelling_refused() {
+        for key in [
+            "<key>Dis&#97;bled</key>",
+            "<key><![CDATA[Disabled]]></key>",
+            "<key x=\"1\">Disabled</key>",
+        ] {
+            let text = format!(
+                "<plist><dict><key>Label</key><string>com.example.X</string>{key}<true/></dict></plist>"
+            );
+            assert!(set_plist_disabled(&text, false).is_err(), "{key}");
+        }
+        // Plain missing key still inserts and reads back.
+        let text = "<plist><dict><key>Label</key><string>com.example.X</string></dict></plist>";
+        let out = set_plist_disabled(text, true).unwrap();
+        assert!(parse_launch_agent(&out).unwrap().disabled);
+        assert_eq!(out.matches("<key>Disabled</key>").count(), 1);
     }
 }

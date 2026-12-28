@@ -811,14 +811,26 @@ pub fn plan_download_queue(
     now: i64,
 ) -> QueuePlan {
     let policy = policy.normalized();
+    // Past-cap candidates are accounted as held without
+    // preprocessing: canonicalizing/host-parsing every
+    // input URL before the cap check cloned and parsed
+    // unbounded hostile input the plan would never use.
     let mut work: Vec<Work> = candidates
         .iter()
         .enumerate()
         .map(|(index, candidate)| Work {
             index,
             tier: effective_tier(candidate, &policy, now),
-            host: queue_host(&candidate.url),
-            canonical: canonical_queue_url(&candidate.url, policy.allow_file_urls),
+            host: if index < MAX_QUEUE_CANDIDATES {
+                queue_host(&candidate.url)
+            } else {
+                String::new()
+            },
+            canonical: if index < MAX_QUEUE_CANDIDATES {
+                canonical_queue_url(&candidate.url, policy.allow_file_urls)
+            } else {
+                None
+            },
             kind: None,
             wait_reason: None,
             hold_reason: None,
@@ -1039,7 +1051,10 @@ pub fn plan_download_queue(
     for &i in &order {
         let kind = work[i].kind.expect("decided");
         let clean = sanitize_filename(&candidates[i].filename);
-        if kind == QueueDecisionKind::Terminal {
+        if kind == QueueDecisionKind::Terminal || i >= MAX_QUEUE_CANDIDATES {
+            // Over-limit candidates do not claim a target
+            // name: de-colliding them renamed in-cap
+            // candidates that shared their filename.
             target_of.insert(i, (clean, false));
             continue;
         }
@@ -1766,5 +1781,33 @@ mod tests {
         assert_eq!(plan.summary.candidates, 0);
         assert_eq!(plan.summary.next_retry_at, None);
         assert!(plan.start_ids().is_empty());
+    }
+
+    #[test]
+    fn chief1011_over_limit_candidates_not_preprocessed_or_renaming() {
+        // One in-cap candidate sharing a filename with the
+        // over-limit tail: the tail must not claim the name
+        // (renaming the in-cap download) and carries no
+        // parsed host.
+        let mut candidates: Vec<QueueCandidate> = (1..=MAX_QUEUE_CANDIDATES as u64)
+            .map(|id| cand(id, &format!("https://h{id}.example/f.zip")))
+            .collect();
+        candidates[0].filename = "shared.zip".into();
+        candidates[0].state = DownloadState::Paused;
+        let mut over = cand(9_999, "https://over.example/f.zip");
+        over.filename = "shared.zip".into();
+        // Ranked ahead of the in-cap held candidate, so it
+        // would claim the shared name first if de-collided.
+        over.priority = QueuePriority::Boost;
+        candidates.push(over);
+        let plan = plan_download_queue(&candidates, &QueuePolicy::default(), 2_000);
+        let first = plan.decision_for(1).unwrap();
+        assert_eq!(first.target_filename, "shared.zip");
+        assert!(!first.renamed);
+        let over = plan.decision_for(9_999).unwrap();
+        assert_eq!(over.kind, QueueDecisionKind::Hold);
+        assert_eq!(over.hold_reason, Some(HoldReason::OverLimit));
+        assert!(over.host.is_empty());
+        assert!(!over.renamed);
     }
 }

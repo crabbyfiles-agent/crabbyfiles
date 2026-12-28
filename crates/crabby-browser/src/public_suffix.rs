@@ -771,8 +771,16 @@ pub fn is_public_suffix(host: &str) -> bool {
         return false;
     }
     let normalized = normalized(host);
+    // chief1111: empty interior labels are invalid, not
+    // collapsed ("co..uk" is not "co.uk"); a single label
+    // ("com", "localhost") is itself a public suffix, so
+    // cookie Domain= gating on this alone cannot accept a
+    // supercookie domain.
+    if normalized.is_empty() || normalized.starts_with('.') || normalized.contains("..") {
+        return false;
+    }
     let labels = label_refs(&normalized);
-    public_suffix_count(&labels) == Some(labels.len())
+    labels.len() == 1 || public_suffix_count(&labels) == Some(labels.len())
 }
 
 /// Registrable domain (eTLD+1) from normalized labels: one
@@ -823,6 +831,16 @@ pub fn same_site(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_single_label_and_empty_labels() {
+        assert!(is_public_suffix("com"));
+        assert!(is_public_suffix("localhost"));
+        assert!(!is_public_suffix("co..uk"));
+        assert!(!is_public_suffix(".co.uk"));
+        assert!(is_public_suffix("co.uk"));
+        assert!(!is_public_suffix("example.com"));
+    }
 
     #[test]
     fn suffix_matching_pins_case_dots_exceptions_and_long_hosts() {

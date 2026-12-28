@@ -55,6 +55,424 @@ refused or truncated by an explicit bound, noted below.
   and model paths cap counts/bytes before materialising
   and use saturating arithmetic on crafted values.
 
+### Chief 1111 cycle 2026-12-28 lane 5: Shell/Settings/Search/notifications/quicksettings
+
+AI-assisted, Roshan-directed. No new dependencies; CI
+off; proof offline/headless, hardware owed. Closes
+Remy's APPROVE-WITH-NOTES on #2356 (no must-fixes) and
+continues the hostile-input audit. Semantics preserved;
+ordering, first-wins, and error counts pinned with
+`chief1111_*` tests.
+
+- #2356 notes: clippy allowance back on `draw_inbox`;
+  applet text overlay indexes an appended extra-prefix
+  line under its derived (trimmed, pre-`=`) key, matching
+  the old rescan for padded/`=`-carrying keys (registry
+  overlay already rejects such keys, now pinned);
+  accounts `parse_passwd` compacts tombstones so poison
+  cycles cannot grow the slot Vec past ~2x the live cap,
+  and settings `parse_passwd` only claims identities
+  that could ever be accepted (claimed uids bounded by
+  the accepted range); inbox stale-index pin asserts the
+  miss outright; applet replay seen-set is
+  contains-then-insert.
+- Settings quadratics over pub/forged lists: gaming
+  validate compat/game ids, input shortcut-id validate
+  plus chord-grouped `conflicts()` (pair order kept),
+  personalization pins/overrides, privacy app grants,
+  scheduler first-copy-wins scans, explorer folder-view
+  validate, notifications-settings allowed-app dedupe
+  and folded profile-id index in validate.
+- Bounded collection: gaming parse keeps only the first
+  cap-many distinct compat/game profiles (what
+  `normalized()` could ever keep) instead of
+  materialising every list line; bundle `parse_history`
+  rings the newest tail instead of collecting all lines.
+- Apps `install_plan` is iterative: a hostile dependency
+  chain no longer overflows the stack (20k-deep chain
+  pinned; post-order/cycle/missing errors unchanged);
+  plan restart/size use a first-per-id index.
+- Shell surfaces: workspace placement diff indexes,
+  tray-prefs seen/order sets, Start order rebuild
+  pin/folder indexes, launcher/Start/recommended
+  exec/name indexes with dedupe sets (recommended pushes
+  stop at the display limit they truncated to), and the
+  notification panel first-position index.
+- Config-editor import: seen-set duplicate check and a
+  single sort, replicating `set()` checks exactly
+  (corrupt first copy still lets a valid twin in).
+- Notifications: D-Bus session-bus address key dedupe is
+  a hash set; admin-group poison markers are a set.
+- Checked and left (already capped/indexed): applet
+  plans/probes bounded refusals, smart-folder validate,
+  tray D-Bus registry, digest/center models, search
+  index error paths, quicksettings persist/model.
+
+### Chief 1111 cycle 2026-12-28 lane 3: Backup/Office/Store hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Hostile directly constructed / crafted-import inputs now
+refuse, saturate, or read the smaller domain instead of
+panicking, wrapping, or scanning declared ranges; every
+fix pinned by a test.
+
+- Backup: JSON `\uXXXX` decoding is linear (direct slice,
+  not per-escape `skip`); catalog refresh validates before
+  pattern matching; queue/media/restore totals saturate,
+  restore deltas widen-and-clamp, quiet-window arithmetic
+  cannot underflow; directly constructed time-zone offsets
+  clamp to the valid range instead of panicking in
+  `abs()` / overflowing the DST addition.
+- Office sheet: over-cap directly constructed Formula CF
+  rules are refused in `cf_match_count` (closing the
+  #2359 disclosed gap; lint does not call them stale),
+  at-cap counts stay exact with a bounded translated-text
+  memo (volatile `RAND` never memoizes); AutoFilter is
+  bounded to the Excel grid on install, read, export, and
+  own-format save, and shifts with row/column insert and
+  delete; `range_stats` reads the cache for huge
+  rectangles; cumulative formula expansion is capped
+  (SUM/SUMPRODUCT/TEXTJOIN); CF percent/percentile/num
+  thresholds revalidate; `insert_row` at row `u32::MAX`
+  is a no-op instead of wrapping; CSV import streams
+  fields bounded to the grid and 1M non-empty cells.
+- Office regex: group-nesting and matcher-depth caps,
+  iterative single-char repeats and literal runs, so
+  hostile patterns/text error instead of overflowing the
+  stack; zero-width repeats keep general semantics.
+- Office import/own-format: PPTX duplicate slide parts
+  refuse and PPTX/ODP shapes are cumulatively capped;
+  CRABDECK/CRABDOC readers gain 64 MiB input and
+  slide/shape/chart-point/block/run/table-cell count caps;
+  chart specs revalidate forecast/intercept/error bounds;
+  `i64::MIN` thresholds refuse via `unsigned_abs` (CF
+  manager, solver, sparklines); UNIQUE/MODE.MULT use hash
+  indexes preserving first-appearance order.
+- Store: bundle apply-update checks the paid total before
+  mutating (no wrap-to-zero, book unchanged on refusal);
+  gift-code length refuses before scanning; preorder
+  reserve/release revalidate the offer (deposit over
+  price refuses); review summary and update-scheduling
+  findings no longer panic on directly constructed
+  invalid stars/windows; auto-update next-window scan is
+  computed once per plan, not per deferred update.
+### Chief 1241 lane 5: Compat/installer/recovery/redact hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Offline/headless proof only; real-hardware proof still owed.
+Semantics preserved except the hostile-input refusals noted.
+
+- Compat mimeapps: duplicate lookup indexed (was quadratic
+  on crafted files), handler lists capped at 64 (past the
+  cap the entry is poisoned whole), MIME keys over 255
+  bytes refused.
+- Compat gaming import: profile/game caps bind at insertion
+  (totals still named in the cap error), duplicate and
+  reference checks indexed, error collection capped at 128
+  with a dropped-count summary.
+- Installer manifest: rendered-manifest verification
+  refuses text over 1 MiB before hashing.
+- Installer shadow crypt: verification refuses presented
+  `rounds=` above 2,000,000 without hashing (a crafted
+  entry at the libxcrypt maximum was a CPU denial of
+  service); caller-chosen hashing counts unchanged.
+- Recovery prefs: poisoned-key and serialize duplicate
+  tracking indexed (was quadratic on crafted prefs).
+- Redact: consumer extra keys bounded to 256 keys of at
+  most 128 normalised characters, duplicates collapsed,
+  over-bound keys ignored like too-short keys; the
+  normalisation scan itself is bounded.
+
+### Chief 1141 cycle 2026-12-28 lane 1: Agent/auth/security hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Offline/headless proof only; real-hardware proof still owed.
+Semantics preserved except the hostile-input refusals noted.
+
+- Audit sequence exhaustion: the entry that takes seq
+  u64::MAX is recorded once, then recording stops and the
+  sticky audit error gates new work instead of minting
+  duplicate MAX seqs; a persistent log whose head is already
+  MAX fails closed at attach. `set_audit_file` is setup-time
+  only (once, before any entries): re-attaching no longer
+  resets next_seq into duplicate seqs or silently drops the
+  previous sink.
+- Quarantine: `QuarantineStore::default()` now matches
+  `new()` (derived Default minted id 0, the failure sentinel,
+  and serialized a registry its own parser refuses);
+  publicly pushed entries with id 0 or u64::MAX no longer
+  serialize into an unreadable registry.
+- Confirmation tokens: issuing near i64::MAX refuses with
+  InvalidTtl instead of saturating expiry into a record
+  already expired at its own issuance instant.
+- TOTP percent-decoding rejects "%+1"-style escapes
+  (from_str_radix accepted a leading '+' as hex).
+- Quadratic scans removed: grant sanitization dedupes via
+  HashSet (order preserved), lock readout counts emitted
+  chars incrementally, and approval blockers apply the
+  1200-char arguments cap before the duplicate-key JSON
+  scan, so oversized manually built views cannot force
+  quadratic work (still blocked, as too long).
+
+### Chief 1141 lane 3: task-manager / shell-dll / TLS hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Nearby JNI audited clean (no changes). TLS fixes are in the
+quarantined non-default `prototype` feature.
+
+- Task manager: injected/oversized state is capped at every
+  ingestion and export boundary (agent strings, tracker rows,
+  history, report listings, CSV/JSON, tree prefs, affinity
+  presets); quadratic scans removed (passwd duplicates,
+  net/disk dedupe, history prune, XML entity decode, .lnk
+  extra-data signatures, findings formatting); boundary
+  arithmetic saturates (selection/scroll deltas, CPU list,
+  state totals, capped reads); BOM .desktop toggle and
+  entity-spelled plist `Disabled` keys no longer report
+  success without taking effect.
+- Shell DLL: VP8L periodic-transform scan now has a 2 MiB
+  per-file aggregate budget across chunks/frames (was
+  ~625M scan iterations from ~2,000 crafted VP8L chunks
+  in one RIFF); exhaustion refuses rather than skipping.
+- TLS prototype: failed SPKI classification is cached
+  (serial-varied duplicates no longer re-pay point
+  validation); EKU OID count capped at 64 and extension
+  count at 128 with hash-set duplicate checks (was
+  quadratic on a ~60 KiB EKU value); server chain shape
+  caps are checked before parsing chain certs.
+
+### Chief 1141 cycle 2026-12-28 lane 2: launcher/login/lock/wm hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Offline/headless proof only; real-hardware proof still owed.
+Semantics preserved except the hostile-input refusals noted.
+
+- Launcher: search refuses >32 distinct tokens whole instead of
+  silently widening results; category/slug caps bind before and
+  inside expansion; discovered working_dir capped/spoof-checked;
+  name folds capped; Windows-component reasons fully deduped;
+  env-var expansion output capped at the command ceiling;
+  parser size caps precede content scans; launch display bounded
+  by plan ceilings with redaction judged before the cap; preview
+  tokens wrap past u64::MAX skipping zero/live tokens.
+- Login: identity length checked before whole-string scans;
+  remembered lookups reject over-cap values unscanned;
+  lexical_normalize no longer quadratic on deep `..` runs;
+  disambiguated labels stay unique through collision chains at
+  the length cap; identity sort uses a cached key.
+- Lock: batch/agent label disambiguation no longer clones the
+  skeleton set per row (quadratic at the shown cap); forged
+  node-id char counts bounded.
+- WM: persist serialize/deserialize membership checks are hash
+  sets, not quadratic scans at restore caps; EWMH and Wayland
+  sync refuse forged over-cap MRU/z (Wayland: all collections)
+  whole and quarantine refused upserts instead of counting a
+  stale twin as synced/focusable; workspace/monitor resolution
+  refuses over-cap forged collections unscanned; retile_all
+  caps distinct forged workspaces; framebuffer geometry
+  validates scale and clamps dimensions/pixels.
+- 26 new chief1141_* boundary tests pin the fixes.
+
+### Chief 1111 cycle 2026-12-28 lane 1: Browser hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Offline/headless proof only; real-hardware proof still owed.
+Semantics preserved except the hostile-input refusals noted.
+
+- Counter exhaustion: extension tabs seed/decode/replace at
+  i64::MAX no longer panics or wraps into reused ids
+  (allocation preflighted, no partial mutation); reading
+  list and restore stores renumber crafted u64::MAX ids on
+  load and refuse allocation at the exhausted sentinel
+  instead of reusing MAX as a duplicate; bookmarks/downloads
+  likewise refuse at MAX. Reload count saturates.
+- Web storage load is O(1) accounting per line (was quadratic
+  rescanning the origin per line) and charges duplicate keys
+  by delta only; total entry count capped at 262,144 on load
+  and set so empty entries cannot grow unbounded.
+- Site-isolation key parses the URL: IPv6 origins no longer
+  all key to "https://[", userinfo/case no longer pollute the
+  key, opaque (file/data) origins key per-URL by hash.
+- Public suffix: a single label ("com", "localhost") is a
+  public suffix (cookie Domain= supercookie gate), and empty
+  interior labels ("co..uk") are invalid, not collapsed.
+- URLPattern: concrete host percent-decodes exactly once
+  ("example%252ecom" no longer matches "example.com");
+  over-u32 port digit strings are rejected instead of
+  canonicalizing to port 0.
+- Transport security truncations fail closed: Referrer-Policy
+  scans all tokens (last recognized wins past 16 junk tokens),
+  padded X-Frame-Options DENY is honored, and an over-cap
+  Permissions-Policy denies the sensitive default-self
+  features instead of dropping a late restriction.
+- Header injection: multipart part Content-Type and boundary
+  are validated at the encoder (invalid values fall back,
+  never interpolate CR/LF); WebSocket request head strips
+  control characters from key/origin/cookie.
+- Favicon candidates are byte-capped per URL (data: by the
+  icon cap, others 8 KiB), not count-only. Download
+  unique_path sanitizes its filename itself, so a hostile
+  "../x" cannot escape the target directory via the public
+  API. Autofill profile deserialize bounds scan and value
+  length; IPv6 loopback origins allow autofill again and
+  userinfo cannot spoof localhost. DOM arena shadow/template
+
+### Chief 1011 cycle 2026-12-28 lane 4: Backup/Office/Store -- #2340 fix-forward
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Fix-forward for Remy's post-merge REQUEST CHANGES on
+#2340 (comment 8154234011); semantics preserved except
+where a hostile directly constructed input is now
+counted/refused correctly instead of wrapping, noted
+below.
+
+- Office defined names: the overlap audit no longer
+  scans the whole active set per step. It sweeps by
+  column with the active set indexed by row-lo in a
+  segment tree augmented with maximum row-hi, expiring
+  by column-hi from a min-heap -- O((n + reported
+  pairs) log n) on disjoint ranges, where the old
+  peak-axis sweep was quadratic on 2N single cells (N
+  across row 1 plus N down one far column) and
+  N^1.5 on a k-by-k grid. Both shapes pinned, plus
+  real overlaps buried in a grid. The peak-estimate
+  `hi + 1` is gone with the axis choice.
+- Office sheet: `declared_range_cells` widens before
+  subtracting/adding and saturates the product, so a
+  directly constructed full-width rule
+  (`lo=(0,0)`, `hi=(u32::MAX,0)`) no longer wraps to
+  area 0 and skips CF/DV. Same-class u32 span sites
+  widened: CF/DV add paths (quiet variants included),
+  DV list-range shape check, clipboard copy/fill,
+  chart series extraction, agent pivot/chart range
+  bounds, ODS range materialisation bound, and
+  formula ROWS/COLUMNS/INDEX/array/IFS geometry over
+  directly inserted named ranges, and `CellAddr::name`
+  at the coordinate extremes. Full-width spans
+  now refuse at the caps instead of wrapping under
+  them.
+- Office DV: `dv_invalid_cells` counts absent
+  forbids-blanks cells by rectangle-union area
+  (segment-tree sweep) minus present cells, and
+  generates only the first `limit` row-major
+  addresses, so a forbids-blanks rule over a huge
+  declared range no longer scans its whole range.
+  The returned subset is the row-major first `limit`
+  on every scan path (collect, sort, truncate), not a
+  scan-order subset. List-range membership, dropdown
+  choices, and the lint blank-source check read the
+  smaller of declared range and value cache. The
+  displaced `dv_invalid_cells` doc comment is
+  restored. Known remaining gap, unchanged: an
+  over-cap directly constructed Formula CF rule
+  still scans its declared range in `cf_match_count`
+  (add-path rules are capped).
+- Store/backup percents: download-queue `percent` and
+  target-health `used_percent` divide in u128 instead
+  of saturating the u64 product first (a hand-built
+  u64::MAX/u64::MAX entry read 1%, now 100%).
+- Pins strengthened per the review notes: DV
+  outside-exclusion now uses values actually invalid
+  under the rule; pivot row percents are asserted on
+  each row's own line in both renderers (swap-proof);
+  region-pricing variance boundary is pinned above
+  the old u64 overflow point. The chief 0741 lane-4
+  changelog sheet bullet is reworded to disclose its
+  Formula CF and forbids-blanks exceptions, and its
+  truncated region-pricing bullet is completed.
+### Chief 1011 cycle 2026-12-28 lane 1: Browser -- Remy #2338 fix-forward, hostile-input audit
+
+AI-assisted (Muse chief lane), Roshan-directed. No new
+dependencies; CI off. Fix-forward for Remy's post-merge
+REQUEST CHANGES on #2338 (comment 8154295453), plus the
+continued hostile-input audit of `crates/crabby-browser`.
+Semantics preserved except where a hostile input is now
+refused by an explicit bound, noted below.
+
+- Find-in-page: the match cap now binds retained
+  (post-whole-word-filter) matches; whole-word is decided
+  inline, so a run of intra-word matches no longer hides a
+  later standalone match.
+- Declarative net request candidate index: the out-link
+  walk breaks at an already-stamped node (its chain was
+  stamped with it), ending per-position chain walks for
+  nested-suffix literals. Host-suffix probing only
+  lowercases/hashes suffixes short enough to be a bucket
+  key. `apply_substitution` enforces the template cap
+  itself and refuses crafted out-of-range group ranges.
+- Reader extraction rewritten single-pass: no more
+  whole-document lowercasing per dropped element or
+  per-paragraph rescans (both quadratic); nested chrome
+  no longer leaks, unclosed final block keeps its text.
+- Menus: exhausted-sequence state round-trips across
+  extensions (restore no longer trips create's counter
+  guard); auto-id allocation checks a set, not a scan per
+  candidate.
+- Session: `MAX_TABS` binds every live path (new tab,
+  open, duplicate, restore-closed), returning `None` at
+  the cap without consuming a closed tab.
+- Content-script planning: candidate+skipped
+  materialization is bounded before generation
+  (`MAX_PLAN_CANDIDATES`); past it the plan refuses whole.
+- Reporting: total endpoint-group/NEL-policy caps across
+  origins, hand-built groups re-validated at registration,
+  report-id counter reserves `u64::MAX`, persisted stats
+  saturate instead of panicking.
+- Notifications: total stored-byte budget keeps issued
+  state reloadable; generated-id exhaustion refuses
+  instead of looping; permission map capped with a named
+  refusal.
+- Download queue: over-limit candidates are no longer
+  URL-preprocessed or allowed to claim target filenames.
+- Permissions-Policy: a sensitive feature's restriction
+  evicts a junk member instead of being dropped at the
+  feature cap.
+- Pins: install `audit_dropped` saturation and decode
+  wording; bookmarks/downloads crafted `next_id` decode
+  refusal (already sound, now pinned). 15 new
+  `chief1011_*` tests; full crate suite offline:
+  1,182 lib + 21 bin passed, 1 ignored. Headless/offline
+  proof only; hardware proof still owed.
+### Chief 1011 cycle 2026-12-28 lane 5: Shell/Settings/Search/notifications/quicksettings -- review notes closed, parser quadratics
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Closes Remy's post-merge notes on #2337 and continues the
+same hostile-input audit. Semantics preserved throughout;
+ordering, first-wins and dropped/error counts are pinned.
+
+- Pins added: registry `replay_overrides` first-row-wins,
+  sound `device_by_id` duplicate-id first-wins (through a
+  validate path that actually checks devices, both ways),
+  controller exact-name dedupe (case variants kept), and
+  the notifications inbox stale-index revalidation, now a
+  pure `indexed_notification` helper the draw path calls.
+- Empty-stored prunes (launch history, taskbar pins, jump
+  lists) return without walking the installed list; the
+  registry text-overlay, registry replay, applet
+  text-overlay and sound device indexes are only built
+  when something will consult them.
+- CUPS/mimeapps dedupe is contains-then-insert, so a
+  duplicate line allocates nothing. Wording corrected: the
+  tray sigma sweep pins classification against the std
+  probe for every char in its ranges and stream folding
+  for the non-spoof, non-whitespace subset; the
+  search-history cap is now asserted, not just claimed.
+- Same-class quadratics fixed: applet `text_overlay_known`
+  first-line index (appended extra-prefix lines stay
+  findable), applet replay seen-set, accounts passwd
+  indexed live set with tombstones (poison frees the name,
+  not the uid; cap counts live entries), settings passwd
+  bounded collection (512 smallest uids, no
+  cap-after-collect), scheduler indexed id grouping, and
+  seen-sets in the accounts/multitasking/storage/
+  personalization/time-language/system-update/network/
+  privacy/remote/search settings parsers, `parse_ip_brief`,
+  `parse_timedatectl_show`, `parse_os_release`, display
+  validation, and taskbar primary-click window dedupe --
+  all places unknown or forged entries were inserted into
+  a Vec and rescanned per line/row.
+
+
 ### Chief 0741 cycle 2026-12-28 lane 2: Explorer/catalog -- XMP/PDF quadratics, collections, trash prune
 
 AI-assisted, Roshan-directed. No new dependencies; CI off.
@@ -135,10 +553,17 @@ restored.
   and data-validation invalid-cell scans iterate whichever
   domain is smaller -- declared range area vs value cache /
   cell set -- so a tiny rule on a huge sheet no longer
-  scans every cached cell, while a directly constructed
-  whole-grid rule still cannot force a grid scan.
-  Row-major order (float sums) and empty-cell semantics
-  unchanged; inverted ranges count nothing.
+  scans every cached cell, and a directly constructed
+  whole-grid rule cannot force a grid scan for those
+  aggregates. Two disclosed exceptions at the time: an
+  over-cap directly constructed Formula CF rule still
+  scanned its declared range in `cf_match_count`, and a
+  forbids-blanks DV rule still scanned its whole declared
+  range (bounded only by the add-path cap); both are
+  addressed for DV in the chief 1011 lane-4 entry above,
+  the Formula CF gap remains. Row-major order (float
+  sums) and empty-cell semantics unchanged; inverted
+  ranges count nothing.
 - Office defined names: same-sheet overlap audit sweeps
   the axis with the smaller peak active set instead of
   pairwise checks; overlap lines keep global entry order.
@@ -153,6 +578,7 @@ restored.
 - Store region pricing: converted estimates saturate
   instead of wrapping for hand-built huge price/rate, and
   the variance check compares in u128 (exact +20%
+  boundary preserved at huge magnitudes).
 ### Chief 0741 lane 3: Mail/Calendar/Notes -- #2315 residuals + next quadratic bundle
 
 AI-assisted (AI:X chief lane, Muse), Roshan-directed.

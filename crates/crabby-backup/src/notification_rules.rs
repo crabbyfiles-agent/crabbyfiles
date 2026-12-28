@@ -218,7 +218,9 @@ impl NotificationRule {
         } else if self.quiet_end > self.quiet_start {
             self.quiet_end - self.quiet_start
         } else {
-            1440 - self.quiet_start + self.quiet_end
+            1440u64
+                .saturating_sub(self.quiet_start)
+                .saturating_add(self.quiet_end)
         }
     }
 }
@@ -651,6 +653,14 @@ pub fn save_notification_rules(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_extreme_quiet_window_no_underflow() {
+        let mut book = NotificationRulesBook::demo();
+        book.entries[0].quiet_start = u64::MAX;
+        book.entries[0].quiet_end = 0;
+        assert_eq!(book.entries[0].quiet_minutes(), 0);
+    }
 
     #[test]
     #[cfg(unix)]

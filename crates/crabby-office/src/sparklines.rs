@@ -179,7 +179,7 @@ impl Sparkline {
                 .trim()
                 .parse()
                 .map_err(|_| format!("sparkline value {part:?} wants a whole number; refusing"))?;
-            if n.abs() > MAX_VALUE {
+            if n.unsigned_abs() > MAX_VALUE as u64 {
                 return Err(format!("sparkline value {n} over {MAX_VALUE}; refusing"));
             }
             out.push(n);
@@ -574,6 +574,12 @@ mod tests {
     #[test]
     fn bounds_refuse() {
         assert!(SparklinesBook::parse_spec("S", "0", "2B|line|A1:B1|1.2|yes|active").is_err());
+        assert!(SparklinesBook::parse_spec(
+            "S",
+            "0",
+            "B2|line|A1:B1|-9223372036854775808|yes|active"
+        )
+        .is_err());
         assert!(SparklinesBook::parse_spec("S", "0", "B2|winloss|A1:B1|1.2|yes|active").is_err());
         assert!(SparklinesBook::parse_spec("S", "0", "B2|area|A1:B1|1.2|yes|active").is_err());
     }
