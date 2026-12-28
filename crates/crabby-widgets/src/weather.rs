@@ -76,9 +76,19 @@ fn is_invisible_format_char(c: char) -> bool {
 
 /// Strip control/bidi characters, collapse whitespace, cap.
 pub fn sanitize_weather_text(text: &str, max_chars: usize) -> String {
+    // Display text cap: a caller-supplied astronomical
+    // max_chars is not an allocation licence, and the scan
+    // is bounded like the media sanitizer (an unbounded
+    // invisible-char prefix was walked whole, and the cap
+    // check recounted the output per character: quadratic).
+    let max_chars = max_chars.min(4096);
     let mut out = String::new();
+    let mut out_chars = 0usize;
     let mut last_space = true; // also trims leading space
-    for c in text.chars() {
+    for c in text
+        .chars()
+        .take(max_chars.saturating_mul(4).saturating_add(64).max(16_384))
+    {
         let invisible = is_invisible_format_char(c);
         // Directional/line-separator controls separate words
         // ("Evil\u{202e}Town" -> "Evil Town"); other invisible
@@ -88,16 +98,18 @@ pub fn sanitize_weather_text(text: &str, max_chars: usize) -> String {
             continue;
         }
         if c.is_control() || c.is_whitespace() || separator {
-            if !last_space {
+            if !last_space && out_chars < max_chars {
                 out.push(' ');
+                out_chars += 1;
                 last_space = true;
             }
             continue;
         }
-        if out.chars().count() >= max_chars {
+        if out_chars >= max_chars {
             break;
         }
         out.push(c);
+        out_chars += 1;
         last_space = false;
     }
     out.trim().to_string()
@@ -2645,5 +2657,23 @@ mod proof24_tests {
         // Observation an hour in the future is refused, not
         // labelled updated now.
         assert!(parse_forecast(body, "Bethlehem, PA", -3_600).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof1711_tests {
+    use super::*;
+
+    #[test]
+    fn proof1711_sanitize_weather_bounded() {
+        // Astronomical caller cap is clamped; invisible-char
+        // prefix past the scan budget is not walked whole.
+        let out = sanitize_weather_text(&"a".repeat(100_000), usize::MAX);
+        assert_eq!(out.chars().count(), 4096);
+        let junk = format!("{}Oslo", "\u{200b}".repeat(100_000));
+        assert_eq!(sanitize_weather_text(&junk, 80), "");
+        let junk = format!("{}Oslo", "\u{200b}".repeat(100));
+        assert_eq!(sanitize_weather_text(&junk, 80), "Oslo");
+        assert_eq!(sanitize_weather_text("  New   York  ", 80), "New York");
     }
 }
