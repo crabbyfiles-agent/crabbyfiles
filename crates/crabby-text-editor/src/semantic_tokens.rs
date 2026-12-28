@@ -1415,7 +1415,7 @@ mod proof_tests {
             foundation::checksum::xorshift64star_next(&mut self.0)
         }
         fn below(&mut self, n: usize) -> usize {
-            (self.next() % n.max(1) as u64) as usize
+            foundation::checksum::below_max1(self.next(), n)
         }
     }
 
