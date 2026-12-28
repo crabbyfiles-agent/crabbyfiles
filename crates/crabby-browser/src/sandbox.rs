@@ -57,11 +57,18 @@ impl RendererPolicy {
 /// chief1111: parse properly -- the old split-on-':' keyed
 /// every IPv6 origin to "https://[", polluted the key with
 /// userinfo, and preserved scheme case. Opaque origins
-/// (file/data/about/unparseable) key per-URL by hash so
-/// unrelated opaque documents never share a process.
+/// (file/data/about/blob/view-source/unparseable) key per-URL
+/// by hash so unrelated opaque documents never share a process,
+/// even when the parser yields a host (`file://server/...`).
 pub fn isolation_key(url: &str) -> String {
     match crate::url::parse_absolute(url) {
-        Some(parsed) if !parsed.host.is_empty() => {
+        Some(parsed)
+            if !parsed.host.is_empty()
+                && !matches!(
+                    parsed.scheme.as_str(),
+                    "file" | "data" | "about" | "blob" | "view-source"
+                ) =>
+        {
             let site = crate::public_suffix::registrable_domain(&parsed.host)
                 .unwrap_or_else(|| parsed.host.clone());
             let site = if site.contains(':') {
@@ -99,6 +106,33 @@ mod tests {
         assert_ne!(
             isolation_key("data:text/html,a"),
             isolation_key("data:text/html,b")
+        );
+    }
+    #[test]
+    fn opaque_schemes_key_per_url_even_with_host() {
+        // Host-form opaque URLs must not share a process key just
+        // because the parser yields a non-empty host.
+        assert_ne!(
+            isolation_key("file://localhost/a.html"),
+            isolation_key("file://localhost/b.html")
+        );
+        assert_ne!(
+            isolation_key("file://server/share/a.html"),
+            isolation_key("file://server/share/b.html")
+        );
+        assert_ne!(
+            isolation_key("blob:https://example.com/11111111-1111-1111-1111-111111111111"),
+            isolation_key("blob:https://example.com/22222222-2222-2222-2222-222222222222")
+        );
+        assert_ne!(
+            isolation_key("view-source:https://example.com/a"),
+            isolation_key("view-source:https://example.com/b")
+        );
+        assert_ne!(isolation_key("about:blank"), isolation_key("about:srcdoc"));
+        // Tuple origins still key by site.
+        assert_eq!(
+            isolation_key("https://www.example.com/a"),
+            isolation_key("https://api.example.com/b")
         );
     }
     #[test]
