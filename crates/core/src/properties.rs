@@ -2629,7 +2629,17 @@ fn png_text_entry_capped(chunk: &PngChunk, cap: u64) -> Option<(String, String)>
     let nul = body.iter().position(|&b| b == 0)?;
     let keyword = String::from_utf8_lossy(&body[..nul]).into_owned();
     let value = match &chunk.chunk_type {
-        b"tEXt" => body[nul + 1..].iter().map(|&b| b as char).collect(),
+        b"tEXt" => {
+            // Uncompressed: refuse before collecting when the
+            // Latin-1 expansion (up to 2 bytes/char) would pass
+            // the cap, same as the inflate branches.
+            let raw = &body[nul + 1..];
+            let expanded: u64 = raw.iter().map(|&b| if b < 0x80 { 1 } else { 2 }).sum();
+            if expanded > cap {
+                return None;
+            }
+            raw.iter().map(|&b| b as char).collect()
+        }
         b"zTXt" => {
             // keyword\0 compression-method(0=deflate) compressed text
             let compressed = body.get(nul + 2..)?;
@@ -2649,7 +2659,16 @@ fn png_text_entry_capped(chunk: &PngChunk, cap: u64) -> Option<(String, String)>
                 let raw = crate::archive::inflate_capped(text, cap).ok()?;
                 String::from_utf8_lossy(&raw).into_owned()
             } else {
-                String::from_utf8_lossy(text).into_owned()
+                // Uncompressed iTXt: lossy conversion can expand
+                // invalid sequences; bound input by cap first.
+                if text.len() as u64 > cap {
+                    return None;
+                }
+                let value = String::from_utf8_lossy(text).into_owned();
+                if value.len() as u64 > cap {
+                    return None;
+                }
+                value
             }
         }
         _ => return None,
@@ -2657,6 +2676,7 @@ fn png_text_entry_capped(chunk: &PngChunk, cap: u64) -> Option<(String, String)>
     Some((keyword, value.trim().to_string()))
 }
 
+#[cfg(test)]
 fn png_text_entry(chunk: &PngChunk) -> Option<(String, String)> {
     png_text_entry_capped(chunk, PNG_TEXT_MAX_BYTES)
 }
@@ -10013,6 +10033,25 @@ mod tests {
         let tags = read_png_tags(&write_png(&chunks)).unwrap();
         assert!(tags.fields.iter().any(|(_, v)| v == "someone"));
         assert!(!tags.fields.iter().any(|(_, v)| v.len() > 1024));
+        // Uncompressed branches obey the same cap: a tEXt
+        // past the per-value cap (Latin-1 expansion counts)
+        // and an uncompressed iTXt past it are refused.
+        let mut body = b"Title\0".to_vec();
+        body.extend(vec![b'A'; (PNG_TEXT_MAX_BYTES as usize) + 1]);
+        assert!(png_text_entry(&PngChunk {
+            chunk_type: *b"tEXt",
+            body
+        })
+        .is_none());
+        let mut body = b"Title\0".to_vec();
+        body.extend(vec![0xE9u8; (PNG_TEXT_MAX_BYTES as usize) / 2 + 1]);
+        assert!(png_text_entry(&PngChunk {
+            chunk_type: *b"tEXt",
+            body
+        })
+        .is_none());
+        let big_itxt = build_itxt("Author", &"B".repeat((PNG_TEXT_MAX_BYTES as usize) + 1));
+        assert!(png_text_entry(&big_itxt).is_none());
         // PDF object-number saturation.
         assert_eq!(u32::MAX.saturating_add(1), u32::MAX);
     }

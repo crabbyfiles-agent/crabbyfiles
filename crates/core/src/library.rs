@@ -588,8 +588,12 @@ impl<'a> RootSet<'a> {
                 // segments (components() already normalizes
                 // internal `.` away, so it cannot count them).
                 let bytes = path.as_os_str().as_encoded_bytes();
+                // Platform separator only: on Unix a backslash
+                // is an ordinary name byte, so `.\\` is a real
+                // component, not a dot segment.
+                let is_separator = |b: u8| b == b'/' || (cfg!(windows) && b == b'\\');
                 let dot_bound = bytes
-                    .split(|&b| b == b'/' || b == b'\\')
+                    .split(|&b| is_separator(b))
                     .filter(|segment| *segment == b".")
                     .count();
                 let mut normalized_depth = path.components().count();
@@ -616,7 +620,7 @@ impl<'a> RootSet<'a> {
                             .unwrap_or(&[])
                             .iter()
                             .copied()
-                            .filter(|&b| b != b'/' && b != b'\\');
+                            .filter(|&b| !is_separator(b));
                         let is_dot_segment =
                             segment.next() == Some(b'.') && segment.next().is_none();
                         if !is_dot_segment {
@@ -3927,5 +3931,25 @@ mod chief1611_tests {
             ],
         );
         assert!(collection.evaluate().is_empty());
+    }
+
+    #[test]
+    fn fix2425_root_set_backslash_dot_components() {
+        // >8 roots forces ancestor probing. On Unix `.\\`
+        // and `\\.` are ordinary components, not dot
+        // segments; membership must match starts_with.
+        let mut roots = vec![PathBuf::from("/x")];
+        for i in 1..=8 {
+            roots.push(PathBuf::from(format!("/a{i}")));
+        }
+        let set = RootSet::new(&roots);
+        for path in ["/x/.\\/y", "/x/\\./y", "/x/./y", "/x/y"] {
+            assert_eq!(
+                set.contains(Path::new(path)),
+                Path::new(path).starts_with("/x"),
+                "{path}"
+            );
+        }
+        assert!(!set.contains(Path::new("/q/.\\/y")));
     }
 }
