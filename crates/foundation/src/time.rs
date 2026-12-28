@@ -88,6 +88,20 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// Days since 1970-01-01 for a civil date whose month may be
+/// out of range, preserving the legacy wrapper mapping the
+/// per-crate copies shared (`mp = (month + 9) % 12`, with the
+/// year shifted only for `month <= 2`): pick the canonical
+/// month with the same `mp`, and offset the year so
+/// [`days_from_civil`]'s own Jan/Feb shift lands on the same
+/// base year.
+pub fn days_from_civil_any_month(year: i64, month: u32, day: u32) -> i64 {
+    let mp = month.wrapping_add(9) % 12;
+    let canonical_month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let canonical_year = year + i64::from(canonical_month <= 2) - i64::from(month <= 2);
+    days_from_civil(canonical_year, canonical_month, day)
+}
+
 /// Civil (year, month, day) for days since 1970-01-01
 /// (Hinnant inverse). No clamping, as above.
 pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
@@ -116,8 +130,9 @@ pub fn utc_stamp(year: i32, month: u32, day: u32, hour: u32, minute: u32, second
 #[cfg(test)]
 mod tests {
     use super::{
-        civil_from_days, days_from_civil, days_in_month, freshness_label, is_leap_year, now_unix,
-        now_unix_u64, snapshot_age_secs, snapshot_is_stale, utc_stamp,
+        civil_from_days, days_from_civil, days_from_civil_any_month, days_in_month,
+        freshness_label, is_leap_year, now_unix, now_unix_u64, snapshot_age_secs,
+        snapshot_is_stale, utc_stamp,
     };
 
     #[test]
@@ -125,6 +140,27 @@ mod tests {
         assert_eq!(utc_stamp(2026, 12, 28, 4, 30, 5), "20261228T043005Z");
         assert_eq!(utc_stamp(1970, 1, 1, 0, 0, 0), "19700101T000000Z");
         assert_eq!(utc_stamp(999, 2, 3, 4, 5, 6), "09990203T040506Z");
+    }
+
+    #[test]
+    fn any_month_preserves_legacy_out_of_range_mapping() {
+        assert_eq!(days_from_civil_any_month(1970, 1, 1), 0);
+        assert_eq!(
+            days_from_civil_any_month(2026, 13, 1),
+            days_from_civil(2027, 1, 1)
+        );
+        assert_eq!(
+            days_from_civil_any_month(2026, 0, 1),
+            days_from_civil(2025, 12, 1)
+        );
+        assert_eq!(
+            days_from_civil_any_month(2026, 14, 15),
+            days_from_civil(2027, 2, 15)
+        );
+        assert_eq!(
+            days_from_civil_any_month(2026, u32::MAX, 15),
+            days_from_civil(2026, 11, 15)
+        );
     }
 
     #[test]
