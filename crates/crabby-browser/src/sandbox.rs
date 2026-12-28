@@ -102,6 +102,36 @@ mod tests {
         );
     }
     #[test]
+    fn opaque_schemes_key_per_url_even_with_host() {
+        // Host-form opaque URLs must not share a process key just
+        // because the parser yields a non-empty host.
+        assert_ne!(
+            isolation_key("file://localhost/a.html"),
+            isolation_key("file://localhost/b.html")
+        );
+        assert_ne!(
+            isolation_key("file://server/share/a.html"),
+            isolation_key("file://server/share/b.html")
+        );
+        assert_ne!(
+            isolation_key("blob:https://example.com/11111111-1111-1111-1111-111111111111"),
+            isolation_key("blob:https://example.com/22222222-2222-2222-2222-222222222222")
+        );
+        assert_ne!(
+            isolation_key("view-source:https://example.com/a"),
+            isolation_key("view-source:https://example.com/b")
+        );
+        assert_ne!(
+            isolation_key("about:blank"),
+            isolation_key("about:srcdoc")
+        );
+        // Tuple origins still key by site.
+        assert_eq!(
+            isolation_key("https://www.example.com/a"),
+            isolation_key("https://api.example.com/b")
+        );
+    }
+    #[test]
     fn deny_by_default() {
         let p = RendererPolicy::for_origin("https://example.com");
         assert!(!p.allows("network") && !p.allows("filesystem") && !p.allows("anything"));
