@@ -384,6 +384,21 @@ Semantics preserved except the hostile-input refusals noted.
   API. Autofill profile deserialize bounds scan and value
   length; IPv6 loopback origins allow autofill again and
   userinfo cannot spoof localhost. DOM arena shadow/template
+  allocation respects the node cap; picker directory listing
+  caps at 10,000 entries. Follow-up from the same audit:
+  autofill loopback judged on the parsed host (userinfo/
+  backslash spellings cannot spoof it), snapshot form-secret
+  filter judges the cleaned name/label it stores, local-search
+  host rules see through userinfo/port, HTML entity decoding
+  searches only the entity window (was quadratic), empty
+  Service-Worker-Allowed no longer widens scope to root, and
+  service-worker hex decode is byte-wise (non-ASCII crafted
+  state panicked on a UTF-8 boundary).
+  Editor focus cycling saturates on crafted extremes. JS
+  lexer line continuations accept every LineTerminator
+  (CR/CRLF/U+2028/U+2029, not just LF), and header entry
+  lists built from the network/construction cap entry
+  count at `MAX_ARRAY` like the `append()` method.
 
 ### Chief 1011 cycle 2026-12-28 lane 4: Backup/Office/Store -- #2340 fix-forward
 

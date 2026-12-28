@@ -128,8 +128,17 @@ pub fn normalize_url(raw: &str) -> String {
 }
 
 pub fn host_of(url: &str) -> String {
+    // chief1111: parsed host -- userinfo/port spellings must
+    // not evade blocked/boosted host rules.
+    if let Some(parsed) = crate::url::parse_absolute(url) {
+        return parsed.host.to_ascii_lowercase();
+    }
     let rest = url.split("://").nth(1).unwrap_or(url);
-    rest.split(['/', '?', '#'])
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    authority
+        .trim_start_matches('[')
+        .split([':', ']'])
         .next()
         .unwrap_or("")
         .to_ascii_lowercase()
@@ -378,6 +387,13 @@ pub fn extract_results(html: &str, engine_name: &str, engine_host: &str) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_host_of_strips_userinfo_and_port() {
+        assert_eq!(host_of("https://x@blocked.example/"), "blocked.example");
+        assert_eq!(host_of("https://blocked.example:443/"), "blocked.example");
+        assert_eq!(host_of("https://[::1]:8080/"), "::1");
+    }
 
     fn r(url: &str, rank: usize, engine: &str) -> SearchResult {
         SearchResult {
