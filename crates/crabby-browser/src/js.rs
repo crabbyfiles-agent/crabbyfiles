@@ -154,6 +154,14 @@ pub const MAX_SCRIPTS: usize = 64;
 pub const MAX_SCRIPT_BYTES: usize = 512 * 1024;
 const MAX_STRING: usize = 1024 * 1024;
 const MAX_ARRAY: usize = 1_000_000;
+/// Retained console output bounds. Console lines are kept
+/// for the shell/report, so an uncapped `console.log` loop
+/// over a cap-sized string retained gigabytes well inside
+/// the step budget (console output is not script-observable,
+/// so dropping past the cap changes no JS semantics).
+const MAX_CONSOLE_LINES: usize = 1_000;
+const MAX_CONSOLE_BYTES: usize = 1024 * 1024;
+const MAX_CONSOLE_LINE_BYTES: usize = 8 * 1024;
 /// Hostile-page stack guard: weighted recursive-descent
 /// budget. Parser frames differ hugely in size (measured
 /// in debug builds: statement frames ~28 KiB, primary
@@ -1264,16 +1272,28 @@ fn iterator_next(data: &Rc<RefCell<IteratorData>>) -> Value {
                 None => Step::Done,
             },
             IterSource::EntryList(owner, kind) => {
-                let pairs = entry_list_entries(owner).unwrap_or_default();
-                match pairs.get(index) {
-                    Some((key, value)) => Step::Value(match kind {
-                        IterKind::Keys => Value::Str(key.clone()),
-                        IterKind::Values => Value::Str(value.clone()),
-                        IterKind::Entries => {
-                            Value::arr(vec![Value::Str(key.clone()), Value::Str(value.clone())])
-                        }
-                    }),
+                // Read only the current pair: cloning the
+                // whole entry list per step made spread /
+                // iteration quadratic. `index` addresses the
+                // underlying pair array; malformed pairs skip.
+                match entry_list_array(owner) {
                     None => Step::Done,
+                    Some(items) => {
+                        let items = items.borrow();
+                        match items.get(index) {
+                            Some(item) => match entry_pair_strings(item) {
+                                Some((key, value)) => Step::Value(match kind {
+                                    IterKind::Keys => Value::Str(key),
+                                    IterKind::Values => Value::Str(value),
+                                    IterKind::Entries => {
+                                        Value::arr(vec![Value::Str(key), Value::Str(value)])
+                                    }
+                                }),
+                                None => Step::Skip,
+                            },
+                            None => Step::Done,
+                        }
+                    }
                 }
             }
             IterSource::Snapshot(values, kind) => {
@@ -1602,7 +1622,19 @@ fn regex_allowed(prev: Option<&Tok>) -> bool {
     }
 }
 
+/// Template-literal nesting cap for the lexer. Each nested
+/// `${ `...` }` level rescans and copies the remaining
+/// source and recurses, so uncapped nesting in a 512 KiB
+/// script was quadratic copying plus ~85k-deep recursion
+/// (stack overflow abort, not a catchable SyntaxError).
+/// The parser's depth budget only applies after lexing.
+const MAX_TEMPLATE_DEPTH: usize = 64;
+
 fn lex(source: &str) -> Result<Vec<Tok>, String> {
+    lex_depth(source, 0)
+}
+
+fn lex_depth(source: &str, template_depth: usize) -> Result<Vec<Tok>, String> {
     let chars: Vec<char> = source.chars().collect();
     let mut toks = Vec::new();
     let mut i = 0usize;
@@ -1722,7 +1754,9 @@ fn lex(source: &str) -> Result<Vec<Tok>, String> {
                     break;
                 }
                 if ch == '\\' {
-                    out.push(read_escape(&chars, &mut i)?);
+                    if let Some(escaped) = read_escape(&chars, &mut i)? {
+                        out.push(escaped);
+                    }
                 } else {
                     out.push(ch);
                 }
@@ -1747,7 +1781,9 @@ fn lex(source: &str) -> Result<Vec<Tok>, String> {
                     }
                     i += 1;
                     if ch == '\\' {
-                        lit.push(read_escape(&chars, &mut i)?);
+                        if let Some(escaped) = read_escape(&chars, &mut i)? {
+                            lit.push(escaped);
+                        }
                     } else {
                         lit.push(ch);
                     }
@@ -1792,7 +1828,12 @@ fn lex(source: &str) -> Result<Vec<Tok>, String> {
                 i += 1; // closing }
                 toks.push(Tok::Punct("+".into()));
                 toks.push(Tok::Punct("(".into()));
-                let inner_toks = lex(&inner)?;
+                if template_depth >= MAX_TEMPLATE_DEPTH {
+                    return Err(format!(
+                        "template literal nesting exceeds the {MAX_TEMPLATE_DEPTH}-level Crabby subset cap"
+                    ));
+                }
+                let inner_toks = lex_depth(&inner, template_depth + 1)?;
                 toks.extend(inner_toks.into_iter().filter(|t| *t != Tok::Eof));
                 toks.push(Tok::Punct(")".into()));
                 // Loop continues; the next literal (possibly
@@ -1843,12 +1884,21 @@ fn lex(source: &str) -> Result<Vec<Tok>, String> {
     Ok(toks)
 }
 
-fn read_escape(chars: &[char], i: &mut usize) -> Result<char, String> {
+/// Read one escape after a backslash. `None` for a line
+/// continuation (`\<newline>`), which produces no character
+/// (the old code recursed once per continuation -- a string
+/// of repeated continuations recursed ~256k deep in a
+/// 512 KiB script and overflowed the stack -- and wrongly
+/// emitted the following characters as literal text).
+fn read_escape(chars: &[char], i: &mut usize) -> Result<Option<char>, String> {
     let Some(&ch) = chars.get(*i) else {
         return Err("unterminated escape".into());
     };
     *i += 1;
-    Ok(match ch {
+    if ch == '\n' {
+        return Ok(None);
+    }
+    Ok(Some(match ch {
         'n' => '\n',
         't' => '\t',
         'r' => '\r',
@@ -1891,9 +1941,8 @@ fn read_escape(chars: &[char], i: &mut usize) -> Result<char, String> {
                     .unwrap_or('\u{fffd}')
             }
         }
-        '\n' => return read_escape(chars, i).or(Ok('\0')),
         other => other,
-    })
+    }))
 }
 
 // ------------------------------------------------------------------ AST
@@ -4423,6 +4472,10 @@ pub struct Interp<'d> {
     sw_skip_waiting: bool,
     globals: EnvRef,
     pub console: Vec<String>,
+    /// Running retained-console byte total + truncation
+    /// latch (see `MAX_CONSOLE_*`).
+    console_bytes: usize,
+    console_truncated: bool,
     pub alerts: Vec<String>,
     pub navigation: Option<String>,
     steps: u64,
@@ -4628,6 +4681,8 @@ impl<'d> Interp<'d> {
             sw_skip_waiting: false,
             globals: Env::root(),
             console: Vec::new(),
+            console_bytes: 0,
+            console_truncated: false,
             alerts: Vec::new(),
             navigation: None,
             steps: 0,
@@ -4664,6 +4719,35 @@ impl<'d> Interp<'d> {
         };
         interp.install_globals();
         interp
+    }
+
+    /// Retain one console line under the `MAX_CONSOLE_*`
+    /// bounds: overlong lines are truncated at a char
+    /// boundary, and past the line/byte caps further lines
+    /// are dropped after a single truncation notice.
+    fn push_console(&mut self, mut line: String) {
+        if self.console_truncated {
+            return;
+        }
+        if line.len() > MAX_CONSOLE_LINE_BYTES {
+            let mut cut = MAX_CONSOLE_LINE_BYTES;
+            while cut > 0 && !line.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            line.truncate(cut);
+            line.push_str("... [truncated]");
+        }
+        if self.console.len() >= MAX_CONSOLE_LINES
+            || self.console_bytes.saturating_add(line.len()) > MAX_CONSOLE_BYTES
+        {
+            self.console_truncated = true;
+            let notice = "warn: console output truncated (Crabby JS subset cap)".to_string();
+            self.console_bytes = self.console_bytes.saturating_add(notice.len());
+            self.console.push(notice);
+            return;
+        }
+        self.console_bytes += line.len();
+        self.console.push(line);
     }
 
     fn tick(&mut self) -> JsResult<()> {
@@ -4724,6 +4808,8 @@ impl<'d> Interp<'d> {
             sw_skip_waiting: false,
             globals: runtime.globals,
             console: Vec::new(),
+            console_bytes: 0,
+            console_truncated: false,
             alerts: Vec::new(),
             navigation: None,
             steps: 0,
@@ -4783,6 +4869,8 @@ impl<'d> Interp<'d> {
             sw_skip_waiting: false,
             globals: runtime.globals,
             console: Vec::new(),
+            console_bytes: 0,
+            console_truncated: false,
             alerts: Vec::new(),
             navigation: None,
             steps: 0,
@@ -6633,8 +6721,9 @@ impl<'d> Interp<'d> {
             }
             "Headers" => {
                 let mut entries: Vec<(String, String)> = Vec::new();
+                let mut index: HashMap<String, usize> = HashMap::new();
                 for (name, value) in pairs_from_init(&arg0).map_err(type_error)? {
-                    entries_append(EntryListKind::Headers, &mut entries, &name, &value)
+                    entries_append_headers_indexed(&mut entries, &mut index, &name, &value)
                         .map_err(type_error)?;
                 }
                 make_entry_list(EntryListKind::Headers, entries)
@@ -7743,15 +7832,56 @@ fn resolve_module_url(specifier: &str, referrer: &str) -> Result<String, String>
 
 // ---------------------------------------------------------- regex values
 
-fn char_slice(text: &str, start: usize, end: usize) -> String {
-    text.chars().skip(start).take(end - start).collect()
+/// Char-index slicing over one text, built once per regex
+/// operation. The old `char_slice` rescanned from the start
+/// (`chars().skip(start)`) for every match/group/segment, so
+/// a global operation with ~100k matches over a cap-sized
+/// string did ~10^10 char steps in a single native call.
+/// ASCII text slices by byte index directly; other text
+/// precomputes char byte offsets once.
+struct CharSlicer<'a> {
+    text: &'a str,
+    /// Byte offset per char index, plus a final sentinel;
+    /// `None` for ASCII (char index == byte index).
+    offsets: Option<Vec<usize>>,
+    char_len: usize,
+}
+
+impl<'a> CharSlicer<'a> {
+    fn new(text: &'a str) -> Self {
+        if text.is_ascii() {
+            CharSlicer {
+                text,
+                offsets: None,
+                char_len: text.len(),
+            }
+        } else {
+            let mut offsets: Vec<usize> = text.char_indices().map(|(byte, _)| byte).collect();
+            let char_len = offsets.len();
+            offsets.push(text.len());
+            CharSlicer {
+                text,
+                offsets: Some(offsets),
+                char_len,
+            }
+        }
+    }
+
+    fn slice(&self, start: usize, end: usize) -> String {
+        let start = start.min(self.char_len);
+        let end = end.min(self.char_len).max(start);
+        match &self.offsets {
+            None => self.text[start..end].to_string(),
+            Some(offsets) => self.text[offsets[start]..offsets[end]].to_string(),
+        }
+    }
 }
 
 /// The `groups` object for a match: `undefined` when the
 /// pattern has no named groups, else one property per named
 /// group (string value, or `undefined` when it did not
 /// participate), in definition order.
-fn groups_object(text: &str, found: &crate::regex::Match) -> Value {
+fn groups_object(slicer: &CharSlicer, found: &crate::regex::Match) -> Value {
     if found.named_groups.is_empty() {
         return Value::Undefined;
     }
@@ -7763,7 +7893,7 @@ fn groups_object(text: &str, found: &crate::regex::Match) -> Value {
                 (
                     name.clone(),
                     match range {
-                        Some((start, end)) => Value::Str(char_slice(text, *start, *end)),
+                        Some((start, end)) => Value::Str(slicer.slice(*start, *end)),
                         None => Value::Undefined,
                     },
                 )
@@ -7772,24 +7902,22 @@ fn groups_object(text: &str, found: &crate::regex::Match) -> Value {
     )
 }
 
-fn match_object(text: &str, found: &crate::regex::Match) -> Value {
-    let mut pairs: Vec<(String, Value)> = vec![(
-        "0".into(),
-        Value::Str(char_slice(text, found.start, found.end)),
-    )];
+fn match_object(slicer: &CharSlicer, found: &crate::regex::Match) -> Value {
+    let mut pairs: Vec<(String, Value)> =
+        vec![("0".into(), Value::Str(slicer.slice(found.start, found.end)))];
     for (i, group) in found.groups.iter().enumerate() {
         pairs.push((
             (i + 1).to_string(),
             match group {
-                Some((start, end)) => Value::Str(char_slice(text, *start, *end)),
+                Some((start, end)) => Value::Str(slicer.slice(*start, *end)),
                 None => Value::Undefined,
             },
         ));
     }
     pairs.push(("length".into(), Value::Num((found.groups.len() + 1) as f64)));
     pairs.push(("index".into(), Value::Num(found.start as f64)));
-    pairs.push(("input".into(), Value::Str(text.to_string())));
-    pairs.push(("groups".into(), groups_object(text, found)));
+    pairs.push(("input".into(), Value::Str(slicer.text.to_string())));
+    pairs.push(("groups".into(), groups_object(slicer, found)));
     Value::obj(pairs)
 }
 
@@ -7831,6 +7959,18 @@ fn regexp_all_matches(
     text: &str,
     global: bool,
 ) -> JsResult<Vec<crate::regex::Match>> {
+    regexp_all_matches_limited(re, text, global, None)
+}
+
+/// `early_stop`: stop after that many matches instead of
+/// scanning the whole text (split with a small limit must
+/// not pay for every match in a cap-sized string).
+fn regexp_all_matches_limited(
+    re: &RegExpValue,
+    text: &str,
+    global: bool,
+    early_stop: Option<usize>,
+) -> JsResult<Vec<crate::regex::Match>> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let mut from = 0usize;
@@ -7847,6 +7987,9 @@ fn regexp_all_matches(
                 };
                 out.push(found);
                 if !global {
+                    break;
+                }
+                if early_stop.is_some_and(|stop| out.len() >= stop) {
                     break;
                 }
                 if out.len() > 100_000 {
@@ -7868,8 +8011,7 @@ fn regexp_all_matches(
 /// when the pattern has no named groups or has no closing
 /// `>`; with named groups, an unknown or non-participating
 /// name expands to the empty string (JS GetSubstitution).
-fn expand_replacement(template: &str, text: &str, found: &crate::regex::Match) -> String {
-    let chars: Vec<char> = template.chars().collect();
+fn expand_replacement(chars: &[char], slicer: &CharSlicer, found: &crate::regex::Match) -> String {
     let mut out = String::new();
     let mut i = 0;
     while i < chars.len() {
@@ -7884,15 +8026,15 @@ fn expand_replacement(template: &str, text: &str, found: &crate::regex::Match) -
                 i += 2;
             }
             '&' => {
-                out.push_str(&char_slice(text, found.start, found.end));
+                out.push_str(&slicer.slice(found.start, found.end));
                 i += 2;
             }
             '`' => {
-                out.push_str(&char_slice(text, 0, found.start));
+                out.push_str(&slicer.slice(0, found.start));
                 i += 2;
             }
             '\'' => {
-                out.push_str(&char_slice(text, found.end, text.chars().count()));
+                out.push_str(&slicer.slice(found.end, slicer.char_len));
                 i += 2;
             }
             '<' => {
@@ -7907,7 +8049,7 @@ fn expand_replacement(template: &str, text: &str, found: &crate::regex::Match) -
                         if let Some((_, Some((start, end)))) =
                             found.named_groups.iter().find(|(n, _)| *n == name)
                         {
-                            out.push_str(&char_slice(text, *start, *end));
+                            out.push_str(&slicer.slice(*start, *end));
                         }
                         i += 2 + offset + 1;
                     }
@@ -7929,7 +8071,7 @@ fn expand_replacement(template: &str, text: &str, found: &crate::regex::Match) -
                 }
                 if group >= 1 && group <= found.groups.len() {
                     if let Some((start, end)) = found.groups[group - 1] {
-                        out.push_str(&char_slice(text, start, end));
+                        out.push_str(&slicer.slice(start, end));
                     }
                     i += consumed;
                 } else {
@@ -10449,7 +10591,7 @@ fn regexp_prop(re: Rc<RegExpValue>, name: &str) -> Value {
         "exec" => Value::native("exec", move |_interp, _this, args| {
             let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
             Ok(match regexp_exec(&re, &text)? {
-                Some(found) => match_object(&text, &found),
+                Some(found) => match_object(&CharSlicer::new(&text), &found),
                 None => Value::Null,
             })
         }),
@@ -11453,7 +11595,13 @@ fn string_prop(s: String, name: &str) -> Value {
                     if limit == 0 {
                         return Ok(Value::arr(Vec::new()));
                     }
-                    let matches = regexp_all_matches(&re, &s, true)?;
+                    // Each match yields at least one part
+                    // (plus at most two skipped empty matches
+                    // at the ends), so a small limit never
+                    // needs the whole match list.
+                    let matches =
+                        regexp_all_matches_limited(&re, &s, true, Some(limit.saturating_add(2)))?;
+                    let slicer = CharSlicer::new(&s);
                     let mut parts: Vec<Value> = Vec::new();
                     let mut last = 0usize;
                     for found in &matches {
@@ -11465,10 +11613,10 @@ fn string_prop(s: String, name: &str) -> Value {
                                 continue;
                             }
                         }
-                        parts.push(Value::Str(char_slice(&s, last, found.start)));
+                        parts.push(Value::Str(slicer.slice(last, found.start)));
                         for group in &found.groups {
                             parts.push(match group {
-                                Some((start, end)) => Value::Str(char_slice(&s, *start, *end)),
+                                Some((start, end)) => Value::Str(slicer.slice(*start, *end)),
                                 None => Value::Undefined,
                             });
                         }
@@ -11478,7 +11626,7 @@ fn string_prop(s: String, name: &str) -> Value {
                             return Ok(Value::arr(parts));
                         }
                     }
-                    parts.push(Value::Str(char_slice(&s, last, chars.len())));
+                    parts.push(Value::Str(slicer.slice(last, chars.len())));
                     parts.truncate(limit);
                     return Ok(Value::arr(parts));
                 }
@@ -11544,10 +11692,24 @@ fn string_prop(s: String, name: &str) -> Value {
                             ));
                         }
                         let matches = regexp_all_matches(&re, &s, true)?;
+                        // Every match object retains a full
+                        // clone of the input string (`input`
+                        // property; strings are not shared in
+                        // this engine), so matches x input
+                        // length is retained memory: ~100k
+                        // matches over a cap-sized string was
+                        // ~100 GiB in one call.
+                        if matches.len().saturating_mul(s.len()) > 16 * MAX_STRING {
+                            return Err(throw_error(
+                                "RangeError",
+                                "matchAll result exceeds the Crabby JS subset cap".into(),
+                            ));
+                        }
+                        let slicer = CharSlicer::new(&s);
                         Value::arr(
                             matches
                                 .iter()
-                                .map(|found| match_object(&s, found))
+                                .map(|found| match_object(&slicer, found))
                                 .collect(),
                         )
                     }
@@ -11557,18 +11719,19 @@ fn string_prop(s: String, name: &str) -> Value {
                             if matches.is_empty() {
                                 Value::Null
                             } else {
+                                let slicer = CharSlicer::new(&s);
                                 Value::arr(
                                     matches
                                         .iter()
                                         .map(|found| {
-                                            Value::Str(char_slice(&s, found.start, found.end))
+                                            Value::Str(slicer.slice(found.start, found.end))
                                         })
                                         .collect(),
                                 )
                             }
                         } else {
                             match regexp_exec(&re, &s)? {
-                                Some(found) => match_object(&s, &found),
+                                Some(found) => match_object(&CharSlicer::new(&s), &found),
                                 None => Value::Null,
                             }
                         }
@@ -11578,32 +11741,57 @@ fn string_prop(s: String, name: &str) -> Value {
             "replace" | "replaceAll" => {
                 let replace_all = method == "replaceAll";
                 let replacement = arg(1);
-                let apply_replacement =
-                    |interp: &mut Interp, found: &crate::regex::Match| -> JsResult<String> {
-                        if matches!(replacement, Value::Func(_) | Value::Native(_)) {
-                            let mut call_args =
-                                vec![Value::Str(char_slice(&s, found.start, found.end))];
-                            for group in &found.groups {
-                                call_args.push(match group {
-                                    Some((start, end)) => Value::Str(char_slice(&s, *start, *end)),
-                                    None => Value::Undefined,
-                                });
-                            }
-                            call_args.push(Value::Num(found.start as f64));
-                            call_args.push(Value::Str(s.clone()));
-                            // JS appends the groups object as the
-                            // last argument only when the pattern
-                            // has named groups.
-                            if !found.named_groups.is_empty() {
-                                call_args.push(groups_object(&s, found));
-                            }
-                            let returned =
-                                interp.call_value(&replacement, Value::Undefined, &call_args)?;
-                            Ok(returned.to_js_string())
-                        } else {
-                            Ok(expand_replacement(&replacement.to_js_string(), &s, found))
-                        }
+                let slicer = CharSlicer::new(&s);
+                // Template chars computed once, not per match
+                // (a template expanding to empty per match
+                // otherwise rescanned/copied it 100k times
+                // while the output cap never tripped).
+                let template_chars: Vec<char> =
+                    if matches!(replacement, Value::Func(_) | Value::Native(_)) {
+                        Vec::new()
+                    } else {
+                        replacement.to_js_string().chars().collect()
                     };
+                // The callback receives a full clone of the
+                // input string per match (strings are not
+                // shared); budget the total cloned bytes per
+                // operation so matches x input cannot copy
+                // gigabytes inside one native call.
+                let callback_input_bytes = std::cell::Cell::new(0usize);
+                let apply_replacement = |interp: &mut Interp,
+                                         found: &crate::regex::Match|
+                 -> JsResult<String> {
+                    if matches!(replacement, Value::Func(_) | Value::Native(_)) {
+                        let cloned = callback_input_bytes.get().saturating_add(s.len());
+                        if cloned > 64 * MAX_STRING {
+                            return Err(throw_error(
+                                "RangeError",
+                                "replace callback input exceeds the Crabby JS subset cap".into(),
+                            ));
+                        }
+                        callback_input_bytes.set(cloned);
+                        let mut call_args = vec![Value::Str(slicer.slice(found.start, found.end))];
+                        for group in &found.groups {
+                            call_args.push(match group {
+                                Some((start, end)) => Value::Str(slicer.slice(*start, *end)),
+                                None => Value::Undefined,
+                            });
+                        }
+                        call_args.push(Value::Num(found.start as f64));
+                        call_args.push(Value::Str(s.clone()));
+                        // JS appends the groups object as the
+                        // last argument only when the pattern
+                        // has named groups.
+                        if !found.named_groups.is_empty() {
+                            call_args.push(groups_object(&slicer, found));
+                        }
+                        let returned =
+                            interp.call_value(&replacement, Value::Undefined, &call_args)?;
+                        Ok(returned.to_js_string())
+                    } else {
+                        Ok(expand_replacement(&template_chars, &slicer, found))
+                    }
+                };
                 if let Value::RegExp(re) = &arg(0) {
                     if replace_all && !re.regex.flags.global {
                         return Err(type_error(
@@ -11618,7 +11806,7 @@ fn string_prop(s: String, name: &str) -> Value {
                     let mut out = String::new();
                     let mut last = 0usize;
                     for found in &matches {
-                        out.push_str(&char_slice(&s, last, found.start));
+                        out.push_str(&slicer.slice(last, found.start));
                         out.push_str(&apply_replacement(interp, found)?);
                         // Check as we grow, not only at the end:
                         // many matches x a cap-sized replacement
@@ -11628,7 +11816,7 @@ fn string_prop(s: String, name: &str) -> Value {
                         }
                         last = found.end;
                     }
-                    out.push_str(&char_slice(&s, last, chars.len()));
+                    out.push_str(&slicer.slice(last, chars.len()));
                     if out.len() > MAX_STRING {
                         return Err(throw_error(
                             "RangeError",
@@ -12081,7 +12269,11 @@ fn json_parse(text: &str) -> Result<Value, String> {
                     *pos += 1;
                     match ch {
                         '"' => break,
-                        '\\' => out.push(read_escape(chars, pos)?),
+                        '\\' => match read_escape(chars, pos)? {
+                            Some(escaped) => out.push(escaped),
+                            // Line continuation is not a JSON escape.
+                            None => return Err("invalid JSON escape".into()),
+                        },
                         c => out.push(c),
                     }
                 }
@@ -12327,6 +12519,61 @@ fn entry_list_entries(value: &Value) -> Option<Vec<(String, String)>> {
     Some(out)
 }
 
+/// The live underlying pair array. Entry-list methods used
+/// to clone every pair (both strings) via
+/// `entry_list_entries` and rebuild the whole array via
+/// `entry_list_store` on *every* call, so append/get/has in
+/// a loop -- and each step of a FormData/URLSearchParams
+/// iterator -- was O(n) clones, O(n^2) overall. Methods now
+/// operate on this array in place and clone only the pairs
+/// they return.
+fn entry_list_array(value: &Value) -> Option<Rc<RefCell<Vec<Value>>>> {
+    match &object_get_own(value, "__crabby_entries") {
+        Some(Value::Array(items)) => Some(items.clone()),
+        _ => None,
+    }
+}
+
+/// `(name, value)` strings of one stored pair, if well-formed.
+fn entry_pair_strings(item: &Value) -> Option<(String, String)> {
+    let Value::Array(pair) = item else {
+        return None;
+    };
+    let pair = pair.borrow();
+    if pair.len() < 2 {
+        return None;
+    }
+    Some((pair[0].to_js_string(), pair[1].to_js_string()))
+}
+
+fn entry_pair_name_eq(item: &Value, name: &str) -> bool {
+    let Value::Array(pair) = item else {
+        return false;
+    };
+    let pair = pair.borrow();
+    pair.len() >= 2
+        && match &pair[0] {
+            Value::Str(stored) => stored == name,
+            other => other.to_js_string() == name,
+        }
+}
+
+fn entry_pair_value_eq(item: &Value, value: &str) -> bool {
+    let Value::Array(pair) = item else {
+        return false;
+    };
+    let pair = pair.borrow();
+    pair.len() >= 2
+        && match &pair[1] {
+            Value::Str(stored) => stored == value,
+            other => other.to_js_string() == value,
+        }
+}
+
+fn entry_pair_valid(item: &Value) -> bool {
+    matches!(item, Value::Array(pair) if pair.borrow().len() >= 2)
+}
+
 fn entry_list_store(this: &Value, entries: &[(String, String)]) {
     if let Value::Object(pairs) = this {
         let value = Value::arr(
@@ -12365,6 +12612,31 @@ fn entries_append(
         return Ok(());
     }
     entries.push((name.to_string(), value.to_string()));
+    Ok(())
+}
+
+/// Headers construction from a pair list: same combine
+/// semantics as `entries_append`, but a name index instead
+/// of a linear find per pair (`new Headers(bigPairList)`
+/// was quadratic in one native call). `index` maps header
+/// name to its first (combined) entry position; Set-Cookie
+/// entries are never indexed.
+fn entries_append_headers_indexed(
+    entries: &mut Vec<(String, String)>,
+    index: &mut HashMap<String, usize>,
+    name: &str,
+    value: &str,
+) -> Result<(), String> {
+    let (name, value) = validate_header(name, value)?;
+    if name != "set-cookie" {
+        if let Some(&pos) = index.get(&name) {
+            entries[pos].1.push_str(", ");
+            entries[pos].1.push_str(&value);
+            return Ok(());
+        }
+        index.insert(name.clone(), entries.len());
+    }
+    entries.push((name, value));
     Ok(())
 }
 
@@ -12422,21 +12694,57 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
         Ok(name)
     }
     pairs.push(method("append", |kind, _i, this, args| {
-        let mut entries =
-            entry_list_entries(this).ok_or_else(|| type_error("illegal invocation".into()))?;
+        let items =
+            entry_list_array(this).ok_or_else(|| type_error("illegal invocation".into()))?;
         if let Some((name, value)) = checked_pair(kind, this, args, "append")? {
-            entries_append(kind, &mut entries, &name, &value).map_err(type_error)?;
-            entry_list_store(this, &entries);
+            // In place: Headers append combines into the
+            // existing pair (except Set-Cookie); other lists
+            // push one pair. Entry count is capped like
+            // arrays, and a combined header value is capped
+            // like strings (repeated appends otherwise grow
+            // it without bound).
+            let mut items = items.borrow_mut();
+            if kind == EntryListKind::Headers && name != "set-cookie" {
+                if let Some(item) = items.iter().find(|item| entry_pair_name_eq(item, &name)) {
+                    if let Value::Array(pair) = item {
+                        let mut pair = pair.borrow_mut();
+                        let combined_len = match &pair[1] {
+                            Value::Str(stored) => stored.len(),
+                            other => other.to_js_string().len(),
+                        }
+                        .saturating_add(2)
+                        .saturating_add(value.len());
+                        if combined_len > MAX_STRING {
+                            return Err(string_cap_error());
+                        }
+                        match &mut pair[1] {
+                            Value::Str(stored) => {
+                                stored.push_str(", ");
+                                stored.push_str(&value);
+                            }
+                            slot => {
+                                *slot = Value::Str(format!("{}, {value}", slot.to_js_string()));
+                            }
+                        }
+                    }
+                    return Ok(Value::Undefined);
+                }
+            }
+            if items.len() >= MAX_ARRAY {
+                return Err(throw_error("RangeError", "array cap exceeded".into()));
+            }
+            items.push(Value::arr(vec![Value::Str(name), Value::Str(value)]));
         }
         Ok(Value::Undefined)
     }));
     pairs.push(method("set", |kind, _i, this, args| {
-        let mut entries =
-            entry_list_entries(this).ok_or_else(|| type_error("illegal invocation".into()))?;
+        let items =
+            entry_list_array(this).ok_or_else(|| type_error("illegal invocation".into()))?;
         if let Some((name, value)) = checked_pair(kind, this, args, "set")? {
+            let mut items = items.borrow_mut();
             let mut replaced = false;
-            entries.retain(|(k, _)| {
-                if *k == name {
+            items.retain(|item| {
+                if entry_pair_name_eq(item, &name) {
                     if replaced {
                         return false;
                     }
@@ -12444,64 +12752,85 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
                 }
                 true
             });
-            if let Some(slot) = entries.iter_mut().find(|(k, _)| *k == name) {
-                slot.1 = value;
+            if let Some(item) = items.iter().find(|item| entry_pair_name_eq(item, &name)) {
+                if let Value::Array(pair) = item {
+                    pair.borrow_mut()[1] = Value::Str(value);
+                }
             } else {
-                entries.push((name, value));
+                if items.len() >= MAX_ARRAY {
+                    return Err(throw_error("RangeError", "array cap exceeded".into()));
+                }
+                items.push(Value::arr(vec![Value::Str(name), Value::Str(value)]));
             }
-            entry_list_store(this, &entries);
         }
         Ok(Value::Undefined)
     }));
     pairs.push(method("get", |kind, _i, this, args| {
-        let entries = entry_list_entries(this).unwrap_or_default();
         let name = checked_name(kind, args, "get")?;
+        let Some(items) = entry_list_array(this) else {
+            return Ok(Value::Null);
+        };
+        let items = items.borrow();
         if kind == EntryListKind::Headers {
             // Combine every match with ", " (Set-Cookie entries
             // included; getSetCookie is the uncombined view).
-            let values: Vec<&str> = entries
-                .iter()
-                .filter(|(k, _)| *k == name)
-                .map(|(_, v)| v.as_str())
-                .collect();
-            return Ok(if values.is_empty() {
-                Value::Null
-            } else {
-                Value::Str(values.join(", "))
+            let mut combined: Option<String> = None;
+            for item in items.iter().filter(|item| entry_pair_name_eq(item, &name)) {
+                if let Some((_, value)) = entry_pair_strings(item) {
+                    match &mut combined {
+                        Some(out) => {
+                            out.push_str(", ");
+                            out.push_str(&value);
+                        }
+                        None => combined = Some(value),
+                    }
+                }
+            }
+            return Ok(match combined {
+                Some(value) => Value::Str(value),
+                None => Value::Null,
             });
         }
-        Ok(entries
+        Ok(items
             .iter()
-            .find(|(k, _)| *k == name)
-            .map(|(_, v)| Value::Str(v.clone()))
+            .find(|item| entry_pair_name_eq(item, &name))
+            .and_then(entry_pair_strings)
+            .map(|(_, value)| Value::Str(value))
             .unwrap_or(Value::Null))
     }));
     if kind != EntryListKind::Headers {
         pairs.push(method("getAll", |kind, _i, this, args| {
-            let entries = entry_list_entries(this).unwrap_or_default();
             let name = checked_name(kind, args, "getAll")?;
+            let Some(items) = entry_list_array(this) else {
+                return Ok(Value::arr(Vec::new()));
+            };
+            let items = items.borrow();
             Ok(Value::arr(
-                entries
+                items
                     .iter()
-                    .filter(|(k, _)| *k == name)
-                    .map(|(_, v)| Value::Str(v.clone()))
+                    .filter(|item| entry_pair_name_eq(item, &name))
+                    .filter_map(entry_pair_strings)
+                    .map(|(_, value)| Value::Str(value))
                     .collect(),
             ))
         }));
     } else {
         pairs.push(method("getSetCookie", |_kind, _i, this, _args| {
-            let entries = entry_list_entries(this).unwrap_or_default();
+            let Some(items) = entry_list_array(this) else {
+                return Ok(Value::arr(Vec::new()));
+            };
+            let items = items.borrow();
             Ok(Value::arr(
-                entries
+                items
                     .iter()
-                    .filter(|(k, _)| k == "set-cookie")
-                    .map(|(_, v)| Value::Str(v.clone()))
+                    .filter(|item| entry_pair_name_eq(item, "set-cookie"))
+                    .filter_map(entry_pair_strings)
+                    .map(|(_, value)| Value::Str(value))
                     .collect(),
             ))
         }));
     }
     pairs.push(method("has", |kind, _i, this, args| {
-        let entries = entry_list_entries(this).unwrap_or_default();
         let name = checked_name(kind, args, "has")?;
         // Only URLSearchParams.has(name, value) checks the pair;
         // Headers/FormData ignore the extra argument.
@@ -12510,13 +12839,20 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
         } else {
             None
         };
-        Ok(Value::Bool(entries.iter().any(|(k, v)| {
-            *k == name && value.as_ref().is_none_or(|want| want == v)
+        let Some(items) = entry_list_array(this) else {
+            return Ok(Value::Bool(false));
+        };
+        let items = items.borrow();
+        Ok(Value::Bool(items.iter().any(|item| {
+            entry_pair_name_eq(item, &name)
+                && value
+                    .as_ref()
+                    .is_none_or(|want| entry_pair_value_eq(item, want))
         })))
     }));
     pairs.push(method("delete", |kind, _i, this, args| {
-        let mut entries =
-            entry_list_entries(this).ok_or_else(|| type_error("illegal invocation".into()))?;
+        let items =
+            entry_list_array(this).ok_or_else(|| type_error("illegal invocation".into()))?;
         let name = checked_name(kind, args, "delete")?;
         if kind == EntryListKind::Headers
             && !header_guard_allows(&entry_list_guard(this), &name, None)
@@ -12528,8 +12864,12 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
         } else {
             None
         };
-        entries.retain(|(k, v)| !(*k == name && value.as_ref().is_none_or(|want| want == v)));
-        entry_list_store(this, &entries);
+        items.borrow_mut().retain(|item| {
+            !(entry_pair_name_eq(item, &name)
+                && value
+                    .as_ref()
+                    .is_none_or(|want| entry_pair_value_eq(item, want)))
+        });
         Ok(Value::Undefined)
     }));
     for (name, iter_kind) in [
@@ -12578,22 +12918,68 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
     }));
     if kind == EntryListKind::UrlSearchParams {
         pairs.push(method("toString", |_kind, _i, this, _args| {
-            let entries = entry_list_entries(this).unwrap_or_default();
-            Ok(Value::Str(encode_entry_list(&entries)))
+            // Encode in place under the string cap instead
+            // of cloning every pair twice (entries + form
+            // entries) before encoding.
+            let Some(items) = entry_list_array(this) else {
+                return Ok(Value::Str(String::new()));
+            };
+            let items = items.borrow();
+            let mut out = String::new();
+            for item in items.iter() {
+                let Some((name, value)) = entry_pair_strings(item) else {
+                    continue;
+                };
+                if !out.is_empty() {
+                    out.push('&');
+                }
+                out.push_str(&crate::forms::encode_urlencoded_component(&name));
+                out.push('=');
+                out.push_str(&crate::forms::encode_urlencoded_component(&value));
+                if out.len() > MAX_STRING {
+                    return Err(string_cap_error());
+                }
+            }
+            Ok(Value::Str(out))
         }));
         pairs.push(method("sort", |_kind, _i, this, _args| {
-            let mut entries =
-                entry_list_entries(this).ok_or_else(|| type_error("illegal invocation".into()))?;
-            // Stable sort by name, per spec.
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            entry_list_store(this, &entries);
+            let items =
+                entry_list_array(this).ok_or_else(|| type_error("illegal invocation".into()))?;
+            // Stable sort by name, per spec, with cached
+            // name keys (values are not cloned).
+            let mut keyed: Vec<(String, Value)> = items
+                .borrow()
+                .iter()
+                .filter(|item| entry_pair_valid(item))
+                .map(|item| {
+                    let name = match item {
+                        Value::Array(pair) => pair
+                            .borrow()
+                            .first()
+                            .map(|name| name.to_js_string())
+                            .unwrap_or_default(),
+                        _ => String::new(),
+                    };
+                    (name, item.clone())
+                })
+                .collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+            *items.borrow_mut() = keyed.into_iter().map(|(_, item)| item).collect();
             Ok(Value::Undefined)
         }));
         pairs.push((
             "__crabby_get_size".into(),
             Value::native("size", |_i, this, _args| {
                 Ok(Value::Num(
-                    entry_list_entries(&this).unwrap_or_default().len() as f64,
+                    entry_list_array(&this)
+                        .map(|items| {
+                            items
+                                .borrow()
+                                .iter()
+                                .filter(|item| entry_pair_valid(item))
+                                .count()
+                        })
+                        .unwrap_or(0) as f64,
                 ))
             }),
         ));
@@ -14980,9 +15366,9 @@ fn fire_statechange(
                 },
                 &mut errors,
             );
-            interp
-                .console
-                .extend(errors.into_iter().map(|error| format!("error: {error}")));
+            for error in errors {
+                interp.push_console(format!("error: {error}"));
+            }
         } else {
             enqueue_task(MessageTask::StateChange {
                 scope: scope.to_string(),
@@ -15041,9 +15427,9 @@ fn fire_updatefound(interp: &mut Option<&mut Interp>, scope: &str) {
                 },
                 &mut errors,
             );
-            interp
-                .console
-                .extend(errors.into_iter().map(|error| format!("error: {error}")));
+            for error in errors {
+                interp.push_console(format!("error: {error}"));
+            }
         } else {
             enqueue_task(MessageTask::UpdateFound {
                 scope: scope.to_string(),
@@ -15422,9 +15808,9 @@ fn deliver_pending_page_messages(interp: &mut Interp) {
             let mut errors = Vec::new();
             deliver_message_tasks(interp, &mut errors);
             process_pending_activates(&mut Some(interp));
-            interp
-                .console
-                .extend(errors.into_iter().map(|e| format!("error: {e}")));
+            for e in errors {
+                interp.push_console(format!("error: {e}"));
+            }
             return;
         };
         let queued = sw::sw_take_messages(&client_id);
@@ -15493,16 +15879,16 @@ fn deliver_pending_page_messages(interp: &mut Interp) {
             }
             let mut errors = Vec::new();
             call_handlers(interp, handlers, target, event, &message.kind, &mut errors);
-            interp
-                .console
-                .extend(errors.into_iter().map(|e| format!("error: {e}")));
+            for e in errors {
+                interp.push_console(format!("error: {e}"));
+            }
             let _ = interp.drain_all();
         }
         let mut errors = Vec::new();
         let progressed = deliver_message_tasks(interp, &mut errors);
-        interp
-            .console
-            .extend(errors.into_iter().map(|e| format!("error: {e}")));
+        for e in errors {
+            interp.push_console(format!("error: {e}"));
+        }
         // Pending skipWaiting activations land after the
         // queued `activating` statechange tasks above, so
         // handlers observe activating -> activated in order.
@@ -17272,12 +17658,21 @@ impl<'d> Interp<'d> {
 
         let console_method = |level: &'static str| {
             Value::native(level, move |interp, _t, args| {
-                let line = args
-                    .iter()
-                    .map(|a| a.to_js_string())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                interp.console.push(format!("{level}: {line}"));
+                // Build only up to the retained-line cap:
+                // joining every argument first let one call
+                // with many cap-sized strings allocate far
+                // past what `push_console` would keep.
+                let mut line = format!("{level}: ");
+                for (i, arg) in args.iter().enumerate() {
+                    if line.len() > MAX_CONSOLE_LINE_BYTES {
+                        break;
+                    }
+                    if i > 0 {
+                        line.push(' ');
+                    }
+                    line.push_str(&arg.to_js_string());
+                }
+                interp.push_console(line);
                 Ok(Value::Undefined)
             })
         };
@@ -18685,9 +19080,7 @@ impl<'d> Interp<'d> {
                 // Surfaced on the console channel the shell
                 // shows; no window error-event dispatch yet.
                 let value = args.first().cloned().unwrap_or(Value::Undefined);
-                interp
-                    .console
-                    .push(format!("error: {}", value.to_js_string()));
+                interp.push_console(format!("error: {}", value.to_js_string()));
                 Ok(Value::Undefined)
             }),
         );
@@ -23817,6 +24210,84 @@ mod tests {
     }
 
     #[test]
+    fn lexer_template_depth_and_escape_continuations() {
+        // Deeply nested templates: SyntaxError, not stack
+        // overflow / quadratic copying.
+        let mut nested = "1".to_string();
+        for _ in 0..200 {
+            nested = format!("`${{{nested}}}`");
+        }
+        let err = lex(&nested).unwrap_err();
+        assert!(err.contains("template literal nesting"), "{err}");
+        let mut shallow = "1".to_string();
+        for _ in 0..10 {
+            shallow = format!("`${{{shallow}}}`");
+        }
+        assert!(lex(&shallow).is_ok());
+
+        // Repeated line continuations produce nothing and
+        // do not recurse.
+        let source = format!("\"a{}b\"", "\\\n".repeat(100_000));
+        let toks = lex(&source).unwrap();
+        assert_eq!(toks[0], Tok::Str("ab".to_string()));
+    }
+
+    #[test]
+    fn regex_global_ops_slicer_and_input_clone_caps() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            out.push("é1é2é3".replace(/é(\d)/g, "<$1>"));
+            out.push("é1,é2,é3".split(/,/).join("|"));
+            out.push([... "é1é2".matchAll(/é(\d)/g)].map(m => m[1] + "@" + m.index).join(","));
+            out.push(("a,".repeat(50000)).split(/,/, 3).join("|"));
+            out.push(("a".repeat(50000)).replace(/(?<n>a)/g, "$<missing>").length);
+            const big = "aaaaaaaaaX".repeat(10000);
+            try { [...big.matchAll(/X/g)]; out.push("matchAll:no-throw"); }
+            catch (e) { out.push("matchAll:" + e.name); }
+            try { big.replace(/X/g, () => ""); out.push("replaceCb:no-throw"); }
+            catch (e) { out.push("replaceCb:" + e.name); }
+            out.push(big.replace(/X/g, "").length);
+            document.getElementById("h").textContent = out.join(" ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "<1><2><3> é1|é2|é3 1@0,2@2 a|a|a 0 matchAll:RangeError replaceCb:RangeError 90000"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn console_retention_is_capped() {
+        let (_doc, report) = run(&page(
+            r#"
+            for (let i = 0; i < 5000; i++) { console.log("x".repeat(1000)); }
+            console.log("y".repeat(100000));
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            report.console.len() <= MAX_CONSOLE_LINES + 1,
+            "{} lines",
+            report.console.len()
+        );
+        let total: usize = report.console.iter().map(|line| line.len()).sum();
+        assert!(total <= MAX_CONSOLE_BYTES + 128, "{total} bytes");
+        assert!(
+            report
+                .console
+                .last()
+                .is_some_and(|line| line.contains("truncated")),
+            "{:?}",
+            report.console.last()
+        );
+    }
+
+    #[test]
     fn async_await_functions_arrows_and_methods() {
         let (doc, report) = run(&page(
             r#"
@@ -24372,6 +24843,56 @@ mod tests {
         assert!(
             text.contains(
                 "a=9&b=two+words&flag=&c=x%26y|a=9&b=two+words&c=x%26y&flag=|9|1|true|4|k=v+1|true|one, two|application/json|false|ada lovelace|on||pro|g|hello|false|false|7|true|true"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn entry_lists_in_place_semantics_and_scale() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const params = new URLSearchParams();
+            for (let i = 0; i < 20000; i++) { params.append("k" + i, "v" + i); }
+            out.push(params.size);
+            out.push(params.get("k19999"));
+            out.push([...params].length);
+            out.push(params.entries().next().value.join("="));
+            params.set("k0", "first");
+            params.append("k0", "second");
+            out.push(params.getAll("k0").join(","));
+            params.delete("k0", "second");
+            out.push(params.getAll("k0").join(","));
+            out.push(params.has("k1", "v1") + "/" + params.has("k1", "nope"));
+            const pairs = [];
+            for (let i = 0; i < 5000; i++) { pairs.push(["x-h" + i, "v" + i]); }
+            pairs.push(["x-h0", "again"]);
+            pairs.push(["set-cookie", "a=1"]);
+            pairs.push(["set-cookie", "b=2"]);
+            const headers = new Headers(pairs);
+            out.push(headers.get("x-h0"));
+            out.push(headers.get("x-h4999"));
+            out.push(headers.getSetCookie().join("|"));
+            headers.append("x-new", "one");
+            headers.append("X-New", "two");
+            out.push(headers.get("x-new"));
+            headers.delete("x-new");
+            out.push(String(headers.get("x-new")));
+            try {
+              headers.append("x-big", "a".repeat(600000));
+              headers.append("x-big", "b".repeat(600000));
+              out.push("big:no-throw");
+            } catch (e) { out.push("big:" + e.name); }
+            document.getElementById("h").textContent = out.join(" ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "20000 v19999 20000 k0=v0 first,second first true/false \
+                 v0, again v4999 a=1|b=2 one, two null big:RangeError"
             ),
             "{text}"
         );

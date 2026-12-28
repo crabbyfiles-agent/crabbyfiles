@@ -6,6 +6,77 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0211 cycle 2026-12-28 lane 1: Browser -- selector/regex/entry-list quadratics and hostile amplification
+
+AI-assisted, Roshan-directed. No new dependencies.
+Semantics-preserving except where a labeled subset cap
+now refuses work that previously allocated without bound
+(and line continuations, which now produce no character
+per spec instead of literal text).
+
+- Selector matching (`engine.rs`): descendant and
+  general-sibling combinators memoize `(part, path)`
+  states, so chains like `span div div div ...` over a
+  deeply nested page are polynomial instead of exponential
+  backtracking; one memo is shared across a `:has()`
+  relative selector's candidates, sibling-path buffers are
+  reused, and `sibling_ctx` is only built for structural
+  pseudos (it allocated every sibling for `:not`/`:empty`/
+  etc., O(N^2) allocation across a wide parent).
+- CSS cascade: custom-property collection, resolution,
+  inherited lookup, and `var()` lookup are indexed instead
+  of rescanning the property/declared/inherited lists per
+  declaration (order, first-match, duplicate, and
+  removal/redeclaration semantics preserved);
+  `cascade_ordered_declarations` no longer clones every
+  matched declaration for both importance tiers and sorts
+  once when no layer distinguishes the tiers. `@layer`
+  registration uses a parse-time name set and `@import`
+  layer merging batches through a set + one splice.
+- HTML parsing: duplicate-attribute checks in `parse_tag`
+  switch to a name set past 32 attributes (first
+  occurrence still wins), so a tag with hundreds of
+  thousands of attributes is linear.
+- Own JS engine regex (`js.rs`): global match/replace/
+  split/matchAll slice through a once-built char-offset
+  index instead of rescanning from the start per match;
+  replacement templates are collected once, not per match;
+  split with a small limit stops matching early.
+  `matchAll` refuses when matches x input length exceeds
+  16 MiB (every match object retains a full `input` clone;
+  ~100k matches over a cap-sized string was ~100 GiB), and
+  replace callbacks budget total cloned input bytes at
+  64 MiB per operation -- both catchable `RangeError`s.
+- Entry lists (Headers/FormData/URLSearchParams):
+  append/set/get/getAll/getSetCookie/has/delete/size/
+  sort/toString operate on the stored pair array in place
+  instead of cloning every pair and rebuilding the array
+  per call, and FormData/URLSearchParams iterators read
+  only the current pair instead of cloning the whole list
+  per step (spread was quadratic). Headers construction
+  combines through a name index. Entry count is capped at
+  `MAX_ARRAY`; a combined header value is capped at
+  `MAX_STRING`.
+- Console retention is bounded (1,000 lines / 1 MiB /
+  8 KiB per line, one truncation notice): a `console.log`
+  loop over a cap-sized string previously retained
+  gigabytes inside the step budget.
+- Lexer: template-literal nesting is capped at 64 levels
+  (each level rescanned/copied the remaining source and
+  recursed; ~85k-deep nesting overflowed the stack), and
+  string line continuations no longer recurse.
+- Covered by `selector_backtracking_is_memoized_not_exponential`,
+  `parse_tag_many_attributes_first_wins`,
+  `layer_registration_repeats_keep_creation_order`,
+  `custom_property_indexing_preserves_order_and_removal`,
+  `lexer_template_depth_and_escape_continuations`,
+  `regex_global_ops_slicer_and_input_clone_caps`,
+  `console_retention_is_capped`, and
+  `entry_lists_in_place_semantics_and_scale`. Full
+  `crabby-browser` lib suite: 1134 passed, 0 failed,
+  1 ignored (offline/headless; no real-browser or
+  hardware proof claimed).
+
 ### Chief 0141 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- index/bound quadratic scans
 
 AI-assisted, Roshan-directed. Semantics-preserving
