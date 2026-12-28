@@ -12,7 +12,7 @@
 //! atomic owner-only (0600); symlink / corrupt / oversized
 //! files are refused and bounds refuse rather than clamp.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -310,11 +310,9 @@ impl ConsolidationBook {
                 row.source, row.label
             ));
         }
-        if !self
-            .sources()
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case(&row.source))
-            && self.sources().len() >= MAX_SOURCES
+        let sources = self.sources();
+        if !sources.iter().any(|s| s.eq_ignore_ascii_case(&row.source))
+            && sources.len() >= MAX_SOURCES
         {
             return Err(format!("already {MAX_SOURCES} sources; refusing"));
         }
@@ -348,21 +346,31 @@ impl ConsolidationBook {
     /// Consolidated (label, sources present, value) in
     /// first-appearance label order.
     pub fn consolidated(&self) -> Vec<(String, usize, f64)> {
+        // One pass grouping values by ASCII-folded label:
+        // first-appearance label order and first spelling
+        // win, and each label's values stay in row order,
+        // exactly as the old label rescan + per-label row
+        // rescan produced (quadratic at the row cap).
         let mut labels: Vec<String> = Vec::new();
+        let mut values_by_label: Vec<Vec<f64>> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
         for row in &self.rows {
-            if !labels.iter().any(|l| l.eq_ignore_ascii_case(&row.label)) {
-                labels.push(row.label.clone());
-            }
+            let at = match index.get(&row.label.to_ascii_lowercase()) {
+                Some(&at) => at,
+                None => {
+                    let at = labels.len();
+                    index.insert(row.label.to_ascii_lowercase(), at);
+                    labels.push(row.label.clone());
+                    values_by_label.push(Vec::new());
+                    at
+                }
+            };
+            values_by_label[at].push(row.value);
         }
         labels
             .into_iter()
-            .map(|label| {
-                let values: Vec<f64> = self
-                    .rows
-                    .iter()
-                    .filter(|r| r.label.eq_ignore_ascii_case(&label))
-                    .map(|r| r.value)
-                    .collect();
+            .zip(values_by_label)
+            .map(|(label, values)| {
                 let n = values.len();
                 (label, n, self.function.apply(&values))
             })
@@ -372,16 +380,24 @@ impl ConsolidationBook {
     /// Labels missing from at least one source.
     pub fn coverage_lines(&self) -> Vec<String> {
         let sources = self.sources();
+        // Folded (source, label) presence set built once:
+        // probing every row per (label, source) pair was
+        // cubic at the row/source caps. Membership is the
+        // same ASCII-case-insensitive pair test.
+        let present_pairs: HashSet<(String, String)> = self
+            .rows
+            .iter()
+            .map(|r| (r.source.to_ascii_lowercase(), r.label.to_ascii_lowercase()))
+            .collect();
         let mut lines = Vec::new();
         for (label, present, _) in self.consolidated() {
             if present < sources.len() {
+                let folded_label = label.to_ascii_lowercase();
                 let missing: Vec<&str> = sources
                     .iter()
                     .map(|s| s.as_str())
                     .filter(|s| {
-                        !self.rows.iter().any(|r| {
-                            r.source.eq_ignore_ascii_case(s) && r.label.eq_ignore_ascii_case(&label)
-                        })
+                        !present_pairs.contains(&(s.to_ascii_lowercase(), folded_label.clone()))
                     })
                     .collect();
                 lines.push(format!(
@@ -662,6 +678,33 @@ mod tests {
         assert!(plan.contains("Plan only"), "{plan}");
         let avg = ConsolidationBook::parse_spec("T", "average", "A|X|10;B|X|20").unwrap();
         assert_eq!(avg.consolidated()[0].2, 15.0);
+    }
+
+    #[test]
+    fn consolidated_groups_case_variants_under_first_spelling() {
+        // Pinning for the one-pass grouping: ASCII case
+        // variants of a label fold together under the first
+        // spelling, in first-appearance order, and coverage
+        // names the missing source by its first spelling.
+        let book = ConsolidationBook::parse_spec(
+            "T",
+            "sum",
+            "North|Revenue|10;south|REVENUE|20;NORTH|Costs|5",
+        )
+        .unwrap();
+        assert_eq!(
+            book.consolidated(),
+            vec![
+                ("Revenue".to_string(), 2, 30.0),
+                ("Costs".to_string(), 1, 5.0),
+            ]
+        );
+        let coverage = book.coverage_lines().join("\n");
+        assert!(
+            coverage.contains("partial: Costs present in 1/2 source(s), missing from south"),
+            "{coverage}"
+        );
+        assert!(!coverage.contains("partial: Revenue"), "{coverage}");
     }
 
     #[test]

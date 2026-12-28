@@ -38,7 +38,7 @@
 //! grid (column XFD / row 1048576) are dropped, and characters
 //! XML 1.0 cannot represent are stripped.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crabby_core::ZipWriter;
 
@@ -909,15 +909,6 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
     // here would make the whole workbook invalid to Excel.
     let mut merges = sanitize_merges(sheet.merges());
     merges.sort_by_key(|(a, _)| (a.row, a.col));
-    let covered = |addr: CellAddr| {
-        merges.iter().any(|(a, b)| {
-            addr != *a
-                && addr.col >= a.col
-                && addr.col <= b.col
-                && addr.row >= a.row
-                && addr.row <= b.row
-        })
-    };
     let mut cells: Vec<(CellAddr, &crate::sheet::Cell)> = sheet
         .cells
         .iter()
@@ -925,6 +916,38 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
         .map(|(addr, cell)| (*addr, cell))
         .collect();
     cells.sort_by_key(|(addr, _)| (addr.row, addr.col));
+    // Covered-by-a-merge flags in one sweep (cells and
+    // merges both in row order; active merges are
+    // column-disjoint because sanitized merges never
+    // overlap, so a predecessor lookup decides), instead
+    // of rescanning every merge per cell -- quadratic on
+    // merge-heavy sheets at export.
+    let covered_flags: Vec<bool> = {
+        let mut active: BTreeMap<(u32, u32), (u32, CellAddr)> = BTreeMap::new();
+        let mut ends: Vec<(u32, u32, u32)> =
+            merges.iter().map(|(a, b)| (b.row, a.col, a.row)).collect();
+        ends.sort_unstable();
+        let mut next = 0;
+        let mut ending = 0;
+        cells
+            .iter()
+            .map(|(addr, _)| {
+                while next < merges.len() && merges[next].0.row <= addr.row {
+                    let (a, b) = merges[next];
+                    active.insert((a.col, a.row), (b.col, a));
+                    next += 1;
+                }
+                while ending < ends.len() && ends[ending].0 < addr.row {
+                    active.remove(&(ends[ending].1, ends[ending].2));
+                    ending += 1;
+                }
+                active
+                    .range(..=(addr.col, u32::MAX))
+                    .next_back()
+                    .is_some_and(|(_, (hi_col, anchor))| addr.col <= *hi_col && addr != anchor)
+            })
+            .collect()
+    };
 
     let mut out = format!(
         "{XML_DECL}<worksheet \
@@ -992,7 +1015,7 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
     }
     out.push_str("<sheetData>");
     let mut current_row: Option<u32> = None;
-    for (addr, cell) in &cells {
+    for ((addr, cell), is_covered) in cells.iter().zip(&covered_flags) {
         if current_row != Some(addr.row) {
             if current_row.is_some() {
                 out.push_str("</row>");
@@ -1006,7 +1029,7 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
         }
         let xf = styles.xf_index(&cell.format);
         let value = sheet.value(*addr);
-        if covered(*addr) {
+        if *is_covered {
             // Only the merge anchor carries a value in Excel;
             // covered cells keep formatting only.
             if xf != 0 {
@@ -6595,6 +6618,34 @@ mod tests {
             CellValue::Text("Quarterly report".into())
         );
         assert_eq!(back[0].format(CellAddr::new(3, 2)).fill, Some(0xFFF2CC));
+    }
+
+    #[test]
+    fn xlsx_many_merges_covered_sweep_keeps_neighbours() {
+        // Pinning for the covered-flag sweep: with merges
+        // stacked down the sheet, anchor values, the cells
+        // between merges and the cells right of each merge
+        // all survive export (expiry/predecessor mistakes
+        // would silently drop them as covered).
+        let mut sheet = Sheet::new("Stacked");
+        for r in 0..200u32 {
+            sheet.set(CellAddr::new(0, r * 2), &format!("anchor-{r}"));
+            sheet.set(CellAddr::new(2, r * 2), &format!("right-{r}"));
+            sheet.set(CellAddr::new(0, r * 2 + 1), &format!("between-{r}"));
+            assert!(sheet.merge_cells(CellAddr::new(0, r * 2), CellAddr::new(1, r * 2)));
+        }
+        let bytes = export_xlsx(&[sheet], 0);
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        assert!(xml.contains("<mergeCells count=\"200\">"), "{xml}");
+        let shared = part(&bytes, "xl/sharedStrings.xml");
+        for r in [0, 1, 99, 199] {
+            for label in ["anchor", "right", "between"] {
+                assert!(
+                    shared.contains(&format!("{label}-{r}")),
+                    "{label}-{r} missing from shared strings"
+                );
+            }
+        }
     }
 
     #[test]
