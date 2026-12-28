@@ -47,7 +47,6 @@ restored.
 - Store region pricing: converted estimates saturate
   instead of wrapping for hand-built huge price/rate, and
   the variance check compares in u128 (exact +20%
-=======
 ### Chief 0841 lane 1: Browser -- #2332 fix-forward + hostile-input audit
 
 AI-assisted (AI:X chief lane, Muse), Roshan-directed.
@@ -152,7 +151,6 @@ and order exact) except where noted.
   devices, search overlay, settings search, and installed
   apps, plus the extended final-sigma and batched-purge
 
->>>>>>> origin/main
 ### Chief 0741 lane 1: Browser -- #2317 fix-forward residuals
 
 AI-assisted (AI:X chief lane, Muse), Roshan-directed.
