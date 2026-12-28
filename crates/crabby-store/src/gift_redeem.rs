@@ -68,6 +68,14 @@ pub fn validate_code(code: &str) -> Result<String, String> {
     // ASCII case is the only typed-code leniency: padded or
     // format-spoofed codes are refused, not trim-repaired
     // into a valid-looking code.
+    // Exact-shape length first: a valid code is 19 chars,
+    // so a hostile megabyte of dashes refuses before the
+    // scan/uppercase-copy/split below materialise it.
+    if code.len() != 19 {
+        return Err(
+            "gift code must look like CRAB-XXXX-XXXX-XXXX; refusing (format check only)".into(),
+        );
+    }
     if code
         .chars()
         .any(|c| c.is_whitespace() || c.is_control() || crate::is_format_char(c))
@@ -635,6 +643,11 @@ mod tests {
             assert!(save_gift_plans(&home, &plans).is_err());
         }
         let _ = fs::remove_dir_all(&home);
+    }
+    #[test]
+    fn chief1111_validate_code_length_first() {
+        assert!(validate_code(&"-".repeat(1_000_000)).is_err());
+        assert!(validate_code("CRAB-XXXX-XXXX-XXX").is_err());
     }
     #[test]
     fn chief1441_decode_refuses_oversized_input_by_name() {

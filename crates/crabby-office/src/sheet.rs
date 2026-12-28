@@ -73,11 +73,7 @@ impl CellAddr {
         out.iter().rev().collect()
     }
     pub fn name(self) -> String {
-        format!(
-            "{}{}",
-            Self::col_letters(self.col),
-            u64::from(self.row) + 1
-        )
+        format!("{}{}", Self::col_letters(self.col), u64::from(self.row) + 1)
     }
 }
 
@@ -2139,6 +2135,21 @@ impl AutoFilter {
     pub fn reference(&self) -> String {
         format!("{}:{}", self.lo.name(), self.hi.name())
     }
+    /// Normalized (header row above data rows) and inside
+    /// the Excel grid (column XFD / row 1048576, the same
+    /// bound merges enforce). A crafted import ref such as
+    /// `A1:A4294967295` parses to a row near `u32::MAX`;
+    /// without this bound `hidden_rows`/`filter_values`
+    /// scanned billions of declared rows and export wrote
+    /// an invalid ref. Consumers treat an out-of-grid
+    /// filter (only reachable by pushing into the pub
+    /// `filter` field) as no filter.
+    pub(crate) fn in_grid(&self) -> bool {
+        self.lo.col <= self.hi.col
+            && self.lo.row < self.hi.row
+            && self.hi.col <= 16_383
+            && self.hi.row <= 1_048_575
+    }
 }
 
 /// Conditional-formatting differential style (Leap-20): only
@@ -3602,10 +3613,18 @@ impl Sheet {
         self.dirty = true;
         true
     }
+    /// The installed filter when it is in-grid; a directly
+    /// constructed out-of-grid filter reads as no filter
+    /// everywhere instead of scanning its declared rows.
+    fn valid_filter(&self) -> Option<&AutoFilter> {
+        self.filter.as_ref().filter(|f| f.in_grid())
+    }
     /// Install/replace the AutoFilter over lo..=hi (lo is the
     /// header row). Criteria outside the range are dropped.
+    /// Refused when the range is inverted/empty or reaches
+    /// past the Excel grid (see `AutoFilter::in_grid`).
     pub fn set_filter(&mut self, mut filter: AutoFilter) -> bool {
-        if filter.lo.col > filter.hi.col || filter.lo.row >= filter.hi.row {
+        if !filter.in_grid() {
             return false;
         }
         filter
@@ -3633,7 +3652,7 @@ impl Sheet {
         let Some(f) = &mut self.filter else {
             return false;
         };
-        if col < f.lo.col || col > f.hi.col || allowed.len() > 10_000 {
+        if !f.in_grid() || col < f.lo.col || col > f.hi.col || allowed.len() > 10_000 {
             return false;
         }
         f.criteria
@@ -3653,7 +3672,8 @@ impl Sheet {
         let Some(f) = &mut self.filter else {
             return false;
         };
-        if col < f.lo.col
+        if !f.in_grid()
+            || col < f.lo.col
             || col > f.hi.col
             || criteria.is_empty()
             || criteria.len() > 8
@@ -3674,7 +3694,7 @@ impl Sheet {
         let Some(f) = &mut self.filter else {
             return false;
         };
-        if col < f.lo.col || col > f.hi.col {
+        if !f.in_grid() || col < f.lo.col || col > f.hi.col {
             return false;
         }
         if text.trim().is_empty() {
@@ -3714,7 +3734,7 @@ impl Sheet {
         let Some(f) = &mut self.filter else {
             return false;
         };
-        if col < f.lo.col || col > f.hi.col {
+        if !f.in_grid() || col < f.lo.col || col > f.hi.col {
             return false;
         }
         if text.trim().is_empty() {
@@ -3785,7 +3805,7 @@ impl Sheet {
         let Some(f) = &mut self.filter else {
             return false;
         };
-        if col < f.lo.col || col > f.hi.col {
+        if !f.in_grid() || col < f.lo.col || col > f.hi.col {
             return false;
         }
         f.criteria.insert(col, column);
@@ -3794,7 +3814,7 @@ impl Sheet {
     }
     /// Numeric values in one filter column's data rows.
     fn filter_column_numbers(&self, col: u32) -> Vec<f64> {
-        let Some(f) = &self.filter else {
+        let Some(f) = self.valid_filter() else {
             return Vec::new();
         };
         ((f.lo.row + 1)..=f.hi.row)
@@ -3808,7 +3828,7 @@ impl Sheet {
     /// column's data rows (the colour-filter dropdown list),
     /// sorted, with a no-colour-present flag.
     pub fn filter_colours(&self, col: u32, font: bool) -> (Vec<u32>, bool) {
-        let Some(f) = &self.filter else {
+        let Some(f) = self.valid_filter() else {
             return (Vec::new(), false);
         };
         let mut seen: Vec<u32> = Vec::new();
@@ -3833,7 +3853,7 @@ impl Sheet {
     /// sorted case-insensitively, with a blank-present flag:
     /// the checkbox list a filter dropdown shows.
     pub fn filter_values(&self, col: u32) -> (Vec<String>, bool) {
-        let Some(f) = &self.filter else {
+        let Some(f) = self.valid_filter() else {
             return (Vec::new(), false);
         };
         let mut seen: Vec<String> = Vec::new();
@@ -3857,7 +3877,9 @@ impl Sheet {
     /// Is `row` hidden by the filter? Header and rows outside
     /// the filter range are never hidden.
     pub fn row_hidden(&self, row: u32) -> bool {
-        let Some(f) = &self.filter else { return false };
+        let Some(f) = self.valid_filter() else {
+            return false;
+        };
         if row <= f.lo.row || row > f.hi.row {
             return false;
         }
@@ -3927,7 +3949,7 @@ impl Sheet {
     /// one pass (column numbers gathered once per
     /// top/dynamic column, so counts stay linear).
     pub fn hidden_rows(&self) -> Vec<u32> {
-        let Some(f) = &self.filter else {
+        let Some(f) = self.valid_filter() else {
             return Vec::new();
         };
         let numbers: std::collections::BTreeMap<u32, Vec<f64>> = f
@@ -3946,7 +3968,9 @@ impl Sheet {
     }
     /// (visible, total) data rows under the filter.
     pub fn filter_counts(&self) -> (usize, usize) {
-        let Some(f) = &self.filter else { return (0, 0) };
+        let Some(f) = self.valid_filter() else {
+            return (0, 0);
+        };
         let total = (f.hi.row - f.lo.row) as usize;
         (total - self.hidden_rows().len(), total)
     }
@@ -4106,12 +4130,15 @@ impl Sheet {
             i64::from(addr.col) - i64::from(rule.lo.col),
             i64::from(addr.row) - i64::from(rule.lo.row),
         );
-        match parse_formula(&shifted) {
+        self.cf_eval_shifted(&shifted, text)
+    }
+    fn cf_eval_shifted(&self, shifted: &str, original: &str) -> Option<CellValue> {
+        match parse_formula(shifted) {
             Ok(expr) => {
                 let mut visiting = HashSet::new();
                 self.eval(&expr, &mut visiting).ok()
             }
-            Err(_) => Some(CellValue::Text(text.to_string())),
+            Err(_) => Some(CellValue::Text(original.to_string())),
         }
     }
     fn dv_number(&self, rule: &DvRule, addr: CellAddr, text: &str) -> Option<f64> {
@@ -4576,8 +4603,7 @@ impl Sheet {
             coords.sort_unstable();
             coords.dedup();
             // (row, delta, col segment lo, col segment hi)
-            let mut events: Vec<(u64, i64, usize, usize)> =
-                Vec::with_capacity(forbids.len() * 2);
+            let mut events: Vec<(u64, i64, usize, usize)> = Vec::with_capacity(forbids.len() * 2);
             for (lo, hi) in &forbids {
                 let ql = coords.binary_search(&u64::from(lo.col)).unwrap();
                 let qr = coords.binary_search(&(u64::from(hi.col) + 1)).unwrap();
@@ -4628,7 +4654,15 @@ impl Sheet {
                 while i < events.len() && events[i].0 == row {
                     let (_, delta, ql, qr) = events[i];
                     seg_update(
-                        &mut count, &mut covered, &coords, 1, 0, segments, ql, qr, delta,
+                        &mut count,
+                        &mut covered,
+                        &coords,
+                        1,
+                        0,
+                        segments,
+                        ql,
+                        qr,
+                        delta,
                     );
                     i += 1;
                 }
@@ -4652,8 +4686,8 @@ impl Sheet {
             }
         }
         let absent_total = union_area - present_in_forbids;
-        let total = usize::try_from(absent_total + present_invalid.len() as u128)
-            .unwrap_or(usize::MAX);
+        let total =
+            usize::try_from(absent_total + present_invalid.len() as u128).unwrap_or(usize::MAX);
         if limit == 0 || absent_total == 0 {
             present_invalid.truncate(limit);
             return (present_invalid, total);
@@ -4722,9 +4756,7 @@ impl Sheet {
                 // merged, as [lo, hi) in u64.
                 let mut intervals: Vec<(u64, u64)> = forbids
                     .iter()
-                    .filter(|(lo, hi)| {
-                        u64::from(lo.row) <= seg_lo && seg_lo <= u64::from(hi.row)
-                    })
+                    .filter(|(lo, hi)| u64::from(lo.row) <= seg_lo && seg_lo <= u64::from(hi.row))
                     .map(|(lo, hi)| (u64::from(lo.col), u64::from(hi.col) + 1))
                     .collect();
                 if intervals.is_empty() {
@@ -4739,9 +4771,8 @@ impl Sheet {
                     }
                 }
                 for row in seg_lo..seg_hi {
-                    let present_cols: &[u32] = present_by_row
-                        .get(&(row as u32))
-                        .map_or(&[], Vec::as_slice);
+                    let present_cols: &[u32] =
+                        present_by_row.get(&(row as u32)).map_or(&[], Vec::as_slice);
                     for &(clo, chi) in &merged {
                         let mut next = clo;
                         let start = present_cols.partition_point(|&c| u64::from(c) < clo);
@@ -4845,13 +4876,7 @@ impl Sheet {
             i64::from(addr.col) - i64::from(rule.lo.col),
             i64::from(addr.row) - i64::from(rule.lo.row),
         );
-        match parse_formula(&shifted) {
-            Ok(expr) => {
-                let mut visiting = HashSet::new();
-                self.eval(&expr, &mut visiting).ok()
-            }
-            Err(_) => Some(CellValue::Text(text.to_string())),
-        }
+        self.cf_eval_shifted(&shifted, text)
     }
     /// Does `rule` match the cell at `addr`? Aggregates
     /// (top/average/duplicate) scan the rule range; callers
@@ -5012,13 +5037,28 @@ impl Sheet {
         match threshold.kind {
             CfThresholdKind::Min => Some(lo),
             CfThresholdKind::Max => Some(hi),
-            CfThresholdKind::Num => threshold.value.as_ref()?.parse().ok(),
+            CfThresholdKind::Num => threshold
+                .value
+                .as_ref()?
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite()),
             CfThresholdKind::Percent => {
                 let p: f64 = threshold.value.as_ref()?.parse().ok()?;
+                // Directly constructed thresholds bypass the
+                // add/import validation; a non-finite or
+                // out-of-range percent refuses instead of
+                // producing a NaN/inf threshold.
+                if !p.is_finite() || !(0.0..=100.0).contains(&p) {
+                    return None;
+                }
                 Some(lo + (hi - lo) * p / 100.0)
             }
             CfThresholdKind::Percentile => {
                 let p: f64 = threshold.value.as_ref()?.parse().ok()?;
+                if !p.is_finite() || !(0.0..=100.0).contains(&p) {
+                    return None;
+                }
                 let mut sorted = numbers.to_vec();
                 sorted.sort_by(|a, b| a.total_cmp(b));
                 if sorted.len() == 1 {
@@ -5229,6 +5269,14 @@ impl Sheet {
     }
     /// How many cells in `rule`'s range it currently matches
     /// (inspector/status counts; bounded by the range cap).
+    /// A directly constructed Formula rule declaring more
+    /// than [`MAX_CF_RANGE_CELLS`] cells is refused (0):
+    /// its formula can match empty cells address-by-address,
+    /// so no smaller domain gives the exact count, and
+    /// scanning the declared range would let a pub-field
+    /// push force unbounded per-cell formula evaluation.
+    /// Rules added through `add_cf_rule`/`add_cf_rule_quiet`
+    /// are already capped, so their counts stay exact.
     pub fn cf_match_count(&self, rule: &CfRule) -> usize {
         // Aggregate kinds get one pass over the range instead
         // of a range scan per cell (quadratic on big ranges).
@@ -5297,14 +5345,61 @@ impl Sheet {
         // count over whichever of the declared range and
         // the cache is smaller. A Formula rule can match
         // empty cells address-by-address, so it keeps the
-        // range scan (bounded by the range cap for rules
-        // added through `add_cf_rule` / `add_cf_rule_quiet`,
-        // the only push sites; a directly constructed
-        // over-cap Formula rule remains the caller's).
-        if Self::declared_range_cells(rule.lo, rule.hi) == 0 {
+        // range scan, but only within the range cap: an
+        // over-cap directly constructed Formula rule is
+        // refused above the scan (see the doc comment).
+        let area = Self::declared_range_cells(rule.lo, rule.hi);
+        if area == 0 {
             return 0;
         }
-        if matches!(rule.kind, CfKind::Formula(_)) || self.cf_scan_range(rule) {
+        if matches!(rule.kind, CfKind::Formula(_)) && area > MAX_CF_RANGE_CELLS {
+            return 0;
+        }
+        if let CfKind::Formula(expr) = &rule.kind {
+            // Bounded memo on the translated text: a
+            // constant or absolute-ref formula translates
+            // identically at every cell, so it parses and
+            // evaluates once instead of once per cell (an
+            // at-cap 1M-cell rule took ~18s re-parsing
+            // `TRUE`). Relative-ref formulas translate
+            // differently per cell; the memo stops growing
+            // at 4096 entries so they cannot turn the count
+            // into unbounded materialization either.
+            // Volatile draws (RAND/RANDARRAY) differ per
+            // evaluation, so they never memoize; a string
+            // literal containing "rand" only loses the memo.
+            let volatile = expr.to_ascii_uppercase().contains("RAND");
+            let mut memo: std::collections::HashMap<String, bool> =
+                std::collections::HashMap::new();
+            let mut count = 0;
+            for row in rule.lo.row..=rule.hi.row {
+                for col in rule.lo.col..=rule.hi.col {
+                    let shifted = translate_formula(
+                        expr,
+                        i64::from(col) - i64::from(rule.lo.col),
+                        i64::from(row) - i64::from(rule.lo.row),
+                    );
+                    let matched = match if volatile { None } else { memo.get(&shifted) } {
+                        Some(&m) => m,
+                        None => {
+                            let m = self
+                                .cf_eval_shifted(&shifted, expr)
+                                .and_then(|v| v.truthy().ok())
+                                .unwrap_or(false);
+                            if !volatile && memo.len() < 4_096 {
+                                memo.insert(shifted, m);
+                            }
+                            m
+                        }
+                    };
+                    if matched {
+                        count += 1;
+                    }
+                }
+            }
+            return count;
+        }
+        if self.cf_scan_range(rule) {
             let mut count = 0;
             for row in rule.lo.row..=rule.hi.row {
                 for col in rule.lo.col..=rule.hi.col {
@@ -5674,14 +5769,45 @@ impl Sheet {
     /// Sum / count / average of numeric cells in a rectangle
     /// (status-bar selection stats).
     pub fn range_stats(&self, a: CellAddr, b: CellAddr) -> (f64, usize, Option<f64>) {
+        // Smaller domain, like the CF/DV scans: only cached
+        // values contribute, so a whole-grid (or wider)
+        // rectangle must not hash-lookup every declared
+        // coordinate. Row-major order either way, so the
+        // float sum is identical.
+        let (lo, hi) = (
+            CellAddr::new(a.col.min(b.col), a.row.min(b.row)),
+            CellAddr::new(a.col.max(b.col), a.row.max(b.row)),
+        );
         let mut sum = 0.0;
         let mut count = 0usize;
-        for row in a.row.min(b.row)..=a.row.max(b.row) {
-            for col in a.col.min(b.col)..=a.col.max(b.col) {
-                if let CellValue::Number(n) = self.value(CellAddr::new(col, row)) {
-                    sum += n;
-                    count += 1;
+        if Self::declared_range_cells(lo, hi) <= self.cache.len() as u64 {
+            for row in lo.row..=hi.row {
+                for col in lo.col..=hi.col {
+                    if let CellValue::Number(n) = self.value(CellAddr::new(col, row)) {
+                        sum += n;
+                        count += 1;
+                    }
                 }
+            }
+        } else {
+            let mut found: Vec<(u32, u32, f64)> = self
+                .cache
+                .iter()
+                .filter(|(addr, _)| {
+                    addr.col >= lo.col
+                        && addr.col <= hi.col
+                        && addr.row >= lo.row
+                        && addr.row <= hi.row
+                })
+                .filter_map(|(addr, value)| match value {
+                    CellValue::Number(n) => Some((addr.row, addr.col, *n)),
+                    _ => None,
+                })
+                .collect();
+            found.sort_by_key(|&(row, col, _)| (row, col));
+            for (_, _, n) in found {
+                sum += n;
+                count += 1;
             }
         }
         (
@@ -5903,8 +6029,35 @@ impl Sheet {
     }
 
     /// Insert a blank row at `at`, shifting cells down and
-    /// rewriting formula row refs at/after `at`.
+    /// rewriting formula row refs at/after `at`. A no-op
+    /// when a shifted cell/range already sits at row
+    /// `u32::MAX` (directly constructed coordinates): the
+    /// shift would panic in debug and wrap onto row 0,
+    /// losing cells, in release.
     pub fn insert_row(&mut self, at: u32) {
+        let at_max = |row: u32| row >= at && row == u32::MAX;
+        if self.cells.keys().any(|a| at_max(a.row))
+            || self.merges.iter().any(|(a, b)| at_max(a.row) || at_max(b.row))
+            || self
+                .names
+                .values()
+                .any(|n| at_max(n.lo.row) || at_max(n.hi.row))
+            || self
+                .cf_rules
+                .iter()
+                .any(|r| at_max(r.lo.row) || at_max(r.hi.row))
+            || self.dv_rules.iter().any(|r| {
+                at_max(r.lo.row)
+                    || at_max(r.hi.row)
+                    || matches!(&r.kind, DvKind::ListRange { lo, hi } if at_max(lo.row) || at_max(hi.row))
+            })
+            || self
+                .filter
+                .as_ref()
+                .is_some_and(|f| at_max(f.lo.row) || at_max(f.hi.row))
+        {
+            return;
+        }
         self.checkpoint();
         let old = std::mem::take(&mut self.cells);
         for (addr, mut cell) in old {
@@ -5967,6 +6120,14 @@ impl Sheet {
                 if hi.row >= at {
                     hi.row += 1;
                 }
+            }
+        }
+        if let Some(f) = &mut self.filter {
+            if f.lo.row >= at {
+                f.lo.row += 1;
+            }
+            if f.hi.row >= at {
+                f.hi.row += 1;
             }
         }
         self.recalc();
@@ -6099,6 +6260,23 @@ impl Sheet {
             }
             true
         });
+        if let Some(f) = &mut self.filter {
+            if f.lo.row == at && f.hi.row == at {
+                self.filter = None;
+            } else {
+                if f.lo.row > at {
+                    f.lo.row -= 1;
+                }
+                if f.hi.row >= at && f.hi.row > f.lo.row {
+                    f.hi.row -= 1;
+                }
+                // Header+data collapsed to one row: no
+                // longer a filter.
+                if f.lo.row >= f.hi.row {
+                    self.filter = None;
+                }
+            }
+        }
         if self.selected.row > at {
             self.selected.row -= 1;
         }
@@ -6231,6 +6409,26 @@ impl Sheet {
             }
             true
         });
+        if let Some(f) = &mut self.filter {
+            if f.lo.col == at && f.hi.col == at {
+                self.filter = None;
+            } else {
+                if f.lo.col > at {
+                    f.lo.col -= 1;
+                }
+                if f.hi.col >= at && f.hi.col > f.lo.col {
+                    f.hi.col -= 1;
+                }
+                f.criteria = std::mem::take(&mut f.criteria)
+                    .into_iter()
+                    .filter(|(col, _)| *col != at)
+                    .map(|(col, column)| (if col > at { col - 1 } else { col }, column))
+                    .collect();
+                if f.lo.col > f.hi.col {
+                    self.filter = None;
+                }
+            }
+        }
         if self.selected.col > at {
             self.selected.col -= 1;
         }
@@ -9646,14 +9844,27 @@ impl Sheet {
                 let delim = self.eval(&args[0], visiting)?.display();
                 let ignore_empty = self.eval(&args[1], visiting)?.truthy()?;
                 let mut parts: Vec<String> = Vec::new();
+                // Running budget: the 32,767-char result cap
+                // was only checked after every argument had
+                // been expanded and cloned into parts.
+                let mut joined_chars = 0usize;
+                let mut examined = 0usize;
                 for a in &args[2..] {
                     for v in self.arg_values(a, visiting)? {
+                        examined += 1;
+                        if examined > 1_000_000 {
+                            return Err("#VALUE!".into());
+                        }
                         if let CellValue::Error(e) = &v {
                             return Err(e.clone());
                         }
                         let t = v.display();
                         if ignore_empty && t.is_empty() {
                             continue;
+                        }
+                        joined_chars += t.chars().count() + delim.chars().count();
+                        if joined_chars > 32_767 + delim.chars().count() {
+                            return Err("#VALUE!".into());
                         }
                         parts.push(t);
                     }
@@ -10485,12 +10696,7 @@ impl Sheet {
                 let want = shape(&args[0])?;
                 // Bound total expansion across pairs (each range
                 // is already capped by arg_values).
-                if want
-                    .0
-                    .saturating_mul(want.1)
-                    .saturating_mul(pairs as u64)
-                    > 1_000_000
-                {
+                if want.0.saturating_mul(want.1).saturating_mul(pairs as u64) > 1_000_000 {
                     return Err("#VALUE!".into());
                 }
                 let values = if count_only {
@@ -10798,13 +11004,22 @@ impl Sheet {
                     return Err("#VALUE!".into());
                 }
                 let mut arrays: Vec<Vec<CellValue>> = Vec::new();
+                let mut expanded_total = 0usize;
                 for a in args {
-                    arrays.push(self.arg_values(a, visiting)?);
+                    let array = self.arg_values(a, visiting)?;
+                    // Length mismatch refuses before later
+                    // arrays expand; cumulative cap bounds
+                    // 255 x 100,000 simultaneous values.
+                    if arrays.first().is_some_and(|f| f.len() != array.len()) {
+                        return Err("#VALUE!".into());
+                    }
+                    expanded_total += array.len();
+                    if expanded_total > 1_000_000 {
+                        return Err("#VALUE!".into());
+                    }
+                    arrays.push(array);
                 }
                 let len = arrays[0].len();
-                if arrays.iter().any(|a| a.len() != len) {
-                    return Err("#VALUE!".into());
-                }
                 let mut total = 0.0f64;
                 for i in 0..len {
                     let mut product = 1.0f64;
@@ -11720,9 +11935,17 @@ impl Sheet {
             }
             _ => {}
         }
+        // Cumulative expansion budget: arg_values caps one
+        // argument at 100,000 values, but a formula repeating
+        // a 100k range hundreds of times (legal formula
+        // length) materialised tens of millions of values.
         let mut values: Vec<CellValue> = Vec::new();
         for a in args {
-            values.extend(self.arg_values(a, visiting)?);
+            let expanded = self.arg_values(a, visiting)?;
+            if values.len() + expanded.len() > 1_000_000 {
+                return Err("#VALUE!".into());
+            }
+            values.extend(expanded);
         }
         let nums = |values: &[CellValue]| -> Result<Vec<f64>, String> {
             let mut out = Vec::new();
@@ -13851,21 +14074,27 @@ impl Sheet {
         }
         Ok(out)
     }
+    /// Parse CSV into a sheet, streaming field by field:
+    /// empty fields never materialise (a comma-only file
+    /// previously built a dense Vec<Vec<String>> of every
+    /// empty field before discarding them). Bounded to the
+    /// Excel grid and 1,000,000 non-empty cells; fields past
+    /// those bounds are not imported.
     pub fn from_csv(name: impl Into<String>, csv: &str) -> Self {
         let mut sheet = Self::new(name);
-        for (r, row) in parse_csv(csv).into_iter().enumerate() {
-            for (c, field) in row.into_iter().enumerate() {
-                if !field.is_empty() {
-                    sheet.cells.insert(
-                        CellAddr::new(c as u32, r as u32),
-                        Cell {
-                            input: field,
-                            format: CellFormat::default(),
-                        },
-                    );
-                }
+        let mut inserted = 0usize;
+        parse_csv_fields(csv, |col, row, field| {
+            if !field.is_empty() && inserted < 1_000_000 {
+                inserted += 1;
+                sheet.cells.insert(
+                    CellAddr::new(col, row),
+                    Cell {
+                        input: field,
+                        format: CellFormat::default(),
+                    },
+                );
             }
-        }
+        });
         sheet.recalc();
         sheet.dirty = false;
         sheet
@@ -13896,15 +14125,22 @@ impl Sheet {
         for (a, b) in sanitize_merges(self.merges()) {
             out.push_str(&format!("merge|{}|{}|{}|{}\n", a.col, a.row, b.col, b.row));
         }
-        if self.freeze != (0, 0) {
+        // Only emit a freeze the strict reader accepts
+        // (a directly assigned out-of-grid freeze would
+        // otherwise make the whole file unloadable).
+        if self.freeze != (0, 0) && self.freeze.0 <= 16_384 && self.freeze.1 <= 1_048_576 {
             out.push_str(&format!("freeze|{}|{}\n", self.freeze.0, self.freeze.1));
         }
-        if let Some(f) = &self.filter {
+        if let Some(f) = self.valid_filter() {
             out.push_str(&format!(
                 "filter|{}|{}|{}|{}\n",
                 f.lo.col, f.lo.row, f.hi.col, f.hi.row
             ));
-            for (col, column) in &f.criteria {
+            for (col, column) in f
+                .criteria
+                .iter()
+                .filter(|(col, _)| **col >= f.lo.col && **col <= f.hi.col)
+            {
                 out.push_str(&format!(
                     "filtercol|{col}|{}\n",
                     column.include_blanks as u8
@@ -17021,7 +17257,9 @@ fn shift_formula_refs(formula: &str, _d_col: i64, at_row: u32, d_row: i64) -> St
         if addr.row >= at_row {
             Some(CellAddr::new(
                 addr.col,
-                (addr.row as i64 + d_row).max(0) as u32,
+                // Clamp, never wrap: a ref at row u32::MAX
+                // shifted down wrapped to row 0.
+                (addr.row as i64 + d_row).clamp(0, i64::from(u32::MAX)) as u32,
             ))
         } else {
             Some(addr)
@@ -17037,12 +17275,21 @@ fn csv_field(v: &str) -> String {
     }
 }
 
-fn parse_csv(csv: &str) -> Vec<Vec<String>> {
-    let mut rows = Vec::new();
-    let mut row: Vec<String> = Vec::new();
+/// Stream CSV fields to `emit(col, row, field)` in order,
+/// bounded to the Excel grid (columns past XFD and rows
+/// past 1048576 are parsed for position but not emitted).
+/// No dense row/field matrix is ever built.
+fn parse_csv_fields(csv: &str, mut emit: impl FnMut(u32, u32, String)) {
     let mut field = String::new();
     let mut chars = csv.chars().peekable();
     let mut in_quotes = false;
+    let (mut col, mut row) = (0u64, 0u64);
+    let mut emit_field =
+        |col: u64, row: u64, field: String, emit: &mut dyn FnMut(u32, u32, String)| {
+            if col <= 16_383 && row <= 1_048_575 {
+                emit(col as u32, row as u32, field);
+            }
+        };
     while let Some(c) = chars.next() {
         if in_quotes {
             if c == '"' {
@@ -17058,21 +17305,23 @@ fn parse_csv(csv: &str) -> Vec<Vec<String>> {
         } else {
             match c {
                 '"' if field.is_empty() => in_quotes = true,
-                ',' => row.push(std::mem::take(&mut field)),
+                ',' => {
+                    emit_field(col, row, std::mem::take(&mut field), &mut emit);
+                    col += 1;
+                }
                 '\n' => {
-                    row.push(std::mem::take(&mut field));
-                    rows.push(std::mem::take(&mut row));
+                    emit_field(col, row, std::mem::take(&mut field), &mut emit);
+                    col = 0;
+                    row += 1;
                 }
                 '\r' => {}
                 _ => field.push(c),
             }
         }
     }
-    if !field.is_empty() || !row.is_empty() {
-        row.push(field);
-        rows.push(row);
+    if !field.is_empty() || col > 0 {
+        emit_field(col, row, field, &mut emit);
     }
-    rows
 }
 
 #[cfg(test)]
@@ -22884,9 +23133,7 @@ mod lane3_pinning_tests {
             for row in 0..outside {
                 s.set(CellAddr::new(20, row), "5");
             }
-            assert!(s.add_dv_rule(
-                DvRule::parse("whole between 1 10", a("A1"), a("C3")).unwrap()
-            ));
+            assert!(s.add_dv_rule(DvRule::parse("whole between 1 10", a("A1"), a("C3")).unwrap()));
             s
         };
         // Area 9 > 6 cells: cell-set domain. Area 9 <=
@@ -22924,5 +23171,208 @@ mod lane3_pinning_tests {
         );
         assert!(s.range_has_present_value(CellAddr::new(0, 0), CellAddr::new(u32::MAX, 9)));
         assert!(!s.range_has_present_value(CellAddr::new(0, 50), CellAddr::new(u32::MAX, 99)));
+    }
+
+    #[test]
+    fn chief1111_over_cap_formula_cf_count_refused_not_scanned() {
+        // The disclosed #2359 gap: an over-cap directly
+        // constructed Formula rule scanned its whole
+        // declared range in cf_match_count. It is now
+        // refused (0) past MAX_CF_RANGE_CELLS; at the cap
+        // the count stays exact, empties included.
+        let s = Sheet::new("t");
+        let formula = |hi: CellAddr| CfRule {
+            lo: CellAddr::new(0, 0),
+            hi,
+            kind: CfKind::Formula("TRUE".into()),
+            style: CfStyle::default(),
+            stop_if_true: false,
+        };
+        // Exactly at the cap: 1_000 x 1_000, all match.
+        assert_eq!(
+            s.cf_match_count(&formula(CellAddr::new(999, 999))),
+            MAX_CF_RANGE_CELLS as usize
+        );
+        // One cell past the cap, and the full coordinate
+        // width: refused, not scanned.
+        assert_eq!(s.cf_match_count(&formula(CellAddr::new(1_000_000, 0))), 0);
+        assert_eq!(
+            s.cf_match_count(&formula(CellAddr::new(u32::MAX, u32::MAX))),
+            0
+        );
+        // Inverted range still counts nothing.
+        let mut inverted = formula(CellAddr::new(0, 0));
+        inverted.lo = CellAddr::new(5, 5);
+        assert_eq!(s.cf_match_count(&inverted), 0);
+        // A non-Formula over-cap rule still counts exactly
+        // from the cache (smaller domain, unchanged).
+        let mut s = Sheet::new("t");
+        s.set(CellAddr::new(0, 0), "9");
+        let cell_is = CfRule {
+            lo: CellAddr::new(0, 0),
+            hi: CellAddr::new(u32::MAX, 0),
+            kind: CfKind::CellIs {
+                op: CfOp::GreaterThan,
+                value: "6".into(),
+                value2: None,
+            },
+            style: CfStyle::default(),
+            stop_if_true: false,
+        };
+        assert_eq!(s.cf_match_count(&cell_is), 1);
+        // Memoized count stays exact for relative refs
+        // (translated per cell) and absolute refs
+        // (translated identically, evaluated once).
+        s.set(CellAddr::new(0, 1), "2");
+        s.set(CellAddr::new(0, 2), "3");
+        let rel = CfRule {
+            lo: CellAddr::new(0, 0),
+            hi: CellAddr::new(0, 2),
+            kind: CfKind::Formula("A1>2".into()),
+            style: CfStyle::default(),
+            stop_if_true: false,
+        };
+        assert_eq!(s.cf_match_count(&rel), 2);
+        let abs = CfRule {
+            kind: CfKind::Formula("$A$1>0".into()),
+            ..rel
+        };
+        assert_eq!(s.cf_match_count(&abs), 3);
+    }
+
+    #[test]
+    fn chief1111_out_of_grid_filter_refused_and_ignored() {
+        // A crafted AutoFilter ref past the Excel grid
+        // (A1:A4294967295 parses near u32::MAX) was
+        // installed unchecked, so hidden_rows/filter_values
+        // scanned billions of declared rows. Install now
+        // refuses it; a directly assigned one reads as no
+        // filter everywhere.
+        let mut s = Sheet::new("t");
+        let a = |t: &str| CellAddr::parse(t).unwrap();
+        s.set(a("A1"), "Region");
+        s.set(a("A2"), "North");
+        s.set(a("A3"), "South");
+        let huge = AutoFilter {
+            lo: a("A1"),
+            hi: CellAddr::new(0, u32::MAX - 1),
+            criteria: BTreeMap::new(),
+        };
+        assert!(!s.set_filter(huge.clone()));
+        assert!(s.filter.is_none());
+        // Past-grid column and inverted ranges refuse too;
+        // the grid corner itself is accepted.
+        assert!(!s.set_filter(AutoFilter {
+            lo: a("A1"),
+            hi: CellAddr::new(16_384, 2),
+            criteria: BTreeMap::new(),
+        }));
+        assert!(s.set_filter(AutoFilter {
+            lo: a("A1"),
+            hi: CellAddr::new(16_383, 1_048_575),
+            criteria: BTreeMap::new(),
+        }));
+        assert!(s.clear_filter());
+        // Direct assignment bypassing set_filter: ignored,
+        // no scan, no panic at lo.row == u32::MAX.
+        s.filter = Some(huge);
+        assert_eq!(s.filter_counts(), (0, 0));
+        assert!(s.hidden_rows().is_empty());
+        assert_eq!(s.filter_values(0), (Vec::new(), false));
+        assert_eq!(s.filter_colours(0, false), (Vec::new(), false));
+        assert!(!s.row_hidden(1));
+        assert!(!s.set_filter_criterion(0, vec!["North".into()], false));
+        s.filter = Some(AutoFilter {
+            lo: CellAddr::new(0, u32::MAX),
+            hi: CellAddr::new(0, u32::MAX),
+            criteria: BTreeMap::new(),
+        });
+        assert_eq!(s.filter_counts(), (0, 0));
+        assert!(s.hidden_rows().is_empty());
+        // Own-format save drops the out-of-grid filter and
+        // an out-of-grid freeze instead of emitting a file
+        // the strict reader refuses whole.
+        s.freeze = (u32::MAX, u32::MAX);
+        let back = Sheet::from_own_format(&s.to_own_format()).unwrap();
+        assert!(back.filter.is_none());
+        assert_eq!(back.freeze, (0, 0));
+        assert_eq!(back.display(a("A2")), "North");
+    }
+
+    #[test]
+    fn chief1111_expansion_range_stats_percentile_insert_bounds() {
+        let a = |t: &str| CellAddr::parse(t).unwrap();
+        let mut s = Sheet::new("t");
+        s.set(a("A1"), "1");
+        // Cumulative expansion: 11 x 100,000-value ranges in
+        // one SUM refuse past 1,000,000 values; 10 stay exact.
+        let ranges = |n: usize| vec!["A1:A100000"; n].join(",");
+        s.set(a("C1"), format!("=SUM({})", ranges(10)));
+        assert_eq!(s.display(a("C1")), "10");
+        s.set(a("C1"), format!("=SUM({})", ranges(11)));
+        assert_eq!(s.display(a("C1")), "#VALUE!");
+        s.set(
+            a("C1"),
+            format!("=SUMPRODUCT({})", vec!["A1:A100000"; 11].join(",")),
+        );
+        assert_eq!(s.display(a("C1")), "#VALUE!");
+        s.set(a("C1"), "=SUMPRODUCT(A1:A2,A1:A100000)");
+        assert_eq!(s.display(a("C1")), "#VALUE!");
+        s.set(a("C1"), format!("=TEXTJOIN(\"\",FALSE,{})", ranges(11)));
+        assert_eq!(s.display(a("C1")), "#VALUE!");
+        // range_stats over the full coordinate rectangle
+        // reads the cache, not 2^64 declared coordinates.
+        s.set(a("B2"), "2");
+        assert_eq!(
+            s.range_stats(CellAddr::new(0, 0), CellAddr::new(u32::MAX, u32::MAX)),
+            (3.0, 2, Some(1.5))
+        );
+        assert_eq!(
+            s.range_stats(CellAddr::new(5, 5), CellAddr::new(u32::MAX, u32::MAX)),
+            (0.0, 0, None)
+        );
+        // Directly constructed percentile threshold past
+        // 100 (or inf) refuses instead of indexing sorted
+        // out of bounds.
+        let scale = CfRule {
+            lo: a("A1"),
+            hi: a("B2"),
+            kind: CfKind::ColorScale {
+                stops: vec![
+                    (
+                        CfThreshold {
+                            kind: CfThresholdKind::Percentile,
+                            value: Some("1000000000".into()),
+                        },
+                        0xFF0000,
+                    ),
+                    (
+                        CfThreshold {
+                            kind: CfThresholdKind::Max,
+                            value: None,
+                        },
+                        0x00FF00,
+                    ),
+                ],
+            },
+            style: CfStyle::default(),
+            stop_if_true: false,
+        };
+        s.cf_rules.push(scale);
+        assert_eq!(s.effective_format(a("A1")).fill, None);
+        s.cf_rules.clear();
+        // insert_row with a cell at row u32::MAX is a no-op,
+        // never a wrap onto row 0 overwriting A1.
+        s.set(CellAddr::new(0, u32::MAX), "far");
+        s.insert_row(0);
+        assert_eq!(s.display(a("A1")), "1");
+        assert_eq!(s.display(CellAddr::new(0, u32::MAX)), "far");
+        // CSV: comma-only input streams without a dense
+        // matrix; quoted fields and positions preserved.
+        let csv = format!("a,,\"b,c\"\n{},z\n", ",".repeat(100_000));
+        let sheet = Sheet::from_csv("t", &csv);
+        assert_eq!(sheet.display(a("A1")), "a");
+        assert_eq!(sheet.display(a("C1")), "b,c");
+        assert_eq!(sheet.cells.len(), 2, "z past column XFD is not imported");
     }
 }

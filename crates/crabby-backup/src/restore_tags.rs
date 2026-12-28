@@ -405,7 +405,10 @@ impl RestoreTagsBook {
             "restore tags: {} point(s), {} pinned, {} MB recorded",
             self.points.len(),
             self.pinned_count(),
-            self.points.iter().map(|p| p.size_mb).sum::<u64>()
+            self.points
+                .iter()
+                .map(|p| p.size_mb)
+                .fold(0u64, u64::saturating_add)
         )
     }
     pub fn lines(&self, max: usize) -> Vec<String> {
@@ -643,6 +646,15 @@ pub fn save_restore_tags(dir: &Path, book: &RestoreTagsBook) -> Result<PathBuf, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_extreme_sizes_saturate() {
+        let mut book = RestoreTagsBook::demo();
+        for point in &mut book.points {
+            point.size_mb = u64::MAX;
+        }
+        assert!(book.summary().contains(&u64::MAX.to_string()));
+    }
 
     #[test]
     #[cfg(unix)]

@@ -271,7 +271,7 @@ impl JobPriorityBook {
         )];
         let mut cumulative = 0u64;
         for (i, job) in order.iter().enumerate() {
-            cumulative += job.est_minutes;
+            cumulative = cumulative.saturating_add(job.est_minutes);
             lines.push(format!(
                 "  {}. {:?} {} weight {} est {} min (done by +{} min)",
                 i + 1,
@@ -554,6 +554,15 @@ pub fn save_job_priority(dir: &Path, book: &JobPriorityBook) -> Result<PathBuf, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_extreme_estimates_saturate() {
+        let mut book = JobPriorityBook::demo();
+        for job in &mut book.jobs {
+            job.est_minutes = u64::MAX;
+        }
+        assert!(book.queue_plan().join("\n").contains(&u64::MAX.to_string()));
+    }
 
     #[test]
     #[cfg(unix)]

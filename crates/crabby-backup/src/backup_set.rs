@@ -858,13 +858,18 @@ impl Json {
                                     // accepts a leading `+`, a spelling
                                     // JSON never emits (proof100).
                                     let hex4 = |at: usize| -> Option<u32> {
-                                        let hex: String = chars.iter().skip(at).take(4).collect();
-                                        if hex.len() != 4
-                                            || !hex.bytes().all(|b| b.is_ascii_hexdigit())
-                                        {
+                                        // Direct slice, not skip(at):
+                                        // skip walked from the start
+                                        // per escape, making a string
+                                        // of \uXXXX escapes quadratic
+                                        // in the 256 KiB import.
+                                        let digits = chars.get(at..at + 4)?;
+                                        if !digits.iter().all(|c| c.is_ascii_hexdigit()) {
                                             return None;
                                         }
-                                        u32::from_str_radix(&hex, 16).ok()
+                                        digits.iter().fold(Some(0u32), |acc, c| {
+                                            acc.map(|v| v * 16 + c.to_digit(16).unwrap_or(0))
+                                        })
                                     };
                                     let code = hex4(*pos + 1)
                                         .ok_or("backup set import has a bad unicode escape")?;
@@ -1185,6 +1190,20 @@ mod tests {
         assert!(BackupSet::import_json("{\"format\": true}").is_err());
         assert!(BackupSet::import_json(&format!("{json} junk")).is_err());
         assert!(BackupSet::parse_spec("S;J|~/Documents|/media/x?token=<redacted>").is_err());
+    }
+
+    #[test]
+    fn chief1111_unicode_escapes_linear_and_exact() {
+        // 40k escapes: the old skip(at) hex reader was
+        // quadratic here; value must still decode exactly.
+        let json = format!("\"{}\"", "\\u0041".repeat(40_000));
+        match Json::parse(&json).unwrap() {
+            Json::Str(s) => assert_eq!(s, "A".repeat(40_000)),
+            _ => panic!("expected string"),
+        }
+        assert!(Json::parse(r#""\u00""#).is_err());
+        assert!(Json::parse(r#""\u00zz""#).is_err());
+        assert!(Json::parse(r#""\ud800""#).is_err());
     }
 
     #[test]

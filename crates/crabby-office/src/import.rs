@@ -76,6 +76,9 @@ const MAX_CELL_TEXT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SHEETS: usize = 256;
 const MAX_SLIDES: usize = 2_000;
 const MAX_SHAPES_PER_SLIDE: usize = 4_000;
+/// Cumulative shapes across one deck: the per-slide cap
+/// alone allows MAX_SLIDES x MAX_SHAPES_PER_SLIDE shapes.
+const MAX_TOTAL_SHAPES: usize = 200_000;
 const MAX_TABLE_CELLS: usize = 100_000;
 /// Total bytes of table cell text materialised for one
 /// document/deck. The cell count alone does not bound memory:
@@ -4554,9 +4557,25 @@ fn import_pptx(pkg: &Package, title: Option<&str>, w: &mut Warnings) -> Result<D
             "more than {MAX_SLIDES} slides"
         )));
     }
+    // One slide part referenced many times would be
+    // re-parsed and cloned per entry (4,000 shapes x 2,000
+    // references from a tiny presentation.xml). Refuse
+    // duplicate resolved parts, as XLSX sheet import does.
+    {
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for part in &slide_parts {
+            if !seen.insert(part.as_str()) {
+                return Err(ImportError::InvalidXml {
+                    part: "ppt/presentation.xml".into(),
+                    message: format!("two slides resolve to the same part {part:?}"),
+                });
+            }
+        }
+    }
 
     let mut slides = Vec::new();
     let mut next_id = 0u64;
+    let mut total_shapes = 0usize;
     for part in &slide_parts {
         let root = pkg.xml_required(part)?;
         if root.child("transition").is_some() || root.child("timing").is_some() {
@@ -4586,6 +4605,12 @@ fn import_pptx(pkg: &Package, title: Option<&str>, w: &mut Warnings) -> Result<D
                     }
                 }
             }
+        }
+        total_shapes += shapes.len();
+        if total_shapes > MAX_TOTAL_SHAPES {
+            return Err(ImportError::TooLarge(format!(
+                "more than {MAX_TOTAL_SHAPES} shapes in one deck"
+            )));
         }
         let layout = if shapes.iter().any(|s| s.font_pt >= 32.0 && s.bold) {
             if shapes.len() <= 2 {
@@ -7519,6 +7544,7 @@ fn import_odp(pkg: &Package, title: Option<&str>, w: &mut Warnings) -> Result<De
     let mut slides = Vec::new();
     let mut next_id = 0u64;
     let mut table_text = 0usize;
+    let mut total_shapes = 0usize;
     for page in body.children_named("page") {
         if slides.len() >= MAX_SLIDES {
             return Err(ImportError::TooLarge(format!(
@@ -7553,6 +7579,12 @@ fn import_odp(pkg: &Package, title: Option<&str>, w: &mut Warnings) -> Result<De
             .child("notes")
             .map(|n| odp_text(n, &styles, w).text)
             .unwrap_or_default();
+        total_shapes += shapes.len();
+        if total_shapes > MAX_TOTAL_SHAPES {
+            return Err(ImportError::TooLarge(format!(
+                "more than {MAX_TOTAL_SHAPES} shapes in one deck"
+            )));
+        }
         let layout = if shapes.iter().any(|s| s.font_pt >= 32.0 && s.bold) {
             if shapes.len() <= 2 {
                 Layout::Title
@@ -8450,6 +8482,35 @@ mod tests {
         let new_id = deck.add_shape(Shape::shape(0, ShapeKind::Rect, 0.0, 0.0, 10.0, 10.0, 0));
         let ids: Vec<u64> = deck.slides[0].shapes.iter().map(|s| s.id).collect();
         assert_eq!(ids.iter().filter(|id| **id == new_id).count(), 1);
+    }
+
+    #[test]
+    fn chief1111_pptx_duplicate_slide_part_refused() {
+        // The same slide part referenced twice (directly and
+        // via a second relationship id) must not be re-parsed
+        // and cloned per entry.
+        let presentation = r#"<p:presentation xmlns:p="urn:p" xmlns:r="urn:r">
+<p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst>
+</p:presentation>"#;
+        let rels = r#"<Relationships xmlns="urn:x">
+<Relationship Id="rId1" Type="urn:slide" Target="slides/slide1.xml"/>
+<Relationship Id="rId2" Type="urn:slide" Target="slides/slide1.xml"/>
+</Relationships>"#;
+        let slide = r#"<p:sld xmlns:p="urn:p"><p:cSld><p:spTree/></p:cSld></p:sld>"#;
+        let bytes = zip(&[
+            (
+                "[Content_Types].xml",
+                r#"<Types xmlns="urn:x"><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/></Types>"#,
+            ),
+            ("ppt/presentation.xml", presentation),
+            ("ppt/_rels/presentation.xml.rels", rels),
+            ("ppt/slides/slide1.xml", slide),
+        ]);
+        let err = import_pptx_bytes(&bytes).unwrap_err();
+        assert!(
+            err.to_string().contains("same part"),
+            "duplicate slide part refused by name: {err}"
+        );
     }
 
     const ODT_MIME: &str = "application/vnd.oasis.opendocument.text";

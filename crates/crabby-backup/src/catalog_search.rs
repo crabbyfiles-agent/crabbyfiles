@@ -479,6 +479,11 @@ impl CatalogSearchBook {
     /// Symlinked snapshot entries are skipped, matching
     /// `list_snapshots` (a symlinked snapshot is never trusted).
     pub fn refresh_from_job_dir(&mut self, job_dir: &Path) -> Result<Vec<String>, String> {
+        // Validate before any pattern matching, matching
+        // refresh_from_timeline: a directly constructed
+        // over-cap pattern must refuse before it is run
+        // against every manifest path.
+        self.validate()?;
         // Stream manifests one at a time (like shared_store's
         // #1985 scan): retain only the latest manifest, the
         // per-query snapshot-scope counts, and the two

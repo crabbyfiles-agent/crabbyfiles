@@ -431,7 +431,7 @@ impl RestoreCompareBook {
                     to.point, to.day, from.point, from.day
                 ));
             }
-            if from.size_mb > 0 && to.size_mb * 2 < from.size_mb {
+            if from.size_mb > 0 && to.size_mb.saturating_mul(2) < from.size_mb {
                 lines.push(format!(
                     "size-shrink: {} is {} MB against {} at {} MB (over half smaller)",
                     to.point, to.size_mb, from.point, from.size_mb
@@ -468,8 +468,14 @@ impl RestoreCompareBook {
     pub fn plan(&self) -> Vec<String> {
         let mut lines = vec![format!("Restore-point diff plan for job {:?}:", self.job)];
         if let Some((from, to)) = self.pair_points() {
-            let size_delta = to.size_mb as i64 - from.size_mb as i64;
-            let file_delta = to.files as i64 - from.files as i64;
+            // Widened then clamped: direct u64 extremes used
+            // to truncate through `as i64`.
+            let size_delta = (i128::from(to.size_mb) - i128::from(from.size_mb))
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                as i64;
+            let file_delta = (i128::from(to.files) - i128::from(from.files))
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                as i64;
             lines.push(format!(
                 "  {} -> {}: size {:+} MB, files {:+}, recorded +{} -{} ~{} at {}",
                 from.point,
@@ -706,6 +712,17 @@ pub fn save_restore_compare(dir: &Path, book: &RestoreCompareBook) -> Result<Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_extreme_sizes_no_overflow() {
+        let mut book = RestoreCompareBook::demo();
+        book.entries[0].size_mb = u64::MAX;
+        book.entries[1].size_mb = u64::MAX / 2 + 1;
+        book.entries[1].files = u64::MAX;
+        let _ = book.findings();
+        let plan = book.plan().join("\n");
+        assert!(plan.contains("size -"), "{plan}");
+    }
 
     #[test]
     #[cfg(unix)]
