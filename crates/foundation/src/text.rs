@@ -733,19 +733,53 @@ pub fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// Clamp `offset` into `text` and back to a char boundary.
+pub fn clamp_boundary(text: &str, offset: usize) -> usize {
+    let mut at = offset.min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// Longest prefix of `s` within `max` bytes, on a char boundary.
+pub fn truncate_bytes(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Owned form of [`truncate_bytes`], spelled as the verbatim
+/// copies several callers already use.
+pub fn truncate_bytes_string(s: &str, cap: usize) -> String {
+    if s.len() <= cap {
+        return s.to_string();
+    }
+    let mut end = cap;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         argb_channels, bounded_field, canonical_i32_option, canonical_i64_option,
         canonical_u32_option, canonical_u64_len20_option, canonical_u64_option,
-        canonical_usize_option, clean_line, escape_field, escape_field_replace_chain,
-        escape_pipe_comma_field, escape_pipe_field, find_bytes, finite_clamp, fold_line,
-        hex_encode, is_format_char, is_word_char, json_quote, money, one_of_field, parse_bool,
-        parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
+        canonical_usize_option, clamp_boundary, clean_line, escape_field,
+        escape_field_replace_chain, escape_pipe_comma_field, escape_pipe_field, find_bytes,
+        finite_clamp, fold_line, hex_encode, is_format_char, is_word_char, json_quote, money,
+        one_of_field, parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
         parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, reject_duplicate, skip_ws,
-        unescape_field, unhex, url_encode, utf8_len, valid_object_path, valid_record_text,
-        valid_record_text_short, valid_store_text, valid_store_text_short, wide, write_json_string,
-        yes_no_field,
+        truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode, utf8_len,
+        valid_object_path, valid_record_text, valid_record_text_short, valid_store_text,
+        valid_store_text_short, wide, write_json_string, yes_no_field,
     };
 
     #[test]
@@ -1287,6 +1321,26 @@ mod tests {
         for bad in [' ', '-', '.', '/', '\n', '\u{300}'] {
             assert!(!is_word_char(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn clamp_and_truncate_bytes_pin_char_boundaries() {
+        // "aé" is 3 bytes: a=0, é=1..3.
+        assert_eq!(clamp_boundary("aé", 0), 0);
+        assert_eq!(clamp_boundary("aé", 1), 1);
+        assert_eq!(clamp_boundary("aé", 2), 1);
+        assert_eq!(clamp_boundary("aé", 3), 3);
+        assert_eq!(clamp_boundary("aé", usize::MAX), 3);
+        assert_eq!(clamp_boundary("", 5), 0);
+        assert_eq!(truncate_bytes("aé", 0), "");
+        assert_eq!(truncate_bytes("aé", 1), "a");
+        assert_eq!(truncate_bytes("aé", 2), "a");
+        assert_eq!(truncate_bytes("aé", 3), "aé");
+        assert_eq!(truncate_bytes("aé", usize::MAX), "aé");
+        assert_eq!(truncate_bytes_string("aé", 0), "");
+        assert_eq!(truncate_bytes_string("aé", 2), "a");
+        assert_eq!(truncate_bytes_string("aé", 3), "aé");
+        assert_eq!(truncate_bytes_string("", 0), "");
     }
 
     #[test]
