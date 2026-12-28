@@ -1262,11 +1262,23 @@ impl Store {
     }
 
     pub fn add_tag(&mut self, id: Id, raw: &str, now: i64) -> bool {
+        match self.notes.iter().position(|n| n.id == id) {
+            Some(position) => self.add_tag_at(position, raw, now),
+            None => false,
+        }
+    }
+
+    /// Position form of [`Store::add_tag`] for batch
+    /// callers that already hold the note's index (a
+    /// just-created note, an indexed merge): resolving the
+    /// id by linear find per tag made imports/merges
+    /// quadratic in library size.
+    pub(crate) fn add_tag_at(&mut self, position: usize, raw: &str, now: i64) -> bool {
         let tag = normalize_tag(raw);
         if tag.is_empty() {
             return false;
         }
-        match self.note_mut(id) {
+        match self.notes.get_mut(position) {
             Some(n) => {
                 if !n.tags.contains(&tag) {
                     n.tags.push(tag);
@@ -1636,11 +1648,34 @@ impl Store {
         relative_path: &str,
         now: i64,
     ) -> Option<Id> {
-        if self.note(note_id).is_none() {
+        let position = self.notes.iter().position(|n| n.id == note_id)?;
+        self.add_attachment_at(
+            position,
+            file_name,
+            size_bytes,
+            sha256_hex,
+            relative_path,
+            now,
+        )
+    }
+
+    /// Position form of [`Store::add_attachment`]; see
+    /// [`Store::add_tag_at`] for why batch callers use it.
+    /// The new record is the note's last attachment.
+    pub(crate) fn add_attachment_at(
+        &mut self,
+        position: usize,
+        file_name: &str,
+        size_bytes: u64,
+        sha256_hex: Option<String>,
+        relative_path: &str,
+        now: i64,
+    ) -> Option<Id> {
+        if position >= self.notes.len() {
             return None;
         }
         let att_id = self.alloc_id();
-        let note = self.note_mut(note_id)?;
+        let note = &mut self.notes[position];
         note.attachments.push(Attachment {
             id: att_id,
             file_name: file_name.to_string(),

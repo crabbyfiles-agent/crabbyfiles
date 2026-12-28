@@ -6,6 +6,61 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0311 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- index next quadratic scans
+
+AI-assisted, Roshan-directed. Semantics-preserving
+(output order, first-match, duplicate handling, and
+error order unchanged); no new dependencies.
+- `crabby-mail`: mailbox import planning dedupes
+  Message-IDs against a set instead of scanning the
+  account per imported message; focus actions resolve
+  ids through a first-position index instead of a
+  linear find per id (plus a second for MarkRead);
+  pending APPEND filing and draft upload resolve
+  entries through first-position indexes, filed
+  APPENDs retire in one retain (duplicate-id
+  behaviour unchanged), and the local Sent copy is
+  labelled through a Message-ID index instead of
+  scanning messages per filing; conditional flag
+  push folds repeated FETCH records for a chunk UID
+  into a bounded two-record summary per UID (first
+  maximum-modseq record plus last unsequenced
+  record, arrival order kept) instead of retaining
+  an unbounded hostile repeat stream, with adoption
+  identical to replaying the full stream under
+  either branch; NOTIFY validation
+  and the uncapped `normalized()` dedupe use set
+  membership instead of Vec rescans.
+- `crabby-calendar`: CalDAV sync relearns ETags
+  through a first-live-entry-per-href index, checks
+  download conflicts against a maintained
+  calendar-UID set instead of two event scans per
+  resource, and groups upload components in one
+  pass (first-listing-ETag index for conflicts);
+  editor conflict assessment indexes stored
+  attendees by event id lazily and folds proposed
+  attendees once; resource-booking and escalation
+  JSON imports dedupe against id/key sets instead
+  of scanning the book per row.
+- `crabby-notes`: merge-plan application resolves
+  sync ids, note positions, conflict copies, and
+  notebook names through indexes built once and
+  maintained as notes insert, instead of scanning
+  `known_ids`/notes/notebooks per action; pulled
+  and imported notes are mutated by position
+  (new `add_tag_at`/`add_attachment_at` position
+  forms in the model) instead of a library scan
+  per tag and attachment.
+- New pinning tests per site: import dedupe within
+  file and across accounts, focus duplicate ids,
+  hostile repeated flag records, NOTIFY normalized
+  first-wins dedupe, APPEND batch
+  duplicate-id retirement, CalDAV batch upload,
+  editor shared attendees, booking/escalation
+  duplicate imports, merge-plan batch first-match
+  and notebook reuse, and large-store import field
+  preservation.
+
 ### Chief 0211 cycle 2026-12-28 lane 5: Shell/Settings/Search/Notifications -- index quadratic scans, fold once
 
 AI-assisted, Roshan-directed. Semantics-preserving

@@ -1831,6 +1831,17 @@ fn sync_round(
         // the hash recorded at that sync, the listed resource at
         // our href is that same content: adopt its ETag. A dirty
         // or hash-mismatched copy stays a genuine conflict.
+        // First live listing entry per href, indexed once:
+        // a linear find per relearn candidate was quadratic
+        // in states x listing size.
+        let mut live_etag_by_href: HashMap<&str, Option<&str>> = HashMap::new();
+        for remote in &remote_resources {
+            if !remote.deleted {
+                live_etag_by_href
+                    .entry(remote.href.as_str())
+                    .or_insert_with(|| remote.etag.as_deref());
+            }
+        }
         for state in session.local.values_mut() {
             if state.etag.is_some() || state.dirty || state.deleted {
                 continue;
@@ -1847,11 +1858,8 @@ fn sync_round(
             if !hash_matches {
                 continue;
             }
-            if let Some(remote) = remote_resources
-                .iter()
-                .find(|r| r.href == href && !r.deleted)
-            {
-                state.etag = remote.etag.clone();
+            if let Some(etag) = live_etag_by_href.get(href.as_str()) {
+                state.etag = etag.map(str::to_string);
             }
         }
     }
@@ -1919,6 +1927,18 @@ fn sync_round(
                 .or_insert_with(|| r.etag.as_deref());
         }
         let mut applied_hrefs: HashSet<String> = HashSet::new();
+        // UIDs present in this calendar, indexed once for
+        // the per-resource conflict check below (two linear
+        // event scans per downloaded resource was quadratic
+        // in resources x events). Applying a download
+        // replaces that UID's components in place, so the
+        // set only gains the applied UID.
+        let mut local_uids: HashSet<String> = store
+            .events
+            .iter()
+            .filter(|e| e.calendar_id == local_calendar.id)
+            .map(|e| e.uid().to_string())
+            .collect();
         for resource in &parsed.resources {
             let Ok(href) = base.resolve_href(&resource.href) else {
                 // Off-origin/unsafe href in a multiget reply:
@@ -2050,15 +2070,9 @@ fn sync_round(
                         // by the download and then uploaded
                         // over the local edit.
                         let local_conflict = session.local.get(&uid).is_some_and(|st| {
-                            (st.dirty || st.deleted)
-                                && store
-                                    .events
-                                    .iter()
-                                    .any(|e| e.uid() == uid && e.calendar_id == local_calendar.id)
-                                || st.href.as_deref().is_some_and(|h| h != href && !st.deleted)
-                                    && store.events.iter().any(|e| {
-                                        e.uid() == uid && e.calendar_id == local_calendar.id
-                                    })
+                            ((st.dirty || st.deleted)
+                                || st.href.as_deref().is_some_and(|h| h != href && !st.deleted))
+                                && local_uids.contains(&uid)
                         });
                         if local_conflict {
                             downloads_complete = false;
@@ -2078,6 +2092,7 @@ fn sync_round(
                         for event in components {
                             store.add_event(event);
                         }
+                        local_uids.insert(uid.clone());
                         session.apply(
                             SyncOutcome::Downloaded {
                                 uid,
@@ -2114,15 +2129,43 @@ fn sync_round(
         }
     }
 
+    // Upload components grouped in one pass over the
+    // events (only for UIDs the plan uploads), and the
+    // first listing ETag per href: rescanning every event
+    // per upload action (and the listing per conflict)
+    // was quadratic in actions x events. Grouping clones
+    // the upload set's components once; each action then
+    // clones its own group as before, so a repeated
+    // action for one UID still sees the same components.
+    let upload_uids: HashSet<&str> = actions
+        .iter()
+        .filter_map(|a| match a {
+            SyncAction::UploadNew(uid) | SyncAction::UploadUpdate(uid, _, _) => Some(uid.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut components_by_uid: HashMap<String, Vec<crate::model::Event>> = HashMap::new();
+    if !upload_uids.is_empty() {
+        for event in &store.events {
+            if event.calendar_id == local_calendar.id && upload_uids.contains(event.uid()) {
+                components_by_uid
+                    .entry(event.uid().to_string())
+                    .or_default()
+                    .push(event.clone());
+            }
+        }
+    }
+    let mut first_etag_by_href: HashMap<&str, Option<&str>> = HashMap::new();
+    for remote in &remote_resources {
+        first_etag_by_href
+            .entry(remote.href.as_str())
+            .or_insert_with(|| remote.etag.as_deref());
+    }
     for action in &actions {
         match action {
             SyncAction::UploadNew(uid) | SyncAction::UploadUpdate(uid, _, _) => {
-                let components: Vec<crate::model::Event> = store
-                    .events
-                    .iter()
-                    .filter(|e| e.uid() == uid && e.calendar_id == local_calendar.id)
-                    .cloned()
-                    .collect();
+                let components: Vec<crate::model::Event> =
+                    components_by_uid.get(uid).cloned().unwrap_or_default();
                 if components.is_empty() {
                     continue;
                 }
@@ -2161,10 +2204,11 @@ fn sync_round(
                         if classify_status(response.status)
                             == ResponseClass::PreconditionFailed =>
                     {
-                        let remote_etag = remote_resources
-                            .iter()
-                            .find(|r| r.href == href)
-                            .and_then(|r| r.etag.clone());
+                        let remote_etag = first_etag_by_href
+                            .get(href.as_str())
+                            .copied()
+                            .flatten()
+                            .map(str::to_string);
                         session.apply(
                             SyncOutcome::Conflict {
                                 uid: uid.clone(),
@@ -2228,6 +2272,10 @@ fn sync_round(
                 store
                     .events
                     .retain(|e| !(e.uid() == uid.as_str() && e.calendar_id == local_calendar.id));
+                // A later upload action for the same UID
+                // must see the deletion, as the old rescan
+                // of the events did.
+                components_by_uid.remove(uid);
                 session.apply(SyncOutcome::DeletedLocal { uid: uid.clone() }, 0, 0);
                 hashes.remove(uid);
                 report.deleted_local += 1;
@@ -2238,10 +2286,11 @@ fn sync_round(
                     .get(uid)
                     .and_then(|s| s.href.clone())
                     .and_then(|href| {
-                        remote_resources
-                            .iter()
-                            .find(|r| r.href == href)
-                            .and_then(|r| r.etag.clone())
+                        first_etag_by_href
+                            .get(href.as_str())
+                            .copied()
+                            .flatten()
+                            .map(str::to_string)
                     });
                 session.apply(
                     SyncOutcome::Conflict {
@@ -2420,6 +2469,48 @@ mod tests {
         assert_eq!(state.etag.as_deref(), Some("\"v1\""));
         assert!(!state.dirty);
         assert!(session.hashes.contains_key("ev-1@crabby"));
+    }
+
+    #[test]
+    fn sync_uploads_many_events_each_with_own_components() {
+        // Upload components are grouped in one pass: every
+        // planned upload still PUTs exactly its own event
+        // and records its own ETag.
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("personal", "Personal", "#F06423"));
+        for i in 0..30 {
+            store.add_event(Event::new(
+                &format!("ev-{i}@crabby"),
+                "personal",
+                &format!("Event {i}"),
+                DateTime::at(Date::new(2026, 12, 16).unwrap(), 9, 30),
+                DateTime::at(Date::new(2026, 12, 16).unwrap(), 10, 0),
+            ));
+        }
+        let mut meta = meta();
+        let mut session = SyncSession::new();
+        let mut responses = vec![multistatus("")];
+        for i in 0..30 {
+            responses.push(CalDavResponse {
+                status: 201,
+                headers: vec![("ETag".into(), format!("\"v{i}\""))],
+                body: String::new(),
+            });
+        }
+        let transport = MockTransport::new(responses);
+        let report = sync_once(&transport, &mut store, &mut meta, &mut session, "pw", NOW).unwrap();
+        assert_eq!(report.uploaded, 30, "warnings: {:?}", report.warnings);
+        let requests = transport.requests.borrow();
+        assert_eq!(requests.len(), 31);
+        for request in &requests[1..] {
+            assert_eq!(request.method, "PUT");
+            assert_eq!(request.body.matches("BEGIN:VEVENT").count(), 1);
+        }
+        for i in 0..30 {
+            let state = &session.local[&format!("ev-{i}@crabby")];
+            assert!(state.etag.is_some());
+            assert!(!state.dirty);
+        }
     }
 
     #[test]
