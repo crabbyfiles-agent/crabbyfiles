@@ -72,6 +72,10 @@ pub const MAX_EXTRA_KEY_RAW_CHARS: usize = 1_024;
 /// otherwise-innocent parameter names sensitive).
 struct Ctx<'a> {
     extra_keys: &'a [String],
+    /// Longest admitted extra key, in normalised
+    /// characters: phrase caps derive from it so a short
+    /// extra key does not widen every boundary scan.
+    max_extra_key_chars: usize,
     digest_context: bool,
 }
 
@@ -86,6 +90,7 @@ struct Ctx<'a> {
 #[derive(Clone, Default)]
 pub struct Redactor {
     extra_keys: Vec<String>,
+    max_extra_key_chars: usize,
 }
 
 impl std::fmt::Debug for Redactor {
@@ -127,7 +132,13 @@ impl Redactor {
     /// are not walked whole. The matcher honours the full
     /// admitted bound: a key of up to
     /// [`MAX_EXTRA_KEY_CHARS`] normalised characters
-    /// matches end to end, multibyte included.
+    /// matches end to end, multibyte included, however
+    /// its spelling splits into words and whatever
+    /// separator characters join them (`vault/ref`,
+    /// `vault~ref` and `vault ref` are the same key);
+    /// text separator runs of any length join likewise,
+    /// since runs are disjoint and scanning one stays
+    /// linear in the text.
     pub fn with_extra_keys(keys: &[&str]) -> Self {
         let mut r = Self::new();
         for k in keys.iter().take(MAX_EXTRA_KEYS_EXAMINED) {
@@ -160,6 +171,7 @@ impl Redactor {
             if chars < 4 || chars > MAX_EXTRA_KEY_CHARS || r.extra_keys.contains(&normalized) {
                 continue;
             }
+            r.max_extra_key_chars = r.max_extra_key_chars.max(chars);
             r.extra_keys.push(normalized);
         }
         r
@@ -168,6 +180,7 @@ impl Redactor {
     fn ctx(&self, text: &str) -> Ctx<'_> {
         Ctx {
             extra_keys: &self.extra_keys,
+            max_extra_key_chars: self.max_extra_key_chars,
             digest_context: has_digest_context(text),
         }
     }
@@ -3179,6 +3192,16 @@ fn parse_key_value(
     Some((pos, end, end))
 }
 
+/// Separator characters that join key words: every
+/// non-alphanumeric except the value separators
+/// `:`/`=`, quote delimiters and markup brackets, which
+/// terminate a key phrase instead. Admission strips the
+/// same category when normalising extra keys, so the
+/// two judgements cannot drift apart.
+fn is_key_separator(ch: char) -> bool {
+    !ch.is_alphanumeric() && !matches!(ch, ':' | '=' | '"' | '\'' | '`' | '<' | '>')
+}
+
 /// Match a (possibly spaced/quoted/compound) key followed
 /// by a value at `i`. Key phrases are tried longest-first
 /// so `api key = …` and `p a s s w o r d = …` classify as
@@ -3223,29 +3246,28 @@ fn match_key_value(norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize, usize, 
         quoted_key = true;
         pos += 1;
     }
-    // Collect words separated by space/_/-/. runs
-    // (spaced keys, `api_key`, `x-api-key`, `pass.word`).
+    // Collect words joined by separator runs: any
+    // non-alphanumeric run joins (`api_key`, `x-api-key`,
+    // `pass.word`, `vault/ref`, `vault~ref`), matching
+    // admission, which strips every non-alphanumeric
+    // when normalising — a finite separator list would
+    // admit keys whose own spelling then leaks. Only the
+    // value separators `:`/`=`, quote delimiters and
+    // markup brackets stop the phrase: they terminate a
+    // key rather than join its words.
     // Stack buffers only: this runs at every word boundary
-    // and must not allocate per boundary. The word cap is
-    // the extra-key admission bound itself: every word is
-    // at least one normalised character, so a phrase past
-    // MAX_EXTRA_KEY_CHARS words can never be an admitted
-    // key, and every admitted key (however many words its
-    // spelling splits into) can actually match.
-    // Without extra keys the built-in phrase shapes need
-    // only the historical caps, keeping the per-boundary
-    // scan cheap on hostile text; extra keys widen both
-    // caps to the admission bounds they were judged by.
-    let word_cap = if ctx.extra_keys.is_empty() {
-        16
-    } else {
-        MAX_EXTRA_KEY_CHARS
-    };
-    let sep_cap = if ctx.extra_keys.is_empty() {
-        64
-    } else {
-        MAX_EXTRA_KEY_RAW_CHARS
-    };
+    // and must not allocate per boundary. Caps derive
+    // from the admitted keys, not from their mere
+    // presence: every word is at least one normalised
+    // character, so a phrase with more words (or more
+    // normalised characters) than the longest admitted
+    // key can never match it, and a short extra key
+    // leaves the historical built-in caps untouched, so
+    // separator floods stay cheap. The character floor
+    // covers the longest built-in multi-word shapes
+    // (exact keys and suffix-plus-qualifier phrases).
+    let word_cap = 16.max(ctx.max_extra_key_chars).min(MAX_EXTRA_KEY_CHARS);
+    let phrase_cap = 29.max(ctx.max_extra_key_chars);
     let mut words = [(0usize, 0usize); MAX_EXTRA_KEY_CHARS];
     let mut word_count = 0usize;
     let mut phrase_chars = 0usize;
@@ -3262,21 +3284,20 @@ fn match_key_value(norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize, usize, 
         // phrase there. The bound is in characters, the
         // same unit admission judges.
         phrase_chars += pos - start;
-        let long_word = phrase_chars > MAX_EXTRA_KEY_CHARS;
         words[word_count] = (start, pos);
         word_count += 1;
-        if long_word {
+        if phrase_chars > phrase_cap {
+            // Past every admitted/built-in phrase bound:
+            // longer prefixes only get longer. (A single
+            // long word still classifies below: compound
+            // suffix/extra-key forms judge it whole.)
             break;
         }
-        // Separator runs are bounded by the same raw bound
-        // admission judges, so a key spelling with a long
-        // run (within that bound) matches its own spelling
-        // in text; the scan stays finite per boundary.
-        let sep_start = pos;
-        while pos < norm.len()
-            && pos - sep_start < sep_cap
-            && matches!(norm[pos].ch, ' ' | '\n' | '_' | '-' | '.')
-        {
+        // Separator runs join at any length: runs between
+        // words are disjoint, so scanning one is linear
+        // in the text, and a run past an arbitrary cap
+        // would leak the admitted key it joins.
+        while pos < norm.len() && is_key_separator(norm[pos].ch) {
             pos += 1;
         }
         if pos >= norm.len() || !norm[pos].ch.is_alphanumeric() {
@@ -3324,6 +3345,9 @@ fn match_key_value(norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize, usize, 
         // or under the bound is always whole in the
         // buffer: 128 characters fit in 512 bytes.
         if cumulative_chars[k - 1] > MAX_EXTRA_KEY_CHARS {
+            continue;
+        }
+        if k > 1 && cumulative_chars[k - 1] > phrase_cap {
             continue;
         }
         let prefix = &normalized[..cumulative[k - 1]];
@@ -5152,7 +5176,7 @@ mod tests {
         }
         let r = Redactor::with_extra_keys(&["vault ref"]);
         assert_eq!(r.extra_keys.len(), 1);
-        for run in [65usize, 100] {
+        for run in [65usize, 100, 1025, 2000] {
             for filler in ["-", " "] {
                 for sep in [": ", " "] {
                     let text = format!("vault{}ref{sep}hunter2secret", filler.repeat(run));
@@ -5167,5 +5191,49 @@ mod tests {
                 }
             }
         }
+
+        // Separator class: admission strips every
+        // non-alphanumeric, so every separator spelling
+        // of an admitted key must match end to end, and
+        // built-in keys join the same way.
+        for key in ["vault/ref", "vault~ref", "vault ref"] {
+            let r = Redactor::with_extra_keys(&[key]);
+            assert_eq!(r.extra_keys.len(), 1);
+            for joiner in [
+                "/", "\\", "+", "~", ";", ",", "|", "#", "@", "\u{2013}", "-", "_", ".", " ",
+            ] {
+                for sep in [": ", " "] {
+                    let text = format!("vault{joiner}ref{sep}hunter2secret");
+                    assert!(
+                        r.contains_secret(&text),
+                        "key {key:?} joiner {joiner:?} sep {sep:?}"
+                    );
+                    assert!(
+                        !r.redact(&text).contains("hunter2secret"),
+                        "key {key:?} joiner {joiner:?} sep {sep:?} leaked"
+                    );
+                    assert!(
+                        !r.redact_capped(&text, 200).contains("hunter2secret"),
+                        "key {key:?} joiner {joiner:?} sep {sep:?} capped leaked"
+                    );
+                }
+            }
+        }
+        assert!(contains_secret("pass/word: hunter2secret"));
+        assert!(!redact("pass/word: hunter2secret").contains("hunter2secret"));
+        // Flood bound with a short extra key present:
+        // caps derive from the admitted key, so spaced /
+        // dashed single-letter floods stay near the
+        // no-extra-key cost. Generous wall-clock pin.
+        let r = Redactor::with_extra_keys(&["vault ref"]);
+        let start = std::time::Instant::now();
+        for shape in ["a ", "a-"] {
+            let _ = r.redact(&shape.repeat(20_000));
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "extra-key flood regression: {:?}",
+            start.elapsed()
+        );
     }
 }
