@@ -292,23 +292,32 @@ impl MasterDocumentBook {
         if self.entries.is_empty() {
             lines.push("empty: no subdocuments recorded".into());
         }
-        let included: Vec<&Subdocument> = self
-            .ordered()
-            .into_iter()
+        // Order once and index order counts / first name
+        // per order: this re-sorted via `ordered()` and
+        // rescanned every entry per entry. The duplicate
+        // rule is unchanged, including two same-name
+        // entries sharing an order both reporting (each
+        // matches the first entry's name).
+        let ordered = self.ordered();
+        let included: Vec<&Subdocument> = ordered
+            .iter()
+            .copied()
             .filter(|e| e.state != "excluded")
             .collect();
         if !self.entries.is_empty() && included.is_empty() {
             lines.push("nothing-included: every subdocument is excluded".into());
         }
-        for e in self.ordered() {
-            if self.entries.iter().filter(|x| x.order == e.order).count() > 1
-                && self
-                    .ordered()
-                    .iter()
-                    .find(|x| x.order == e.order)
-                    .map(|x| x.name.as_str())
-                    == Some(e.name.as_str())
-            {
+        let mut order_counts: std::collections::HashMap<u64, usize> =
+            std::collections::HashMap::new();
+        for e in &self.entries {
+            *order_counts.entry(e.order).or_insert(0) += 1;
+        }
+        let mut first_name: std::collections::HashMap<u64, &str> = std::collections::HashMap::new();
+        for e in &ordered {
+            first_name.entry(e.order).or_insert(e.name.as_str());
+        }
+        for e in &ordered {
+            if order_counts[&e.order] > 1 && first_name[&e.order] == e.name.as_str() {
                 lines.push(format!(
                     "duplicate-order: order {} is claimed by more than one subdocument",
                     e.order
@@ -698,5 +707,35 @@ mod tests {
             book.title = bad.into();
             assert!(book.validate().is_err(), "{bad:?} must refuse");
         }
+    }
+
+    #[test]
+    fn findings_same_name_duplicate_order_reports_both_pin() {
+        // Both same-name entries sharing the first order
+        // report; the differently-named third does not.
+        // Hand-built: parse_spec refuses duplicate names,
+        // but findings() must keep its exact rule for any
+        // book value it is handed.
+        let entry = |name: &str, source: &str| Subdocument {
+            name: name.into(),
+            source: source.into(),
+            order: 1,
+            pages: 1,
+            words: 10,
+            state: "included".into(),
+        };
+        let book = MasterDocumentBook {
+            title: "T".into(),
+            target_pages: 0,
+            entries: vec![entry("A", "a"), entry("A", "b"), entry("B", "c")],
+        };
+        let f = book.findings();
+        assert_eq!(
+            f.iter()
+                .filter(|l| l.starts_with("duplicate-order"))
+                .count(),
+            2,
+            "{f:?}"
+        );
     }
 }
