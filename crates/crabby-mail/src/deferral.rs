@@ -210,18 +210,7 @@ pub fn is_leap_year(year: i64) -> bool {
 }
 
 pub fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
+    foundation::time::days_in_month(year, month)
 }
 
 /// Monday-first weekday for a day count (1970-01-01 was Thursday,
@@ -2757,5 +2746,16 @@ mod tests {
         let unified = DeferralQueue::from_existing(&snoozed, &scheduled);
         let order: Vec<&str> = unified.pending().iter().map(|e| e.id.as_str()).collect();
         assert_eq!(order, vec!["send:draft1", "snooze:m1"]);
+    }
+
+    #[test]
+    fn delegated_days_in_month_pins_leap_and_invalid_months() {
+        assert_eq!(days_in_month(2024, 2), 29);
+        assert_eq!(days_in_month(1900, 2), 28);
+        assert_eq!(days_in_month(2000, 2), 29);
+        assert_eq!(days_in_month(2026, 4), 30);
+        assert_eq!(days_in_month(2026, 12), 31);
+        assert_eq!(days_in_month(2026, 0), 0);
+        assert_eq!(days_in_month(2026, 13), 0);
     }
 }
