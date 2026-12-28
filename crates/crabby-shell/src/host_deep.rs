@@ -60,15 +60,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::host_exec::{hash_hex, journal, scoped_dir};
+use crate::host_exec::{ensure_dir, hash_hex, journal, scoped_dir};
 use crate::settings_applet_backends::write_atomic_0600;
-
-fn ensure_dir(dir: &Path) -> Result<(), String> {
-    scoped_dir(dir)?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    scoped_dir(dir)?;
-    Ok(())
-}
 
 fn counter_of(text: &str, key: &str) -> u64 {
     text.lines()

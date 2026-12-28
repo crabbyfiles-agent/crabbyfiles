@@ -113,13 +113,7 @@ pub fn valid_bus_name(name: &str) -> bool {
 /// no empty elements, no trailing slash (root `/` alone is not
 /// an item/menu path here).
 pub fn valid_object_path(path: &str) -> bool {
-    path.len() > 1
-        && path.len() <= 255
-        && path.starts_with('/')
-        && !path.ends_with('/')
-        && path[1..]
-            .split('/')
-            .all(|el| !el.is_empty() && el.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+    foundation::text::valid_object_path(path)
 }
 
 /// Split a RegisteredStatusNotifierItems entry
