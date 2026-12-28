@@ -466,9 +466,15 @@ impl FiguresIndex {
             let mut of_kind: Vec<&Caption> =
                 self.captions.iter().filter(|c| c.kind == kind).collect();
             of_kind.sort_by_key(|c| c.number);
-            if let Some(max) = of_kind.iter().map(|c| c.number).max() {
+            if let Some(max) = of_kind.last().map(|c| c.number) {
+                // Membership set instead of rescanning the
+                // kind per candidate number: a caption at
+                // MAX_NUMBER (10,000) with 500 captions was
+                // ~5M comparisons for one audit line. The
+                // missing list itself is unchanged.
+                let present: HashSet<u64> = of_kind.iter().map(|c| c.number).collect();
                 let missing: Vec<String> = (1..=max)
-                    .filter(|n| !of_kind.iter().any(|c| c.number == *n))
+                    .filter(|n| !present.contains(n))
                     .map(|n| n.to_string())
                     .collect();
                 if !missing.is_empty() {
@@ -493,13 +499,16 @@ impl FiguresIndex {
                 }
             }
         }
+        // Folded term set once instead of rescanning
+        // every entry per see-also (ASCII case-insensitive,
+        // exactly `eq_ignore_ascii_case`).
+        let terms: HashSet<String> = self
+            .entries
+            .iter()
+            .map(|e| e.term.to_ascii_lowercase())
+            .collect();
         for entry in &self.entries {
-            if !entry.see_also.is_empty()
-                && !self
-                    .entries
-                    .iter()
-                    .any(|e| e.term.eq_ignore_ascii_case(&entry.see_also))
-            {
+            if !entry.see_also.is_empty() && !terms.contains(&entry.see_also.to_ascii_lowercase()) {
                 lines.push(format!(
                     "Audit: index term {:?} says see also {:?}, which is not recorded; dangling cross-reference.",
                     entry.term, entry.see_also
@@ -1052,5 +1061,25 @@ mod tests {
             .add_entry(IndexEntry::parse_spec("appendix:15:").unwrap())
             .is_err());
         assert_eq!(book, snapshot);
+    }
+
+    #[test]
+    fn audit_missing_numbers_and_see_also_case_pin() {
+        let book = FiguresIndex::parse_spec(
+            "doc.docx",
+            "figure:3:9:Late figure",
+            "alpha:3:BETA;beta:4:;gamma:5:missing",
+        )
+        .unwrap();
+        let audit = book.audit_lines().join("\n");
+        assert!(audit.contains("numbering skips 1, 2"), "{audit}");
+        assert!(
+            !audit.contains("\"alpha\" says see also"),
+            "case-insensitive resolve: {audit}"
+        );
+        assert!(
+            audit.contains("\"gamma\" says see also \"missing\""),
+            "{audit}"
+        );
     }
 }

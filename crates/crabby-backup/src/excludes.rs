@@ -65,7 +65,7 @@ pub const MAX_EXCLUDE_SEGMENTS: usize = 64;
 /// enforced here too so direct library callers are bounded).
 pub const MAX_EXCLUDE_PATTERNS: usize = 1_024;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Token {
     Star,
     AnyChar,
@@ -76,7 +76,7 @@ enum Token {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Segment {
     Glob(Vec<Token>),
     /// `**`: zero or more whole path segments.
@@ -227,9 +227,14 @@ impl ExcludeSet {
         let mut checks = Vec::with_capacity(specs.len());
         for spec in specs {
             let (rel, is_dir) = parse_check_path(spec)?;
+            // One pattern scan per path: the trace's last
+            // (deciding) step is exactly the verdict
+            // `is_excluded` recomputed with a second scan.
+            let trace = self.trace(&rel, is_dir);
+            let excluded = trace.last().is_some_and(|step| step.excluded);
             checks.push(ExcludeCheck {
-                excluded: self.is_excluded(&rel, is_dir),
-                trace: self.trace(&rel, is_dir),
+                excluded,
+                trace,
                 path: rel,
                 is_dir,
             });
@@ -248,16 +253,36 @@ impl ExcludeSet {
     /// decide anything, or that decide far more than their
     /// author likely meant.
     pub fn diagnose(&self) -> Vec<ExcludeDiagnostic> {
+        // Next index carrying the identical matcher, found
+        // in one reverse pass keyed by the matcher itself
+        // instead of rescanning (and segment-comparing)
+        // every later pattern per pattern: O(n^2) matcher
+        // comparisons at the 1,024-pattern cap. The key is
+        // exactly the matcher fields, and the recorded
+        // successor is the first later match, as before.
+        let mut next_same: Vec<Option<usize>> = vec![None; self.patterns.len()];
+        {
+            let mut seen: std::collections::HashMap<(bool, bool, bool, bool, &[Segment]), usize> =
+                std::collections::HashMap::with_capacity(self.patterns.len());
+            for (index, pattern) in self.patterns.iter().enumerate().rev() {
+                let key = (
+                    pattern.negated,
+                    pattern.dir_only,
+                    pattern.anchored,
+                    pattern.basename,
+                    pattern.segments.as_slice(),
+                );
+                next_same[index] = seen.get(&key).copied();
+                seen.insert(key, index);
+            }
+        }
+        let mut seen_exclusion = false;
         let mut out = Vec::new();
         for (index, pattern) in self.patterns.iter().enumerate() {
             // A later pattern with the identical matcher always
             // overrides this one (last match wins), so this
             // pattern can never be the deciding one.
-            if let Some(later) = self.patterns[index + 1..]
-                .iter()
-                .position(|p| p.same_matcher(pattern))
-            {
-                let later = index + 1 + later;
+            if let Some(later) = next_same[index] {
                 let duplicate = self.patterns[later].raw == pattern.raw;
                 out.push(ExcludeDiagnostic {
                     index,
@@ -280,7 +305,7 @@ impl ExcludeSet {
             // default, so the negation is dead weight (usually
             // a sign the exclusion it was meant to carve out of
             // was deleted or moved below it).
-            if pattern.negated && !self.patterns[..index].iter().any(|p| !p.negated) {
+            if pattern.negated && !seen_exclusion {
                 out.push(ExcludeDiagnostic {
                     index,
                     kind: ExcludeDiagnosticKind::NegationWithoutPriorExclude,
@@ -333,6 +358,9 @@ impl ExcludeSet {
                         pattern.raw
                     ),
                 });
+            }
+            if !pattern.negated {
+                seen_exclusion = true;
             }
         }
         out
@@ -533,16 +561,6 @@ pub fn parse_check_path(spec: &str) -> Result<(String, bool)> {
 }
 
 impl ExcludePattern {
-    /// Same matcher (negation, dir-only, anchoring, segments),
-    /// whatever the author text was.
-    fn same_matcher(&self, other: &Self) -> bool {
-        self.negated == other.negated
-            && self.dir_only == other.dir_only
-            && self.anchored == other.anchored
-            && self.basename == other.basename
-            && self.segments == other.segments
-    }
-
     fn parse(raw: &str) -> std::result::Result<Self, String> {
         if raw.is_empty() {
             return Err("pattern is empty".into());
@@ -1404,5 +1422,36 @@ mod tests {
             .collect();
         assert!(ExcludeSet::parse_all(&many).is_err());
         assert!(ExcludeSet::parse_all(&many[..MAX_EXCLUDE_PATTERNS]).is_ok());
+    }
+
+    #[test]
+    fn diagnose_next_same_matcher_and_check_paths_verdict_pin() {
+        // Next (not last) identical matcher is named, and
+        // a negation after an exclusion is not flagged
+        // while a leading negation is.
+        let s = set(&["!keep.txt", "*.log", "*.log", "*.log", "!x.log"]);
+        let d = s.diagnose();
+        let got: Vec<(usize, ExcludeDiagnosticKind)> =
+            d.iter().map(|x| (x.index, x.kind)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, ExcludeDiagnosticKind::NegationWithoutPriorExclude),
+                (1, ExcludeDiagnosticKind::Duplicate),
+                (2, ExcludeDiagnosticKind::Duplicate),
+            ]
+        );
+        assert!(d[1].message.contains("pattern 3"), "{}", d[1].message);
+        assert!(d[2].message.contains("pattern 4"), "{}", d[2].message);
+        // check_paths verdict is the trace's deciding step.
+        let s = set(&["*.log", "!keep.log"]);
+        let report = s
+            .check_paths(&["a.log".into(), "keep.log".into(), "a.txt".into()])
+            .unwrap();
+        let verdicts: Vec<bool> = report.checks.iter().map(|c| c.excluded).collect();
+        assert_eq!(verdicts, vec![true, false, false]);
+        for check in &report.checks {
+            assert_eq!(check.excluded, s.is_excluded(&check.path, check.is_dir));
+        }
     }
 }
