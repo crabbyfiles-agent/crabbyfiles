@@ -665,6 +665,16 @@ impl Trash {
         let mut removed = 0usize;
         let mut failures: Vec<String> = Vec::new();
         for item in &items {
+            // Gate on the snapshot: an item trashed between
+            // snapshot and list is not emptied.
+            let info_name = {
+                let mut name = item.name_os.clone();
+                name.push(".trashinfo");
+                name
+            };
+            if !payload_snapshot.contains(&item.name_os) || !info_snapshot.contains(&info_name) {
+                continue;
+            }
             match self.delete_item_os(&item.name_os) {
                 Ok(()) => removed += 1,
                 Err(e) => failures.push(format!("{}: {e}", item.name)),
@@ -674,6 +684,20 @@ impl Trash {
         if let Ok(entries) = fs::read_dir(self.files_dir()) {
             for entry in entries.flatten() {
                 if !payload_snapshot.contains(&entry.file_name()) {
+                    continue;
+                }
+                // Pairing recheck, as in purge_orphans: a
+                // snapshot orphan replaced by a healthy item
+                // (payload plus a .trashinfo that was not in
+                // the snapshot) is left alone.
+                let info_name = {
+                    let mut name = entry.file_name();
+                    name.push(".trashinfo");
+                    name
+                };
+                if !info_snapshot.contains(&info_name)
+                    && fs::symlink_metadata(self.info_dir().join(&info_name)).is_ok()
+                {
                     continue;
                 }
                 let p = entry.path();
@@ -701,6 +725,15 @@ impl Trash {
                     || strip_os_suffix(&file_name, ".trashinfo").is_none()
                 {
                     continue;
+                }
+                // A payload that appeared since the snapshot
+                // pairs this info again; leave both alone.
+                if let Some(stem) = strip_os_suffix(&file_name, ".trashinfo") {
+                    if !payload_snapshot.contains(&stem)
+                        && fs::symlink_metadata(self.files_dir().join(&stem)).is_ok()
+                    {
+                        continue;
+                    }
                 }
                 // remove_file on a symlink removes the link,
                 // never its target.

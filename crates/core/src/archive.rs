@@ -1390,6 +1390,43 @@ impl ExtractionBudget {
         self.check_ratio(uncompressed, Some(compressed))
     }
 
+    /// Charge decoded bytes that belong to no single entry
+    /// (the unreferenced gap of a solid folder stream that
+    /// extraction must materialize to reach a later entry)
+    /// against the total cap, without counting an entry.
+    pub fn charge_decoded_gap(&mut self, gap: u64) -> Result<()> {
+        self.total_bytes = self.total_bytes.checked_add(gap).ok_or_else(|| {
+            ArchiveError::LimitExceeded("total uncompressed size overflow".to_string())
+        })?;
+        if self.total_bytes > self.limits.max_total_bytes {
+            return Err(ArchiveError::LimitExceeded(format!(
+                "total uncompressed size exceeds {} bytes; refusing possible decompression bomb",
+                self.limits.max_total_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// Largest decoded size one more entry may reach before
+    /// [`Self::check_entry`] would refuse it: the remaining
+    /// total budget, further bound by the ratio rule for its
+    /// compressed size. Decoders for unknown-size entries cap
+    /// output here so the budget binds during decoding, not
+    /// after materialization.
+    /// Total-cap bytes not yet charged.
+    pub fn remaining_total(&self) -> u64 {
+        self.limits.max_total_bytes.saturating_sub(self.total_bytes)
+    }
+
+    pub fn remaining_entry_cap(&self, compressed: u64) -> u64 {
+        let remaining = self.limits.max_total_bytes.saturating_sub(self.total_bytes);
+        let ratio_cap = self
+            .limits
+            .ratio_allowance_bytes
+            .max(compressed.saturating_mul(self.limits.max_ratio));
+        remaining.min(ratio_cap)
+    }
+
     /// Check one declared size against the total cap without
     /// accounting it (single-entry reads into memory).
     pub fn check_single(&self, uncompressed: u64, compressed: Option<u64>) -> Result<()> {
@@ -3451,6 +3488,8 @@ fn extract_cab(
     let mut folder_needed: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
     let mut folder_remaining: std::collections::HashMap<usize, usize> =
         std::collections::HashMap::new();
+    let mut folder_entry_bytes: std::collections::HashMap<usize, u64> =
+        std::collections::HashMap::new();
     for entry in &entries {
         if entry.is_dir {
             continue;
@@ -3460,8 +3499,20 @@ fn extract_cab(
             let slot = folder_needed.entry(folder).or_insert(0);
             *slot = (*slot).max(end);
             *folder_remaining.entry(folder).or_insert(0) += 1;
+            let bytes = folder_entry_bytes.entry(folder).or_insert(0);
+            *bytes = bytes.saturating_add(entry.size);
         }
     }
+    // Charge the unreferenced folder-stream gap each decode
+    // must materialize (a 1-byte entry at a ~4 GiB folder
+    // offset is charged 1 byte by entry size alone), then
+    // bind the whole decoded total by the archive ratio
+    // before anything is decoded or written.
+    for (folder, needed) in &folder_needed {
+        let charged = folder_entry_bytes.get(folder).copied().unwrap_or(0);
+        budget.charge_decoded_gap(needed.saturating_sub(charged))?;
+    }
+    budget.check_archive_ratio(budget.total_bytes(), data.len() as u64)?;
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
