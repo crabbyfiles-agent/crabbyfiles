@@ -532,10 +532,17 @@ impl Value {
         if depth > 64 || *budget == 0 {
             return String::new();
         }
-        let take = |text: String, budget: &mut usize| -> String {
+        // Every arm routes through `take`: an uncharged arm
+        // (RegExp source, `[object {name}]`, fixed tags) let
+        // `String(new Array(n).fill(shared))` append its full
+        // text per element while the budget only paid the
+        // commas — the amplification this cap exists to stop.
+        // `take` copies at most the remaining budget, so a
+        // cap-sized source is never cloned whole per element.
+        let take = |text: &str, budget: &mut usize| -> String {
             if text.len() <= *budget {
                 *budget -= text.len();
-                text
+                text.to_string()
             } else {
                 let mut cut = *budget;
                 while cut > 0 && !text.is_char_boundary(cut) {
@@ -546,11 +553,11 @@ impl Value {
             }
         };
         match self {
-            Value::Undefined => take("undefined".into(), budget),
-            Value::Null => take("null".into(), budget),
-            Value::Bool(b) => take(b.to_string(), budget),
-            Value::Num(n) => take(format_js_number(*n), budget),
-            Value::Str(s) => take(s.clone(), budget),
+            Value::Undefined => take("undefined", budget),
+            Value::Null => take("null", budget),
+            Value::Bool(b) => take(&b.to_string(), budget),
+            Value::Num(n) => take(&format_js_number(*n), budget),
+            Value::Str(s) => take(s, budget),
             Value::Array(items) => {
                 let mut out = String::new();
                 for (i, v) in items.borrow().iter().enumerate() {
@@ -558,7 +565,7 @@ impl Value {
                         break;
                     }
                     if i > 0 {
-                        out.push_str(&take(",".into(), budget));
+                        out.push_str(&take(",", budget));
                     }
                     if !matches!(v, Value::Undefined | Value::Null) {
                         out.push_str(&v.to_js_string_depth(depth + 1, budget));
@@ -574,9 +581,9 @@ impl Value {
                             break;
                         }
                         if i > 0 {
-                            out.push_str(&take(",".into(), budget));
+                            out.push_str(&take(",", budget));
                         }
-                        out.push_str(&take(format_js_number(*v), budget));
+                        out.push_str(&take(&format_js_number(*v), budget));
                     }
                     out
                 }
@@ -590,42 +597,67 @@ impl Value {
                     if message.is_empty() {
                         name
                     } else {
-                        // name/message already charged to budget.
-                        format!("{name}: {message}")
+                        // name/message already charged; the
+                        // separator pays its own two bytes.
+                        let sep = take(": ", budget);
+                        format!("{name}{sep}{message}")
                     }
                 }
-                Some(name) => format!("[object {name}]"),
+                Some(name) => take(&format!("[object {name}]"), budget),
                 None => match entry_list_type(self).as_deref() {
                     Some("URLSearchParams") => take(
-                        encode_entry_list(&entry_list_entries(self).unwrap_or_default()),
+                        &encode_entry_list(&entry_list_entries(self).unwrap_or_default()),
                         budget,
                     ),
-                    Some(name @ ("FormData" | "Headers")) => format!("[object {name}]"),
-                    _ => "[object Object]".into(),
+                    Some(name @ ("FormData" | "Headers")) => {
+                        take(&format!("[object {name}]"), budget)
+                    }
+                    _ => take("[object Object]", budget),
                 },
-                Some(name) => format!("[object {name}]"),
-                None => "[object Object]".into(),
             },
-            Value::Promise(_) => "[object Object]".into(),
-            Value::Map(_) => "[object Map]".into(),
-            Value::Set(_) => "[object Set]".into(),
-            Value::Iterator(data) => format!("[object {}]", data.borrow().tag),
-            Value::RegExp(re) => {
-                format!(
-                    "/{}/{}",
-                    re.regex.source,
-                    re.regex.flags.to_string_canonical()
-                )
+            Value::Promise(_) => take("[object Object]", budget),
+            Value::Map(_) => take("[object Map]", budget),
+            Value::Set(_) => take("[object Set]", budget),
+            Value::Iterator(data) => {
+                let mut out = take("[object ", budget);
+                out.push_str(&take(&data.borrow().tag, budget));
+                out.push_str(&take("]", budget));
+                out
             }
-            Value::Class(class) => format!("class {} {{ [crabby code] }}", class.name),
-            Value::Element(_) | Value::Detached(_) => "[object HTMLElement]".into(),
-            Value::Style(_) => "[object CSSStyleDeclaration]".into(),
-            Value::ClassList(_) => "[object DOMTokenList]".into(),
-            Value::Document => "[object HTMLDocument]".into(),
-            Value::Window => "[object Window]".into(),
-            Value::Location => "[object Location]".into(),
-            Value::Func(f) => format!("function {}() {{ [crabby code] }}", f.name),
-            Value::Native(f) => format!("function {}() {{ [native code] }}", f.name),
+            Value::RegExp(re) => {
+                // Piecewise: the source can be cap-sized and
+                // Rc-shared across a filled array, so never
+                // format it whole before charging.
+                let mut out = take("/", budget);
+                out.push_str(&take(&re.regex.source, budget));
+                out.push_str(&take("/", budget));
+                out.push_str(&take(&re.regex.flags.to_string_canonical(), budget));
+                out
+            }
+            Value::Class(class) => {
+                let mut out = take("class ", budget);
+                out.push_str(&take(&class.name, budget));
+                out.push_str(&take(" { [crabby code] }", budget));
+                out
+            }
+            Value::Element(_) | Value::Detached(_) => take("[object HTMLElement]", budget),
+            Value::Style(_) => take("[object CSSStyleDeclaration]", budget),
+            Value::ClassList(_) => take("[object DOMTokenList]", budget),
+            Value::Document => take("[object HTMLDocument]", budget),
+            Value::Window => take("[object Window]", budget),
+            Value::Location => take("[object Location]", budget),
+            Value::Func(f) => {
+                let mut out = take("function ", budget);
+                out.push_str(&take(&f.name, budget));
+                out.push_str(&take("() { [crabby code] }", budget));
+                out
+            }
+            Value::Native(f) => {
+                let mut out = take("function ", budget);
+                out.push_str(&take(&f.name, budget));
+                out.push_str(&take("() { [native code] }", budget));
+                out
+            }
         }
     }
     fn is_object_like(&self) -> bool {
@@ -27126,7 +27158,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn string_amplification_is_capped_not_allocated() {
         // Every producer that can amplify a cap-sized string
         // must throw the subset RangeError (or truncate, for
@@ -27160,6 +27191,14 @@ mod tests {
             let dag = ["y".repeat(1000)];
             for (let i = 0; i < 25; i++) { dag = [dag, dag]; }
             attempt("dagString", () => String(dag).length <= 1048576);
+            // Uncharged-arm bypass: a shared RegExp (or fixed
+            // tag) filled into an array must pay its full text
+            // per element, not just the commas.
+            const re = new RegExp("x".repeat(4000));
+            attempt("reFill", () => String(new Array(1000).fill(re)).length <= 1048576);
+            attempt("reOk", () => String(/ab+c/gi));
+            attempt("objFill", () => String(new Array(100000).fill({})).length <= 1048576);
+            attempt("mapFill", () => String(new Array(100000).fill(new Map())).length <= 1048576);
             attempt("dagJson", () => JSON.stringify(dag).length);
             attempt("jsonOk", () => JSON.stringify({ a: [1, undefined, "x"], b: undefined, c: null }));
             const capped = new Array(1000000);
@@ -27179,7 +27218,7 @@ mod tests {
                  replaceStr=RangeError | replaceRe=RangeError | replaceOk=bbbbbb | \
                  join=RangeError | joinSep=RangeError | joinOk=1---2 | \
                  typedJoin=RangeError | typedJoinOk=1-2 | \
-                 dagString=true | dagJson=RangeError | \
+                 dagString=true | reFill=true | reOk=/ab+c/gi | objFill=true | mapFill=true | dagJson=RangeError | \
                  jsonOk={\"a\":[1,null,\"x\"],\"c\":null} | \
                  unshiftCap=RangeError | unshiftLen=1000000 | unshiftOk=4:1,2,3,4"
             ),
