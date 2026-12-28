@@ -595,7 +595,7 @@ impl UndoSendQueue {
     }
 
     pub fn queue(&mut self, draft_id: &str, now_unix: i64) -> i64 {
-        let deadline = now_unix + UNDO_SEND_WINDOW_SECS;
+        let deadline = now_unix.saturating_add(UNDO_SEND_WINDOW_SECS);
         self.items.retain(|i| i.draft_id != draft_id);
         self.items.push(PendingSend {
             draft_id: draft_id.to_string(),
@@ -609,7 +609,7 @@ impl UndoSendQueue {
         self.items
             .iter()
             .find(|i| i.draft_id == draft_id)
-            .map(|i| i.deadline_unix - now_unix)
+            .map(|i| i.deadline_unix.saturating_sub(now_unix))
             .filter(|left| *left > 0)
     }
 
@@ -813,5 +813,12 @@ mod tests {
             let subject = m.subject.to_ascii_lowercase();
             subject.contains("invoice") || subject.contains("receipt")
         }));
+    }
+
+    #[test]
+    fn undo_send_extremes_saturate() {
+        let mut queue = UndoSendQueue::new();
+        assert_eq!(queue.queue("d", i64::MAX), i64::MAX);
+        assert_eq!(queue.seconds_left("d", i64::MIN), Some(i64::MAX));
     }
 }
