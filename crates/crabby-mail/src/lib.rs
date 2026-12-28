@@ -8793,9 +8793,7 @@ pub fn parse_json(input: &str) -> Result<Json, String> {
 }
 
 fn skip_ws(bytes: &[u8], pos: &mut usize) {
-    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\n' | b'\r') {
-        *pos += 1;
-    }
+    *pos = foundation::text::skip_ws(bytes, *pos);
 }
 
 fn parse_json_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Json, String> {
@@ -13550,12 +13548,7 @@ mod address_list_corpus_912_tests {
             'x',
         ];
         let mut state: u64 = 0x9120_2026_1224;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
+        let mut next = move || foundation::checksum::xorshift64_next(&mut state);
         for _ in 0..2_000 {
             let len = (next() % 96) as usize;
             let raw: String = (0..len)
@@ -13652,12 +13645,7 @@ mod address_list_corpus_912_tests {
         // Seeded nesting depth: 1..=16 group levels around one
         // member, closed by that many semicolons.
         let mut state: u64 = 0x9120_2026_1341;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
+        let mut next = move || foundation::checksum::xorshift64_next(&mut state);
         for _ in 0..64 {
             let depth = 1 + (next() % 16) as usize;
             let mut raw = String::new();
@@ -14405,12 +14393,7 @@ mod address_list_corpus_912_tests {
         // precede it, the entries after the separator inside
         // the unterminated comment survive.
         let mut state: u64 = 0x9120_2026_1811;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
+        let mut next = move || foundation::checksum::xorshift64_next(&mut state);
         for _ in 0..64 {
             let before = (next() % 5) as usize;
             let after = 1 + (next() % 5) as usize;
@@ -14535,12 +14518,7 @@ mod address_list_corpus_912_tests {
         // survive and the broken entry stays refused.
         let trailing = ["[EXTERNAL]", "\"tag\"", "[EXTERNAL] \"tag\""];
         let mut state: u64 = 0x9120_2026_1841;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
+        let mut next = move || foundation::checksum::xorshift64_next(&mut state);
         for _ in 0..64 {
             let before = (next() % 5) as usize;
             let after = 1 + (next() % 5) as usize;
@@ -14634,12 +14612,7 @@ mod address_list_corpus_912_tests {
         // and the broken entry stays refused.
         let trailing = ["[Ops \"x]y\"]", "[Ops (x]y)]", r"[Ops \] Team]"];
         let mut state: u64 = 0x9120_2026_1911;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
+        let mut next = move || foundation::checksum::xorshift64_next(&mut state);
         for _ in 0..64 {
             let before = (next() % 5) as usize;
             let after = 1 + (next() % 5) as usize;
@@ -14753,12 +14726,7 @@ mod address_list_corpus_912_tests {
         // and the broken entry stays refused.
         let trailing = ["[Ops, Team]", "[Ops; Team]", "[Ops, [Team, Core]]"];
         let mut state: u64 = 0x9120_2026_2041;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
+        let mut next = move || foundation::checksum::xorshift64_next(&mut state);
         for _ in 0..64 {
             let before = (next() % 5) as usize;
             let after = 1 + (next() % 5) as usize;

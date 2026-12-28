@@ -217,20 +217,11 @@ fn escape_text(value: &str) -> String {
 /// Fold a content line at 75 octets without splitting a UTF-8
 /// character (continuation lines start with one space).
 fn fold_line(line: &str) -> String {
-    if line.len() <= 75 {
-        return line.to_string();
-    }
+    // Foundation's fold appends the terminating CRLF this
+    // wrapper's callers add themselves; strip exactly that.
     let mut out = String::new();
-    let mut col = 0usize;
-    for c in line.chars() {
-        let w = c.len_utf8();
-        if col + w > 75 {
-            out.push_str("\r\n ");
-            col = 1;
-        }
-        out.push(c);
-        col += w;
-    }
+    foundation::text::fold_line(line, &mut out);
+    out.truncate(out.len() - 2);
     out
 }
 
@@ -609,5 +600,18 @@ mod tests {
         assert_eq!(plan.entries.len(), 1);
         assert!(plan.entries[0].warning.is_some());
         assert!(!plan.entries[0].expects_rsvp);
+    }
+
+    #[test]
+    fn delegated_fold_line_pins_75_octet_utf8_boundary() {
+        assert_eq!(fold_line(""), "");
+        assert_eq!(fold_line(&"x".repeat(75)), "x".repeat(75));
+        let line = format!("{}\u{e9}{}", "a".repeat(74), "b".repeat(80));
+        let folded = fold_line(&line);
+        let physical: Vec<&str> = folded.split("\r\n").collect();
+        assert_eq!(physical[0], "a".repeat(74));
+        assert!(physical[1].starts_with(" \u{e9}"));
+        assert!(physical.iter().all(|l| l.len() <= 75));
+        assert!(!folded.ends_with("\r\n"));
     }
 }
