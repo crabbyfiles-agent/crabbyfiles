@@ -2002,19 +2002,21 @@ impl DavClient {
         max_entries: usize,
     ) -> Result<Vec<DavEntry>> {
         let mut out: Vec<DavEntry> = Vec::new();
-        let mut seen: Vec<String> = Vec::new();
-        let mut queue: Vec<(String, usize)> = vec![(path.to_string(), 0)];
-        while let Some((dir, depth)) = queue.first().cloned() {
-            queue.remove(0);
+        // Server-controlled listing: membership and the BFS queue
+        // must not be linear scans/shifts per entry.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut queue: std::collections::VecDeque<(String, usize)> =
+            [(path.to_string(), 0)].into_iter().collect();
+        while let Some((dir, depth)) = queue.pop_front() {
             let entries = self.propfind(&dir, 1)?;
             for entry in entries {
                 // Skip the collection itself (first/self entry).
                 let href_norm = entry.href.trim_end_matches('/').to_string();
-                if entry.is_collection && seen.contains(&href_norm) {
+                if entry.is_collection && seen.contains(href_norm.as_str()) {
                     continue;
                 }
                 if entry.is_collection {
-                    seen.push(href_norm);
+                    seen.insert(href_norm);
                     if depth < max_depth {
                         // Child path relative to the base for the next
                         // PROPFIND: strip the base path prefix.
@@ -2026,7 +2028,7 @@ impl DavClient {
                             .trim_matches('/')
                             .to_string();
                         if rel != dir.trim_matches('/') {
-                            queue.push((rel, depth + 1));
+                            queue.push_back((rel, depth + 1));
                         }
                     }
                 }
@@ -3274,7 +3276,9 @@ impl FtpClient {
             }
         };
         entries.sort_by(|a, b| a.name.cmp(&b.name));
-        let mut seen: Vec<String> = Vec::new();
+        // HashSet: a server listing with 100k names must not
+        // dedup by linear scan per entry.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for entry in entries {
             if entry.name == "." || entry.name == ".." {
                 continue;
@@ -3299,14 +3303,14 @@ impl FtpClient {
                 ));
                 continue;
             }
-            if seen.contains(&entry.name) {
+            if seen.contains(entry.name.as_str()) {
                 report.errors.push(format!(
                     "{remote}/{}: skipped, duplicate name in listing",
                     entry.name
                 ));
                 continue;
             }
-            seen.push(entry.name.clone());
+            seen.insert(entry.name.clone());
             let child_remote = ftp_join(remote, &entry.name);
             let child_local = local.join(&entry.name);
             let items_done =
@@ -3693,7 +3697,9 @@ impl FtpClient {
             }
         };
         entries.sort_by(|a, b| a.name.cmp(&b.name));
-        let mut seen: Vec<String> = Vec::new();
+        // HashSet: a server listing with 100k names must not
+        // dedup by linear scan per entry.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for entry in entries {
             if entry.name == "." || entry.name == ".." {
                 continue;
@@ -3711,7 +3717,7 @@ impl FtpClient {
                 ));
                 continue;
             }
-            if seen.contains(&entry.name) {
+            if seen.contains(entry.name.as_str()) {
                 report.errors.push(format!(
                     "{remote}/{}: skipped, duplicate name in listing",
                     entry.name
@@ -3722,7 +3728,7 @@ impl FtpClient {
                 report.cancelled = true;
                 return false;
             }
-            seen.push(entry.name.clone());
+            seen.insert(entry.name.clone());
             let child = ftp_join(remote, &entry.name);
             if entry.is_dir && !entry.is_symlink {
                 if !self.remove_dir_recursive_inner(&child, depth + 1, budget, report, progress) {

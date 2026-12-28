@@ -425,17 +425,33 @@ impl CfManagerBook {
         if self.rules.is_empty() {
             lines.push("empty: no conditional-format rules recorded".into());
         }
-        for rule in &self.rules {
-            if parse_range(&rule.range).is_none() {
+        // Parse each range once and order rule indices
+        // (stable priority sort, exactly `ordered()`'s
+        // order): the pairwise audit used to re-parse
+        // both ranges per pair. The pairwise scan remains
+        // O(rules^2) cheap comparisons; parse-once is the
+        // saving, and the pair lines themselves are
+        // output-sized and unchanged.
+        let parsed: Vec<Option<(u64, u64, u64, u64)>> = self
+            .rules
+            .iter()
+            .map(|rule| parse_range(&rule.range))
+            .collect();
+        for (rule, range) in self.rules.iter().zip(&parsed) {
+            if range.is_none() {
                 lines.push(format!(
                     "invalid-ref: rule {:?} range {:?} is not a valid A1 range",
                     rule.name, rule.range
                 ));
             }
         }
-        let ordered = self.ordered();
+        let mut order: Vec<usize> = (0..self.rules.len()).collect();
+        order.sort_by_key(|&i| self.rules[i].priority);
+        let ordered: Vec<&CfRule> = order.iter().map(|&i| &self.rules[i]).collect();
+        let ordered_ranges: Vec<Option<(u64, u64, u64, u64)>> =
+            order.iter().map(|&i| parsed[i]).collect();
         for (i, a) in ordered.iter().enumerate() {
-            for b in &ordered[i + 1..] {
+            for (j, b) in ordered.iter().enumerate().skip(i + 1) {
                 if a.priority == b.priority {
                     lines.push(format!(
                         "duplicate-priority: rules {:?} and {:?} share priority {}",
@@ -443,7 +459,7 @@ impl CfManagerBook {
                     ));
                 }
                 if let (Some((ac1, ar1, ac2, ar2)), Some((bc1, br1, bc2, br2))) =
-                    (parse_range(&a.range), parse_range(&b.range))
+                    (ordered_ranges[i], ordered_ranges[j])
                 {
                     if ac1 <= bc2 && bc1 <= ac2 && ar1 <= br2 && br1 <= ar2 {
                         lines.push(format!(
@@ -467,14 +483,26 @@ impl CfManagerBook {
     pub fn preview(&self) -> Vec<String> {
         let mut sorted = self.preview_values.clone();
         sorted.sort_unstable_by(|a, b| b.cmp(a));
+        // First rank per distinct value (ties share the
+        // first position, as the linear `position` found),
+        // rules ordered and ranges parsed once instead of
+        // per preview value: O(values * (values + rules
+        // log rules)) before.
+        let mut rank_of: std::collections::HashMap<i64, u64> =
+            std::collections::HashMap::with_capacity(sorted.len());
+        for (i, value) in sorted.iter().enumerate() {
+            rank_of.entry(*value).or_insert(i as u64 + 1);
+        }
+        let ordered: Vec<_> = self
+            .ordered()
+            .into_iter()
+            .filter(|rule| parse_range(&rule.range).is_some())
+            .collect();
         let mut lines = Vec::new();
         for value in &self.preview_values {
-            let rank = sorted.iter().position(|v| v == value).map(|i| i as u64 + 1);
+            let rank = rank_of.get(value).copied();
             let mut hits = Vec::new();
-            for rule in self.ordered() {
-                if parse_range(&rule.range).is_none() {
-                    continue;
-                }
+            for rule in &ordered {
                 if rule.matches(*value, rank) {
                     hits.push(format!("{:?} ({})", rule.name, rule.style));
                     if rule.stop_if_true {
@@ -803,5 +831,59 @@ mod tests {
             book.workbook = bad.into();
             assert!(book.validate().is_err(), "{bad:?} must refuse");
         }
+    }
+
+    #[test]
+    fn preview_tied_values_share_first_rank_pin() {
+        let book = CfManagerBook::parse_spec(
+            "W",
+            "Sheet1|100,100,90",
+            "Top|A1:B9|top|1|0|1|no|gold;Broken|Z9:A1|greater|5|0|2|no|grey",
+        )
+        .unwrap();
+        let preview = book.preview();
+        assert_eq!(preview.len(), 3, "{preview:?}");
+        assert!(preview[0].contains("\"Top\""), "{preview:?}");
+        assert!(
+            preview[1].contains("\"Top\""),
+            "tie shares rank 1: {preview:?}"
+        );
+        assert!(preview[2].contains("no rule matches"), "{preview:?}");
+        let f = book.findings().join("\n");
+        assert!(f.contains("invalid-ref: rule \"Broken\""), "{f}");
+    }
+
+    #[test]
+    fn findings_tied_priority_pair_order_pin() {
+        // Remy note on #2249: findings replicates
+        // `ordered()` as a stable priority sort over
+        // indices, so tied priorities must keep insertion
+        // order in every duplicate/overlap pair line.
+        // Insertion Zed(2), Alpha(1), Mid(1), Beta(2)
+        // orders as Alpha, Mid, Zed, Beta.
+        let book = CfManagerBook::parse_spec(
+            "W",
+            "Sheet1|",
+            "Zed|A1:B9|greater|5|0|2|no|grey;Alpha|A1:B9|greater|5|0|1|no|gold;Mid|A1:B9|greater|5|0|1|no|blue;Beta|A1:B9|greater|5|0|2|no|red",
+        )
+        .unwrap();
+        let overlap = |a: &str, b: &str| {
+            format!(
+                "overlap: rules {a:?} (A1:B9) and {b:?} (A1:B9) cover shared cells; priority order decides"
+            )
+        };
+        assert_eq!(
+            book.findings(),
+            vec![
+                "duplicate-priority: rules \"Alpha\" and \"Mid\" share priority 1".to_string(),
+                overlap("Alpha", "Mid"),
+                overlap("Alpha", "Zed"),
+                overlap("Alpha", "Beta"),
+                overlap("Mid", "Zed"),
+                overlap("Mid", "Beta"),
+                "duplicate-priority: rules \"Zed\" and \"Beta\" share priority 2".to_string(),
+                overlap("Zed", "Beta"),
+            ]
+        );
     }
 }

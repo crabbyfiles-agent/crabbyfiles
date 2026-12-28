@@ -294,46 +294,49 @@ impl AppDetail {
     /// mutates nothing.
     pub fn declare_plan(&self, app_id: &str) -> Result<Vec<String>, String> {
         valid_label(app_id, "app id")?;
-        let media = self.media.iter().filter(|m| m.app_id == app_id).count();
-        let permissions = self
+        // Collect this app's declarations in one pass per
+        // list: counts (plus required) and the emit loops
+        // used to rescan all three lists seven times.
+        // Order within each list is unchanged.
+        let media: Vec<&MediaItem> = self.media.iter().filter(|m| m.app_id == app_id).collect();
+        let permissions: Vec<&PermissionDeclaration> = self
             .permissions
             .iter()
             .filter(|p| p.app_id == app_id)
-            .count();
-        let required = self
-            .permissions
-            .iter()
-            .filter(|p| p.app_id == app_id && p.required)
-            .count();
-        let privacy = self.privacy.iter().filter(|p| p.app_id == app_id).count();
+            .collect();
+        let required = permissions.iter().filter(|p| p.required).count();
+        let privacy: Vec<&PrivacyDeclaration> =
+            self.privacy.iter().filter(|p| p.app_id == app_id).collect();
         let mut lines = vec![format!(
-            "Declaration plan for {app_id}: {media} media item(s), {permissions} permission(s) ({required} required), {privacy} privacy categor(ies)"
+            "Declaration plan for {app_id}: {} media item(s), {} permission(s) ({required} required), {} privacy categor(ies)",
+            media.len(),
+            permissions.len(),
+            privacy.len()
         )];
-        if media == 0 {
+        if media.is_empty() {
             lines.push(format!("Gap: no media gallery recorded for {app_id}."));
         }
-        if permissions == 0 {
+        if permissions.is_empty() {
             lines.push(format!(
                 "Gap: no permission declarations recorded for {app_id}."
             ));
         }
-        if privacy == 0 {
+        if privacy.is_empty() {
             lines.push(format!(
                 "Gap: no privacy declarations recorded for {app_id}."
             ));
         }
-        for item in self.media.iter().filter(|m| m.app_id == app_id) {
+        for item in media {
             lines.push(item.line());
         }
-        for declaration in self.permissions.iter().filter(|p| p.app_id == app_id) {
+        for declaration in permissions {
             lines.push(declaration.line());
         }
-        for declaration in self.privacy.iter().filter(|p| p.app_id == app_id) {
+        for declaration in privacy {
             lines.push(declaration.line());
         }
         lines.push(
-            "Recorded declarations only: no store server, review process or runtime permission backend exists, so nothing is verified against the app, published, or granted."
-                .into(),
+            "Recorded declarations only: no store server, review process or runtime permission backend exists, so nothing is verified against the app, published, or granted.".into(),
         );
         Ok(lines)
     }
@@ -724,5 +727,24 @@ mod tests {
             AppDetail::decode(&at).unwrap_err(),
             "app detail file is too large"
         );
+    }
+
+    #[test]
+    fn declare_plan_unknown_app_gaps_and_section_order_pin() {
+        let detail = AppDetail::demo();
+        let plan = detail.declare_plan("com.example.absent").unwrap();
+        assert!(
+            plan[0].contains("0 media item(s), 0 permission(s) (0 required), 0 privacy"),
+            "{plan:?}"
+        );
+        assert_eq!(
+            plan.iter().filter(|l| l.starts_with("Gap:")).count(),
+            3,
+            "{plan:?}"
+        );
+        let plan = detail.declare_plan("com.example.photo-editor").unwrap();
+        let pos = |needle: &str| plan.iter().position(|l| l.contains(needle)).unwrap();
+        assert!(pos("media com") < pos("permission com"), "{plan:?}");
+        assert!(pos("permission com") < pos("privacy com"), "{plan:?}");
     }
 }

@@ -114,12 +114,7 @@ fn valid_pair(a: &Canvas, b: &Canvas) -> Option<(usize, usize)> {
 }
 
 fn channels(color: u32) -> (u8, u8, u8, u8) {
-    (
-        (color >> 24) as u8,
-        (color >> 16) as u8,
-        (color >> 8) as u8,
-        color as u8,
-    )
+    foundation::text::argb_channels(color)
 }
 
 fn luma(color: u32) -> f64 {
