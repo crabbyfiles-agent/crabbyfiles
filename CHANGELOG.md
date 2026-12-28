@@ -20,14 +20,23 @@ per spec instead of literal text).
   deeply nested page are polynomial instead of exponential
   backtracking; one memo is shared across a `:has()`
   relative selector's candidates, sibling-path buffers are
-  reused, and `sibling_ctx` is only built for structural
-  pseudos (it allocated every sibling for `:not`/`:empty`/
-  etc., O(N^2) allocation across a wide parent).
+  reused, and structural pseudos read a per-parent sibling
+  list (index + same-tag positions) built once per match
+  instead of allocating/scanning every sibling per state.
+  General-sibling queries additionally use a per-`(part,
+  parent)` prefix-OR DP (each sibling evaluated once per
+  part per match, extension stops at the first match), so
+  a 15-part `~` chain over 20k siblings is linear in width
+  per part for one subject instead of O(parts x N^2) memo
+  probes. (No cross-subject sharing: styling all N siblings
+  with such a chain remains O(parts x N^2) in total.)
 - CSS cascade: custom-property collection, resolution,
   inherited lookup, and `var()` lookup are indexed instead
   of rescanning the property/declared/inherited lists per
   declaration (order, first-match, duplicate, and
-  removal/redeclaration semantics preserved);
+  removal/redeclaration semantics preserved; removal
+  clears the live-position list so alternating
+  remove/redeclare cannot rescan accumulated tombstones);
   `cascade_ordered_declarations` no longer clones every
   matched declaration for both importance tiers and sorts
   once when no layer distinguishes the tiers. `@layer`
@@ -47,6 +56,11 @@ per spec instead of literal text).
   ~100k matches over a cap-sized string was ~100 GiB), and
   replace callbacks budget total cloned input bytes at
   64 MiB per operation -- both catchable `RangeError`s.
+  Replacement-template expansion itself is budgeted
+  against `MAX_STRING` as it grows (each `$'`/`` $` ``/`$&`
+  pushes a whole suffix/prefix/match slice, so a cap-sized
+  template over a cap-sized input otherwise attempted
+  hundreds of gigabytes inside one call).
 - Entry lists (Headers/FormData/URLSearchParams):
   append/set/get/getAll/getSetCookie/has/delete/size/
   sort/toString operate on the stored pair array in place
@@ -56,7 +70,15 @@ per spec instead of literal text).
   per step (spread was quadratic). Headers construction
   combines through a name index. Entry count is capped at
   `MAX_ARRAY`; a combined header value is capped at
-  `MAX_STRING`.
+  `MAX_STRING` on every path -- `append()`, construction
+  pair/record lists, fetch/response header building, and
+  the `get()` join (Set-Cookie entries stay separate and
+  individually capped; only their joined view is budgeted).
+  `URLSearchParams.toString()` likewise throws a catchable
+  `RangeError` past `MAX_STRING`. Known limit: `append()`
+  of distinct header names linear-scans stored names
+  (quadratic over a distinct-name append loop; construction
+  is indexed).
 - Console retention is bounded (1,000 lines / 1 MiB /
   8 KiB per line, one truncation notice): a `console.log`
   loop over a cap-sized string previously retained
@@ -71,8 +93,12 @@ per spec instead of literal text).
   `custom_property_indexing_preserves_order_and_removal`,
   `lexer_template_depth_and_escape_continuations`,
   `regex_global_ops_slicer_and_input_clone_caps`,
-  `console_retention_is_capped`, and
-  `entry_lists_in_place_semantics_and_scale`. Full
+  `console_retention_is_capped`,
+  `entry_lists_in_place_semantics_and_scale`,
+  `general_sibling_wide_parent_prefix_dp`,
+  `custom_property_alternating_remove_redeclare`,
+  `headers_combined_value_caps_on_construct_and_get`, and
+  `replacement_template_expansion_is_budgeted`. Full
   `crabby-browser` lib suite: 1134 passed, 0 failed,
   1 ignored (offline/headless; no real-browser or
   hardware proof claimed).

@@ -6723,8 +6723,7 @@ impl<'d> Interp<'d> {
                 let mut entries: Vec<(String, String)> = Vec::new();
                 let mut index: HashMap<String, usize> = HashMap::new();
                 for (name, value) in pairs_from_init(&arg0).map_err(type_error)? {
-                    entries_append_headers_indexed(&mut entries, &mut index, &name, &value)
-                        .map_err(type_error)?;
+                    entries_append_headers_indexed(&mut entries, &mut index, &name, &value)?;
                 }
                 make_entry_list(EntryListKind::Headers, entries)
             }
@@ -7868,11 +7867,15 @@ impl<'a> CharSlicer<'a> {
     }
 
     fn slice(&self, start: usize, end: usize) -> String {
+        self.slice_ref(start, end).to_string()
+    }
+
+    fn slice_ref(&self, start: usize, end: usize) -> &str {
         let start = start.min(self.char_len);
         let end = end.min(self.char_len).max(start);
         match &self.offsets {
-            None => self.text[start..end].to_string(),
-            Some(offsets) => self.text[offsets[start]..offsets[end]].to_string(),
+            None => &self.text[start..end],
+            Some(offsets) => &self.text[offsets[start]..offsets[end]],
         }
     }
 }
@@ -8011,30 +8014,53 @@ fn regexp_all_matches_limited(
 /// when the pattern has no named groups or has no closing
 /// `>`; with named groups, an unknown or non-participating
 /// name expands to the empty string (JS GetSubstitution).
-fn expand_replacement(chars: &[char], slicer: &CharSlicer, found: &crate::regex::Match) -> String {
+/// The expansion is budgeted against `MAX_STRING` as it
+/// grows: each `$'`/`` $` ``/`$&` pushes a whole
+/// suffix/prefix/match slice, so a cap-sized template over
+/// a cap-sized input (`"$'".repeat(400000)` on a 1 MiB
+/// string) otherwise attempts hundreds of gigabytes inside
+/// one call, before the caller's output check can run.
+fn expand_replacement(
+    chars: &[char],
+    slicer: &CharSlicer,
+    found: &crate::regex::Match,
+) -> Result<String, Flow> {
+    fn push_capped(out: &mut String, text: &str) -> Result<(), Flow> {
+        if out.len().saturating_add(text.len()) > MAX_STRING {
+            return Err(string_cap_error());
+        }
+        out.push_str(text);
+        Ok(())
+    }
     let mut out = String::new();
     let mut i = 0;
     while i < chars.len() {
         if chars[i] != '$' || i + 1 >= chars.len() {
+            // Literal template text: the template itself is
+            // cap-sized, but expansions before it may have
+            // already filled the budget.
+            if out.len().saturating_add(chars[i].len_utf8()) > MAX_STRING {
+                return Err(string_cap_error());
+            }
             out.push(chars[i]);
             i += 1;
             continue;
         }
         match chars[i + 1] {
             '$' => {
-                out.push('$');
+                push_capped(&mut out, "$")?;
                 i += 2;
             }
             '&' => {
-                out.push_str(&slicer.slice(found.start, found.end));
+                push_capped(&mut out, slicer.slice_ref(found.start, found.end))?;
                 i += 2;
             }
             '`' => {
-                out.push_str(&slicer.slice(0, found.start));
+                push_capped(&mut out, slicer.slice_ref(0, found.start))?;
                 i += 2;
             }
             '\'' => {
-                out.push_str(&slicer.slice(found.end, slicer.char_len));
+                push_capped(&mut out, slicer.slice_ref(found.end, slicer.char_len))?;
                 i += 2;
             }
             '<' => {
@@ -8049,12 +8075,12 @@ fn expand_replacement(chars: &[char], slicer: &CharSlicer, found: &crate::regex:
                         if let Some((_, Some((start, end)))) =
                             found.named_groups.iter().find(|(n, _)| *n == name)
                         {
-                            out.push_str(&slicer.slice(*start, *end));
+                            push_capped(&mut out, slicer.slice_ref(*start, *end))?;
                         }
                         i += 2 + offset + 1;
                     }
                     None => {
-                        out.push('$');
+                        push_capped(&mut out, "$")?;
                         i += 1;
                     }
                 }
@@ -8071,21 +8097,21 @@ fn expand_replacement(chars: &[char], slicer: &CharSlicer, found: &crate::regex:
                 }
                 if group >= 1 && group <= found.groups.len() {
                     if let Some((start, end)) = found.groups[group - 1] {
-                        out.push_str(&slicer.slice(start, end));
+                        push_capped(&mut out, slicer.slice_ref(start, end))?;
                     }
                     i += consumed;
                 } else {
-                    out.push('$');
+                    push_capped(&mut out, "$")?;
                     i += 1;
                 }
             }
             _ => {
-                out.push('$');
+                push_capped(&mut out, "$")?;
                 i += 1;
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Hoist `var` names (as undefined) and function declarations in
@@ -11789,7 +11815,7 @@ fn string_prop(s: String, name: &str) -> Value {
                             interp.call_value(&replacement, Value::Undefined, &call_args)?;
                         Ok(returned.to_js_string())
                     } else {
-                        Ok(expand_replacement(&template_chars, &slicer, found))
+                        expand_replacement(&template_chars, &slicer, found)
                     }
                 };
                 if let Value::RegExp(re) = &arg(0) {
@@ -12591,21 +12617,39 @@ fn entry_list_store(this: &Value, entries: &[(String, String)]) {
     }
 }
 
+/// Combine `value` into a stored header value under the
+/// string cap, or refuse before mutating: repeated appends
+/// (or a construction pair list repeating one name) must
+/// not grow a combined value past `MAX_STRING` -- the same
+/// catchable `RangeError` the `append()` method throws.
+fn combine_header_value(stored: &mut String, value: &str) -> Result<(), Flow> {
+    if stored.len().saturating_add(2).saturating_add(value.len()) > MAX_STRING {
+        return Err(string_cap_error());
+    }
+    stored.push_str(", ");
+    stored.push_str(value);
+    Ok(())
+}
+
 fn entries_append(
     kind: EntryListKind,
     entries: &mut Vec<(String, String)>,
     name: &str,
     value: &str,
-) -> Result<(), String> {
+) -> Result<(), Flow> {
     if kind == EntryListKind::Headers {
-        let (name, value) = validate_header(name, value)?;
+        let (name, value) = validate_header(name, value).map_err(type_error)?;
+        // A single value past the cap (only reachable from
+        // network header building; script strings are
+        // already capped) is refused, Set-Cookie included.
+        if value.len() > MAX_STRING {
+            return Err(string_cap_error());
+        }
         // Append combines with ", " -- except Set-Cookie, which
         // stays as separate entries (see getSetCookie).
         if name != "set-cookie" {
             if let Some(slot) = entries.iter_mut().find(|(k, _)| *k == name) {
-                slot.1.push_str(", ");
-                slot.1.push_str(&value);
-                return Ok(());
+                return combine_header_value(&mut slot.1, &value);
             }
         }
         entries.push((name, value));
@@ -12626,13 +12670,14 @@ fn entries_append_headers_indexed(
     index: &mut HashMap<String, usize>,
     name: &str,
     value: &str,
-) -> Result<(), String> {
-    let (name, value) = validate_header(name, value)?;
+) -> Result<(), Flow> {
+    let (name, value) = validate_header(name, value).map_err(type_error)?;
+    if value.len() > MAX_STRING {
+        return Err(string_cap_error());
+    }
     if name != "set-cookie" {
         if let Some(&pos) = index.get(&name) {
-            entries[pos].1.push_str(", ");
-            entries[pos].1.push_str(&value);
-            return Ok(());
+            return combine_header_value(&mut entries[pos].1, &value);
         }
         index.insert(name.clone(), entries.len());
     }
@@ -12702,7 +12747,15 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
             // push one pair. Entry count is capped like
             // arrays, and a combined header value is capped
             // like strings (repeated appends otherwise grow
-            // it without bound).
+            // it without bound). Set-Cookie entries are each
+            // a single capped script string and their count
+            // is bounded by the entry cap; `get()` caps the
+            // joined view. Known limit: finding the combine
+            // target linear-scans stored names, so appending
+            // many distinct header names is quadratic in
+            // entry count (construction is indexed; a
+            // maintained append index would need invalidation
+            // across set/delete/sort).
             let mut items = items.borrow_mut();
             if kind == EntryListKind::Headers && name != "set-cookie" {
                 if let Some(item) = items.iter().find(|item| entry_pair_name_eq(item, &name)) {
@@ -12774,15 +12827,21 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
         if kind == EntryListKind::Headers {
             // Combine every match with ", " (Set-Cookie entries
             // included; getSetCookie is the uncombined view).
+            // The join is budgeted like every other string
+            // producer: many large Set-Cookie entries must
+            // not join into one unbounded string in a single
+            // call.
             let mut combined: Option<String> = None;
             for item in items.iter().filter(|item| entry_pair_name_eq(item, &name)) {
                 if let Some((_, value)) = entry_pair_strings(item) {
                     match &mut combined {
-                        Some(out) => {
-                            out.push_str(", ");
-                            out.push_str(&value);
+                        Some(out) => combine_header_value(out, &value)?,
+                        None => {
+                            if value.len() > MAX_STRING {
+                                return Err(string_cap_error());
+                            }
+                            combined = Some(value);
                         }
-                        None => combined = Some(value),
                     }
                 }
             }
@@ -24893,6 +24952,84 @@ mod tests {
             text.contains(
                 "20000 v19999 20000 k0=v0 first,second first true/false \
                  v0, again v4999 a=1|b=2 one, two null big:RangeError"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn headers_combined_value_caps_on_construct_and_get() {
+        // The combined-value cap applies on every path, not
+        // just append(): construction pair lists and record
+        // init combine through the index, and get() joins
+        // Set-Cookie entries under the same budget.
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const big = "a".repeat(600000);
+            try {
+              new Headers([["x-a", big], ["x-a", big]]);
+              out.push("ctor:no-throw");
+            } catch (e) { out.push("ctor:" + e.name); }
+            try {
+              new Headers({"X-A": big, "x-a": big});
+              out.push("record:no-throw");
+            } catch (e) { out.push("record:" + e.name); }
+            const cookies = new Headers();
+            cookies.append("set-cookie", big);
+            cookies.append("set-cookie", big);
+            out.push(cookies.getSetCookie().length);
+            try { cookies.get("set-cookie"); out.push("getJoin:no-throw"); }
+            catch (e) { out.push("getJoin:" + e.name); }
+            const ok = new Headers([["x-a", "one"], ["x-a", "two"]]);
+            out.push(ok.get("x-a"));
+            const params = new URLSearchParams();
+            params.append("a", big);
+            params.append("b", big);
+            try { params.toString(); out.push("params:no-throw"); }
+            catch (e) { out.push("params:" + e.name); }
+            document.getElementById("h").textContent = out.join(" ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "ctor:RangeError record:RangeError 2 getJoin:RangeError one, two params:RangeError"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn replacement_template_expansion_is_budgeted() {
+        // Each $'/$`/$& pushes a whole suffix/prefix/match
+        // slice: a cap-sized template over a cap-sized
+        // input must RangeError inside the expansion, not
+        // attempt hundreds of gigabytes first. Legitimate
+        // expansions under the cap are unchanged.
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            out.push("abc".replace(/b/, "[$`|$&|$']"));
+            out.push("abc".replace("b", "$'$'"));
+            const big = "a" + "x".repeat(999999);
+            try { big.replace(/a/, "$'".repeat(400000)); out.push("suffix:no-throw"); }
+            catch (e) { out.push("suffix:" + e.name); }
+            try { (big + "a").replace(/a$/, "$`".repeat(400000)); out.push("prefix:no-throw"); }
+            catch (e) { out.push("prefix:" + e.name); }
+            try { big.replace(/x+/, "$&$&"); out.push("match:no-throw"); }
+            catch (e) { out.push("match:" + e.name); }
+            try { big.replace("a", "$'".repeat(400000)); out.push("needle:no-throw"); }
+            catch (e) { out.push("needle:" + e.name); }
+            document.getElementById("h").textContent = out.join(" ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "a[a|b|c]c accc suffix:RangeError prefix:RangeError match:RangeError needle:RangeError"
             ),
             "{text}"
         );

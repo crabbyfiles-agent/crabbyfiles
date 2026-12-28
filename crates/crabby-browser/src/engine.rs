@@ -2584,19 +2584,20 @@ fn nth_filtered(
     b: i32,
     of: &Option<Vec<Selector>>,
     path: &[&Element],
-    ctx: &SiblingCtx,
+    siblings: &[&Element],
+    index: usize,
     from_end: bool,
     scope_index: usize,
 ) -> bool {
     let Some(selectors) = of else {
-        let pos = ctx.index as i32 + 1;
-        let count = ctx.siblings.len() as i32;
+        let pos = index as i32 + 1;
+        let count = siblings.len() as i32;
         return nth_matches(a, b, if from_end { count - pos + 1 } else { pos });
     };
     let el = path[path.len() - 1];
     let mut filtered_pos: Option<i32> = None;
     let mut filtered_count = 0i32;
-    for sibling in &ctx.siblings {
+    for sibling in siblings {
         let mut sibling_path: Vec<&Element> = path[..path.len() - 1].to_vec();
         sibling_path.push(sibling);
         if selectors
@@ -2651,7 +2652,12 @@ impl SimpleSelector {
         self.attrs.iter().all(|a| a.matches(el))
     }
 
-    fn matches_in_path(&self, path: &[&Element], scope_index: usize) -> bool {
+    fn matches_in_path<'a>(
+        &self,
+        path: &[&'a Element],
+        scope_index: usize,
+        memo: &mut SelectorMemo<'a>,
+    ) -> bool {
         let el = path[path.len() - 1];
         if !self.matches_basic(el) {
             return false;
@@ -2659,13 +2665,15 @@ impl SimpleSelector {
         if self.pseudos.is_empty() {
             return true;
         }
-        // `sibling_ctx` allocates a Vec of every element
-        // sibling; only structural pseudos need it. Building
-        // it for e.g. `:not(...)`/`:empty`/`:checked` made
-        // matching each of N siblings allocate O(N) -- O(N^2)
-        // allocation for a wide parent. The dummy values are
-        // only read by the structural arms, which imply
-        // `ctx` is present.
+        // Only structural pseudos need sibling position.
+        // Deriving it per evaluation allocated a Vec of
+        // every element sibling and rescanned by tag --
+        // O(N) per state over a wide parent. The memo's
+        // per-parent sibling list is built once per match.
+        // The dummy values are only read by the structural
+        // arms, which imply the list is present. A subject
+        // that is not a child of its path parent keeps the
+        // old fallback (position 0 in a singleton list).
         let needs_ctx = self.pseudos.iter().any(|pseudo| {
             matches!(
                 pseudo,
@@ -2681,18 +2689,42 @@ impl SimpleSelector {
                     | PseudoClass::NthLastOfType(..)
             )
         });
-        let ctx = needs_ctx.then(|| sibling_ctx(path));
+        let ctx = if needs_ctx && path.len() >= 2 {
+            let list = memo.sibling_list(path[path.len() - 2]);
+            let index = list.index_of.get(&(el as *const Element as usize)).copied();
+            Some((list, index))
+        } else {
+            None
+        };
         let (pos, count, type_pos, type_count) = match &ctx {
-            Some(ctx) => (
-                ctx.index as i32 + 1,
-                ctx.siblings.len() as i32,
-                ctx.siblings[..=ctx.index]
-                    .iter()
-                    .filter(|e| e.tag == el.tag)
-                    .count() as i32,
-                ctx.siblings.iter().filter(|e| e.tag == el.tag).count() as i32,
+            Some((list, Some(index))) => (
+                *index as i32 + 1,
+                list.siblings.len() as i32,
+                list.type_pos[*index],
+                list.type_count[*index],
             ),
-            None => (1, 1, 1, 1),
+            // Subject is not a child of its path parent:
+            // the old `sibling_ctx` fallback was index 0
+            // into the parent's children (or a singleton
+            // when the parent has no element children).
+            Some((list, None)) if !list.siblings.is_empty() => (
+                1,
+                list.siblings.len() as i32,
+                i32::from(list.siblings[0].tag == el.tag),
+                list.siblings.iter().filter(|e| e.tag == el.tag).count() as i32,
+            ),
+            _ => (1, 1, 1, 1),
+        };
+        // Sibling slice/index for the nth arms: the cached
+        // list when present, else the singleton fallback
+        // (root path or childless parent), matching the
+        // old `sibling_ctx`.
+        let singleton = [el];
+        let (nth_siblings, nth_index): (&[&Element], usize) = match &ctx {
+            Some((list, index)) if !list.siblings.is_empty() => {
+                (&list.siblings, index.unwrap_or(0))
+            }
+            _ => (&singleton, 0),
         };
         self.pseudos.iter().all(|pseudo| match pseudo {
             PseudoClass::Never => false,
@@ -2722,19 +2754,14 @@ impl SimpleSelector {
                 *b,
                 of,
                 path,
-                ctx.as_ref().expect("structural pseudo"),
+                nth_siblings,
+                nth_index,
                 false,
                 scope_index,
             ),
-            PseudoClass::NthLastChild(a, b, of) => nth_filtered(
-                *a,
-                *b,
-                of,
-                path,
-                ctx.as_ref().expect("structural pseudo"),
-                true,
-                scope_index,
-            ),
+            PseudoClass::NthLastChild(a, b, of) => {
+                nth_filtered(*a, *b, of, path, nth_siblings, nth_index, true, scope_index)
+            }
             PseudoClass::NthOfType(a, b) => nth_matches(*a, *b, type_pos),
             PseudoClass::NthLastOfType(a, b) => nth_matches(*a, *b, type_count - type_pos + 1),
             PseudoClass::Checked => {
@@ -2943,21 +2970,109 @@ fn root_index(path: &[&Element]) -> usize {
     }
 }
 
-/// Memo for one selector match: `(part index, element-pointer
-/// path) -> matched`. Descendant/general-sibling combinators
-/// branch over every ancestor/sibling, so a chain like
-/// `span div div div ...` (up to [`MAX_SELECTOR_PARTS`] parts)
-/// over a deeply nested page re-solves the same
-/// `(part, path)` subproblem combinatorially many times --
-/// exponential backtracking from a few hundred bytes of CSS.
-/// The result for a state depends only on the part, the exact
-/// path, and the fixed scope/anchor of the top-level call, so
-/// memoizing it is semantics-preserving and bounds matching
-/// to parts x distinct paths states. One memo is shared
-/// across the candidate paths of a single `:has()` relative
-/// selector (same anchor/scope); it is never shared across
-/// different anchors or scopes.
-type SelectorMemo = std::collections::HashMap<(usize, Vec<usize>), bool>;
+/// Element children of one parent, built once per match:
+/// the sibling list, each child's index in it, and each
+/// child's same-tag position/count. Deriving these per
+/// state (`sibling_ctx` allocates every sibling and scans
+/// for the subject; of-type pseudos rescan by tag) made
+/// matching over a wide parent quadratic in sibling width
+/// even with memoized states.
+struct SiblingList<'a> {
+    siblings: Vec<&'a Element>,
+    index_of: std::collections::HashMap<usize, usize>,
+    type_pos: Vec<i32>,
+    type_count: Vec<i32>,
+}
+
+/// Prefix-OR DP for one `(part, parent)` general-sibling
+/// query: `prefix_or[k]` is whether any of the first `k`
+/// siblings matches `part` (with the recorded ancestor
+/// chain). Entries are extended lazily and stop at the
+/// first `true` (the OR is monotone), so each sibling is
+/// evaluated at most once per `(part, parent)` per match
+/// instead of every subject rescanning all earlier
+/// siblings -- `span ~ div ~ div ...` over N siblings was
+/// O(parts x N^2) memo probes for one subject.
+struct SiblingPrefix {
+    /// Pointer path of the parent (`path[..len - 1]`); a
+    /// query arriving via a different ancestor chain for
+    /// the same parent element falls back to a direct scan
+    /// rather than trusting this entry.
+    prefix_path: Vec<usize>,
+    prefix_or: Vec<bool>,
+}
+
+/// Memo for one selector match. Descendant/general-sibling
+/// combinators branch over every ancestor/sibling, so a
+/// chain like `span div div div ...` (up to
+/// [`MAX_SELECTOR_PARTS`] parts) over a deeply nested page
+/// re-solves the same `(part, path)` subproblem
+/// combinatorially many times -- exponential backtracking
+/// from a few hundred bytes of CSS. The result for a state
+/// depends only on the part, the exact path, and the fixed
+/// scope/anchor of the top-level call, so memoizing it is
+/// semantics-preserving. One memo is shared across the
+/// candidate paths of a single `:has()` relative selector
+/// (same anchor/scope); it is never shared across
+/// different anchors, scopes, or top-level subjects, so
+/// DOM mutation between style passes cannot stale it.
+/// (Per-subject matching is linear in sibling width;
+/// styling all N siblings with a long `~` chain is still
+/// O(parts x N^2) in total without cross-subject sharing.)
+struct SelectorMemo<'a> {
+    states: std::collections::HashMap<(usize, Vec<usize>), bool>,
+    sibling_lists: std::collections::HashMap<usize, std::rc::Rc<SiblingList<'a>>>,
+    sibling_prefixes: std::collections::HashMap<(usize, usize), SiblingPrefix>,
+}
+
+impl<'a> SelectorMemo<'a> {
+    fn new() -> Self {
+        SelectorMemo {
+            states: std::collections::HashMap::new(),
+            sibling_lists: std::collections::HashMap::new(),
+            sibling_prefixes: std::collections::HashMap::new(),
+        }
+    }
+
+    fn sibling_list(&mut self, parent: &'a Element) -> std::rc::Rc<SiblingList<'a>> {
+        let key = parent as *const Element as usize;
+        if let Some(list) = self.sibling_lists.get(&key) {
+            return list.clone();
+        }
+        let siblings: Vec<&Element> = parent
+            .children
+            .iter()
+            .filter_map(|n| match n {
+                Node::Element(e) => Some(e),
+                Node::Text(_) => None,
+            })
+            .collect();
+        let index_of = siblings
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (*e as *const Element as usize, i))
+            .collect();
+        let mut type_pos = vec![0i32; siblings.len()];
+        let mut counts: std::collections::HashMap<&str, i32> = std::collections::HashMap::new();
+        for (i, e) in siblings.iter().enumerate() {
+            let count = counts.entry(e.tag.as_str()).or_insert(0);
+            *count += 1;
+            type_pos[i] = *count;
+        }
+        let type_count = siblings
+            .iter()
+            .map(|e| counts.get(e.tag.as_str()).copied().unwrap_or(0))
+            .collect();
+        let list = std::rc::Rc::new(SiblingList {
+            siblings,
+            index_of,
+            type_pos,
+            type_count,
+        });
+        self.sibling_lists.insert(key, list.clone());
+        list
+    }
+}
 
 impl Selector {
     pub(crate) fn matches(&self, path: &[&Element]) -> bool {
@@ -2967,7 +3082,7 @@ impl Selector {
     }
 
     /// Match with `:scope` bound to `path[scope_index]`.
-    pub(crate) fn matches_scoped(&self, path: &[&Element], scope_index: usize) -> bool {
+    pub(crate) fn matches_scoped<'a>(&self, path: &[&'a Element], scope_index: usize) -> bool {
         if path.is_empty() || self.parts.is_empty() {
             return false;
         }
@@ -2982,13 +3097,13 @@ impl Selector {
     /// to the `:has` element. This is what stops
     /// `div:has(div span)` from matching via the scope `div`
     /// itself: the first compound must match a *descendant* div.
-    fn matches_from(
+    fn matches_from<'a>(
         &self,
         part: usize,
-        path: &[&Element],
-        anchor: Option<(&[&Element], Combinator)>,
+        path: &[&'a Element],
+        anchor: Option<(&[&'a Element], Combinator)>,
         scope_index: usize,
-        memo: &mut SelectorMemo,
+        memo: &mut SelectorMemo<'a>,
     ) -> bool {
         // Only chains of 3+ compounds can revisit a state
         // (with 1-2 parts every subproblem is distinct), so
@@ -3003,26 +3118,26 @@ impl Selector {
             )
         });
         if let Some(key) = &key {
-            if let Some(matched) = memo.get(key) {
+            if let Some(matched) = memo.states.get(key) {
                 return *matched;
             }
         }
         let matched = self.matches_from_uncached(part, path, anchor, scope_index, memo);
         if let Some(key) = key {
-            memo.insert(key, matched);
+            memo.states.insert(key, matched);
         }
         matched
     }
 
-    fn matches_from_uncached(
+    fn matches_from_uncached<'a>(
         &self,
         part: usize,
-        path: &[&Element],
-        anchor: Option<(&[&Element], Combinator)>,
+        path: &[&'a Element],
+        anchor: Option<(&[&'a Element], Combinator)>,
         scope_index: usize,
-        memo: &mut SelectorMemo,
+        memo: &mut SelectorMemo<'a>,
     ) -> bool {
-        if !self.parts[part].matches_in_path(path, scope_index) {
+        if !self.parts[part].matches_in_path(path, scope_index, memo) {
             return false;
         }
         if part == 0 {
@@ -3052,25 +3167,115 @@ impl Selector {
                 .any(|end| self.matches_from(part - 1, &path[..end], anchor, scope_index, memo)),
             Combinator::Column => false,
             Combinator::AdjacentSibling | Combinator::GeneralSibling => {
-                let ctx = sibling_ctx(path);
-                if ctx.index == 0 {
+                if path.len() < 2 {
+                    return false;
+                }
+                let parent = path[path.len() - 2];
+                let list = memo.sibling_list(parent);
+                // A subject that is not actually a child of
+                // its path parent (or is the first child)
+                // has no earlier sibling, as before.
+                let Some(&index) = list
+                    .index_of
+                    .get(&(path[path.len() - 1] as *const Element as usize))
+                else {
+                    return false;
+                };
+                if index == 0 {
                     return false;
                 }
                 // Reuse one sibling-path buffer (only its tail
                 // changes) instead of allocating a fresh path
                 // per candidate sibling.
                 let mut sibling_path: Vec<&Element> = path[..path.len() - 1].to_vec();
-                sibling_path.push(ctx.siblings[ctx.index - 1]);
+                sibling_path.push(list.siblings[index - 1]);
                 if combinator == Combinator::AdjacentSibling {
                     return self.matches_from(part - 1, &sibling_path, anchor, scope_index, memo);
                 }
-                (0..ctx.index).rev().any(|i| {
-                    let last = sibling_path.len() - 1;
-                    sibling_path[last] = ctx.siblings[i];
-                    self.matches_from(part - 1, &sibling_path, anchor, scope_index, memo)
-                })
+                // Nearest predecessor first: the common
+                // passing shape (`div ~ div`, match just
+                // before the subject) stays one probe
+                // instead of extending the prefix DP across
+                // every earlier sibling.
+                if self.matches_from(part - 1, &sibling_path, anchor, scope_index, memo) {
+                    return true;
+                }
+                self.general_sibling_matches(
+                    part - 1,
+                    path,
+                    &list,
+                    index,
+                    anchor,
+                    scope_index,
+                    memo,
+                )
             }
         }
+    }
+
+    /// Whether any sibling before `index` matches `part`,
+    /// via the per-`(part, parent)` prefix-OR DP in the
+    /// memo (see [`SiblingPrefix`]). Each sibling state is
+    /// evaluated at most once per `(part, parent)` per
+    /// match; extension stops at the first match.
+    #[allow(clippy::too_many_arguments)]
+    fn general_sibling_matches<'a>(
+        &self,
+        part: usize,
+        path: &[&'a Element],
+        list: &std::rc::Rc<SiblingList<'a>>,
+        index: usize,
+        anchor: Option<(&[&'a Element], Combinator)>,
+        scope_index: usize,
+        memo: &mut SelectorMemo<'a>,
+    ) -> bool {
+        let parent = path[path.len() - 2];
+        let key = (part, parent as *const Element as usize);
+        let prefix_path: Vec<usize> = path[..path.len() - 1]
+            .iter()
+            .map(|el| *el as *const Element as usize)
+            .collect();
+        // Take the entry out while extending: evaluating a
+        // sibling recurses into `matches_from` with the
+        // memo. Recursion only reaches smaller parts or
+        // other parents, so this entry cannot be re-entered
+        // mid-extension; if it somehow were, the fresh
+        // entry created then would simply be overwritten
+        // with equivalent values on reinsert.
+        let mut entry = match memo.sibling_prefixes.remove(&key) {
+            Some(entry) if entry.prefix_path == prefix_path => entry,
+            Some(other) => {
+                // Same parent element reached via a
+                // different ancestor chain: keep the cached
+                // entry and answer this query by direct
+                // scan (correct, just uncached).
+                memo.sibling_prefixes.insert(key, other);
+                let mut sibling_path: Vec<&Element> = path[..path.len() - 1].to_vec();
+                sibling_path.push(list.siblings[0]);
+                return (0..index).rev().any(|i| {
+                    let last = sibling_path.len() - 1;
+                    sibling_path[last] = list.siblings[i];
+                    self.matches_from(part, &sibling_path, anchor, scope_index, memo)
+                });
+            }
+            None => SiblingPrefix {
+                prefix_path,
+                prefix_or: vec![false],
+            },
+        };
+        let mut sibling_path: Vec<&Element> = path[..path.len() - 1].to_vec();
+        sibling_path.push(list.siblings[0]);
+        while entry.prefix_or.len() <= index && !entry.prefix_or[entry.prefix_or.len() - 1] {
+            let i = entry.prefix_or.len() - 1;
+            let last = sibling_path.len() - 1;
+            sibling_path[last] = list.siblings[i];
+            let matched = self.matches_from(part, &sibling_path, anchor, scope_index, memo);
+            let prior = entry.prefix_or[i];
+            entry.prefix_or.push(prior || matched);
+        }
+        let result = entry.prefix_or[index.min(entry.prefix_or.len() - 1)];
+        memo.sibling_prefixes.insert(key, entry);
+        result
     }
 }
 
@@ -3121,7 +3326,7 @@ fn anchored_to(path: &[&Element], scope: &[&Element], combinator: Combinator) ->
 const MAX_HAS_CANDIDATES: usize = 20_000;
 
 impl RelativeSelector {
-    fn matches_from_scope(&self, scope: &[&Element], scope_index: usize) -> bool {
+    fn matches_from_scope<'a>(&self, scope: &[&'a Element], scope_index: usize) -> bool {
         // Candidate targets: for descendant/child anchors the
         // matched element always lies in the scope subtree (later
         // sibling combinators stay inside it); for sibling anchors
@@ -8661,27 +8866,40 @@ fn apply_declarations(
         // first-match set / remove-all semantics.
         use std::collections::{HashMap, HashSet};
         type Slots = Vec<Option<(String, Option<String>)>>;
+        // `positions` holds only *live* slot positions per
+        // name: removal tombstones them and clears the list,
+        // so alternating remove/redeclare (`--a: inherit`
+        // with no inherited value, then `--a: 1px`, tens of
+        // thousands of times in one sheet) stays O(1) per
+        // declaration instead of rescanning every tombstone
+        // ever appended. A name's live list can only exceed
+        // one entry via duplicates already present in the
+        // inherited slots; `set_custom` never adds a second
+        // live entry.
         fn set_custom(
             slots: &mut Slots,
             positions: &mut HashMap<String, Vec<usize>>,
             name: &str,
             value: Option<String>,
         ) {
-            if let Some(list) = positions.get(name) {
-                if let Some(&pos) = list.iter().find(|&&pos| slots[pos].is_some()) {
-                    slots[pos].as_mut().expect("live slot").1 = value;
-                    return;
-                }
+            if let Some(&pos) = positions.get(name).and_then(|list| list.first()) {
+                slots[pos].as_mut().expect("live slot").1 = value;
+                return;
             }
             let pos = slots.len();
             slots.push(Some((name.to_string(), value)));
             positions.entry(name.to_string()).or_default().push(pos);
         }
-        fn remove_custom(slots: &mut Slots, positions: &HashMap<String, Vec<usize>>, name: &str) {
-            if let Some(list) = positions.get(name) {
-                for &pos in list {
+        fn remove_custom(
+            slots: &mut Slots,
+            positions: &mut HashMap<String, Vec<usize>>,
+            name: &str,
+        ) {
+            if let Some(list) = positions.get_mut(name) {
+                for &pos in list.iter() {
                     slots[pos] = None;
                 }
+                list.clear();
             }
         }
         let mut slots: Slots = std::mem::take(&mut style.custom_properties)
@@ -8723,7 +8941,7 @@ fn apply_declarations(
                             let v = (*v).clone();
                             set_custom(&mut slots, &mut positions, name, v);
                         }
-                        None => remove_custom(&mut slots, &positions, name),
+                        None => remove_custom(&mut slots, &mut positions, name),
                     }
                 }
                 _ => set_custom(
@@ -25675,6 +25893,124 @@ mod tests {
             &inherited,
         );
         assert_eq!(style.width, Some(7.0));
+    }
+
+    #[test]
+    fn general_sibling_wide_parent_prefix_dp() {
+        // 20k siblings, 15-part `~` chain: memoized states
+        // alone still rescanned every earlier sibling per
+        // state (O(parts x N^2) probes for the last
+        // subject); the prefix-OR DP evaluates each sibling
+        // once per (part, parent). Failing (no span) and
+        // passing (span first) must both return promptly,
+        // and chain-length semantics stay exact.
+        let html = format!("<html><body>{}</body></html>", "<div></div>".repeat(20_000));
+        let doc = parse_html(&html, "https://example.com/");
+        let body = doc.body();
+        let divs: Vec<&Element> = body
+            .children
+            .iter()
+            .filter_map(|node| match node {
+                Node::Element(child) if child.tag == "div" => Some(child),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(divs.len(), 20_000);
+        let html_el = doc.root.find_first("html").unwrap();
+        macro_rules! path_to {
+            ($el:expr) => {
+                vec![&doc.root, html_el, body, $el]
+            };
+        }
+        let failing = parse_selector(&format!("span ~ {}", "div ~ ".repeat(14) + "div")).unwrap();
+        assert!(!failing.matches(&path_to!(divs[19_999])));
+        let passing = parse_selector(&("div ~ ".repeat(14) + "div")).unwrap();
+        assert!(passing.matches(&path_to!(divs[19_999])));
+        // Exact chain length: 15 divs need 14 predecessors.
+        assert!(!passing.matches(&path_to!(divs[13])));
+        assert!(passing.matches(&path_to!(divs[14])));
+        // Structural pseudo in the chain over the wide
+        // parent (cached sibling list, not per-state scans).
+        let nth = parse_selector("div:nth-child(2n) ~ div ~ div").unwrap();
+        assert!(nth.matches(&path_to!(divs[19_999])));
+        assert!(!nth.matches(&path_to!(divs[1])));
+
+        // Match only at the very start / only just before
+        // the subject both resolve.
+        let html = format!(
+            "<html><body><span></span>{}</body></html>",
+            "<div></div>".repeat(20_000)
+        );
+        let doc = parse_html(&html, "https://example.com/");
+        let body = doc.body();
+        let last_div = body
+            .children
+            .iter()
+            .rev()
+            .find_map(|node| match node {
+                Node::Element(child) if child.tag == "div" => Some(child),
+                _ => None,
+            })
+            .unwrap();
+        let html_el = doc.root.find_first("html").unwrap();
+        let last_path = vec![&doc.root, html_el, body, last_div];
+        assert!(failing.matches(&last_path));
+        let adjacent = parse_selector("span + div").unwrap();
+        assert!(!adjacent.matches(&last_path));
+    }
+
+    #[test]
+    fn custom_property_alternating_remove_redeclare() {
+        // Alternating removal (`inherit` with no inherited
+        // value) and redeclaration: tombstone positions
+        // must not accumulate into a rescan per cycle.
+        // Final state and order stay exact.
+        let mut decls: Vec<(String, String)> = Vec::new();
+        for i in 0..50_000 {
+            decls.push(("--a".into(), "inherit".into()));
+            decls.push(("--a".into(), format!("{i}px")));
+        }
+        decls.push(("--b".into(), "2px".into()));
+        decls.push(("width".into(), "var(--a)".into()));
+        let mut style = ComputedStyle::default();
+        apply_declarations(&mut style, &decls, &[]);
+        assert_eq!(
+            style.custom_properties,
+            vec![
+                ("--a".to_string(), Some("49999px".to_string())),
+                ("--b".to_string(), Some("2px".to_string())),
+            ]
+        );
+        assert_eq!(style.width, Some(49999.0));
+
+        // Ending on a removal leaves no entry; duplicate
+        // initial slots are all removed, and a set updates
+        // the first duplicate (resolution then writes the
+        // resolved value to every duplicate, as before).
+        let mut style = ComputedStyle {
+            custom_properties: vec![
+                ("--a".into(), Some("1px".into())),
+                ("--b".into(), Some("2px".into())),
+                ("--a".into(), Some("3px".into())),
+            ],
+            ..ComputedStyle::default()
+        };
+        apply_declarations(&mut style, &[("--a".into(), "9px".into())], &[]);
+        assert_eq!(style.custom_properties[0].1.as_deref(), Some("9px"));
+        assert_eq!(style.custom_properties[2].1.as_deref(), Some("9px"));
+        apply_declarations(
+            &mut style,
+            &[
+                ("--a".into(), "inherit".into()),
+                ("--a".into(), "5px".into()),
+                ("--a".into(), "inherit".into()),
+            ],
+            &[],
+        );
+        assert_eq!(
+            style.custom_properties,
+            vec![("--b".to_string(), Some("2px".to_string()))]
+        );
     }
 
     #[test]
