@@ -102,11 +102,7 @@ impl Rng {
     }
     /// Uniform in `0..n` (`n == 0` yields 0).
     fn below(&mut self, n: usize) -> usize {
-        if n == 0 {
-            0
-        } else {
-            (self.next_u64() % n as u64) as usize
-        }
+        foundation::checksum::below_with(n, || self.next_u64())
     }
     /// Uniform in `0.0..1.0`.
     fn unit(&mut self) -> f64 {
