@@ -177,6 +177,12 @@ impl SuiteA11y {
             return;
         }
         let mut groups_used = 0usize;
+        // Group name -> id index for this sync: a linear
+        // position scan per control made a frame with many
+        // distinct groups quadratic (16k hits is the registry
+        // cap, so ~10^8 string compares per frame worst-case).
+        let mut group_ids: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
         let mut entries: Vec<FocusEntry> = Vec::with_capacity(self.controls.len());
         for (i, (rect, id, meta)) in self.controls.iter().enumerate() {
             let mut e = FocusEntry::new(WidgetId(i as u32 + 1), *rect)
@@ -187,17 +193,15 @@ impl SuiteA11y {
                 e = e.access_key(key);
             }
             if let Some(group) = &meta.group {
-                let gid = match self.group_scratch[..groups_used]
-                    .iter()
-                    .position(|g| g == group)
-                {
-                    Some(pos) => pos,
+                let gid = match group_ids.get(group.as_str()) {
+                    Some(&pos) => pos,
                     None => {
                         if groups_used < self.group_scratch.len() {
                             assign_str(&mut self.group_scratch[groups_used], group);
                         } else {
                             self.group_scratch.push(group.clone());
                         }
+                        group_ids.insert(group.as_str(), groups_used);
                         groups_used += 1;
                         groups_used - 1
                     }
@@ -413,6 +417,10 @@ impl SuiteA11y {
     pub fn semantic_tree(&self, title: &str, bounds: Rect) -> SemanticNode {
         let mut children: Vec<SemanticNode> = Vec::new();
         let mut group_nodes: Vec<(String, SemanticNode)> = Vec::new();
+        // Group name -> group_nodes index (same quadratic
+        // linear-find as sync_hits had, per publish).
+        let mut group_index: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
         for (rect, id, meta) in &self.controls {
             let mut node = SemanticNode::new(meta.role, meta.label.clone(), *rect)
                 .action_id(id.clone())
@@ -432,7 +440,8 @@ impl SuiteA11y {
             }
             match &meta.group {
                 Some(group) => {
-                    if let Some((_, g)) = group_nodes.iter_mut().find(|(name, _)| name == group) {
+                    if let Some(&gi) = group_index.get(group.as_str()) {
+                        let g = &mut group_nodes[gi].1;
                         // Group bounds cover every member, not
                         // just the first one's rect.
                         g.bounds = g.bounds.union(*rect);
@@ -448,6 +457,7 @@ impl SuiteA11y {
                         let g = SemanticNode::new(role, group.clone(), *rect)
                             .action_id(format!("group:{group}"))
                             .child(node);
+                        group_index.insert(group.as_str(), group_nodes.len());
                         group_nodes.push((group.clone(), g));
                     }
                 }
@@ -1290,5 +1300,39 @@ mod proof156_tests {
         assert_eq!(s.reduced_motion, Preference::System);
         let s = settings_from_shared_config("[accessibility]\nreduce_motion = true\n");
         assert_eq!(s.reduced_motion, Preference::On);
+    }
+}
+
+#[cfg(test)]
+mod proof1711_tests {
+    use super::*;
+
+    #[test]
+    fn proof1711_many_distinct_groups() {
+        // Distinct group per control: the indexed lookup must
+        // keep every group, in first-appearance order, in
+        // both the focus sync and the semantics tree.
+        let mut h = Hits::default();
+        for i in 0..2000 {
+            h.push_semantic(
+                Rect::new(0.0, i as f32 * 10.0, 40.0, 8.0),
+                format!("id:{i}"),
+                HitMeta::button(format!("B{i}")).group(format!("G{i}")),
+            );
+            h.push_semantic(
+                Rect::new(50.0, i as f32 * 10.0, 40.0, 8.0),
+                format!("id2:{i}"),
+                HitMeta::button(format!("C{i}")).group(format!("G{i}")),
+            );
+        }
+        let mut a11y = SuiteA11y::default();
+        a11y.sync_hits(&h);
+        let tree = a11y.semantic_tree("T", Rect::new(0.0, 0.0, 100.0, 100.0));
+        assert_eq!(tree.children.len(), 2000);
+        assert!(tree.children.iter().all(|g| g.children.len() == 2));
+        assert_eq!(
+            tree.children[1999].action_id.as_deref(),
+            Some("group:G1999")
+        );
     }
 }

@@ -229,6 +229,11 @@ pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
 /// (no `+`, leading zeros, `-0` or surrounding space), whole
 /// minutes, real range -12:00..=+14:00.
 pub fn parse_env_offset_secs(v: &str) -> Option<i32> {
+    // Real range is -43200..=50400: anything longer than a
+    // sign plus five digits is refused before scanning it.
+    if v.len() > 6 {
+        return None;
+    }
     let mag = v.strip_prefix('-').unwrap_or(v);
     if mag.is_empty()
         || !mag.bytes().all(|b| b.is_ascii_digit())
@@ -514,5 +519,17 @@ mod proof176_tests {
         }
         assert_eq!(format_offset(840), "UTC+14:00");
         assert_eq!(format_offset(-720), "UTC-12:00");
+    }
+}
+
+#[cfg(test)]
+mod proof1711_tests {
+    use super::*;
+
+    #[test]
+    fn proof1711_env_offset_length_bounded() {
+        assert_eq!(parse_env_offset_secs(&"9".repeat(100_000)), None);
+        assert_eq!(parse_env_offset_secs("-18000"), Some(-300));
+        assert_eq!(parse_env_offset_secs("50400"), Some(840));
     }
 }
