@@ -6,6 +6,59 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0211 cycle 2026-12-28 lane 2: Explorer/catalog -- hostile-amplification and quadratic bundle
+
+AI-assisted, Roshan-directed. Semantics-preserving except
+where a hostile input is now refused by an explicit bound;
+no new dependencies.
+
+- TAR: a global (`g`) pax header is indexed once (last
+  record wins, per-file records override, sparse 0.0 pairs
+  keep order) instead of being cloned and rescanned for
+  every entry; a run of zero blocks no longer rescans the
+  whole tail per block (last-nonzero offset computed once).
+  Sparse 0.0 offset/numbytes records examined across one
+  listing carry a cumulative budget (scaled with archive
+  size, so per-file records are never refused): a hostile
+  global header whose pairs would re-expand into every
+  entry's sparse map is refused with `LimitExceeded`.
+- CAB: total CFDATA blocks across all folders are capped
+  by the cabinet size (each block header is 8 bytes and
+  real folders partition them), so overlapping folder
+  chains cannot amplify a small cabinet into billions of
+  retained block tuples.
+- Binary plist (xattr/Finder tags): parsing carries an
+  expanded-node/payload-byte budget, so shared-reference
+  DAGs (2^depth expansion from a few tiny objects) and
+  repeatedly referenced large data/string objects are
+  refused instead of hanging or copying without bound.
+  Each expanded node is charged its in-memory `Value`
+  size, so a DAG is refused after ~128k expanded nodes
+  against the 4 MiB floor, not ~1.4M allocated values.
+- Copy queue: parent-folder round-robin interleaving
+  cycles only non-empty groups, so skewed trees (many
+  singleton folders plus one huge folder) are linear
+  instead of O(groups x largest group).
+- Network walks: WebDAV recursive listing uses a
+  membership set and a deque BFS queue; FTP download and
+  recursive-delete dedup server listing names with a set
+  instead of a linear scan per entry.
+- Structured preview: JSON/XML indent is capped at 64
+  levels, so deep nesting cannot amplify a few KiB into
+  quadratic indent bytes; ordinary nesting is unchanged.
+- Archive browse: node-budget rollback truncates the
+  parent child list to its recorded length instead of
+  rescanning it per created node and per later
+  budget-tripping entry.
+- Pinning tests: global-pax override/last-wins plus
+  mid-archive zero blocks, global+per-file sparse 0.0
+  order and hostile global-sparse re-expansion refusal,
+  overlapping CAB folder chains,
+  bplist DAG (including the node-weighting pin) and
+  shared-payload expansion, skewed
+  interleave order, preview indent cap, and node-budget
+  rollback with many root children. Network sites are
+  covered by the existing WebDAV/FTP mock walk tests.
 ### Chief 0211 cycle 2026-12-28 lane 5: Shell/Settings/Search/Notifications -- index quadratic scans, fold once
 
 AI-assisted, Roshan-directed. Semantics-preserving
