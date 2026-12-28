@@ -58,7 +58,7 @@ use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 
-use crate::host_exec::{ensure_dir, hash_hex, journal, write_scoped};
+use crate::host_exec::{ensure_dir, hash_hex, ipp_attr as ipp4_attr, journal, write_scoped};
 
 fn read_scoped_text(path: &Path, cap: usize) -> Result<Option<String>, String> {
     // Single-open bounded enforcement in core; vocabulary here.
@@ -3067,14 +3067,6 @@ pub struct IppJobPlan {
     pub op_name: &'static str,
     pub encoded_len: usize,
     pub document_format: String,
-}
-
-fn ipp4_attr(out: &mut Vec<u8>, tag: u8, name: &str, value: &[u8]) {
-    out.push(tag);
-    out.extend_from_slice(&(name.len() as u16).to_be_bytes());
-    out.extend_from_slice(name.as_bytes());
-    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
-    out.extend_from_slice(value);
 }
 
 /// Document formats this leg will plan for (allowlist).
