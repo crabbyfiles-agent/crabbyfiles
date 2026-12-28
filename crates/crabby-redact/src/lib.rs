@@ -60,6 +60,11 @@ pub const MAX_SCAN_CHARS: usize = 65_536;
 /// Hard bound on input scanned by the single-line sanitiser.
 const MAX_SANITIZE_SCAN_CHARS: usize = 8_192;
 
+/// Bounds on consumer extra keys (see
+/// [`Redactor::with_extra_keys`]).
+pub const MAX_EXTRA_KEYS: usize = 256;
+pub const MAX_EXTRA_KEY_CHARS: usize = 128;
+
 /// Per-call matching context: consumer extra keys plus
 /// whether the text carries Digest-auth context (which makes
 /// otherwise-innocent parameter names sensitive).
@@ -101,14 +106,40 @@ impl Redactor {
     /// Keys that normalise to fewer than four characters
     /// are ignored: a short extra key would turn ordinary
     /// words into glued secrets (built-in short keys such
-    /// as `pin`/`otp`/`psk` are already covered).
+    /// as `pin`/`otp`/`psk` are already covered). The key
+    /// set is bounded (at most [`MAX_EXTRA_KEYS`] keys of
+    /// at most [`MAX_EXTRA_KEY_CHARS`] normalised
+    /// characters, duplicates collapsed): every word of
+    /// every scanned text is checked against every extra
+    /// key, so an uncapped injected key list would make
+    /// redaction quadratic in (keys × text) and a single
+    /// megabyte key would be normalised and retained
+    /// whole. Keys past the bounds are ignored, like
+    /// too-short keys.
     pub fn with_extra_keys(keys: &[&str]) -> Self {
         let mut r = Self::new();
-        r.extra_keys = keys
-            .iter()
-            .map(|k| normalize_key(k))
-            .filter(|k| k.len() >= 4)
-            .collect();
+        for k in keys {
+            if r.extra_keys.len() >= MAX_EXTRA_KEYS {
+                break;
+            }
+            // Bound the normalisation scan itself: a key
+            // whose first MAX_EXTRA_KEY_CHARS + 1
+            // alphanumeric characters already exceed the cap
+            // is ignored without walking the rest.
+            let normalized: String = k
+                .chars()
+                .map(fold_char)
+                .filter(|c| c.is_alphanumeric())
+                .take(MAX_EXTRA_KEY_CHARS + 1)
+                .collect();
+            if normalized.len() < 4
+                || normalized.len() > MAX_EXTRA_KEY_CHARS
+                || r.extra_keys.contains(&normalized)
+            {
+                continue;
+            }
+            r.extra_keys.push(normalized);
+        }
         r
     }
 
@@ -255,15 +286,6 @@ pub fn contains_secret(text: &str) -> bool {
 /// See [`Redactor::is_clean_label`].
 pub fn is_clean_label(text: &str) -> bool {
     Redactor::new().is_clean_label(text)
-}
-
-/// Normalise a consumer extra key for matching: fold each
-/// character and drop separators.
-fn normalize_key(key: &str) -> String {
-    key.chars()
-        .map(fold_char)
-        .filter(|c| c.is_alphanumeric())
-        .collect()
 }
 
 /// Digest context: a Digest scheme or an unconditional
@@ -4942,5 +4964,35 @@ mod tests {
             "quadratic shape regression: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn chief1241_extra_keys_bounded_count_length_and_duplicates() {
+        // Count cap: keys past MAX_EXTRA_KEYS are ignored,
+        // earlier keys still match.
+        let many: Vec<String> = (0..MAX_EXTRA_KEYS + 50)
+            .map(|i| format!("zebra{i}item"))
+            .collect();
+        let refs: Vec<&str> = many.iter().map(|s| s.as_str()).collect();
+        let r = Redactor::with_extra_keys(&refs);
+        assert_eq!(r.extra_keys.len(), MAX_EXTRA_KEYS);
+        assert!(r.contains_secret("zebra0item=hunter2secret"));
+        // The ignored key behaves exactly as if it had
+        // never been supplied (the generic shape rules may
+        // still fire; the extra-key rule must not add).
+        let ignored = format!("zebra{}item hunter2secret", MAX_EXTRA_KEYS + 49);
+        assert_eq!(
+            r.contains_secret(&ignored),
+            Redactor::new().contains_secret(&ignored)
+        );
+        assert!(r.contains_secret("zebra0item hunter2secret"));
+        // Length cap at the boundary: 128 normalised chars
+        // kept, 129 ignored (and a huge key is not walked
+        // or retained whole).
+        let at = "k".repeat(MAX_EXTRA_KEY_CHARS);
+        let over = "k".repeat(MAX_EXTRA_KEY_CHARS + 1);
+        let huge = "k".repeat(1_000_000);
+        let r = Redactor::with_extra_keys(&[&at, &over, &huge, &at, "vault_ref", "vault-ref"]);
+        assert_eq!(r.extra_keys.len(), 2, "{:?}", r.extra_keys.len());
     }
 }

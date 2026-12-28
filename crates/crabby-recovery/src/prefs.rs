@@ -123,7 +123,11 @@ impl Prefs {
             }
         }
         let (mut theme_seen, mut section_seen, mut locale_seen) = (None, None, None);
-        let mut extra_conflicted: Vec<String> = Vec::new();
+        // HashSet, not Vec: a crafted 64 KiB prefs file of
+        // minimal distinct poisoned keys otherwise makes
+        // every contains() scan quadratic in key count.
+        let mut extra_conflicted: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         // A malformed/case-variant/bare spelling of a key is
         // ambiguous evidence for that key: it poisons the
         // key to its default (known) or drops it (unknown),
@@ -152,9 +156,7 @@ impl Prefs {
                         }) {
                             p.extra.remove(pos);
                         }
-                        if !extra_conflicted.contains(&$norm) {
-                            extra_conflicted.push($norm.clone());
-                        }
+                        extra_conflicted.insert($norm.clone());
                     }
                 }
             };
@@ -233,7 +235,7 @@ impl Prefs {
                         }) {
                             if p.extra[pos] != line {
                                 p.extra.remove(pos);
-                                extra_conflicted.push(norm);
+                                extra_conflicted.insert(norm);
                             }
                         } else if p.extra.len() < 64
                             && p.extra.iter().map(|l| l.len()).sum::<usize>() + line.len()
@@ -277,30 +279,30 @@ impl Prefs {
         // huge programmatic vec cannot make serialize scan
         // unboundedly; at most 64 lines / 16 KiB are written,
         // the same caps parse() admits (round-trip stable).
+        // Index map + poisoned set: linear scans over both
+        // were quadratic in the examined-entry count.
         let mut seen: Vec<(String, &str)> = Vec::new();
-        let mut poisoned: Vec<String> = Vec::new();
+        let mut seen_index: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut poisoned: std::collections::HashSet<String> = std::collections::HashSet::new();
         for line in self.extra.iter().take(4096) {
             if let Some((k, _)) = valid_extra_line(line) {
                 let norm = k.to_ascii_lowercase();
-                let existing = seen
-                    .iter()
-                    .find(|(n, _)| *n == norm)
-                    .map(|(_, first)| *first);
+                let existing = seen_index.get(&norm).map(|&i| seen[i].1);
                 match existing {
                     Some(first) if first != line.as_str() => {
-                        if !poisoned.contains(&norm) {
-                            poisoned.push(norm);
-                        }
+                        poisoned.insert(norm);
                     }
                     Some(_) => {}
-                    None => seen.push((norm, line.as_str())),
+                    None => {
+                        seen_index.insert(norm.clone(), seen.len());
+                        seen.push((norm, line.as_str()));
+                    }
                 }
             } else {
                 let key_part = line.split_once('=').map(|(k, _)| k).unwrap_or(line);
                 if let Some(norm) = normalized_key(key_part) {
-                    if !poisoned.contains(&norm) {
-                        poisoned.push(norm);
-                    }
+                    poisoned.insert(norm);
                 }
             }
         }
@@ -1645,5 +1647,32 @@ mod depth2_tests {
             let deep_xdg = format!("/{}", vec!["a"; 63].join("/"));
             assert_eq!(Prefs::resolve_path(None, Some(deep_xdg.into()), None), None);
         }
+    }
+
+    #[test]
+    fn chief1241_prefs_many_poisoned_keys_stay_correct() {
+        // Thousands of distinct malformed unknown keys (the
+        // quadratic shape) plus one valid extra and a
+        // poisoned-then-valid key: semantics unchanged.
+        let mut text = String::from("theme=dark\n");
+        for i in 0..4000 {
+            text.push_str(&format!("key{i}\n"));
+        }
+        text.push_str("future=1\npoisoned\npoisoned=2\n");
+        let p = Prefs::parse(&text);
+        assert_eq!(p.theme, ThemeChoice::Dark);
+        assert_eq!(p.extra, vec!["future=1".to_string()]);
+        // Serialize with many programmatic extras incl. a
+        // conflicting duplicate: both spellings drop, order
+        // of the rest is preserved, output stays capped.
+        let mut p = Prefs::default();
+        for i in 0..2000 {
+            p.extra.push(format!("extra{i}=v{i}"));
+        }
+        p.extra.push("extra7=conflict".to_string());
+        let out = p.serialize();
+        assert!(!out.contains("extra7="), "{out}");
+        assert!(out.contains("extra0=v0\n"));
+        assert!(out.lines().count() <= 3 + 64);
     }
 }
