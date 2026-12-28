@@ -61,12 +61,7 @@ impl BitWriter {
 }
 
 fn lit_code(sym: u16) -> (u32, u32) {
-    match sym {
-        0..=143 => (0x30 + sym as u32, 8),
-        144..=255 => (0x190 + (sym as u32 - 144), 9),
-        256..=279 => (sym as u32 - 256, 7),
-        _ => (0xc0 + (sym as u32 - 280), 8),
-    }
+    foundation::checksum::lit_code(sym)
 }
 
 const LEN_BASE: [u16; 29] = [
