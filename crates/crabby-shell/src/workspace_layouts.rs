@@ -1235,15 +1235,19 @@ impl RestorePlan {
     }
 }
 
-fn resolve_monitor(
+/// Resolve a monitor reference against precomputed
+/// primary/name indexes (first named match wins, exactly
+/// like the old per-placement linear scans).
+fn resolve_monitor_indexed(
     reference: &MonitorRef,
-    monitors: &[MonitorProfile],
+    monitor_count: usize,
+    primary: usize,
+    by_name: &std::collections::HashMap<&str, usize>,
     warnings: &mut Vec<String>,
 ) -> usize {
-    let primary = monitors.iter().position(|m| m.primary).unwrap_or(0);
     match reference {
         MonitorRef::Primary => primary,
-        MonitorRef::Index(i) if *i < monitors.len() => *i,
+        MonitorRef::Index(i) if *i < monitor_count => *i,
         MonitorRef::Index(i) => {
             warnings.push(format!(
                 "monitor {} is not connected; using the primary monitor",
@@ -1251,8 +1255,8 @@ fn resolve_monitor(
             ));
             primary
         }
-        MonitorRef::Named(name) => match monitors.iter().position(|m| &m.name == name) {
-            Some(i) => i,
+        MonitorRef::Named(name) => match by_name.get(name.as_str()) {
+            Some(&i) => i,
             None => {
                 warnings.push(format!(
                     "monitor {name:?} is not connected; using the primary monitor"
@@ -1304,12 +1308,47 @@ pub fn plan_restore(
     let mut ordered: Vec<&Placement> = layout.placements.iter().collect();
     ordered.sort_by_key(|p| p.z_order);
     let mut used_windows: BTreeSet<u64> = BTreeSet::new();
+    // Indexes built once: per placement the planner used to
+    // rescan monitors (primary + named), every live window
+    // (re-folding its title and the needle per candidate),
+    // and the whole installed set with eq_ignore_ascii_case
+    // (defeating the BTreeSet). Buckets keep live-window
+    // order, so first-unused-match semantics are unchanged;
+    // ASCII folding is eq_ignore_ascii_case equivalence.
+    let primary_monitor = monitors.iter().position(|m| m.primary).unwrap_or(0);
+    let mut monitor_by_name: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    for (i, m) in monitors.iter().enumerate() {
+        monitor_by_name.entry(m.name.as_str()).or_insert(i);
+    }
+    let mut windows_by_app: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (i, w) in current.iter().enumerate() {
+        windows_by_app
+            .entry(w.app_id.to_ascii_lowercase())
+            .or_default()
+            .push(i);
+    }
+    let installed_folded: std::collections::HashSet<String> = installed_apps
+        .iter()
+        .map(|a| a.to_ascii_lowercase())
+        .collect();
+    // Folded titles cached per live window, filled lazily
+    // only for windows a title needle actually reaches.
+    let mut folded_titles: std::collections::HashMap<usize, String> =
+        std::collections::HashMap::new();
     // (step index, workspace, monitor, target, cascadeable)
     let mut placed: Vec<(usize, usize, usize, Geo, bool)> = Vec::new();
     let mut focus: Option<(u64, String)> = None;
 
     for p in ordered {
-        let monitor_index = resolve_monitor(&p.monitor, monitors, &mut plan.warnings);
+        let monitor_index = resolve_monitor_indexed(
+            &p.monitor,
+            monitors.len(),
+            primary_monitor,
+            &monitor_by_name,
+            &mut plan.warnings,
+        );
         let work_area = monitors[monitor_index].work_area;
         let workspace = if p.workspace >= workspace_count {
             plan.warnings.push(format!(
@@ -1325,15 +1364,25 @@ pub fn plan_restore(
         let target = p.geometry.resolve(work_area, options.snap_gap);
         let cascadeable = matches!(p.geometry, PlacementGeometry::Relative(_))
             && p.state == LayoutWindowState::Normal;
-        let matched = current.iter().find(|w| {
-            !used_windows.contains(&w.id)
-                && w.app_id.eq_ignore_ascii_case(&p.app_id)
-                && p.title_contains.as_ref().is_none_or(|needle| {
-                    w.title
-                        .to_ascii_lowercase()
-                        .contains(&needle.to_ascii_lowercase())
+        let needle_folded = p
+            .title_contains
+            .as_ref()
+            .map(|needle| needle.to_ascii_lowercase());
+        let matched = windows_by_app
+            .get(&p.app_id.to_ascii_lowercase())
+            .and_then(|bucket| {
+                bucket.iter().copied().find(|&i| {
+                    let w = &current[i];
+                    !used_windows.contains(&w.id)
+                        && needle_folded.as_ref().is_none_or(|needle| {
+                            folded_titles
+                                .entry(i)
+                                .or_insert_with(|| w.title.to_ascii_lowercase())
+                                .contains(needle.as_str())
+                        })
                 })
-        });
+            })
+            .map(|i| &current[i]);
         match matched {
             Some(window) => {
                 used_windows.insert(window.id);
@@ -1360,9 +1409,7 @@ pub fn plan_restore(
                 }
             }
             None => {
-                let installed = installed_apps
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case(&p.app_id));
+                let installed = installed_folded.contains(&p.app_id.to_ascii_lowercase());
                 match options.missing {
                     MissingAppPolicy::LaunchIfInstalled if p.launch_if_missing && installed => {
                         placed.push((
@@ -2832,6 +2879,92 @@ mod proof32_tests {
             back[0].placements[0].title_contains.as_deref(),
             Some("-"),
             "literal '-' title filter lost to the none sentinel"
+        );
+    }
+}
+
+#[cfg(test)]
+mod chief0311_tests {
+    use super::*;
+
+    fn window(id: u64, app: &str, title: &str) -> CurrentWindow {
+        CurrentWindow {
+            id,
+            app_id: app.into(),
+            title: title.into(),
+            workspace: 0,
+            monitor_index: 0,
+            rect: Geo::new(0, 0, 800, 600),
+            state: LayoutWindowState::Normal,
+            sticky: false,
+            always_on_top: false,
+        }
+    }
+
+    #[test]
+    fn chief0311_plan_restore_indexed_matching_order() {
+        let geo = PlacementGeometry::Relative(RelativeGeo::new(0, 0, 500, 500));
+        let mut titled = Placement::new("CODE", 0, geo);
+        titled.title_contains = Some("MAIN".into());
+        titled.monitor = MonitorRef::Named("DP-1".into());
+        let mut missing_mon = Placement::new("term", 0, geo);
+        missing_mon.monitor = MonitorRef::Named("GONE".into());
+        let layout = WorkspaceLayout {
+            id: 1,
+            name: "L".into(),
+            description: String::new(),
+            placements: vec![
+                titled,
+                Placement::new("code", 0, geo),
+                missing_mon,
+                Placement::new("Browser", 0, geo),
+            ],
+            hotkey: None,
+            created_unix: 0,
+            modified_unix: 0,
+            last_restored_unix: None,
+            restore_count: 0,
+        };
+        // Duplicate monitor names: first wins; primary is the
+        // second entry, so fallback must land on index 1.
+        let monitors = vec![
+            MonitorProfile::new("DP-1", Geo::new(0, 0, 1000, 800), false),
+            MonitorProfile::new("DP-1", Geo::new(1000, 0, 1000, 800), true),
+        ];
+        let current = vec![
+            window(10, "code", "other file"),
+            window(11, "Code", "Main editor"),
+            window(12, "term", "shell"),
+        ];
+        let installed: BTreeSet<String> = ["browser".to_string()].into_iter().collect();
+        let plan = plan_restore(
+            &layout,
+            &current,
+            &monitors,
+            &installed,
+            RestoreOptions::default(),
+        );
+        let moves: Vec<(u64, usize)> = plan
+            .steps
+            .iter()
+            .filter_map(|s| match s {
+                RestoreStep::MoveWindow {
+                    window_id,
+                    monitor_index,
+                    ..
+                } => Some((*window_id, *monitor_index)),
+                _ => None,
+            })
+            .collect();
+        // Title needle picks window 11 first; plain code then
+        // takes the remaining first window 10; term falls
+        // back to primary monitor index 1.
+        assert_eq!(moves, vec![(11, 0), (10, 1), (12, 1)], "{plan:?}");
+        assert_eq!(plan.launches(), 1, "installed case-fold launch: {plan:?}");
+        assert!(
+            plan.warnings.iter().any(|w| w.contains("GONE")),
+            "{:?}",
+            plan.warnings
         );
     }
 }

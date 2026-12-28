@@ -411,9 +411,10 @@ pub fn assess_session_health(
         notes.push("previous session ended uncleanly".into());
     }
     let mut crash_loop_apps: Vec<String> = Vec::new();
+    let mut crash_seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for w in &session.windows {
         if quarantined(w, session.clean_shutdown, policy, now)
-            && !crash_loop_apps.contains(&w.app_id)
+            && crash_seen.insert(w.app_id.as_str())
         {
             crash_loop_apps.push(w.app_id.clone());
         }
@@ -426,10 +427,12 @@ pub fn assess_session_health(
             crash_loop_apps.join(", ")
         ));
     }
-    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    // Title borrowed in the key: cloning every title into
+    // the seen-set retained a second copy of all titles.
+    let mut seen: std::collections::HashSet<(String, &str)> = std::collections::HashSet::new();
     let mut duplicates = 0usize;
     for w in &session.windows {
-        if !seen.insert((w.app_id.to_ascii_lowercase(), w.title.clone())) {
+        if !seen.insert((w.app_id.to_ascii_lowercase(), w.title.as_str())) {
             duplicates += 1;
         }
     }
@@ -526,6 +529,26 @@ pub fn plan_session_restore(
     }
     let monitors: Vec<&MonitorInfo> = env.monitors.iter().take(MAX_MONITORS).collect();
     let primary = monitors.iter().position(|m| m.profile.primary).unwrap_or(0);
+    // Folded app sets + monitor-name index, built once:
+    // per window the planner rescanned both app sets with
+    // eq_ignore_ascii_case and the monitor list by name.
+    // ASCII folding is eq_ignore_ascii_case equivalence;
+    // first named monitor wins, as with position().
+    let running_folded: std::collections::HashSet<String> = env
+        .running_apps
+        .iter()
+        .map(|a| a.to_ascii_lowercase())
+        .collect();
+    let installed_folded: std::collections::HashSet<String> = env
+        .installed_apps
+        .iter()
+        .map(|a| a.to_ascii_lowercase())
+        .collect();
+    let mut monitor_by_name: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    for (i, m) in monitors.iter().enumerate() {
+        monitor_by_name.entry(m.profile.name.as_str()).or_insert(i);
+    }
 
     // Deduplicate identical (app, title) windows, keeping
     // the best (lowest) focus rank; a snapshot written twice
@@ -618,14 +641,9 @@ pub fn plan_session_restore(
             );
             continue;
         }
-        let running = env
-            .running_apps
-            .iter()
-            .any(|a| a.eq_ignore_ascii_case(&w.app_id));
-        let installed = env
-            .installed_apps
-            .iter()
-            .any(|a| a.eq_ignore_ascii_case(&w.app_id));
+        let app_folded = w.app_id.to_ascii_lowercase();
+        let running = running_folded.contains(&app_folded);
+        let installed = installed_folded.contains(&app_folded);
         if !running && !installed {
             skip(&mut plan, "app is not installed".into());
             continue;
@@ -633,11 +651,8 @@ pub fn plan_session_restore(
         let (monitor_index, monitor_fallback) = if w.monitor_name.is_empty() {
             (primary, false)
         } else {
-            match monitors
-                .iter()
-                .position(|m| m.profile.name == w.monitor_name)
-            {
-                Some(i) => (i, false),
+            match monitor_by_name.get(w.monitor_name.as_str()) {
+                Some(&i) => (i, false),
                 None => (primary, true),
             }
         };
@@ -1202,23 +1217,42 @@ pub fn capture_session_from_wm(
         .and_then(|m| wm.workspaces.iter().position(|ws| ws.id == m.workspace))
         .unwrap_or(0)
         .min(MAX_WORKSPACES - 1);
+    // Indexes built once: per MRU entry / per window the
+    // capture rescanned mru_apps, monitors, workspaces, and
+    // the MRU list itself (windows x each list). First
+    // occurrence wins everywhere, as with find/position.
+    let mut monitor_by_id: std::collections::HashMap<u64, &crabby_wm::model::Monitor> =
+        std::collections::HashMap::new();
+    for m in &wm.monitors {
+        monitor_by_id.entry(m.id).or_insert(m);
+    }
+    let mut workspace_index: std::collections::HashMap<u64, usize> =
+        std::collections::HashMap::new();
+    for (i, ws) in wm.workspaces.iter().enumerate() {
+        workspace_index.entry(ws.id).or_insert(i);
+    }
+    let mut mru_index: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for (i, id) in wm.mru.iter().enumerate() {
+        mru_index.entry(*id).or_insert(i);
+    }
     // MRU apps, most recent first, deduplicated.
+    let mut seen_mru_apps: std::collections::HashSet<String> = std::collections::HashSet::new();
     for id in &wm.mru {
         if let Some(w) = wm.window(*id) {
             let app = sanitize_snapshot_text(&w.app, MAX_APP_ID_CHARS);
-            if !app.is_empty() && !session.mru_apps.contains(&app) {
+            if !app.is_empty() && seen_mru_apps.insert(app.clone()) {
                 session.mru_apps.push(app);
             }
         }
     }
     for (i, w) in wm.windows.iter().take(MAX_SAVED_WINDOWS).enumerate() {
-        let monitor = wm.monitors.iter().find(|m| m.id == w.monitor);
+        let monitor = monitor_by_id.get(&w.monitor).copied();
         let work_area = monitor.map(|m| m.work_area).unwrap_or(w.rect);
         let mut saved = SavedWindow::new(
             &sanitize_snapshot_text(&w.app, MAX_APP_ID_CHARS),
-            wm.workspaces
-                .iter()
-                .position(|ws| ws.id == w.workspace)
+            workspace_index
+                .get(&w.workspace)
+                .copied()
                 .unwrap_or(0)
                 .min(MAX_WORKSPACES - 1),
             RelativeGeo::from_absolute(w.rect, work_area),
@@ -1235,10 +1269,9 @@ pub fn capture_session_from_wm(
         saved.focus_rank = if wm.focused == Some(w.id) {
             0
         } else {
-            wm.mru
-                .iter()
-                .position(|id| *id == w.id)
-                .map(|pos| pos as u32 + 1)
+            mru_index
+                .get(&w.id)
+                .map(|pos| *pos as u32 + 1)
                 .unwrap_or(1000 + i as u32)
         };
         session.windows.push(saved);
@@ -1265,7 +1298,9 @@ impl SessionRestorePolicy {
     pub fn from_text(text: &str) -> Result<Self, Vec<String>> {
         let mut policy = SessionRestorePolicy::default();
         let mut errors = Vec::new();
-        let mut seen: Vec<&str> = Vec::new();
+        // HashSet: unknown keys are claimed too, so a Vec
+        // scan was quadratic over hostile line counts.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut saw_end = false;
         for (idx, line) in text.lines().enumerate() {
             let n = idx + 1;
@@ -1298,11 +1333,10 @@ impl SessionRestorePolicy {
             }
             // Duplicate keys are ambiguous: an appended row
             // must not last-win over a safety cap.
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 errors.push(format!("line {n}: duplicate key {key}"));
                 continue;
             }
-            seen.push(key);
             let canonical = !value.is_empty()
                 && value.bytes().all(|b| b.is_ascii_digit())
                 && !(value.len() > 1 && value.starts_with('0'));
@@ -1959,6 +1993,47 @@ mod proof32_tests {
         assert!(
             SavedSession::from_text(&dup_dep).is_err(),
             "duplicate depends-on entry accepted"
+        );
+    }
+}
+
+#[cfg(test)]
+mod chief0311_tests {
+    use super::*;
+
+    #[test]
+    fn chief0311_health_and_policy_dedup() {
+        let now = 1_700_000_000;
+        let mut s = SavedSession::new(now - 60, false);
+        for (app, title) in [
+            ("Editor", "a"),
+            ("editor", "a"),
+            ("Editor", "a"),
+            ("term", "b"),
+            ("term", "b"),
+        ] {
+            let mut w = SavedWindow::new(app, 0, RelativeGeo::new(0, 0, 500, 500));
+            w.title = title.into();
+            w.crash_count = 99;
+            s.windows.push(w);
+        }
+        let health = assess_session_health(&s, &SessionRestorePolicy::default(), now);
+        // Crash-loop apps deduped in first-seen order, exact
+        // case preserved; duplicates fold app case only.
+        assert_eq!(health.crash_loop_apps, vec!["Editor", "editor", "term"]);
+        assert_eq!(health.duplicate_windows, 3);
+        // Policy parse: duplicate keys refused, unknown keys
+        // claimed, over many lines.
+        let mut text = String::from("crabby-session-policy\t1\nmax_age_secs\t60\n");
+        for i in 0..500 {
+            text.push_str(&format!("unknown_{i}\t1\n"));
+        }
+        text.push_str("max_age_secs\t120\nend\n");
+        let errs = SessionRestorePolicy::from_text(&text).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("duplicate key max_age_secs")),
+            "{errs:?}"
         );
     }
 }

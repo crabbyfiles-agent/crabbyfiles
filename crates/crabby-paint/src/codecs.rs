@@ -126,12 +126,7 @@ fn canonical_px(px: u32) -> u32 {
 }
 
 fn channels(px: u32) -> (u8, u8, u8, u8) {
-    (
-        (px >> 24) as u8,
-        (px >> 16) as u8,
-        (px >> 8) as u8,
-        px as u8,
-    )
+    foundation::text::argb_channels(px)
 }
 
 /// Image formats recognisable by magic bytes. Sniffing is
