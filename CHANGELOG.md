@@ -6,6 +6,33 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1141 lane 3: task-manager / shell-dll / TLS hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Nearby JNI audited clean (no changes). TLS fixes are in the
+quarantined non-default `prototype` feature.
+
+- Task manager: injected/oversized state is capped at every
+  ingestion and export boundary (agent strings, tracker rows,
+  history, report listings, CSV/JSON, tree prefs, affinity
+  presets); quadratic scans removed (passwd duplicates,
+  net/disk dedupe, history prune, XML entity decode, .lnk
+  extra-data signatures, findings formatting); boundary
+  arithmetic saturates (selection/scroll deltas, CPU list,
+  state totals, capped reads); BOM .desktop toggle and
+  entity-spelled plist `Disabled` keys no longer report
+  success without taking effect.
+- Shell DLL: VP8L periodic-transform scan now has a 2 MiB
+  per-file aggregate budget across chunks/frames (was
+  ~625M scan iterations from ~2,000 crafted VP8L chunks
+  in one RIFF); exhaustion refuses rather than skipping.
+- TLS prototype: failed SPKI classification is cached
+  (serial-varied duplicates no longer re-pay point
+  validation); EKU OID count capped at 64 and extension
+  count at 128 with hash-set duplicate checks (was
+  quadratic on a ~60 KiB EKU value); server chain shape
+  caps are checked before parsing chain certs.
+
 ### Chief 1141 cycle 2026-12-28 lane 2: launcher/login/lock/wm hostile-input audit
 
 AI-assisted, Roshan-directed. No new dependencies; CI off.
