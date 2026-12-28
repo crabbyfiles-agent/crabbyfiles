@@ -466,33 +466,20 @@ pub struct PlannedFill {
 /// HTTP only for loopback (local development); everything else
 /// (file:, data:, internal pages) no.
 pub fn origin_allows_autofill(url: &str) -> bool {
-    let url = url.trim();
-    let bytes = url.as_bytes();
-    if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
-        return true;
+    // chief1111: judge the parsed host, never a hand-split
+    // authority -- "[::1]@evil.example" and backslash
+    // spellings must not read as loopback.
+    let Some(parsed) = crate::url::parse_absolute(url.trim()) else {
+        return false;
+    };
+    match parsed.scheme.as_str() {
+        "https" => true,
+        "http" => {
+            parsed.host.eq_ignore_ascii_case("localhost")
+                || matches!(parsed.host.as_str(), "127.0.0.1" | "::1")
+        }
+        _ => false,
     }
-    if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
-        let rest = &url[7..];
-        // Authority ends at the first path/query/fragment delimiter;
-        // browsers also treat '\' as '/' here.
-        let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
-        // Strip any userinfo from the whole authority first: bracketed
-        // text before '@' is userinfo, not the host.
-        let hostport = authority.rsplit('@').next().unwrap_or(authority);
-        // Bracketed IPv6 host contains ':'; anything after ']' other
-        // than a port is malformed and fails closed.
-        let host = if let Some(inner) = hostport.strip_prefix('[') {
-            match inner.split_once(']') {
-                Some((host, "")) => host,
-                Some((host, port)) if port.starts_with(':') => host,
-                _ => return false,
-            }
-        } else {
-            hostport.split(':').next().unwrap_or("")
-        };
-        return host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "::1");
-    }
-    false
 }
 
 /// Build the per-field fill plan for a form on `page_url`. Pure:

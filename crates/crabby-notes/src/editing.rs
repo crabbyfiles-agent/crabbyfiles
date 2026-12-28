@@ -68,11 +68,7 @@ impl EditorBuffer {
 
     /// Move the cursor to a byte index, clamped to a char boundary.
     pub fn set_cursor(&mut self, byte: usize) {
-        let mut at = byte.min(self.text.len());
-        while at > 0 && !self.text.is_char_boundary(at) {
-            at -= 1;
-        }
-        self.cursor = at;
+        self.cursor = clamp_boundary(&self.text, byte);
         self.coalescing = false;
     }
 
@@ -269,7 +265,7 @@ impl EditorBuffer {
         self.redo
             .push((std::mem::replace(&mut self.text, text), self.cursor));
         trim_history(&mut self.redo);
-        self.cursor = cursor.min(self.text.len());
+        self.cursor = clamp_boundary(&self.text, cursor);
         self.coalescing = false;
         true
     }
@@ -281,7 +277,7 @@ impl EditorBuffer {
         self.undo
             .push((std::mem::replace(&mut self.text, text), self.cursor));
         trim_history(&mut self.undo);
-        self.cursor = cursor.min(self.text.len());
+        self.cursor = clamp_boundary(&self.text, cursor);
         self.coalescing = false;
         true
     }
@@ -298,7 +294,10 @@ impl EditorBuffer {
 /// Drop oldest snapshots until the count and byte budgets
 /// hold; always keep the newest snapshot.
 fn trim_history(history: &mut Vec<(String, usize)>) {
-    let mut bytes: usize = history.iter().map(|(t, _)| t.len()).sum();
+    let mut bytes: usize = history
+        .iter()
+        .map(|(t, _)| t.len())
+        .fold(0usize, usize::saturating_add);
     // Count how many oldest snapshots the budgets drop, then
     // drain once: remove(0) in a loop shifted the whole Vec
     // per dropped snapshot. The drop count is exactly the
@@ -309,6 +308,16 @@ fn trim_history(history: &mut Vec<(String, usize)>) {
         drop += 1;
     }
     history.drain(..drop);
+}
+
+/// Byte index clamped into `text` on a char boundary
+/// (the same walk `set_cursor` always did).
+fn clamp_boundary(text: &str, byte: usize) -> usize {
+    let mut at = byte.min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
 }
 
 fn prev_boundary(text: &str, at: usize) -> usize {
@@ -471,5 +480,19 @@ mod tests {
         let mut history: Vec<(String, usize)> = Vec::new();
         trim_history(&mut history);
         assert!(history.is_empty());
+    }
+
+    #[test]
+    fn clamp_boundary_and_undo_cursor_stay_on_boundaries() {
+        assert_eq!(clamp_boundary("a\u{e9}b", 2), 1);
+        assert_eq!(clamp_boundary("a\u{e9}b", usize::MAX), 4);
+        let mut buf = EditorBuffer::new("a\u{e9}b");
+        buf.set_cursor(2);
+        assert_eq!(buf.cursor(), 1);
+        buf.insert("x");
+        assert!(buf.undo());
+        assert!(buf.text().is_char_boundary(buf.cursor()));
+        assert!(buf.redo());
+        assert!(buf.text().is_char_boundary(buf.cursor()));
     }
 }

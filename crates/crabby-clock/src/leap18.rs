@@ -100,7 +100,7 @@ pub const STANDARD_GRAVITY18: f64 = 9.806_65;
 pub const MAX_UNIX_MAGNITUDE18: i64 = 1_000_000_000_000;
 
 fn finite_in18(value: f64, lo: f64, hi: f64) -> bool {
-    value.is_finite() && value >= lo && value <= hi
+    foundation::text::finite_in(value, lo, hi)
 }
 
 fn positive18(value: f64, hi: f64) -> bool {

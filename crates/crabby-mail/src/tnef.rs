@@ -196,11 +196,14 @@ fn tnef_date(value: &[u8]) -> Option<i64> {
 pub(crate) fn civil_to_unix(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Option<i64> {
     if !(1970..=2100).contains(&y)
         || !(1..=12).contains(&mo)
-        || !(1..=31).contains(&d)
-        || h > 23
-        || mi > 59
-        || s > 60
+        || d < 1
+        || d > i64::from(foundation::time::days_in_month(y, mo as u32))
+        || !(0..=23).contains(&h)
+        || !(0..=59).contains(&mi)
+        || !(0..=60).contains(&s)
     {
+        // Reject impossible dates (Feb 31) instead of
+        // letting days_from_civil roll them into March.
         return None;
     }
     let days = foundation::time::days_from_civil(y, mo as u32, d as u32);
@@ -603,19 +606,31 @@ pub fn rtf_to_text(rtf: &str) -> String {
     let bytes = rtf.as_bytes();
     let mut out = String::new();
     let mut i = 0usize;
-    // Stack of (skip_this_group, uc_skip_count).
+    // Stack of skip_this_group flags, depth-capped: a
+    // hostile "{{{{..." body must not grow it without
+    // bound. Groups past the cap are counted, not pushed,
+    // and inherit the capped group's skip state, so brace
+    // matching (and skipped destinations) stays correct.
+    const MAX_RTF_GROUP_DEPTH: usize = 512;
     let mut stack: Vec<bool> = vec![false];
+    let mut overflow_depth = 0usize;
     let mut uc_skip = 1usize;
     let mut pending_skip_chars = 0usize;
     while i < bytes.len() && out.len() < MAX_RTF_BYTES {
         let skipping = *stack.last().unwrap_or(&false);
         match bytes[i] {
             b'{' => {
-                stack.push(skipping);
+                if stack.len() < MAX_RTF_GROUP_DEPTH {
+                    stack.push(skipping);
+                } else {
+                    overflow_depth = overflow_depth.saturating_add(1);
+                }
                 i += 1;
             }
             b'}' => {
-                if stack.len() > 1 {
+                if overflow_depth > 0 {
+                    overflow_depth -= 1;
+                } else if stack.len() > 1 {
                     stack.pop();
                 }
                 i += 1;
@@ -752,11 +767,13 @@ pub fn rtf_to_text(rtf: &str) -> String {
             }
         }
     }
-    // Collapse 3+ blank lines; trim trailing spaces per line.
-    let mut lines: Vec<String> = Vec::new();
+    // Collapse 3+ blank lines; trim trailing spaces per
+    // line. Streamed into one buffer: collecting a String
+    // per line made a body of tiny lines allocate per line.
+    let mut collapsed = String::with_capacity(out.len());
     let mut blank_run = 0;
     for line in out.lines() {
-        let line = line.trim_end().to_string();
+        let line = line.trim_end();
         if line.is_empty() {
             blank_run += 1;
             if blank_run > 1 {
@@ -765,9 +782,12 @@ pub fn rtf_to_text(rtf: &str) -> String {
         } else {
             blank_run = 0;
         }
-        lines.push(line);
+        if !collapsed.is_empty() {
+            collapsed.push('\n');
+        }
+        collapsed.push_str(line);
     }
-    lines.join("\n").trim().to_string()
+    collapsed.trim().to_string()
 }
 
 fn guess_content_type(filename: &str) -> String {
@@ -1622,5 +1642,28 @@ mod tests {
         );
         let msg = decode_tnef(&attachment_stream(&props)).unwrap();
         assert_eq!(msg.attachments[0].declared_size, 0);
+    }
+
+    #[test]
+    fn civil_to_unix_rejects_impossible_dates() {
+        assert!(civil_to_unix(2026, 2, 31, 0, 0, 0).is_none());
+        assert!(civil_to_unix(2026, 2, 29, 0, 0, 0).is_none());
+        assert!(civil_to_unix(2024, 2, 29, 0, 0, 0).is_some());
+        assert!(civil_to_unix(2026, 1, 1, -1, 0, 0).is_none());
+    }
+
+    #[test]
+    fn rtf_deep_groups_bounded_and_skipped() {
+        // 100k nested groups: stack stays capped, and a
+        // skipped destination past the cap stays skipped.
+        let mut rtf = String::from("{\\rtf1 hello ");
+        rtf.push_str(&"{".repeat(100_000));
+        rtf.push_str("{\\fonttbl SECRET}");
+        rtf.push_str(&"}".repeat(100_001));
+        rtf.push_str(" world}");
+        let text = rtf_to_text(&rtf);
+        assert!(text.contains("hello"), "{text:?}");
+        assert!(!text.contains("SECRET"), "{text:?}");
+        assert!(text.contains("world"), "{text:?}");
     }
 }

@@ -118,7 +118,7 @@ pub const MAX_ITEMS23: usize = 10_000;
 pub const MAX_SIM_STEPS23: i64 = 200_000;
 
 fn finite_in23(value: f64, lo: f64, hi: f64) -> bool {
-    value.is_finite() && value >= lo && value <= hi
+    foundation::text::finite_in(value, lo, hi)
 }
 
 fn positive23(value: f64, hi: f64) -> bool {

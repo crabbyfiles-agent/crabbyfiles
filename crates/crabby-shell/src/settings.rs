@@ -6935,20 +6935,7 @@ pub fn parse_bool(value: &str) -> Option<bool> {
 }
 
 fn json_str(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    foundation::text::json_quote(s)
 }
 
 #[cfg(test)]
@@ -8953,5 +8940,20 @@ mod chief1111_tests {
         let accounts = parse_passwd(text);
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].name, "first");
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5b_tests {
+    use super::*;
+
+    #[test]
+    fn chief1541_json_str_delegates_to_foundation() {
+        assert_eq!(
+            json_str("a\"b\\c\nd\te\u{1}f"),
+            "\"a\\\"b\\\\c\\nd\\te\\u0001f\""
+        );
+        assert_eq!(json_str(""), "\"\"");
+        assert_eq!(json_str("plain"), foundation::text::json_quote("plain"));
     }
 }

@@ -267,7 +267,14 @@ pub fn apply_import(
         ids.insert(stored.id.clone());
         uids.insert(stored.uid().to_string());
     }
-    for (event, item) in incoming.iter().zip(&preview.items) {
+    // Enforce the preview cap on apply too: a hand-built
+    // preview/incoming pair must not insert unbounded
+    // events past what classify_import would classify.
+    for (event, item) in incoming
+        .iter()
+        .zip(&preview.items)
+        .take(MAX_IMPORT_PREVIEW_ITEMS)
+    {
         match item.choice {
             ImportChoice::KeepExisting => report.skipped += 1,
             ImportChoice::Replace => {
@@ -486,5 +493,32 @@ mod tests {
             .items
             .iter()
             .all(|i| i.choice == ImportChoice::KeepExisting));
+    }
+
+    #[test]
+    fn apply_enforces_preview_cap() {
+        let mut store = store();
+        let incoming: Vec<Event> = (0..MAX_IMPORT_PREVIEW_ITEMS + 10)
+            .map(|i| event(&format!("u{i}@x"), "Bulk", 0))
+            .collect();
+        // Hand-built preview past the classify cap.
+        let preview = ImportPreview {
+            items: incoming
+                .iter()
+                .map(|e| ImportPreviewItem {
+                    uid: e.uid().to_string(),
+                    title: e.title.clone(),
+                    class: ImportClass::New,
+                    existing_sequence: None,
+                    incoming_sequence: 0,
+                    existing_title: None,
+                    choice: ImportChoice::Replace,
+                    detail: String::new(),
+                })
+                .collect(),
+            ..ImportPreview::default()
+        };
+        let report = apply_import(&mut store, &incoming, &preview, "personal");
+        assert_eq!(report.inserted, MAX_IMPORT_PREVIEW_ITEMS);
     }
 }
