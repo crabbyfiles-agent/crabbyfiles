@@ -461,6 +461,17 @@ pub(crate) fn decode_cab_folder(data: &[u8], folder_index: usize) -> Result<Vec<
     decode_folder(data, &cabinet, folder_index, None)
 }
 
+/// Decode a folder stream only up to `upto` bytes (extraction
+/// needs no more than its furthest referencing entry end).
+pub(crate) fn decode_cab_folder_upto(
+    data: &[u8],
+    folder_index: usize,
+    upto: u64,
+) -> Result<Vec<u8>> {
+    let cabinet = parse_cabinet(data)?;
+    decode_folder(data, &cabinet, folder_index, Some(upto))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,5 +716,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn chief1011_cab_folder_upto() {
+        let data = fixture(include_str!("cab_fixture_stored.hex"));
+        let entries = list_cab(&data).unwrap();
+        let end = entries[0].folder_offset + entries[0].size;
+        let stream = decode_cab_folder_upto(&data, 0, end).unwrap();
+        // Block-granular: at least the needed end, never more
+        // than the whole folder.
+        assert!(stream.len() as u64 >= end);
+        assert_eq!(
+            &stream[..end as usize],
+            read_cab_entry(&data, &entries[0]).unwrap().as_slice()
+        );
+        assert!(decode_cab_folder(&data, 0).unwrap().len() as u64 >= end);
     }
 }

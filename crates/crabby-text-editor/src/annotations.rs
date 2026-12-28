@@ -286,14 +286,7 @@ impl AnnotationReport {
 }
 
 fn truncate_bytes(s: &str, cap: usize) -> String {
-    if s.len() <= cap {
-        return s.to_string();
-    }
-    let mut end = cap;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_string()
+    foundation::text::truncate_bytes_string(s, cap)
 }
 
 /// Earliest byte end of any comment opener in `line`, or

@@ -491,30 +491,74 @@ pub struct Collection {
 /// probed with the result's ancestors (`starts_with(root)`
 /// iff some ancestor, itself included, equals `root`
 /// component-wise -- including `..`-containing roots, which
-/// are ancestors of paths spelled through them). Hashing an
-/// ancestor costs O(its depth), so the set path is
-/// O(depth^2) component hashes per result; that is why it is
-/// only used when roots are numerous enough for the scan to
-/// be worse. An empty root is a prefix of every path but an
-/// ancestor of no absolute one, so it is special-cased. An
+/// are ancestors of paths spelled through them). Only
+/// ancestors whose depth matches some root's depth are
+/// probed: hashing an ancestor costs O(its depth), so
+/// probing every ancestor of a deep result against shallow
+/// roots was O(depth^2) component hashes, worse than the
+/// scan it replaced. An empty root is a prefix of every path
+/// but an ancestor of no absolute one, and a Windows
+/// prefix-only root (`C:`) is not an ancestor of `C:\\a`;
+/// both are kept in a small always-scanned side list. An
 /// empty root list matches everything (unscoped collection).
-/// Known gap in the set path: a Windows prefix-only root
-/// (e.g. `C:`) is not an ancestor of `C:\\a` under component
-/// equality, so with more than the threshold of roots such a
-/// root can miss; the few-roots scan stays exact.
 pub struct RootSet<'a> {
     roots: &'a [PathBuf],
-    set: Option<HashSet<&'a Path>>,
+    set: Option<RootIndex<'a>>,
+}
+
+struct RootIndex<'a> {
+    set: HashSet<&'a Path>,
+    /// Component counts present among set roots, sorted.
+    depths: Vec<usize>,
+    /// Roots ancestor probing cannot represent (empty,
+    /// prefix-only): always scanned with `starts_with`.
+    scan: Vec<&'a Path>,
 }
 
 /// Root count above which [`RootSet`] switches to ancestor
 /// probing.
 const ROOT_SET_SCAN_MAX: usize = 8;
 
+/// Most roots one parsed collection keeps. Roots are folders
+/// a user picked; a sidecar carrying millions (duplicates
+/// included) is hostile or corrupt, and every evaluation
+/// would hash them all.
+const MAX_COLLECTION_ROOTS: usize = 4096;
+
 impl<'a> RootSet<'a> {
     pub fn new(roots: &'a [PathBuf]) -> RootSet<'a> {
-        let set =
-            (roots.len() > ROOT_SET_SCAN_MAX).then(|| roots.iter().map(|r| r.as_path()).collect());
+        let set = (roots.len() > ROOT_SET_SCAN_MAX).then(|| {
+            // Insert one by one: collecting would preallocate
+            // from the roots slice length, so a sidecar full
+            // of duplicate roots forced a hash table sized
+            // for millions of entries that dedupe to one.
+            let mut index = RootIndex {
+                set: HashSet::new(),
+                depths: Vec::new(),
+                scan: Vec::new(),
+            };
+            for root in roots {
+                let path = root.as_path();
+                let mut components = path.components();
+                let prefix_only =
+                    matches!(components.next(), Some(std::path::Component::Prefix(_)))
+                        && components.next().is_none();
+                if path.as_os_str().is_empty() || prefix_only {
+                    if !index.scan.contains(&path) {
+                        index.scan.push(path);
+                    }
+                    continue;
+                }
+                if index.set.insert(path) {
+                    let depth = path.components().count();
+                    if !index.depths.contains(&depth) {
+                        index.depths.push(depth);
+                    }
+                }
+            }
+            index.depths.sort_unstable();
+            index
+        });
         RootSet { roots, set }
     }
 
@@ -524,7 +568,40 @@ impl<'a> RootSet<'a> {
         }
         match &self.set {
             None => self.roots.iter().any(|r| path.starts_with(r)),
-            Some(set) => set.contains(Path::new("")) || path.ancestors().any(|a| set.contains(a)),
+            Some(index) => {
+                if index.scan.iter().any(|r| path.starts_with(r)) {
+                    return true;
+                }
+                // Probe only ancestors whose (normalized)
+                // component depth some root actually has.
+                // Ancestors spelled deeper than the deepest
+                // root plus the path's `.` segments cannot
+                // normalize down to a root depth, so they are
+                // walked past without hashing; `.` segments
+                // are over-counted by raw dots, which only
+                // ever probes extra ancestors.
+                let max_root_depth = index.depths.last().copied().unwrap_or(0);
+                let dot_bound = path
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .iter()
+                    .filter(|&&b| b == b'.')
+                    .count();
+                let mut spelling_depth = path.ancestors().count().saturating_sub(1);
+                for ancestor in path.ancestors() {
+                    if spelling_depth <= max_root_depth + dot_bound
+                        && index
+                            .depths
+                            .binary_search(&ancestor.components().count())
+                            .is_ok()
+                        && index.set.contains(ancestor)
+                    {
+                        return true;
+                    }
+                    spelling_depth = spelling_depth.saturating_sub(1);
+                }
+                false
+            }
         }
     }
 }
@@ -553,8 +630,24 @@ impl Collection {
     /// Build a fresh index over the roots and evaluate.
     pub fn evaluate(&self) -> Vec<PathBuf> {
         let mut index = SearchIndex::new();
+        // Duplicate/nested roots must not re-walk the tree per
+        // root, and the fresh index is entry-capped like the
+        // persistent one.
+        let mut roots: Vec<&PathBuf> = Vec::new();
         for root in &self.roots {
-            index.add_tree(root);
+            if roots.iter().any(|kept| root.starts_with(kept)) {
+                continue;
+            }
+            roots.retain(|kept| !kept.starts_with(root));
+            roots.push(root);
+        }
+        let mut budget = crate::index::DEFAULT_MAX_ENTRIES;
+        for root in roots {
+            if budget == 0 {
+                break;
+            }
+            let (added, _) = index.add_tree_capped(root, budget);
+            budget = budget.saturating_sub(added);
         }
         self.evaluate_in(&index)
     }
@@ -999,12 +1092,21 @@ impl LibraryStore {
                     if let (Some(name), Some(query)) =
                         (section.get_string("name"), section.get_string("query"))
                     {
-                        let roots = section
-                            .get_array("roots")
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(PathBuf::from)
-                            .collect();
+                        // Cap + dedupe roots: a hostile sidecar
+                        // can carry millions of duplicate roots
+                        // inside the size cap, and every
+                        // collection evaluation hashes them.
+                        let mut seen_roots: HashSet<PathBuf> = HashSet::new();
+                        let mut roots: Vec<PathBuf> = Vec::new();
+                        for root in section.get_array("roots").unwrap_or_default() {
+                            if roots.len() >= MAX_COLLECTION_ROOTS {
+                                break;
+                            }
+                            let root = PathBuf::from(root);
+                            if seen_roots.insert(root.clone()) {
+                                roots.push(root);
+                            }
+                        }
                         let collection = Collection { name, query, roots };
                         match collection_at.get(&collection.name) {
                             Some(&at) => store.collections[at] = collection,
@@ -3740,5 +3842,34 @@ mod chief1611_tests {
         assert!(!set.contains(Path::new("q/../x/y")));
         // Empty root list is unscoped.
         assert!(RootSet::new(&[]).contains(Path::new("/anywhere")));
+    }
+
+    #[test]
+    fn chief1011_root_set_deep_paths_and_duplicate_roots() {
+        // Many shallow roots, deep results (with `.` segments):
+        // depth-filtered probing still agrees with starts_with.
+        let mut roots: Vec<PathBuf> = (0..64).map(|i| PathBuf::from(format!("/r{i}"))).collect();
+        roots.push(PathBuf::from("a/."));
+        roots.push(PathBuf::from("."));
+        let set = RootSet::new(&roots);
+        for path in [
+            "/r63/a/b/c/d/e/f/g",
+            "/r64/a/b",
+            "a/b/c",
+            "a/./b",
+            "./x",
+            "x/y",
+        ] {
+            let expected = roots.iter().any(|r| Path::new(path).starts_with(r));
+            assert_eq!(set.contains(Path::new(path)), expected, "path {path:?}");
+        }
+        // Duplicate roots in a parsed sidecar are deduped and
+        // capped instead of being hashed on every evaluation.
+        let dup = format!(
+            "[[collection]]\nname = \"c\"\nquery = \"x\"\nroots = [{}]\n",
+            vec!["\"/a\""; 5000].join(", ")
+        );
+        let store = LibraryStore::parse(&dup);
+        assert_eq!(store.collections[0].roots, [PathBuf::from("/a")]);
     }
 }

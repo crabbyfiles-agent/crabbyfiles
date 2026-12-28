@@ -2171,6 +2171,28 @@ pub fn extract_zip_with_password_progress_and_report(
             Some(entry.compressed_size),
         )?;
     }
+    // Parse the decryption central directory once when any
+    // entry needs it; per-entry re-parsing was quadratic.
+    let central = if password.is_some()
+        && entries
+            .iter()
+            .any(|e| !e.is_dir && e.encryption().is_encrypted())
+    {
+        Some(crate::zipcrypto::central_entries(data)?)
+    } else {
+        None
+    };
+    let read_entry = |index: usize, entry: &ZipEntry| -> Result<Vec<u8>> {
+        if entry.encryption().is_encrypted() {
+            if let (Some(central), Some(password)) = (&central, password) {
+                let cent = central
+                    .get(index)
+                    .ok_or(ArchiveError::Invalid("archive entry index"))?;
+                return crate::zipcrypto::decrypt_central_entry(data, cent, password);
+            }
+        }
+        read_zip_entry_with_password(data, entry, password)
+    };
     // Verify pass: decode (and CRC-check) every file before
     // writing, discarding the bytes; memory stays bounded by
     // the largest single entry. Only needed when a password
@@ -2178,18 +2200,17 @@ pub fn extract_zip_with_password_progress_and_report(
     let total: u64 = entries
         .iter()
         .filter(|e| !e.is_dir)
-        .map(|e| e.uncompressed_size)
-        .sum();
+        .fold(0u64, |acc, e| acc.saturating_add(e.uncompressed_size));
     let passes: u64 = if password.is_some() { 2 } else { 1 };
     if password.is_some() {
         let mut verified: u64 = 0;
-        for entry in &entries {
+        for (index, entry) in entries.iter().enumerate() {
             if !entry.is_dir {
                 if !progress(verified / passes, total) {
                     return Err(ArchiveError::Cancelled { written: 0 });
                 }
-                read_zip_entry_with_password(data, entry, password)?;
-                verified += entry.uncompressed_size;
+                read_entry(index, entry)?;
+                verified = verified.saturating_add(entry.uncompressed_size);
             }
         }
     }
@@ -2197,7 +2218,7 @@ pub fn extract_zip_with_password_progress_and_report(
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
     let mut done: u64 = 0;
-    for entry in &entries {
+    for (index, entry) in entries.iter().enumerate() {
         if entry.is_dir {
             let path = create_contained_dir(&dest, &entry.name)?;
             mtimes.dir(&path, entry.modified_unix);
@@ -2207,11 +2228,11 @@ pub fn extract_zip_with_password_progress_and_report(
                     written: written.len(),
                 });
             }
-            let bytes = read_zip_entry_with_password(data, entry, password)?;
+            let bytes = read_entry(index, entry)?;
             let path = write_contained_file(&dest, &entry.name, &bytes)?;
             mtimes.file(&path, entry.modified_unix);
             written.push(path);
-            done += entry.uncompressed_size;
+            done = done.saturating_add(entry.uncompressed_size);
         }
     }
     let _ = progress(total, total);
@@ -2971,9 +2992,9 @@ fn unwrap_single_file(
 ) -> Result<(Vec<u8>, Option<String>, Option<i64>)> {
     let (inner, name, mtime) = unwrap_single_file_inner(format, data)?;
     // Single-file wrappers carry no declared size we can trust for
-    // every codec; the decompressed result is budget-checked here
-    // (gzip additionally caps during inflate). xz/bzip2/zstd decode
-    // into memory before this check — see module docs residual.
+    // every codec; each decoder caps output during decoding at
+    // the extraction total, and the result is budget-checked
+    // here as well.
     let budget = ExtractionBudget::default();
     budget.check_single(inner.len() as u64, None)?;
     budget.check_archive_ratio(inner.len() as u64, data.len() as u64)?;
@@ -2992,9 +3013,21 @@ fn unwrap_single_file_inner(
                 .filter(|&m| m != 0)
                 .map(|m| m as i64),
         )),
-        ArchiveFormat::Xz => Ok((crate::xz::decode_xz(data)?, None, None)),
-        ArchiveFormat::Bzip2 => Ok((crate::bzip2::decode_bzip2(data)?, None, None)),
-        ArchiveFormat::Zstd => Ok((crate::zstd::decode_zstd(data)?, None, None)),
+        ArchiveFormat::Xz => Ok((
+            crate::xz::decode_xz_capped(data, ExtractionLimits::default().max_total_bytes)?,
+            None,
+            None,
+        )),
+        ArchiveFormat::Bzip2 => Ok((
+            crate::bzip2::decode_bzip2_capped(data, ExtractionLimits::default().max_total_bytes)?,
+            None,
+            None,
+        )),
+        ArchiveFormat::Zstd => Ok((
+            crate::zstd::decode_zstd_capped(data, ExtractionLimits::default().max_total_bytes)?,
+            None,
+            None,
+        )),
         _ => Err(ArchiveError::Unsupported("archive format")),
     }
 }
@@ -3373,7 +3406,7 @@ fn extract_container_entries(
             let path = write_contained_file(&dest, &entry.name, &bytes)?;
             mtimes.file(&path, entry.modified_unix);
             written.push(path);
-            done += entry.size;
+            done = done.saturating_add(entry.size);
         }
     }
     let _ = progress(total, total);
@@ -3411,6 +3444,24 @@ fn extract_cab(
                 .ok_or(ArchiveError::Invalid("cabinet total size overflow"))?;
         }
     }
+    // Decode each folder only to the furthest entry end that
+    // references it, and evict it after its last entry: a tiny
+    // entry must not retain a whole multi-GiB folder stream,
+    // nor every folder for the whole extraction.
+    let mut folder_needed: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
+    let mut folder_remaining: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
+    for entry in &entries {
+        if entry.is_dir {
+            continue;
+        }
+        if let Some(folder) = entry.folder {
+            let end = entry.folder_offset.saturating_add(entry.size);
+            let slot = folder_needed.entry(folder).or_insert(0);
+            *slot = (*slot).max(end);
+            *folder_remaining.entry(folder).or_insert(0) += 1;
+        }
+    }
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
@@ -3432,7 +3483,8 @@ fn extract_cab(
             .folder
             .ok_or(ArchiveError::Unsupported("file continued across cabinets"))?;
         if !folder_streams.contains_key(&folder_index) {
-            let stream = crate::cab::decode_cab_folder(data, folder_index)?;
+            let needed = folder_needed.get(&folder_index).copied().unwrap_or(0);
+            let stream = crate::cab::decode_cab_folder_upto(data, folder_index, needed)?;
             folder_streams.insert(folder_index, stream);
         }
         let stream = &folder_streams[&folder_index];
@@ -3450,7 +3502,13 @@ fn extract_cab(
         let path = write_contained_file(&dest, &entry.name, bytes)?;
         mtimes.file(&path, entry.modified_unix);
         written.push(path);
-        done += entry.size;
+        done = done.saturating_add(entry.size);
+        if let Some(left) = folder_remaining.get_mut(&folder_index) {
+            *left -= 1;
+            if *left == 0 {
+                folder_streams.remove(&folder_index);
+            }
+        }
     }
     let _ = progress(total, total);
     let (mtimes_restored, mtime_warnings) = mtimes.finish();

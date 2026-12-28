@@ -155,6 +155,10 @@ impl<'a> Tiff<'a> {
             return None;
         }
         let bytes = self.value_bytes(entry, ty, count)?;
+        // Preview labels are short; thousands of entries can
+        // point at one ~60 KiB value, so never materialize
+        // more than a label-sized prefix per entry.
+        let bytes = &bytes[..bytes.len().min(4096)];
         Some(
             String::from_utf8_lossy(bytes)
                 .trim_matches('\0')
@@ -276,17 +280,23 @@ pub fn parse_exif(jpeg: &[u8]) -> Option<Metadata> {
         match tag {
             0x010F => {
                 if let Some(v) = t.ascii(e, ty, count) {
-                    meta.push("Camera make", v)
+                    if meta.get("Camera make").is_none() {
+                        meta.push("Camera make", v)
+                    }
                 }
             }
             0x0110 => {
                 if let Some(v) = t.ascii(e, ty, count) {
-                    meta.push("Camera model", v)
+                    if meta.get("Camera model").is_none() {
+                        meta.push("Camera model", v)
+                    }
                 }
             }
             0x0132 => {
                 if let Some(v) = t.ascii(e, ty, count) {
-                    meta.push("Modified", v)
+                    if meta.get("Modified").is_none() {
+                        meta.push("Modified", v)
+                    }
                 }
             }
             0x8769 => exif_ifd = t.long(e, ty, count).map(|v| v as usize),
@@ -299,22 +309,30 @@ pub fn parse_exif(jpeg: &[u8]) -> Option<Metadata> {
             match tag {
                 0x9003 => {
                     if let Some(v) = t.ascii(e, ty, count) {
-                        meta.push("Taken", v)
+                        if meta.get("Taken").is_none() {
+                            meta.push("Taken", v)
+                        }
                     }
                 }
                 0xA002 => {
                     if let Some(v) = t.long(e, ty, count) {
-                        meta.push("Width", v.to_string())
+                        if meta.get("Width").is_none() {
+                            meta.push("Width", v.to_string())
+                        }
                     }
                 }
                 0xA003 => {
                     if let Some(v) = t.long(e, ty, count) {
-                        meta.push("Height", v.to_string())
+                        if meta.get("Height").is_none() {
+                            meta.push("Height", v.to_string())
+                        }
                     }
                 }
                 0x8827 => {
                     if let Some(v) = t.long(e, ty, count) {
-                        meta.push("ISO", v.to_string())
+                        if meta.get("ISO").is_none() {
+                            meta.push("ISO", v.to_string())
+                        }
                     }
                 }
                 _ => {}
@@ -1307,9 +1325,17 @@ fn xml_tag_text(xml: &str, local: &str) -> Option<String> {
             search = lt + 1;
             continue;
         }
-        let name_end = rest
-            .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
-            .unwrap_or(rest.len());
+        // `<` is a name delimiter here: `<a<a<a...` otherwise
+        // rescanned to EOF per `<` (quadratic). With it, each
+        // name scan stops at the next `<` or delimiter, so
+        // the whole search stays linear without capping name
+        // length (a long namespace prefix still matches).
+        let Some(name_end) =
+            rest.find(|c: char| c.is_whitespace() || c == '>' || c == '/' || c == '<')
+        else {
+            search = lt + 1;
+            continue;
+        };
         let tag = &rest[..name_end];
         if tag.rsplit(':').next().unwrap_or(tag) != local {
             search = lt + 1;
@@ -1325,9 +1351,10 @@ fn xml_tag_text(xml: &str, local: &str) -> Option<String> {
         while let Some(rel) = xml[pos..].find("</") {
             let close = pos + rel;
             let crest = &xml[close + 2..];
-            let cend = crest
-                .find(|c: char| c.is_whitespace() || c == '>')
-                .unwrap_or(crest.len());
+            let Some(cend) = crest.find(|c: char| c.is_whitespace() || c == '>' || c == '<') else {
+                pos = close + 2;
+                continue;
+            };
             let ctag = &crest[..cend];
             if ctag.rsplit(':').next().unwrap_or(ctag) == local {
                 let inner = &xml[inner_start..close];
@@ -1853,14 +1880,13 @@ pub fn mp4_metadata(data: &[u8]) -> Option<Metadata> {
             } else {
                 (8usize, size32)
             };
-            if size < header || pos + size > data.len() && kind != b"mdat" {
-                // Truncated final box (common in a head-only read): stop.
-                if pos + header > data.len() {
-                    return;
-                }
+            if size < header {
+                // Malformed box: body_end - body_start would
+                // underflow in the mvhd/tkhd guards below.
+                return;
             }
             let body_start = pos + header;
-            let body_end = (pos + size).min(data.len());
+            let body_end = pos.saturating_add(size).min(data.len());
             match kind {
                 b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => {
                     boxes(data, body_start, body_end, depth + 1, meta)
@@ -1909,7 +1935,12 @@ pub fn mp4_metadata(data: &[u8]) -> Option<Metadata> {
             if size == 0 {
                 return;
             }
-            pos += size;
+            // A largesize near u64::MAX overflowed this advance
+            // (panic in debug, wrap to a re-scan in release).
+            let Some(next) = pos.checked_add(size) else {
+                return;
+            };
+            pos = next;
         }
     }
     boxes(data, 0, data.len(), 0, &mut meta);
@@ -2201,7 +2232,10 @@ pub fn font_metadata(data: &[u8]) -> Option<Metadata> {
                 if id != name_id {
                     continue;
                 }
-                let slen = be_u16(data, rec + 8).unwrap_or(0) as usize;
+                if best.is_some() && platform != 3 && platform != 0 {
+                    continue;
+                }
+                let slen = (be_u16(data, rec + 8).unwrap_or(0) as usize).min(4096);
                 let soff = storage + be_u16(data, rec + 10).unwrap_or(0) as usize;
                 let Some(raw) = data.get(soff..soff + slen) else {
                     continue;
@@ -2535,7 +2569,11 @@ fn svg_preview(data: &[u8], max_lines: usize, doc: &mut PreviewDocument) {
     let text = decode_text(data, detect_encoding(data));
     doc.field("Format", "SVG image");
     let attr = |tag_start: usize, name: &str| -> Option<String> {
-        let slice = &text[tag_start..text.len().min(tag_start + 4096)];
+        let mut end = text.len().min(tag_start + 4096);
+        while end > tag_start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let slice = &text[tag_start..end];
         let pat = format!("{name}=");
         let pos = slice.find(&pat)? + pat.len();
         let rest = slice[pos..].trim_start();
@@ -2740,13 +2778,18 @@ impl<'a> Cfb<'a> {
             }
             difat = le_u32(sector, (per_sector - 1) * 4)?;
         }
+        // Duplicate FAT sector ids must not multiply the FAT:
+        // dedup, and cap entries by sectors actually in file.
+        let mut fat_seen = std::collections::HashSet::new();
+        fat_sectors.retain(|id| fat_seen.insert(*id));
+        let fat_cap = (data.len() / sector_size).saturating_add(1) * (sector_size / 4);
         let mut fat: Vec<u32> = Vec::new();
         for id in fat_sectors.iter().take(65_536) {
             let sector = Self::sector(data, sector_size, *id)?;
             for i in 0..sector_size / 4 {
                 fat.push(le_u32(sector, i * 4)?);
             }
-            if fat.len() > 16_777_216 {
+            if fat.len() > fat_cap.min(16_777_216) {
                 break;
             }
         }
@@ -2950,6 +2993,10 @@ fn msg_preview(data: &[u8], max_lines: usize, doc: &mut PreviewDocument) -> bool
     let entries = cfb.walk();
     // Property lookup: (parent storage prefix, prop id) -> text.
     let prop_text = |parent: Option<&str>, want: u16, cap: usize| -> Option<String> {
+        // Duplicate directory entries pointing at one stream
+        // must not each copy+decode it (whitespace bodies
+        // otherwise repeat the full read per duplicate).
+        let mut seen_streams = std::collections::HashSet::new();
         for (path, entry) in &entries {
             if entry.kind != 2 {
                 continue;
@@ -2972,6 +3019,9 @@ fn msg_preview(data: &[u8], max_lines: usize, doc: &mut PreviewDocument) -> bool
             };
             let prop_type = u16::from_str_radix(&suffix[4..], 16).unwrap_or(0);
             if prop == want {
+                if !seen_streams.insert((entry.start, entry.size, entry.kind)) {
+                    continue;
+                }
                 let text = msg_string(&cfb.read_stream(entry, cap), prop_type);
                 if !text.is_empty() {
                     // Header fields stay short; the body cap is
@@ -3029,8 +3079,12 @@ fn msg_preview(data: &[u8], max_lines: usize, doc: &mut PreviewDocument) -> bool
     }
     // Fixed-size properties: delivery/submit FILETIMEs live in
     // __properties_version1.0 after a 32-byte top-level header.
+    let mut seen_properties = std::collections::HashSet::new();
     for (path, entry) in &entries {
-        if path.len() == 1 && entry.name == "__properties_version1.0" {
+        if path.len() == 1
+            && entry.name == "__properties_version1.0"
+            && seen_properties.insert((entry.start, entry.size))
+        {
             let bytes = cfb.read_stream(entry, 256 * 1024);
             for record in bytes.get(32..).unwrap_or(&[]).chunks_exact(16) {
                 let a = le_u16(record, 0).unwrap_or(0);
@@ -3533,7 +3587,7 @@ fn torrent_preview(data: &[u8], max_lines: usize, doc: &mut PreviewDocument) {
         for file in files {
             if let Bencode::Dict(entry) = file {
                 let length = bencode_int(bencode_get(entry, "length")).unwrap_or(0);
-                total += length;
+                total = total.saturating_add(length);
                 let path = match bencode_get(entry, "path") {
                     Some(Bencode::List(parts)) => parts
                         .iter()
@@ -4596,5 +4650,55 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn chief1011_preview_hostile_residuals() {
+        // Quadratic xml name scan shape returns promptly / no match.
+        let xml = "<a".repeat(50_000);
+        assert!(xml_tag_text(&xml, "title").is_none());
+        assert_eq!(
+            xml_tag_text("<dc:title>Hi</dc:title>", "title").as_deref(),
+            Some("Hi")
+        );
+        // MP4 mvhd size < header must not panic.
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&16u32.to_be_bytes());
+        mp4.extend_from_slice(b"ftypisom");
+        mp4.extend_from_slice(&2u32.to_be_bytes());
+        mp4.extend_from_slice(b"mvhd");
+        assert!(mp4_metadata(&mp4).is_some());
+        // Largesize box near u64::MAX: advancing past it must
+        // not overflow.
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&16u32.to_be_bytes());
+        mp4.extend_from_slice(b"ftypisom");
+        mp4.extend_from_slice(&1u32.to_be_bytes());
+        mp4.extend_from_slice(b"free");
+        mp4.extend_from_slice(&(u64::MAX - 4).to_be_bytes());
+        assert!(mp4_metadata(&mp4).is_some());
+        // SVG multibyte at the 4096 slice boundary must not panic.
+        let mut svg = String::from("<svg width=\"10\" height=\"10\">");
+        while svg.len() < 4095 {
+            svg.push('a');
+        }
+        svg.push('é');
+        svg.push_str("</svg>");
+        let doc = preview_document("x.svg", svg.as_bytes(), 10);
+        assert_eq!(doc.handler, PreviewHandlerKind::Image);
+    }
+
+    #[test]
+    fn chief1111_xml_tag_name_long_and_multibyte() {
+        // Long namespace prefix still matches the local name
+        // (no 256-byte window), and a multibyte run crossing
+        // any fixed window is not a slice-boundary panic.
+        let prefix = "n".repeat(600);
+        let xml = format!("<{prefix}:title>Hi</{prefix}:title>");
+        assert_eq!(xml_tag_text(&xml, "title").as_deref(), Some("Hi"));
+        let xml = format!("<{}>x</{}>", "é".repeat(300), "é".repeat(300));
+        assert!(xml_tag_text(&xml, "title").is_none());
+        let xml = "<a".repeat(50_000);
+        assert!(xml_tag_text(&xml, "title").is_none());
     }
 }
