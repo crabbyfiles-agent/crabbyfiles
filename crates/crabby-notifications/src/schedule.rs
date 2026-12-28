@@ -105,6 +105,61 @@ pub fn schedule_name_key(name: &str) -> String {
     out.trim_end().to_string()
 }
 
+/// True when `schedule_name_key(name) == key`, compared as a
+/// lazy char stream so checking every existing schedule
+/// does not allocate a folded key per schedule. The stream
+/// is exactly the key construction: first 256 chars,
+/// whitespace runs collapsed to one ASCII space, leading
+/// and trailing whitespace dropped, Unicode lowercase.
+pub(crate) fn schedule_name_key_eq(name: &str, key: &str) -> bool {
+    struct KeyChars<'a> {
+        chars: std::iter::Take<std::str::Chars<'a>>,
+        lower: Option<std::char::ToLowercase>,
+        started: bool,
+        pending_space: bool,
+    }
+    impl Iterator for KeyChars<'_> {
+        type Item = char;
+        fn next(&mut self) -> Option<char> {
+            loop {
+                if let Some(lower) = &mut self.lower {
+                    if let Some(c) = lower.next() {
+                        return Some(c);
+                    }
+                    self.lower = None;
+                }
+                let c = self.chars.next()?;
+                if c.is_whitespace() {
+                    if self.started {
+                        self.pending_space = true;
+                    }
+                    continue;
+                }
+                self.started = true;
+                self.lower = Some(c.to_lowercase());
+                if self.pending_space {
+                    self.pending_space = false;
+                    return Some(' ');
+                }
+            }
+        }
+    }
+    let mut stream = KeyChars {
+        chars: name.chars().take(256),
+        lower: None,
+        started: false,
+        pending_space: false,
+    };
+    let mut key_chars = key.chars();
+    loop {
+        match (stream.next(), key_chars.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if a == b => {}
+            _ => return false,
+        }
+    }
+}
+
 impl FocusSchedule {
     pub fn new(
         name: impl Into<String>,
@@ -515,7 +570,7 @@ impl ScheduleSet {
         if self
             .schedules
             .iter()
-            .any(|s| schedule_name_key(&s.name) == key)
+            .any(|s| schedule_name_key_eq(&s.name, &key))
         {
             // No name echo: schedule names are user config
             // text and errors head for logs/audit.
@@ -535,7 +590,7 @@ impl ScheduleSet {
         if let Some(existing) = self
             .schedules
             .iter_mut()
-            .find(|s| schedule_name_key(&s.name) == key)
+            .find(|s| schedule_name_key_eq(&s.name, &key))
         {
             *existing = schedule;
             return Ok(());
@@ -549,7 +604,8 @@ impl ScheduleSet {
         }
         let key = schedule_name_key(name);
         let before = self.schedules.len();
-        self.schedules.retain(|s| schedule_name_key(&s.name) != key);
+        self.schedules
+            .retain(|s| !schedule_name_key_eq(&s.name, &key));
         self.schedules.len() != before
     }
 
@@ -561,7 +617,7 @@ impl ScheduleSet {
         match self
             .schedules
             .iter_mut()
-            .find(|s| schedule_name_key(&s.name) == key)
+            .find(|s| schedule_name_key_eq(&s.name, &key))
         {
             Some(s) => {
                 s.enabled = enabled;
@@ -1075,5 +1131,59 @@ mod depth_hardening_tests {
         assert_eq!(parse_env_offset_secs(&"9".repeat(100_000)), None);
         assert_eq!(parse_env_offset_secs("-43200"), Some(-720));
         assert_eq!(parse_env_offset_secs("50400"), Some(840));
+    }
+}
+
+#[cfg(test)]
+mod chief0311_tests {
+    use super::*;
+
+    #[test]
+    fn chief0311_name_key_eq_matches_key_construction() {
+        let cases = [
+            "Work Hours",
+            "  work   hours  ",
+            "Work\u{a0}Hours",
+            "Wor\u{212a}",
+            "Équipe",
+            "équipe",
+            "İSTANBUL",
+            "",
+            "   ",
+            "a\t b\n c",
+            "trailing   ",
+        ];
+        for name in cases {
+            let key = schedule_name_key(name);
+            assert!(schedule_name_key_eq(name, &key), "{name:?} vs {key:?}");
+            assert!(!schedule_name_key_eq(name, &format!("{key}x")), "{name:?}");
+        }
+        // Cross-name equivalence the set relies on.
+        assert!(schedule_name_key_eq(
+            "  WORK   hours ",
+            &schedule_name_key("Work Hours")
+        ));
+        assert!(schedule_name_key_eq(
+            "Wor\u{212a}",
+            &schedule_name_key("work")
+        ));
+        // 256-char bound: chars past it cannot distinguish.
+        let long = format!("{}b", "a".repeat(300));
+        assert!(schedule_name_key_eq(&long, &schedule_name_key(&long)));
+        // Set behaviour unchanged through the streamed compare.
+        let mut set = ScheduleSet::new();
+        set.add(
+            FocusSchedule::new("Work Hours", FocusMode::Focus, DAYS_WEEKDAYS, 540, 1020).unwrap(),
+        )
+        .unwrap();
+        assert!(set
+            .add(
+                FocusSchedule::new("work  hours", FocusMode::Focus, DAYS_WEEKDAYS, 540, 1020)
+                    .unwrap()
+            )
+            .is_err());
+        assert!(set.set_enabled("WORK HOURS", false));
+        assert!(set.remove(" work\u{a0}hours "));
+        assert!(set.is_empty());
     }
 }
