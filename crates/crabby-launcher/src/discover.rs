@@ -869,15 +869,18 @@ pub fn parse_url_shortcut(text: &str, name: &str) -> Option<AppEntry> {
         let Some((k, v)) = line.split_once('=') else {
             return None;
         };
+        // Fold once: insert's return is the duplicate check.
+        // Short-circuit order keeps the fold (and insert) from
+        // running at all on an overlong/malformed key, and a
+        // duplicate still poisons the whole file.
         if k.is_empty()
             || k.len() > 128
             || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-            || seen_keys.contains(&k.to_ascii_lowercase())
             || !field_within_caps(v, MAX_FIELD_CHARS)
+            || !seen_keys.insert(k.to_ascii_lowercase())
         {
             return None;
         }
-        seen_keys.insert(k.to_ascii_lowercase());
         {
             if k.eq_ignore_ascii_case("URL") {
                 // Duplicate or case-variant URL key poisons
@@ -2730,5 +2733,17 @@ mod launcher_depth_tests {
         assert!(found.iter().any(|a| a.id == "desktop:foo"));
         assert!(found.iter().any(|a| a.id == "desktop:kde-foo"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn url_shortcut_duplicate_key_case_variant_poisons() {
+        let ok = "[InternetShortcut]\nURL=https://example.com/\nIconFile=x.ico\n";
+        assert!(parse_url_shortcut(ok, "Example").is_some());
+        // Duplicate key, including a case variant, poisons
+        // the whole file (never first-wins).
+        let dup = "[InternetShortcut]\nURL=https://example.com/\nIconFile=a\niconfile=b\n";
+        assert!(parse_url_shortcut(dup, "Example").is_none());
+        let dup_url = "[InternetShortcut]\nURL=https://example.com/\nURL=https://evil.example/\n";
+        assert!(parse_url_shortcut(dup_url, "Example").is_none());
     }
 }

@@ -695,18 +695,27 @@ pub fn blobs_to_upload(
         .values()
         .flat_map(|r| r.attachment_hashes.iter().map(String::as_str))
         .collect();
+    // Indexed once: rescanning every remote record per push
+    // id, and the output Vec per attachment hash, was
+    // quadratic in manifest size. `seen` mirrors `out`
+    // exactly (content hashes are pushed unconditionally
+    // when not remote, duplicates included, and still count
+    // as present for the attachment check, as before).
+    let remote_content: std::collections::HashSet<&str> = remote
+        .records
+        .values()
+        .map(|r| r.content_hash.as_str())
+        .collect();
     let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for id in push_ids {
         if let Some(rec) = local.records.get(id) {
-            if !remote
-                .records
-                .values()
-                .any(|r| r.content_hash == rec.content_hash)
-            {
+            if !remote_content.contains(rec.content_hash.as_str()) {
+                seen.insert(rec.content_hash.clone());
                 out.push(rec.content_hash.clone());
             }
             for h in &rec.attachment_hashes {
-                if !remote_blobs.contains(h.as_str()) && !out.contains(h) {
+                if !remote_blobs.contains(h.as_str()) && seen.insert(h.clone()) {
                     out.push(h.clone());
                 }
             }
@@ -1620,5 +1629,28 @@ mod tests {
         };
         let text = crate::transport::serialize_state(&state);
         assert_eq!(crate::transport::parse_state(&text).unwrap(), state);
+    }
+
+    #[test]
+    fn blobs_to_upload_dedupe_and_remote_skip_pinned() {
+        let mut local = manifest("laptop", &[("a", "aa", false), ("b", "bb", false)]);
+        let mut remote = manifest("phone", &[("x", "bb", false)]);
+        // Remote already has b's content hash; a's content
+        // hash doubles as one of its attachment hashes, and
+        // attachment hashes repeat across notes.
+        let a_hash = local.records["a"].content_hash.clone();
+        local.records.get_mut("a").unwrap().attachment_hashes =
+            vec![a_hash.clone(), "f1".into(), "f1".into()];
+        local.records.get_mut("b").unwrap().attachment_hashes = vec!["f1".into(), "f2".into()];
+        remote.records.get_mut("x").unwrap().attachment_hashes = vec!["f2".into()];
+        let out = blobs_to_upload(
+            &local,
+            &remote,
+            &["a".into(), "b".into(), "a".into(), "missing".into()],
+        );
+        // Sorted + deduped: a's content hash once, f1 once;
+        // b's content (remote) and f2 (remote blob) absent.
+        assert_eq!(out, vec![a_hash, "f1".to_string()]);
+        assert!(blobs_to_upload(&local, &remote, &[]).is_empty());
     }
 }

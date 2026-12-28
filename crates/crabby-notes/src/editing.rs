@@ -299,10 +299,16 @@ impl EditorBuffer {
 /// hold; always keep the newest snapshot.
 fn trim_history(history: &mut Vec<(String, usize)>) {
     let mut bytes: usize = history.iter().map(|(t, _)| t.len()).sum();
-    while history.len() > 1 && (history.len() > MAX_UNDO || bytes > MAX_UNDO_BYTES) {
-        bytes -= history[0].0.len();
-        history.remove(0);
+    // Count how many oldest snapshots the budgets drop, then
+    // drain once: remove(0) in a loop shifted the whole Vec
+    // per dropped snapshot. The drop count is exactly the
+    // old loop's iteration count (always keep the newest).
+    let mut drop = 0;
+    while history.len() - drop > 1 && (history.len() - drop > MAX_UNDO || bytes > MAX_UNDO_BYTES) {
+        bytes -= history[drop].0.len();
+        drop += 1;
     }
+    history.drain(..drop);
 }
 
 fn prev_boundary(text: &str, at: usize) -> usize {
@@ -436,5 +442,34 @@ mod tests {
         big.insert("\n");
         assert!(big.can_undo());
         assert!(big.undo());
+    }
+
+    #[test]
+    fn trim_history_drops_oldest_keeps_newest_pinned() {
+        // Count budget: MAX_UNDO + 5 snapshots drop to the
+        // newest MAX_UNDO, in order.
+        let mut history: Vec<(String, usize)> =
+            (0..MAX_UNDO + 5).map(|i| (format!("snap{i}"), i)).collect();
+        trim_history(&mut history);
+        assert_eq!(history.len(), MAX_UNDO);
+        assert_eq!(history[0].0, "snap5");
+        assert_eq!(history[MAX_UNDO - 1].0, format!("snap{}", MAX_UNDO + 4));
+        // Byte budget: oldest drop until under budget, but
+        // the newest snapshot is always kept however large.
+        let big = "x".repeat(MAX_UNDO_BYTES);
+        let mut history = vec![
+            ("old".to_string(), 0),
+            (big.clone(), 1),
+            ("newest".to_string(), 2),
+        ];
+        trim_history(&mut history);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].0, "newest");
+        let mut history = vec![(big, 0)];
+        trim_history(&mut history);
+        assert_eq!(history.len(), 1, "single snapshot always kept");
+        let mut history: Vec<(String, usize)> = Vec::new();
+        trim_history(&mut history);
+        assert!(history.is_empty());
     }
 }
