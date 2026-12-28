@@ -3563,6 +3563,23 @@ mod remy_mustfix_winmac_tests {
             format!("colleague: hunterx y=z alice:bb {s}"),
             format!("colleague: y:a123 y=z y=w alice:bb {s}"),
             format!("colleague: {}:a123 y=z alice:bb {s}", "y".repeat(300)),
+            // Numeric / mixed / exponent equals
+            // intermediate, and the colon status
+            // spelling: same judged chain.
+            format!("colleague: y:a123 1=2 alice:bb {s}"),
+            format!("colleague: y:a123 y=1 alice:bb {s}"),
+            format!("colleague: y:a123 a1=2 alice:bb {s}"),
+            format!("colleague: y:a123 1a=2 alice:bb {s}"),
+            format!("colleague: y:a123 00=00 alice:bb {s}"),
+            format!("colleague: y:a123 1e2=3 alice:bb {s}"),
+            format!("colleague: y:a123 y=1e2 alice:bb {s}"),
+            format!("colleague: hunterx 1=2 alice:bb {s}"),
+            format!("colleague: y:123a y=1 alice:bb {s}"),
+            format!("colleague: y:a123 111=222 alice:bb {s}"),
+            format!("colleague: y:a123 y=a1b2 alice:bb {s}"),
+            format!("colleague: y:a123 y=1e10 alice:bb {s}"),
+            format!("colleague: y:a123 y:1 alice:bb {s}"),
+            format!("colleague: y:a123 sealed:1 alice:bb {s}"),
         ] {
             assert!(has_secret_assignment(&case), "gate parity {case:?}");
             assert!(!sanitize_excerpt(&case, 300).contains(&s));
@@ -3771,6 +3788,9 @@ mod remy_mustfix_winmac_tests {
             "colleague: y:a123 y=z paris",
             "colleague: y:a123 ~ paris",
             "colleague: y:a123 = paris",
+            "colleague: y:a123 1=2 paris",
+            "colleague: y:a123 y=1e2 paris",
+            "colleague: y:a123 y:1 paris",
         ] {
             assert!(
                 !has_secret_assignment(innocent),
