@@ -356,6 +356,10 @@ pub(crate) fn sftp_to_remote(entries: &[SftpEntry]) -> Vec<RemoteEntry> {
 /// Trailing `/` marks a folder.
 pub(crate) fn parse_http_listing(html: &str) -> Vec<RemoteEntry> {
     let mut out: Vec<RemoteEntry> = Vec::new();
+    // First occurrence wins (as before), but membership is a set:
+    // a hostile autoindex page repeating tens of thousands of
+    // links must not turn dedup into a quadratic scan of `out`.
+    let mut seen: HashSet<String> = HashSet::new();
     let lower = html.to_ascii_lowercase();
     let mut rest = lower.as_str();
     let mut orig_rest = html;
@@ -402,7 +406,7 @@ pub(crate) fn parse_http_listing(html: &str) -> Vec<RemoteEntry> {
         if name.is_empty() || name.contains('/') || name == "." || name == ".." {
             continue;
         }
-        if out.iter().any(|e: &RemoteEntry| e.name == name) {
+        if !seen.insert(name.clone()) {
             continue;
         }
         out.push(RemoteEntry {
@@ -414,6 +418,31 @@ pub(crate) fn parse_http_listing(html: &str) -> Vec<RemoteEntry> {
         });
     }
     out
+}
+
+/// First free "New folder" name: the base name, else the
+/// numbered form starting at 2 (the exact probing order the
+/// inline loop used). Existing names are folded into a set
+/// once, so a remote folder already holding thousands of
+/// numbered folders does not cost a full listing scan per
+/// probe.
+fn unique_new_folder_name<'a>(
+    existing: impl Iterator<Item = &'a str>,
+    base: String,
+    numbered: impl Fn(usize) -> String,
+) -> String {
+    let taken: HashSet<&str> = existing.collect();
+    if !taken.contains(base.as_str()) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = numbered(n);
+        if !taken.contains(candidate.as_str()) {
+            return candidate;
+        }
+        n += 1;
+    }
 }
 
 /// Best-effort RFC 1123 date → unix seconds (WebDAV getlastmodified).
@@ -630,7 +659,6 @@ impl DownloadSink<'_> {
         Ok(())
     }
 }
-
 
 /// `io::Write` adapter over [`DownloadSink`] (chief1911):
 /// lets core streaming FTP/SFTP downloads write straight
@@ -4048,15 +4076,16 @@ impl App {
             session.status = i18n::t("net.http_read_only");
             return;
         }
-        let mut name = i18n::t("common.new_folder");
-        let mut n = 2;
-        while session.entries.iter().any(|e| e.name == name) {
-            name = i18n::tf(
-                "common.new_folder_n",
-                &[("count", &i18n::fmt_int(n as i64))],
-            );
-            n += 1;
-        }
+        let name = unique_new_folder_name(
+            session.entries.iter().map(|e| e.name.as_str()),
+            i18n::t("common.new_folder"),
+            |n| {
+                i18n::tf(
+                    "common.new_folder_n",
+                    &[("count", &i18n::fmt_int(n as i64))],
+                )
+            },
+        );
         let detail = name.clone();
         self.start_network_session_op(
             i18n::t("net.loading_title"),
@@ -5273,6 +5302,50 @@ mod tests {
         assert!(!entries[1].is_dir);
     }
 
+    #[test]
+    fn http_listing_dedup_first_occurrence_wins_at_scale() {
+        // Every name repeats (second copy with the opposite
+        // dir flag): first occurrence, order, and flag win.
+        let mut html = String::new();
+        for i in 0..2_000 {
+            html.push_str(&format!("<a href=\"f{i}.txt\">x</a>"));
+        }
+        for i in 0..2_000 {
+            html.push_str(&format!("<a href=\"f{i}.txt/\">x</a>"));
+        }
+        let entries = parse_http_listing(&html);
+        assert_eq!(entries.len(), 2_000);
+        assert_eq!(entries[0].name, "f0.txt");
+        assert_eq!(entries[1_999].name, "f1999.txt");
+        assert!(entries.iter().all(|e| !e.is_dir));
+    }
+
+    #[test]
+    fn unique_new_folder_name_probes_in_order() {
+        let numbered = |n: usize| format!("New folder ({n})");
+        assert_eq!(
+            unique_new_folder_name(["a", "b"].into_iter(), "New folder".into(), numbered),
+            "New folder"
+        );
+        assert_eq!(
+            unique_new_folder_name(
+                ["New folder", "New folder (2)", "New folder (3)"].into_iter(),
+                "New folder".into(),
+                numbered
+            ),
+            "New folder (4)"
+        );
+        // A gap is used, not skipped: (2) free while (3) taken.
+        assert_eq!(
+            unique_new_folder_name(
+                ["New folder", "New folder (3)"].into_iter(),
+                "New folder".into(),
+                numbered
+            ),
+            "New folder (2)"
+        );
+    }
+
     // ---- recursive tree walker (in-memory fake server) ----
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5557,7 +5630,6 @@ mod tests {
     }
 
     #[test]
-
     #[test]
     fn chief1911_sink_writer_cap_and_cancel() {
         use std::io::Write as _;

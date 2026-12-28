@@ -61,7 +61,7 @@
 //! text, and is a local sidecar only (no sync, no telemetry).
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -1976,9 +1976,13 @@ impl CompletionCycle {
     /// dropped so every stop changes the field.
     pub fn new(original: impl Into<String>, options: Vec<String>) -> CompletionCycle {
         let original = original.into();
+        // First occurrence order is preserved; membership is a
+        // set so completing in a folder with tens of thousands
+        // of candidates is linear, not a scan per candidate.
+        let mut seen: HashSet<String> = HashSet::with_capacity(options.len());
         let mut deduped: Vec<String> = Vec::new();
         for option in options {
-            if option != original && !deduped.contains(&option) {
+            if option != original && seen.insert(option.clone()) {
                 deduped.push(option);
             }
         }
@@ -2795,6 +2799,21 @@ mod tests {
         let mut reverse = CompletionCycle::new("x", vec!["xa".into(), "xb".into(), "xa".into()]);
         assert_eq!(reverse.len(), 2);
         assert_eq!(reverse.prev(), Some("xb"));
+    }
+
+    #[test]
+    fn completion_cycle_dedup_preserves_first_order_at_scale() {
+        // Each candidate repeats later in reverse order, and
+        // the original is interleaved: first occurrence order
+        // is the cycle order, original never appears.
+        let mut options: Vec<String> = (0..2_000).map(|i| format!("/d/f{i}")).collect();
+        options.push("/d".into());
+        options.extend((0..2_000).rev().map(|i| format!("/d/f{i}")));
+        let mut cycle = CompletionCycle::new("/d", options);
+        assert_eq!(cycle.len(), 2_000);
+        assert_eq!(cycle.next(), Some("/d/f0"));
+        assert_eq!(cycle.next(), Some("/d/f1"));
+        assert_eq!(cycle.prev(), Some("/d/f0"));
     }
 
     #[test]
