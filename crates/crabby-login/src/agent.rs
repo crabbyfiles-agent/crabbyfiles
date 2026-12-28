@@ -273,7 +273,9 @@ fn redact_secrets(text: &str) -> String {
 /// complete into an opaque/email/userinfo form counts.
 fn tail_token_suspicious(token: &str) -> bool {
     let token = token.trim_end_matches('\u{2026}');
-    token.chars().count() <= 80
+    // Bounded count: a megabyte final token is not walked
+    // whole to learn it is longer than 80 chars.
+    token.chars().take(81).count() <= 80
         || token.contains(['@', ':', '=', ';', '|', '/', '\\'])
         || crabby_redact::contains_secret(token)
 }
@@ -488,7 +490,9 @@ fn announcement_for_agent(controller: &GreeterController) -> String {
     }
     // Longest first, so a fragment of a long identity is
     // judged before a shorter identity it contains.
-    identities.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
+    // Cached key: counting chars inside the comparator
+    // rescanned both identities on every comparison.
+    identities.sort_by_cached_key(|(identity, _)| std::cmp::Reverse(identity.chars().count()));
     for (identity, replacement) in &identities {
         if identity.is_empty() {
             continue;
@@ -512,20 +516,26 @@ fn unique_tree_label(
     index: usize,
     taken: &std::collections::HashSet<String>,
 ) -> String {
-    let disambiguate = |label: &str| {
-        let suffix = format!(" ({})", index.saturating_add(1));
+    let disambiguate = |label: &str, number: usize| {
+        let suffix = format!(" ({number})");
         let trimmed = shell::sanitize_display_text(
             label,
             shell::MAX_LABEL_CHARS.saturating_sub(suffix.len()),
         );
         format!("{trimmed}{suffix}")
     };
-    let mut candidate = disambiguate(base);
-    for _ in 0..16 {
+    let mut candidate = disambiguate(base, index.saturating_add(1));
+    // As in shell: the append-chain fixed-points at the cap,
+    // so vary the number after it; taken is finite.
+    for attempt in 0..taken.len() + 32 {
         if !taken.contains(&candidate) {
             break;
         }
-        candidate = disambiguate(&candidate);
+        candidate = if attempt < 16 {
+            disambiguate(&candidate, index.saturating_add(1))
+        } else {
+            disambiguate(base, index.saturating_add(attempt + 1))
+        };
     }
     candidate
 }
@@ -2322,5 +2332,62 @@ mod login_redact_migration_tests {
         let detail = announcement_for_agent(&controller);
         assert!(!detail.contains("aaaa"), "{detail:?}");
         assert!(detail.starts_with("Failed for"), "{detail:?}");
+    }
+}
+
+#[cfg(test)]
+mod chief1141_tests {
+    use super::*;
+    use crate::model::{sample_sessions, LoginUser};
+
+    #[test]
+    fn chief1141_unique_tree_label_survives_collision_chain() {
+        let mut taken = std::collections::HashSet::new();
+        let mut candidate = "Alice (1)".to_string();
+        for _ in 0..40 {
+            taken.insert(candidate.clone());
+            candidate = format!("{candidate} (1)");
+            if candidate.chars().count() > shell::MAX_LABEL_CHARS {
+                candidate = candidate.chars().take(shell::MAX_LABEL_CHARS).collect();
+            }
+        }
+        let label = unique_tree_label("Alice", 0, &taken);
+        assert!(!taken.contains(&label), "duplicate label {label:?}");
+        assert!(label.chars().count() <= shell::MAX_LABEL_CHARS);
+        assert_eq!(
+            unique_tree_label("Alice", 0, &std::collections::HashSet::new()),
+            "Alice (1)"
+        );
+    }
+
+    #[test]
+    fn chief1141_precapped_guard_bounded_on_huge_tail() {
+        let text = format!("hello {}\u{2026}", "x".repeat(1_000_000));
+        let out = capped_redacted_precapped(&text, 160);
+        assert!(out.chars().count() <= 160, "{}", out.len());
+    }
+
+    #[test]
+    fn chief1141_announcement_redacts_among_many_long_identities() {
+        let users: Vec<LoginUser> = (0..512)
+            .map(|i| {
+                LoginUser::new(
+                    format!("user{i}{}", "x".repeat(2_000)),
+                    format!("User {i}"),
+                    1000 + i as u32,
+                    "/bin/bash",
+                    "",
+                    false,
+                )
+            })
+            .collect();
+        let mut c = GreeterController::new(users, sample_sessions(), "s".into(), "s".into());
+        c.announcement = format!(
+            "Signing in as User 0 (user0{}). Enter password.",
+            "x".repeat(2_000)
+        );
+        let out = announcement_for_agent(&c);
+        assert!(!out.contains("user0"), "{out}");
+        assert!(out.chars().count() <= shell::MAX_LABEL_CHARS * 2);
     }
 }

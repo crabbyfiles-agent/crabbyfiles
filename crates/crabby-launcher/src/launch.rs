@@ -32,11 +32,17 @@ impl std::fmt::Debug for LaunchPlan {
     /// and in [`LaunchPlan::display`], never printed raw.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LaunchPlan")
-            .field("app_id", &self.app_id)
+            .field("app_id", &capped_text(&self.app_id, 256))
             .field("app_name", &safe_label(&self.app_name))
-            .field("program", &self.program)
+            .field("program", &capped_text(&self.program, MAX_PROGRAM_CHARS))
             .field("args", &display_args(&self.args))
-            .field("working_dir", &self.working_dir)
+            .field(
+                "working_dir",
+                &self
+                    .working_dir
+                    .as_deref()
+                    .map(|d| capped_text(d, MAX_WORKING_DIR_CHARS)),
+            )
             .field("needs_terminal", &self.needs_terminal)
             .finish()
     }
@@ -46,9 +52,18 @@ impl LaunchPlan {
     /// Display form (quoted where needed, secret-shaped args
     /// redacted). Never re-parsed.
     pub fn display(&self) -> String {
-        let mut out = display_argv(&self.argv());
+        // Built from borrowed fields: argv() would clone every
+        // arg before the display caps could bound the work.
+        let mut out = quote_capped(&self.program, MAX_PROGRAM_CHARS);
+        if !self.args.is_empty() {
+            out.push(' ');
+            out.push_str(&display_args(&self.args));
+        }
         if let Some(dir) = &self.working_dir {
-            out.push_str(&format!(" (working directory {})", quote(dir)));
+            out.push_str(&format!(
+                " (working directory {})",
+                quote_capped(dir, MAX_WORKING_DIR_CHARS)
+            ));
         }
         out
     }
@@ -91,6 +106,31 @@ pub(crate) fn quote(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// Plain text capped at `cap` chars with an ellipsis marker,
+/// for Debug fields built from public (hand-built) strings.
+fn capped_text(s: &str, cap: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(cap).collect();
+    if chars.next().is_some() {
+        format!("{prefix}\u{2026}")
+    } else {
+        prefix
+    }
+}
+
+/// [`quote`] over at most `cap` input chars, ellipsis-marked
+/// when truncated: display of a hand-built megabyte field is
+/// bounded by the valid field ceiling, not the field itself.
+fn quote_capped(s: &str, cap: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(cap).collect();
+    if chars.next().is_some() {
+        format!("{}\u{2026}", quote(&prefix))
+    } else {
+        quote(s)
+    }
 }
 
 /// Bounded, escaped label for error messages: an app name or
@@ -166,8 +206,14 @@ fn secret_word_match(key: &str, suffix: bool) -> bool {
         }
     };
     SECRET_WORDS.iter().any(|w| {
+        // Byte-length guard first: equality with a short word
+        // is impossible past 4 bytes per char, and counting a
+        // megabyte key once per secret word was quadratic in
+        // the word list.
         let eq = |s: &str| {
-            s.chars().count() == w.len() && s.chars().zip(w.chars()).all(|(a, b)| norm(a) == b)
+            s.len() <= w.len() * 4
+                && s.chars().count() == w.len()
+                && s.chars().zip(w.chars()).all(|(a, b)| norm(a) == b)
         };
         eq(key)
             || (suffix
@@ -193,7 +239,9 @@ fn redacted_arg(arg: &str) -> Option<String> {
     // KEY=value where KEY names a secret (env assignments too).
     if let Some((key, _)) = arg.split_once('=') {
         if secret_word_match(key.trim_start_matches('-'), true) {
-            return Some(format!("{key}=<redacted>"));
+            // The key itself is shown bounded: a megabyte key
+            // prefix must not flood the display form.
+            return Some(format!("{}=<redacted>", capped_text(key, 128)));
         }
     }
     None
@@ -202,7 +250,9 @@ fn redacted_arg(arg: &str) -> Option<String> {
 /// True when `arg` is a bare secret flag whose *next* arg is
 /// the secret value (`--password hunter2`).
 fn is_secret_flag(arg: &str) -> bool {
-    if !arg.starts_with('-') || arg.contains('=') {
+    // A secret flag is dashes plus a short word; anything
+    // longer is not scanned whole looking for '='.
+    if arg.len() > 64 || !arg.starts_with('-') || arg.contains('=') {
         return false;
     }
     secret_word_match(arg.trim_start_matches('-'), false)
@@ -211,16 +261,23 @@ fn is_secret_flag(arg: &str) -> bool {
 /// Display form of an argv tail: quoted, secret-shaped args
 /// (and the value after a secret flag) redacted.
 pub(crate) fn display_args(args: &[String]) -> String {
-    let mut parts: Vec<String> = Vec::with_capacity(args.len());
+    // Bounded by the plan ceilings: a hand-built argv past
+    // them shows a plan-sized prefix plus an ellipsis, never
+    // an unbounded flood. Redaction is judged on the whole
+    // arg before any display cap, so no secret prefix leaks.
+    let mut parts: Vec<String> = Vec::with_capacity(args.len().min(MAX_PLAN_ARGS));
     let mut redact_next = false;
-    for arg in args {
+    for arg in args.iter().take(MAX_PLAN_ARGS) {
         if redact_next {
             parts.push("<redacted>".into());
             redact_next = false;
             continue;
         }
         redact_next = is_secret_flag(arg);
-        parts.push(redacted_arg(arg).unwrap_or_else(|| quote(arg)));
+        parts.push(redacted_arg(arg).unwrap_or_else(|| quote_capped(arg, MAX_PLAN_ARG_CHARS)));
+    }
+    if args.len() > MAX_PLAN_ARGS {
+        parts.push("\u{2026}".into());
     }
     parts.join(" ")
 }
@@ -229,8 +286,12 @@ pub(crate) fn display_args(args: &[String]) -> String {
 pub(crate) fn display_argv(argv: &[String]) -> String {
     match argv.split_first() {
         None => String::new(),
-        Some((program, args)) if args.is_empty() => quote(program),
-        Some((program, args)) => format!("{} {}", quote(program), display_args(args)),
+        Some((program, args)) if args.is_empty() => quote_capped(program, MAX_PROGRAM_CHARS),
+        Some((program, args)) => format!(
+            "{} {}",
+            quote_capped(program, MAX_PROGRAM_CHARS),
+            display_args(args)
+        ),
     }
 }
 
@@ -1275,14 +1336,19 @@ pub fn running_ids_from_process_names<'a>(
     let names: std::collections::HashSet<String> = process_names
         .iter()
         .take(16_384)
+        .filter(|n| n.len() <= MAX_PROGRAM_CHARS)
         .map(|n| program_basename(n))
         .filter(|n| !n.is_empty())
         .collect();
     entries
         .into_iter()
+        .filter(|e| e.id.len() <= crate::persist::MAX_ID_CHARS * 4)
         .filter(|e| match e.program() {
-            Some(prog) if !prog.contains("://") && !program_basename(prog).is_empty() => {
+            Some(prog) if prog.len() <= MAX_PROGRAM_CHARS && !prog.contains("://") => {
                 let base = program_basename(prog);
+                if base.is_empty() {
+                    return false;
+                }
                 // Linux comm truncates to 15 *bytes*; slice on a
                 // char boundary so a multibyte basename cannot
                 // panic here.
@@ -1865,5 +1931,49 @@ mod lane4_tests {
         assert!(validate_args("/bin/true", &over).is_err());
         assert!(validate_args("/bin/true", &["a\0b".to_string()]).is_err());
         assert!(validate_args("/bin/true", &["a".repeat(1_000_000)]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod chief1141_tests {
+    use super::*;
+
+    #[test]
+    fn chief1141_display_args_bounded_and_secret_safe() {
+        // A hand-built megabyte arg must not flood the display
+        // form (Debug/detail), and a secret value never shows.
+        let huge = "a".repeat(1_000_000);
+        let shown = display_args(&[huge]);
+        assert!(
+            shown.chars().count() <= MAX_PLAN_ARG_CHARS + 1,
+            "{}",
+            shown.len()
+        );
+        assert!(shown.ends_with('\u{2026}'));
+        // Secret-shaped key with a megabyte key prefix: value
+        // redacted, key shown only bounded.
+        let arg = format!("{}-password=hunter2x", "x".repeat(1_000_000));
+        let shown = display_args(&[arg]);
+        assert!(!shown.contains("hunter2x"), "{shown:.80}");
+        assert!(shown.chars().count() <= 160, "{}", shown.len());
+        assert!(shown.ends_with("=<redacted>"));
+        // Arg-count flood: only a plan-sized prefix is shown.
+        let many: Vec<String> = (0..10_000).map(|i| format!("arg{i}")).collect();
+        let shown = display_args(&many);
+        assert!(shown.contains("arg255"), "plan-sized prefix shown");
+        assert!(!shown.contains("arg256"), "past-cap args not shown");
+        assert!(shown.ends_with('\u{2026}'));
+        // Ordinary display unchanged, secret flag still redacts next.
+        assert_eq!(
+            display_args(&["--password".into(), "hunter2x".into(), "ok".into()]),
+            "--password <redacted> ok"
+        );
+        assert_eq!(display_args(&["two words".into()]), "\"two words\"");
+        // A megabyte dash run is not a secret flag to scan whole.
+        assert!(!is_secret_flag(&format!(
+            "{}password",
+            "-".repeat(1_000_000)
+        )));
+        assert!(is_secret_flag("--password"));
     }
 }

@@ -483,11 +483,7 @@ impl FamilySettings {
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
-    match s {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
+    foundation::text::parse_bool(s)
 }
 
 fn parse_list(s: &str) -> Vec<String> {

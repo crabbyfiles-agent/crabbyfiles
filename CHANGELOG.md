@@ -37,6 +37,65 @@ Semantics preserved except the hostile-input refusals noted.
   scan, so oversized manually built views cannot force
   quadratic work (still blocked, as too long).
 
+### Chief 1141 lane 3: task-manager / shell-dll / TLS hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Nearby JNI audited clean (no changes). TLS fixes are in the
+quarantined non-default `prototype` feature.
+
+- Task manager: injected/oversized state is capped at every
+  ingestion and export boundary (agent strings, tracker rows,
+  history, report listings, CSV/JSON, tree prefs, affinity
+  presets); quadratic scans removed (passwd duplicates,
+  net/disk dedupe, history prune, XML entity decode, .lnk
+  extra-data signatures, findings formatting); boundary
+  arithmetic saturates (selection/scroll deltas, CPU list,
+  state totals, capped reads); BOM .desktop toggle and
+  entity-spelled plist `Disabled` keys no longer report
+  success without taking effect.
+- Shell DLL: VP8L periodic-transform scan now has a 2 MiB
+  per-file aggregate budget across chunks/frames (was
+  ~625M scan iterations from ~2,000 crafted VP8L chunks
+  in one RIFF); exhaustion refuses rather than skipping.
+- TLS prototype: failed SPKI classification is cached
+  (serial-varied duplicates no longer re-pay point
+  validation); EKU OID count capped at 64 and extension
+  count at 128 with hash-set duplicate checks (was
+  quadratic on a ~60 KiB EKU value); server chain shape
+  caps are checked before parsing chain certs.
+
+### Chief 1141 cycle 2026-12-28 lane 2: launcher/login/lock/wm hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Offline/headless proof only; real-hardware proof still owed.
+Semantics preserved except the hostile-input refusals noted.
+
+- Launcher: search refuses >32 distinct tokens whole instead of
+  silently widening results; category/slug caps bind before and
+  inside expansion; discovered working_dir capped/spoof-checked;
+  name folds capped; Windows-component reasons fully deduped;
+  env-var expansion output capped at the command ceiling;
+  parser size caps precede content scans; launch display bounded
+  by plan ceilings with redaction judged before the cap; preview
+  tokens wrap past u64::MAX skipping zero/live tokens.
+- Login: identity length checked before whole-string scans;
+  remembered lookups reject over-cap values unscanned;
+  lexical_normalize no longer quadratic on deep `..` runs;
+  disambiguated labels stay unique through collision chains at
+  the length cap; identity sort uses a cached key.
+- Lock: batch/agent label disambiguation no longer clones the
+  skeleton set per row (quadratic at the shown cap); forged
+  node-id char counts bounded.
+- WM: persist serialize/deserialize membership checks are hash
+  sets, not quadratic scans at restore caps; EWMH and Wayland
+  sync refuse forged over-cap MRU/z (Wayland: all collections)
+  whole and quarantine refused upserts instead of counting a
+  stale twin as synced/focusable; workspace/monitor resolution
+  refuses over-cap forged collections unscanned; retile_all
+  caps distinct forged workspaces; framebuffer geometry
+  validates scale and clamps dimensions/pixels.
+- 26 new chief1141_* boundary tests pin the fixes.
+
 ### Chief 1111 cycle 2026-12-28 lane 1: Browser hostile-input audit
 
 AI-assisted, Roshan-directed. No new dependencies; CI off.
