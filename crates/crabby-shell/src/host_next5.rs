@@ -65,7 +65,7 @@ use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 
-use crate::host_exec::{ensure_dir, hash_hex, journal, write_scoped};
+use crate::host_exec::{ensure_dir, hash_hex, ipp_attr as ipp5_attr, journal, write_scoped};
 
 fn read_scoped_text(path: &Path, cap: usize) -> Result<Option<String>, String> {
     // Single-open bounded enforcement in core; vocabulary here.
@@ -2308,14 +2308,6 @@ pub fn ipp_subscription_send(op: u16) -> Result<(), String> {
     Err(format!(
         "ipp subscription op {op:#06x} refused: mutating subscription ops are plan-only in this executor"
     ))
-}
-
-fn ipp5_attr(out: &mut Vec<u8>, tag: u8, name: &str, value: &[u8]) {
-    out.push(tag);
-    out.extend_from_slice(&(name.len() as u16).to_be_bytes());
-    out.extend_from_slice(name.as_bytes());
-    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
-    out.extend_from_slice(value);
 }
 
 /// Typed-groups fixture: operation group (0x01) + printer
