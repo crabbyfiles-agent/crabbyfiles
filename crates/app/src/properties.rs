@@ -58,9 +58,25 @@
 
 use crate::*;
 use std::io::Read;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
+
+/// Append `item` to the metadata-strip report unless already
+/// listed (exact match, first-appearance order). The companion
+/// set keeps a many-file strip linear instead of rescanning
+/// `removed` per item; it clones only newly listed items.
+pub(crate) fn push_unique_removed(
+    removed: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    item: String,
+) {
+    if !seen.contains(item.as_str()) {
+        seen.insert(item.clone());
+        removed.push(item);
+    }
+}
 
 pub(crate) const PROP_TABS: [&str; 6] = [
     "prop.tab_general",
@@ -1854,6 +1870,7 @@ impl App {
             preserve_modified: dlg.tag_preserve_modified,
         };
         let mut removed: Vec<String> = Vec::new();
+        let mut removed_seen: HashSet<String> = HashSet::new();
         let mut failures = 0usize;
         let mut first_error = String::new();
         for path in &paths {
@@ -1868,9 +1885,7 @@ impl App {
             ) {
                 Ok(report) => {
                     for item in report.removed {
-                        if !removed.contains(&item) {
-                            removed.push(item);
-                        }
+                        push_unique_removed(&mut removed, &mut removed_seen, item);
                     }
                 }
                 Err(error) => {
@@ -5210,5 +5225,26 @@ mod tests {
         app.refresh_folder_custom_cache(&dir, std::slice::from_ref(&folder));
         assert!(!app.folder_icon_cache.borrow().contains_key(&folder));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief2141_push_unique_removed_first_appearance() {
+        let mut removed: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        // Batches as successive files report them: duplicates
+        // across batches drop, exact-match only (case differs
+        // stays), first-appearance order preserved.
+        for batch in [
+            vec!["EXIF", "GPS"],
+            vec!["GPS", "exif", "Comment"],
+            vec![],
+            vec!["EXIF", "Comment"],
+        ] {
+            for item in batch {
+                push_unique_removed(&mut removed, &mut seen, item.to_string());
+            }
+        }
+        assert_eq!(removed, ["EXIF", "GPS", "exif", "Comment"]);
+        assert_eq!(seen.len(), removed.len());
     }
 }

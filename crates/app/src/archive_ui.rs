@@ -896,6 +896,22 @@ pub(crate) fn extract_selected(
     extract_selected_progress(read, entries, dir, selected, dest, &mut |_, _| true)
 }
 
+/// True when `norm` is a selected row or lives under one
+/// (selected `docs` covers `docs/a.txt`, never `docs2/a.txt`;
+/// a trailing-slash selection covers only itself, exactly as
+/// the old per-entry scan over `selected` decided). Checking
+/// `norm` and each of its ancestor prefixes against the
+/// borrowed set is O(depth) hash lookups instead of a scan of
+/// every selection per archive entry.
+pub(crate) fn selected_covers(selected: &HashSet<&str>, norm: &str) -> bool {
+    if selected.contains(norm) {
+        return true;
+    }
+    norm.bytes()
+        .enumerate()
+        .any(|(i, b)| b == b'/' && selected.contains(&norm[..i]))
+}
+
 /// [`extract_selected`] with progress and cooperative
 /// cancellation between entries. The verify pass and the
 /// write pass each contribute half of the reported bytes;
@@ -920,6 +936,7 @@ pub(crate) fn extract_selected_progress(
     // not in the listing; core read_archive_entry enforces
     // ratio/caps for ZIP, and the total here bounds the rest.)
     let mut chosen: Vec<(usize, &ArchiveEntry, String)> = Vec::new();
+    let selected_refs: HashSet<&str> = selected.iter().map(String::as_str).collect();
     let mut budget = ExtractionBudget::default();
     for (index, entry) in entries.iter().enumerate() {
         let Some(norm) = normalize_entry_name(&entry.name) else {
@@ -928,12 +945,7 @@ pub(crate) fn extract_selected_progress(
         let Some(rest) = norm.strip_prefix(&prefix) else {
             continue;
         };
-        let chosen_row = selected.iter().any(|sel| {
-            norm == *sel
-                || norm
-                    .strip_prefix(sel.as_str())
-                    .is_some_and(|tail| tail.starts_with('/'))
-        });
+        let chosen_row = selected_covers(&selected_refs, &norm);
         if !chosen_row {
             continue;
         }
@@ -4434,6 +4446,46 @@ mod tests {
         assert!(!dest.join("docs/other.txt").exists());
         assert!(!dest.join("docs2/report.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief2141_rows_order_and_selected_covers() {
+        // rows_for ordering (dirs first, case-insensitive name,
+        // full-path tie-break) is pinned here; the sort itself
+        // already lives in the core tree build, lowercase-once.
+        let entries = vec![
+            entry("b.txt", 1, false),
+            entry("README.md", 1, false),
+            entry("Bdir/y.txt", 1, false),
+            entry("A.txt", 1, false),
+            entry("Readme.md", 1, false),
+            entry("adir/x.txt", 1, false),
+        ];
+        let names: Vec<String> = rows_for(&entries, "")
+            .iter()
+            .map(|r| r.name.clone())
+            .collect();
+        assert_eq!(names, ["adir", "Bdir", "A.txt", "b.txt", "README.md", "Readme.md"]);
+        assert!(rows_for(&[], "").is_empty());
+
+        let selected: HashSet<&str> = ["docs", "top.txt", "slash/"].into();
+        assert!(selected_covers(&selected, "docs"));
+        assert!(selected_covers(&selected, "docs/deep/a.txt"));
+        assert!(!selected_covers(&selected, "docs2/a.txt"));
+        assert!(!selected_covers(&selected, "doc"));
+        assert!(selected_covers(&selected, "top.txt"));
+        assert!(!selected_covers(&selected, "top.txt.bak"));
+        // Trailing-slash selection covers only itself, as the
+        // old scan decided.
+        assert!(selected_covers(&selected, "slash/"));
+        assert!(!selected_covers(&selected, "slash/a.txt"));
+        assert!(!selected_covers(&HashSet::new(), "docs/a.txt"));
+        let empty_sel: HashSet<&str> = [""].into();
+        assert!(selected_covers(&empty_sel, ""));
+        // Empty selection covers slash-led names only, exactly
+        // as the old strip-prefix scan decided.
+        assert!(selected_covers(&empty_sel, "/a.txt"));
+        assert!(!selected_covers(&empty_sel, "a.txt"));
     }
 
     #[test]
