@@ -246,6 +246,11 @@ pub enum SkipReason {
     },
     /// Delivery queue full while starting.
     QueueFull,
+    /// Generation counter exhausted (crafted/restored state
+    /// at u64::MAX): refusing the wake keeps the generation
+    /// a valid stale-completion token instead of reusing
+    /// u64::MAX for every later incarnation.
+    GenerationExhausted,
     /// Injected clock moved backwards; nothing mutated.
     ClockRegression,
 }
@@ -708,8 +713,15 @@ impl BackgroundHost {
                 }
             }
         }
-        tracked.generation = tracked.generation.saturating_add(1);
-        let generation = tracked.generation;
+        // Checked, never saturating: a saturated counter
+        // reuses u64::MAX forever, so a stale incarnation's
+        // completion/crash would match the new one. Refuse
+        // the wake fail-closed instead (decode also rejects
+        // u64::MAX, so this is defense in depth).
+        let Some(generation) = tracked.generation.checked_add(1) else {
+            return WakeOutcome::Skipped(SkipReason::GenerationExhausted);
+        };
+        tracked.generation = generation;
         tracked.state = HostState::Starting {
             generation,
             since_ms: now_ms,
@@ -1182,6 +1194,12 @@ impl BackgroundHost {
             let enabled = reader.bool()?;
             let granted = reader.strings(512, 128)?;
             let generation = reader.u64()?;
+            if generation == u64::MAX {
+                // No fresh generation remains; accepting it
+                // would make every later incarnation reuse
+                // the same stale-completion token.
+                return Err("background state generation exhausted".to_string());
+            }
             let listener_count = reader.u32()? as usize;
             if listener_count > MAX_LISTENERS_PER_EXTENSION {
                 return Err("background state listener cap".to_string());
@@ -2074,6 +2092,32 @@ mod tests {
         assert_eq!(
             validate_granted(&["b".into(), "a".into(), "b".into()]).unwrap(),
             vec!["a".to_string(), "b".to_string()]
+        );
+    }
+
+    #[test]
+    fn chief0711_generation_exhaustion_refuses_wake_and_decode() {
+        // Crafted state at u64::MAX: saturating_add reused
+        // MAX for every incarnation, so a stale completion
+        // matched the new start. Wake now refuses by name
+        // and decode rejects MAX outright.
+        let mut host = BackgroundHost::new();
+        host.register(ID_A, &mv3(), &granted(), true).unwrap();
+        host.tracked.get_mut(ID_A).unwrap().generation = u64::MAX;
+        assert_eq!(
+            host.install(ID_A, 1_000),
+            WakeOutcome::Skipped(SkipReason::GenerationExhausted)
+        );
+        assert_eq!(host.snapshot(ID_A).unwrap().state, HostState::Stopped);
+        let encoded = host.encode_state();
+        assert!(BackgroundHost::decode_state(&encoded).is_err());
+        // MAX-1 still gets exactly one fresh generation.
+        host.tracked.get_mut(ID_A).unwrap().generation = u64::MAX - 1;
+        assert_eq!(
+            host.install(ID_A, 2_000),
+            WakeOutcome::Started {
+                generation: u64::MAX
+            }
         );
     }
 }

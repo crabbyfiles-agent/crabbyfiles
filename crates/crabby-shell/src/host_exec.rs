@@ -163,7 +163,9 @@ pub fn scoped_dir(dir: &Path) -> Result<PathBuf, String> {
     Ok(dir.to_path_buf())
 }
 
-fn ensure_dir(dir: &Path) -> Result<(), String> {
+/// Create a scoped executor directory (validating before
+/// and after creation). Shared by the host-leg modules.
+pub(crate) fn ensure_dir(dir: &Path) -> Result<(), String> {
     scoped_dir(dir)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     scoped_dir(dir)?;
@@ -3272,6 +3274,31 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn ensure_dir_creates_scoped_and_refuses_unscoped() {
+        let base = temp_dir("ensure-dir");
+        let nested = base.join("a").join("b");
+        ensure_dir(&nested).unwrap();
+        assert!(nested.is_dir());
+        // Idempotent on an existing scoped directory.
+        ensure_dir(&nested).unwrap();
+        // Relative and parent-component paths refuse before
+        // any creation, with scoped_dir's vocabulary.
+        assert!(ensure_dir(Path::new("relative/dir"))
+            .unwrap_err()
+            .contains("is not absolute"));
+        assert!(ensure_dir(&base.join("..").join("escape"))
+            .unwrap_err()
+            .contains("parent-directory component"));
+        // A regular file in the path refuses, never replaced.
+        let file = base.join("file.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(ensure_dir(&file.join("child"))
+            .unwrap_err()
+            .contains("is not a directory"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

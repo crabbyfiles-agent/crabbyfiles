@@ -66,9 +66,13 @@ pub fn next_enabled(disabled: &[bool], current: usize, delta: isize) -> Option<u
     // even though an enabled one exists. At most n steps;
     // if the stepped cycle finds none, fall back to the
     // first enabled option (existence checked above).
+    // Normalize delta first: `i + delta` overflowed (panic
+    // in debug, wrap in release) for delta = isize::MAX/MIN.
+    // rem_euclid by n preserves the stepped cycle exactly.
+    let step = delta.rem_euclid(n as isize);
     let mut i = current.min(n - 1) as isize;
     for _ in 0..n {
-        i = (i + delta).rem_euclid(n as isize);
+        i = (i + step).rem_euclid(n as isize);
         if !disabled[i as usize] {
             return Some(i as usize);
         }
@@ -118,50 +122,89 @@ pub fn accept_matches(accept: &str, name: &str) -> bool {
     AcceptFilter::parse(accept).matches(name)
 }
 
-/// An `accept` list parsed once. `list_dir` used to
-/// re-split and re-lowercase every token for every file
-/// (files x tokens allocations, with `accept` coming from
-/// the page); the filter parses once and matches by
-/// extension only.
+/// Distinct `accept` tokens stored at most. Real accept
+/// lists name a handful of types; a page-supplied list
+/// past this is truncated fail-closed (later tokens match
+/// nothing) rather than stored and scanned per file.
+pub const MAX_ACCEPT_TOKENS: usize = 256;
+/// Tokens longer than this are ignored fail-closed: no
+/// directory-entry name (hence no extension) they could
+/// match is that long, and storing them is pure weight.
+pub const MAX_ACCEPT_TOKEN_BYTES: usize = 256;
+
+/// An `accept` list parsed once, indexed for matching.
+/// `list_dir` used to re-split and re-lowercase every
+/// token for every file (files x tokens allocations, with
+/// `accept` coming from the page), and even parsed-once
+/// matching scanned every token per file (100k tokens over
+/// a 10k-file directory is ~10^9 token checks). Tokens are
+/// now deduped, capped at [`MAX_ACCEPT_TOKENS`] distinct,
+/// and indexed by kind -- extension set, exact-MIME set,
+/// wildcard-kind set -- so matching one file is a few set
+/// lookups by its extension. Parsing itself is linear in
+/// the accept string the page already supplied.
 struct AcceptFilter {
-    /// `None` = empty accept, matches everything.
-    tokens: Option<Vec<String>>,
+    /// Empty accept (or a `*/*` token): matches everything.
+    match_all: bool,
+    /// Extensions from `.png`-style tokens, without the dot.
+    extensions: std::collections::HashSet<String>,
+    /// Exact MIME tokens (`image/png`).
+    mime_types: std::collections::HashSet<String>,
+    /// Wildcard kinds from `image/*`-style tokens.
+    kinds: std::collections::HashSet<String>,
 }
 
 impl AcceptFilter {
     fn parse(accept: &str) -> AcceptFilter {
         let accept = accept.trim();
-        AcceptFilter {
-            tokens: if accept.is_empty() {
-                None
-            } else {
-                Some(
-                    accept
-                        .split(',')
-                        .map(|t| t.trim().to_ascii_lowercase())
-                        .collect(),
-                )
-            },
+        let mut filter = AcceptFilter {
+            match_all: accept.is_empty(),
+            extensions: std::collections::HashSet::new(),
+            mime_types: std::collections::HashSet::new(),
+            kinds: std::collections::HashSet::new(),
+        };
+        if filter.match_all {
+            return filter;
         }
+        let mut distinct = 0usize;
+        for raw in accept.split(',') {
+            if distinct >= MAX_ACCEPT_TOKENS {
+                break;
+            }
+            let tok = raw.trim();
+            if tok.len() > MAX_ACCEPT_TOKEN_BYTES {
+                continue;
+            }
+            let tok = tok.to_ascii_lowercase();
+            if tok == "*/*" {
+                filter.match_all = true;
+                // Keep parsing nothing else: match-all
+                // already decides every file.
+                break;
+            }
+            let inserted = if let Some(ext) = tok.strip_prefix('.') {
+                filter.extensions.insert(ext.to_string())
+            } else if let Some(kind) = tok.strip_suffix("/*") {
+                filter.kinds.insert(kind.to_string())
+            } else {
+                filter.mime_types.insert(tok)
+            };
+            if inserted {
+                distinct += 1;
+            }
+        }
+        filter
     }
 
     fn matches(&self, name: &str) -> bool {
-        let Some(tokens) = &self.tokens else {
+        if self.match_all {
             return true;
-        };
+        }
         let lower = name.to_ascii_lowercase();
         let ext = lower.rsplit('.').next().unwrap_or("");
-        tokens.iter().any(|tok| {
-            if let Some(want_ext) = tok.strip_prefix('.') {
-                ext == want_ext
-            } else if tok == "*/*" {
-                true
-            } else if let Some(kind) = tok.strip_suffix("/*") {
-                mime_kind(ext) == Some(kind)
-            } else {
-                mime_for_ext(ext) == Some(tok.as_str())
-            }
-        })
+        self.extensions.contains(ext)
+            || mime_kind(ext).is_some_and(|kind| self.kinds.contains(kind))
+            || mime_for_ext(ext).is_some_and(|mime| self.mime_types.contains(mime))
     }
 }
 
@@ -334,5 +377,44 @@ mod tests {
         assert!(filter.matches("a.PNG"));
         assert!(filter.matches("a.webp"));
         assert!(!filter.matches("a.mp3"));
+    }
+
+    #[test]
+    fn chief0711_next_enabled_extreme_delta_and_accept_cap() {
+        // isize::MAX/MIN delta overflowed `i + delta`
+        // (panic in debug, wrap in release); normalized
+        // rem_euclid preserves the stepped cycle.
+        let d = [false, true, false, true];
+        for delta in [isize::MAX, isize::MIN] {
+            let got = next_enabled(&d, 0, delta).expect("enabled exists");
+            assert!(!d[got], "delta {delta} landed on disabled {got}");
+        }
+        // Exact: MAX mod 4 = 3, MIN mod 4 = 0 (euclid).
+        assert_eq!(next_enabled(&d, 0, isize::MAX), Some(2));
+        assert_eq!(next_enabled(&[true, false], 0, isize::MIN), Some(1));
+        // Accept tokens: deduped, capped, indexed. 100k
+        // distinct tokens store at most MAX_ACCEPT_TOKENS;
+        // tokens past the cap match nothing (fail-closed),
+        // tokens inside it still match by extension/MIME/kind.
+        let mut accept = String::from(".png, image/*, application/pdf");
+        for i in 0..100_000 {
+            accept.push_str(&format!(", .ext{i}"));
+        }
+        let filter = AcceptFilter::parse(&accept);
+        let stored = filter.extensions.len() + filter.mime_types.len() + filter.kinds.len();
+        assert!(stored <= MAX_ACCEPT_TOKENS, "{stored}");
+        assert!(filter.matches("a.png"));
+        assert!(filter.matches("a.webp"));
+        assert!(filter.matches("a.pdf"));
+        assert!(!filter.matches("a.ext99999"));
+        // Duplicates do not consume the distinct budget:
+        // a real token after 100k repeats still lands.
+        let mut accept = ".png,".repeat(100_000);
+        accept.push_str(".jpg");
+        assert!(accept_matches(&accept, "a.jpg"));
+        // Over-long tokens are ignored, not stored.
+        let long = format!(".{}", "x".repeat(10_000));
+        assert!(!accept_matches(&long, "a.png"));
+        assert!(accept_matches(&format!("{long},.png"), "a.png"));
     }
 }
