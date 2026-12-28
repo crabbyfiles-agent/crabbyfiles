@@ -6,6 +6,20 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 2341 cycle 2026-12-27: Explorer/catalog linear-time bundle
+
+- Quadratic scans removed, semantics preserved: HTTP autoindex
+  listing dedup and remote "New folder" name probing
+  (`crates/app/src/network.rs`), Trash checked-set pruning on
+  refresh (`crates/app/src/trash_ui.rs`), staged organize-move
+  undo-source recovery (`crates/app/src/folder_tools.rs`),
+  address-bar completion-cycle dedup
+  (`crates/core/src/path_input.rs`), keyboard-drag destination
+  exclusion (`crates/app/src/depth_ui.rs`), and cleanup dialog
+  row grouping plus per-category checked counts, which run on
+  every draw/click/keypress (`crates/app/src/cleanup_ui.rs`).
+  First-occurrence/first-move wins and all orderings unchanged;
+  pinning tests added per site. No new dependencies.
 ### Chief 2341 cycle 2026-12-27: Browser -- array/encoding amplification caps, merge sort, typed-array length overflow
 
 - Next hostile-page sites in the own JS engine
