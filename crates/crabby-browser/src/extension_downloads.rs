@@ -812,6 +812,14 @@ impl ExtensionDownloads {
         options: &DownloadOptions,
         now_ms: i64,
     ) -> Result<(DownloadItem, Vec<DownloadChange>), String> {
+        // i64::MAX is the exhausted sentinel, never issued:
+        // crafted state at MAX made `next_id += 1` panic in
+        // debug / wrap to a negative id in release. State
+        // at MAX loads and refuses here, so issued state
+        // always round-trips.
+        if self.next_id == i64::MAX {
+            return Err("download id counter exhausted".into());
+        }
         let url = validate_download_url(&options.url)?;
         let method = match options.method.as_deref() {
             None => "GET".to_string(),
@@ -2450,5 +2458,19 @@ mod tests {
                 ..DownloadQuery::default()
             });
         }
+    }
+
+    #[test]
+    fn chief0841_download_id_exhaustion_fail_closed() {
+        let mut downloads = ExtensionDownloads::new();
+        downloads.next_id = i64::MAX - 1;
+        let (item, _) = downloads
+            .create(&options("https://e.example/a.zip"), 1_000)
+            .unwrap();
+        assert_eq!(item.id, i64::MAX - 1);
+        let mut restored = ExtensionDownloads::from_state(&downloads.save_state()).unwrap();
+        assert!(restored
+            .create(&options("https://e.example/b.zip"), 2_000)
+            .is_err());
     }
 }
