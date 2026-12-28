@@ -1393,10 +1393,50 @@ pub fn search(query: &str, all: &[(Category, Row)]) -> Vec<SearchHit> {
     // token must not crowd out a distinct AND token, and
     // more than 16 distinct tokens is refused rather than
     // silently truncated into a broader search.
+    // Tokenize the raw query and fold per token: folding the
+    // whole query first allocated the full (uncapped) query
+    // before the 4096-token cap applied. `fold` is per-char
+    // and never creates or removes whitespace, so raw tokens
+    // fold to exactly the old folded-query tokens; a token
+    // that folds away entirely (combining marks only) is
+    // skipped without consuming a cap slot, as before.
+    // Folding is chunked with an output bound: a token whose
+    // folded form exceeds 1024 chars cannot match any field
+    // (label/desc/id fold from 512 chars; keywords and
+    // category labels are short statics), so the AND search
+    // is empty — the same result, without allocating the
+    // hostile token.
+    fn fold_token(raw: &str) -> Option<String> {
+        use crate::settings_bundle::fold;
+        let mut out = String::new();
+        let mut chars = raw.chars();
+        loop {
+            let chunk: String = chars.by_ref().take(256).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            out.push_str(&fold(&chunk));
+            if out.chars().count() > 1024 {
+                return None;
+            }
+        }
+        Some(out)
+    }
     let mut tokens: Vec<String> = Vec::new();
-    for token in fold(query).split_whitespace().take(4096) {
-        if !tokens.iter().any(|t| t == token) {
-            tokens.push(token.to_string());
+    let mut seen_tokens = 0usize;
+    for raw in query.split_whitespace() {
+        if seen_tokens >= 4096 {
+            break;
+        }
+        let Some(token) = fold_token(raw) else {
+            return Vec::new();
+        };
+        if token.is_empty() {
+            continue;
+        }
+        seen_tokens += 1;
+        if !tokens.contains(&token) {
+            tokens.push(token);
             if tokens.len() > 16 {
                 return Vec::new();
             }
@@ -1415,52 +1455,69 @@ pub fn search(query: &str, all: &[(Category, Row)]) -> Vec<SearchHit> {
     fn fold_capped(s: &str) -> String {
         fold(&s.chars().take(512).collect::<String>())
     }
-    let mut hits: Vec<SearchHit> = all
-        .iter()
-        .take(16_384)
-        .filter(|(_, r)| !r.id.ends_with(".__header"))
-        .filter_map(|(cat, r)| {
-            let label = fold_capped(&r.label);
-            let desc = fold_capped(&r.desc);
-            let id = fold_capped(&r.id);
-            let keywords =
-                r.id.strip_prefix("ext.")
-                    .and_then(|rest| rest.split('.').next())
-                    .and_then(page_for_module)
+    // Category labels (16 categories x languages) and module
+    // keywords are row-invariant: fold them once per search,
+    // not once per row (this runs per draw frame).
+    let cat_labels: [String; 16] = Category::ALL.map(|cat| {
+        Lang::ALL
+            .iter()
+            .map(|l| fold(category_label(cat, *l)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+    let mut keywords_cache: std::collections::HashMap<&str, String> =
+        std::collections::HashMap::new();
+    let mut hits: Vec<SearchHit> = Vec::new();
+    for (cat, r) in all.iter().take(16_384) {
+        if r.id.ends_with(".__header") {
+            continue;
+        }
+        let label = fold_capped(&r.label);
+        let desc = fold_capped(&r.desc);
+        let id = fold_capped(&r.id);
+        let module =
+            r.id.strip_prefix("ext.")
+                .and_then(|rest| rest.split('.').next());
+        let keywords: &str = match module {
+            Some(module) => keywords_cache.entry(module).or_insert_with(|| {
+                page_for_module(module)
                     .map(|p| fold(p.keywords))
-                    .unwrap_or_default();
-            let cat_labels = Lang::ALL
-                .iter()
-                .map(|l| fold(category_label(*cat, *l)))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let mut total = 0u32;
-            for tok in &tokens {
-                let score = if label.starts_with(tok.as_str()) {
-                    100
-                } else if label.contains(tok.as_str()) {
-                    60
-                } else if keywords
-                    .split_whitespace()
-                    .any(|k| k.starts_with(tok.as_str()))
-                {
-                    45
-                } else if desc.contains(tok.as_str()) || id.contains(tok.as_str()) {
-                    30
-                } else if cat_labels.contains(tok.as_str()) {
-                    10
-                } else {
-                    return None;
-                };
-                total += score;
-            }
-            Some(SearchHit {
+                    .unwrap_or_default()
+            }),
+            None => "",
+        };
+        let cat_index = Category::ALL.iter().position(|c| c == cat).unwrap_or(0);
+        let cat_labels = &cat_labels[cat_index];
+        let mut total = 0u32;
+        let mut matched = true;
+        for tok in &tokens {
+            let score = if label.starts_with(tok.as_str()) {
+                100
+            } else if label.contains(tok.as_str()) {
+                60
+            } else if keywords
+                .split_whitespace()
+                .any(|k| k.starts_with(tok.as_str()))
+            {
+                45
+            } else if desc.contains(tok.as_str()) || id.contains(tok.as_str()) {
+                30
+            } else if cat_labels.contains(tok.as_str()) {
+                10
+            } else {
+                matched = false;
+                break;
+            };
+            total += score;
+        }
+        if matched {
+            hits.push(SearchHit {
                 category: *cat,
                 row: r.clone(),
                 score: total,
-            })
-        })
-        .collect();
+            });
+        }
+    }
     // Deterministic even for duplicate labels/ids in a
     // caller-supplied corpus: score, label, category, id.
     hits.sort_by(|a, b| {
@@ -5077,5 +5134,26 @@ mod proof19_tests {
         assert!(search(&query, &all).is_empty(), "AND token crowded out");
         let query = format!("{}magnifier", "magnifier ".repeat(16));
         assert!(!search(&query, &all).is_empty(), "dupes broke search");
+    }
+
+    #[test]
+    fn chief2341_search_token_bounds_and_caches() {
+        let all: Vec<(Category, Row)> = Category::ALL
+            .iter()
+            .flat_map(|cat| category_rows(*cat).into_iter().map(move |r| (*cat, r)))
+            .collect();
+        // Combining-mark-only tokens fold away and do not
+        // consume the 4096-token cap or crowd out the real
+        // token after them.
+        let query = format!("{} magnifier", "\u{301} ".repeat(5000));
+        assert!(!search(&query, &all).is_empty());
+        // A token past the folded bound cannot match any
+        // field: empty, not a broader search.
+        let query = format!("magnifier {}", "x".repeat(5000));
+        assert!(search(&query, &all).is_empty());
+        // Category-label and keyword matches still land
+        // through the per-search caches.
+        assert!(!search("wifi", &all).is_empty());
+        assert!(!search("pantalla", &all).is_empty());
     }
 }

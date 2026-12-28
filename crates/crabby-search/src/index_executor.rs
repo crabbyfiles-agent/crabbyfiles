@@ -1422,12 +1422,64 @@ fn ascii_folded_eq(hay: &[u8], needle: &[u8]) -> bool {
             .all(|(h, n)| h.to_ascii_lowercase() == *n)
 }
 
-fn ascii_folded_contains(hay: &[u8], needle: &[u8]) -> bool {
-    needle.is_empty()
-        || (needle.len() <= hay.len()
-            && hay
-                .windows(needle.len())
-                .any(|w| ascii_folded_eq(w, needle)))
+/// A needle prepared once per query for linear-time
+/// substring search over ASCII-folded haystack bytes
+/// (Knuth-Morris-Pratt). The naive windows scan is
+/// quadratic on near-match input (`a^511+b` against a
+/// 1024-char `a…` path, per entry over up to 200k
+/// entries; likewise clipboard bodies). The needle is
+/// stored as given (callers pass it already lowercased);
+/// haystack bytes fold via `to_ascii_lowercase`, so a
+/// non-ASCII needle byte never equals an ASCII haystack
+/// byte, exactly as the windows scan behaved. An empty
+/// needle matches everywhere; callers whose contract
+/// differs guard before calling.
+pub(crate) struct FoldedNeedle {
+    needle: Vec<u8>,
+    lps: Vec<usize>,
+}
+
+impl FoldedNeedle {
+    pub(crate) fn new(needle: &[u8]) -> Self {
+        let mut lps = vec![0usize; needle.len()];
+        let mut len = 0usize;
+        for i in 1..needle.len() {
+            while len > 0 && needle[i] != needle[len] {
+                len = lps[len - 1];
+            }
+            if needle[i] == needle[len] {
+                len += 1;
+            }
+            lps[i] = len;
+        }
+        Self {
+            needle: needle.to_vec(),
+            lps,
+        }
+    }
+
+    pub(crate) fn contains_in(&self, hay: &[u8]) -> bool {
+        if self.needle.is_empty() {
+            return true;
+        }
+        if self.needle.len() > hay.len() {
+            return false;
+        }
+        let mut matched = 0usize;
+        for &byte in hay {
+            let byte = byte.to_ascii_lowercase();
+            while matched > 0 && byte != self.needle[matched] {
+                matched = self.lps[matched - 1];
+            }
+            if byte == self.needle[matched] {
+                matched += 1;
+                if matched == self.needle.len() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Allocation-free [`query_entry_score_folded`] for an
@@ -1440,6 +1492,7 @@ fn ascii_folded_contains(hay: &[u8], needle: &[u8]) -> bool {
 fn query_entry_score_ascii(
     rel_path: &str,
     terms: &[String],
+    needles: &[FoldedNeedle],
     ext_suffix: Option<&str>,
 ) -> Option<i64> {
     debug_assert!(rel_path.is_ascii());
@@ -1452,21 +1505,18 @@ fn query_entry_score_ascii(
             return None;
         }
     }
-    if !terms
-        .iter()
-        .all(|t| ascii_folded_contains(rel_path.as_bytes(), t.as_bytes()))
-    {
+    if !needles.iter().all(|n| n.contains_in(rel_path.as_bytes())) {
         return None;
     }
     let mut score: i64 = 0;
-    for t in terms {
+    for (t, needle) in terms.iter().zip(needles) {
         if ascii_folded_eq(name.as_bytes(), t.as_bytes()) {
             score += 100;
         } else if name.len() >= t.len()
             && ascii_folded_eq(&name.as_bytes()[..t.len()], t.as_bytes())
         {
             score += 60;
-        } else if ascii_folded_contains(name.as_bytes(), t.as_bytes()) {
+        } else if needle.contains_in(name.as_bytes()) {
             score += 40;
         } else {
             score += 10;
@@ -1521,6 +1571,11 @@ pub fn query_manifests(
         }
     }
     let ext_suffix = ext.as_ref().map(|e| format!(".{e}"));
+    // KMP automata per term, prepared once for all entries.
+    let needles: Vec<FoldedNeedle> = terms
+        .iter()
+        .map(|t| FoldedNeedle::new(t.as_bytes()))
+        .collect();
     // Bounded top-`limit` selection: at most `limit` hits
     // are ever retained, however many entries match. The
     // heap holds the current best set with the worst of
@@ -1584,7 +1639,7 @@ pub fn query_manifests(
                 continue;
             }
             let score = if e.rel_path.is_ascii() {
-                query_entry_score_ascii(&e.rel_path, &terms, ext_suffix.as_deref())
+                query_entry_score_ascii(&e.rel_path, &terms, &needles, ext_suffix.as_deref())
             } else {
                 fold_lowercase_into(&mut folded_path, &e.rel_path);
                 query_entry_score_folded(&folded_path, &terms, ext_suffix.as_deref())
@@ -2878,8 +2933,12 @@ mod tests {
                         "folded {rel:?} {terms:?} {ext:?}"
                     );
                     if rel.is_ascii() {
+                        let needles: Vec<FoldedNeedle> = terms
+                            .iter()
+                            .map(|t| FoldedNeedle::new(t.as_bytes()))
+                            .collect();
                         assert_eq!(
-                            query_entry_score_ascii(rel, terms, ext),
+                            query_entry_score_ascii(rel, terms, &needles, ext),
                             expected,
                             "ascii {rel:?} {terms:?} {ext:?}"
                         );
@@ -4159,5 +4218,47 @@ mod chief2141_lane3_tests {
         assert!(roots[1].manifest.entries.is_empty());
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn chief2341_folded_needle_matches_naive_reference() {
+        fn naive(hay: &[u8], needle: &[u8]) -> bool {
+            needle.is_empty()
+                || (needle.len() <= hay.len()
+                    && hay.windows(needle.len()).any(|w| {
+                        w.iter()
+                            .zip(needle)
+                            .all(|(h, n)| h.to_ascii_lowercase() == *n)
+                    }))
+        }
+        let hays: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            b"a".to_vec(),
+            b"AbAbAb".to_vec(),
+            format!("{}b", "a".repeat(600)).into_bytes(),
+            "a".repeat(600).into_bytes(),
+            b"Docs/Report.PDF".to_vec(),
+            b"aaaaabaaaaac".to_vec(),
+        ];
+        let needles: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            b"a".to_vec(),
+            b"ab".to_vec(),
+            b"abab".to_vec(),
+            format!("{}b", "a".repeat(511)).into_bytes(),
+            format!("{}c", "a".repeat(511)).into_bytes(),
+            b"report.pdf".to_vec(),
+            "äpfel".as_bytes().to_vec(),
+            b"longer-than-any-haystack-needle".to_vec(),
+        ];
+        for hay in &hays {
+            for needle in &needles {
+                assert_eq!(
+                    FoldedNeedle::new(needle).contains_in(hay),
+                    naive(hay, needle),
+                    "hay {hay:?} needle {needle:?}"
+                );
+            }
+        }
     }
 }

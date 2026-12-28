@@ -1223,6 +1223,19 @@ impl Provider for ClipboardProvider {
                 .map(|e| self.entry_item(e, state.status, state.now_unix))
                 .collect();
         }
+        // KMP automata for ASCII body tokens, prepared once
+        // per query: anchored candidate search is still
+        // quadratic when the first byte is everywhere
+        // (`a^511+b` over an `a^65536` body, per entry).
+        let body_needles: Vec<Option<crate::index_executor::FoldedNeedle>> = tokens
+            .iter()
+            .map(|t| {
+                let effective = t.strip_prefix('-').filter(|n| !n.is_empty()).unwrap_or(t);
+                effective
+                    .is_ascii()
+                    .then(|| crate::index_executor::FoldedNeedle::new(effective.as_bytes()))
+            })
+            .collect();
         // Title-side scoring tokenises the query once and
         // scores borrowed fields: re-tokenising and
         // building a probe item per entry allocated an id,
@@ -1276,18 +1289,19 @@ impl Provider for ClipboardProvider {
             // Negated tokens (`-draft`) must exclude on body
             // too: rank_hint bypasses generic scoring, whose
             // negation only sees title/subtitle/keywords.
-            let contains = |t: &str| -> bool {
-                if t.is_ascii() {
-                    contains_ascii_case_insensitive(prefix.as_bytes(), t.as_bytes())
-                } else {
-                    folded_prefix.contains(t)
+            let contains = |idx: usize, t: &str| -> bool {
+                match &body_needles[idx] {
+                    // Empty effective token never matches, as
+                    // the old anchored helper behaved.
+                    Some(needle) => !t.is_empty() && needle.contains_in(prefix.as_bytes()),
+                    None => folded_prefix.contains(t),
                 }
             };
-            let body_match = tokens.iter().all(|t| {
+            let body_match = tokens.iter().enumerate().all(|(idx, t)| {
                 if let Some(neg) = t.strip_prefix('-').filter(|n| !n.is_empty()) {
-                    !contains(neg)
+                    !contains(idx, neg)
                 } else {
-                    contains(t)
+                    contains(idx, t)
                 }
             }) && tokens.iter().any(|t| !t.starts_with('-'));
             // Judge title/keyword fuzzy on borrowed fields
@@ -1412,19 +1426,19 @@ fn clipboard_probe_subtitle(kind: crabby_clipboard::EntryKind, pinned: bool) -> 
     }
 }
 
-/// Case-insensitive ASCII substring search anchored on
-/// first-byte candidates: the naive windows() scan is
-/// quadratic for a long near-match token over `aaaa…` text.
+/// Case-insensitive ASCII substring search (KMP; see
+/// `FoldedNeedle`). Anchoring on first-byte candidates was
+/// still quadratic for a long near-match token over
+/// `aaaa…` text. Empty needle never matches here, unlike
+/// the manifest helper. Hot paths prepare the needle once
+/// per query instead of calling this per entry.
+#[cfg(test)]
 fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
+    if needle.is_empty() {
         return false;
     }
-    let first = needle[0].to_ascii_lowercase();
-    haystack
-        .iter()
-        .enumerate()
-        .filter(|(i, b)| b.to_ascii_lowercase() == first && i + needle.len() <= haystack.len())
-        .any(|(i, _)| haystack[i..i + needle.len()].eq_ignore_ascii_case(needle))
+    let folded: Vec<u8> = needle.iter().map(|b| b.to_ascii_lowercase()).collect();
+    crate::index_executor::FoldedNeedle::new(&folded).contains_in(haystack)
 }
 
 /// First ASCII-case-insensitive occurrence of `needle`
@@ -3386,5 +3400,21 @@ mod chief1341_lane2_tests {
             assert_eq!(first.len(), 1, "query {query:?}");
             assert_eq!(first, second, "query {query:?}");
         }
+    }
+
+    #[test]
+    fn chief2341_ascii_contains_near_match_linear() {
+        let hay = "a".repeat(65_536);
+        assert!(!contains_ascii_case_insensitive(
+            hay.as_bytes(),
+            format!("{}b", "a".repeat(511)).as_bytes()
+        ));
+        let hay = format!("{}B", "A".repeat(65_535));
+        assert!(contains_ascii_case_insensitive(
+            hay.as_bytes(),
+            format!("{}b", "a".repeat(511)).as_bytes()
+        ));
+        assert!(!contains_ascii_case_insensitive(b"abc", b""));
+        assert!(contains_ascii_case_insensitive(b"xxAbCyy", b"ABC"));
     }
 }

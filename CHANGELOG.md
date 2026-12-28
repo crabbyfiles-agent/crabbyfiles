@@ -6,6 +6,47 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 2341 cycle 2026-12-27 lane 5: Shell/Search/notifications -- quadratic and hostile-amplification bundle
+
+Semantics-preserving throughout (AI-assisted,
+Roshan-directed); each site has a pinning test.
+
+- Shell indexer (`host_exec`): the previous index (16 MiB
+  file, uncapped line count) is hash-indexed by rel with
+  first-duplicate hash and duplicate-aware removed count
+  preserved, instead of a linear find per fresh file plus
+  a previous x entries removed scan; query keeps only the
+  count and first 20 matches it ever shows; tokenising
+  checks length before folding and dedupes via a set.
+- Settings search classification (`settings_search`):
+  the normalized path, folded path/basename, and extension
+  are prepared once per classify instead of re-normalizing,
+  re-folding, and re-counting per exclusion (up to 256);
+  glob cap scans stop at cap+1 chars. Forged un-normalized
+  patterns/roots, basename-glob matching past the path cap,
+  and Unicode fold expansion are pinned.
+- Settings registry search: raw-tokenize with bounded
+  per-token folding (an over-1024-char folded token cannot
+  match any field and refuses the AND search whole, as
+  before), category labels and module keywords folded once
+  per search instead of per row per frame.
+- Start menu: all-apps grouping folds labels once
+  (cached key) and dedupes via a hash set; Start search
+  ranking reuses the folded label as its sort key.
+- Desktop scan: entries stream through a bounded top-120
+  heap (exact stable-sort-then-truncate output) instead of
+  collecting and sorting the whole directory; sort keys
+  fold names once.
+- Search (`crabby-search`): manifest term matching and
+  clipboard body matching use a KMP automaton prepared
+  once per query; the naive/anchored scans were quadratic
+  on near-match input (`a^511+b` over `a...` paths/bodies).
+  Empty-needle contracts of both callers are preserved.
+- Notifications: empty-digest prune and no-expiry tick no
+  longer rebuild maps / move the whole inbox every event
+  loop iteration (history-cap truncation preserved);
+  selection pruning skips the app-id set when nothing is
+  collapsed.
 ### Chief 2341 cycle 2026-12-27 lane 4: Backup+Office+Store -- quadratic scans indexed
 
 Semantics-preserving throughout (first-match / first-spelling /
