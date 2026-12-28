@@ -769,6 +769,13 @@ impl Json {
             Some('{') => {
                 *pos += 1;
                 let mut entries: Vec<(String, Json)> = Vec::new();
+                // Duplicate-key membership set: rescanning the
+                // entries per key was quadratic in the key
+                // count, and a hostile import object can carry
+                // tens of thousands of tiny keys inside the
+                // byte cap. The refusal (and its position,
+                // before the value is parsed) is unchanged.
+                let mut seen_keys: HashSet<String> = HashSet::new();
                 Json::skip_ws(chars, pos);
                 if chars.get(*pos) == Some(&'}') {
                     *pos += 1;
@@ -780,7 +787,7 @@ impl Json {
                         Json::Str(key) => key,
                         _ => return Err("backup set import object key wants a string".into()),
                     };
-                    if entries.iter().any(|(k, _)| k == &key) {
+                    if !seen_keys.insert(key.clone()) {
                         return Err(format!("backup set import repeats field {key:?}; refusing"));
                     }
                     Json::skip_ws(chars, pos);
@@ -1178,6 +1185,24 @@ mod tests {
         assert!(BackupSet::import_json("{\"format\": true}").is_err());
         assert!(BackupSet::import_json(&format!("{json} junk")).is_err());
         assert!(BackupSet::parse_spec("S;J|~/Documents|/media/x?token=<redacted>").is_err());
+    }
+
+    #[test]
+    fn chief0541_import_json_duplicate_key_after_many_keys_refuses() {
+        // Duplicate detection is by membership set now; a
+        // repeat after many distinct keys (and inside a
+        // nested object) still refuses by name, before the
+        // repeated value is even parsed.
+        let mut json = String::from("{");
+        for i in 0..2000 {
+            json.push_str(&format!("\"k{i}\": {i},"));
+        }
+        json.push_str("\"k7\": not-json}");
+        let err = BackupSet::import_json(&json).unwrap_err();
+        assert!(err.contains("repeats field \"k7\""), "{err}");
+        let nested = "{\"outer\": {\"a\": 1, \"b\": 2, \"a\": 3}}";
+        let err = BackupSet::import_json(nested).unwrap_err();
+        assert!(err.contains("repeats field \"a\""), "{err}");
     }
 
     #[test]

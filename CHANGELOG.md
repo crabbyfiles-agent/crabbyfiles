@@ -6,6 +6,47 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0541 cycle 2026-12-28 lane 5: Backup+Office+Store -- quadratic-scan bundle
+
+AI-assisted, Roshan-directed. Semantics-preserving
+(first-match and ordering exact); no new dependencies.
+
+- Backup: set-import JSON duplicate-key detection uses a
+  membership set instead of rescanning object entries per
+  key (a hostile object can carry tens of thousands of
+  tiny keys inside the byte cap; refusal position and
+  wording unchanged). Shared-store migration retire walks
+  a per-job chunk index built once instead of rescanning
+  the union and donor lists per job (jobs x chunks x
+  donors), with snapshot dirs by first-match map; retire
+  order per job is unchanged.
+- Office: data-connections duplicate-source audit uses
+  source-count/first-index maps instead of three rescans
+  per entry; presenter/transition missing-slide audits
+  probe a present-slide set instead of every entry per
+  slide. Sheet dropdown choices dedup via a folded set
+  and stop scanning the list range once the item cap is
+  full; workbook recalc missing-sheet detection uses
+  folded sets. ODS import groups style:map marks and
+  content-validation refs through hash indexes (marks
+  cap at 1M) keeping first-encounter order and
+  first-ref-wins. XLSX/ODS sheet-name claiming uses a
+  folded used-set plus a per-base suffix hint instead of
+  rescanning used names and restarting suffix search per
+  duplicate; ODP/ODT automatic-style interning reuses the
+  hashed `intern_style` table (ids unchanged).
+- Store: reviews and gift-plan decode duplicate/active
+  (resp. planned) checks use membership sets instead of
+  rescanning entries per record; refusal order and the
+  rejected/cancelled non-blocking semantics are unchanged.
+- Pinning tests: 12 new `chief0541` tests covering
+  duplicate JSON keys after many keys, exact per-job
+  retire counts, duplicate-source lines, first-12 missing
+  slides/transitions, dropdown cap/order, missing-sheet
+  case folding, sheet-name suffix/case claiming, ODP/ODT
+  style ids, ODS CF/DV grouping boxes and first-ref-wins,
+  and rejected/cancelled decode non-blocking.
+
 ### Chief 0211 cycle 2026-12-28 lane 2: Explorer/catalog -- hostile-amplification and quadratic bundle
 
 AI-assisted, Roshan-directed. Semantics-preserving except

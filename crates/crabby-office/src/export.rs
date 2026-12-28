@@ -38,7 +38,7 @@
 //! grid (column XFD / row 1048576) are dropped, and characters
 //! XML 1.0 cannot represent are stripped.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crabby_core::ZipWriter;
 
@@ -565,10 +565,41 @@ pub fn export_docx(doc: &Document) -> Vec<u8> {
 
 // ---------------- XLSX ----------------
 
+/// Claim `base` (or its first free `candidate(base, n)`
+/// suffix form, n from 2) against the folded used-name
+/// set. Scanning the used list per candidate -- and
+/// restarting the suffix search at 2 for every duplicate
+/// base -- was quadratic in the sheet count for
+/// many-same-name workbooks. The per-base suffix hint
+/// only skips candidates already found occupied (names
+/// are never freed), so the claimed name is exactly the
+/// one the old scan picked.
+fn claim_sheet_name(
+    base: &str,
+    used: &mut HashSet<String>,
+    next_suffix: &mut HashMap<String, u32>,
+    candidate: impl Fn(&str, u32) -> String,
+) -> String {
+    if used.insert(base.to_ascii_lowercase()) {
+        return base.to_string();
+    }
+    let folded_base = base.to_ascii_lowercase();
+    let mut n = next_suffix.get(&folded_base).copied().unwrap_or(2);
+    loop {
+        let name = candidate(base, n);
+        n += 1;
+        if used.insert(name.to_ascii_lowercase()) {
+            next_suffix.insert(folded_base, n);
+            return name;
+        }
+    }
+}
+
 /// Excel sheet names: at most 31 chars, none of `[]:*?/\`,
 /// not blank, unique case-insensitively within the workbook.
 fn sheet_names(sheets: &[Sheet]) -> Vec<String> {
-    let mut used: Vec<String> = Vec::new();
+    let mut used: HashSet<String> = HashSet::new();
+    let mut next_suffix: HashMap<String, u32> = HashMap::new();
     let mut names = Vec::with_capacity(sheets.len());
     for (i, sheet) in sheets.iter().enumerate() {
         let cleaned: String = sheet
@@ -601,15 +632,11 @@ fn sheet_names(sheets: &[Sheet]) -> Vec<String> {
         if base.is_empty() || base.eq_ignore_ascii_case("History") {
             base = format!("Sheet{}", i + 1);
         }
-        let mut name = base.clone();
-        let mut n = 2;
-        while used.iter().any(|u| u.eq_ignore_ascii_case(&name)) {
+        let name = claim_sheet_name(&base, &mut used, &mut next_suffix, |base, n| {
             let suffix = format!(" ({n})");
             let keep = 31usize.saturating_sub(suffix.chars().count());
-            name = format!("{}{suffix}", base.chars().take(keep).collect::<String>());
-            n += 1;
-        }
-        used.push(name.clone());
+            format!("{}{suffix}", base.chars().take(keep).collect::<String>())
+        });
         names.push(name);
     }
     names
@@ -1939,7 +1966,8 @@ const ODF_NS: &str = "xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:offic
 /// ODF table names: none of `[]:*?/\`, not blank, unique
 /// case-insensitively. Unlike Excel there is no 31-char cap.
 fn ods_sheet_names(sheets: &[Sheet]) -> Vec<String> {
-    let mut used: Vec<String> = Vec::new();
+    let mut used: HashSet<String> = HashSet::new();
+    let mut next_suffix: HashMap<String, u32> = HashMap::new();
     let mut names = Vec::with_capacity(sheets.len());
     for (i, sheet) in sheets.iter().enumerate() {
         let cleaned: String = sheet
@@ -1957,13 +1985,9 @@ fn ods_sheet_names(sheets: &[Sheet]) -> Vec<String> {
         if base.is_empty() {
             base = format!("Sheet{}", i + 1);
         }
-        let mut name = base.clone();
-        let mut n = 2;
-        while used.iter().any(|u| u.eq_ignore_ascii_case(&name)) {
-            name = format!("{base} ({n})");
-            n += 1;
-        }
-        used.push(name.clone());
+        let name = claim_sheet_name(&base, &mut used, &mut next_suffix, |base, n| {
+            format!("{base} ({n})")
+        });
         names.push(name);
     }
     names
@@ -5097,8 +5121,11 @@ fn odp_y(v: f32) -> String {
 #[derive(Default)]
 struct OdpStyles {
     graphic: Vec<(Option<u32>, Option<u32>, u32)>,
+    graphic_index: HashMap<(Option<u32>, Option<u32>, u32), usize>,
     para: Vec<(TextAlign, u32, bool, Option<u32>)>,
+    para_index: HashMap<(TextAlign, u32, bool, Option<u32>), usize>,
     page: Vec<u32>,
+    page_index: HashMap<u32, usize>,
 }
 
 impl OdpStyles {
@@ -5108,13 +5135,7 @@ impl OdpStyles {
             stroke.map(|c| c & 0xFF_FFFF),
             stroke_w.clamp(0.25, 20.0).to_bits(),
         );
-        let idx = match self.graphic.iter().position(|k| *k == key) {
-            Some(i) => i,
-            None => {
-                self.graphic.push(key);
-                self.graphic.len() - 1
-            }
-        };
+        let idx = intern_style(&mut self.graphic, &mut self.graphic_index, key);
         format!("gr{}", idx + 1)
     }
 
@@ -5131,25 +5152,13 @@ impl OdpStyles {
             bold,
             ink.map(|c| c & 0xFF_FFFF),
         );
-        let idx = match self.para.iter().position(|k| *k == key) {
-            Some(i) => i,
-            None => {
-                self.para.push(key);
-                self.para.len() - 1
-            }
-        };
+        let idx = intern_style(&mut self.para, &mut self.para_index, key);
         format!("Pp{}", idx + 1)
     }
 
     fn page_style(&mut self, background: u32) -> String {
         let key = background & 0xFF_FFFF;
-        let idx = match self.page.iter().position(|c| *c == key) {
-            Some(i) => i,
-            None => {
-                self.page.push(key);
-                self.page.len() - 1
-            }
-        };
+        let idx = intern_style(&mut self.page, &mut self.page_index, key);
         format!("dp{}", idx + 1)
     }
 
@@ -5747,10 +5756,15 @@ fn odf_inline_text(text: &str) -> String {
 #[derive(Default)]
 struct OdtStyles {
     paras: Vec<(ParaStyle, Align, u8, String)>,
+    para_index: HashMap<(ParaStyle, Align, u8, String), usize>,
     texts: Vec<(bool, bool, bool, bool, String, Option<u32>)>,
+    text_index: HashMap<(bool, bool, bool, bool, String, Option<u32>), usize>,
     lists: Vec<[ListKind; 5]>,
+    list_index: HashMap<[ListKind; 5], usize>,
     columns: Vec<String>,
+    column_index: HashMap<String, usize>,
     cells: Vec<bool>,
+    cell_index: HashMap<bool, usize>,
 }
 
 impl OdtStyles {
@@ -5768,13 +5782,7 @@ impl OdtStyles {
             indent,
             odt_pt(para.space_after_pt.clamp(0.0, 72.0)),
         );
-        let idx = match self.paras.iter().position(|k| *k == key) {
-            Some(i) => i,
-            None => {
-                self.paras.push(key);
-                self.paras.len() - 1
-            }
-        };
+        let idx = intern_style(&mut self.paras, &mut self.para_index, key);
         format!("P{}", idx + 1)
     }
 
@@ -5787,46 +5795,22 @@ impl OdtStyles {
             odt_pt(style.size_pt.clamp(4.0, 96.0)),
             style.color.map(|c| c & 0xFF_FFFF),
         );
-        let idx = match self.texts.iter().position(|k| *k == key) {
-            Some(i) => i,
-            None => {
-                self.texts.push(key);
-                self.texts.len() - 1
-            }
-        };
+        let idx = intern_style(&mut self.texts, &mut self.text_index, key);
         format!("T{}", idx + 1)
     }
 
     fn list_style(&mut self, kinds: [ListKind; 5]) -> String {
-        let idx = match self.lists.iter().position(|k| *k == kinds) {
-            Some(i) => i,
-            None => {
-                self.lists.push(kinds);
-                self.lists.len() - 1
-            }
-        };
+        let idx = intern_style(&mut self.lists, &mut self.list_index, kinds);
         format!("L{}", idx + 1)
     }
 
     fn column_style(&mut self, width_cm: String) -> String {
-        let idx = match self.columns.iter().position(|w| *w == width_cm) {
-            Some(i) => i,
-            None => {
-                self.columns.push(width_cm);
-                self.columns.len() - 1
-            }
-        };
+        let idx = intern_style(&mut self.columns, &mut self.column_index, width_cm);
         format!("Co{}", idx + 1)
     }
 
     fn cell_style(&mut self, header: bool) -> String {
-        let idx = match self.cells.iter().position(|h| *h == header) {
-            Some(i) => i,
-            None => {
-                self.cells.push(header);
-                self.cells.len() - 1
-            }
-        };
+        let idx = intern_style(&mut self.cells, &mut self.cell_index, header);
         format!("Ce{}", idx + 1)
     }
 
@@ -6863,6 +6847,82 @@ mod tests {
         let (back, _) = import_xlsx_bytes(&bytes).expect("reimport empty workbook");
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].name, "Sheet1");
+    }
+
+    #[test]
+    fn chief0541_sheet_name_claiming_suffixes_and_case() {
+        // Hash-set claiming with a per-base suffix hint:
+        // many same-base sheets get sequential suffixes, a
+        // literal "Data (2)" sheet occupies that suffix for
+        // later duplicates, and case variants collide.
+        let sheets = vec![
+            Sheet::new("Data"),
+            Sheet::new("Data (2)"),
+            Sheet::new("data"),
+            Sheet::new("DATA"),
+            Sheet::new("Data"),
+        ];
+        assert_eq!(
+            sheet_names(&sheets),
+            vec!["Data", "Data (2)", "data (3)", "DATA (4)", "Data (5)"]
+        );
+        assert_eq!(
+            ods_sheet_names(&sheets),
+            vec!["Data", "Data (2)", "data (3)", "DATA (4)", "Data (5)"]
+        );
+        // Long bases: suffix still fits the 31-char Excel cap.
+        let long = "A very long sheet name that exceeds";
+        let sheets: Vec<Sheet> = (0..12).map(|_| Sheet::new(long)).collect();
+        let names = sheet_names(&sheets);
+        assert!(names.iter().all(|n| n.chars().count() <= 31), "{names:?}");
+        let folded: std::collections::HashSet<String> =
+            names.iter().map(|n| n.to_ascii_lowercase()).collect();
+        assert_eq!(folded.len(), names.len(), "{names:?}");
+        assert!(names[11].ends_with(" (12)"), "{names:?}");
+    }
+
+    #[test]
+    fn chief0541_odp_odt_style_interning_ids_stable() {
+        // Hash-indexed style tables: first-insertion order
+        // (hence every emitted id) is unchanged and repeats
+        // reuse the first id.
+        let mut odp = OdpStyles::default();
+        assert_eq!(odp.graphic_style(Some(0x112233), None, 1.0), "gr1");
+        assert_eq!(odp.graphic_style(Some(0x445566), None, 1.0), "gr2");
+        assert_eq!(odp.graphic_style(Some(0x112233), None, 1.0), "gr1");
+        assert_eq!(odp.para_style(TextAlign::Left, 12.0, false, None), "Pp1");
+        assert_eq!(odp.para_style(TextAlign::Right, 12.0, false, None), "Pp2");
+        assert_eq!(odp.para_style(TextAlign::Left, 12.0, false, None), "Pp1");
+        assert_eq!(odp.page_style(0xABCDEF), "dp1");
+        assert_eq!(odp.page_style(0x123456), "dp2");
+        assert_eq!(odp.page_style(0xABCDEF), "dp1");
+
+        let mut odt = OdtStyles::default();
+        let para = Paragraph::styled("x", ParaStyle::Normal);
+        assert_eq!(odt.para_style(&para), "P1");
+        let mut centered = para.clone();
+        centered.align = Align::Center;
+        assert_eq!(odt.para_style(&centered), "P2");
+        assert_eq!(odt.para_style(&para), "P1");
+        assert_eq!(odt.text_style(&CharStyle::default()), "T1");
+        assert_eq!(
+            odt.text_style(&CharStyle {
+                bold: true,
+                ..Default::default()
+            }),
+            "T2"
+        );
+        assert_eq!(odt.text_style(&CharStyle::default()), "T1");
+        assert_eq!(
+            odt.list_style([ListKind::Bullet; 5]),
+            odt.list_style([ListKind::Bullet; 5])
+        );
+        assert_eq!(odt.column_style("3cm".into()), "Co1");
+        assert_eq!(odt.column_style("4cm".into()), "Co2");
+        assert_eq!(odt.column_style("3cm".into()), "Co1");
+        assert_eq!(odt.cell_style(true), "Ce1");
+        assert_eq!(odt.cell_style(false), "Ce2");
+        assert_eq!(odt.cell_style(true), "Ce1");
     }
 
     #[test]

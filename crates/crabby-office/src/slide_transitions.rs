@@ -370,8 +370,13 @@ impl SlideTransitionsBook {
                 ));
             }
         }
+        // Present-slide set built once: probing every entry
+        // per slide was slide_count x entries (10k x 500 at
+        // the caps) when few slides were missing. The first
+        // 12 missing slides, ascending, are unchanged.
+        let present: HashSet<u64> = self.entries.iter().map(|e| e.slide).collect();
         let missing: Vec<String> = (1..=self.slide_count)
-            .filter(|s| !self.entries.iter().any(|e| e.slide == *s))
+            .filter(|s| !present.contains(s))
             .take(12)
             .map(|s| s.to_string())
             .collect();
@@ -580,6 +585,23 @@ mod tests {
         assert!(book.plan().join("\n").contains("9000 ms in total"));
         assert!(book.lines(50).join("\n").contains("model only"));
     }
+    #[test]
+    fn chief0541_missing_transitions_first_twelve_ascending() {
+        let book = SlideTransitionsBook::parse_spec(
+            "D",
+            "30",
+            "2|fade|100|on-click|0|none|no;20|fade|100|on-click|0|none|no",
+        )
+        .unwrap();
+        let f = book.findings().join("\n");
+        assert!(
+            f.contains(
+                "missing-transition: slide(s) 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 have no recorded transition"
+            ),
+            "{f}"
+        );
+    }
+
     #[test]
     fn bounds_duplicates_and_secrets_refuse() {
         assert!(
