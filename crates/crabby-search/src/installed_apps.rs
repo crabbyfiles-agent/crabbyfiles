@@ -104,7 +104,11 @@ fn xdg_data_app_dirs(value: &str) -> Vec<PathBuf> {
     // segment is not a usable root.
     value
         .split(':')
-        .filter(|seg| seg.len() <= 4096)
+        // Absolute check on the segment before allocating a
+        // PathBuf per relative/over-long root (Remy #2433
+        // note); the is_absolute filter stays as the exact
+        // platform check.
+        .filter(|seg| seg.len() <= 4096 && seg.starts_with('/'))
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .take(64)

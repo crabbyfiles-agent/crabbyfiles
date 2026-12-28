@@ -716,8 +716,9 @@ impl DBusServer {
 // ---------------- Windows toast ----------------
 
 fn xml_escape(s: &str) -> String {
-    // Single pass, and XML-1.0-invalid control characters
-    // become U+FFFD (invalid even as character references;
+    // Single pass, and XML-1.0-invalid characters
+    // (controls, U+FFFE/U+FFFF) become U+FFFD (invalid
+    // even as character references;
     // raw, they make the toast XML unparseable). Tab/LF/CR
     // are valid XML and pass through. Hand-built
     // notifications reach here without sanitize_text on
@@ -730,7 +731,11 @@ fn xml_escape(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            c if c.is_control() && !matches!(c, '\t' | '\n' | '\r') => out.push('\u{fffd}'),
+            c if (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                || matches!(c, '\u{fffe}' | '\u{ffff}') =>
+            {
+                out.push('\u{fffd}')
+            }
             c => out.push(c),
         }
     }
@@ -1497,5 +1502,9 @@ mod chief1541_lane5b_tests {
             xml_escape("\u{1}\u{b}\u{7f}<&>\"'\t\n"),
             "\u{fffd}\u{fffd}\u{fffd}&lt;&amp;&gt;&quot;&apos;\t\n"
         );
+        // U+FFFE/U+FFFF are not control characters but are
+        // invalid XML 1.0 (BMP Char range ends at U+FFFD):
+        // they must become U+FFFD too (Remy #2433).
+        assert_eq!(xml_escape("a\u{fffe}b\u{ffff}c"), "a\u{fffd}b\u{fffd}c");
     }
 }

@@ -214,47 +214,47 @@ pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
     // Two names sharing one uid is ambiguous identity
     // (proof36): both rows are poisoned, never first-wins.
     let mut poisoned_uids: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    // Bound lines scanned as well as entries kept: a file of
-    // nothing but malformed rows otherwise scans forever
-    // under the live cap (chief1541). 65,536 rows is far
-    // past any real passwd and matches parse_admin_members.
-    for line in text.lines().take(65_536) {
-        if live >= 4096 {
+    // Identity evidence from rows that cannot be kept (over
+    // the line-length cap, malformed tail fields): name/uid
+    // still count, so a later distinct-name row for the same
+    // uid is poisoned instead of silently winning, and an
+    // earlier live row is poisoned by such a row (Remy
+    // #2433). Capped like the live set; past the cap the uid
+    // is poisoned outright (fail closed), so evidence
+    // retention stays bounded.
+    let mut evidence: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+    // Bound lines that may add entries (65,536 rows is far
+    // past any real passwd and matches parse_admin_members),
+    // and seal additions once the live cap is reached. Rows
+    // past either bound are still scanned cheaply for
+    // duplicate-uid evidence against the live set (name/uid/
+    // gid are fields 1/3/4, before any gecos flood, and
+    // nothing is allocated for a non-matching row): a bound
+    // must not shield a second name for a kept uid and
+    // present the first as unambiguous (Remy #2433). The
+    // scan is linear in the already-materialised text and
+    // stops once no live entry remains to poison.
+    let mut sealed = false;
+    for (idx, line) in text.lines().enumerate() {
+        if idx >= 65_536 || live >= 4096 {
+            sealed = true;
+        }
+        if sealed && live == 0 {
             break;
         }
-        // Exactly seven fields, canonical ids, no trimming:
-        // an extra colon or a padded/signed spelling is a
-        // different (malformed) row, and an over-long shell
-        // must not truncate into a human shell. Fields are
-        // pulled from the iterator, not collected: a line of
-        // millions of colons must not allocate a Vec per row.
-        // The length skip is safe: every kept field is capped
-        // below (name 64, home 512, shell 256, gecos display
-        // 128 chars), so a longer row can only be malformed
-        // or carry a gecos no display can use whole.
-        if line.len() > 4096 {
-            continue;
-        }
+        // Fields are pulled from the iterator, not collected:
+        // a line of millions of colons must not allocate a
+        // Vec per row. Only the identity fields are read
+        // until a row is known addable.
         let mut fields = line.split(':');
-        let f: [&str; 7] = match (
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-        ) {
-            (Some(a), Some(b), Some(c), Some(d), Some(e), Some(g), Some(h), None) => {
-                [a, b, c, d, e, g, h]
-            }
-            _ => continue,
-        };
-        let (Some(uid), Some(gid)) = (canonical_id(f[2]), canonical_id(f[3])) else {
+        let (Some(name), Some(_passwd), Some(uid_s), Some(gid_s)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
             continue;
         };
-        let name = f[0];
+        let (Some(uid), Some(gid)) = (canonical_id(uid_s), canonical_id(gid_s)) else {
+            continue;
+        };
         if name.is_empty()
             || name.len() > 64
             || name.chars().any(|c| {
@@ -262,25 +262,68 @@ pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
                     || c.is_whitespace()
                     || crate::settings_bundle::is_bidi_or_zero_width(c)
             })
-            || f[5].len() > 512
-            || f[6].len() > 256
-            || f[5].chars().any(|c| c.is_control())
-            || f[6].chars().any(|c| c.is_control() || c.is_whitespace())
             || live_names.contains(name)
         {
+            // Duplicate live names keep the first row; an
+            // invalid name is not identity evidence.
             continue;
         }
         if poisoned_uids.contains(&uid) {
             continue;
         }
         if let Some(slot) = live_uid_slot.remove(&uid) {
+            // Distinct name (a live name returned above) for
+            // a kept uid: poison both, whatever shielded
+            // this row from being kept itself.
             poisoned_uids.insert(uid);
+            evidence.remove(&uid);
             if let Some(entry) = out[slot].take() {
                 live_names.remove(&entry.name);
                 live -= 1;
             }
             continue;
         }
+        if let Some(seen) = evidence.get(&uid) {
+            if seen != name {
+                poisoned_uids.insert(uid);
+                evidence.remove(&uid);
+                continue;
+            }
+            // Same name as the unkept evidence row: this row
+            // may still be kept on its own merits below.
+        }
+        // Addable only within the bounds and the line-length
+        // cap: every kept field is capped below (name 64,
+        // home 512, shell 256, gecos display 128 chars), so
+        // a longer row can only be malformed or carry a
+        // gecos no display can use whole. Such a row is not
+        // kept, but its identity evidence above still
+        // counts.
+        let tail: Option<[&str; 3]> = if !sealed && line.len() <= 4096 {
+            match (fields.next(), fields.next(), fields.next(), fields.next()) {
+                (Some(e), Some(g), Some(h), None) => Some([e, g, h]),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some([gecos, home, shell]) = tail.filter(|[_, home, shell]| {
+            home.len() <= 512
+                && shell.len() <= 256
+                && !home.chars().any(|c| c.is_control())
+                && !shell.chars().any(|c| c.is_control() || c.is_whitespace())
+        }) else {
+            if !sealed {
+                // Future rows may still be added, so remember
+                // this identity (bounded; overflow poisons).
+                if evidence.len() >= 4096 && !evidence.contains_key(&uid) {
+                    poisoned_uids.insert(uid);
+                } else {
+                    evidence.entry(uid).or_insert_with(|| name.to_string());
+                }
+            }
+            continue;
+        };
         // Periodic tombstone compaction (chief1111, Remy
         // #2356 note): poison cycles left one dead slot per
         // poisoned entry, so `out` grew with the hostile
@@ -298,6 +341,7 @@ pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
                 }
             }
         }
+        evidence.remove(&uid);
         live_names.insert(name.to_string());
         live_uid_slot.insert(uid, out.len());
         live += 1;
@@ -305,9 +349,9 @@ pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
             name: name.to_string(),
             uid,
             gid,
-            full_name: sanitize(f[4].split(',').next().unwrap_or(""), 128),
-            home: f[5].to_string(),
-            shell: f[6].to_string(),
+            full_name: sanitize(gecos.split(',').next().unwrap_or(""), 128),
+            home: home.to_string(),
+            shell: shell.to_string(),
         }));
     }
     let mut out: Vec<PasswdEntry> = out.into_iter().flatten().collect();
@@ -324,7 +368,29 @@ pub fn parse_admin_members(group_text: &str) -> BTreeSet<String> {
     // Set, not Vec: a hostile group file pushes one poison
     // marker per duplicate/bad-gid admin line (chief1111).
     let mut poisoned: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for line in group_text.lines().take(65_536) {
+    for (idx, line) in group_text.lines().enumerate() {
+        if idx >= 65_536 {
+            // Past the scan bound no group is added, but a
+            // second row for an already-kept admin group is
+            // still ambiguity evidence and poisons it: the
+            // bound must not shield a duplicate group (same
+            // shape as parse_passwd, Remy #2433 note). Prefix
+            // check only, nothing allocated; a malformed
+            // tail past the bound fails closed.
+            if by_group.iter().all(|(g, _)| poisoned.contains(g)) {
+                break;
+            }
+            for group in ["sudo", "wheel", "admin"] {
+                if line.len() > group.len()
+                    && line.starts_with(group)
+                    && line.as_bytes()[group.len()] == b':'
+                    && by_group.iter().any(|(g, _)| *g == group)
+                {
+                    poisoned.insert(group);
+                }
+            }
+            continue;
+        }
         // Iterator fields, not a collect (chief1541): a
         // colon-flood line must not allocate per row. No line
         // length skip here: a member flood is capped below
@@ -392,8 +458,12 @@ pub fn parse_effective_uid(status_text: &str) -> Option<u32> {
     // and pull fields from the iterator so a hostile text
     // cannot make this collect or scan without limit
     // (chief1541). A Uid row past the bound is not found,
-    // which fails closed like a missing row.
-    for line in status_text.lines().take(4096) {
+    // which fails closed like a missing row; and if the
+    // bound is exhausted with lines remaining after a Uid
+    // row was found, a duplicate could be shielded past
+    // the bound, so that also fails closed (Remy #2433).
+    let mut lines = status_text.lines();
+    for line in lines.by_ref().take(4096) {
         let Some(rest) = line.strip_prefix("Uid:") else {
             continue;
         };
@@ -417,6 +487,9 @@ pub fn parse_effective_uid(status_text: &str) -> Option<u32> {
         if found.is_none() {
             return None;
         }
+    }
+    if found.is_some() && lines.next().is_some() {
+        return None;
     }
     found
 }
@@ -3571,5 +3644,92 @@ mod chief1541_lane5b_tests {
         assert!(s.family.is_empty(), "{:?}", s.family);
         let s = AccountsSettings::parse("family.members=alice,!!,bob\n");
         assert_eq!(s.family.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod remy2433_tests {
+    use super::*;
+
+    #[test]
+    fn remy2433_passwd_overlong_duplicate_uid_poisons() {
+        // Second same-uid distinct-name row shielded by the
+        // 4,096-byte line cap (huge gecos) must still poison
+        // the kept row, not resolve first-wins.
+        let text = format!(
+            "ros:x:1000:1000:Ros:/home/ros:/bin/bash\n\
+             mallory:x:1000:1000:{}:/home/m:/bin/bash\n",
+            "g".repeat(5000)
+        );
+        assert!(parse_passwd(&text).is_empty(), "{:?}", parse_passwd(&text));
+        // Reverse order: the over-long row is identity
+        // evidence, so the later kept-shaped distinct-name
+        // row for the same uid does not win either.
+        let text = format!(
+            "mallory:x:1000:1000:{}:/home/m:/bin/bash\n\
+             ros:x:1000:1000:Ros:/home/ros:/bin/bash\n",
+            "g".repeat(5000)
+        );
+        assert!(parse_passwd(&text).is_empty(), "{:?}", parse_passwd(&text));
+        // Same name over-long then normal: same identity, the
+        // normal row is kept.
+        let text = format!(
+            "ros:x:1000:1000:{}:/home/ros:/bin/bash\n\
+             ros:x:1000:1000:Ros:/home/ros:/bin/bash\n",
+            "g".repeat(5000)
+        );
+        let entries = parse_passwd(&text);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].name, "ros");
+    }
+
+    #[test]
+    fn remy2433_passwd_duplicate_uid_past_line_bound_poisons() {
+        // Duplicate same-uid row past the 65,536-line bound
+        // must poison the kept row instead of being shielded
+        // by the bound.
+        let mut text = String::from("ros:x:1000:1000:Ros:/home/ros:/bin/bash\n");
+        text.push_str(&"junk\n".repeat(65_536));
+        text.push_str("mallory:x:1000:1000:M:/home/m:/bin/bash\n");
+        assert!(parse_passwd(&text).is_empty(), "{:?}", parse_passwd(&text));
+        // No duplicate past the bound: the kept row survives,
+        // and a new row past the bound is still not added.
+        let mut text = String::from("ros:x:1000:1000:Ros:/home/ros:/bin/bash\n");
+        text.push_str(&"junk\n".repeat(65_536));
+        text.push_str("mallory:x:1001:1001:M:/home/m:/bin/bash\n");
+        let entries = parse_passwd(&text);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].name, "ros");
+    }
+
+    #[test]
+    fn remy2433_effective_uid_duplicate_past_bound_fails_closed() {
+        // Uid row, filler past the 4,096-line scan bound,
+        // then a second Uid row: ambiguous, never Some.
+        let mut text = String::from("Uid:\t1000\t1000\t1000\t1000\n");
+        text.push_str(&"x\n".repeat(4096));
+        text.push_str("Uid:\t1000\t1000\t1000\t1000\n");
+        assert_eq!(parse_effective_uid(&text), None);
+        // Bound exhausted with lines remaining after a found
+        // Uid row fails closed even without a visible second
+        // row (it could be shielded further on).
+        let mut text = String::from("Uid:\t1000\t1000\t1000\t1000\n");
+        text.push_str(&"x\n".repeat(4096));
+        assert_eq!(parse_effective_uid(&text), None);
+        // Exactly at the bound with nothing remaining: found.
+        let mut text = String::from("Uid:\t1000\t1000\t1000\t1000\n");
+        text.push_str(&"x\n".repeat(4095));
+        assert_eq!(parse_effective_uid(&text), Some(1000));
+    }
+
+    #[test]
+    fn remy2433_admin_duplicate_group_past_bound_poisons() {
+        let mut group = String::from("sudo:x:27:alice\nwheel:x:10:carol\n");
+        group.push_str(&"junk\n".repeat(65_536));
+        group.push_str("sudo:x:27:mallory\n");
+        let members = parse_admin_members(&group);
+        assert!(!members.contains("alice"), "{members:?}");
+        assert!(!members.contains("mallory"), "{members:?}");
+        assert!(members.contains("carol"), "{members:?}");
     }
 }
