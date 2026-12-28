@@ -687,13 +687,39 @@ impl TrayItem {
         if q.is_empty() {
             return query.trim().is_empty();
         }
+        // KMP over the folded char stream: collecting and
+        // lowercasing each field allocated two strings per
+        // field per item, and a naive rescan is field x
+        // query on near-match text. Char-stream containment
+        // is exactly lowercased-string containment.
+        let q_chars: Vec<char> = q.chars().collect();
+        let mut fail = vec![0usize; q_chars.len()];
+        {
+            let mut k = 0usize;
+            for i in 1..q_chars.len() {
+                while k > 0 && q_chars[i] != q_chars[k] {
+                    k = fail[k - 1];
+                }
+                if q_chars[i] == q_chars[k] {
+                    k += 1;
+                }
+                fail[i] = k;
+            }
+        }
         let contains = |field: &str| {
-            field
-                .chars()
-                .take(512)
-                .collect::<String>()
-                .to_lowercase()
-                .contains(&q)
+            let mut k = 0usize;
+            for c in field.chars().take(512).flat_map(char::to_lowercase) {
+                while k > 0 && c != q_chars[k] {
+                    k = fail[k - 1];
+                }
+                if c == q_chars[k] {
+                    k += 1;
+                    if k == q_chars.len() {
+                        return true;
+                    }
+                }
+            }
+            false
         };
         contains(&self.title) || contains(&self.app_id) || contains(&self.tooltip)
     }
@@ -2135,5 +2161,52 @@ mod lane4_tests {
         assert!(reg.contains_key(":1.5\u{1f}/StatusNotifierItem"));
         assert!(!reg.contains_key(":1.5\u{1f}/Other"));
         assert!(!reg.contains_key(":1.55\u{1f}/StatusNotifierItem"));
+    }
+}
+
+#[cfg(test)]
+mod chief0311_tests {
+    use super::*;
+
+    fn item(title: &str, app_id: &str, tooltip: &str) -> TrayItem {
+        TrayItem {
+            service: ":1.9".into(),
+            path: "/StatusNotifierItem".into(),
+            app_id: app_id.into(),
+            title: title.into(),
+            category: TrayCategory::ApplicationStatus,
+            status: TrayStatus::Active,
+            icon_name: "app".into(),
+            icon: None,
+            attention_icon_name: String::new(),
+            attention_icon: None,
+            overlay_icon_name: String::new(),
+            overlay_icon: None,
+            tooltip: tooltip.into(),
+            menu_path: String::new(),
+            menu_entries: vec![],
+            menu_items: vec![],
+            pinned: false,
+            seq: 0,
+        }
+    }
+
+    #[test]
+    fn chief0311_matches_query_folded_stream() {
+        let it = item("Équipe İSTANBUL", "org.example.App", "aaaaab");
+        assert!(it.matches_query("équipe"));
+        assert!(it.matches_query("EXAMPLE"));
+        // Near-match text: KMP must still find the real hit
+        // and reject the absent one.
+        assert!(it.matches_query("aaab"));
+        assert!(!it.matches_query("aaac"));
+        assert!(!it.matches_query("missing"));
+        assert!(it.matches_query(""));
+        // Field scan bound: match starting past 512 chars is
+        // not seen, exactly as the collect-then-lowercase cap.
+        let far = item(&format!("{}needle", "x".repeat(600)), "app", "");
+        assert!(!far.matches_query("needle"));
+        let near = item(&format!("{}needle", "x".repeat(100)), "app", "");
+        assert!(near.matches_query("NEEDLE"));
     }
 }

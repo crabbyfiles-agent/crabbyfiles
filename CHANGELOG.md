@@ -6,6 +6,47 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0311 cycle 2026-12-28 lane 5: Shell/Settings/Search/Notifications -- index quadratic scans, fold once
+
+AI-assisted, Roshan-directed. Semantics-preserving
+(output order, first-match/first-wins, duplicate
+handling, and error order unchanged); no new
+dependencies.
+- `crabby-shell` settings: env PATH issue/dedupe and
+  env text export/parse dedupe use seen-sets (parse
+  borrows names instead of cloning per membership
+  check); font search dedupes families by reference
+  and clones only matches, font export dedupes with a
+  hash set; explorer folder-view export/parse and
+  color profile/assignment/default export/parse
+  dedupe and installed-profile checks use folded-key
+  sets/indexes instead of per-item Vec rescans over
+  forged-unbounded lists and hostile line counts.
+- `crabby-shell` shell: workspace restore planning
+  indexes live windows by folded app id (order kept),
+  caches folded titles, folds the title needle and
+  installed set once, and resolves monitors through a
+  name index; session capture indexes monitors,
+  workspaces, and MRU positions, session health
+  dedupes crash-loop apps with a set and borrows
+  titles in the duplicate key, restore planning folds
+  running/installed sets once, and policy parsing
+  claims keys in a hash set. Foreground-app alias
+  parse/render duplicate-producer checks use a set.
+- `crabby-notifications`: schedule add/upsert/remove/
+  toggle and the agent weakening checks compare names
+  through a lazy folded-char stream instead of
+  allocating a folded key per existing schedule.
+- `crabby-quicksettings`: tray overflow search runs
+  KMP over the folded char stream instead of
+  collecting and lowercasing every field per item.
+- 9 new `chief0311` pinning tests: env PATH/text
+  first-wins, font search/export case folding,
+  folder-view and color first-wins, restore-plan
+  matching order, session health/policy dedup, alias
+  duplicate refusal, schedule key-stream equivalence,
+  and tray folded-stream search bounds.
+
 ### Chief 0211 cycle 2026-12-28 lane 2: Explorer/catalog -- hostile-amplification and quadratic bundle
 
 AI-assisted, Roshan-directed. Semantics-preserving except
@@ -59,6 +100,7 @@ no new dependencies.
   interleave order, preview indent cap, and node-budget
   rollback with many root children. Network sites are
   covered by the existing WebDAV/FTP mock walk tests.
+
 ### Chief 0211 cycle 2026-12-28 lane 5: Shell/Settings/Search/Notifications -- index quadratic scans, fold once
 
 AI-assisted, Roshan-directed. Semantics-preserving
