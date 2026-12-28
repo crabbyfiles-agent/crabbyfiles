@@ -1361,6 +1361,11 @@ pub fn format_uptime(secs: u64) -> String {
 
 /// Printer names from CUPS `printers.conf` (`<Printer name>` blocks).
 pub fn parse_cups_printers(text: &str) -> Vec<String> {
+    // Seen-set beside the Vec: the caller caps the file at
+    // 4 MiB but not the printer count, so a per-line scan of
+    // `out` was quadratic in unique names. First occurrence
+    // wins, order and case-sensitivity unchanged.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -1370,7 +1375,7 @@ pub fn parse_cups_printers(text: &str) -> Vec<String> {
         {
             if let Some(name) = rest.strip_suffix('>') {
                 let name = name.trim();
-                if !name.is_empty() && !out.iter().any(|n: &String| n == name) {
+                if !name.is_empty() && seen.insert(name.to_string()) {
                     out.push(name.to_string());
                 }
             }
@@ -1393,6 +1398,9 @@ pub fn parse_lpoptions_default(text: &str) -> Option<String> {
 /// The first id in a `;`-separated list is the effective default.
 pub fn parse_mimeapps(text: &str) -> Vec<(String, String)> {
     let mut in_defaults = false;
+    // Seen-set: 1 MiB of short unique mime keys made the
+    // per-line `out` scan quadratic. First default wins.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -1413,8 +1421,9 @@ pub fn parse_mimeapps(text: &str) -> Vec<(String, String)> {
             // Duplicate mime keys: first default wins
             // (proof30); consumers must not see a twin that a
             // last-wins reader would resolve differently.
-            if !k.trim().is_empty() && !id.is_empty() && !out.iter().any(|(m, _)| m == k.trim()) {
-                out.push((k.trim().to_string(), id.to_string()));
+            let k = k.trim();
+            if !k.is_empty() && !id.is_empty() && seen.insert(k.to_string()) {
+                out.push((k.to_string(), id.to_string()));
             }
         }
     }
@@ -1657,12 +1666,25 @@ pub fn parse_controllers(text: &str) -> Vec<String> {
         "joystick",
         "8bitdo",
     ];
+    // Seen-set: 4 MiB of short unique controller names made
+    // the per-line `out` scan quadratic. First wins, original
+    // name kept (lowercase is only for keyword matching).
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out = Vec::new();
     for line in text.lines() {
         if let Some(rest) = line.trim().strip_prefix("N: Name=") {
             let name = rest.trim().trim_matches('"');
+            // Dedup before lowercasing: a duplicate name needs
+            // no keyword scan or allocation. A non-controller
+            // name is not marked seen, exactly as before (it
+            // was never in `out`), so a later identical line
+            // is judged the same way.
+            if seen.contains(name) {
+                continue;
+            }
             let lower = name.to_ascii_lowercase();
-            if KEYS.iter().any(|k| lower.contains(k)) && !out.iter().any(|n: &String| n == name) {
+            if KEYS.iter().any(|k| lower.contains(k)) {
+                seen.insert(name.to_string());
                 out.push(name.to_string());
             }
         }
@@ -8802,5 +8824,44 @@ mod proof28_tests {
             ],
             "duplicate mime default kept: {out:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod chief0741_tests {
+    use super::*;
+
+    #[test]
+    fn chief0741_snapshot_dedup_first_wins_at_scale() {
+        // Unique-heavy inputs (the quadratic shape) keep
+        // first-seen order; duplicates and case variants
+        // behave exactly as the old linear scans did.
+        let mut cups = String::new();
+        for i in 0..20_000 {
+            cups.push_str(&format!("<Printer p{i}>\n"));
+        }
+        cups.push_str("<Printer p0>\n<Printer P0>\n<DefaultPrinter p1>\n");
+        let printers = parse_cups_printers(&cups);
+        assert_eq!(printers.len(), 20_001);
+        assert_eq!(printers[0], "p0");
+        assert_eq!(printers[20_000], "P0");
+
+        let mut mime = String::from("[Default Applications]\n");
+        for i in 0..20_000 {
+            mime.push_str(&format!("a{i}/x=app{i}.desktop;other.desktop\n"));
+        }
+        mime.push_str("a0/x=evil.desktop\n");
+        let defaults = parse_mimeapps(&mime);
+        assert_eq!(defaults.len(), 20_000);
+        assert_eq!(defaults[0], ("a0/x".to_string(), "app0".to_string()));
+
+        let mut dev = String::new();
+        for i in 0..20_000 {
+            dev.push_str(&format!("N: Name=\"Xbox pad {i}\"\n"));
+        }
+        dev.push_str("N: Name=\"Xbox pad 0\"\nN: Name=\"Keyboard\"\nN: Name=\"Keyboard\"\n");
+        let controllers = parse_controllers(&dev);
+        assert_eq!(controllers.len(), 20_000);
+        assert_eq!(controllers[0], "Xbox pad 0");
     }
 }

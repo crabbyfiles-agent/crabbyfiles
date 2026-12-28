@@ -12,12 +12,24 @@ use crate::url::SearchEngine;
 
 // ---------------- find in page ----------------
 
+/// Matches retained at most per search. A one-char query
+/// over a huge page otherwise stores one offset per char;
+/// past the cap the count is the cap (labeled subset limit,
+/// matching browser find bars that stop counting).
+pub const MAX_FIND_MATCHES: usize = 100_000;
+
 #[derive(Clone, Debug, Default)]
 pub struct FindInPage {
     pub query: String,
     pub case_sensitive: bool,
     pub whole_word: bool,
     matches: Vec<usize>, // byte offsets into the searched text
+    // Byte offset one past each match. Tracked separately
+    // because case folding can change byte length (Kelvin
+    // sign U+212A is 3 bytes, folds to 1-byte 'k'): deriving
+    // the end from the query length sliced inside a char
+    // or past the text and panicked in whole-word mode.
+    match_ends: Vec<usize>,
     current: Option<usize>,
 }
 
@@ -31,50 +43,88 @@ impl FindInPage {
     pub fn search(&mut self, text: &str, query: &str) -> usize {
         self.query = query.to_string();
         self.matches.clear();
+        self.match_ends.clear();
         self.current = None;
         if query.is_empty() || text.is_empty() {
             return 0;
         }
         if self.case_sensitive {
             let mut from = 0;
-            while let Some(rel) = text[from..].find(query) {
+            while self.matches.len() < MAX_FIND_MATCHES {
+                let Some(rel) = text[from..].find(query) else {
+                    break;
+                };
                 self.matches.push(from + rel);
+                self.match_ends.push(from + rel + query.len());
                 from += rel + query.len();
             }
         } else {
-            // Char-wise compare so offsets stay valid for the
-            // original text even where lowercasing changes length.
-            let hay: Vec<(usize, char)> = text.char_indices().collect();
+            // KMP over chars, equality by full lowercase
+            // sequence: the naive rescan was quadratic on
+            // repetitive text/query pairs (a*100k vs
+            // a*50k+b), and collecting every (offset, char)
+            // amplified the resident text. A ring of the
+            // last needle-length offsets gives match starts
+            // without materializing the haystack.
             let needle: Vec<char> = query.chars().collect();
-            let mut i = 0;
-            while i + needle.len() <= hay.len() {
-                let hit = needle
-                    .iter()
-                    .enumerate()
-                    .all(|(j, nc)| hay[i + j].1.to_lowercase().eq(nc.to_lowercase()));
-                if hit {
-                    self.matches.push(hay[i].0);
-                    i += needle.len();
-                } else {
-                    i += 1;
+            let eq = |a: char, b: char| a.to_lowercase().eq(b.to_lowercase());
+            let mut pi = vec![0usize; needle.len()];
+            let mut k = 0usize;
+            for i in 1..needle.len() {
+                while k > 0 && !eq(needle[i], needle[k]) {
+                    k = pi[k - 1];
+                }
+                if eq(needle[i], needle[k]) {
+                    k += 1;
+                }
+                pi[i] = k;
+            }
+            let mut offsets: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+            let mut j = 0usize;
+            for (at, c) in text.char_indices() {
+                if self.matches.len() >= MAX_FIND_MATCHES {
+                    break;
+                }
+                offsets.push_back(at);
+                if offsets.len() > needle.len() {
+                    offsets.pop_front();
+                }
+                while j > 0 && !eq(c, needle[j]) {
+                    j = pi[j - 1];
+                }
+                if eq(c, needle[j]) {
+                    j += 1;
+                }
+                if j == needle.len() {
+                    self.matches.push(offsets.front().copied().unwrap_or(at));
+                    self.match_ends.push(at + c.len_utf8());
+                    // Non-overlapping: restart after the match.
+                    j = 0;
+                    offsets.clear();
                 }
             }
         }
         if self.whole_word {
-            let qlen = query.len();
-            self.matches.retain(|&at| {
+            let mut kept_matches = Vec::new();
+            let mut kept_ends = Vec::new();
+            for (&at, &end) in self.matches.iter().zip(self.match_ends.iter()) {
                 let before_ok = text[..at]
                     .chars()
                     .next_back()
                     .map(|c| !c.is_alphanumeric() && c != '_')
                     .unwrap_or(true);
-                let after_ok = text[at + qlen..]
+                let after_ok = text[end..]
                     .chars()
                     .next()
                     .map(|c| !c.is_alphanumeric() && c != '_')
                     .unwrap_or(true);
-                before_ok && after_ok
-            });
+                if before_ok && after_ok {
+                    kept_matches.push(at);
+                    kept_ends.push(end);
+                }
+            }
+            self.matches = kept_matches;
+            self.match_ends = kept_ends;
         }
         if !self.matches.is_empty() {
             self.current = Some(0);
@@ -122,6 +172,7 @@ impl FindInPage {
     pub fn clear(&mut self) {
         self.query.clear();
         self.matches.clear();
+        self.match_ends.clear();
         self.current = None;
     }
 }
@@ -867,5 +918,25 @@ mod tests {
             1
         );
         assert!(suggestions_with_reading("crab", &h, &b, &r, 0).is_empty());
+    }
+
+    #[test]
+    fn chief0841_find_whole_word_fold_length_and_cap() {
+        // Kelvin sign (3 bytes) folds to 'k' (1 byte): whole
+        // word used the query byte length for the match end
+        // and panicked slicing past/inside the char.
+        let mut f = FindInPage::new();
+        f.whole_word = true;
+        assert_eq!(f.search("k", "\u{212a}"), 1);
+        assert_eq!(f.search("\u{212a}", "k"), 1);
+        assert_eq!(f.search("akb", "\u{212a}"), 0);
+        // Repetitive near-match stays linear (KMP) and the
+        // retained match count is capped.
+        let text = "a".repeat(200_000);
+        let query = format!("{}b", "a".repeat(50_000));
+        assert_eq!(f.search(&text, &query), 0);
+        f.whole_word = false;
+        assert_eq!(f.search(&text, "a"), MAX_FIND_MATCHES);
+        assert_eq!(f.count(), MAX_FIND_MATCHES);
     }
 }

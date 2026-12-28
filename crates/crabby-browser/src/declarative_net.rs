@@ -81,6 +81,16 @@ pub const MAX_INDEX_AUTOMATON_NODES: usize = 262_144;
 /// it falls back to the always-checked bucket whole -- never
 /// partially bucketed, which would drop candidates.
 pub const MAX_INDEX_DOMAIN_ENTRIES: usize = 262_144;
+/// Cap on a `regexSubstitution` template, in chars. Without
+/// it a ruleset could carry millions of `\1` references,
+/// each expanding to a whole capture group at match time.
+pub const MAX_REGEX_SUBSTITUTION_CHARS: usize = 2_048;
+/// Cap on the substituted redirect target, in chars. A
+/// template inside its cap can still repeat one large
+/// capture group enough to amplify far past any URL the
+/// matcher itself accepts; over-cap substitution fails
+/// closed (empty target) rather than truncating a redirect.
+pub const MAX_SUBSTITUTED_URL_CHARS: usize = 16_384;
 
 // ---------------------------------------------------------------- resource types
 
@@ -928,6 +938,13 @@ pub struct CompiledRuleIndex {
     /// Per-rule generation stamps for candidate dedup, sized
     /// to the pool at compile time.
     seen: Vec<u32>,
+    /// Per-automaton-node generation stamps: a node's
+    /// outputs are emitted at most once per request, however
+    /// many URL positions land on it. Without this, 30k
+    /// rules sharing one literal re-extended a 30k output
+    /// list at every position of an 8k URL (~245M pushes
+    /// to dedup down to 30k candidates).
+    node_seen: Vec<u32>,
     generation: u32,
 }
 
@@ -944,6 +961,7 @@ impl CompiledRuleIndex {
             literal_indexed: 0,
             automaton: vec![AutomatonNode::default()],
             seen: vec![0; rules.len()],
+            node_seen: vec![0],
             generation: 0,
         };
         let mut domain_entries = 0usize;
@@ -1019,38 +1037,68 @@ impl CompiledRuleIndex {
             // Stamp wraparound after 2^32 evaluations on one
             // index: reset rather than alias an old stamp.
             self.seen.iter_mut().for_each(|s| *s = 0);
+            self.node_seen.iter_mut().for_each(|s| *s = 0);
             self.generation = 1;
         }
         let generation = self.generation;
-        // Collect raw hits first (a rule can hit through
-        // several buckets / automaton outputs), dedup by
-        // generation stamp afterwards.
-        let mut hits: Vec<u32> = self.always.clone();
+        // Dedup by generation stamp as hits arrive, never
+        // after collecting raw hits: a rule reachable
+        // through many buckets / automaton positions must
+        // cost one push, not one per reach.
+        fn push_candidates(
+            seen: &mut [u32],
+            out: &mut Vec<u32>,
+            generation: u32,
+            hits: impl Iterator<Item = u32>,
+        ) {
+            for i in hits {
+                if let Some(stamp) = seen.get_mut(i as usize) {
+                    if *stamp != generation {
+                        *stamp = generation;
+                        out.push(i);
+                    }
+                }
+            }
+        }
+        let Self {
+            always,
+            domain_buckets,
+            automaton,
+            seen,
+            node_seen,
+            ..
+        } = self;
+        let total = seen.len();
+        let mut out: Vec<u32> = Vec::new();
+        push_candidates(seen, &mut out, generation, always.iter().copied());
         // Domain buckets: the host and each dot-boundary
         // suffix. A trailing dot is also tried trimmed,
         // because `domain_matches("example.com.", "example.com")`
         // accepts (the "." prefix ends with a dot).
-        let host = request.url.host.to_ascii_lowercase();
-        // Probe each key in place instead of collecting them.
-        let buckets = &self.domain_buckets;
-        let probe = |key: &str, hits: &mut Vec<u32>| {
-            if let Some(bucket) = buckets.get(key) {
-                hits.extend(bucket.iter().copied());
+        if out.len() < total {
+            let host = request.url.host.to_ascii_lowercase();
+            let probe = |key: &str, seen: &mut [u32], out: &mut Vec<u32>| {
+                if let Some(bucket) = domain_buckets.get(key) {
+                    push_candidates(seen, out, generation, bucket.iter().copied());
+                }
+            };
+            probe(&host, seen, &mut out);
+            if let Some(trimmed) = host.strip_suffix('.') {
+                if !trimmed.is_empty() {
+                    probe(trimmed, seen, &mut out);
+                }
             }
-        };
-        probe(&host, &mut hits);
-        if let Some(trimmed) = host.strip_suffix('.') {
-            if !trimmed.is_empty() {
-                probe(trimmed, &mut hits);
-            }
-        }
-        for (pos, _) in host.match_indices('.') {
-            let suffix = &host[pos + 1..];
-            if !suffix.is_empty() {
-                probe(suffix, &mut hits);
-                if let Some(trimmed) = suffix.strip_suffix('.') {
-                    if !trimmed.is_empty() {
-                        probe(trimmed, &mut hits);
+            for (pos, _) in host.match_indices('.') {
+                if out.len() >= total {
+                    break;
+                }
+                let suffix = &host[pos + 1..];
+                if !suffix.is_empty() {
+                    probe(suffix, seen, &mut out);
+                    if let Some(trimmed) = suffix.strip_suffix('.') {
+                        if !trimmed.is_empty() {
+                            probe(trimmed, seen, &mut out);
+                        }
                     }
                 }
             }
@@ -1059,7 +1107,7 @@ impl CompiledRuleIndex {
         // the filter matchers see, lowercased (patterns are
         // stored lowercased; case-sensitive rules simply get a
         // wider candidate set, verified exactly afterwards).
-        if self.automaton.len() > 1 {
+        if automaton.len() > 1 && out.len() < total {
             // Full lowercase, not ASCII-only: the regex
             // engine's case-insensitive matching folds e.g.
             // the Kelvin sign to `k`, so an ASCII pattern must
@@ -1073,29 +1121,37 @@ impl CompiledRuleIndex {
                 .take(MAX_MATCH_URL_CHARS)
                 .flat_map(|c| c.to_lowercase())
             {
+                if out.len() >= total {
+                    break;
+                }
                 loop {
-                    if let Some(&next) = self.automaton[state as usize].next.get(&c) {
+                    if let Some(&next) = automaton[state as usize].next.get(&c) {
                         state = next;
                         break;
                     }
                     if state == 0 {
                         break;
                     }
-                    state = self.automaton[state as usize].fail;
+                    state = automaton[state as usize].fail;
                 }
                 let mut node = Some(state);
                 while let Some(n) = node {
-                    hits.extend(self.automaton[n as usize].outputs.iter().copied());
-                    node = self.automaton[n as usize].out_link;
-                }
-            }
-        }
-        let mut out: Vec<u32> = Vec::with_capacity(hits.len());
-        for i in hits {
-            if let Some(stamp) = self.seen.get_mut(i as usize) {
-                if *stamp != generation {
-                    *stamp = generation;
-                    out.push(i);
+                    // Emit each node's outputs once per
+                    // request; revisiting the node at later
+                    // positions can only re-report rules
+                    // already stamped.
+                    if node_seen.get(n as usize) != Some(&generation) {
+                        if let Some(stamp) = node_seen.get_mut(n as usize) {
+                            *stamp = generation;
+                        }
+                        push_candidates(
+                            seen,
+                            &mut out,
+                            generation,
+                            automaton[n as usize].outputs.iter().copied(),
+                        );
+                    }
+                    node = automaton[n as usize].out_link;
                 }
             }
         }
@@ -1121,6 +1177,7 @@ impl CompiledRuleIndex {
             }
             let next = self.automaton.len() as u32;
             self.automaton.push(AutomatonNode::default());
+            self.node_seen.push(0);
             self.automaton[state as usize].next.insert(c, next);
             state = next;
         }
@@ -1513,7 +1570,10 @@ pub(crate) fn resolve_redirect(
                 };
             let substituted = match &rule.condition.regex_filter {
                 Some((_, regex)) => match regex.find_from(&text, 0) {
-                    Ok(Some(m)) => apply_substitution(substitution, &text, &m),
+                    // Over-cap output fails closed as an
+                    // empty (invalid) target, never a
+                    // truncated redirect.
+                    Ok(Some(m)) => apply_substitution(substitution, &text, &m).unwrap_or_default(),
                     _ => substitution.clone(),
                 },
                 // Validation refuses regexSubstitution without a
@@ -1526,10 +1586,37 @@ pub(crate) fn resolve_redirect(
     }
 }
 
-fn apply_substitution(template: &str, text: &str, m: &crate::regex::Match) -> String {
+fn apply_substitution(template: &str, text: &str, m: &crate::regex::Match) -> Option<String> {
     let chars: Vec<char> = text.chars().collect();
-    let mut out = String::new();
-    let mut iter = template.chars().peekable();
+    // Precompute the output size with checked arithmetic
+    // before allocating: each group reference can expand
+    // to a whole capture group, so template length alone
+    // does not bound the result.
+    let mut out_chars = 0usize;
+    let mut iter = template.chars();
+    while let Some(c) = iter.next() {
+        let added = if c != '\\' {
+            1
+        } else {
+            match iter.next() {
+                Some('\\') | None => 1,
+                Some(d @ '1'..='9') => {
+                    let index = d as usize - '1' as usize;
+                    match m.groups.get(index) {
+                        Some(Some((start, end))) => end.saturating_sub(*start),
+                        _ => 0,
+                    }
+                }
+                Some(_) => 2,
+            }
+        };
+        out_chars = out_chars.checked_add(added)?;
+        if out_chars > MAX_SUBSTITUTED_URL_CHARS {
+            return None;
+        }
+    }
+    let mut out = String::with_capacity(out_chars);
+    let mut iter = template.chars();
     while let Some(c) = iter.next() {
         if c != '\\' {
             out.push(c);
@@ -1550,7 +1637,7 @@ fn apply_substitution(template: &str, text: &str, m: &crate::regex::Match) -> St
             None => out.push('\\'),
         }
     }
-    out
+    Some(out)
 }
 
 // ---------------------------------------------------------------- parsing
@@ -2367,6 +2454,15 @@ fn parse_redirect(diags: &mut Diags, value: &Json, path: &str) -> Option<Redirec
         }
         _ => {
             let raw = value.get("regexSubstitution").and_then(Json::as_str)?;
+            if raw.chars().take(MAX_REGEX_SUBSTITUTION_CHARS + 1).count()
+                > MAX_REGEX_SUBSTITUTION_CHARS
+            {
+                diags.error(
+                    &format!("{path}.regexSubstitution"),
+                    &format!("regexSubstitution over the {MAX_REGEX_SUBSTITUTION_CHARS}-char cap"),
+                );
+                return None;
+            }
             // Validate group references are \1..\9 or \\ only.
             let mut chars = raw.chars();
             let mut valid = true;
@@ -3383,5 +3479,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn chief0841_substitution_and_candidate_amplification_capped() {
+        // Oversized regexSubstitution template: parse refuses
+        // it instead of storing millions of group references.
+        let template = r"\1".repeat(MAX_REGEX_SUBSTITUTION_CHARS);
+        let json = format!(
+            r#"[{{"id":1,"action":{{"type":"redirect","redirect":{{"regexSubstitution":"{}"}}}},"condition":{{"regexFilter":"(.+)"}}}}]"#,
+            template.replace('\\', r"\\")
+        );
+        assert!(!parse_ruleset(&json).is_valid());
+        // A template inside the cap repeating a whole-URL
+        // capture still cannot amplify past the output cap:
+        // fail-closed None, never a giant/truncated target.
+        let text = "a".repeat(MAX_MATCH_URL_CHARS);
+        let m = crate::regex::Match {
+            start: 0,
+            end: MAX_MATCH_URL_CHARS,
+            groups: vec![Some((0, MAX_MATCH_URL_CHARS))],
+            named_groups: Vec::new(),
+        };
+        assert_eq!(
+            apply_substitution(r"\1\1", &text, &m).map(|v| v.len()),
+            Some(2 * MAX_MATCH_URL_CHARS)
+        );
+        assert_eq!(apply_substitution(r"\1\1\1", &text, &m), None);
+        // 5,000 rules sharing one literal, 8k URL of that
+        // literal: candidates are exactly the 5,000 unique
+        // indices (node outputs emitted once per request,
+        // not once per URL position).
+        let mut json = String::from("[");
+        for id in 1..=5_000 {
+            if id > 1 {
+                json.push(',');
+            }
+            json.push_str(&format!(
+                r#"{{"id":{id},"action":{{"type":"block"}},"condition":{{"urlFilter":"*aaa*"}}}}"#
+            ));
+        }
+        json.push(']');
+        let set = ruleset(&json);
+        let mut index = set.compile_index();
+        let url = format!("https://e.example/{}", "a".repeat(8_000));
+        let req = request(&url, ResourceType::Script);
+        let candidates = index.candidate_indices(&req);
+        assert_eq!(candidates.len(), 5_000);
+        assert_eq!(candidates.first(), Some(&0));
+        assert_eq!(candidates.last(), Some(&4_999));
+        // Second request on the same index still reports all.
+        assert_eq!(index.candidate_indices(&req).len(), 5_000);
     }
 }

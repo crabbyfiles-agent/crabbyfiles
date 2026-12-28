@@ -247,9 +247,10 @@ pub enum SkipReason {
     /// Delivery queue full while starting.
     QueueFull,
     /// Generation counter exhausted (crafted/restored state
-    /// at u64::MAX): refusing the wake keeps the generation
-    /// a valid stale-completion token instead of reusing
-    /// u64::MAX for every later incarnation.
+    /// at u64::MAX - 1 or above; u64::MAX is reserved and
+    /// never issued): refusing the wake keeps the
+    /// generation a valid, persistable stale-completion
+    /// token instead of issuing one decode rejects.
     GenerationExhausted,
     /// Injected clock moved backwards; nothing mutated.
     ClockRegression,
@@ -716,9 +717,16 @@ impl BackgroundHost {
         // Checked, never saturating: a saturated counter
         // reuses u64::MAX forever, so a stale incarnation's
         // completion/crash would match the new one. Refuse
-        // the wake fail-closed instead (decode also rejects
-        // u64::MAX, so this is defense in depth).
-        let Some(generation) = tracked.generation.checked_add(1) else {
+        // the wake fail-closed instead. u64::MAX itself is
+        // reserved (never issued): decode rejects it, so
+        // issuing it from MAX-1 would produce state that
+        // encode writes but decode then refuses whole,
+        // losing every tracked extension on restore.
+        let Some(generation) = tracked
+            .generation
+            .checked_add(1)
+            .filter(|generation| *generation != u64::MAX)
+        else {
             return WakeOutcome::Skipped(SkipReason::GenerationExhausted);
         };
         tracked.generation = generation;
@@ -2111,13 +2119,31 @@ mod tests {
         assert_eq!(host.snapshot(ID_A).unwrap().state, HostState::Stopped);
         let encoded = host.encode_state();
         assert!(BackgroundHost::decode_state(&encoded).is_err());
-        // MAX-1 still gets exactly one fresh generation.
+        // MAX is reserved, never issued: wake from MAX-1
+        // refuses instead of issuing a generation encode
+        // would write but decode rejects whole. The
+        // refused state still round-trips, preserving
+        // every tracked extension.
         host.tracked.get_mut(ID_A).unwrap().generation = u64::MAX - 1;
         assert_eq!(
             host.install(ID_A, 2_000),
+            WakeOutcome::Skipped(SkipReason::GenerationExhausted)
+        );
+        assert_eq!(host.snapshot(ID_A).unwrap().state, HostState::Stopped);
+        let encoded = host.encode_state();
+        let restored = BackgroundHost::decode_state(&encoded).unwrap();
+        assert_eq!(restored.snapshot(ID_A).unwrap().generation, u64::MAX - 1);
+        // MAX-2 still gets exactly one fresh generation,
+        // and that issued state round-trips too.
+        host.tracked.get_mut(ID_A).unwrap().generation = u64::MAX - 2;
+        assert_eq!(
+            host.install(ID_A, 3_000),
             WakeOutcome::Started {
-                generation: u64::MAX
+                generation: u64::MAX - 1
             }
         );
+        let encoded = host.encode_state();
+        let restored = BackgroundHost::decode_state(&encoded).unwrap();
+        assert_eq!(restored.snapshot(ID_A).unwrap().generation, u64::MAX - 1);
     }
 }
