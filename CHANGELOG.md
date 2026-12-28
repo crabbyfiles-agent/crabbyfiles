@@ -6,6 +6,52 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1541 lane 5: Shell/Settings/Search/notifications/quicksettings
+
+AI-assisted. No new dependencies; CI off.
+Hostile-input bounds and foundation dedup, avoiding
+concurrently edited host_next*/host_exec files entirely.
+Semantics preserved except where a hostile input is now
+refused or truncated by an explicit bound, noted below.
+
+- Dedup to shared foundation helpers where body-identical:
+  family-gate `now_epoch_secs`, Settings `json_str`,
+  settings-env `utf8_len`, search `now_unix` and
+  `canonical_i64`/`canonical_u64`, notifications
+  `is_leap_year` now delegate to `foundation::time` /
+  `foundation::text`.
+- Toast XML escaping (Settings notifications and the
+  notifications platform bridge) is single-pass instead
+  of a five-replace chain, and XML-1.0-invalid control
+  characters become U+FFFD instead of reaching LoadXml
+  raw and rejecting the whole toast; tab/LF/CR stay.
+- Accounts: `parse_passwd` bounds lines scanned (65,536)
+  and row length, pulling fields from the iterator
+  instead of collecting per row (colon-flood rows no
+  longer allocate); `parse_admin_members` likewise, with
+  a 10-digit gid bound and 4,096 members kept per group;
+  `parse_effective_uid` bounds lines/fields/id length.
+  `AccountsSettings::parse` only tracks known keys in
+  its seen-set (unknown/credential-shaped keys are never
+  ingested, and a unique-unknown-key flood no longer
+  grows memory), bounds lines scanned and key length,
+  and caps items scanned in family/email/agent-allowed
+  list values before filtering.
+- Search installed-apps: `parse_desktop_entry` and
+  `parse_info_plist` enforce the 256 KiB entry cap in
+  the parser itself (over-cap text refused whole, not
+  parsed truncated), show-in environment matching
+  streams the caller-supplied env list instead of
+  collecting it into an unbounded set (a match at the
+  end of either list still applies),
+  and `xdg_data_app_dirs` keeps at most 64 roots with
+  bounded segment length.
+- Quicksettings probe: `parse_loadavg` refuses over-long
+  lines before collecting fields, and `canon_u64`
+  refuses digit runs past 20 without scanning them.
+- Regression tests for every fix above
+  (`chief1541_lane5b_tests` in each touched file).
+
 ### Chief 1541 lane 3: Mail/Calendar/Notes -- hostile-input bounds and quadratic fixes
 
 AI-assisted. No new dependencies; CI off.
