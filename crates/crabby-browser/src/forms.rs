@@ -211,18 +211,24 @@ const TEXT_LIKE: &[&str] = &[
 ];
 
 fn parse_method(v: Option<&str>) -> FormMethod {
-    match v.unwrap_or("get").to_ascii_lowercase().as_str() {
-        "post" => FormMethod::Post,
-        "dialog" => FormMethod::Dialog,
-        _ => FormMethod::Get,
+    let v = v.unwrap_or("get");
+    if v.eq_ignore_ascii_case("post") {
+        FormMethod::Post
+    } else if v.eq_ignore_ascii_case("dialog") {
+        FormMethod::Dialog
+    } else {
+        FormMethod::Get
     }
 }
 
 fn parse_enctype(v: Option<&str>) -> Enctype {
-    match v.unwrap_or("").to_ascii_lowercase().as_str() {
-        "multipart/form-data" => Enctype::Multipart,
-        "text/plain" => Enctype::TextPlain,
-        _ => Enctype::UrlEncoded,
+    let v = v.unwrap_or("");
+    if v.eq_ignore_ascii_case("multipart/form-data") {
+        Enctype::Multipart
+    } else if v.eq_ignore_ascii_case("text/plain") {
+        Enctype::TextPlain
+    } else {
+        Enctype::UrlEncoded
     }
 }
 
@@ -263,9 +269,9 @@ fn constraint_fields(
 }
 
 fn effective_dir(el: &Element, inherited: &str) -> String {
-    match el.attr("dir").map(|v| v.to_ascii_lowercase()).as_deref() {
-        Some("rtl") => "rtl".into(),
-        Some("ltr") => "ltr".into(),
+    match el.attr("dir") {
+        Some(v) if v.eq_ignore_ascii_case("rtl") => "rtl".into(),
+        Some(v) if v.eq_ignore_ascii_case("ltr") => "ltr".into(),
         // dir=auto resolves from content bidi in browsers; we
         // inherit (honest approximation, noted in module docs).
         _ => inherited.to_string(),

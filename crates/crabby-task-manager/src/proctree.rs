@@ -316,7 +316,7 @@ mod tests {
             foundation::checksum::xorshift64_next(&mut self.0)
         }
         fn below(&mut self, n: u64) -> u64 {
-            self.next() % n
+            foundation::checksum::xorshift64_below(&mut self.0, n)
         }
     }
 

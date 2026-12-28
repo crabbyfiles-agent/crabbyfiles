@@ -207,7 +207,7 @@ fn check_text(
     max_chars: usize,
     allow_newline: bool,
 ) -> Result<(), String> {
-    if value.chars().count() > max_chars {
+    if value.chars().take(max_chars + 1).count() > max_chars {
         return Err(format!("{what} exceeds the {max_chars}-character cap"));
     }
     for ch in value.chars() {
@@ -239,7 +239,9 @@ fn check_relative_path(path: &str, what: &str) -> Result<(), String> {
 }
 
 fn check_image_url(extension_id: &str, url: &str, what: &str) -> Result<(), String> {
-    if url.is_empty() || url.chars().count() > MAX_NOTIFICATION_URL_CHARS {
+    if url.is_empty()
+        || url.chars().take(MAX_NOTIFICATION_URL_CHARS + 1).count() > MAX_NOTIFICATION_URL_CHARS
+    {
         return Err(format!("{what} is empty or past the URL cap"));
     }
     if url

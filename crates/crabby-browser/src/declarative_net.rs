@@ -180,7 +180,7 @@ pub fn parse_url_filter(raw: &str) -> Result<UrlFilter, String> {
     if raw.is_empty() {
         return Err("urlFilter must not be empty".into());
     }
-    if raw.chars().count() > MAX_FILTER_CHARS {
+    if raw.chars().take(MAX_FILTER_CHARS + 1).count() > MAX_FILTER_CHARS {
         return Err(format!(
             "urlFilter past the {MAX_FILTER_CHARS}-char subset cap"
         ));
@@ -540,11 +540,17 @@ pub struct RuleCondition {
 /// `host` equals `domain` or is a subdomain of it (dot
 /// boundary: `notexample.com` does not match `example.com`).
 fn domain_matches(host: &str, domain: &str) -> bool {
-    let host = host.to_ascii_lowercase();
-    host == domain
-        || host
-            .strip_suffix(domain)
-            .is_some_and(|prefix| prefix.ends_with('.'))
+    // In-place ASCII-case-insensitive suffix test (the old code
+    // lowercased the host for every domain of every rule). A
+    // domain carrying ASCII uppercase never matched the lowered
+    // host, and still never matches: parsed domains are stored
+    // lowercased, so this only pins hand-built conditions.
+    if domain.bytes().any(|b| b.is_ascii_uppercase()) || host.len() < domain.len() {
+        return false;
+    }
+    let split = host.len() - domain.len();
+    host.as_bytes()[split..].eq_ignore_ascii_case(domain.as_bytes())
+        && (split == 0 || host.as_bytes()[split - 1] == b'.')
 }
 
 fn any_domain_matches(host: &str, domains: &[String]) -> bool {
@@ -633,12 +639,13 @@ impl RuleCondition {
             }
         }
         if let Some((_, regex)) = &self.regex_filter {
-            let text: String = request
-                .url
-                .display()
-                .chars()
-                .take(MAX_MATCH_URL_CHARS)
-                .collect();
+            let display = request.url.display();
+            let text: String =
+                if display.chars().take(MAX_MATCH_URL_CHARS + 1).count() <= MAX_MATCH_URL_CHARS {
+                    display
+                } else {
+                    display.chars().take(MAX_MATCH_URL_CHARS).collect()
+                };
             // A step-budget exhaustion is a non-match, never a
             // panic or an unbounded scan.
             if !regex.is_match(&text) {
@@ -1024,26 +1031,28 @@ impl CompiledRuleIndex {
         // because `domain_matches("example.com.", "example.com")`
         // accepts (the "." prefix ends with a dot).
         let host = request.url.host.to_ascii_lowercase();
-        let mut keys: Vec<&str> = vec![host.as_str()];
+        // Probe each key in place instead of collecting them.
+        let buckets = &self.domain_buckets;
+        let probe = |key: &str, hits: &mut Vec<u32>| {
+            if let Some(bucket) = buckets.get(key) {
+                hits.extend(bucket.iter().copied());
+            }
+        };
+        probe(&host, &mut hits);
         if let Some(trimmed) = host.strip_suffix('.') {
             if !trimmed.is_empty() {
-                keys.push(trimmed);
+                probe(trimmed, &mut hits);
             }
         }
         for (pos, _) in host.match_indices('.') {
             let suffix = &host[pos + 1..];
             if !suffix.is_empty() {
-                keys.push(suffix);
+                probe(suffix, &mut hits);
                 if let Some(trimmed) = suffix.strip_suffix('.') {
                     if !trimmed.is_empty() {
-                        keys.push(trimmed);
+                        probe(trimmed, &mut hits);
                     }
                 }
-            }
-        }
-        for key in keys {
-            if let Some(bucket) = self.domain_buckets.get(key) {
-                hits.extend(bucket.iter().copied());
             }
         }
         // Literal automaton over the same truncated URL text
@@ -1057,15 +1066,13 @@ impl CompiledRuleIndex {
             // be findable in the folded text. (urlFilter
             // matching folds ASCII only; folding wider here
             // only widens candidates.)
-            let text: Vec<char> = request
-                .url
-                .display()
+            let display = request.url.display();
+            let mut state = 0u32;
+            for c in display
                 .chars()
                 .take(MAX_MATCH_URL_CHARS)
                 .flat_map(|c| c.to_lowercase())
-                .collect();
-            let mut state = 0u32;
-            for c in text {
+            {
                 loop {
                     if let Some(&next) = self.automaton[state as usize].next.get(&c) {
                         state = next;
@@ -1497,12 +1504,13 @@ pub(crate) fn resolve_redirect(
             RedirectTarget::Transformed(transform.apply(&request.url))
         }
         Redirect::RegexSubstitution(substitution) => {
-            let text: String = request
-                .url
-                .display()
-                .chars()
-                .take(MAX_MATCH_URL_CHARS)
-                .collect();
+            let display = request.url.display();
+            let text: String =
+                if display.chars().take(MAX_MATCH_URL_CHARS + 1).count() <= MAX_MATCH_URL_CHARS {
+                    display
+                } else {
+                    display.chars().take(MAX_MATCH_URL_CHARS).collect()
+                };
             let substituted = match &rule.condition.regex_filter {
                 Some((_, regex)) => match regex.find_from(&text, 0) {
                     Ok(Some(m)) => apply_substitution(substitution, &text, &m),
@@ -1916,7 +1924,7 @@ fn parse_condition(diags: &mut Diags, value: &Json, path: &str) -> Option<RuleCo
     if let Some(v) = value.get("regexFilter") {
         match v.as_str() {
             Some(raw) => {
-                if raw.chars().count() > MAX_FILTER_CHARS {
+                if raw.chars().take(MAX_FILTER_CHARS + 1).count() > MAX_FILTER_CHARS {
                     diags.error(
                         &format!("{path}.regexFilter"),
                         format!("past the {MAX_FILTER_CHARS}-char subset cap"),
@@ -2613,6 +2621,18 @@ pub fn parse_ruleset_bytes(bytes: &[u8]) -> RulesetReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn domain_matches_pins_case_and_dot_boundary() {
+        assert!(domain_matches("WWW.Example.COM", "example.com"));
+        assert!(domain_matches("example.com", "example.com"));
+        assert!(!domain_matches("notexample.com", "example.com"));
+        assert!(!domain_matches("example.com.evil.test", "example.com"));
+        // Hand-built uppercase domains never matched the old
+        // lowercased-host comparison either.
+        assert!(!domain_matches("example.com", "EXAMPLE.COM"));
+        assert!(!domain_matches("ex.com", "example.com"));
+    }
 
     fn request(url: &str, resource_type: ResourceType) -> RequestContext {
         RequestContext {

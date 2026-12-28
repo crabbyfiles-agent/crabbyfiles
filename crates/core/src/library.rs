@@ -2494,7 +2494,20 @@ impl OrganizeRule {
             ("{parent}", parent.as_str()),
             ("{name}", name.as_str()),
         ];
-        let expanded = if values.iter().any(|(_, v)| v.contains('{')) {
+        // A placeholder can also form across the template/value
+        // boundary (template "{{stem}}" -> "{name}" -> expanded),
+        // so fall back unless every '{' in the template begins a
+        // known placeholder.
+        let template_brace = {
+            let bytes = self.dest_template.as_bytes();
+            bytes.iter().enumerate().any(|(i, b)| {
+                *b == b'{'
+                    && !values
+                        .iter()
+                        .any(|(ph, _)| self.dest_template[i..].starts_with(ph))
+            })
+        };
+        let expanded = if template_brace || values.iter().any(|(_, v)| v.contains('{')) {
             let mut expanded = self.dest_template.clone();
             for (placeholder, value) in values {
                 expanded = expanded.replace(placeholder, value);
@@ -3584,6 +3597,14 @@ mod chief1611_tests {
                 1_700_000_000
             ),
             PathBuf::from("/base/{name}.txt/{name}.txt")
+        );
+        // A placeholder forming across the template boundary
+        // re-expands as the chained form did: "{{stem}}" first
+        // becomes "{name}", then {name} expands.
+        let rule = OrganizeRule::new("docs", "{{stem}}");
+        assert_eq!(
+            rule.destination(Path::new("/base"), Path::new("/x/name.txt"), 0),
+            PathBuf::from("/base/name.txt/name.txt")
         );
         // Unknown placeholders stay literal.
         let rule = OrganizeRule::new("docs", "{bogus}/{name}");

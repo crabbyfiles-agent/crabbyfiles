@@ -186,7 +186,7 @@ pub fn validate_url(raw: &str, document_url: Option<&str>) -> Result<ParsedUrl> 
 /// RFC 7230 `token`, which is what a subprotocol name must be.
 pub fn is_valid_subprotocol(name: &str) -> bool {
     !name.is_empty()
-        && name.chars().count() <= MAX_SUBPROTOCOL_CHARS
+        && name.chars().take(MAX_SUBPROTOCOL_CHARS + 1).count() <= MAX_SUBPROTOCOL_CHARS
         && name.bytes().all(|b| {
             b.is_ascii_alphanumeric()
                 || matches!(

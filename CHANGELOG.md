@@ -77,6 +77,51 @@ plus the existing suite.
   position scans, serialization streams, and layout
   parsing stops once every column is present so a
   hostile sidecar tail cannot force unbounded scanning.
+
+### Chief 1611 cycle 2026-12-27 lane 1: Browser -- quadratic-scan and fold-allocation removal, bounded length guards
+
+- `public_suffix`: rule matching compares trailing labels in
+  place instead of joining them into a fresh string for each
+  of the ~600 exact/private/exception/wildcard rules on every
+  call; `is_public_suffix`/`registrable_domain`/`site_of_host`
+  share one normalization/parse instead of re-parsing the host.
+- `extension_tabs`: `*`-glob matching is iterative with
+  single-star backtracking instead of recursive split-retry
+  (exponential on multi-star patterns against long titles);
+  title queries fold per character and lower the pattern once
+  instead of allocating a lowercased title per tab/group.
+- Sort comparators that allocated lowercased keys twice per
+  comparison (`extension_registry`, `import_export`, `pickers`)
+  now fold once per item or compare folded bytes in place;
+  ordering and tiebreaks unchanged.
+- Length-cap guards across the extension surface compare
+  `chars().take(cap + 1).count()` instead of counting hostile
+  input whole before rejecting it; `print` wrapping and
+  `import_export` folder-path trimming are linear instead of
+  recounting/re-joining per chunk/pop.
+- Repeated ASCII folds removed where the folded copy was only
+  compared: autofill classification/origin, declarative-net
+  domain matching, CSP source keywords/nonce/hash prefixes,
+  CORS safelist checks, HSTS/referrer/permissions-policy
+  tokens, memory-saver host exceptions, restore form-kind and
+  secret-hint haystacks, omnibox inline completion, engine
+  stylesheet/`@import`/webfont checks (whole-sheet lowercase
+  copies), download disposition/executable-name checks, and
+  content-encoding names. Hand-built uppercase patterns that
+  never matched a lowered host still never match.
+- `gzip` back-references copy in chunks (overlap-safe periodic
+  extension) instead of byte-by-byte; `regex` case-insensitive
+  class ranges fold once per character with an ASCII fast path;
+  `download_queue` de-collision probes reuse one lowercased
+  buffer; `urlpattern` moves component strings instead of
+  cloning them; bookmark/download search folds query tokens
+  once and skips the URL fold when the title already matches.
+- Behavior is pinned by new tests (suffix case/dots/exceptions/
+  long hosts, many-star globs, wrap boundaries, domain-match
+  case, encoding names, class folding incl. Kelvin sign,
+  empty nonce/hash CSP values, de-collision numbering,
+  omnibox completion case). No new dependencies.
+
 ### Chief 1611 cycle 2026-12-27 lane 4: Launcher/QuickSettings/Notifications -- quadratic scans, repeated folds, unbounded-input guards
 
 - Launcher: search folds/splits each app once (word lists,

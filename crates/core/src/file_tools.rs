@@ -1426,6 +1426,7 @@ fn is_system_path(path: &Path) -> bool {
         &["sbin"],
         &["boot"],
         &["sys"],
+        &["proc"],
         &["dev"],
         &["system"],
         &["library"],
@@ -2434,6 +2435,8 @@ mod chief1611_tests {
         for path in [
             "/etc/passwd",
             "/USR/lib",
+            "/proc/version",
+            "/PROC/1/mem",
             "/private/var/db/x",
             "C:/Windows/System32",
             "c:\\Program Files (x86)\\App",

@@ -309,7 +309,7 @@ pub fn extract_reader(html: &str) -> ReaderDoc {
         };
         let inner = &cleaned[inner_start..inner_start + close_rel];
         let text = collapse_ws(&html_unescape(&strip_tags(inner)));
-        if text.chars().count() >= 2 {
+        if text.chars().take(2).count() >= 2 {
             paragraphs.push(text);
         }
         cursor = inner_start + close_rel + close.len();

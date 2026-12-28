@@ -340,9 +340,14 @@ pub fn decode_content_encoding_with_dictionary(
     max_output: usize,
     dictionary: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
-    match encoding.trim().to_ascii_lowercase().as_str() {
-        "" | "identity" => Ok(body.to_vec()),
-        "gzip" | "x-gzip" => gunzip(body, max_output),
+    let encoding = encoding.trim();
+    if encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") {
+        return Ok(body.to_vec());
+    }
+    if encoding.eq_ignore_ascii_case("gzip") || encoding.eq_ignore_ascii_case("x-gzip") {
+        return gunzip(body, max_output);
+    }
+    match encoding.to_ascii_lowercase().as_str() {
         // RFC 9110 says deflate = zlib; some servers send raw.
         // A stream that names a preset dictionary is unambiguously
         // zlib, so its missing/mismatched-dictionary error is
@@ -629,9 +634,16 @@ fn inflate_block(
                     return Err("DEFLATE distance reaches before output start".into());
                 }
                 let start = out.len() - distance;
-                for i in 0..length {
-                    let byte = out[start + i];
-                    out.push(byte);
+                // Chunked copy of the (possibly overlapping)
+                // back-reference: each chunk may extend into
+                // bytes this same copy just produced, which is
+                // exactly the periodic extension DEFLATE means.
+                let mut remaining = length;
+                while remaining > 0 {
+                    let available = out.len() - start;
+                    let take = remaining.min(available);
+                    out.extend_from_within(start..start + take);
+                    remaining -= take;
                 }
                 check_cap(out.len() - base_len, max_output)?;
             }
@@ -643,6 +655,19 @@ fn inflate_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_encoding_names_fold_case_and_space() {
+        assert_eq!(
+            decode_content_encoding_with_dictionary(" Identity ", b"hi", 10, None).unwrap(),
+            b"hi"
+        );
+        assert!(
+            decode_content_encoding_with_dictionary("BR", b"hi", 10, None)
+                .unwrap_err()
+                .contains("br")
+        );
+    }
 
     fn unhex(s: &str) -> Vec<u8> {
         (0..s.len())
