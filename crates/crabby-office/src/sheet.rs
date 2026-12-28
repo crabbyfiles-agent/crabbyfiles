@@ -4324,10 +4324,17 @@ impl Sheet {
                 && matches!(r.kind, DvKind::List { .. } | DvKind::ListRange { .. })
         })?;
         let mut out: Vec<String> = Vec::new();
-        let push = |item: String, out: &mut Vec<String>| {
+        // Folded membership set instead of rescanning `out`
+        // per candidate (range area x list cap), and the
+        // scan stops once the list is full: further
+        // candidates could only be refused by the cap, so
+        // walking a million-cell range to the end changed
+        // nothing. First spelling wins, as before.
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut push = |item: String, out: &mut Vec<String>, seen: &mut HashSet<String>| {
             if !item.is_empty()
                 && out.len() < MAX_DV_LIST_ITEMS
-                && !out.iter().any(|seen| seen.eq_ignore_ascii_case(&item))
+                && seen.insert(item.to_ascii_lowercase())
             {
                 out.push(item);
             }
@@ -4335,15 +4342,21 @@ impl Sheet {
         match &rule.kind {
             DvKind::List { items } => {
                 for item in items {
-                    push(item.clone(), &mut out);
+                    if out.len() >= MAX_DV_LIST_ITEMS {
+                        break;
+                    }
+                    push(item.clone(), &mut out, &mut seen);
                 }
             }
             DvKind::ListRange { lo, hi } => {
-                for row in lo.row..=hi.row {
+                'rows: for row in lo.row..=hi.row {
                     for col in lo.col..=hi.col {
+                        if out.len() >= MAX_DV_LIST_ITEMS {
+                            break 'rows;
+                        }
                         let value = self.value(CellAddr::new(col, row));
                         if !matches!(value, CellValue::Empty) {
-                            push(value.display(), &mut out);
+                            push(value.display(), &mut out, &mut seen);
                         }
                     }
                 }
@@ -6280,6 +6293,12 @@ pub fn recalc_workbook(sheets: &mut [Sheet]) -> WorkbookRecalc {
     }
     let mut edges: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
     let mut missing: Vec<String> = Vec::new();
+    // Folded missing-name set: probing `order` and
+    // `missing` linearly per qualified-name occurrence was
+    // occurrences x sheets. `seen_names` already holds
+    // every folded sheet name; first spelling of a missing
+    // name still wins.
+    let mut missing_folded: HashSet<String> = HashSet::new();
     for (n, &(i, addr)) in nodes.iter().enumerate() {
         let input = sheets[i].cells[&addr].input.clone();
         let Ok(expr) = parse_formula(&input[1..]) else {
@@ -6288,9 +6307,8 @@ pub fn recalc_workbook(sheets: &mut [Sheet]) -> WorkbookRecalc {
         let mut names = Vec::new();
         qualified_sheet_names(&expr, &mut names);
         for name in names {
-            if !order.iter().any(|o| o.eq_ignore_ascii_case(&name))
-                && !missing.iter().any(|m| m.eq_ignore_ascii_case(&name))
-            {
+            let folded = name.to_ascii_lowercase();
+            if !seen_names.contains(&folded) && missing_folded.insert(folded) {
                 missing.push(name);
             }
         }
@@ -21430,6 +21448,52 @@ mod tests {
         // One undo step back.
         assert!(sheet.undo());
         assert_eq!(sheet.input(CellAddr::parse("A1").unwrap()), "");
+    }
+
+    #[test]
+    fn chief0541_dropdown_choices_cap_and_first_spelling() {
+        // Folded-set dedup + stop-at-cap scan: 1500 distinct
+        // range values yield exactly the first
+        // MAX_DV_LIST_ITEMS, in range order.
+        let mut sheet = Sheet::new("Data");
+        for i in 0..1500u32 {
+            sheet.set(CellAddr::new(5, i), &format!("item{i}"));
+        }
+        assert!(sheet.add_dv_rule(
+            DvRule::parse(
+                "list:$F$1:$F$1500",
+                CellAddr::parse("A1").unwrap(),
+                CellAddr::parse("A1").unwrap(),
+            )
+            .unwrap()
+        ));
+        let choices = sheet
+            .dv_dropdown_choices(CellAddr::parse("A1").unwrap())
+            .unwrap();
+        assert_eq!(choices.len(), MAX_DV_LIST_ITEMS);
+        assert_eq!(choices.first().map(String::as_str), Some("item0"));
+        assert_eq!(
+            choices.last().map(String::as_str),
+            Some(format!("item{}", MAX_DV_LIST_ITEMS - 1).as_str())
+        );
+    }
+
+    #[test]
+    fn chief0541_recalc_missing_sheets_fold_case_first_spelling() {
+        // Folded missing-sheet set: case variants of one
+        // missing sheet report once, first spelling; a
+        // case-variant reference to a present sheet is not
+        // missing.
+        let mut data = Sheet::new("data");
+        data.set(addr("A1"), "1");
+        let mut calc = Sheet::new("Calc");
+        calc.set(addr("A1"), "=Ghost!A1");
+        calc.set(addr("A2"), "=GHOST!A2");
+        calc.set(addr("A3"), "=ghost!A3");
+        calc.set(addr("A4"), "=DATA!A1");
+        let mut sheets = vec![data, calc];
+        let report = recalc_workbook(&mut sheets);
+        assert_eq!(report.missing_sheets, vec!["Ghost".to_string()]);
     }
 
     #[test]

@@ -1251,14 +1251,34 @@ pub fn execute_shared_store_migration(
         write_marker(&job.job_dir(), shared_store, &plan.fingerprint, &job_ids)?;
     }
 
+    // Retire indexes, built once: rescanning the whole
+    // union (and each donor list) per job was
+    // jobs x chunks x donors, and finding each job's
+    // snapshot dirs rescanned the per-job list per job.
+    // Per-job chunk lists keep union (hash) order, exactly
+    // the order the old per-job union scan retired in;
+    // snapshot dirs keep first-match semantics.
+    let mut chunks_by_job: BTreeMap<&str, Vec<(&String, &u32)>> = BTreeMap::new();
+    for (hash, (len, donors)) in &union {
+        for donor in donors {
+            chunks_by_job
+                .entry(donor.as_str())
+                .or_default()
+                .push((hash, len));
+        }
+    }
+    let mut snapshots_by_job: BTreeMap<&str, &Vec<PathBuf>> = BTreeMap::new();
+    for (id, dirs) in &per_job_snapshots {
+        snapshots_by_job.entry(id.as_str()).or_insert(dirs);
+    }
+
     // Retire phase, per job, after a healthy verify of every
     // snapshot against the shared store.
     for job in jobs {
-        let snapshot_dirs = per_job_snapshots
-            .iter()
-            .find(|(id, _)| id == &job.id)
-            .map(|(_, dirs)| dirs.clone())
-            .unwrap_or_default();
+        let snapshot_dirs: &[PathBuf] = snapshots_by_job
+            .get(job.id.as_str())
+            .map(|dirs| dirs.as_slice())
+            .unwrap_or(&[]);
         let mut row = SharedStoreJobReport {
             job_id: job.id.clone(),
             snapshots: snapshot_dirs.len(),
@@ -1271,7 +1291,7 @@ pub fn execute_shared_store_migration(
             continue;
         }
         let mut unhealthy: Option<String> = None;
-        for dir in &snapshot_dirs {
+        for dir in snapshot_dirs {
             match verify_snapshot(dir) {
                 Ok(v) if v.is_healthy() => {}
                 Ok(v) => {
@@ -1294,13 +1314,14 @@ pub fn execute_shared_store_migration(
             continue;
         }
         let per_job_store = job.job_dir().join("chunks");
-        for (hash, (len, donors)) in &union {
-            if !donors.contains(&job.id) {
-                continue;
-            }
+        for (hash, len) in chunks_by_job
+            .get(job.id.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
             let path = chunk_path(&per_job_store, hash)?;
             match fs::symlink_metadata(&path) {
-                Ok(md) if chunk_present(&per_job_store, hash, *len) => {
+                Ok(md) if chunk_present(&per_job_store, hash, **len) => {
                     // Leap-29: retired bytes are the stored
                     // (possibly compressed) bytes reclaimed.
                     let stored_len = md.len();
@@ -1999,6 +2020,49 @@ mod tests {
             &SharedStorePolicy::default()
         )
         .is_err());
+    }
+
+    #[test]
+    fn chief0541_retire_index_retires_exactly_each_jobs_own_chunks() {
+        // Retire walks a per-job chunk index now; each job
+        // must retire exactly the chunk files its own store
+        // held (shared + own), no more and no fewer.
+        fn count_files(dir: &Path) -> usize {
+            let mut n = 0;
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        n += count_files(&path);
+                    } else {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        }
+        let tmp = TempDir::new("retire-index");
+        let (alpha, beta) = two_jobs(&tmp.0);
+        let before: Vec<usize> = [&alpha, &beta]
+            .iter()
+            .map(|j| count_files(&j.job_dir().join("chunks")))
+            .collect();
+        assert!(before.iter().all(|&n| n >= 2), "{before:?}");
+        let shared = tmp.0.join("shared-chunks");
+        let jobs = vec![alpha, beta];
+        let plan =
+            plan_shared_store_for_jobs(&jobs, &shared, &SharedStorePolicy::default()).unwrap();
+        let report = execute_shared_store_migration(
+            &jobs,
+            &shared,
+            &SharedStorePolicy::default(),
+            &plan.fingerprint,
+            true,
+        )
+        .unwrap();
+        for (row, &held) in report.jobs.iter().zip(&before) {
+            assert_eq!(row.retired_chunks, held, "job {}", row.job_id);
+        }
     }
 
     #[test]

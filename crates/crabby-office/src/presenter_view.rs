@@ -338,8 +338,13 @@ impl PresenterViewBook {
                 lines.push(format!("no-timer: ready slide {} has no timer", e.slide));
             }
         }
+        // Present-slide set built once: probing every entry
+        // per slide was slide_count x entries (10k x 500 at
+        // the caps) when few slides were missing. The first
+        // 12 missing slides, ascending, are unchanged.
+        let present: HashSet<u64> = self.entries.iter().map(|e| e.slide).collect();
         let missing: Vec<String> = (1..=self.slide_count)
-            .filter(|s| !self.entries.iter().any(|e| e.slide == *s))
+            .filter(|s| !present.contains(s))
             .take(12)
             .map(|s| s.to_string())
             .collect();
@@ -556,6 +561,23 @@ mod tests {
         );
         assert!(book.apply_record("1|10|2|30|0|ready").is_err(), "duplicate");
     }
+    #[test]
+    fn chief0541_missing_slides_first_twelve_ascending() {
+        // Present-slide set audit: only slide 2 and 20 are
+        // recorded in a 30-slide deck, so the missing list
+        // is the first 12 absent slides, ascending.
+        let book =
+            PresenterViewBook::parse_spec("D", "30", "2|10|3|30|0|ready;20|10|21|30|0|ready")
+                .unwrap();
+        let f = book.findings().join("\n");
+        assert!(
+            f.contains(
+                "missing-slide: slide(s) 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 have no presenter record"
+            ),
+            "{f}"
+        );
+    }
+
     #[test]
     fn bounds_refuse() {
         assert!(

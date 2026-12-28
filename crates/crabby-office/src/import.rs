@@ -6224,15 +6224,23 @@ fn import_ods_cf(
         // first-encounter (priority) order.
         for (sheet_idx, sheet_marks) in marks.iter().enumerate() {
             let mut groups: Vec<((String, String, String), CellAddr, CellAddr)> = Vec::new();
+            // Key -> group index: finding each mark's group
+            // linearly was marks x groups (marks cap at 1M).
+            // Groups stay in first-encounter order.
+            let mut group_index: HashMap<&(String, String, String), usize> = HashMap::new();
             for (key, addr) in &sheet_marks.maps {
-                match groups.iter_mut().find(|(k, _, _)| k == key) {
-                    Some((_, lo, hi)) => {
+                match group_index.get(key) {
+                    Some(&at) => {
+                        let (_, lo, hi) = &mut groups[at];
                         lo.col = lo.col.min(addr.col);
                         lo.row = lo.row.min(addr.row);
                         hi.col = hi.col.max(addr.col);
                         hi.row = hi.row.max(addr.row);
                     }
-                    None => groups.push((key.clone(), *addr, *addr)),
+                    None => {
+                        group_index.insert(key, groups.len());
+                        groups.push((key.clone(), *addr, *addr));
+                    }
                 }
             }
             for ((condition, apply, _base), lo, hi) in groups {
@@ -6475,31 +6483,44 @@ fn import_ods_dv(
     let mut skipped = 0usize;
     // name -> (sheet idx, lo, hi) from referencing cells.
     let mut refs: Vec<(String, usize, CellAddr, CellAddr)> = Vec::new();
+    // (name, sheet) -> ref index: finding each mark's ref
+    // linearly was marks x refs (marks cap at 1M). Refs
+    // stay in first-encounter order.
+    let mut ref_index: HashMap<(&str, usize), usize> = HashMap::new();
     for (sheet_idx, sheet_marks) in marks.iter().enumerate() {
         for (name, addr) in &sheet_marks.validations {
-            match refs
-                .iter_mut()
-                .find(|(n, idx, _, _)| n == name && *idx == sheet_idx)
-            {
-                Some((_, _, lo, hi)) => {
+            match ref_index.get(&(name.as_str(), sheet_idx)) {
+                Some(&at) => {
+                    let (_, _, lo, hi) = &mut refs[at];
                     lo.col = lo.col.min(addr.col);
                     lo.row = lo.row.min(addr.row);
                     hi.col = hi.col.max(addr.col);
                     hi.row = hi.row.max(addr.row);
                 }
-                None => refs.push((name.clone(), sheet_idx, *addr, *addr)),
+                None => {
+                    ref_index.insert((name.as_str(), sheet_idx), refs.len());
+                    refs.push((name.clone(), sheet_idx, *addr, *addr));
+                }
             }
         }
+    }
+    // First ref per name, as the old linear `find` picked:
+    // probing refs per validation definition was
+    // definitions x refs.
+    let mut first_ref_by_name: HashMap<&str, usize> = HashMap::new();
+    for (at, (name, _, _, _)) in refs.iter().enumerate() {
+        first_ref_by_name.entry(name.as_str()).or_insert(at);
     }
     for el in validations.children_named("content-validation") {
         let Some(name) = el.attr("name") else {
             skipped += 1;
             continue;
         };
-        let Some((_, sheet_idx, lo, hi)) = refs.iter().find(|(n, _, _, _)| n == name) else {
+        let Some(&at) = first_ref_by_name.get(name) else {
             skipped += 1;
             continue;
         };
+        let (_, sheet_idx, lo, hi) = &refs[at];
         let (sheet_idx, lo, hi) = (*sheet_idx, *lo, *hi);
         let Some(kind) = el
             .attr("condition")
@@ -9052,6 +9073,72 @@ mod tests {
                 report.warnings
             );
         }
+    }
+
+    #[test]
+    fn chief0541_ods_cf_dv_grouping_order_and_bounding_boxes() {
+        // Hash-indexed mark grouping: interleaved style:map
+        // conditions keep first-encounter rule order with
+        // bounding boxes over all their cells, and a
+        // validation name referenced on two sheets binds to
+        // the first sheet's bounding box (first ref wins).
+        let content = r#"<?xml version="1.0"?>
+<office:document-content xmlns:office="urn:o" xmlns:text="urn:t"
+  xmlns:style="urn:s" xmlns:table="urn:tb">
+<office:automatic-styles>
+<style:style style:name="Ce1" style:family="table-cell"><style:map style:condition="cell-content()&gt;=10" style:apply-style-name="Good"/></style:style>
+<style:style style:name="Ce2" style:family="table-cell"><style:map style:condition="cell-content()&lt;0" style:apply-style-name="Bad"/></style:style>
+</office:automatic-styles>
+<office:body><office:spreadsheet>
+<table:table table:name="Budget">
+<table:table-row>
+<table:table-cell table:style-name="Ce1"/><table:table-cell table:style-name="Ce2"/><table:table-cell/><table:table-cell table:style-name="Ce1"/><table:table-cell/><table:table-cell table:content-validation-name="V1"/>
+</table:table-row>
+<table:table-row>
+<table:table-cell table:style-name="Ce2"/><table:table-cell/><table:table-cell table:style-name="Ce1"/>
+</table:table-row>
+<table:table-row>
+<table:table-cell/><table:table-cell/><table:table-cell/><table:table-cell/><table:table-cell/><table:table-cell/><table:table-cell/><table:table-cell table:content-validation-name="V1"/>
+</table:table-row>
+</table:table>
+<table:table table:name="Other">
+<table:table-row>
+<table:table-cell table:content-validation-name="V1"/>
+</table:table-row>
+</table:table>
+<table:content-validations><table:content-validation table:name="V1" table:condition="of:cell-content-is-whole-number() and cell-content()&gt;=0"/></table:content-validations>
+</office:spreadsheet></office:body></office:document-content>"#;
+        let bytes = zip(&[("mimetype", ODS_MIME), ("content.xml", content)]);
+        let (sheets, _) = import_ods_bytes(&bytes).unwrap();
+        assert_eq!(sheets.len(), 2);
+        let cf = &sheets[0].cf_rules;
+        assert_eq!(cf.len(), 2, "{cf:?}");
+        // >=10 group first (A1), box A1:D2; <0 group box A1:B2.
+        assert_eq!(
+            (cf[0].lo, cf[0].hi),
+            (CellAddr::new(0, 0), CellAddr::new(3, 1))
+        );
+        assert_eq!(
+            (cf[1].lo, cf[1].hi),
+            (CellAddr::new(0, 0), CellAddr::new(1, 1))
+        );
+        assert!(
+            format!("{:?}", cf[0].kind).contains("10"),
+            "{:?}",
+            cf[0].kind
+        );
+        assert!(
+            format!("{:?}", cf[1].kind).contains('0'),
+            "{:?}",
+            cf[1].kind
+        );
+        // DV binds to Budget F1:H3, not Other A1.
+        assert_eq!(sheets[0].dv_rules.len(), 1);
+        assert_eq!(
+            (sheets[0].dv_rules[0].lo, sheets[0].dv_rules[0].hi),
+            (CellAddr::new(5, 0), CellAddr::new(7, 2))
+        );
+        assert!(sheets[1].dv_rules.is_empty());
     }
 
     #[test]
