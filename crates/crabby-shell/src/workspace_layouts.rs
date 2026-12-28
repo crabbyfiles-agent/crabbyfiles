@@ -988,23 +988,17 @@ impl LayoutDiff {
 /// two windows of one app diff against their counterparts in
 /// order instead of collapsing.
 fn placement_keys(placements: &[Placement]) -> Vec<(String, Option<String>, usize)> {
-    let mut seen: Vec<((String, Option<String>), usize)> = Vec::new();
+    // HashMap count (chief1111): the Vec find per placement
+    // was quadratic in the (uncapped) placement list.
+    let mut seen: std::collections::HashMap<(String, Option<String>), usize> =
+        std::collections::HashMap::new();
     placements
         .iter()
         .map(|p| {
             let base = (p.app_id.to_ascii_lowercase(), p.title_contains.clone());
-            let entry = seen.iter_mut().find(|(k, _)| *k == base);
-            let occurrence = match entry {
-                Some((_, n)) => {
-                    let o = *n;
-                    *n += 1;
-                    o
-                }
-                None => {
-                    seen.push((base.clone(), 1));
-                    0
-                }
-            };
+            let count = seen.entry(base.clone()).or_insert(0);
+            let occurrence = *count;
+            *count += 1;
             (base.0, base.1, occurrence)
         })
         .collect()
@@ -1055,9 +1049,17 @@ fn describe_changes(a: &Placement, b: &Placement) -> Vec<String> {
 pub fn diff_placements(a: &[Placement], b: &[Placement]) -> LayoutDiff {
     let a_keys = placement_keys(a);
     let b_keys = placement_keys(b);
+    // Key indexes (chief1111): position/contains rescans
+    // made the diff quadratic. Keys are unique by
+    // construction (occurrence suffix), so first-position
+    // and membership are exactly the map answers.
+    let b_pos: std::collections::HashMap<&(String, Option<String>, usize), usize> =
+        b_keys.iter().enumerate().map(|(j, k)| (k, j)).collect();
+    let a_key_set: std::collections::HashSet<&(String, Option<String>, usize)> =
+        a_keys.iter().collect();
     let mut diff = LayoutDiff::default();
     for (i, pa) in a.iter().enumerate() {
-        match b_keys.iter().position(|k| *k == a_keys[i]) {
+        match b_pos.get(&a_keys[i]).copied() {
             None => diff.removed.push(pa.clone()),
             Some(j) => {
                 let changes = describe_changes(pa, &b[j]);
@@ -1073,7 +1075,7 @@ pub fn diff_placements(a: &[Placement], b: &[Placement]) -> LayoutDiff {
         }
     }
     for (j, pb) in b.iter().enumerate() {
-        if !a_keys.contains(&b_keys[j]) {
+        if !a_key_set.contains(&b_keys[j]) {
             diff.added.push(pb.clone());
         }
     }
@@ -2966,5 +2968,30 @@ mod chief0311_tests {
             "{:?}",
             plan.warnings
         );
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_diff_duplicate_placements_occurrence_order() {
+        let geo = PlacementGeometry::Snap(SnapZone::LeftHalf);
+        let a: Vec<Placement> = (0..2000)
+            .map(|i| Placement::new(&format!("app{}", i % 20), i % 3, geo))
+            .collect();
+        // Identical sets diff clean; dropping the last copy
+        // of one app removes exactly that occurrence.
+        let diff = diff_placements(&a, &a);
+        assert_eq!(diff.unchanged, 2000);
+        assert!(diff.added.is_empty() && diff.removed.is_empty());
+        let b = &a[..1999];
+        let diff = diff_placements(&a, b);
+        assert_eq!(diff.removed.len(), 1);
+        assert_eq!(diff.added.len(), 0);
+        let diff = diff_placements(b, &a);
+        assert_eq!(diff.added.len(), 1);
+        assert_eq!(diff.removed.len(), 0);
     }
 }

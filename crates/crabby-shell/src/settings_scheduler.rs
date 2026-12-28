@@ -585,12 +585,15 @@ impl Scheduler {
         // Forged task lists bypass add(): invalid tasks are
         // never due, and a duplicate id's later copy cannot
         // shadow the first (e.g. re-enable a disabled task).
-        let mut seen: Vec<&str> = Vec::new();
+        // Hash set (chief1111): forged task lists bypass
+        // the add() cap, so the Vec scan was quadratic.
+        // Insert timing unchanged: an invalid first copy
+        // still claims the id.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         self.tasks
             .iter()
             .filter(|t| {
-                let first = !seen.contains(&t.id.as_str());
-                seen.push(t.id.as_str());
+                let first = seen.insert(t.id.as_str());
                 first && t.validate().is_ok()
             })
             .filter(|t| t.enabled && t.missed == MissedPolicy::RunOnce)
@@ -615,12 +618,15 @@ impl Scheduler {
         if !self.enabled {
             return Vec::new();
         }
-        let mut seen: Vec<&str> = Vec::new();
+        // Hash set (chief1111): forged task lists bypass
+        // the add() cap, so the Vec scan was quadratic.
+        // Insert timing unchanged: an invalid first copy
+        // still claims the id.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         self.tasks
             .iter()
             .filter(|t| {
-                let first = !seen.contains(&t.id.as_str());
-                seen.push(t.id.as_str());
+                let first = seen.insert(t.id.as_str());
                 first && t.validate().is_ok()
             })
             .filter(|t| t.enabled && t.trigger == trigger)
@@ -632,12 +638,15 @@ impl Scheduler {
         if !self.enabled {
             return None;
         }
-        let mut seen: Vec<&str> = Vec::new();
+        // Hash set (chief1111): forged task lists bypass
+        // the add() cap, so the Vec scan was quadratic.
+        // Insert timing unchanged: an invalid first copy
+        // still claims the id.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         self.tasks
             .iter()
             .filter(|t| {
-                let first = !seen.contains(&t.id.as_str());
-                seen.push(t.id.as_str());
+                let first = seen.insert(t.id.as_str());
                 first && t.validate().is_ok()
             })
             .filter_map(|t| t.next_run(after).map(|when| (t, when)))
@@ -651,13 +660,12 @@ impl Scheduler {
         // Forged lists must not inject lines or duplicate
         // ids into the file: write only valid tasks, first
         // copy of an id wins, capped like add().
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for t in self
             .tasks
             .iter()
             .filter(|t| {
-                let first = !seen.contains(&t.id.as_str());
-                seen.push(t.id.as_str());
+                let first = seen.insert(t.id.as_str());
                 first && t.validate().is_ok()
             })
             .take(MAX_TASKS)
@@ -1587,5 +1595,43 @@ mod chief1011_tests {
         assert_eq!(parsed.scheduler.tasks[199].name, "T199");
         assert_eq!(parsed.dropped, 400);
         assert!(!parsed.oversize);
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    fn task(id: &str, enabled: bool) -> Task {
+        Task {
+            id: id.into(),
+            name: id.into(),
+            program: "true".into(),
+            args: Vec::new(),
+            trigger: Trigger::Daily { hour: 9, min: 0 },
+            enabled,
+            missed: MissedPolicy::Skip,
+            last_run: None,
+            last_result: None,
+        }
+    }
+
+    #[test]
+    fn chief1111_forged_duplicate_tasks_first_wins() {
+        // Disabled first copy claims the id: an enabled
+        // duplicate later cannot shadow it, at scale.
+        let mut tasks = vec![task("a", false)];
+        for _ in 0..5000 {
+            tasks.push(task("a", true));
+        }
+        tasks.push(task("b", true));
+        let scheduler = Scheduler {
+            tasks,
+            enabled: true,
+        };
+        let text = scheduler.to_text();
+        assert_eq!(text.matches("task.a.name=").count(), 1);
+        assert!(text.contains("task.a.enabled=false"));
+        assert_eq!(text.matches("task.b.name=").count(), 1);
     }
 }

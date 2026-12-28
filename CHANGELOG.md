@@ -6,6 +6,59 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1111 cycle 2026-12-28 lane 5: Shell/Settings/Search/notifications/quicksettings
+
+AI-assisted, Roshan-directed. No new dependencies; CI
+off; proof offline/headless, hardware owed. Closes
+Remy's APPROVE-WITH-NOTES on #2356 (no must-fixes) and
+continues the hostile-input audit. Semantics preserved;
+ordering, first-wins, and error counts pinned with
+`chief1111_*` tests.
+
+- #2356 notes: clippy allowance back on `draw_inbox`;
+  applet text overlay indexes an appended extra-prefix
+  line under its derived (trimmed, pre-`=`) key, matching
+  the old rescan for padded/`=`-carrying keys (registry
+  overlay already rejects such keys, now pinned);
+  accounts `parse_passwd` compacts tombstones so poison
+  cycles cannot grow the slot Vec past ~2x the live cap,
+  and settings `parse_passwd` only claims identities
+  that could ever be accepted (claimed uids bounded by
+  the accepted range); inbox stale-index pin asserts the
+  miss outright; applet replay seen-set is
+  contains-then-insert.
+- Settings quadratics over pub/forged lists: gaming
+  validate compat/game ids, input shortcut-id validate
+  plus chord-grouped `conflicts()` (pair order kept),
+  personalization pins/overrides, privacy app grants,
+  scheduler first-copy-wins scans, explorer folder-view
+  validate, notifications-settings allowed-app dedupe
+  and folded profile-id index in validate.
+- Bounded collection: gaming parse keeps only the first
+  cap-many distinct compat/game profiles (what
+  `normalized()` could ever keep) instead of
+  materialising every list line; bundle `parse_history`
+  rings the newest tail instead of collecting all lines.
+- Apps `install_plan` is iterative: a hostile dependency
+  chain no longer overflows the stack (20k-deep chain
+  pinned; post-order/cycle/missing errors unchanged);
+  plan restart/size use a first-per-id index.
+- Shell surfaces: workspace placement diff indexes,
+  tray-prefs seen/order sets, Start order rebuild
+  pin/folder indexes, launcher/Start/recommended
+  exec/name indexes with dedupe sets (recommended pushes
+  stop at the display limit they truncated to), and the
+  notification panel first-position index.
+- Config-editor import: seen-set duplicate check and a
+  single sort, replicating `set()` checks exactly
+  (corrupt first copy still lets a valid twin in).
+- Notifications: D-Bus session-bus address key dedupe is
+  a hash set; admin-group poison markers are a set.
+- Checked and left (already capped/indexed): applet
+  plans/probes bounded refusals, smart-folder validate,
+  tray D-Bus registry, digest/center models, search
+  index error paths, quicksettings persist/model.
+
 ### Chief 1111 cycle 2026-12-28 lane 3: Backup/Office/Store hostile-input audit
 
 AI-assisted, Roshan-directed. No new dependencies; CI off.

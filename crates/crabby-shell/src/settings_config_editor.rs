@@ -509,6 +509,14 @@ impl ConfigTree {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut tree = ConfigTree::default();
         let mut skipped = 0usize;
+        // Seen-set + sort-once (chief1111): import used to
+        // rescan entries for the duplicate check and
+        // re-sort the whole tree on every inserted key
+        // (set()), quadratic-plus in the 4096-key cap.
+        // The checks below are set()'s exactly, in order;
+        // only a successful insert claims the path, so a
+        // corrupt first copy still lets a valid twin in.
+        let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
         for line in config_lines(text) {
             // Leading whitespace only: trailing whitespace is
             // part of a str:/list: value (validate_value
@@ -551,17 +559,27 @@ impl ConfigTree {
                 // Duplicate keys: first wins, later copies are
                 // counted skipped instead of silently
                 // overriding the earlier value.
-                if tree.get(&path).is_some() {
+                if seen_paths.contains(&path) {
                     return None;
                 }
                 let value = ConfigValue::from_text(value)?;
-                tree.set(&path, value).ok()?;
+                if !valid_path(&path)
+                    || is_protected(&path)
+                    || is_reserved(&path)
+                    || validate_value(&value).is_err()
+                    || tree.entries.len() >= MAX_KEYS
+                {
+                    return None;
+                }
+                seen_paths.insert(path.clone());
+                tree.entries.push((path, value));
                 Some(())
             })();
             if ok.is_none() {
                 skipped += 1;
             }
         }
+        tree.entries.sort_by(|a, b| a.0.cmp(&b.0));
         Ok((tree, skipped))
     }
 }
@@ -3078,5 +3096,38 @@ mod proof25_tests {
             ],
         };
         assert_eq!(tree2.export(), "ui.theme=str:dark");
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_import_first_wins_sorted_and_corrupt_twin() {
+        // Corrupt first copy does not claim the path; the
+        // valid twin lands. Duplicates after a valid copy
+        // are skipped; output sorted.
+        let (tree, skipped) = ConfigTree::import(
+            "z.last=str:z\nui.theme=bogus\nui.theme=str:dark\nui.theme=str:light\na.first=str:a\n",
+        )
+        .unwrap();
+        assert_eq!(skipped, 2);
+        let paths: Vec<&str> = tree.entries.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, ["a.first", "ui.theme", "z.last"]);
+        assert_eq!(
+            tree.get("ui.theme").map(|v| v.display()),
+            Some("dark".into())
+        );
+        // Many keys import sorted, each once.
+        let mut text = String::new();
+        for i in (0..3000).rev() {
+            text.push_str(&format!("k{i:04}.v=str:x\n"));
+        }
+        let (tree, skipped) = ConfigTree::import(&text).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(tree.entries.len(), 3000);
+        assert_eq!(tree.entries[0].0, "k0000.v");
+        assert_eq!(tree.entries[2999].0, "k2999.v");
     }
 }
