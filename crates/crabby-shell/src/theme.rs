@@ -76,14 +76,7 @@ pub(crate) fn load_accent() -> AccentChoice {
 /// Accent fill deepened until white text on it meets AA,
 /// for any exact accent colour.
 pub(crate) fn active_pill(accent: Color) -> Color {
-    let mut c = Color::rgb(accent.r, accent.g, accent.b);
-    for _ in 0..40 {
-        if Color::WHITE.contrast_ratio(c) >= 4.5 {
-            break;
-        }
-        c = c.lerp(Color::BLACK, 0.08);
-    }
-    c
+    crabby_suite_ui::chrome::active_pill(accent)
 }
 
 /// Derived shell tokens for one (kind, accent, density)
