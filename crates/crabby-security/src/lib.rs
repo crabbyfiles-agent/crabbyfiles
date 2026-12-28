@@ -3713,7 +3713,7 @@ impl QuarantineVerifyReport {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct QuarantineStore {
     pub entries: Vec<QuarantineEntry>,
     /// Directory held bytes must live in, when known (set by
@@ -3942,6 +3942,16 @@ fn validate_quarantine_dir(dir: &Path) -> Result<PathBuf, String> {
     Ok(std::fs::canonicalize(&normalized).unwrap_or(normalized))
 }
 
+impl Default for QuarantineStore {
+    fn default() -> Self {
+        // Not derived: a derived default zeroes `next_id`, so
+        // the first recorded entry would mint id 0 -- the
+        // failure sentinel `record` returns -- and serialize a
+        // registry `parse` itself refuses.
+        Self::new()
+    }
+}
+
 impl QuarantineStore {
     pub fn new() -> Self {
         Self {
@@ -3978,6 +3988,13 @@ impl QuarantineStore {
         }
         let mut seen = std::collections::HashSet::new();
         for e in &self.entries {
+            // 0 is the record-failure sentinel and MAX has no
+            // successor id; `parse` refuses both, so a publicly
+            // pushed entry carrying either must not serialize
+            // into a registry that cannot be read back.
+            if e.id == 0 || e.id == u64::MAX {
+                return Err(format!("quarantine entry id {} is not allocatable", e.id));
+            }
             if !seen.insert(e.id) {
                 return Err(format!("quarantine entry id {} is duplicated", e.id));
             }
@@ -7988,6 +8005,40 @@ pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1141_quarantine_default_mints_allocatable_ids() {
+        // Derived Default used to zero next_id: first record
+        // minted id 0 (the failure sentinel) and serialized a
+        // registry parse() refuses.
+        let hash = FileHash {
+            path: PathBuf::from("/tmp/chief1141-evil.bin"),
+            size: 3,
+            sha256: "a".repeat(64),
+        };
+        let mut store = QuarantineStore::default();
+        assert_eq!(store.record(&hash, None, "test"), 1);
+        let parsed = QuarantineStore::parse(&store.serialize()).unwrap();
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.entries[0].id, 1);
+        // Publicly pushed sentinel/MAX ids must not serialize
+        // into an unreadable registry.
+        for bad_id in [0, u64::MAX] {
+            let mut forged = QuarantineStore::new();
+            forged.entries.push(QuarantineEntry {
+                id: bad_id,
+                original_path: PathBuf::from("/tmp/chief1141-evil.bin"),
+                stored_path: None,
+                sha256: "a".repeat(64),
+                size: 3,
+                reason: "test".into(),
+                quarantined_unix: 1,
+                state: QuarantineState::Held,
+            });
+            assert!(forged.validate_serializable().is_err(), "id {bad_id}");
+            assert!(QuarantineStore::parse(&forged.serialize()).is_err());
+        }
+    }
 
     fn check(cat: Category, status: Status) -> Check {
         Check::new("t", cat, "t", status, "d", "e", None)

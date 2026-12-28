@@ -517,6 +517,12 @@ fn percent_decode_plus(text: &str, plus_is_space: bool) -> TotpResult<String> {
                 }
                 let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
                     .map_err(|_| TotpError::InvalidUri("bad % escape".into()))?;
+                // from_str_radix accepts a leading '+': "%+1"
+                // is not a percent escape and must not decode
+                // to a control byte another parser rejects.
+                if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(TotpError::InvalidUri("bad % escape".into()));
+                }
                 let value = u8::from_str_radix(hex, 16)
                     .map_err(|_| TotpError::InvalidUri("bad % escape".into()))?;
                 out.push(value);
@@ -1636,6 +1642,17 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1141_percent_decode_rejects_plus_hex_escape() {
+        // from_str_radix accepts a leading '+': "%+1" decoded
+        // to a control byte instead of refusing the escape.
+        assert!(percent_decode("%+1").is_err());
+        assert!(percent_decode("%+f").is_err());
+        assert!(percent_decode("a%+1b").is_err());
+        assert_eq!(percent_decode("%41%7a").unwrap(), "Az");
+        assert_eq!(percent_decode("%2B").unwrap(), "+");
+    }
 
     // RFC 6238 Appendix B secrets.
     const SECRET_SHA256: &[u8] = b"12345678901234567890123456789012";

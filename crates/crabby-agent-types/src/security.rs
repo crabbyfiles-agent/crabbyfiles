@@ -1776,11 +1776,18 @@ impl ConfirmationRecord {
             // a host that failed to hash must hear about it.
             return Err(TokenError::PlanMismatch);
         }
+        // Saturating expiry near i64::MAX minted a record that
+        // was already expired at its own issuance instant
+        // (now >= expires_at == MAX): refuse at issue instead
+        // of handing out a stillborn token.
+        let expires_at_unix = now_unix
+            .checked_add(ttl_secs)
+            .ok_or(TokenError::InvalidTtl)?;
         Ok(Self {
             session_binding: session_binding.to_string(),
             plan_digest,
             issued_at_unix: now_unix,
-            expires_at_unix: now_unix.saturating_add(ttl_secs),
+            expires_at_unix,
             state: TokenState::Pending,
         })
     }
@@ -2137,6 +2144,26 @@ impl AgentError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1141_confirmation_issue_refuses_expiry_overflow() {
+        // Saturating expiry minted a stillborn record at
+        // now == i64::MAX (already expired at issuance).
+        assert_eq!(
+            ConfirmationRecord::issue("session-1", [7u8; 32], i64::MAX, 5).unwrap_err(),
+            TokenError::InvalidTtl
+        );
+        assert_eq!(
+            ConfirmationRecord::issue("session-1", [7u8; 32], i64::MAX - 4, 5).unwrap_err(),
+            TokenError::InvalidTtl
+        );
+        // Boundary: expiry exactly i64::MAX still issues and
+        // approves one second before it.
+        let mut record =
+            ConfirmationRecord::issue("session-1", [7u8; 32], i64::MAX - 5, 5).unwrap();
+        assert_eq!(record.expires_at_unix(), i64::MAX);
+        record.approve(i64::MAX - 1).unwrap();
+    }
     use crate::AuditOutcome;
     use std::path::PathBuf;
 
