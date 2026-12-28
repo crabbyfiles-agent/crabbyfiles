@@ -566,6 +566,13 @@ pub fn publish_folder(
         .map_err(|e| err(format!("create {}: {e}", dir.display())))?;
     let mut missing = Vec::new();
     let mut budget = AttachmentBudget::default();
+    // Notebook names indexed once (first wins, as the
+    // per-note linear find did) instead of rescanning all
+    // notebooks for every published note.
+    let mut notebook_names: std::collections::HashMap<u64, &str> = std::collections::HashMap::new();
+    for notebook in &store.notebooks {
+        notebook_names.entry(notebook.id).or_insert(&notebook.name);
+    }
     for note in &store.notes {
         let sync_id = known_ids
             .get(&note.id)
@@ -576,8 +583,7 @@ pub fn publish_folder(
         };
         let notebook_name = note
             .notebook_id
-            .and_then(|id| store.notebooks.iter().find(|n| n.id == id))
-            .map(|n| n.name.as_str());
+            .and_then(|id| notebook_names.get(&id).copied());
         let path = blob_path(dir, &record.content_hash);
         // Skip only a real regular file already there: a planted
         // symlink/FIFO at the blob path must not suppress the

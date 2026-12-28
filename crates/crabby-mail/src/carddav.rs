@@ -1181,17 +1181,33 @@ pub fn plan_carddav_sync(
         }
     }
 
+    // Base-state indexes, first entry wins exactly as
+    // `entry_by_uid`/`entry_by_href`'s linear finds did.
+    // Planning used to rescan the whole base state per
+    // remote card and per planned UID, rescan the growing
+    // UID list per base entry, and rescan the deletion
+    // markers per UID: quadratic at the 20,000-resource cap
+    // on a hostile or merely large server listing.
+    let mut base_by_uid: std::collections::HashMap<&str, &SyncEntry> =
+        std::collections::HashMap::new();
+    let mut base_by_href: std::collections::HashMap<&str, &SyncEntry> =
+        std::collections::HashMap::new();
+    for entry in &state.entries {
+        base_by_uid.entry(entry.uid.as_str()).or_insert(entry);
+        base_by_href.entry(entry.href.as_str()).or_insert(entry);
+    }
+
     // Remote cards by UID (vCard UID, else base-state href,
     // else href stem). Deletion markers are kept separately.
     let mut remote_by_uid: BTreeMap<String, &RemoteCard> = BTreeMap::new();
-    let mut deleted_uids: Vec<String> = Vec::new();
+    let mut deleted_uids: std::collections::HashSet<String> = std::collections::HashSet::new();
     for card in remote.iter().take(MAX_CARDDAV_RESOURCES) {
         let uid = card
             .uid()
-            .or_else(|| state.entry_by_href(&card.href).map(|e| e.uid.clone()))
+            .or_else(|| base_by_href.get(card.href.as_str()).map(|e| e.uid.clone()))
             .unwrap_or_else(|| href_stem_uid(&card.href));
         if card.deleted {
-            deleted_uids.push(uid);
+            deleted_uids.insert(uid);
         } else {
             remote_by_uid.insert(uid, card);
         }
@@ -1203,10 +1219,14 @@ pub fn plan_carddav_sync(
             uids.push(uid.clone());
         }
     }
+    // State-only UIDs, each once (the sort+dedup below made
+    // the final list a set either way; membership here was
+    // the quadratic part).
+    let mut seen_uids: std::collections::HashSet<String> = uids.iter().cloned().collect();
     for entry in &state.entries {
         if !local.contains_key(&entry.uid)
             && !remote_by_uid.contains_key(&entry.uid)
-            && !uids.contains(&entry.uid)
+            && seen_uids.insert(entry.uid.clone())
         {
             uids.push(entry.uid.clone());
         }
@@ -1217,7 +1237,7 @@ pub fn plan_carddav_sync(
     for uid in uids {
         let contact = local.get(&uid).copied();
         let card = remote_by_uid.get(&uid).copied();
-        let base = state.entry_by_uid(&uid);
+        let base = base_by_uid.get(uid.as_str()).copied();
         let remote_gone = deleted_uids.contains(&uid)
             || (card.is_none() && base.is_some() && options.full_listing);
         let href = card
@@ -1663,6 +1683,55 @@ mod tests {
         assert_eq!(plan.count(CardDavActionKind::UploadNew), 1);
         assert_eq!(plan.count(CardDavActionKind::DownloadNew), 1);
         assert_eq!(plan.count(CardDavActionKind::Unchanged), 1);
+    }
+
+    #[test]
+    fn plan_indexed_state_first_entry_wins_and_dedups() {
+        // Duplicate base entries (corrupt/hand-edited state):
+        // the first entry for a UID/href is the one planning
+        // sees, as the old linear finds did; a state-only UID
+        // repeated in the state is planned once; many deletion
+        // markers for other UIDs do not disturb the plan.
+        let book = book_with(vec![contact("u1", "Ada", "ada@example.com")]);
+        let mut state = synced_state(&book);
+        let first_href = state.entries[0].href.clone();
+        state.entries.push(SyncEntry {
+            uid: "u1".into(),
+            href: "/dav/books/personal/evil-duplicate.vcf".into(),
+            etag: "\"etag-evil\"".into(),
+            base_hash: "bogus".into(),
+        });
+        for _ in 0..3 {
+            state.entries.push(SyncEntry {
+                uid: "gone".into(),
+                href: "/dav/books/personal/gone.vcf".into(),
+                etag: "\"etag-gone\"".into(),
+                base_hash: "bogus".into(),
+            });
+        }
+        let mut remote = remote_of(&book);
+        for i in 0..500 {
+            remote.push(RemoteCard {
+                href: format!("/dav/books/personal/deleted-{i}.vcf"),
+                status: Some(404),
+                deleted: true,
+                ..RemoteCard::default()
+            });
+        }
+        let plan = plan_carddav_sync(&book, &state, &remote, Default::default());
+        // u1 unchanged (first base entry, not the bogus dupe),
+        // "gone" planned exactly once, deleted markers for
+        // unknown UIDs plan nothing.
+        assert_eq!(plan.count(CardDavActionKind::Unchanged), 2, "{plan:?}");
+        assert_eq!(plan.actions.len(), 2, "{plan:?}");
+        assert!(plan
+            .actions
+            .iter()
+            .all(|a| a.href != "/dav/books/personal/evil-duplicate.vcf"));
+        assert_eq!(
+            plan.actions.iter().find(|a| a.uid == "u1").unwrap().href,
+            first_href
+        );
     }
 
     #[test]
