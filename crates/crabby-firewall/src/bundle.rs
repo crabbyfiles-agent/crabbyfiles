@@ -8343,6 +8343,39 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
         let tok_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let (token, tail) = rest.split_at(tok_len);
         rest = tail;
+        // Outer-label context armed for this token,
+        // captured before the label branches below
+        // consume it (`colleague: 127.0.0.1:8080
+        // ...`): a digit-core joined host head
+        // arms the judged chain there exactly
+        // like the alphabetic host spelling, while
+        // standalone it keeps its identity
+        // judgement.
+        let label_context = generic_next
+            || status_next
+            || credential_next
+            || key_next
+            || judged_chain_next
+            || weak_next
+            || weak_assign_next
+            || pair_next
+            || pair_value_next
+            || redact_next;
+        // Digit-core joined host head in label
+        // context arms the judged chain before
+        // whichever branch consumes it (nested
+        // label, status value, assignment-run
+        // ordinary core, standing token):
+        // branch spelling must not decide which
+        // arming flags the head carries, exactly
+        // like the alphabetic host spelling whose
+        // credential shape arms it in every
+        // branch. The head itself stands like the
+        // identity intermediate; standalone it
+        // keeps its identity judgement.
+        if label_context && digit_host_token(token) {
+            judged_chain_next = true;
+        }
         let bare_origin = bare_key_next;
         bare_key_next = false;
         if let Some(q) = quote {
@@ -8445,7 +8478,15 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
             // the status / replaced spellings,
             // separator placement must not decide
             // which arming flags the head carries.
-            if judged_chain_token(token) {
+            // Digit-core joined host behind the
+            // outer label reads as this joined
+            // spelling (`colleague: 127.0.0.1:8080
+            // y=1e2 alice:bb`, `colleague:
+            // [::1]:8080 ~ alice:bb` stood whole
+            // while the alphabetic host judged
+            // both): same judged chain, head
+            // standing, ordinary follower standing.
+            if judged_chain_token(token) || digit_host_token(token) {
                 judged_chain_next = true;
                 key_next = true;
             }
@@ -8741,6 +8782,10 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
                     // follower is judged in key position.
                     out.push_str(token);
                     key_next = true;
+                    if digit_host_token(token) {
+                        judged_chain_next = true;
+                        credential_next = true;
+                    }
                 } else if (generic_origin && !generic_assignment_value(core))
                     || (!generic_origin
                         && weak_ordinary_value(core)
@@ -8769,6 +8814,10 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
                 if status_value(core) {
                     out.push_str(token);
                     key_next = true;
+                    if digit_host_token(token) {
+                        judged_chain_next = true;
+                        credential_next = true;
+                    }
                 } else if (generic_origin && !generic_assignment_value(core))
                     || (!generic_origin
                         && weak_ordinary_value(core)
@@ -8895,7 +8944,17 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
                 // status-assignment spelling, a
                 // plain status value (`colleague:
                 // sealed:1 alice:bb`) arms nothing.
-                if judged_chain_token(token) {
+                // Digit-core joined host behind the
+                // outer label (`colleague:
+                // 127.0.0.1:8080 y=1e2 alice:bb`,
+                // `colleague: [::1]:8080 ~
+                // alice:bb` stood whole while the
+                // alphabetic host judged both):
+                // same judged chain through the
+                // intermediate, head standing like
+                // the identity intermediate, an
+                // ordinary follower standing.
+                if judged_chain_token(token) || digit_host_token(token) {
                     judged_chain_next = true;
                     credential_next = true;
                 }
@@ -9015,6 +9074,10 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
                 if status_value(core) {
                     out.push_str(token);
                     key_next = true;
+                    if digit_host_token(token) {
+                        judged_chain_next = true;
+                        credential_next = true;
+                    }
                 } else if !generic_assignment_value(core) {
                     // Ordinary run value (`colleague
                     // =paris hunterx`) must not shield
@@ -9047,6 +9110,10 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
                 if status_value(core) {
                     out.push_str(token);
                     key_next = true;
+                    if digit_host_token(token) {
+                        judged_chain_next = true;
+                        credential_next = true;
+                    }
                 } else if is_planted_marker(core)
                     || key_segments(core)
                         .first()
@@ -9190,6 +9257,10 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
                 if status_value(core) {
                     out.push_str(token);
                     key_next = true;
+                    if digit_host_token(token) {
+                        judged_chain_next = true;
+                        credential_next = true;
+                    }
                 } else if weak_ordinary_value(core) && !credential_shaped_value(core) {
                     // Ordinary run/wrapped value
                     // (`api =paris hunterx`, `api
@@ -9215,6 +9286,10 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
                 if status_value(core) {
                     out.push_str(token);
                     key_next = true;
+                    if digit_host_token(token) {
+                        judged_chain_next = true;
+                        credential_next = true;
+                    }
                 } else if weak_ordinary_value(core) && !credential_shaped_value(core) {
                     // Ordinary run/wrapped value
                     // (`api =paris hunterx`, `api
@@ -9491,6 +9566,10 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
                     follower_chain = 0;
                     out.push_str(token);
                     key_next = true;
+                    if digit_host_token(token) {
+                        judged_chain_next = true;
+                        credential_next = true;
+                    }
                 } else if core_scheme
                     || is_planted_marker(core)
                     || (bare_key_chains(core) && !segmented_label_credential_value(core))
@@ -9548,6 +9627,10 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
                     follower_chain = 0;
                     out.push_str(token);
                     key_next = true;
+                    if digit_host_token(token) {
+                        judged_chain_next = true;
+                        credential_next = true;
+                    }
                     continue;
                 }
                 if !is_planted_marker(core)
@@ -9661,7 +9744,10 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
             // key-position follower judgement.
             out.push_str(token);
             key_next = true;
-            if joined_follower_rearm(token, false) || judged_chain_token(token) {
+            if joined_follower_rearm(token, false)
+                || judged_chain_token(token)
+                || (label_context && digit_host_token(token))
+            {
                 // Letter-first spelling (`y:a123
                 // user@example.com alice:bb`,
                 // `y:a123 [::1]:8080 alice:bb` stood
@@ -10862,8 +10948,19 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
             // same judged chain through the
             // intermediate, without generic follower
             // judgement for the direct spelling
-            // (`y:a1 alice:bb` stands).
-            if (joined_follower_rearm(token, false) || judged_chain_token(token))
+            // (`y:a1 alice:bb` stands). Digit-core
+            // joined host behind an outer label
+            // (`colleague: 127.0.0.1:8080 y=1e2
+            // alice:bb` stood whole while the
+            // alphabetic host judged both): same
+            // judged chain through the
+            // intermediate, head standing like the
+            // identity intermediate, ordinary
+            // follower standing (`... y=1e2
+            // paris`).
+            if (joined_follower_rearm(token, false)
+                || judged_chain_token(token)
+                || (label_context && digit_host_token(token)))
                 && assignment_label_core(token).is_none()
                 && joined_label_core(
                     token,
@@ -11009,7 +11106,7 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
             status_next = true;
             credential_next = true;
             judged_chain_next = true;
-        } else if judged_chain_token(token) {
+        } else if judged_chain_token(token) || (label_context && digit_host_token(token)) {
             // Letter-first alphanumeric-mixed token
             // standing in the supplement outside the
             // status spelling (`y:a\u{967}\u{968}\u{969}
@@ -11024,7 +11121,14 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
             // Key position as in the status /
             // replaced spellings, so an equals /
             // separator intermediate carries the
-            // chain in every script.
+            // chain in every script. Bracket
+            // digit host behind an outer label
+            // (`colleague: [::1]:8080 y=1e2
+            // alice:bb`, `colleague: [::1]:8080 ~
+            // alice:bb` stood whole while
+            // `[fe80::1]:8080` judged both): same
+            // judged chain, head standing,
+            // ordinary follower standing.
             credential_next = true;
             judged_chain_next = true;
             key_next = true;
@@ -12429,9 +12533,11 @@ fn alphanumeric_mixed_chain_token(token: &str) -> bool {
 
 /// Nested-assignment judged head (`y:1=2`,
 /// `x=y:1=2`, `y:12=34`, `x=1=2`, `y:a=b`,
-/// `theme=dark=1`): a nested assignment whose
-/// final segment is numeric, or a single
-/// alphabetic segment behind a colon group, is
+/// `theme=dark=1`, `theme=dark=1a`,
+/// `x=theme=v2`): a nested assignment whose
+/// final segment is numeric or alphanumeric-
+/// mixed, or a single alphabetic segment
+/// behind a colon group, is
 /// judged in label context exactly like the
 /// alphanumeric-mixed head (`colleague: y:1=2
 /// alice:bb` judges both, and the no-outer
@@ -12442,9 +12548,21 @@ fn alphanumeric_mixed_chain_token(token: &str) -> bool {
 /// and `colleague: y:1=2 user@example.com
 /// alice:bb` stood whole while the `1=2` /
 /// `y=z` / identity intermediates and the
-/// `y:a123` head judged). The remaining
-/// segments are ordinary material, whatever
-/// their class, script or length; an ordinary
+/// `y:a123` head judged). A mixed final
+/// segment is the same value class as
+/// `y:a123`, so judgement must not expire
+/// because it carries both classes
+/// (`theme=dark=1a` / `theme=dark=a1` /
+/// `a=b=2c` / `x=theme=v2` through an
+/// assignment or e-mail intermediate stood
+/// whole while the numeric-final and colon
+/// spellings judged, and a long digit-first
+/// final `theme=dark=123456a` expired by run
+/// length where `theme=dark=a123456`
+/// judged). The remaining segments are
+/// ordinary or alphanumeric-mixed material,
+/// whatever their class, script or length;
+/// an ordinary
 /// nested config spelling keeps its judgement
 /// (`theme=dark=blue`, `y:dark=blue`,
 /// `y:alice:smith`, `version=1.2.3` stand: the
@@ -12556,7 +12674,17 @@ fn nested_assignment_chain_token_uncached(token: &str) -> bool {
         if let Some(&judged) = segment_cache.get(core) {
             return judged;
         }
-        let judged = ordinary_assignment_segment(core, seg_count);
+        // Alphanumeric-mixed segment at any run
+        // length or script (`123456a`, `a123456`,
+        // a non-ASCII mixed spelling): the mixed
+        // class itself, exactly like the segment
+        // judgement the non-ASCII spelling
+        // already carries; the ASCII run-length
+        // table in the ordinary-segment
+        // judgement expired the nested head by
+        // final-segment spelling alone.
+        let judged = ordinary_assignment_segment(core, seg_count)
+            || (core.chars().any(|c| c.is_alphabetic()) && core.chars().any(|c| c.is_numeric()));
         segment_cache.insert(core, judged);
         judged
     }) {
@@ -12564,6 +12692,8 @@ fn nested_assignment_chain_token_uncached(token: &str) -> bool {
     }
     let final_core = remaining[remaining.len() - 1];
     final_core.chars().all(|c| c.is_numeric())
+        || (final_core.chars().any(|c| c.is_alphabetic())
+            && final_core.chars().any(|c| c.is_numeric()))
         || (colon_group
             && assignment_groups == 2
             && final_core.chars().count() == 1
@@ -13407,18 +13537,59 @@ fn plain_flood_token(token: &str) -> bool {
 /// `[fe80::1]:8080`) is the value, not an
 /// intermediate, and keeps its own judgement.
 fn ordinary_identity_intermediate(token: &str) -> bool {
-    if plain_ordinary_assignment(token)
+    plain_ordinary_assignment(token)
         || status_assignment_token(token)
         || plain_email(token)
         || plain_userinfo_url(token)
         || plain_labelled_hash(token)
         || plain_path(token)
+        || digit_host_token(token)
+}
+
+/// Digit-core joined host spelling
+/// (`127.0.0.1:8080`, `1.2.3:8080`,
+/// `[::1]:8080`, `127.0.0.1=8080`, a
+/// digit-script or encoded spelling): identity
+/// structure by category, whatever bracket /
+/// separator / encoding spelling carries it.
+/// Behind an outer label it is also a judged
+/// chain head exactly like the alphabetic host
+/// spelling (`colleague: example.com:8080
+/// y=1e2 alice:bb` judged both while
+/// `colleague: 127.0.0.1:8080 y=1e2 alice:bb`,
+/// the e-mail intermediate and
+/// `colleague: [::1]:8080 ~ alice:bb` stood
+/// whole, where the identity intermediate and
+/// the direct follower already judged): the
+/// joined re-arm gated on alphabetic host
+/// material, so an all-digit / bracket host
+/// lost the chain where the alphabetic host
+/// kept it. The head itself stands like the
+/// identity intermediate; standalone it keeps
+/// its identity judgement
+/// (`127.0.0.1:8080 alice:bb` stands, like
+/// `example.com:8080 alice:bb`), and a
+/// single-separator time / port spelling is
+/// not a joined host (`colleague: 12:30
+/// y=1e2 alice:bb` stands).
+fn digit_host_token(token: &str) -> bool {
+    // Cheap gate: no assignment separator
+    // spelling (literal, folded, colon-like or
+    // encoded) is no joined host.
+    if !token.contains(['%', '&', '\\'])
+        && !token.chars().any(|c| {
+            matches!(crabby_redact::fold_char(c), ':' | '=')
+                || matches!(unicode_joiner(c), Some(':' | '='))
+        })
     {
-        return true;
+        return false;
     }
-    // Digit-core host spelling, decoded spelling
-    // judged like the literal one
-    // (`%5b%3a%3a1%5d%3a8080`).
+    memo_bool(17, token, || digit_host_token_uncached(token))
+}
+
+fn digit_host_token_uncached(token: &str) -> bool {
+    // Decoded spelling judged like the literal
+    // one (`%5b%3a%3a1%5d%3a8080`).
     let mut decoded = token.to_string();
     for _ in 0..3 {
         if !decoded.contains(['%', '&', '\\']) {
@@ -26478,7 +26649,6 @@ mod remy_mustfix_bundle_tests {
             "colleague: theme=dark=blue y=1e2 alice:bb",
             "colleague: y:dark=blue y=1e2 alice:bb",
             "colleague: y:alice:smith y=1e2 alice:bb",
-            "colleague: x=theme=v2 y=1e2 alice:bb",
             "colleague: example.com:8080 y=1e2 paris",
             "city: paris alice:bb",
             "colleague: x: user@example.com alice:bb",
@@ -26498,6 +26668,108 @@ mod remy_mustfix_bundle_tests {
                 );
                 continue;
             }
+            assert_eq!(
+                redact_secret_tokens(innocent),
+                innocent,
+                "display {innocent:?}"
+            );
+            assert!(!contains_secret(innocent), "contains {innocent:?}");
+            assert_eq!(
+                redact_before_cap(innocent, 300),
+                innocent,
+                "capped {innocent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remy_2429_digit_host_nested_mixed_final() {
+        // Judged-chain arming by head class: a
+        // digit / bracket joined host behind an
+        // outer label arms through an assignment /
+        // e-mail / separator intermediate exactly
+        // like the alphabetic host, and a nested
+        // assignment with an alphanumeric-mixed
+        // final segment arms exactly like the
+        // numeric-final spelling. The credential
+        // follower judges in every sink; an
+        // ordinary follower stands.
+        for case in [
+            // Digit / bracket host head behind an
+            // outer label, every intermediate class.
+            "colleague: 127.0.0.1:8080 y=1e2 alice:bb",
+            "colleague: 127.0.0.1:8080 user@example.com alice:bb",
+            "colleague: 1.2.3:8080 a@b.co alice:bb",
+            "colleague: [::1]:8080 y=1e2 alice:bb",
+            "colleague: [::1]:8080 ~ alice:bb",
+            "colleague: 127.0.0.1=8080 y=1e2 alice:bb",
+            "colleague: [::1]:8080 user@example.com alice:bb",
+            "colleague: 127.0.0.1:8080 ~ alice:bb",
+            "colleague: 127.0.0.1:8080 y=1e2 hunterx",
+            "x: 127.0.0.1:8080 y=1e2 alice:bb",
+            "note: [::1]:8080 y=1e2 alice:bb",
+            "api 127.0.0.1:8080 y=1e2 alice:bb",
+            "colleague = 127.0.0.1:8080 y=1e2 alice:bb",
+            // Alphabetic / mixed host contrasts
+            // that already judged.
+            "colleague: example.com:8080 y=1e2 alice:bb",
+            "colleague: localhost:8080 y=1e2 alice:bb",
+            "colleague: host:8080 y=1e2 alice:bb",
+            "colleague: [fe80::1]:8080 y=1e2 alice:bb",
+            // Nested assignment, mixed final
+            // segment, either class order, any run
+            // length, assignment / e-mail /
+            // identity intermediates.
+            "colleague: theme=dark=1a y=1e2 alice:bb",
+            "colleague: theme=dark=a1 y=1e2 alice:bb",
+            "colleague: a=b=2c y=1e2 alice:bb",
+            "colleague: a=b=c2 user@example.com alice:bb",
+            "colleague: x=theme=v2 y=1e2 alice:bb",
+            "colleague: x=theme=v2 user@example.com alice:bb",
+            "colleague: theme=dark=123456a y=1e2 alice:bb",
+            "colleague: theme=dark=a123456 y=1e2 alice:bb",
+            "colleague: theme=dark=1a alice:smith alice:bb",
+            "theme=dark=1a y=1e2 alice:bb",
+            "x=theme=v2 alice:smith alice:bb",
+            // Numeric-final / colon contrasts that
+            // already judged.
+            "colleague: theme=dark=1 y=1e2 alice:bb",
+            "colleague: y:1=2a y=1e2 alice:bb",
+            "colleague: y:1=a2 y=1e2 alice:bb",
+        ] {
+            assert!(
+                !redact_secret_tokens(case).contains("alice:bb")
+                    && !redact_secret_tokens(case).ends_with("hunterx"),
+                "display {case:?} -> {:?}",
+                redact_secret_tokens(case)
+            );
+            assert!(contains_secret(case), "contains {case:?}");
+            assert!(
+                !redact_before_cap(case, 300).contains("alice:bb")
+                    && !redact_before_cap(case, 300).ends_with("hunterx"),
+                "capped {case:?} -> {:?}",
+                redact_before_cap(case, 300)
+            );
+        }
+        for innocent in [
+            "colleague: 127.0.0.1:8080 y=1e2 paris",
+            "colleague: 127.0.0.1:8080 user@example.com paris",
+            "colleague: [::1]:8080 y=1e2 paris",
+            "colleague: [::1]:8080 ~ paris",
+            "127.0.0.1:8080 alice:bb",
+            "[::1]:8080 alice:bb",
+            "127.0.0.1:8080 y=1e2 alice:bb",
+            "example.com:8080 y=1e2 alice:bb",
+            "colleague: 12:30 y=1e2 alice:bb",
+            "colleague: 1:8080 y=1e2 alice:bb",
+            "colleague: 127.0.0.1 y=1e2 alice:bb",
+            "colleague: theme=dark=1a y=1e2 paris",
+            "colleague: theme=dark=a1 user@example.com paris",
+            "colleague: x=theme=v2 y=1e2 paris",
+            "colleague: theme=dark=blue y=1e2 alice:bb",
+            "colleague: y:dark=blue y=1e2 alice:bb",
+            "colleague: theme=v2=blue y=1e2 alice:bb",
+        ] {
             assert_eq!(
                 redact_secret_tokens(innocent),
                 innocent,
