@@ -6,6 +6,33 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1241 lane 5: Compat/installer/recovery/redact hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Offline/headless proof only; real-hardware proof still owed.
+Semantics preserved except the hostile-input refusals noted.
+
+- Compat mimeapps: duplicate lookup indexed (was quadratic
+  on crafted files), handler lists capped at 64 (past the
+  cap the entry is poisoned whole), MIME keys over 255
+  bytes refused.
+- Compat gaming import: profile/game caps bind at insertion
+  (totals still named in the cap error), duplicate and
+  reference checks indexed, error collection capped at 128
+  with a dropped-count summary.
+- Installer manifest: rendered-manifest verification
+  refuses text over 1 MiB before hashing.
+- Installer shadow crypt: verification refuses presented
+  `rounds=` above 2,000,000 without hashing (a crafted
+  entry at the libxcrypt maximum was a CPU denial of
+  service); caller-chosen hashing counts unchanged.
+- Recovery prefs: poisoned-key and serialize duplicate
+  tracking indexed (was quadratic on crafted prefs).
+- Redact: consumer extra keys bounded to 256 keys of at
+  most 128 normalised characters, duplicates collapsed,
+  over-bound keys ignored like too-short keys; the
+  normalisation scan itself is bounded.
+
 ### Chief 1141 cycle 2026-12-28 lane 1: Agent/auth/security hostile-input audit
 
 AI-assisted, Roshan-directed. No new dependencies; CI off.
