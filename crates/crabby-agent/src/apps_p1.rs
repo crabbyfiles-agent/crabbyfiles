@@ -801,7 +801,7 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, BusError> {
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    foundation::text::hex_encode(bytes)
 }
 
 fn paths_json(paths: &[PathBuf]) -> Json {

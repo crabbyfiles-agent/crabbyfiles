@@ -36,6 +36,78 @@ verification untouched); each site has a pinning test.
   release notes as one prepend per app instead of an
   index-0 insert (whole-list memmove) per merged version;
   latest-first order over pre-existing notes is unchanged.
+### Chief 2341 cycle 2026-12-27 lane 3: Mail/Calendar/Notes -- quadratic sync/contact scans indexed
+
+Semantics-preserving throughout (same outputs, order, and
+first-match wins); each site has a pinning test.
+
+- `crabby-mail` contacts: `duplicate_candidates` no longer
+  scans all ~200M contact pairs at the 20,000-contact cap
+  (re-cloning labels and re-normalizing e-mails per pair,
+  on GUI render paths). Candidate pairs are generated from
+  shared normalized-e-mail / ASCII-folded-label indexes and
+  judged in the original order with the original rules.
+- `crabby-mail` CardDAV planning: base state is indexed by
+  UID and href (first entry wins), deletion markers and
+  state-only UIDs are sets -- planning a 20,000-resource
+  listing no longer rescans state/UID/marker lists per item.
+- `crabby-calendar` CalDAV sync: component-listing merge by
+  href, multiget download membership, listing-ETag fallback,
+  and applied-href tracking use sets/maps instead of linear
+  scans per resource (hostile-server-controlled sizes).
+- `crabby-calendar` contact birthdays: duplicate detection
+  uses a once-built id set + folded-title list (updated as
+  events are created) instead of rescanning and
+  re-lowercasing every event title per contact.
+- `crabby-notes` sync manifest build and folder publish:
+  notebook names are indexed once (first duplicate id wins)
+  instead of rescanning all notebooks per note.
+### Chief 2341 cycle 2026-12-27: Explorer/catalog linear-time bundle
+
+- Quadratic scans removed, semantics preserved: HTTP autoindex
+  listing dedup and remote "New folder" name probing
+  (`crates/app/src/network.rs`), Trash checked-set pruning on
+  refresh (`crates/app/src/trash_ui.rs`), staged organize-move
+  undo-source recovery (`crates/app/src/folder_tools.rs`),
+  address-bar completion-cycle dedup
+  (`crates/core/src/path_input.rs`), keyboard-drag destination
+  exclusion (`crates/app/src/depth_ui.rs`), and cleanup dialog
+  row grouping plus per-category checked counts, which run on
+  every draw/click/keypress (`crates/app/src/cleanup_ui.rs`).
+  First-occurrence/first-move wins and all orderings unchanged;
+  pinning tests added per site. No new dependencies.
+### Chief 2341 cycle 2026-12-27: Browser -- array/encoding amplification caps, merge sort, typed-array length overflow
+
+- Next hostile-page sites in the own JS engine
+  (`crates/crabby-browser/src/js.rs`) after the string
+  caps: `Array.prototype.concat`/`flat`/`splice` now
+  enforce the `MAX_ARRAY` cap like `push`/`unshift`
+  (doubling via `a = a.concat(a)` or shared-inner `flat`
+  previously grew unboundedly in a few steps; refused
+  `splice` leaves the array unchanged), and `splice`
+  inserts in one O(n + args) pass instead of an
+  insert-per-argument O(n * args) shift loop.
+- `Array.prototype.sort(comparator)` is now a stable
+  bottom-up merge sort (O(n log n) comparator calls)
+  instead of insertion sort (O(n^2); ~5e11 calls for a
+  reversed cap-sized array). Stability and
+  throw-leaves-array-untouched behavior are preserved.
+- Typed-array and `DataView` constructor length math is
+  bounds-checked in f64 before casting: `len as usize *
+  step` wrapped for huge lengths (2^61 Float64 elements
+  computed as 0 bytes), bypassing the byte cap and
+  storing a gigantic length over an empty buffer.
+- Expanding string producers now cap results at the
+  1 MiB `MAX_STRING` subset cap with a catchable
+  `RangeError`: `encodeURIComponent` (3x, chainable),
+  `btoa` (4/3x), `CSS.escape` (2x), `toUpperCase`/
+  `toLowerCase` (e.g. ß -> SS), and
+  `String.fromCharCode` (spread of a cap-sized array).
+- `String.prototype.split` with a string separator now
+  honors its `limit` argument (previously ignored,
+  unlike the RegExp path) and caps the part count at
+  `MAX_ARRAY`. Normal sizes are unchanged; covered by
+  `array_and_encoding_amplification_is_capped`.
 
 ### Chief 2211 cycle 2026-12-27 lane C: Browser -- JS string amplification capped
 

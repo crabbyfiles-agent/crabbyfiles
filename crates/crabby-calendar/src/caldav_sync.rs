@@ -37,7 +37,7 @@
 //! - Response bodies are capped; a hostile server cannot
 //!   exhaust memory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 
 use crate::caldav::{
@@ -1055,8 +1055,15 @@ fn full_listing(
             match send_checked(transport, base, request, auth, "CalDAV component query") {
                 Ok(resp) => {
                     let parsed = parse_multistatus(&resp.body).map_err(|e| e.to_string())?;
+                    // Merge by href through a set: rescanning
+                    // the accumulated listing per component
+                    // resource was quadratic in listing size
+                    // (a hostile server controls both listings).
+                    // First occurrence still wins, order kept.
+                    let mut seen_hrefs: HashSet<String> =
+                        resources.iter().map(|r| r.href.clone()).collect();
                     for resource in resolve_resources(base, calendar_url, parsed.resources) {
-                        if !resources.iter().any(|r| r.href == resource.href) {
+                        if seen_hrefs.insert(resource.href.clone()) {
                             resources.push(resource);
                         }
                     }
@@ -1894,7 +1901,19 @@ fn sync_round(
             "CalDAV download",
         )?;
         let parsed = parse_multistatus(&fetched.body).map_err(|e| e.to_string())?;
-        let mut applied_hrefs: Vec<String> = Vec::new();
+        // Membership/ETag lookups below were linear scans of
+        // the download list and the remote listing per
+        // multiget resource -- quadratic when a server returns
+        // a large batch. Sets/maps keep the same answers:
+        // first listing entry wins for the ETag fallback.
+        let download_set: HashSet<&str> = download_hrefs.iter().map(String::as_str).collect();
+        let mut remote_etags: HashMap<&str, Option<&str>> = HashMap::new();
+        for r in &remote_resources {
+            remote_etags
+                .entry(r.href.as_str())
+                .or_insert_with(|| r.etag.as_deref());
+        }
+        let mut applied_hrefs: HashSet<String> = HashSet::new();
         for resource in &parsed.resources {
             let Ok(href) = base.resolve_href(&resource.href) else {
                 // Off-origin/unsafe href in a multiget reply:
@@ -1906,7 +1925,7 @@ fn sync_round(
                 );
                 continue;
             };
-            if !download_hrefs.contains(&href) {
+            if !download_set.contains(href.as_str()) {
                 continue;
             }
             let Some(data) = &resource.calendar_data else {
@@ -1921,10 +1940,11 @@ fn sync_round(
             // downloaded event recorded without an ETag would
             // look never-uploaded next round and duplicate.
             let etag = resource.etag.clone().or_else(|| {
-                remote_resources
-                    .iter()
-                    .find(|r| r.href == href)
-                    .and_then(|r| r.etag.clone())
+                remote_etags
+                    .get(href.as_str())
+                    .copied()
+                    .flatten()
+                    .map(str::to_string)
             });
             match parse_ics(
                 data,
@@ -1933,7 +1953,7 @@ fn sync_round(
                 &local_calendar.color_hex,
             ) {
                 Ok(import) => {
-                    applied_hrefs.push(href.clone());
+                    applied_hrefs.insert(href.clone());
                     if import.events.is_empty() {
                         // Non-VEVENT member (sync-collection
                         // cannot filter): classify honestly.
@@ -2078,7 +2098,7 @@ fn sync_round(
             }
         }
         for href in &download_hrefs {
-            if !applied_hrefs.contains(href) {
+            if !applied_hrefs.contains(href.as_str()) {
                 downloads_complete = false;
             }
         }

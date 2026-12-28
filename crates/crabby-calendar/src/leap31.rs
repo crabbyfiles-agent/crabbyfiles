@@ -1214,6 +1214,21 @@ pub fn generate_contact_date_events(
             .push(format!("no calendar {calendar_id:?} for birthdays"));
         return plan;
     }
+    // Duplicate index built once: the per-contact check used
+    // to rescan every stored event and re-lowercase both the
+    // event title and the candidate prefix for each one
+    // (contacts x events allocations). Ids are a set; titles
+    // of this calendar are folded once. Events created below
+    // join the index, so later contacts dedupe against them
+    // exactly as the rescan did.
+    let mut known_ids: std::collections::HashSet<String> =
+        store.events.iter().map(|e| e.id.clone()).collect();
+    let mut known_titles: Vec<String> = store
+        .events
+        .iter()
+        .filter(|e| e.calendar_id == calendar_id)
+        .map(|e| e.title.to_ascii_lowercase())
+        .collect();
     for contact in contacts.iter().take(MAX_CONTACT_DATES) {
         let problems = contact.validate();
         if !problems.is_empty() {
@@ -1235,13 +1250,11 @@ pub fn generate_contact_date_events(
             .next()
             .unwrap_or(&base_title)
             .to_string();
-        let duplicate = store.events.iter().any(|e| {
-            e.id == id
-                || (e.calendar_id == calendar_id
-                    && e.title
-                        .to_ascii_lowercase()
-                        .starts_with(&base_prefix.to_ascii_lowercase()))
-        });
+        let folded_prefix = base_prefix.to_ascii_lowercase();
+        let duplicate = known_ids.contains(&id)
+            || known_titles
+                .iter()
+                .any(|title| title.starts_with(&folded_prefix));
         if duplicate {
             plan.skipped_duplicates.push(base_prefix);
             continue;
@@ -1274,7 +1287,14 @@ pub fn generate_contact_date_events(
                 .map(|y| format!(" (since {y})"))
                 .unwrap_or_default()
         );
+        let created_title = event.title.to_ascii_lowercase();
         let problems = store.add_event(event);
+        // add_event stores the event (replacing any same-id
+        // copy, which the duplicate check already ruled out)
+        // even when validation reports problems, so the index
+        // must learn it either way.
+        known_ids.insert(id);
+        known_titles.push(created_title);
         if problems.is_empty() {
             plan.created.push(contact.title_for(year));
         } else {
@@ -1615,5 +1635,57 @@ mod tests {
         };
         assert_eq!(leap.observed_date(2027), Some(date(2027, 2, 28)));
         assert_eq!(leap.observed_date(2028), Some(date(2028, 2, 29)));
+    }
+
+    #[test]
+    fn birthdays_dedupe_within_batch_and_scope_titles_by_calendar() {
+        let mut store = store();
+        // Same title prefix in another calendar must not
+        // dedupe; the same contact twice in one batch must
+        // (the second sees the event the first just created).
+        store.add_event(event(
+            "other-1",
+            "work",
+            "Maya Chen's birthday (turns 99)",
+            date(2026, 12, 25),
+            9,
+            10,
+        ));
+        let maya = ContactDate {
+            name: "Maya Chen".into(),
+            kind: ContactDateKind::Birthday,
+            month: 12,
+            day: 25,
+            year: Some(1990),
+        };
+        let plan = generate_contact_date_events(
+            &mut store,
+            &[maya.clone(), maya],
+            "birthdays",
+            date(2026, 12, 19),
+        );
+        assert_eq!(plan.created.len(), 1, "{}", plan.summary());
+        assert_eq!(plan.skipped_duplicates.len(), 1, "{}", plan.summary());
+        // A generated id already present in ANY calendar
+        // dedupes, even with an unrelated title.
+        store.add_event(event(
+            "contact-birthday-sam-ray",
+            "home",
+            "Unrelated",
+            date(2026, 6, 14),
+            9,
+            10,
+        ));
+        let sam = ContactDate {
+            name: "Sam Ray".into(),
+            kind: ContactDateKind::Birthday,
+            month: 6,
+            day: 14,
+            year: None,
+        };
+        let plan =
+            generate_contact_date_events(&mut store, &[sam], "birthdays", date(2026, 12, 19));
+        assert_eq!(plan.created.len(), 0, "{}", plan.summary());
+        assert_eq!(plan.skipped_duplicates.len(), 1, "{}", plan.summary());
     }
 }
