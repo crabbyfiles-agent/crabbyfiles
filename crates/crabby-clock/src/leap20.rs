@@ -89,7 +89,7 @@ pub const MAX_AGE_MA20: f64 = 4_600.0;
 pub const MAX_KEPLER_ECC20: f64 = 0.999_999;
 
 fn finite_in20(value: f64, lo: f64, hi: f64) -> bool {
-    value.is_finite() && value >= lo && value <= hi
+    foundation::text::finite_in(value, lo, hi)
 }
 
 fn positive20(value: f64, hi: f64) -> bool {
