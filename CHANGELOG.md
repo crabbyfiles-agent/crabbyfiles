@@ -33,6 +33,38 @@ quarantined non-default `prototype` feature.
   quadratic on a ~60 KiB EKU value); server chain shape
   caps are checked before parsing chain certs.
 
+### Chief 1141 cycle 2026-12-28 lane 2: launcher/login/lock/wm hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Offline/headless proof only; real-hardware proof still owed.
+Semantics preserved except the hostile-input refusals noted.
+
+- Launcher: search refuses >32 distinct tokens whole instead of
+  silently widening results; category/slug caps bind before and
+  inside expansion; discovered working_dir capped/spoof-checked;
+  name folds capped; Windows-component reasons fully deduped;
+  env-var expansion output capped at the command ceiling;
+  parser size caps precede content scans; launch display bounded
+  by plan ceilings with redaction judged before the cap; preview
+  tokens wrap past u64::MAX skipping zero/live tokens.
+- Login: identity length checked before whole-string scans;
+  remembered lookups reject over-cap values unscanned;
+  lexical_normalize no longer quadratic on deep `..` runs;
+  disambiguated labels stay unique through collision chains at
+  the length cap; identity sort uses a cached key.
+- Lock: batch/agent label disambiguation no longer clones the
+  skeleton set per row (quadratic at the shown cap); forged
+  node-id char counts bounded.
+- WM: persist serialize/deserialize membership checks are hash
+  sets, not quadratic scans at restore caps; EWMH and Wayland
+  sync refuse forged over-cap MRU/z (Wayland: all collections)
+  whole and quarantine refused upserts instead of counting a
+  stale twin as synced/focusable; workspace/monitor resolution
+  refuses over-cap forged collections unscanned; retile_all
+  caps distinct forged workspaces; framebuffer geometry
+  validates scale and clamps dimensions/pixels.
+- 26 new chief1141_* boundary tests pin the fixes.
+
 ### Chief 1111 cycle 2026-12-28 lane 1: Browser hostile-input audit
 
 AI-assisted, Roshan-directed. No new dependencies; CI off.
