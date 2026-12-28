@@ -152,8 +152,17 @@ pub fn validate_registration(
     // Maximum scope path: script directory, or the
     // Service-Worker-Allowed path when it is a prefix of it.
     let script_dir = directory_of(&script.path).to_string();
+    // chief1111: an empty Service-Worker-Allowed value must
+    // not widen scope to root (every path starts with "");
+    // require a non-empty absolute directory path.
     let max_scope_path = match service_worker_allowed {
-        Some(allowed) if script_dir.starts_with(allowed) => allowed.to_string(),
+        Some(allowed)
+            if allowed.starts_with('/')
+                && allowed.ends_with('/')
+                && script_dir.starts_with(allowed) =>
+        {
+            allowed.to_string()
+        }
         _ => script_dir.clone(),
     };
     let scope_path = match scope {
@@ -821,12 +830,16 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    // chief1111: byte-wise; slicing &text[i..i+2] panicked
+    // on non-ASCII crafted state at a UTF-8 boundary.
+    let bytes = text.as_bytes();
+    if bytes.len() % 2 != 0 {
         return None;
     }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+    let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    bytes
+        .chunks_exact(2)
+        .map(|pair| Some(digit(pair[0])? * 16 + digit(pair[1])?))
         .collect()
 }
 
@@ -1934,6 +1947,19 @@ pub(crate) static SW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(())
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_empty_allowed_scope_and_hex_decode() {
+        assert_eq!(hex_decode("00ff"), Some(vec![0, 255]));
+        assert_eq!(hex_decode("\u{e9}\u{e9}"), None);
+        let req = validate_registration(
+            "https://e.com/app/page",
+            "https://e.com/app/sw.js",
+            Some("https://e.com/"),
+            Some(""),
+        );
+        assert!(req.is_err(), "{req:?}");
+    }
 
     fn req(scope: &str, script: &str) -> RegistrationRequest {
         RegistrationRequest {
