@@ -494,10 +494,33 @@ impl Collection {
     /// Evaluate against an already-built index (fast path for the UI, which
     /// keeps one index of the user's folders).
     pub fn evaluate_in(&self, index: &SearchIndex) -> Vec<PathBuf> {
+        // Root membership via the result's own ancestors:
+        // `path.starts_with(root)` for some root iff some
+        // ancestor of `path` (itself included) is a root, so
+        // a hash set of roots answers in O(depth) instead of
+        // O(roots) per result (results x roots on a
+        // many-root collection over a large index).
+        let roots: HashSet<&Path> = self.roots.iter().map(|r| r.as_path()).collect();
+        // Roots with `..` components are not ancestors of
+        // anything under component equality; keep the exact
+        // prefix scan for those (normally none).
+        let dotted: Vec<&Path> = self
+            .roots
+            .iter()
+            .map(|r| r.as_path())
+            .filter(|r| r.components().any(|c| c == std::path::Component::ParentDir))
+            .collect();
         index
             .search(&self.query)
             .into_iter()
-            .filter(|e| self.roots.is_empty() || self.roots.iter().any(|r| e.path.starts_with(r)))
+            .filter(|e| {
+                // An empty root is a prefix of every path but
+                // is not an ancestor of an absolute one.
+                roots.is_empty()
+                    || roots.contains(Path::new(""))
+                    || e.path.ancestors().any(|a| roots.contains(a))
+                    || dotted.iter().any(|r| e.path.starts_with(r))
+            })
             .map(|e| e.path.clone())
             .collect()
     }
@@ -2793,6 +2816,30 @@ mod tests {
         store.set_rating(&dir.path().join("ghost.txt"), 1);
         assert_eq!(store.prune_missing(), 1);
         assert!(store.meta(&new).is_some());
+    }
+
+    #[test]
+    fn chief0641_collection_many_roots_ancestor_membership() {
+        let dir = TempDir::new("collection-roots");
+        dir.write("pics/photo.jpg", b"jpg");
+        dir.write("pics2/photo.jpg", b"jpg");
+        let mut index = SearchIndex::new();
+        index.add_tree(dir.path());
+        // Thousands of irrelevant roots plus the real one:
+        // membership is by ancestor, so the sibling-prefix
+        // pics2 must not match root pics.
+        let mut roots: Vec<PathBuf> = (0..5_000)
+            .map(|i| dir.path().join(format!("elsewhere{i}")))
+            .collect();
+        roots.push(dir.path().join("pics"));
+        let collection = Collection::new("Photos", "photo", roots);
+        assert_eq!(
+            collection.evaluate_in(&index),
+            vec![dir.path().join("pics/photo.jpg")]
+        );
+        // Empty root is a prefix of everything.
+        let everywhere = Collection::new("All", "photo", vec![PathBuf::new()]);
+        assert_eq!(everywhere.evaluate_in(&index).len(), 2);
     }
 
     #[test]

@@ -51,6 +51,134 @@ no new dependencies.
   whole-grid declared range, Markdown numbering levels,
   orphan attribution, cycle stuck list, and duplicate
   update notes.
+### Chief 0641 cycle 2026-12-28 lane 5: Shell/Settings/Search/Notifications -- final-sigma fix, quadratic bundle
+
+AI-assisted, Roshan-directed. No new dependencies.
+Semantics-preserving except the tray final-sigma
+restoration below (a regression fix) and the inbox
+missing-id card now consuming its measured height.
+
+- `crabby-quicksettings`: tray overflow search fold is
+  sigma-aware again, closing Remy's post-merge must-fix
+  on PR #2288. The folded stream reproduces whole-string
+  `to_lowercase` exactly, including Greek final sigma
+  (`Σ` -> `ς` preceded by a cased letter and not followed
+  by one, ignoring case-ignorable chars, judged within
+  the 512-char field cap); medial sigma stays medial.
+  Neighbour classes are probed from std itself for chars
+  outside the ASCII/Greek/combining fast paths. Tray
+  signal resolution indexes recorded service owners by
+  sender instead of rescanning them per registered item.
+- `crabby-notifications`: bulk clear (all/group/ids)
+  partitions in one pass with one batched digest removal
+  instead of `remove(i)` plus a digest rescan per item;
+  restore purges digest summaries for all history-off
+  apps in one pass instead of rescanning/re-parsing per
+  app; agent issued-snapshot registration and restore
+  provenance claim through a by-id index (same-id
+  variants and first-match order unchanged), with live
+  items indexed once; store merge removes reassigned
+  digest ids in one batch; inbox draw checks card
+  visibility before lookup/clone and indexes live items
+  by id once per frame instead of a linear get plus full
+  clone per shown id.
+- `crabby-shell` settings: bundle tombstone membership
+  (export, parse, replace-page planning) uses sets
+  instead of uncapped Vec rescans; power/gaming/input
+  lenient parsers and sanitizers use hash sets for
+  seen-key/id/chord membership instead of Vec `contains`
+  per line/record (first-wins order unchanged), and
+  power app-policy merging indexes by app id.
+- 9 new `chief0641` pinning tests: tray final sigma
+  (match/medial/word-final/case-ignorable/512-boundary),
+  tray owner resolution, clear partition order/critical,
+  batched digest purge, issued same-id variants, bundle
+  tombstone dedupe/sort, and power/gaming/input
+  many-unknown-key first-wins parsing.
+### Chief 0641 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- #2300 must-fix + next quadratic bundle
+
+AI-assisted, Roshan-directed. Semantics-preserving
+(output order, first-match, duplicate handling, and
+error order unchanged); no new dependencies.
+
+- `crabby-notes` (Remy post-merge must-fix on #2300):
+  merge indexes no longer diverge from `known_ids`
+  when an inserted note's allocated id collides with
+  an existing mapping (forged/stale `next_id`, or
+  saturation at `u64::MAX`). `MergeIndexes::record`
+  evicts the overwritten sync mapping (smallest
+  remaining local id kept) and its `ids_by_sync`
+  entry, and pulled/imported notes mutate the first
+  note with the allocated id on collision, exactly as
+  the old id-based calls did -- so the 0311 entry's
+  "duplicate handling unchanged" claim holds again.
+  Conflict-copy prefix lookups are cached between
+  records instead of re-collecting/re-sorting per
+  Conflict action.
+- `crabby-mail`: conditional-STORE FETCH records are
+  partitioned by binary search over the sorted
+  MODIFIED set instead of a linear `contains` per
+  line; deferral-queue conflicts group pending sends
+  by target instead of rescanning/reallocating the
+  pending list per snooze; outbox recipient/entry
+  duplicate checks use membership sets.
+- `crabby-calendar`: task sync planning indexes
+  remote resources by UID (first twin wins) instead
+  of scanning the collection per local task;
+  dependency-cycle DFS uses a stack-position index
+  and a cycle mirror set instead of stack scans and
+  whole-path comparisons per back edge; task and
+  availability EXDATE/RDATE lines are counted before
+  parsing (over-cap hostile lines stay verbatim in
+  `extra` without materialising) and deduped by set.
+- New `chief0641_*` pinning tests per site, including
+  Remy's exact collision repro, `u64::MAX` repeated
+  inserts/imports, and batch duplicate/order cases.
+### Chief 0641 cycle 2026-12-28 lane 2: Explorer/catalog -- hostile-amplification bundle
+
+AI-assisted (Muse chief lane), Roshan-directed.
+Semantics-preserving; no new dependencies; CI off.
+
+- TZif parser: negative/oversized header counts are rejected
+  before allocation and block-length arithmetic is checked
+  (a negative count cast to `usize` could overflow the
+  length computation -- panic in debug, wrap in release).
+- Open-with: `.desktop` `Name[locale]=` duplicate detection
+  is a hash set and only the exact-locale/language values
+  are unescaped and kept (tens of thousands of locale lines
+  fit the 1 MiB cap); `mimeapps.list` merge dedups via a
+  membership set instead of rescanning per id; handler
+  sorting uses a cached lowercase key instead of allocating
+  per comparison.
+- Thumbnail cache: intrusive index-linked LRU replaces the
+  VecDeque order (linear position scan + memmove on every
+  get/re-insert/invalidate); touch/evict/remove are O(1),
+  eviction order unchanged.
+- Trash prune: the live listing is hashed once per root
+  instead of rescanned per candidate -- multi-root apply
+  previously re-listed and re-sized a root's whole trash
+  for every candidate. Match keys are consumed only on
+  successful deletion, so duplicate/changed candidates
+  fail exactly as before.
+- Watch session: index-root ancestor dedup checks only the
+  last kept root (sorted disjoint roots: only it can be an
+  ancestor) instead of every kept root per input root.
+- Saved-search XML: entity decoding caches the next
+  semicolon instead of rescanning per `&` (quadratic on
+  `&&&&...;`), byte-identical output including unknown
+  entities; XML escaping is one pass instead of four
+  chained replaces.
+- Clipboard: best file target is chosen in one pass over
+  the offered list instead of one rescan per wanted target.
+- Collections: root membership via an ancestor hash set
+  (O(depth) per result) in core evaluate and the
+  saved-search manager count, instead of results x roots;
+  empty and `..`-component roots keep exact prefix
+  semantics.
+- Tag reading: FLAC/Ogg/PNG first-non-empty dedup is
+  checked before decoding/inflating the value, so repeated
+  keys with huge values are discarded by keyword alone.
+
 
 ### Chief 0541 cycle 2026-12-28 lane 5: Backup+Office+Store -- quadratic-scan bundle
 
@@ -243,6 +371,11 @@ dependencies.
 - `crabby-quicksettings`: tray overflow search runs
   KMP over the folded char stream instead of
   collecting and lowercasing every field per item.
+  (Correction: as merged, that stream folded Greek
+  `Σ` medially and final-sigma queries stopped
+  matching; the chief 0641 cycle restored exact
+  whole-string fold semantics, so this bullet was
+  not semantics-preserving until then.)
 - 9 new `chief0311` pinning tests: env PATH/text
   first-wins, font search/export case folding,
   folder-view and color first-wins, restore-plan

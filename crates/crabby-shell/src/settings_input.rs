@@ -1451,8 +1451,8 @@ impl InputSettings {
         }
         self.keyboard.repeat_delay_ms = clamp_u16(self.keyboard.repeat_delay_ms, 100, 2000);
         self.keyboard.repeat_interval_ms = clamp_u16(self.keyboard.repeat_interval_ms, 10, 500);
-        let mut seen_chords: Vec<KeyChord> = Vec::new();
-        let mut seen_ids: Vec<String> = Vec::new();
+        let mut seen_chords: std::collections::HashSet<KeyChord> = std::collections::HashSet::new();
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         self.keyboard.shortcuts.retain(|s| {
             let plain_key = !s.chord.modifiers.any() && s.chord.key.chars().count() == 1;
             let ok = valid_id(&s.id)
@@ -1462,9 +1462,9 @@ impl InputSettings {
                 && !seen_ids.contains(&s.id)
                 && !(s.enabled && seen_chords.contains(&s.chord));
             if ok {
-                seen_ids.push(s.id.clone());
+                seen_ids.insert(s.id.clone());
                 if s.enabled {
-                    seen_chords.push(s.chord.clone());
+                    seen_chords.insert(s.chord.clone());
                 }
             }
             ok
@@ -1499,24 +1499,27 @@ impl InputSettings {
         self.agent.audit_retention_days = clamp_u16(self.agent.audit_retention_days, 1, 365);
         self.agent.audit_max_entries = self.agent.audit_max_entries.clamp(1, 1_000_000);
         let dedupe = |apps: &mut Vec<String>| {
-            let mut seen: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             apps.retain(|a| {
                 let ok = valid_id(a) && !seen.contains(a);
                 if ok {
-                    seen.push(a.clone());
+                    seen.insert(a.clone());
                 }
                 ok
             });
         };
         dedupe(&mut self.agent.allowed_apps);
         dedupe(&mut self.agent.blocked_apps);
-        let blocked = self.agent.blocked_apps.clone();
-        self.agent.allowed_apps.retain(|a| !blocked.contains(a));
-        let mut seen: Vec<KeyChord> = Vec::new();
+        let blocked: std::collections::HashSet<&str> =
+            self.agent.blocked_apps.iter().map(|a| a.as_str()).collect();
+        self.agent
+            .allowed_apps
+            .retain(|a| !blocked.contains(a.as_str()));
+        let mut seen: std::collections::HashSet<KeyChord> = std::collections::HashSet::new();
         self.agent.blocked_chords.retain(|c| {
             let ok = !seen.contains(c);
             if ok {
-                seen.push(c.clone());
+                seen.insert(c.clone());
             }
             ok
         });
@@ -1713,7 +1716,7 @@ impl InputSettings {
     pub fn from_config_text(text: &str) -> (Self, Vec<String>) {
         let mut s = InputSettings::default();
         let mut warnings: Vec<String> = Vec::new();
-        let mut seen_keys: Vec<&str> = Vec::new();
+        let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for (idx, raw) in text.lines().enumerate() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -1731,7 +1734,7 @@ impl InputSettings {
                 ));
                 continue;
             }
-            seen_keys.push(key);
+            seen_keys.insert(key);
             if !s.apply_config_value(key, value) {
                 warnings.push(format!("line {}: ignored {key}={value}", idx + 1));
             }
@@ -2887,5 +2890,22 @@ mod proof29_tests {
         let mut req = AgentRequest::new(AgentAction::KeyChord);
         req.chord = KeyChord::parse("Ctrl+Shift+T");
         assert_eq!(a.authorize(&req).decision, Permission::Allow);
+    }
+}
+
+#[cfg(test)]
+mod chief0641_tests {
+    use super::*;
+
+    #[test]
+    fn chief0641_parse_many_unknown_keys_first_wins() {
+        let mut text = String::new();
+        for i in 0..20_000 {
+            text.push_str(&format!("unknown.k{i}=1\n"));
+        }
+        text.push_str("agent.enabled=true\nagent.enabled=false\n");
+        let (s, warnings) = InputSettings::from_config_text(&text);
+        assert!(s.agent.enabled);
+        assert!(warnings.iter().any(|w| w.contains("duplicate key")));
     }
 }

@@ -1033,7 +1033,7 @@ impl CompatProfile {
         if self.env.len() > 32 {
             errors.push(ValidationError::new(&at("env"), "at most 32 entries"));
         }
-        let mut seen_keys: Vec<&str> = Vec::new();
+        let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for (k, v) in &self.env {
             if !is_valid_env_key(k) {
                 errors.push(ValidationError::new(
@@ -1044,7 +1044,7 @@ impl CompatProfile {
             if seen_keys.contains(&k.as_str()) {
                 errors.push(ValidationError::new(&at("env"), "duplicate key"));
             }
-            seen_keys.push(k);
+            seen_keys.insert(k);
             if v.len() > 256 || v.chars().any(|c| c.is_control() || c == '|' || c == ';') {
                 errors.push(ValidationError::new(
                     &at("env"),
@@ -1687,12 +1687,12 @@ impl GamingSettings {
 
         // Profiles: drop duplicates (keep first), cap, ensure the
         // default reference resolves.
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         self.compat_profiles.retain(|p| {
             if seen.contains(&p.id) {
                 false
             } else {
-                seen.push(p.id.clone());
+                seen.insert(p.id.clone());
                 true
             }
         });
@@ -1706,13 +1706,14 @@ impl GamingSettings {
         {
             self.default_compat_profile_id = self.compat_profiles[0].id.clone();
         }
-        let compat_ids: Vec<String> = self.compat_profiles.iter().map(|p| p.id.clone()).collect();
-        let mut seen_games: Vec<String> = Vec::new();
+        let compat_ids: std::collections::HashSet<&str> =
+            self.compat_profiles.iter().map(|p| p.id.as_str()).collect();
+        let mut seen_games: std::collections::HashSet<String> = std::collections::HashSet::new();
         self.games.retain(|g| {
             if seen_games.contains(&g.id) {
                 false
             } else {
-                seen_games.push(g.id.clone());
+                seen_games.insert(g.id.clone());
                 true
             }
         });
@@ -1724,7 +1725,7 @@ impl GamingSettings {
             }
             if g.compat_profile_id
                 .as_deref()
-                .is_some_and(|id| !compat_ids.iter().any(|c| c == id))
+                .is_some_and(|id| !compat_ids.contains(id))
             {
                 g.compat_profile_id = None;
             }
@@ -1948,7 +1949,7 @@ impl GamingSettings {
         // settings_accounts): an appended duplicate must not
         // enable the agent, drop confirmation, or flip a deny
         // to allow. `compat=`/`game=` are list lines and repeat.
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let parse_bool = |v: &str| match v {
             "true" => Some(true),
             "false" => Some(false),
@@ -1967,7 +1968,7 @@ impl GamingSettings {
                 if seen.contains(&k) {
                     continue;
                 }
-                seen.push(k);
+                seen.insert(k);
             }
             macro_rules! set_bool {
                 ($field:expr) => {
@@ -4281,5 +4282,21 @@ mod proof24_tests {
             "inactive daemon claimed active: {}",
             out.message
         );
+    }
+}
+
+#[cfg(test)]
+mod chief0641_tests {
+    use super::*;
+
+    #[test]
+    fn chief0641_parse_many_unknown_keys_first_wins() {
+        let mut text = String::new();
+        for i in 0..20_000 {
+            text.push_str(&format!("unknown.k{i}=1\n"));
+        }
+        text.push_str("agent.enabled=true\nagent.enabled=false\n");
+        let cfg = GamingSettings::parse(&text);
+        assert!(cfg.agent.enabled);
     }
 }

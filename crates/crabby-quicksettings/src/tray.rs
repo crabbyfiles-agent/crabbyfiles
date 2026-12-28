@@ -365,6 +365,76 @@ pub(crate) fn is_format_spoof(c: char) -> bool {
     c.is_control() || foundation::text::is_format_char(c)
 }
 
+/// How a neighbour counts for the Unicode Final_Sigma rule:
+/// cased, case-ignorable (skipped when looking for the nearest
+/// cased letter), or neither.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SigmaNeighbor {
+    Cased,
+    CaseIgnorable,
+    Other,
+}
+
+/// Classify `c` exactly as std's whole-string final-sigma rule
+/// treats it. Fast paths cover ASCII, Greek cased letters and
+/// combining diacriticals; anything else is probed once per
+/// distinct char (cached in `cache`) by folding `"{c}Σ1A{c}Σ"`
+/// with `str::to_lowercase` -- the reference semantics
+/// themselves. The first sigma is final exactly when `c` is
+/// cased; the second exactly when `c` is cased or
+/// case-ignorable. A char that is both (modifier letters such
+/// as `ʰ`) probes as case-ignorable, matching the rule's
+/// skip-first scan. Only `Σ`/`σ`/`ς` defeat the probe (their
+/// own fold adds a third sigma variant) and the Greek fast
+/// path already classifies those as cased.
+fn sigma_neighbor(c: char, cache: &mut Vec<(char, SigmaNeighbor)>) -> SigmaNeighbor {
+    use SigmaNeighbor::*;
+    if c.is_ascii() {
+        return if c.is_ascii_alphabetic() {
+            Cased
+        } else if matches!(c, '\'' | '.' | ':' | '^' | '`') {
+            CaseIgnorable
+        } else {
+            Other
+        };
+    }
+    if matches!(c, '\u{0300}'..='\u{036f}') {
+        return CaseIgnorable;
+    }
+    if (c.is_lowercase() || c.is_uppercase())
+        && matches!(c, '\u{0370}'..='\u{03ff}' | '\u{1f00}'..='\u{1fff}')
+    {
+        return Cased;
+    }
+    if let Some(&(_, class)) = cache.iter().find(|&&(seen, _)| seen == c) {
+        return class;
+    }
+    let mut buf = [0u8; 14];
+    let mut len = 0;
+    for ch in [c, '\u{03a3}', '1', 'A', c, '\u{03a3}'] {
+        len += ch.encode_utf8(&mut buf[len..]).len();
+    }
+    let class = std::str::from_utf8(&buf[..len])
+        .ok()
+        .map(|probe| probe.to_lowercase())
+        .and_then(|folded| {
+            let mut sigmas = folded
+                .chars()
+                .filter(|&x| x == '\u{03c3}' || x == '\u{03c2}');
+            match (sigmas.next(), sigmas.next(), sigmas.next()) {
+                (Some('\u{03c2}'), Some('\u{03c2}'), None) => Some(Cased),
+                (Some('\u{03c3}'), Some('\u{03c2}'), None) => Some(CaseIgnorable),
+                (Some('\u{03c3}'), Some('\u{03c3}'), None) => Some(Other),
+                _ => None,
+            }
+        })
+        // Unreachable for non-sigma chars; sigma itself is
+        // cased via the Greek fast path above.
+        .unwrap_or(Other);
+    cache.push((c, class));
+    class
+}
+
 /// Strict D-Bus bus-name shape for a tray identity: a unique
 /// name (`:N.N`) or a well-known name whose elements do not
 /// start with a digit. Anything else (spaces, slashes, format
@@ -690,8 +760,17 @@ impl TrayItem {
         // KMP over the folded char stream: collecting and
         // lowercasing each field allocated two strings per
         // field per item, and a naive rescan is field x
-        // query on near-match text. Char-stream containment
-        // is exactly lowercased-string containment.
+        // query on near-match text. The stream must reproduce
+        // whole-string `to_lowercase` exactly, including its
+        // one context-sensitive rule: Greek final sigma
+        // (`Σ` -> `ς` when preceded by a cased letter and not
+        // followed by one, ignoring case-ignorable chars).
+        // Per-char folding alone always yields medial `σ`, so
+        // fields containing `Σ` take the sigma-aware path
+        // below, judged within the same 512-char field cap
+        // the old collect-then-lowercase code truncated to
+        // (a cased char past the cap must not make a sigma
+        // at the boundary medial).
         let q_chars: Vec<char> = q.chars().collect();
         let mut fail = vec![0usize; q_chars.len()];
         {
@@ -708,14 +787,66 @@ impl TrayItem {
         }
         let contains = |field: &str| {
             let mut k = 0usize;
-            for c in field.chars().take(512).flat_map(char::to_lowercase) {
-                while k > 0 && c != q_chars[k] {
-                    k = fail[k - 1];
+            let mut feed = |c: char, k: &mut usize| -> bool {
+                while *k > 0 && c != q_chars[*k] {
+                    *k = fail[*k - 1];
                 }
-                if c == q_chars[k] {
-                    k += 1;
-                    if k == q_chars.len() {
+                if c == q_chars[*k] {
+                    *k += 1;
+                    if *k == q_chars.len() {
                         return true;
+                    }
+                }
+                false
+            };
+            if !field.chars().take(512).any(|c| c == '\u{03a3}') {
+                for c in field.chars().take(512).flat_map(char::to_lowercase) {
+                    if feed(c, &mut k) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            let chars: Vec<char> = field.chars().take(512).collect();
+            // Nearest non-case-ignorable neighbour on each
+            // side, in two linear passes over the capped
+            // field (never past it).
+            let mut cache: Vec<(char, SigmaNeighbor)> = Vec::new();
+            let classes: Vec<SigmaNeighbor> = chars
+                .iter()
+                .map(|&c| sigma_neighbor(c, &mut cache))
+                .collect();
+            let mut preceded_cased = vec![false; chars.len()];
+            let mut nearest = SigmaNeighbor::Other;
+            for i in 0..chars.len() {
+                preceded_cased[i] = nearest == SigmaNeighbor::Cased;
+                if classes[i] != SigmaNeighbor::CaseIgnorable {
+                    nearest = classes[i];
+                }
+            }
+            let mut followed_cased = vec![false; chars.len()];
+            nearest = SigmaNeighbor::Other;
+            for i in (0..chars.len()).rev() {
+                followed_cased[i] = nearest == SigmaNeighbor::Cased;
+                if classes[i] != SigmaNeighbor::CaseIgnorable {
+                    nearest = classes[i];
+                }
+            }
+            for (i, &c) in chars.iter().enumerate() {
+                if c == '\u{03a3}' {
+                    let folded = if preceded_cased[i] && !followed_cased[i] {
+                        '\u{03c2}'
+                    } else {
+                        '\u{03c3}'
+                    };
+                    if feed(folded, &mut k) {
+                        return true;
+                    }
+                } else {
+                    for folded in c.to_lowercase() {
+                        if feed(folded, &mut k) {
+                            return true;
+                        }
                     }
                 }
             }
@@ -2208,5 +2339,42 @@ mod chief0311_tests {
         assert!(!far.matches_query("needle"));
         let near = item(&format!("{}needle", "x".repeat(100)), "app", "");
         assert!(near.matches_query("NEEDLE"));
+    }
+
+    #[test]
+    fn chief0641_matches_query_final_sigma() {
+        // Remy's post-merge must-fix on PR #2288: the field
+        // stream must reproduce whole-string lowercasing,
+        // final sigma included. A blanket ς->σ fold would
+        // wrongly match the medial cases below.
+        assert!(item("ΑΣ", "app", "").matches_query("ας"));
+        assert!(item("ΟΔΟΣ", "app", "").matches_query("οδος"));
+        assert!(item("ΑΣ Β", "app", "").matches_query("ας"));
+        assert!(!item("ΑΣΑ", "app", "").matches_query("ας"));
+        assert!(item("ΑΣΑ", "app", "").matches_query("ασα"));
+        // No cased letter before the sigma: medial, not final.
+        assert!(!item(" Σ", "app", "").matches_query("ς"));
+        assert!(item(" Σ", "app", "").matches_query("σ"));
+        // Case-ignorable chars are skipped on both sides:
+        // combining acute after the sigma, then a cased
+        // letter makes it medial; without one it stays final.
+        assert!(!item("ΑΣ\u{0301}Α", "app", "").matches_query("ας"));
+        assert!(item("ΑΣ\u{0301}", "app", "").matches_query("ας"));
+        // Modifier letter ʰ is case-ignorable for this rule
+        // even though it is also cased.
+        assert!(item("ΑΣ\u{02b0}", "app", "").matches_query("ας"));
+        assert!(!item("ΑΣ\u{02b0}Α", "app", "").matches_query("ας"));
+        // Sigma as the 512th char: judged within the field
+        // cap, so a cased char past the cap cannot make it
+        // medial.
+        let boundary = format!("{}ΣΑ", "Α".repeat(511));
+        assert!(item(&boundary, "app", "").matches_query("ας"));
+        // Sigma followed only by case-ignorable chars inside
+        // the cap, cased char past it: still final.
+        let boundary_ignorable = format!("{}Σ\u{0301}Α", "Α".repeat(510));
+        assert!(item(&boundary_ignorable, "app", "").matches_query("ας"));
+        // Query side folds as a whole string too.
+        assert!(item("ας", "app", "").matches_query("ΑΣ"));
+        assert!(!item("ασα", "app", "").matches_query("ΑΣ"));
     }
 }

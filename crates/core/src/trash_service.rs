@@ -35,7 +35,7 @@
 //!   writes another OS's bin metadata, and the app still sends
 //!   deletions through the OS on Windows/macOS.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -384,6 +384,33 @@ pub struct PruneCandidate {
     pub deletion_date: String,
     pub bytes: u64,
     pub reason: PruneReason,
+}
+
+/// Identity tuple a prune candidate is re-checked against:
+/// (name_os, original_path, deletion_date, bytes).
+type PruneMatchKey = (OsString, PathBuf, String, u64);
+
+fn prune_match_key(candidate: &PruneCandidate) -> PruneMatchKey {
+    (
+        candidate.name_os.clone(),
+        candidate.original_path.clone(),
+        candidate.deletion_date.clone(),
+        candidate.bytes,
+    )
+}
+
+fn prune_match_set(current: &[TrashEntry]) -> HashSet<PruneMatchKey> {
+    current
+        .iter()
+        .map(|e| {
+            (
+                e.item.name_os.clone(),
+                e.item.original_path.clone(),
+                e.item.deletion_date.clone(),
+                e.size.bytes,
+            )
+        })
+        .collect()
 }
 
 /// A prune plan: exactly the items execution may delete.
@@ -1243,14 +1270,16 @@ impl Trash {
         // since review (same name, different payload) is not
         // deleted under the old confirmation.
         let current = self.entries(TrashSort::DeletedOldest)?;
+        // Hash the live listing once: rescanning it per
+        // candidate is quadratic on a large trash. A matched
+        // key is consumed only on successful deletion, so a
+        // duplicate candidate still fails as changed (as it
+        // did when the listing was re-read), while a failed
+        // delete leaves the key matchable for a retry row.
+        let mut live = prune_match_set(&current);
         let mut report = TrashBatchReport::default();
         for candidate in &plan.candidates {
-            let matches = current.iter().any(|e| {
-                e.item.name_os == candidate.name_os
-                    && e.item.original_path == candidate.original_path
-                    && e.item.deletion_date == candidate.deletion_date
-                    && e.size.bytes == candidate.bytes
-            });
+            let matches = live.contains(&prune_match_key(candidate));
             if !matches {
                 report.failed.push((
                     candidate.name.clone(),
@@ -1259,10 +1288,13 @@ impl Trash {
                 continue;
             }
             match self.delete_item_os(&candidate.name_os) {
-                Ok(()) => report.done.push((
-                    candidate.name.clone(),
-                    self.files_dir().join(&candidate.name_os),
-                )),
+                Ok(()) => {
+                    live.remove(&prune_match_key(candidate));
+                    report.done.push((
+                        candidate.name.clone(),
+                        self.files_dir().join(&candidate.name_os),
+                    ));
+                }
                 Err(e) => report.failed.push((candidate.name.clone(), e.to_string())),
             }
         }
@@ -2148,6 +2180,13 @@ impl MultiTrash {
             ));
         }
         let mut report = TrashBatchReport::default();
+        // One live listing per root for the whole plan: the
+        // old code re-listed (and re-sized) the root's entire
+        // trash for every candidate -- candidates x entries
+        // directory walks on a large multi-volume trash.
+        // Keys are consumed on successful deletion only, as
+        // in the single-root path.
+        let mut live_by_root: HashMap<PathBuf, HashSet<PruneMatchKey>> = HashMap::new();
         for candidate in &plan.candidates {
             let key = TrashEntryKey {
                 root: candidate.root.clone(),
@@ -2160,17 +2199,15 @@ impl MultiTrash {
                     .push((key.label(), "trash root no longer present".into()));
                 continue;
             };
-            let matches = trash
-                .entries(TrashSort::DeletedOldest)
-                .map(|current| {
-                    current.iter().any(|e| {
-                        e.item.name_os == candidate.name_os
-                            && e.item.original_path == candidate.original_path
-                            && e.item.deletion_date == candidate.deletion_date
-                            && e.size.bytes == candidate.bytes
-                    })
-                })
-                .unwrap_or(false);
+            let live = live_by_root
+                .entry(candidate.root.clone())
+                .or_insert_with(|| {
+                    trash
+                        .entries(TrashSort::DeletedOldest)
+                        .map(|current| prune_match_set(&current))
+                        .unwrap_or_default()
+                });
+            let matches = live.contains(&prune_match_key(candidate));
             if !matches {
                 report.failed.push((
                     key.label(),
@@ -2179,10 +2216,15 @@ impl MultiTrash {
                 continue;
             }
             match trash.delete_item_os(&candidate.name_os) {
-                Ok(()) => report.done.push((
-                    key.label(),
-                    candidate.root.join("files").join(&candidate.name_os),
-                )),
+                Ok(()) => {
+                    if let Some(live) = live_by_root.get_mut(&candidate.root) {
+                        live.remove(&prune_match_key(candidate));
+                    }
+                    report.done.push((
+                        key.label(),
+                        candidate.root.join("files").join(&candidate.name_os),
+                    ));
+                }
                 Err(e) => report.failed.push((key.label(), e.to_string())),
             }
         }
@@ -2476,6 +2518,38 @@ mod tests {
         assert_eq!(report.done_count(), 1);
         assert_eq!(report.failed_count(), 1);
         assert!(!report.is_clean());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn chief0641_apply_prune_duplicate_and_changed_candidates() {
+        let base = temp_dir("prune-dup");
+        let trash = Trash::at(base.join("Trash"));
+        seed(&trash, &base, "a.txt", b"aaaa", "2026-01-01T00:00:00");
+        seed(&trash, &base, "b.txt", b"bbbbbb", "2026-01-02T00:00:00");
+        let now = parse_deletion_date("2026-12-18T00:00:00").unwrap();
+        let mut plan = trash
+            .plan_prune(
+                &RetentionPolicy {
+                    max_age_days: Some(30),
+                    ..RetentionPolicy::default()
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(plan.candidates.len(), 2);
+        // Duplicate row for a.txt + a tampered row for b.txt:
+        // the duplicate must fail as changed after the first
+        // delete consumes the match, tampered must not delete.
+        let dup = plan.candidates[0].clone();
+        plan.candidates.push(dup);
+        plan.candidates[1].bytes += 1;
+        let report = trash.apply_prune(&plan, &plan.fingerprint()).unwrap();
+        assert_eq!(report.done_count(), 1);
+        assert_eq!(report.failed.len(), 2);
+        let left = trash.list().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].original_name(), "b.txt");
         let _ = fs::remove_dir_all(&base);
     }
 

@@ -757,7 +757,17 @@ pub struct ApplyReport {
 struct MergeIndexes {
     note_position: std::collections::HashMap<u64, usize>,
     local_by_sync: std::collections::HashMap<String, u64>,
-    ids_by_sync: BTreeMap<String, Vec<u64>>,
+    ids_by_sync: BTreeMap<String, std::collections::BTreeSet<u64>>,
+    /// Mirror of `known_ids` (local id -> sync id), so
+    /// `record` can evict the mapping an insert overwrote
+    /// when the allocated id collides with an existing one
+    /// (forged/stale `next_id`, or saturation at `u64::MAX`).
+    sync_by_local: std::collections::HashMap<u64, String>,
+    /// Cached `ids_with_sync_prefix` answers, cleared by
+    /// every `record`: a plan with many Conflict actions
+    /// for one sync id otherwise re-collects and re-sorts
+    /// the same prefix range per action.
+    prefix_cache: std::collections::HashMap<String, Vec<u64>>,
     notebook_id_by_folded_name: std::collections::HashMap<String, u64>,
     notebook_name_by_id: std::collections::HashMap<u64, String>,
 }
@@ -769,7 +779,8 @@ impl MergeIndexes {
             note_position.entry(note.id).or_insert(position);
         }
         let mut local_by_sync = std::collections::HashMap::with_capacity(known_ids.len());
-        let mut ids_by_sync: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        let mut ids_by_sync: BTreeMap<String, std::collections::BTreeSet<u64>> = BTreeMap::new();
+        let mut sync_by_local = std::collections::HashMap::with_capacity(known_ids.len());
         // `known_ids` iterates in ascending local-id order,
         // so the first mapping seen per sync id is the one
         // the old scan returned.
@@ -778,7 +789,8 @@ impl MergeIndexes {
             ids_by_sync
                 .entry(sync_id.clone())
                 .or_default()
-                .push(*local_id);
+                .insert(*local_id);
+            sync_by_local.insert(*local_id, sync_id.clone());
         }
         let mut notebook_id_by_folded_name =
             std::collections::HashMap::with_capacity(store.notebooks.len());
@@ -796,6 +808,8 @@ impl MergeIndexes {
             note_position,
             local_by_sync,
             ids_by_sync,
+            sync_by_local,
+            prefix_cache: std::collections::HashMap::new(),
             notebook_id_by_folded_name,
             notebook_name_by_id,
         }
@@ -805,8 +819,36 @@ impl MergeIndexes {
         self.local_by_sync.get(sync_id).copied()
     }
 
+    /// Mirror `known_ids.insert(local_id, sync_id)` exactly.
+    /// When the allocated id collides with an existing
+    /// mapping (forged/stale `next_id`, or `u64::MAX`
+    /// saturation), the insert overwrites that mapping, so
+    /// the overwritten sync id must be evicted here too:
+    /// leaving it in `local_by_sync`/`ids_by_sync` made a
+    /// later Pull of the old sync id resolve to this note
+    /// and overwrite it in place, where the old scan found
+    /// no mapping and inserted a fresh note.
     fn record(&mut self, local_id: u64, sync_id: &str, position: usize) {
         self.note_position.entry(local_id).or_insert(position);
+        self.prefix_cache.clear();
+        if let Some(previous) = self.sync_by_local.insert(local_id, sync_id.to_string()) {
+            if let Some(ids) = self.ids_by_sync.get_mut(&previous) {
+                ids.remove(&local_id);
+                // Smallest remaining local id, as the old
+                // ascending `known_ids` scan returned.
+                match ids.iter().next() {
+                    Some(&smallest) => {
+                        self.local_by_sync.insert(previous.clone(), smallest);
+                    }
+                    None => {
+                        self.local_by_sync.remove(&previous);
+                    }
+                }
+                if ids.is_empty() {
+                    self.ids_by_sync.remove(&previous);
+                }
+            }
+        }
         self.local_by_sync
             .entry(sync_id.to_string())
             .and_modify(|current| *current = (*current).min(local_id))
@@ -814,7 +856,7 @@ impl MergeIndexes {
         self.ids_by_sync
             .entry(sync_id.to_string())
             .or_default()
-            .push(local_id);
+            .insert(local_id);
     }
 
     /// Notebook id for a remote notebook name, creating the
@@ -847,7 +889,10 @@ impl MergeIndexes {
     /// order). The prefix ends in `-`, so the matching
     /// sync ids form the contiguous range up to the same
     /// prefix with that byte incremented.
-    fn ids_with_sync_prefix(&self, prefix: &str) -> Vec<u64> {
+    fn ids_with_sync_prefix(&mut self, prefix: &str) -> Vec<u64> {
+        if let Some(ids) = self.prefix_cache.get(prefix) {
+            return ids.clone();
+        }
         let mut upper = prefix.to_string();
         upper.pop();
         upper.push('.');
@@ -860,6 +905,7 @@ impl MergeIndexes {
             .flat_map(|(_, local_ids)| local_ids.iter().copied())
             .collect();
         ids.sort_unstable();
+        self.prefix_cache.insert(prefix.to_string(), ids.clone());
         ids
     }
 }
@@ -986,8 +1032,17 @@ fn insert_remote(
     let id = store.create_note(title, &remote.body, notebook_id, now);
     // `create_note` appends, so the new note is last; every
     // mutation below addresses it by position instead of
-    // rescanning the library per tag/attachment.
-    let position = store.notes.len() - 1;
+    // rescanning the library per tag/attachment. On an
+    // allocated-id collision (forged/stale `next_id`, or
+    // `u64::MAX` saturation) the old id-based mutations
+    // (`add_tag(id)`, `set_pinned(id)`, `find(|n| n.id ==
+    // id)`) hit the FIRST note with that id, so resolve to
+    // the indexed first position when one already exists.
+    let position = indexes
+        .note_position
+        .get(&id)
+        .copied()
+        .unwrap_or(store.notes.len() - 1);
     for tag in &remote.tags {
         store.add_tag_at(position, tag, now);
     }
@@ -1874,6 +1929,150 @@ mod tests {
         };
         let text = crate::transport::serialize_state(&state);
         assert_eq!(crate::transport::parse_state(&text).unwrap(), state);
+    }
+
+    #[test]
+    fn chief0641_merge_insert_id_collision_preserves_old_semantics() {
+        // Remy #2300 must-fix repro: note id 5, known_ids
+        // {5: "old"}, forged next_id = 5, plan
+        // [Pull("new"), Pull("old")]. Old behaviour: the
+        // "new" insert allocates colliding id 5, overwrites
+        // known_ids to {5: "new"}, and its tags/pin/archive/
+        // attachments/timestamps land on the FIRST id-5
+        // note; Pull("old") then finds no mapping and
+        // inserts a third note instead of overwriting.
+        fn remote(title: &str, tag: &str) -> Note {
+            let mut rs = Store::new();
+            let r = rs.create_note(title, "remote body", None, 200);
+            let mut note = rs.note(r).unwrap().clone();
+            note.tags = vec![tag.into()];
+            note.pinned = true;
+            note.archived = true;
+            note.created_at = 10;
+            note.updated_at = 20;
+            note.attachments = vec![crate::model::Attachment {
+                id: 99,
+                file_name: "a.txt".into(),
+                mime: "text/plain".into(),
+                size_bytes: 3,
+                sha256_hex: None,
+                relative_path: "attachments/a.txt".into(),
+            }];
+            note
+        }
+        let mut store = Store::new();
+        let first = store.create_note("Original", "orig", None, 100);
+        store.notes[0].id = 5;
+        let _ = first;
+        store.next_id = 5;
+        let mut known: BTreeMap<u64, String> = [(5, "old".into())].into();
+        let remote_notes: BTreeMap<String, Note> = [
+            ("new".into(), remote("New", "x")),
+            ("old".into(), remote("OldRemote", "y")),
+        ]
+        .into();
+        let report = apply_merge_plan(
+            &mut store,
+            &mut known,
+            &[
+                MergeAction::Pull("new".into()),
+                MergeAction::Pull("old".into()),
+            ],
+            &remote_notes,
+            &BTreeMap::new(),
+            300,
+        );
+        assert_eq!(report.pulled, vec!["new".to_string(), "old".to_string()]);
+        assert_eq!(store.notes.len(), 3, "Pull(old) inserts, never overwrites");
+        assert_eq!(known.get(&5).map(String::as_str), Some("new"));
+        assert_eq!(known.len(), 2);
+        assert!(known.values().any(|v| v == "old"));
+        // First id-5 note kept its title/body but took the
+        // pulled fields, exactly as the old id-based calls.
+        let first = &store.notes[0];
+        assert_eq!(first.title, "Original");
+        assert_eq!(first.tags, vec!["x".to_string()]);
+        assert!(first.pinned && first.archived);
+        assert_eq!(first.attachments.len(), 1);
+        assert_eq!((first.created_at, first.updated_at), (10, 20));
+        // The appended colliding note stayed bare.
+        let appended = &store.notes[1];
+        assert_eq!(appended.id, 5);
+        assert_eq!(appended.title, "New");
+        assert!(appended.tags.is_empty() && !appended.pinned && !appended.archived);
+        assert!(appended.attachments.is_empty());
+        assert_eq!((appended.created_at, appended.updated_at), (300, 300));
+        // Third note is the fresh Pull("old") insert.
+        assert_eq!(store.notes[2].title, "OldRemote");
+        assert_eq!(store.notes[2].tags, vec!["y".to_string()]);
+
+        // Eviction keeps the smallest remaining mapping:
+        // known {5: "old", 9: "old"}, colliding insert at 5
+        // evicts only that entry, so Pull("old") resolves
+        // to 9 and overwrites it in place.
+        let mut store = Store::new();
+        store.create_note("Five", "orig", None, 100);
+        store.create_note("Nine", "orig9", None, 100);
+        store.notes[0].id = 5;
+        store.notes[1].id = 9;
+        store.next_id = 5;
+        let mut known: BTreeMap<u64, String> = [(5, "old".into()), (9, "old".into())].into();
+        let report = apply_merge_plan(
+            &mut store,
+            &mut known,
+            &[
+                MergeAction::Pull("new".into()),
+                MergeAction::Pull("old".into()),
+            ],
+            &remote_notes,
+            &BTreeMap::new(),
+            300,
+        );
+        assert_eq!(report.pulled.len(), 2);
+        assert_eq!(store.notes.len(), 3, "Pull(old) overwrites id 9 in place");
+        assert_eq!(known.get(&5).map(String::as_str), Some("new"));
+        assert_eq!(known.get(&9).map(String::as_str), Some("old"));
+        assert_eq!(store.notes[1].title, "OldRemote");
+
+        // Saturation: next_id = u64::MAX, repeated inserts
+        // all allocate MAX; each overwrites the mapping and
+        // mutates the first MAX note, appended notes bare.
+        let mut store = Store::new();
+        store.create_note("Original", "orig", None, 100);
+        store.notes[0].id = u64::MAX;
+        store.next_id = u64::MAX;
+        let mut known: BTreeMap<u64, String> = [(u64::MAX, "old".into())].into();
+        let remote_notes: BTreeMap<String, Note> = [
+            ("new".into(), remote("New", "x")),
+            ("two".into(), remote("Two", "z")),
+            ("old".into(), remote("OldRemote", "y")),
+        ]
+        .into();
+        let report = apply_merge_plan(
+            &mut store,
+            &mut known,
+            &[
+                MergeAction::Pull("new".into()),
+                MergeAction::Pull("two".into()),
+                MergeAction::Pull("old".into()),
+            ],
+            &remote_notes,
+            &BTreeMap::new(),
+            300,
+        );
+        assert_eq!(report.pulled.len(), 3);
+        assert_eq!(store.notes.len(), 4);
+        assert!(store.notes.iter().all(|n| n.id == u64::MAX));
+        assert_eq!(
+            known,
+            BTreeMap::from([(u64::MAX, "old".to_string())]),
+            "each insert overwrites the single MAX mapping"
+        );
+        assert_eq!(store.notes[0].title, "Original");
+        assert!(store.notes[0].tags.contains(&"y".to_string()));
+        for bare in &store.notes[1..] {
+            assert!(bare.tags.is_empty() && !bare.pinned && bare.attachments.is_empty());
+        }
     }
 
     #[test]
