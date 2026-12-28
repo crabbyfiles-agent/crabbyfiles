@@ -1267,6 +1267,15 @@ pub fn parse_passwd(text: &str) -> Vec<Account> {
             home: f[5].to_string(),
             shell: shell.to_string(),
         });
+        // Bounded collection: the 512 cap used to apply only
+        // after collecting (and allocating) every accepted
+        // row in a hostile file. Accepted uids are unique
+        // (claimed above), so periodically keeping the 512
+        // smallest uids is exactly the final sort+truncate.
+        if out.len() >= 1024 {
+            out.sort_by_key(|a| a.uid);
+            out.truncate(512);
+        }
     }
     out.sort_by_key(|a| a.uid);
     out.truncate(512);
@@ -1375,7 +1384,10 @@ pub fn parse_cups_printers(text: &str) -> Vec<String> {
         {
             if let Some(name) = rest.strip_suffix('>') {
                 let name = name.trim();
-                if !name.is_empty() && seen.insert(name.to_string()) {
+                // Contains-then-insert: a duplicate line must
+                // not allocate a String just to be dropped.
+                if !name.is_empty() && !seen.contains(name) {
+                    seen.insert(name.to_string());
                     out.push(name.to_string());
                 }
             }
@@ -1422,7 +1434,9 @@ pub fn parse_mimeapps(text: &str) -> Vec<(String, String)> {
             // (proof30); consumers must not see a twin that a
             // last-wins reader would resolve differently.
             let k = k.trim();
-            if !k.is_empty() && !id.is_empty() && seen.insert(k.to_string()) {
+            // Contains-then-insert, as in parse_cups_printers.
+            if !k.is_empty() && !id.is_empty() && !seen.contains(k) {
+                seen.insert(k.to_string());
                 out.push((k.to_string(), id.to_string()));
             }
         }
@@ -8863,5 +8877,57 @@ mod chief0741_tests {
         let controllers = parse_controllers(&dev);
         assert_eq!(controllers.len(), 20_000);
         assert_eq!(controllers[0], "Xbox pad 0");
+    }
+}
+
+#[cfg(test)]
+mod chief1011_tests {
+    use super::*;
+
+    #[test]
+    fn chief1011_controller_case_variant_dedupe() {
+        // Controller dedupe is exact-name: case variants are
+        // distinct rows (both kept, original spelling), exact
+        // duplicates collapse to the first, and a
+        // non-controller name is never marked seen (a later
+        // identical line is judged the same way). CUPS/mimeapps
+        // duplicate lines likewise keep the first only.
+        let text = "N: Name=\"Xbox Pad\"\n\
+                    N: Name=\"XBOX PAD\"\n\
+                    N: Name=\"Xbox Pad\"\n\
+                    N: Name=\"Keyboard\"\n\
+                    N: Name=\"Keyboard\"\n\
+                    N: Name=\"xbox pad\"\n";
+        assert_eq!(
+            parse_controllers(text),
+            ["Xbox Pad", "XBOX PAD", "xbox pad"]
+        );
+        assert_eq!(
+            parse_cups_printers("<Printer A>\n<Printer A>\n<Printer a>\n"),
+            ["A", "a"]
+        );
+        assert_eq!(
+            parse_mimeapps(
+                "[Default Applications]\ntext/html=a.desktop\ntext/html=b.desktop\nText/Html=c.desktop\n"
+            ),
+            [
+                ("text/html".to_string(), "a".to_string()),
+                ("Text/Html".to_string(), "c".to_string())
+            ]
+        );
+        // Bounded passwd collection: 512 smallest uids win,
+        // however many accepted rows follow.
+        let mut text = String::new();
+        for i in (0..5_000u32).rev() {
+            text.push_str(&format!(
+                "u{i}:x:{}:{}:U:/home/u{i}:/bin/bash\n",
+                1000 + i,
+                1000 + i
+            ));
+        }
+        let accounts = parse_passwd(&text);
+        assert_eq!(accounts.len(), 512);
+        assert_eq!(accounts[0].uid, 1000);
+        assert_eq!(accounts[511].uid, 1511);
     }
 }

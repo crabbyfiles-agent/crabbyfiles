@@ -2426,7 +2426,9 @@ impl SearchSettings {
         let mut saw_roots = false;
         let mut saw_exclusions = false;
         // Scalar keys already seen; first value wins (proof29).
-        let mut seen_keys: Vec<&str> = Vec::new();
+        // Seen-set: unknown keys inserted too (quadratic Vec
+        // within the line cap).
+        let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
         // Restrictive keys already set explicitly in this text;
         // repeats may only tighten them (see parse docs).
         let mut seen_permissions: Vec<AgentAction> = Vec::new();
@@ -2444,10 +2446,9 @@ impl SearchSettings {
             };
             let (k, v) = (k.trim(), v.trim());
             if !matches!(k, "index.root" | "index.exclusion" | "agent.permission") {
-                if seen_keys.contains(&k) {
+                if !seen_keys.insert(k) {
                     continue;
                 }
-                seen_keys.push(k);
             }
             let b = |slot: &mut bool| {
                 if let Some(x) = parse_bool(v) {

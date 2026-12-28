@@ -2149,6 +2149,10 @@ fn module_overrides(cfg: &Config, module: &str) -> Vec<(String, String)> {
 /// defaults (text-form modules: row ids are config keys).
 fn text_overlay(default_text: &str, overrides: &[(String, String)]) -> String {
     let mut lines: Vec<String> = default_text.lines().map(|l| l.to_string()).collect();
+    if overrides.is_empty() {
+        // Nothing will consult the index; do not build it.
+        return lines.join("\n");
+    }
     // First line index per trimmed key, built once and
     // extended on append: overrides come from the settings
     // file with no key-count cap, and each one used to scan
@@ -2246,6 +2250,10 @@ fn replay_overrides<F>(rows: &[Row], overrides: &[(String, String)], mut apply: 
 where
     F: FnMut(&str, Action),
 {
+    if overrides.is_empty() {
+        // Nothing will consult the index; do not build it.
+        return;
+    }
     // First row per id, indexed once: overrides are uncapped
     // settings-file keys, so a linear row scan per override
     // was overrides x rows. First match wins, as `find` did.
@@ -5209,5 +5217,55 @@ mod chief0741_tests {
         assert_eq!(lines[5], "unknown1=x");
         assert_eq!(lines.len(), 4 + 20_000);
         assert!(!out.contains("bad key"));
+    }
+}
+
+#[cfg(test)]
+mod chief1011_tests {
+    use super::*;
+
+    fn toggle(id: &str, on: bool, locked: bool) -> Row {
+        Row {
+            id: id.into(),
+            label: id.into(),
+            desc: String::new(),
+            kind: RowKind::Toggle { on, locked },
+        }
+    }
+
+    #[test]
+    fn chief1011_replay_overrides_first_row_wins() {
+        // Duplicate row ids: the first row is the one replay
+        // judges against, exactly as the old linear `find`
+        // did. First row already on + stored "on" = no toggle,
+        // even though the duplicate row is off; first row
+        // locked = no toggle even though the duplicate is not.
+        let rows = vec![
+            toggle("wifi", true, false),
+            toggle("wifi", false, false),
+            toggle("bt", false, true),
+            toggle("bt", false, false),
+            toggle("gps", false, false),
+        ];
+        let mut applied = Vec::new();
+        replay_overrides(
+            &rows,
+            &[
+                ("wifi".into(), "on".into()),
+                ("bt".into(), "on".into()),
+                ("gps".into(), "on".into()),
+                ("unknown".into(), "on".into()),
+            ],
+            |id, action| applied.push((id.to_string(), action)),
+        );
+        assert_eq!(applied, vec![("gps".to_string(), Action::Toggle)]);
+        // Empty overrides consult nothing and apply nothing.
+        let mut applied = Vec::new();
+        replay_overrides(&rows, &[], |id, action| {
+            applied.push((id.to_string(), action))
+        });
+        assert!(applied.is_empty());
+        // Empty overrides leave overlay text normalised only.
+        assert_eq!(text_overlay("a=1\nb=2\n", &[]), "a=1\nb=2");
     }
 }
