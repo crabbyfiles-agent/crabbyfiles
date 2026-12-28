@@ -54,6 +54,78 @@ version (currently 0.2.0, pre-release).
   order, final-block/author order, duplicate-order pair
   order, and MODE tie/signed-zero behavior.
 
+### Chief 1611 cycle 2026-12-27 lane 5: Core/Explorer -- quadratic scans and repeated folds removed across eight modules
+
+Semantics-preserving performance/hardening bundle in
+`crates/core` only (no new dependencies); behavior is
+pinned by new `chief1611_tests` in each touched module
+plus the existing suite.
+
+- `namecheck`: `audit_names` computes both equivalence
+  keys once per sibling and answers suggestion-collision
+  checks from owner indexes instead of recomputing every
+  sibling's keys for every candidate probed (quadratic to
+  cubic on large directories); `audit_tree`'s non-UTF-8
+  suggestion check uses the same indexed exact/key sets.
+  Reserved-stem test is allocation-free for ASCII and
+  short-circuits long stems; component truncation tracks
+  byte/UTF-16 counts incrementally instead of cloning and
+  recounting per character; long hostile names use a set
+  for first-occurrence invalid-char tracking.
+- `library`: sidecar parse is indexed (collections
+  replace-by-name, favorites/recents de-duplication, and
+  folder-view cap replay over a lazy deque) instead of a
+  linear rescan per section; recents stop being examined
+  once the capacity that truncation would keep is full.
+  `set_tags` and `duplicate_collection` hash folded names
+  once; serializers stream into one buffer (`quote_into`)
+  with no per-field temporaries or lossy-path vectors;
+  organize-rule matching is allocation-free (stored
+  extension comparison and ASCII-insensitive substring
+  unchanged, including hand-built uppercase extensions
+  still never matching) and destination expansion is
+  single-pass with the old chained re-expansion of
+  placeholders inside substituted values preserved.
+  Age-horizon and mtime-difference arithmetic saturate.
+- `cleanup`: classifier and tag parsing compare ASCII
+  case-insensitively in place (no folded name/extension
+  copies); the scan carries in-cache/in-downloads booleans
+  instead of cloning a lowercased component vector per
+  directory; hard-link reclaimable accounting uses the
+  scan-time inode key/link count instead of re-statting
+  every candidate twice; totals/listing are one bucketed
+  pass; protected-path matching allocates no prefix
+  vectors and normalizes the path once.
+- `checksum`: algorithm tag/BSD-tag parsing normalizes
+  into a stack buffer and rejects over-long/non-ASCII
+  tags without allocating; manifest-name and sidecar
+  suffix tests are ASCII-insensitive in place; manifest
+  formatting pre-sizes its buffer and uppercases CRC
+  digests in place; path normalization has an
+  already-normalized fast path; report algorithm listing
+  is a single pass.
+- `file_tools`: manifest/plan duplicate checks and
+  secure-erase work-list de-duplication are set-backed
+  (were quadratic at the 100k caps); system-path
+  judgement is component-wise in place with identical
+  anchoring (including `/c:/windows` not matching);
+  erase canonicalizes HOME once.
+- `dup_plan`: `build_plan` resolves prefix spellings
+  once and computes each copy's identity, preferred/
+  protected verdicts, rank, and mtime exactly once
+  (previously re-stat/re-canonicalize/re-format up to
+  three times per copy); plan text streams into a
+  pre-sized buffer, bytes unchanged.
+- `index`: crawl borrows already-lowercase extensions
+  and names instead of folding per entry, junk-dir test
+  is a length-dispatched match over the same set, and
+  ranked search borrows already-lowercase names.
+- `detail_columns`: column-id parsing is fold-free,
+  canonical order is a match instead of repeated linear
+  position scans, serialization streams, and layout
+  parsing stops once every column is present so a
+  hostile sidecar tail cannot force unbounded scanning.
+
 ### Chief 1611 cycle 2026-12-27 lane 1: Browser -- quadratic-scan and fold-allocation removal, bounded length guards
 
 - `public_suffix`: rule matching compares trailing labels in
