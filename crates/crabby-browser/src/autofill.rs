@@ -473,15 +473,23 @@ pub fn origin_allows_autofill(url: &str) -> bool {
     }
     if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
         let rest = &url[7..];
-        // chief1111: bracketed IPv6 host contains ':'; the old
-        // split judged "[::1]" as empty and refused loopback.
-        let host = if let Some(end) = rest.strip_prefix('[').and_then(|r| r.find(']')) {
-            &rest[1..1 + end]
+        // Authority ends at the first path/query/fragment delimiter;
+        // browsers also treat '\' as '/' here.
+        let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
+        // Strip any userinfo from the whole authority first: bracketed
+        // text before '@' is userinfo, not the host.
+        let hostport = authority.rsplit('@').next().unwrap_or(authority);
+        // Bracketed IPv6 host contains ':'; anything after ']' other
+        // than a port is malformed and fails closed.
+        let host = if let Some(inner) = hostport.strip_prefix('[') {
+            match inner.split_once(']') {
+                Some((host, "")) => host,
+                Some((host, port)) if port.starts_with(':') => host,
+                _ => return false,
+            }
         } else {
-            rest.split(['/', ':', '?', '#']).next().unwrap_or("")
+            hostport.split(':').next().unwrap_or("")
         };
-        // Strip any userinfo: the host follows the last '@'.
-        let host = host.rsplit('@').next().unwrap_or(host);
         return host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "::1");
     }
     false
