@@ -154,6 +154,22 @@ pub const MAX_SCRIPTS: usize = 64;
 pub const MAX_SCRIPT_BYTES: usize = 512 * 1024;
 const MAX_STRING: usize = 1024 * 1024;
 const MAX_ARRAY: usize = 1_000_000;
+/// Realistic header bounds, applied on every path that
+/// builds a header list (Headers construction, Response /
+/// Request objects, fetch init, and the append/set
+/// methods): at most 10,000 entries and 4 MiB of name+value
+/// bytes in total. Real servers and clients stay far below
+/// both (typical limits are ~100 fields and tens of KiB);
+/// the bounds exist so a hostile response head or pair
+/// list cannot make construction scan, clone, or retain
+/// unbounded header state in one synchronous call. Past a
+/// bound the extra header is refused with a catchable
+/// `RangeError` (script construction/mutation) or dropped
+/// keeping what fit (network/init builders, which ignore
+/// the refusal as before). Labeled limit: this is stricter
+/// than the Fetch spec, which sets no header count cap.
+const MAX_HEADER_ENTRIES: usize = 10_000;
+const MAX_HEADER_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 /// Retained console output bounds. Console lines are kept
 /// for the shell/report, so an uncapped `console.log` loop
 /// over a cap-sized string retained gigabytes well inside
@@ -6730,8 +6746,15 @@ impl<'d> Interp<'d> {
             "Headers" => {
                 let mut entries: Vec<(String, String)> = Vec::new();
                 let mut index: HashMap<String, usize> = HashMap::new();
+                let mut total_bytes = 0usize;
                 for (name, value) in pairs_from_init(&arg0).map_err(type_error)? {
-                    entries_append_headers_indexed(&mut entries, &mut index, &name, &value)?;
+                    entries_append_headers_indexed(
+                        &mut entries,
+                        &mut index,
+                        &mut total_bytes,
+                        &name,
+                        &value,
+                    )?;
                 }
                 make_entry_list(EntryListKind::Headers, entries)
             }
@@ -12639,68 +12662,110 @@ fn combine_header_value(stored: &mut String, value: &str) -> Result<(), Flow> {
     Ok(())
 }
 
-fn entries_append(
-    kind: EntryListKind,
-    entries: &mut Vec<(String, String)>,
-    name: &str,
-    value: &str,
-) -> Result<(), Flow> {
-    if kind == EntryListKind::Headers {
-        let (name, value) = validate_header(name, value).map_err(type_error)?;
-        // A single value past the cap (only reachable from
-        // network header building; script strings are
-        // already capped) is refused, Set-Cookie included.
-        if value.len() > MAX_STRING {
-            return Err(string_cap_error());
-        }
-        // Append combines with ", " -- except Set-Cookie, which
-        // stays as separate entries (see getSetCookie).
-        if name != "set-cookie" {
-            if let Some(slot) = entries.iter_mut().find(|(k, _)| *k == name) {
-                return combine_header_value(&mut slot.1, &value);
-            }
-        }
-        // Entry count capped like arrays: a hostile server
-        // sending unbounded distinct/Set-Cookie headers must
-        // not grow this list (or its linear combine scan)
-        // without bound. Callers building from the network
-        // ignore the refusal and keep what fit.
-        if entries.len() >= MAX_ARRAY {
-            return Err(throw_error("RangeError", "array cap exceeded".into()));
-        }
-        entries.push((name, value));
-        return Ok(());
-    }
-    entries.push((name.to_string(), value.to_string()));
-    Ok(())
+fn header_cap_error() -> Flow {
+    throw_error("RangeError", "header cap exceeded".into())
 }
 
-/// Headers construction from a pair list: same combine
-/// semantics as `entries_append`, but a name index instead
-/// of a linear find per pair (`new Headers(bigPairList)`
-/// was quadratic in one native call). `index` maps header
-/// name to its first (combined) entry position; Set-Cookie
-/// entries are never indexed.
+/// Name+value byte lengths of one stored entry pair,
+/// without cloning either string in the common case.
+fn entry_pair_lens(item: &Value) -> Option<(usize, usize)> {
+    let Value::Array(pair) = item else {
+        return None;
+    };
+    let pair = pair.borrow();
+    if pair.len() < 2 {
+        return None;
+    }
+    let len = |value: &Value| match value {
+        Value::Str(stored) => stored.len(),
+        other => other.to_js_string().len(),
+    };
+    Some((len(&pair[0]), len(&pair[1])))
+}
+
+/// Total name+value bytes retained in a stored entry list
+/// (the append/set methods' view of the header byte cap;
+/// the list is count-capped, so this scan is bounded).
+fn entry_items_total_bytes(items: &[Value]) -> usize {
+    items
+        .iter()
+        .filter_map(entry_pair_lens)
+        .fold(0usize, |total, (name_len, value_len)| {
+            total.saturating_add(name_len).saturating_add(value_len)
+        })
+}
+
+/// Append one header to a bulk-built entry list (Headers
+/// construction, Response/Request objects, fetch init):
+/// same combine semantics as the `append()` method
+/// (", "-combine, except Set-Cookie which stays separate),
+/// but a name index instead of a linear find per pair, so
+/// building from a hostile response head or pair list is
+/// linear, not quadratic. `index` maps header name to its
+/// first (combined) entry position; Set-Cookie entries are
+/// never indexed.
+///
+/// Both caps are checked before any mutation: a refused
+/// append leaves `entries`, `index`, and `total_bytes`
+/// exactly as they were, so an ignore-error caller
+/// (`let _ =`, the network builders) can keep appending --
+/// including the same refused name again -- without a
+/// stale index entry pointing past the end of `entries`.
+/// `total_bytes` is the caller's running name+value byte
+/// total for `entries` (starting at 0 for an empty list),
+/// kept by the caller so each append stays O(1) instead
+/// of rescanning the list to re-derive it.
 fn entries_append_headers_indexed(
     entries: &mut Vec<(String, String)>,
     index: &mut HashMap<String, usize>,
+    total_bytes: &mut usize,
     name: &str,
     value: &str,
 ) -> Result<(), Flow> {
     let (name, value) = validate_header(name, value).map_err(type_error)?;
+    // A single value past the string cap (only reachable
+    // from network header building; script strings are
+    // already capped) is refused, Set-Cookie included.
     if value.len() > MAX_STRING {
         return Err(string_cap_error());
     }
     if name != "set-cookie" {
         if let Some(&pos) = index.get(&name) {
-            return combine_header_value(&mut entries[pos].1, &value);
+            if let Some(slot) = entries.get_mut(pos) {
+                // Combining grows the retained total by the
+                // separator plus the new value; refuse
+                // before mutating past either bound.
+                let projected = total_bytes.saturating_add(2).saturating_add(value.len());
+                if projected > MAX_HEADER_TOTAL_BYTES {
+                    return Err(header_cap_error());
+                }
+                combine_header_value(&mut slot.1, &value)?;
+                *total_bytes = projected;
+                return Ok(());
+            }
+            // A stale index entry (position past the end)
+            // is treated as absent and overwritten below,
+            // never dereferenced.
         }
+    }
+    // New entry: count and byte caps are checked before
+    // the index insert and the push, in that order, so a
+    // refusal cannot leave the index pointing at an entry
+    // that was never added.
+    if entries.len() >= MAX_HEADER_ENTRIES {
+        return Err(header_cap_error());
+    }
+    let projected = total_bytes
+        .saturating_add(name.len())
+        .saturating_add(value.len());
+    if projected > MAX_HEADER_TOTAL_BYTES {
+        return Err(header_cap_error());
+    }
+    if name != "set-cookie" {
         index.insert(name.clone(), entries.len());
     }
-    if entries.len() >= MAX_ARRAY {
-        return Err(throw_error("RangeError", "array cap exceeded".into()));
-    }
     entries.push((name, value));
+    *total_bytes = projected;
     Ok(())
 }
 
@@ -12763,21 +12828,26 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
         if let Some((name, value)) = checked_pair(kind, this, args, "append")? {
             // In place: Headers append combines into the
             // existing pair (except Set-Cookie); other lists
-            // push one pair. Entry count is capped like
-            // arrays, and a combined header value is capped
-            // like strings (repeated appends otherwise grow
-            // it without bound). Set-Cookie entries are each
-            // a single capped script string and their count
-            // is bounded by the entry cap; `get()` caps the
-            // joined view. Known limit: finding the combine
-            // target linear-scans stored names, so appending
-            // many distinct header names is quadratic in
-            // entry count (construction is indexed; a
-            // maintained append index would need invalidation
-            // across set/delete/sort).
+            // push one pair. Headers entries are bounded by
+            // the header count/byte caps (other lists by the
+            // array cap), and a combined header value is
+            // capped like strings (repeated appends
+            // otherwise grow it without bound); `get()` caps
+            // the joined view. Finding the combine target
+            // linear-scans stored names, bounded by the
+            // header entry cap (bulk construction is
+            // indexed; a maintained append index would need
+            // invalidation across set/delete/sort).
             let mut items = items.borrow_mut();
             if kind == EntryListKind::Headers && name != "set-cookie" {
                 if let Some(item) = items.iter().find(|item| entry_pair_name_eq(item, &name)) {
+                    // Byte cap checked before mutating.
+                    let projected = entry_items_total_bytes(&items)
+                        .saturating_add(2)
+                        .saturating_add(value.len());
+                    if projected > MAX_HEADER_TOTAL_BYTES {
+                        return Err(header_cap_error());
+                    }
                     if let Value::Array(pair) = item {
                         let mut pair = pair.borrow_mut();
                         let combined_len = match &pair[1] {
@@ -12802,7 +12872,16 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
                     return Ok(Value::Undefined);
                 }
             }
-            if items.len() >= MAX_ARRAY {
+            if kind == EntryListKind::Headers {
+                // Count and byte caps before the push, so a
+                // refused append mutates nothing.
+                let projected = entry_items_total_bytes(&items)
+                    .saturating_add(name.len())
+                    .saturating_add(value.len());
+                if items.len() >= MAX_HEADER_ENTRIES || projected > MAX_HEADER_TOTAL_BYTES {
+                    return Err(header_cap_error());
+                }
+            } else if items.len() >= MAX_ARRAY {
                 return Err(throw_error("RangeError", "array cap exceeded".into()));
             }
             items.push(Value::arr(vec![Value::Str(name), Value::Str(value)]));
@@ -12814,6 +12893,31 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
             entry_list_array(this).ok_or_else(|| type_error("illegal invocation".into()))?;
         if let Some((name, value)) = checked_pair(kind, this, args, "set")? {
             let mut items = items.borrow_mut();
+            if kind == EntryListKind::Headers {
+                // Count/byte caps judged on the projected
+                // list (first match replaced, later matches
+                // removed) before anything mutates, so a
+                // refused set leaves the list untouched.
+                let mut matched_bytes = 0usize;
+                let mut matched = false;
+                for item in items.iter().filter(|item| entry_pair_name_eq(item, &name)) {
+                    matched = true;
+                    if let Some((name_len, value_len)) = entry_pair_lens(item) {
+                        matched_bytes = matched_bytes
+                            .saturating_add(name_len)
+                            .saturating_add(value_len);
+                    }
+                }
+                let projected = entry_items_total_bytes(&items)
+                    .saturating_sub(matched_bytes)
+                    .saturating_add(name.len())
+                    .saturating_add(value.len());
+                if (!matched && items.len() >= MAX_HEADER_ENTRIES)
+                    || projected > MAX_HEADER_TOTAL_BYTES
+                {
+                    return Err(header_cap_error());
+                }
+            }
             let mut replaced = false;
             items.retain(|item| {
                 if entry_pair_name_eq(item, &name) {
@@ -12829,7 +12933,7 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
                     pair.borrow_mut()[1] = Value::Str(value);
                 }
             } else {
-                if items.len() >= MAX_ARRAY {
+                if kind != EntryListKind::Headers && items.len() >= MAX_ARRAY {
                     return Err(throw_error("RangeError", "array cap exceeded".into()));
                 }
                 items.push(Value::arr(vec![Value::Str(name), Value::Str(value)]));
@@ -13342,13 +13446,29 @@ fn response_object(
             !name.eq_ignore_ascii_case("set-cookie") && !name.eq_ignore_ascii_case("set-cookie2")
         })
         .collect();
+    // Indexed bulk build: a hostile response head with
+    // many distinct headers is linear here, and the
+    // count/byte caps drop what does not fit (keeping what
+    // did) instead of scanning or retaining without bound.
     let mut header_entries: Vec<(String, String)> = Vec::new();
+    let mut header_index: HashMap<String, usize> = HashMap::new();
+    let mut header_total_bytes = 0usize;
     for (name, value) in &visible {
         // Invalid names/values from the network or init are
         // dropped here; script init validates (and throws)
         // before reaching this constructor path.
-        let _ = entries_append(EntryListKind::Headers, &mut header_entries, name, value);
+        let _ = entries_append_headers_indexed(
+            &mut header_entries,
+            &mut header_index,
+            &mut header_total_bytes,
+            name,
+            value,
+        );
     }
+    // Retain only the capped, combined view for blob type
+    // and clone(): the uncapped network list must not stay
+    // alive in the clone closure past the caps above.
+    let visible = header_entries.clone();
     let headers_value = make_entry_list(EntryListKind::Headers, header_entries);
     object_set_own(
         &headers_value,
@@ -15679,20 +15799,33 @@ fn request_object(
     } else {
         "request"
     };
+    // Indexed bulk build under the same count/byte caps
+    // as every other header path (see response_object).
     let mut header_entries: Vec<(String, String)> = Vec::new();
+    let mut header_index: HashMap<String, usize> = HashMap::new();
+    let mut header_total_bytes = 0usize;
     for (name, value) in &headers {
         if let Ok((name, value)) = validate_header(name, value) {
             if header_guard_allows(guard, &name, Some(&value)) {
-                let _ = entries_append(EntryListKind::Headers, &mut header_entries, &name, &value);
+                let _ = entries_append_headers_indexed(
+                    &mut header_entries,
+                    &mut header_index,
+                    &mut header_total_bytes,
+                    &name,
+                    &value,
+                );
             }
         }
     }
+    // Clone from the capped, guard-filtered view, not the
+    // uncapped init list (see response_object).
+    let capped_headers = header_entries.clone();
     let headers_value = make_entry_list(EntryListKind::Headers, header_entries);
     object_set_own(&headers_value, "__crabby_guard", Value::Str(guard.into()));
     let clone_parts = (
         url.to_string(),
         method.to_string(),
-        headers,
+        capped_headers,
         body.to_string(),
         fields.clone(),
     );
@@ -18692,6 +18825,8 @@ impl<'d> Interp<'d> {
                     Err(e) => return reject(format!("fetch: {e}")),
                 };
                 let mut headers: Vec<(String, String)> = Vec::new();
+                let mut header_index: HashMap<String, usize> = HashMap::new();
+                let mut header_total_bytes = 0usize;
                 if init_prop("headers").is_none() {
                     if let Some(req_headers) =
                         request_arg.and_then(|req| object_get_own(req, "headers"))
@@ -18700,9 +18835,10 @@ impl<'d> Interp<'d> {
                             for (name, value) in pairs {
                                 if let Ok((name, value)) = validate_header(&name, &value) {
                                     if !is_forbidden_request_header(&name) {
-                                        let _ = entries_append(
-                                            EntryListKind::Headers,
+                                        let _ = entries_append_headers_indexed(
                                             &mut headers,
+                                            &mut header_index,
+                                            &mut header_total_bytes,
                                             &name,
                                             &value,
                                         );
@@ -18724,9 +18860,10 @@ impl<'d> Interp<'d> {
                                     Err(e) => return reject(format!("fetch headers: {e}")),
                                 };
                                 if !is_forbidden_request_header(&name) {
-                                    let _ = entries_append(
-                                        EntryListKind::Headers,
+                                    let _ = entries_append_headers_indexed(
                                         &mut headers,
+                                        &mut header_index,
+                                        &mut header_total_bytes,
                                         &name,
                                         &value,
                                     );
@@ -25019,6 +25156,150 @@ mod tests {
         assert!(
             text.contains(
                 "ctor:RangeError record:RangeError 2 getJoin:RangeError one, two params:RangeError"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn header_bulk_append_caps_before_index_insert() {
+        // At the count cap a refused distinct name must
+        // leave no index entry behind: an ignore-error
+        // caller appending it again gets another refusal,
+        // never a panic on a stale position. Combining an
+        // existing name at the cap still works.
+        let mut entries: Vec<(String, String)> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut total = 0usize;
+        for i in 0..MAX_HEADER_ENTRIES {
+            assert!(entries_append_headers_indexed(
+                &mut entries,
+                &mut index,
+                &mut total,
+                &format!("x-h-{i}"),
+                "v",
+            )
+            .is_ok());
+        }
+        assert_eq!(entries.len(), MAX_HEADER_ENTRIES);
+        for _ in 0..2 {
+            assert!(entries_append_headers_indexed(
+                &mut entries,
+                &mut index,
+                &mut total,
+                "x-overflow",
+                "v",
+            )
+            .is_err());
+            assert_eq!(entries.len(), MAX_HEADER_ENTRIES);
+            assert!(!index.contains_key("x-overflow"));
+        }
+        // Set-Cookie never combines, so it is refused at
+        // the cap too, repeatedly and without mutation.
+        for _ in 0..2 {
+            assert!(entries_append_headers_indexed(
+                &mut entries,
+                &mut index,
+                &mut total,
+                "set-cookie",
+                "a=b",
+            )
+            .is_err());
+        }
+        assert_eq!(entries.len(), MAX_HEADER_ENTRIES);
+        assert!(
+            entries_append_headers_indexed(&mut entries, &mut index, &mut total, "x-h-0", "w")
+                .is_ok(),
+            "combine at cap"
+        );
+        assert_eq!(entries[0].1, "v, w");
+    }
+
+    #[test]
+    fn header_bulk_append_byte_cap_refuses_before_insert() {
+        // Total name+value bytes are bounded as well as
+        // count: the entry that would cross the byte cap
+        // is refused whole, index clean, and a smaller
+        // entry that fits is still accepted afterwards.
+        let mut entries: Vec<(String, String)> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut total = 0usize;
+        let big = "a".repeat(600_000);
+        let mut accepted = 0usize;
+        for i in 0..16 {
+            match entries_append_headers_indexed(
+                &mut entries,
+                &mut index,
+                &mut total,
+                &format!("x-big-{i}"),
+                &big,
+            ) {
+                Ok(()) => accepted += 1,
+                Err(_) => {
+                    assert!(!index.contains_key(&format!("x-big-{i}")));
+                    break;
+                }
+            }
+        }
+        assert!(accepted > 0 && accepted < 16, "accepted {accepted}");
+        assert!(total <= MAX_HEADER_TOTAL_BYTES, "total {total}");
+        assert_eq!(entries.len(), accepted);
+        assert!(
+            entries_append_headers_indexed(&mut entries, &mut index, &mut total, "x-small", "v")
+                .is_ok(),
+            "small entry still fits"
+        );
+    }
+
+    #[test]
+    fn header_caps_bound_construction_response_and_append() {
+        // Script construction past the entry cap throws;
+        // Response/Request bulk building keeps what fits;
+        // append() of a new name at the cap throws while
+        // combining an existing name still works.
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const pairs = [];
+            for (let i = 0; i < 10000; i++) pairs.push(["x-h-" + i, "v"]);
+            const full = new Headers(pairs);
+            out.push("ctorFull:" + full.get("x-h-9999"));
+            try {
+              new Headers(pairs.concat([["x-overflow", "v"]]));
+              out.push("ctorOver:no-throw");
+            } catch (e) { out.push("ctorOver:" + e.name); }
+            try {
+              full.append("x-overflow", "v");
+              out.push("appendNew:no-throw");
+            } catch (e) { out.push("appendNew:" + e.name); }
+            full.append("x-h-0", "w");
+            out.push("appendCombine:" + full.get("x-h-0"));
+            try {
+              full.set("x-overflow", "v");
+              out.push("setNew:no-throw");
+            } catch (e) { out.push("setNew:" + e.name); }
+            full.set("x-h-1", "z");
+            out.push("setExisting:" + full.get("x-h-1"));
+            const many = [];
+            for (let i = 0; i < 20000; i++) many.push(["x-r-" + i, "v"]);
+            const resp = new Response("ok", { headers: many });
+            out.push("respFirst:" + resp.headers.get("x-r-0"));
+            out.push("respLastKept:" + resp.headers.get("x-r-9999"));
+            out.push("respDropped:" + resp.headers.get("x-r-10000"));
+            const req = new Request("https://example.com/", { headers: many });
+            out.push("reqLastKept:" + req.headers.get("x-r-9999"));
+            out.push("reqDropped:" + req.headers.get("x-r-10000"));
+            document.getElementById("h").textContent = out.join(" ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "ctorFull:v ctorOver:RangeError appendNew:RangeError \
+                 appendCombine:v, w setNew:RangeError setExisting:z \
+                 respFirst:v respLastKept:v respDropped:null \
+                 reqLastKept:v reqDropped:null"
             ),
             "{text}"
         );

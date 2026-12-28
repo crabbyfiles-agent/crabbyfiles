@@ -6,6 +6,31 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Browser: snapshot form-secret filter and header bounds
+
+AI-assisted. No new dependencies.
+
+- Session-snapshot form filtering now judges the
+  full-length name, label, and autocomplete in normalized
+  form (format/combining characters dropped, separators
+  and camelCase folded, joined forms matched) instead of
+  the capped stored prefix and raw autocomplete, so a
+  secret keyword past or split by the storage cap, or
+  spelled with separators, camelCase, or invisible
+  characters, no longer persists. Stored names/values and
+  display text are unchanged.
+- Header lists are bounded on every building path
+  (Headers construction, Response/Request objects, fetch
+  init, append/set) to 10,000 entries and 4 MiB of
+  name+value bytes -- far above real-world header counts,
+  stricter than the Fetch spec's lack of a count cap.
+  Bulk builders use the indexed append (linear, not
+  quadratic, on hostile response heads), caps are checked
+  before any mutation, and a refused header leaves no
+  stale index entry, so ignore-error network builders can
+  keep appending safely. Response/Request clone state
+  retains only the capped header view.
+
 ### Chief 1541 lane 5: Shell/Settings/Search/notifications/quicksettings
 
 AI-assisted. No new dependencies; CI off.

@@ -175,32 +175,172 @@ const SAFE_FORM_KINDS: [&str; 6] = ["text", "search", "textarea", "select", "che
 
 /// Name fragments that mark a field as secret-bearing even
 /// when its type/autocomplete look innocent. Fail closed.
-const SECRET_NAME_HINTS: [&str; 24] = [
+/// Stored in joined form (no separators): judgement matches
+/// them against the joined judgement form, so "pass word",
+/// "pass-word", "passWord" and "password" are one shape.
+const SECRET_NAME_HINTS: [&str; 26] = [
     "password",
     "passwd",
     "passcode",
+    "passphrase",
     "secret",
     "token",
-    "api key",
     "apikey",
     "otp",
     "totp",
     "2fa",
     "verification",
-    "security code",
+    "securitycode",
     "cvv",
     "cvc",
-    "card number",
-    "credit card",
+    "cardnumber",
+    "ccnumber",
+    "creditcard",
+    "debitcard",
     "ssn",
-    "social security",
-    "pin code",
-    "auth code",
-    "session id",
-    "private key",
-    "seed phrase",
-    "recovery code",
+    "socialsecurity",
+    "pincode",
+    "authcode",
+    "sessionid",
+    "privatekey",
+    "seedphrase",
+    "recoverycode",
 ];
+
+/// Characters that carry no judgement meaning of their own:
+/// format/invisible controls (ZWSP, ZWNJ, ZWJ, bidi marks,
+/// word joiner, variation selectors incl. VS16 and the
+/// supplement, soft hyphen, BOM, fillers) and combining
+/// marks. Dropping them before matching means inserting one
+/// inside a keyword cannot split it past the filter; the
+/// stored/display form is untouched (this is judgement-only
+/// normalization, so legitimate ZWJ text still displays).
+fn judgement_ignored(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0100}'..='\u{e01ef}'
+            // Combining marks, common blocks.
+            | '\u{300}'..='\u{36f}'
+            | '\u{483}'..='\u{489}'
+            | '\u{591}'..='\u{5bd}'
+            | '\u{5bf}'
+            | '\u{5c1}'..='\u{5c2}'
+            | '\u{5c4}'..='\u{5c7}'
+            | '\u{610}'..='\u{61a}'
+            | '\u{64b}'..='\u{65f}'
+            | '\u{670}'
+            | '\u{6d6}'..='\u{6dc}'
+            | '\u{e31}'
+            | '\u{e34}'..='\u{e3a}'
+            | '\u{e47}'..='\u{e4e}'
+            | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20ff}'
+            | '\u{3099}'..='\u{309a}'
+            | '\u{fe20}'..='\u{fe2f}'
+    )
+}
+
+/// The form a name/label/autocomplete value is judged in:
+/// full length (never the capped stored prefix, so a keyword
+/// past the storage cap or split by it still counts),
+/// lowercased, format/combining characters dropped,
+/// fullwidth folded to ASCII, common Latin-1 accents folded
+/// to their base letter, every separator (punctuation,
+/// symbols, whitespace, controls) folded to one space, and
+/// camelCase boundaries split ("creditCard" -> "credit
+/// card", "PINCode" -> "pin code"). Matching then runs on
+/// both this spaced form (the autofill classifier) and its
+/// joined form (the secret hints), so no separator or
+/// boundary spelling of a keyword survives.
+fn judgement_form(text: &str) -> String {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Prev {
+        None,
+        Lower,
+        Upper,
+        Other,
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut prev = Prev::None;
+    let mut chars = text.chars().peekable();
+    while let Some(raw) = chars.next() {
+        if judgement_ignored(raw) {
+            continue;
+        }
+        // Fullwidth ASCII folds to ASCII before classifying.
+        let c = match raw {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(raw as u32 - 0xff01 + 0x21).unwrap_or(raw),
+            c => c,
+        };
+        if !c.is_alphanumeric() {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            prev = Prev::None;
+            continue;
+        }
+        let class = if c.is_lowercase() {
+            Prev::Lower
+        } else if c.is_uppercase() {
+            Prev::Upper
+        } else {
+            Prev::Other
+        };
+        // Camel boundary: lower/digit -> upper, or the last
+        // capital of an acronym run before a lowercase
+        // ("PINCode" splits before "Code", not "PIN C ode").
+        let acronym_end = prev == Prev::Upper
+            && class == Prev::Upper
+            && chars
+                .peek()
+                .is_some_and(|next| !judgement_ignored(*next) && next.is_lowercase());
+        if (prev == Prev::Lower && class == Prev::Upper) || acronym_end {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+        }
+        for lower in c.to_lowercase() {
+            if judgement_ignored(lower) {
+                continue;
+            }
+            // Latin-1 accented letters fold to the base
+            // letter, so a precomposed spelling judges like
+            // its decomposed (combining-mark) twin.
+            match lower {
+                'à'..='å' => out.push('a'),
+                'è'..='ë' => out.push('e'),
+                'ì'..='ï' => out.push('i'),
+                'ò'..='ö' => out.push('o'),
+                'ù'..='ü' => out.push('u'),
+                'ý' | 'ÿ' => out.push('y'),
+                'ñ' => out.push('n'),
+                'ç' => out.push('c'),
+                'ß' => out.push_str("ss"),
+                c => out.push(c),
+            }
+        }
+        prev = class;
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
 
 fn safe_form_kind(input_type: &str) -> Option<&'static str> {
     let ty = input_type.trim();
@@ -212,47 +352,66 @@ fn safe_form_kind(input_type: &str) -> Option<&'static str> {
         .find(|k| ty.eq_ignore_ascii_case(k))
 }
 
-fn field_is_form_safe(name: &str, input: &FormFieldInput) -> Option<&'static str> {
-    if input.hidden || name.is_empty() {
+fn field_is_form_safe(stored_name: &str, input: &FormFieldInput) -> Option<&'static str> {
+    if input.hidden || stored_name.is_empty() {
         return None;
     }
     let kind = safe_form_kind(&input.input_type)?;
-    if input
-        .autocomplete
-        .split_whitespace()
-        .any(|t| t.eq_ignore_ascii_case("off"))
-    {
+    // Judge the full-length raw name/label/autocomplete in
+    // normalized form. Judging only the capped stored name
+    // or a capped label let a keyword past (or split by)
+    // the cap persist a secret; judging raw autocomplete
+    // let format characters split "current-password" and
+    // the "off" opt-out.
+    let name = judgement_form(&input.name);
+    let label = judgement_form(&input.label);
+    // Autocomplete tokens are rebuilt from their judgement
+    // forms ("current-pass\u{200b}word" -> "current
+    // password" -> "current-password", "o\u{200b}ff" ->
+    // "off") so the classifier and the opt-out see the
+    // token the page meant, not its split spelling.
+    let mut autocomplete = String::new();
+    for token in input.autocomplete.split_whitespace() {
+        let judged = judgement_form(token);
+        if judged.is_empty() {
+            continue;
+        }
+        if judged == "off" || judged.split(' ').any(|part| part == "off") {
+            return None;
+        }
+        if !autocomplete.is_empty() {
+            autocomplete.push(' ');
+        }
+        autocomplete.push_str(&judged.replace(' ', "-"));
+    }
+    if autocomplete.replace(['-', ' '], "") == "off" {
         return None;
     }
-    // Reuse the autofill classifier: sensitive kinds and
-    // personal-data kinds are never draft state we persist.
-    // chief1111: classify the cleaned name/label that will
-    // actually be stored; "pass\u{200b}word" cleans to
-    // "password" and must be judged as such.
-    let clean_label = crate::library::clean_display_text(&input.label, MAX_FORM_NAME_CHARS);
+    // Reuse the autofill classifier on the judged forms:
+    // sensitive kinds and personal-data kinds are never
+    // draft state we persist.
     let info = FieldInfo {
-        name: name.to_string(),
+        name: name.clone(),
         id: String::new(),
         input_type: input.input_type.clone(),
-        autocomplete: input.autocomplete.clone(),
-        label: clean_label.clone(),
+        autocomplete: autocomplete.clone(),
+        label: label.clone(),
         hidden: input.hidden,
     };
     if classify(&info) != FieldKind::Unknown {
         return None;
     }
-    // One allocation: fold case and separators while building.
-    let mut hay = String::with_capacity(name.len() + clean_label.len() + 1);
-    for (i, part) in [name, clean_label.as_str()].into_iter().enumerate() {
-        if i > 0 {
-            hay.push(' ');
-        }
-        hay.extend(part.chars().map(|c| match c {
-            '-' | '_' => ' ',
-            c => c.to_ascii_lowercase(),
-        }));
-    }
-    if SECRET_NAME_HINTS.iter().any(|h| hay.contains(h)) {
+    // Secret hints match the joined judgement form, so any
+    // separator/camel/format spelling of a keyword counts.
+    // Fail closed: a benign phrase whose joined form happens
+    // to contain a hint is dropped, exactly as a name
+    // containing "secret" always was.
+    let joined: String = [&name, &label, &autocomplete]
+        .into_iter()
+        .flat_map(|part| part.chars())
+        .filter(|c| *c != ' ' && *c != '-')
+        .collect();
+    if SECRET_NAME_HINTS.iter().any(|h| joined.contains(h)) {
         return None;
     }
     Some(kind)
@@ -1979,6 +2138,178 @@ mod tests {
             checked: None,
         }]);
         assert!(fields.is_empty(), "{fields:?}");
+    }
+
+    #[test]
+    fn form_secret_judged_full_length_and_normalized() {
+        // Every spelling here persisted a secret before:
+        // keywords past or split by the 128-char storage
+        // cap, separator/camel/format-split keywords, and
+        // split autocomplete tokens. Judgement is now on
+        // the full-length normalized name+label+
+        // autocomplete, so all of them drop.
+        let dropped: Vec<FormFieldInput> = [
+            // Keyword past the cap in the label / name, and
+            // split by the cap.
+            FormFieldInput {
+                name: "x".into(),
+                label: format!("{} password", "a".repeat(128)),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: format!("{}password", "a".repeat(128)),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: format!("{}pass\u{200b}word", "a".repeat(124)),
+                ..Default::default()
+            },
+            // Separator, camelCase and format-character
+            // spellings of joined keywords.
+            FormFieldInput {
+                name: "pass word".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "pass\u{200d}word".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "pass\u{fe0f}word".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "pass\u{301}word".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "creditCard".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "credit.card".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "cardNumber".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "privateKey".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "passphrase".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "passPhrase".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "PINCode".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "apiKey".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "seed_phrase".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "x".into(),
+                label: "Enter your pass phrase".into(),
+                ..Default::default()
+            },
+            // Split autocomplete: sensitive token and the
+            // "off" opt-out, in format/camel spellings.
+            FormFieldInput {
+                name: "x".into(),
+                autocomplete: "current-pass\u{200b}word".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "x".into(),
+                autocomplete: "currentPassword".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "x".into(),
+                autocomplete: "o\u{200b}ff".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "x".into(),
+                autocomplete: "o-ff".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "x".into(),
+                autocomplete: "o ff".into(),
+                ..Default::default()
+            },
+            // Personal-data keywords past the cap and in
+            // camelCase judge through the classifier too.
+            FormFieldInput {
+                name: "x".into(),
+                label: format!("{} email", "a".repeat(128)),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "givenName".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "emailAddress".into(),
+                ..Default::default()
+            },
+        ]
+        .into_iter()
+        .map(|mut f| {
+            f.input_type = "text".into();
+            f.value = "hunter2".into();
+            f
+        })
+        .collect();
+        for input in &dropped {
+            let fields = sanitize_form_fields(std::slice::from_ref(input));
+            assert!(fields.is_empty(), "persisted {input:?} -> {fields:?}");
+        }
+        // Benign neighbours still persist, and a benign
+        // over-cap name is still stored capped.
+        let kept = sanitize_form_fields(&[
+            FormFieldInput {
+                name: "comment".into(),
+                input_type: "textarea".into(),
+                label: "Your comment".into(),
+                value: "draft".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "passage".into(),
+                input_type: "text".into(),
+                label: "Favourite passage".into(),
+                value: "draft".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "word_count".into(),
+                input_type: "text".into(),
+                label: "Word count".into(),
+                value: "draft".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "b".repeat(200),
+                input_type: "text".into(),
+                value: "draft".into(),
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(kept.len(), 4, "{kept:?}");
+        assert_eq!(kept[3].name.chars().count(), MAX_FORM_NAME_CHARS);
     }
 
     #[test]
