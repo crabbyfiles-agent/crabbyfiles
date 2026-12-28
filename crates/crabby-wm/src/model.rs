@@ -1909,12 +1909,18 @@ impl Wm {
     pub fn retile_all(&mut self) -> usize {
         // Dedupe first: a forged workspace list repeating
         // one id made every repeat re-scan all windows.
+        // chief1141: distinct forged ids were just as
+        // quadratic (each retile re-indexes every window),
+        // so only the first MAX_WORKSPACES distinct
+        // workspaces retile — a real model never holds
+        // more, and retile(id) stays available per id.
         let mut seen: HashSet<u64> = HashSet::new();
         let ids: Vec<u64> = self
             .workspaces
             .iter()
             .map(|w| w.id)
             .filter(|id| seen.insert(*id))
+            .take(MAX_WORKSPACES)
             .collect();
         ids.into_iter().map(|id| self.retile(id)).sum()
     }
@@ -3930,5 +3936,55 @@ mod wm_depth_tests {
         ] {
             assert!(!shown.contains("secret-"), "{shown}");
         }
+    }
+
+    #[test]
+    fn chief1141_retile_all_caps_distinct_forged_workspaces() {
+        // 21 workspaces (cap is 12), each with one tiled
+        // window: retile_all places only the first 12
+        // workspaces' windows; a past-cap workspace still
+        // retiles when named directly.
+        let mut wm = Wm::new();
+        let ws1 = wm.workspaces[0].id;
+        let mon = wm.monitors[0].id;
+        wm.set_layout(ws1, LayoutKind::MasterStack).unwrap();
+        let first = wm.add_window("A", "app", ws1, mon).unwrap();
+        let proto = wm.window(first).unwrap().clone();
+        let sentinel = Geo::new(7, 7, 111, 111);
+        for i in 0..20u64 {
+            let ws_id = 5000 + i;
+            wm.workspaces.push(Workspace {
+                id: ws_id,
+                name: format!("forged{i}"),
+                layout: LayoutKind::MasterStack,
+            });
+            let mut w = proto.clone();
+            w.id = 6000 + i;
+            w.workspace = ws_id;
+            w.monitor = mon;
+            w.placement = Placement::Tiled;
+            w.state = WindowState::Normal;
+            w.rect = sentinel;
+            wm.windows.push(w);
+        }
+        assert_eq!(wm.workspaces.len(), MAX_WORKSPACES + 9);
+        assert_eq!(wm.retile_all(), MAX_WORKSPACES);
+        // 13th workspace (index 12) was not retiled.
+        let past_cap_ws = wm.workspaces[MAX_WORKSPACES].id;
+        let past_cap_win = wm
+            .windows
+            .iter()
+            .find(|w| w.workspace == past_cap_ws)
+            .unwrap();
+        assert_eq!(past_cap_win.rect, sentinel);
+        assert_eq!(wm.retile(past_cap_ws), 1);
+        assert_ne!(
+            wm.windows
+                .iter()
+                .find(|w| w.workspace == past_cap_ws)
+                .unwrap()
+                .rect,
+            sentinel
+        );
     }
 }
