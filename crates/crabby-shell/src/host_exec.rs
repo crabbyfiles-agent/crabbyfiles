@@ -182,6 +182,18 @@ pub fn write_scoped(path: &Path, text: &str) -> Result<(), String> {
     write_atomic_0600(path, text)
 }
 
+/// Append one IPP attribute (value tag, big-endian u16 name
+/// length, name, big-endian u16 value length, value) to an
+/// IPP message under construction. Shared by the host-leg
+/// modules.
+pub fn ipp_attr(out: &mut Vec<u8>, tag: u8, name: &str, value: &[u8]) {
+    out.push(tag);
+    out.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    out.extend_from_slice(value);
+}
+
 fn sanitize(detail: &str) -> String {
     detail
         .chars()
@@ -3332,6 +3344,20 @@ mod tests {
             .unwrap_err()
             .contains("is not absolute"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ipp_attr_appends_tag_name_and_value_big_endian() {
+        let mut out = vec![0x01];
+        ipp_attr(&mut out, 0x47, "attributes-charset", b"utf-8");
+        // Additional-value form: empty name, integer value.
+        ipp_attr(&mut out, 0x23, "", &3i32.to_be_bytes());
+        let mut expected = vec![0x01, 0x47, 0x00, 0x12];
+        expected.extend_from_slice(b"attributes-charset");
+        expected.extend_from_slice(&[0x00, 0x05]);
+        expected.extend_from_slice(b"utf-8");
+        expected.extend_from_slice(&[0x23, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x03]);
+        assert_eq!(out, expected);
     }
 
     #[test]
