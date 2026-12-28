@@ -2473,4 +2473,22 @@ mod tests {
             .create(&options("https://e.example/b.zip"), 2_000)
             .is_err());
     }
+
+    #[test]
+    fn chief1011_download_crafted_next_id_refused_at_decode() {
+        // Decode already validates next_id >= 1 and every
+        // stored id < next_id: pin both, so the equality
+        // exhaustion guard is never the only defense.
+        let mut downloads = ExtensionDownloads::new();
+        downloads
+            .create(&options("https://e.example/a.zip"), 1_000)
+            .unwrap();
+        for crafted in [i64::MIN, -1, 0, 1] {
+            downloads.next_id = crafted;
+            assert!(
+                ExtensionDownloads::from_state(&downloads.save_state()).is_err(),
+                "next_id {crafted}"
+            );
+        }
+    }
 }
