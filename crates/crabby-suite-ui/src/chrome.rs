@@ -2604,6 +2604,22 @@ pub fn active_pill(accent: Color) -> Color {
     c
 }
 
+/// Begin a rounded card: fill, then clip contents to the
+/// corner radius so rows/fields can never paint square
+/// corners over the card edge. Pair with the app's
+/// `end_card` (pop the clip, stroke the hairline border).
+/// (Previously byte-identical copies in the calculator,
+/// clipboard, clock, paint, terminal and text-editor
+/// chrome modules.)
+pub fn begin_card(p: &mut Painter, r: Rect, radius: f32, fill: Color, glass: bool) {
+    if glass && fill.a < 255 {
+        p.glass_panel(r, radius, fill, 7.0);
+    } else {
+        p.rounded_rect(r, radius, fill);
+    }
+    p.push_rounded_clip(r, render::CornerRadii::uniform(radius));
+}
+
 /// Symlink-safe headless-render destination checks + write:
 /// refuses symlinked/non-regular destinations and symlinked
 /// parents (macOS /tmp|/var|/etc -> /private exempt).
@@ -2805,6 +2821,30 @@ mod tests {
         ] {
             assert!(Color::WHITE.contrast_ratio(active_pill(a)) >= 4.5);
         }
+    }
+
+    #[test]
+    fn begin_card_fills_and_clips_to_radius() {
+        // Opaque fill paints the card interior; the pushed
+        // rounded clip then keeps later painting out of the
+        // square corners.
+        let mut fb = Framebuffer::new(40, 40);
+        {
+            let mut p = Painter::new(&mut fb);
+            begin_card(
+                &mut p,
+                Rect::new(4.0, 4.0, 32.0, 32.0),
+                12.0,
+                Color::rgb(200, 30, 30),
+                false,
+            );
+            p.fill_rect(Rect::new(0.0, 0.0, 40.0, 40.0), Color::rgb(30, 30, 200));
+            p.pop_clip();
+        }
+        let px = |x: u32, y: u32| fb.pixels()[(y * 40 + x) as usize];
+        assert_ne!(px(20, 20), 0, "card interior not painted");
+        assert_eq!(px(4, 4), 0, "clip leaked into the square corner");
+        assert_eq!(px(0, 0), 0, "painted outside the card");
     }
 
     #[test]

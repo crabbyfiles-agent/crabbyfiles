@@ -21,7 +21,7 @@
 //! Generic over the image type so core stays renderer-agnostic; the
 //! caller supplies each value's decoded byte cost on insert.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::entry::Entry;
@@ -75,14 +75,26 @@ pub struct ThumbCacheStats {
 }
 
 struct Slot<V> {
+    key: ThumbKey,
     value: Option<V>,
     bytes: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
 pub struct ThumbCache<V> {
-    map: HashMap<ThumbKey, Slot<V>>,
-    /// LRU order: front = least recently used.
-    order: VecDeque<ThumbKey>,
+    map: HashMap<ThumbKey, usize>,
+    /// Intrusive LRU list over `slots` (head = least recently
+    /// used, tail = most). The old VecDeque order paid a linear
+    /// position scan plus a memmove on every `get`, re-insert,
+    /// and invalidate -- scrolling a grid touches the cache per
+    /// visible cell per frame, so that was O(entries) per cell.
+    /// Index links make touch/evict/remove O(1) with no key
+    /// clones; freed slots are recycled via `free`.
+    slots: Vec<Option<Slot<V>>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
     bytes: usize,
     budget_bytes: usize,
     max_entries: usize,
@@ -93,7 +105,10 @@ impl<V> ThumbCache<V> {
     pub fn new(budget_bytes: usize, max_entries: usize) -> Self {
         ThumbCache {
             map: HashMap::new(),
-            order: VecDeque::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
             bytes: 0,
             budget_bytes,
             max_entries: max_entries.max(1),
@@ -125,10 +140,14 @@ impl<V> ThumbCache<V> {
         self.stats
     }
 
+    fn slot(&self, idx: usize) -> &Slot<V> {
+        self.slots[idx].as_ref().expect("live slot index")
+    }
+
     /// Look up without affecting LRU order or stats (paint path may
     /// probe; use [`Self::get`] when the thumbnail is displayed).
     pub fn peek(&self, key: &ThumbKey) -> Option<&Option<V>> {
-        self.map.get(key).map(|s| &s.value)
+        self.map.get(key).map(|&idx| &self.slot(idx).value)
     }
 
     pub fn contains(&self, key: &ThumbKey) -> bool {
@@ -138,25 +157,65 @@ impl<V> ThumbCache<V> {
     /// Look up and mark most-recently-used. `Some(None)` is a cached
     /// negative (known undecodable); `None` is a miss.
     pub fn get(&mut self, key: &ThumbKey) -> Option<&Option<V>> {
-        if !self.map.contains_key(key) {
+        let Some(&idx) = self.map.get(key) else {
             self.stats.misses += 1;
             return None;
-        }
-        if self.map[key].value.is_some() {
+        };
+        if self.slot(idx).value.is_some() {
             self.stats.hits += 1;
         } else {
             self.stats.negative_hits += 1;
         }
-        self.touch(key);
-        self.map.get(key).map(|s| &s.value)
+        self.touch(idx);
+        Some(&self.slot(idx).value)
     }
 
-    fn touch(&mut self, key: &ThumbKey) {
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            if let Some(k) = self.order.remove(pos) {
-                self.order.push_back(k);
-            }
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = {
+            let slot = self.slot(idx);
+            (slot.prev, slot.next)
+        };
+        match prev {
+            Some(p) => self.slots[p].as_mut().expect("live slot").next = next,
+            None => self.head = next,
         }
+        match next {
+            Some(n) => self.slots[n].as_mut().expect("live slot").prev = prev,
+            None => self.tail = prev,
+        }
+        let slot = self.slots[idx].as_mut().expect("live slot");
+        slot.prev = None;
+        slot.next = None;
+    }
+
+    fn link_tail(&mut self, idx: usize) {
+        let old_tail = self.tail;
+        {
+            let slot = self.slots[idx].as_mut().expect("live slot");
+            slot.prev = old_tail;
+            slot.next = None;
+        }
+        match old_tail {
+            Some(t) => self.slots[t].as_mut().expect("live slot").next = Some(idx),
+            None => self.head = Some(idx),
+        }
+        self.tail = Some(idx);
+    }
+
+    fn touch(&mut self, idx: usize) {
+        if self.tail != Some(idx) {
+            self.unlink(idx);
+            self.link_tail(idx);
+        }
+    }
+
+    /// Remove a live slot entirely; returns its byte cost.
+    fn remove_slot(&mut self, idx: usize) -> usize {
+        self.unlink(idx);
+        let slot = self.slots[idx].take().expect("live slot");
+        self.map.remove(&slot.key);
+        self.free.push(idx);
+        slot.bytes
     }
 
     /// Insert a decoded thumbnail costing `bytes`. Returns false if
@@ -176,49 +235,56 @@ impl<V> ThumbCache<V> {
             self.stats.oversized_rejected += 1;
             return false;
         }
-        if let Some(old) = self.map.remove(&key) {
-            self.bytes -= old.bytes;
-            if let Some(pos) = self.order.iter().position(|k| k == &key) {
-                self.order.remove(pos);
-            }
+        if let Some(&old) = self.map.get(&key) {
+            self.bytes -= self.remove_slot(old);
         }
         self.bytes += bytes;
-        self.map.insert(key.clone(), Slot { value, bytes });
-        self.order.push_back(key);
+        let slot = Slot {
+            key: key.clone(),
+            value,
+            bytes,
+            prev: None,
+            next: None,
+        };
+        let idx = match self.free.pop() {
+            Some(idx) => {
+                self.slots[idx] = Some(slot);
+                idx
+            }
+            None => {
+                self.slots.push(Some(slot));
+                self.slots.len() - 1
+            }
+        };
+        self.map.insert(key, idx);
+        self.link_tail(idx);
         self.evict_to_bounds();
         true
     }
 
     fn evict_to_bounds(&mut self) {
         while self.bytes > self.budget_bytes || self.map.len() > self.max_entries {
-            let Some(victim) = self.order.pop_front() else {
+            let Some(victim) = self.head else {
                 break;
             };
-            if let Some(slot) = self.map.remove(&victim) {
-                self.bytes -= slot.bytes;
-                self.stats.evictions += 1;
-            }
+            self.bytes -= self.remove_slot(victim);
+            self.stats.evictions += 1;
         }
     }
 
     /// Drop every variant (sizes/staleness) of one path — e.g. after
     /// the file is edited, renamed over, or deleted. Returns count.
     pub fn invalidate_path(&mut self, path: &Path) -> usize {
-        let keys: Vec<ThumbKey> = self
-            .map
-            .keys()
-            .filter(|k| k.path == path)
-            .cloned()
+        let idxs: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| slot.as_ref().filter(|s| s.key.path == path).map(|_| idx))
             .collect();
-        for key in &keys {
-            if let Some(slot) = self.map.remove(key) {
-                self.bytes -= slot.bytes;
-            }
-            if let Some(pos) = self.order.iter().position(|k| k == key) {
-                self.order.remove(pos);
-            }
+        for idx in &idxs {
+            self.bytes -= self.remove_slot(*idx);
         }
-        keys.len()
+        idxs.len()
     }
 
     /// Shrink/grow the budget at runtime (memory pressure, settings),
@@ -236,7 +302,12 @@ impl<V> ThumbCache<V> {
     pub fn snapshot(&self) -> ThumbCacheSnapshot {
         ThumbCacheSnapshot {
             entries: self.map.len(),
-            negative_entries: self.map.values().filter(|s| s.value.is_none()).count(),
+            negative_entries: self
+                .slots
+                .iter()
+                .flatten()
+                .filter(|s| s.value.is_none())
+                .count(),
             bytes: self.bytes,
             budget_bytes: self.budget_bytes,
             max_entries: self.max_entries,
@@ -250,7 +321,10 @@ impl<V> ThumbCache<V> {
     pub fn clear(&mut self) -> (usize, usize) {
         let freed = (self.map.len(), self.bytes);
         self.map.clear();
-        self.order.clear();
+        self.slots.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
         self.bytes = 0;
         freed
     }
@@ -368,6 +442,39 @@ mod tests {
             180,
             140,
         )
+    }
+
+    #[test]
+    fn chief0641_lru_order_exact_under_touch_reinsert_invalidate() {
+        let mut c: ThumbCache<u64> = ThumbCache::new(10_000, 4);
+        for n in 0..4 {
+            assert!(c.insert(key(n), n, 10));
+        }
+        // Touch 0 and 2: LRU order becomes 1, 3, 0, 2.
+        assert_eq!(c.get(&key(0)), Some(&Some(0)));
+        assert_eq!(c.get(&key(2)), Some(&Some(2)));
+        // Re-insert 1 (new value): order 3, 0, 2, 1.
+        assert!(c.insert(key(1), 100, 10));
+        assert_eq!(c.peek(&key(1)), Some(&Some(100)));
+        // Two inserts evict 3 then 0, in that order.
+        assert!(c.insert(key(4), 4, 10));
+        assert!(c.insert(key(5), 5, 10));
+        assert!(!c.contains(&key(3)) && !c.contains(&key(0)));
+        assert!(c.contains(&key(2)) && c.contains(&key(1)));
+        assert_eq!(c.len(), 4);
+        assert_eq!(c.bytes(), 40);
+        // Invalidate one path, then churn through recycled
+        // slots: bounds and membership stay exact.
+        assert_eq!(c.invalidate_path(&key(2).path), 1);
+        assert_eq!(c.len(), 3);
+        for n in 10..40u64 {
+            assert!(c.insert(key(n), n, 10));
+            assert!(c.len() <= 4 && c.bytes() <= 40);
+        }
+        assert_eq!(c.clear(), (4, 40));
+        assert!(c.is_empty());
+        assert!(c.insert(key(7), 7, 10));
+        assert_eq!(c.get(&key(7)), Some(&Some(7)));
     }
 
     #[test]
