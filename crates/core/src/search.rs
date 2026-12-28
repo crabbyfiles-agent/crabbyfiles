@@ -104,13 +104,27 @@ impl SearchIndex {
         // refreshes of existing entries rather than additions.
         let collect_cap = max_entries.saturating_add(self.entries.len());
         let (collected, mut truncated) = collect_tree(root, collect_cap);
+        // Hash path -> slot for a large batch: scanning every
+        // stored entry per collected entry is quadratic on a
+        // big tree (and on re-indexing into a big index). Small
+        // batches keep the scan, which beats cloning every
+        // stored path into a map. First slot wins, matching the
+        // scan if duplicates ever exist.
+        let mut slots = (collected.len() >= 64).then(|| path_slots(&self.entries));
         let mut added = 0usize;
         for entry in collected {
-            if let Some(slot) = self.entries.iter_mut().find(|e| e.path == entry.path) {
-                *slot = entry;
+            let existing = match &slots {
+                Some(slots) => slots.get(&entry.path).copied(),
+                None => self.entries.iter().position(|e| e.path == entry.path),
+            };
+            if let Some(slot) = existing {
+                self.entries[slot] = entry;
             } else if added >= max_entries {
                 truncated = true;
             } else {
+                if let Some(slots) = &mut slots {
+                    slots.insert(entry.path.clone(), self.entries.len());
+                }
                 self.entries.push(entry);
                 added += 1;
             }
@@ -146,13 +160,23 @@ impl SearchIndex {
                 .retain(|e| !e.path.starts_with(root) || seen.contains(e.path.as_path()));
             stats.removed = before - self.entries.len();
         }
+        // Same batch index as add_tree_capped: a refresh of a
+        // large tree must not rescan the whole index per entry.
+        let mut slots = (collected.len() >= 64).then(|| path_slots(&self.entries));
         for entry in collected {
-            if let Some(slot) = self.entries.iter_mut().find(|e| e.path == entry.path) {
-                if *slot != entry {
+            let existing = match &slots {
+                Some(slots) => slots.get(&entry.path).copied(),
+                None => self.entries.iter().position(|e| e.path == entry.path),
+            };
+            if let Some(slot) = existing {
+                if self.entries[slot] != entry {
                     stats.updated += 1;
-                    *slot = entry;
+                    self.entries[slot] = entry;
                 }
             } else {
+                if let Some(slots) = &mut slots {
+                    slots.insert(entry.path.clone(), self.entries.len());
+                }
                 self.entries.push(entry);
                 stats.added += 1;
             }
@@ -246,6 +270,18 @@ pub struct RefreshStats {
     /// The walk hit its cap; removals were skipped, so deleted
     /// entries may still be present.
     pub truncated: bool,
+}
+
+/// Path -> first slot holding it, for batch merges into
+/// [`SearchIndex`]. Keys are cloned once per stored entry;
+/// callers only build this for batches large enough that the
+/// quadratic scan it replaces would cost far more.
+fn path_slots(entries: &[IndexEntry]) -> std::collections::HashMap<PathBuf, usize> {
+    let mut slots = std::collections::HashMap::with_capacity(entries.len());
+    for (i, entry) in entries.iter().enumerate() {
+        slots.entry(entry.path.clone()).or_insert(i);
+    }
+    slots
 }
 
 /// Walk a tree collecting entries (symlinked dirs not followed,
@@ -641,6 +677,9 @@ fn parse_term(raw: &str, allow_content: bool) -> Option<Term> {
     }
     if let Some(exts) = lower.strip_prefix("ext:") {
         let mut list: Vec<String> = Vec::new();
+        // A hostile term can carry thousands of `ext:a;a;a;...`
+        // parts; dedup by hash, not by rescanning the list.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for ext in exts.split(';') {
             let ext = ext.trim_start_matches('.');
             if ext.is_empty() {
@@ -649,7 +688,7 @@ fn parse_term(raw: &str, allow_content: bool) -> Option<Term> {
             if ext.contains('*') || ext.contains('?') {
                 return Some(Term::Never);
             }
-            if !list.iter().any(|e| e == ext) {
+            if seen.insert(ext) {
                 list.push(ext.to_string());
             }
         }
@@ -744,6 +783,12 @@ pub fn parse_query(text: &str) -> Query {
 /// on hostile patterns like `*a*a*a*...b` against a long name
 /// and recurses as deep as pattern+name.
 fn wildcard_match(pattern: &str, text: &str) -> bool {
+    // ASCII fast path: bytes are chars, so the same greedy
+    // matcher runs with no Vec<char> allocation per entry --
+    // this runs once per index entry per wildcard term.
+    if pattern.is_ascii() && text.is_ascii() {
+        return wildcard_match_bytes(pattern.as_bytes(), text.as_bytes());
+    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -767,6 +812,32 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
         }
     }
     while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Byte twin of [`wildcard_match`] for ASCII pattern+text,
+/// where byte and char indices coincide exactly.
+fn wildcard_match_bytes(p: &[u8], t: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if let Some((star_pi, star_ti)) = star {
+            pi = star_pi + 1;
+            ti = star_ti + 1;
+            star = Some((star_pi, star_ti + 1));
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
         pi += 1;
     }
     pi == p.len()
@@ -2139,6 +2210,79 @@ mod tests {
         assert!(index.remove_path(Path::new("/elsewhere/outside.txt")));
         assert!(!index.remove_path(Path::new("/elsewhere/outside.txt")));
         assert_eq!(index.remove_subtree(&dir.path().join("sub")), 1);
+    }
+
+    #[test]
+    fn large_batch_add_and_refresh_merge_by_path() {
+        // >64 collected entries exercises the hash-slot batch
+        // merge in both add_tree_capped and refresh_tree_capped.
+        let dir = TempDir::new("search-large-batch");
+        for n in 0..150 {
+            dir.write(&format!("sub/f{n:03}.txt"), b"x");
+        }
+        let mut index = SearchIndex::new();
+        let (added, truncated) = index.add_tree_capped(dir.path(), usize::MAX);
+        assert_eq!((added, truncated), (151, false)); // 150 files + sub/
+                                                      // Re-adding the same large tree refreshes in place.
+        let (added, truncated) = index.add_tree_capped(dir.path(), usize::MAX);
+        assert_eq!((added, truncated), (0, false));
+        assert_eq!(index.len(), 151);
+        // Capped re-add: refreshes are not additions, so a zero
+        // cap still truncates nothing when every path exists.
+        let (added, truncated) = index.add_tree_capped(dir.path(), 0);
+        assert_eq!((added, truncated), (0, false));
+        // Refresh after edits: 3 resized, 2 deleted, 1 created.
+        for n in 0..3 {
+            dir.write(&format!("sub/f{n:03}.txt"), b"longer body");
+        }
+        for n in 3..5 {
+            fs::remove_file(dir.path().join(format!("sub/f{n:03}.txt"))).unwrap();
+        }
+        dir.write("sub/new.txt", b"new");
+        let stats = index.refresh_tree(dir.path());
+        assert_eq!(stats.removed, 2, "{stats:?}");
+        assert_eq!(stats.added, 1, "{stats:?}");
+        assert!(stats.updated >= 3, "{stats:?}");
+        assert_eq!(index.len(), 150);
+        assert_eq!(index.search("f000.txt")[0].size, 11);
+        assert!(index.search("f003.txt").is_empty());
+        assert_eq!(index.search("new.txt").len(), 1);
+        // No path is ever duplicated by the batch merge.
+        let mut paths: Vec<_> = index.search("ext:txt").iter().map(|e| &e.path).collect();
+        paths.sort();
+        paths.dedup();
+        assert_eq!(paths.len(), 149);
+    }
+
+    #[test]
+    fn wildcard_ascii_fast_path_matches_char_semantics() {
+        for (pattern, text, want) in [
+            ("*.pdf", "report.pdf", true),
+            ("*.pdf", "report.txt", false),
+            ("rep?rt*", "report-final", true),
+            ("*a*a*a*b", "aaaaaaaaaaaaaaaaaaaa", false),
+            ("*a*a*a*b", "aaaab", true),
+            ("?", "", false),
+            ("*", "", true),
+            ("", "", true),
+            ("", "x", false),
+            ("a**c", "abbbc", true),
+            ("a**c", "abbbd", false),
+        ] {
+            assert_eq!(
+                wildcard_match(pattern, text),
+                want,
+                "{pattern:?} vs {text:?}"
+            );
+        }
+        // Non-ASCII still takes the char path (? = one char).
+        assert!(wildcard_match("caf?", "café"));
+        assert!(!wildcard_match("caf?", "cafe\u{301}"));
+        // Hostile ext: list dedups to one term, order kept.
+        let q = parse_query(&format!("ext:{}", vec!["pdf"; 500].join(";")));
+        assert_eq!(q.terms.len(), 1);
+        assert!(q.matches(&entry("a.pdf")));
+        assert!(!q.matches(&entry("a.txt")));
     }
 
     #[test]
