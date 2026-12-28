@@ -1983,11 +1983,16 @@ impl NotificationsSettings {
             // record is built (and case-alias duplicates are
             // caught as duplicates).
             let raw_key = key.trim();
+            // Fold once per line (chief0211): the prefix test
+            // re-folded the whole key per prefix (up to three
+            // allocations for a hostile long key) and folded
+            // a fourth time on a match.
+            let folded_key = raw_key.to_ascii_lowercase();
             let key = if ["app.", "focus.", "schedule."]
                 .iter()
-                .any(|p| raw_key.to_ascii_lowercase().starts_with(p))
+                .any(|p| folded_key.starts_with(p))
             {
-                raw_key.to_ascii_lowercase()
+                folded_key
             } else {
                 raw_key.to_string()
             };
@@ -5404,5 +5409,18 @@ mod lock_badges_evaluate_tests {
         let d = s.evaluate(&locked_request());
         assert!(d.update_badge);
         assert_eq!(d.badge_label.as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn chief0211_config_dynamic_key_fold_semantics() {
+        // Case-variant dynamic keys canonicalize to one
+        // record; a case-variant duplicate key still errors.
+        let text = "version=1\nAPP.Foo.enabled=false\napp.foo.show_on_lock_screen=false\n";
+        let s = NotificationsSettings::from_config_text(text).unwrap();
+        assert_eq!(s.apps.len(), 1);
+        assert!(!s.apps[0].enabled);
+        assert!(!s.apps[0].show_on_lock_screen);
+        let dup = "version=1\napp.Foo.enabled=false\nAPP.foo.enabled=true\n";
+        assert!(NotificationsSettings::from_config_text(dup).is_err());
     }
 }

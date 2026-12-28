@@ -2044,12 +2044,8 @@ fn assess_transaction(
     if mapping_sound {
         // Components: steps linked by a shared name.
         let mut parent: Vec<usize> = (0..rename_like.len()).collect();
-        fn find(parent: &mut [usize], mut x: usize) -> usize {
-            while parent[x] != x {
-                parent[x] = parent[parent[x]];
-                x = parent[x];
-            }
-            x
+        fn find(parent: &mut [usize], x: usize) -> usize {
+            foundation::checksum::union_find(parent, x)
         }
         for a in 0..rename_like.len() {
             for b in a + 1..rename_like.len() {

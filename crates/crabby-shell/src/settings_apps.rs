@@ -915,8 +915,19 @@ impl OptionalFeatures {
     /// skipping already-installed ones, `id` itself last. Detects
     /// missing dependencies and cycles instead of looping.
     pub fn install_plan(&self, id: &str) -> AppsResult<Vec<String>> {
+        // First-feature-per-id index built once (chief0211):
+        // get() rescanned every feature for each visited node
+        // and each dependency edge, O((nodes + edges) *
+        // features) on a hostile feature list. First wins,
+        // exactly like get()'s find.
+        let mut index: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::with_capacity(self.features.len());
+        for (i, f) in self.features.iter().enumerate() {
+            index.entry(f.id.as_str()).or_insert(i);
+        }
         fn visit(
-            features: &OptionalFeatures,
+            features: &[OptionalFeature],
+            index: &std::collections::HashMap<&str, usize>,
             id: &str,
             visiting: &mut Vec<String>,
             done: &mut BTreeSet<String>,
@@ -928,18 +939,19 @@ impl OptionalFeatures {
             if visiting.iter().any(|v| v == id) {
                 return Err(AppsError::DependencyCycle(id.to_string()));
             }
-            let feature = features
+            let feature = index
                 .get(id)
+                .map(|&i| &features[i])
                 .ok_or_else(|| AppsError::FeatureNotFound(id.to_string()))?;
             visiting.push(id.to_string());
             for dep in &feature.dependencies {
-                if features.get(dep).is_none() {
+                if !index.contains_key(dep.as_str()) {
                     return Err(AppsError::MissingDependency {
                         feature: id.to_string(),
                         dependency: dep.clone(),
                     });
                 }
-                visit(features, dep, visiting, done, plan)?;
+                visit(features, index, dep, visiting, done, plan)?;
             }
             visiting.pop();
             done.insert(id.to_string());
@@ -949,7 +961,14 @@ impl OptionalFeatures {
             Ok(())
         }
         let mut plan = Vec::new();
-        visit(self, id, &mut Vec::new(), &mut BTreeSet::new(), &mut plan)?;
+        visit(
+            &self.features,
+            &index,
+            id,
+            &mut Vec::new(),
+            &mut BTreeSet::new(),
+            &mut plan,
+        )?;
         Ok(plan)
     }
 
@@ -962,9 +981,16 @@ impl OptionalFeatures {
         }
         if installed {
             let plan = self.install_plan(id)?;
+            // First-index-per-id (chief0211), same first-match
+            // as the old iter_mut().find per plan entry.
+            let mut index: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::with_capacity(self.features.len());
+            for (i, f) in self.features.iter().enumerate() {
+                index.entry(f.id.clone()).or_insert(i);
+            }
             for fid in &plan {
-                if let Some(f) = self.features.iter_mut().find(|f| &f.id == fid) {
-                    f.installed = true;
+                if let Some(&i) = index.get(fid) {
+                    self.features[i].installed = true;
                 }
             }
             Ok(plan)
@@ -974,13 +1000,35 @@ impl OptionalFeatures {
             // uninstalled intermediate still breaks if this
             // feature goes, so walk the reverse-dependency
             // closure, not only direct dependents.
+            // Reverse-dependency index + membership set
+            // (chief0211): the old walk rescanned every
+            // feature (and its dependency list, and the
+            // closure Vec) for each closure node. Dependents
+            // are indexed in feature order, so closure push
+            // order -- and the dependents list below, still
+            // in feature order -- are unchanged.
+            let mut dependents_of: std::collections::HashMap<&str, Vec<usize>> =
+                std::collections::HashMap::new();
+            for (fi, f) in self.features.iter().enumerate() {
+                for dep in &f.dependencies {
+                    let list = dependents_of.entry(dep.as_str()).or_default();
+                    if list.last() != Some(&fi) {
+                        list.push(fi);
+                    }
+                }
+            }
             let mut closure: Vec<String> = vec![id.to_string()];
+            let mut in_closure: std::collections::HashSet<String> =
+                std::collections::HashSet::from([id.to_string()]);
             let mut i = 0;
             while i < closure.len() {
                 let current = closure[i].clone();
-                for f in &self.features {
-                    if f.dependencies.iter().any(|d| d == &current) && !closure.contains(&f.id) {
-                        closure.push(f.id.clone());
+                if let Some(list) = dependents_of.get(current.as_str()) {
+                    for &fi in list {
+                        let fid = &self.features[fi].id;
+                        if in_closure.insert(fid.clone()) {
+                            closure.push(fid.clone());
+                        }
                     }
                 }
                 i += 1;
@@ -988,7 +1036,7 @@ impl OptionalFeatures {
             let dependents: Vec<String> = self
                 .features
                 .iter()
-                .filter(|f| f.installed && f.id != id && closure.contains(&f.id))
+                .filter(|f| f.installed && f.id != id && in_closure.contains(&f.id))
                 .map(|f| f.id.clone())
                 .collect();
             if !dependents.is_empty() {
@@ -3707,5 +3755,43 @@ mod proof28_tests {
         app.version = "1.0".into();
         app.update_version = Some("99999999999999999999999.0".into());
         assert!(app.update_available(), "huge update version not seen");
+    }
+
+    #[test]
+    fn chief0211_install_plan_and_uninstall_closure_semantics() {
+        fn feature(id: &str, deps: &[&str]) -> OptionalFeature {
+            OptionalFeature {
+                id: id.into(),
+                name: id.into(),
+                description: String::new(),
+                category: "System".into(),
+                installed: false,
+                size_bytes: 1_000_000,
+                requires_restart: false,
+                dependencies: deps.iter().map(|d| d.to_string()).collect(),
+            }
+        }
+        let mut features = OptionalFeatures::new();
+        features.add(feature("base", &[])).unwrap();
+        features.add(feature("mid", &["base"])).unwrap();
+        features.add(feature("top", &["mid", "mid"])).unwrap();
+        features.add(feature("side", &["base"])).unwrap();
+        // Duplicate dependency edge plans once, deps first.
+        assert_eq!(
+            features.install_plan("top").unwrap(),
+            vec!["base".to_string(), "mid".to_string(), "top".to_string()]
+        );
+        features.set_installed("top", true).unwrap();
+        features.set_installed("side", true).unwrap();
+        // Transitive installed dependents, in feature order.
+        match features.set_installed("base", false) {
+            Err(AppsError::FeatureInUse { dependents, .. }) => {
+                assert_eq!(
+                    dependents,
+                    vec!["mid".to_string(), "top".to_string(), "side".to_string()]
+                );
+            }
+            other => panic!("expected FeatureInUse, got {other:?}"),
+        }
     }
 }

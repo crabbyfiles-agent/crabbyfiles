@@ -1659,10 +1659,15 @@ pub mod bplist {
     /// form a DAG: without a budget, each array referencing the
     /// next level twice expands as 2^depth from a handful of tiny
     /// objects, and a shared large data/string object is copied on
-    /// every reference. Charges are 1 per node plus payload bytes
-    /// for data/string/array/dict objects; legitimate plists
-    /// reference each object about once, well inside this.
+    /// every reference. Each expanded node is charged its
+    /// in-memory `Value` size (not 1 unit: at 1 unit a 40-level
+    /// DAG allocated ~1.4M array values against the 4 MiB floor
+    /// before refusal), plus payload bytes for
+    /// data/string/array/dict objects. Legitimate plists
+    /// reference each of at most `MAX_OBJECTS` objects about
+    /// once, well inside this.
     const MAX_EXPANSION: usize = 4 * 1024 * 1024;
+    const NODE_CHARGE: usize = std::mem::size_of::<Value>();
 
     pub fn parse(data: &[u8]) -> Result<Value, String> {
         if data.len() < 8 + 32 || !data.starts_with(b"bplist00") {
@@ -1725,7 +1730,7 @@ pub mod bplist {
             if depth > MAX_DEPTH {
                 return Err("plist nested too deep".into());
             }
-            self.charge(1)?;
+            self.charge(NODE_CHARGE)?;
             let at = *self.offsets.get(index).ok_or("object ref out of bounds")?;
             let marker = *self.data.get(at).ok_or("object offset out of bounds")?;
             let kind = marker >> 4;
@@ -2446,6 +2451,33 @@ mod tests {
         let mut trailer = [0u8; 32];
         trailer[6] = 1; // offset size
         trailer[7] = 1; // ref size
+        trailer[8..16].copy_from_slice(&((levels + 1) as u64).to_be_bytes());
+        trailer[24..32].copy_from_slice(&(table_at as u64).to_be_bytes());
+        data.extend_from_slice(&trailer);
+        let err = bplist::parse(&data).unwrap_err();
+        assert!(err.contains("expansion"), "{err}");
+
+        // Pin the node weighting: a 17-level DAG expands to
+        // ~262k nodes, which 1-unit-per-node charging against
+        // the 4 MiB floor would have accepted (allocating every
+        // array value); charging each node its `Value` size
+        // refuses it.
+        let levels = 17usize;
+        let mut data = b"bplist00".to_vec();
+        let mut offsets = Vec::new();
+        for i in 0..levels {
+            offsets.push(data.len());
+            data.extend_from_slice(&[0xA2, (i + 1) as u8, (i + 1) as u8]);
+        }
+        offsets.push(data.len());
+        data.extend_from_slice(&[0x10, 0x01]); // int 1
+        let table_at = data.len();
+        for off in &offsets {
+            data.push(*off as u8);
+        }
+        let mut trailer = [0u8; 32];
+        trailer[6] = 1;
+        trailer[7] = 1;
         trailer[8..16].copy_from_slice(&((levels + 1) as u64).to_be_bytes());
         trailer[24..32].copy_from_slice(&(table_at as u64).to_be_bytes());
         data.extend_from_slice(&trailer);

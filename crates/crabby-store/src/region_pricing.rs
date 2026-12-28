@@ -37,7 +37,7 @@ pub const MAX_PRICE_CENTS: u64 = 100_000_000;
 pub const MAX_RATE_MILLI: u64 = 10_000_000;
 
 pub fn money(cents: u64, currency: &str) -> String {
-    format!("{currency} {}.{:02}", cents / 100, cents % 100)
+    foundation::text::money(cents, currency)
 }
 fn valid_code(text: &str, len: usize, what: &str) -> Result<(), String> {
     if text.len() != len || !text.chars().all(|c| c.is_ascii_uppercase()) {

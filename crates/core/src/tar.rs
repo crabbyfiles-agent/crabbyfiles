@@ -272,6 +272,16 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
     let mut entries = Vec::new();
     let mut pos = 0usize;
     let mut global_pax = GlobalPax::default();
+    // Cumulative budget for sparse 0.0 offset/numbytes records
+    // examined across the whole listing. A global header's pairs
+    // are re-expanded into every entry's sparse map, so one huge
+    // global header plus many zero-size entries would otherwise
+    // retain entries x pairs tuples (and rescan them) from a
+    // small archive. Per-file records are proportional to the
+    // archive itself (each record is >20 bytes on disk), so
+    // scaling with the input size never refuses them; only
+    // global re-expansion can exhaust this.
+    let mut sparse_records_left = (data.len() / 8).max(65_536);
     // Lazily computed last nonzero offset, so a run of zero blocks
     // does not rescan the whole tail per block (quadratic on a
     // hostile mostly-zero archive).
@@ -526,6 +536,12 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
             let mut map = Vec::new();
             let mut cur_off: Option<u64> = None;
             for (k, v) in pax.sparse_records() {
+                if sparse_records_left == 0 {
+                    return Err(ArchiveError::LimitExceeded(
+                        "tar sparse 0.0 record expansion budget exceeded".to_string(),
+                    ));
+                }
+                sparse_records_left -= 1;
                 match k.as_str() {
                     "GNU.sparse.offset" => {
                         cur_off = Some(
@@ -1558,6 +1574,59 @@ mod tests {
         assert_eq!(entries[0].mtime, 112);
         assert_eq!(entries[1].mtime, 222);
         assert_eq!(entries[2].mtime, 112);
+    }
+
+    #[test]
+    fn chief0211_global_sparse_pairs_ordered_and_expansion_bounded() {
+        fn append(out: &mut Vec<u8>, name: &str, typeflag: u8, payload: &[u8]) {
+            write_ustar_header(out, "", name, payload.len() as u64, typeflag, 0o644, 0, "");
+            out.extend_from_slice(payload);
+            let pad = (BLOCK - payload.len() % BLOCK) % BLOCK;
+            out.resize(out.len() + pad, 0);
+        }
+        // Small case: global sparse 0.0 pairs keep order, per-file
+        // pairs append after them, and a later entry reuses only
+        // the global pairs.
+        let mut global = Vec::new();
+        pax_record(&mut global, "GNU.sparse.size", "100");
+        pax_record(&mut global, "GNU.sparse.offset", "0");
+        pax_record(&mut global, "GNU.sparse.numbytes", "2");
+        pax_record(&mut global, "GNU.sparse.offset", "10");
+        pax_record(&mut global, "GNU.sparse.numbytes", "3");
+        let mut data = Vec::new();
+        append(&mut data, "global", b'g', &global);
+        let mut local = Vec::new();
+        pax_record(&mut local, "GNU.sparse.offset", "20");
+        pax_record(&mut local, "GNU.sparse.numbytes", "1");
+        append(&mut data, "pax", b'x', &local);
+        append(&mut data, "a.bin", b'0', b"abcdef");
+        append(&mut data, "b.bin", b'0', b"ghijk");
+        let entries = list_tar(&data).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].size, 100);
+        assert_eq!(entries[0].sparse, Some(vec![(0, 2), (10, 3), (20, 1)]));
+        assert_eq!(entries[0].stored_size, 6);
+        assert_eq!(entries[1].sparse, Some(vec![(0, 2), (10, 3)]));
+        assert_eq!(entries[1].stored_size, 5);
+
+        // Hostile case: ~20k zero-length global pairs re-expanded
+        // over 10k zero-size entries must be refused by the
+        // cumulative budget, not retained/scanned per entry.
+        let mut global = Vec::new();
+        pax_record(&mut global, "GNU.sparse.size", "1000000");
+        for _ in 0..20_000 {
+            pax_record(&mut global, "GNU.sparse.offset", "0");
+            pax_record(&mut global, "GNU.sparse.numbytes", "0");
+        }
+        let mut data = Vec::new();
+        append(&mut data, "global", b'g', &global);
+        for i in 0..10_000 {
+            append(&mut data, &format!("f{i}"), b'0', b"");
+        }
+        assert!(matches!(
+            list_tar(&data),
+            Err(ArchiveError::LimitExceeded(_))
+        ));
     }
 
     #[test]

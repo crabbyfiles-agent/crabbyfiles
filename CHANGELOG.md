@@ -17,6 +17,11 @@ no new dependencies.
   keep order) instead of being cloned and rescanned for
   every entry; a run of zero blocks no longer rescans the
   whole tail per block (last-nonzero offset computed once).
+  Sparse 0.0 offset/numbytes records examined across one
+  listing carry a cumulative budget (scaled with archive
+  size, so per-file records are never refused): a hostile
+  global header whose pairs would re-expand into every
+  entry's sparse map is refused with `LimitExceeded`.
 - CAB: total CFDATA blocks across all folders are capped
   by the cabinet size (each block header is 8 bytes and
   real folders partition them), so overlapping folder
@@ -27,6 +32,9 @@ no new dependencies.
   DAGs (2^depth expansion from a few tiny objects) and
   repeatedly referenced large data/string objects are
   refused instead of hanging or copying without bound.
+  Each expanded node is charged its in-memory `Value`
+  size, so a DAG is refused after ~128k expanded nodes
+  against the 4 MiB floor, not ~1.4M allocated values.
 - Copy queue: parent-folder round-robin interleaving
   cycles only non-empty groups, so skewed trees (many
   singleton folders plus one huge folder) are linear
@@ -43,11 +51,93 @@ no new dependencies.
   rescanning it per created node and per later
   budget-tripping entry.
 - Pinning tests: global-pax override/last-wins plus
-  mid-archive zero blocks, overlapping CAB folder chains,
-  bplist DAG and shared-payload expansion, skewed
+  mid-archive zero blocks, global+per-file sparse 0.0
+  order and hostile global-sparse re-expansion refusal,
+  overlapping CAB folder chains,
+  bplist DAG (including the node-weighting pin) and
+  shared-payload expansion, skewed
   interleave order, preview indent cap, and node-budget
   rollback with many root children. Network sites are
   covered by the existing WebDAV/FTP mock walk tests.
+### Chief 0211 cycle 2026-12-28 lane 5: Shell/Settings/Search/Notifications -- index quadratic scans, fold once
+
+AI-assisted, Roshan-directed. Semantics-preserving
+(output order, first-match, duplicate handling, and
+error order unchanged); no new dependencies.
+- `crabby-notifications` store merge: cross-kind id
+  collisions resolve through per-id first-occurrence
+  queues built once instead of up to four linear finds
+  over items+history per colliding id.
+- `crabby-shell` core: taskbar overflow displacement
+  pops a displaceable-slot stack and partitions by
+  binary search; desktop layout `place` builds the
+  in-grid occupied set once (full grid refuses up front,
+  out-of-grid saved cells never block), `resolve_cells`
+  uses a taken set with a monotonic cursor instead of
+  rescanning the whole u16 x u16 grid per unplaced icon,
+  and `prune`/`fit_to_grid` membership are sets.
+- `crabby-shell` settings: optional-feature install
+  plans and install marking use a first-feature-per-id
+  index; uninstall dependent closure walks a
+  reverse-dependency index with a membership set.
+  Family/speech profile validation is a single
+  folded-name-set pass, and add/remove/lookup fold the
+  candidate name once instead of per profile. Email
+  account and speech profile serialization dedupe with
+  fold-once hash-set inserts. Notification digest
+  parse/validate duplicate checks fold once
+  (insert-as-test), and notifications config parsing
+  folds each key once instead of once per dynamic
+  prefix plus once on match.
+- `crabby-quicksettings`: tray-pin serialization and
+  registered-items reply dedupe/stale checks use
+  membership sets instead of Vec contains rescans.
+- 10 new `chief0211` pinning tests: many cross-kind
+  merge collisions, taskbar displacement order,
+  out-of-grid/full-grid layout placement, contested
+  cell resolution, install-plan/uninstall-closure
+  order, family/speech folded-name duplicates and
+  twin removal, email dedup, digest duplicate
+  parse/validate, dynamic config-key folding, and
+  tray pin/registered-reply dedup order.
+### Chief 0211 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- index next quadratic scans
+(output order, first-match, and duplicate handling
+unchanged); no new dependencies. No fresh Remy
+must-fix residuals on #2231 (approve) or #2243
+(no comments) needed folding in.
+- `crabby-mail`: CardDAV multiget resolves fetched
+  cards through a first-card-per-href index instead
+  of scanning the listing per fetched card; pending
+  APPEND enqueue dedupes against a Message-ID set
+  (within-batch duplicates included, other accounts
+  unaffected); pending JMAP edit re-apply indexes
+  first message per (account, email id) instead of
+  scanning/re-parsing every message per edit (and
+  no longer clones the whole edit queue);
+  MULTISEARCH reply collection tracks folded mailbox
+  names in a set instead of re-folding every prior
+  mailbox per reply; snooze/follow-up assessment
+  indexes thread roots, subjects, and per-thread
+  reply candidates instead of rescanning messages
+  x thread nodes per follow-up.
+- `crabby-calendar`: reminder escalations resolve
+  state through a first-entry-per-key index instead
+  of scanning the escalation book per reminder.
+- `crabby-notes`: markdown-with-attachments and
+  ENEX imports resolve the imported note (and its
+  attachment records) through first-position
+  indexes extended as imports append, instead of
+  scanning the whole store per attachment/note.
+- New duplicate/edge pinning tests: duplicate
+  CardDAV listing/fetched hrefs (first card only),
+  within-batch vs cross-account APPEND dedupe,
+  duplicate JMAP identity (first message, destroy
+  skipped, queue order), duplicate message-id
+  subject (first wins), duplicate escalation key
+  (first entry wins), and duplicate recorded
+  attachment path (one record, stamped, copied
+  once). MULTISEARCH duplicate-mailbox refusal is
+  covered by the existing collect test.
 
 ### Chief 0141 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- index/bound quadratic scans
 
