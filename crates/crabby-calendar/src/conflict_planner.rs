@@ -381,12 +381,8 @@ pub fn audit_conflicts(events: &[PlannerEvent], config: &ConflictPlannerConfig) 
     // starting at/after this one ends.
     let n = blocking.len();
     let mut parent: Vec<usize> = (0..n).collect();
-    fn find(parent: &mut [usize], mut i: usize) -> usize {
-        while parent[i] != i {
-            parent[i] = parent[parent[i]];
-            i = parent[i];
-        }
-        i
+    fn find(parent: &mut [usize], i: usize) -> usize {
+        foundation::checksum::union_find(parent, i)
     }
     let mut conflict_minutes: BTreeMap<String, i64> = BTreeMap::new();
     for i in 0..n {
