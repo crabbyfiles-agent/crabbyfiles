@@ -349,13 +349,298 @@ pub struct MapData {
     pub slots: Vec<Option<(Value, Value)>>,
     pub size: usize,
     pub props: Vec<(String, Value)>,
+    /// Key-hash -> slot indices, so get/has/set/delete are
+    /// O(1) instead of a linear scan per call (building a
+    /// 100k-entry map in a loop was ~5e9 comparisons, well
+    /// inside the step budget, which only charges per
+    /// bytecode-ish step and never saw the scans). Slots stay
+    /// the source of truth for order/tombstones; the index
+    /// holds no `Value`s, so it adds no reference cycles.
+    index: HashMap<u64, SlotBucket>,
+    /// Per-instance hash seed (see [`collection_seed`]).
+    seed: u64,
 }
 
-/// `Set` storage; same tombstone discipline as [`MapData`].
+/// `Set` storage; same tombstone and index discipline as
+/// [`MapData`].
 pub struct SetData {
     pub slots: Vec<Option<Value>>,
     pub size: usize,
     pub props: Vec<(String, Value)>,
+    index: HashMap<u64, SlotBucket>,
+    seed: u64,
+}
+
+/// Slot indices sharing one key hash. The common case is a
+/// single slot, kept allocation-free; genuine hash
+/// collisions (verified against the stored key before any
+/// match is reported) spill into a small vec.
+enum SlotBucket {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl SlotBucket {
+    fn find(&self, mut matches: impl FnMut(usize) -> bool) -> Option<usize> {
+        match self {
+            SlotBucket::One(slot) => matches(*slot).then_some(*slot),
+            SlotBucket::Many(slots) => slots.iter().copied().find(|slot| matches(*slot)),
+        }
+    }
+
+    fn push(&mut self, slot: usize) {
+        match self {
+            SlotBucket::One(first) => *self = SlotBucket::Many(vec![*first, slot]),
+            SlotBucket::Many(slots) => slots.push(slot),
+        }
+    }
+
+    /// Remove `slot`; returns true when the bucket is empty.
+    fn remove(&mut self, slot: usize) -> bool {
+        match self {
+            SlotBucket::One(first) => *first == slot,
+            SlotBucket::Many(slots) => {
+                slots.retain(|candidate| *candidate != slot);
+                slots.is_empty()
+            }
+        }
+    }
+}
+
+fn slot_index_insert(index: &mut HashMap<u64, SlotBucket>, hash: u64, slot: usize) {
+    use std::collections::hash_map::Entry;
+    match index.entry(hash) {
+        Entry::Occupied(mut entry) => entry.get_mut().push(slot),
+        Entry::Vacant(entry) => {
+            entry.insert(SlotBucket::One(slot));
+        }
+    }
+}
+
+fn slot_index_remove(index: &mut HashMap<u64, SlotBucket>, hash: u64, slot: usize) {
+    if let Some(bucket) = index.get_mut(&hash) {
+        if bucket.remove(slot) {
+            index.remove(&hash);
+        }
+    }
+}
+
+/// Unpredictable per-instance seed for collection key
+/// hashing, so a hostile page cannot precompute colliding
+/// keys offline and degrade the index back to a quadratic
+/// bucket scan. Mixed from wall time, pid, and a process
+/// counter; the seed is never observable from script (slot
+/// order decides iteration), so determinism of results is
+/// unaffected.
+fn collection_seed() -> u64 {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = nanos ^ counter ^ ((std::process::id() as u64) << 32);
+    // splitmix64 finalizer.
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    x
+}
+
+/// Hash of a Map/Set key under `seed`, consistent with
+/// `same_value_zero`: equal keys always hash equal (NaN
+/// canonicalized, -0/+0 unified, objects by identity,
+/// elements by path). `None` for the value kinds
+/// `strict_eq` never reports equal to anything, not even
+/// themselves (`Style`/`ClassList`/`Location`): those keys
+/// can never be found again, so they are not indexed and
+/// lookups miss immediately, exactly as the old scan did.
+/// If `strict_eq` ever learns to equate them, this must
+/// start hashing them too.
+fn collection_key_hash(seed: u64, value: &Value) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    seed.hash(&mut hasher);
+    match value {
+        Value::Undefined => 0u8.hash(&mut hasher),
+        Value::Null => 1u8.hash(&mut hasher),
+        Value::Bool(b) => {
+            2u8.hash(&mut hasher);
+            b.hash(&mut hasher);
+        }
+        Value::Num(n) => {
+            3u8.hash(&mut hasher);
+            let bits = if *n == 0.0 {
+                0
+            } else if n.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                n.to_bits()
+            };
+            bits.hash(&mut hasher);
+        }
+        Value::Str(s) => {
+            4u8.hash(&mut hasher);
+            s.hash(&mut hasher);
+        }
+        Value::Array(v) => {
+            5u8.hash(&mut hasher);
+            (Rc::as_ptr(v) as usize).hash(&mut hasher);
+        }
+        Value::Object(v) => {
+            6u8.hash(&mut hasher);
+            (Rc::as_ptr(v) as usize).hash(&mut hasher);
+        }
+        Value::Func(v) => {
+            7u8.hash(&mut hasher);
+            (Rc::as_ptr(v) as usize).hash(&mut hasher);
+        }
+        Value::Native(v) => {
+            8u8.hash(&mut hasher);
+            (Rc::as_ptr(v) as usize).hash(&mut hasher);
+        }
+        Value::Element(path) => {
+            9u8.hash(&mut hasher);
+            path.hash(&mut hasher);
+        }
+        Value::Detached(id) => {
+            10u8.hash(&mut hasher);
+            id.hash(&mut hasher);
+        }
+        Value::Promise(v) => {
+            11u8.hash(&mut hasher);
+            (Rc::as_ptr(v) as usize).hash(&mut hasher);
+        }
+        Value::RegExp(v) => {
+            12u8.hash(&mut hasher);
+            (Rc::as_ptr(v) as usize).hash(&mut hasher);
+        }
+        Value::Class(v) => {
+            13u8.hash(&mut hasher);
+            (Rc::as_ptr(v) as usize).hash(&mut hasher);
+        }
+        Value::Map(v) => {
+            14u8.hash(&mut hasher);
+            (Rc::as_ptr(v) as usize).hash(&mut hasher);
+        }
+        Value::Set(v) => {
+            15u8.hash(&mut hasher);
+            (Rc::as_ptr(v) as usize).hash(&mut hasher);
+        }
+        Value::Iterator(v) => {
+            16u8.hash(&mut hasher);
+            (Rc::as_ptr(v) as usize).hash(&mut hasher);
+        }
+        Value::Document => 17u8.hash(&mut hasher),
+        Value::Window => 18u8.hash(&mut hasher),
+        Value::Style(_) | Value::ClassList(_) | Value::Location => return None,
+    }
+    Some(hasher.finish())
+}
+
+fn pair_key_hash(seed: u64, key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    seed.hash(&mut hasher);
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Key -> position index over a `(String, Value)` pair vec,
+/// for the object-building paths that insert one key at a
+/// time (object literal/spread, `Object.assign`,
+/// `Object.fromEntries`, `Object.groupBy`, `JSON.parse`).
+/// Each used to linear-scan the pairs per inserted key, so
+/// spreading a cap-sized array/string or assigning a large
+/// source was quadratic in a single native call. The index
+/// is built lazily once the pairs outgrow a linear scan
+/// (small objects keep the old allocation-free path), holds
+/// only hashes/positions (no key clones), and stays valid
+/// only while every mutation of the pair vec goes through
+/// this `PairIndex`. Insertion order and first-position /
+/// last-value duplicate semantics match the old scan.
+struct PairIndex {
+    seed: u64,
+    index: Option<HashMap<u64, SlotBucket>>,
+    /// Build automatically once pairs outgrow the threshold
+    /// (builder owns the vec from empty). Batched callers
+    /// (`Object.assign`, whose target may already be huge
+    /// while the incoming batch is tiny) opt out and call
+    /// [`PairIndex::prepare`] with each batch size instead,
+    /// so a one-property assign onto a huge target stays a
+    /// single scan rather than an index build.
+    auto_build: bool,
+}
+
+impl PairIndex {
+    fn new() -> Self {
+        PairIndex {
+            seed: 0,
+            index: None,
+            auto_build: true,
+        }
+    }
+
+    fn batched() -> Self {
+        PairIndex {
+            auto_build: false,
+            ..PairIndex::new()
+        }
+    }
+
+    fn build(&mut self, pairs: &[(String, Value)]) {
+        self.seed = collection_seed();
+        let mut index = HashMap::with_capacity(pairs.len());
+        for (position, (key, _)) in pairs.iter().enumerate() {
+            slot_index_insert(&mut index, pair_key_hash(self.seed, key), position);
+        }
+        self.index = Some(index);
+    }
+
+    fn prepare(&mut self, pairs: &[(String, Value)], batch: usize) {
+        if self.index.is_none() && (batch > 64 || (pairs.len() > 64 && batch > 8)) {
+            self.build(pairs);
+        }
+    }
+
+    fn position(&mut self, pairs: &[(String, Value)], key: &str) -> Option<usize> {
+        if self.index.is_none() && self.auto_build && pairs.len() > 64 {
+            self.build(pairs);
+        }
+        match &self.index {
+            Some(index) => index
+                .get(&pair_key_hash(self.seed, key))
+                .and_then(|bucket| bucket.find(|position| pairs[position].0 == key)),
+            None => pairs.iter().position(|(existing, _)| existing == key),
+        }
+    }
+
+    /// Insert or replace, preserving first-insertion
+    /// position. `Err(())` when a new key would grow the
+    /// pairs past the subset object cap (`MAX_ARRAY`, the
+    /// same bound arrays/maps/sets already enforce);
+    /// replacing an existing key at the cap still works.
+    fn set(
+        &mut self,
+        pairs: &mut Vec<(String, Value)>,
+        key: String,
+        value: Value,
+    ) -> Result<(), ()> {
+        if let Some(position) = self.position(pairs, &key) {
+            pairs[position].1 = value;
+            return Ok(());
+        }
+        if pairs.len() >= MAX_ARRAY {
+            return Err(());
+        }
+        if let Some(index) = &mut self.index {
+            slot_index_insert(index, pair_key_hash(self.seed, &key), pairs.len());
+        }
+        pairs.push((key, value));
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -726,11 +1011,57 @@ fn canonical_key(value: Value) -> Value {
     }
 }
 
+impl MapData {
+    fn find_slot(&self, key: &Value) -> Option<usize> {
+        let hash = collection_key_hash(self.seed, key)?;
+        self.index.get(&hash)?.find(|position| {
+            matches!(&self.slots[position], Some((existing, _)) if existing.same_value_zero(key))
+        })
+    }
+
+    fn index_slot(&mut self, key: &Value, slot: usize) {
+        if let Some(hash) = collection_key_hash(self.seed, key) {
+            slot_index_insert(&mut self.index, hash, slot);
+        }
+    }
+
+    fn unindex_slot(&mut self, key: &Value, slot: usize) {
+        // Equal keys hash equal, so the lookup key selects
+        // the same bucket the stored key was indexed under.
+        if let Some(hash) = collection_key_hash(self.seed, key) {
+            slot_index_remove(&mut self.index, hash, slot);
+        }
+    }
+}
+
+impl SetData {
+    fn find_slot(&self, value: &Value) -> Option<usize> {
+        let hash = collection_key_hash(self.seed, value)?;
+        self.index.get(&hash)?.find(|position| {
+            matches!(&self.slots[position], Some(existing) if existing.same_value_zero(value))
+        })
+    }
+
+    fn index_slot(&mut self, value: &Value, slot: usize) {
+        if let Some(hash) = collection_key_hash(self.seed, value) {
+            slot_index_insert(&mut self.index, hash, slot);
+        }
+    }
+
+    fn unindex_slot(&mut self, value: &Value, slot: usize) {
+        if let Some(hash) = collection_key_hash(self.seed, value) {
+            slot_index_remove(&mut self.index, hash, slot);
+        }
+    }
+}
+
 fn new_map() -> Value {
     Value::Map(Rc::new(RefCell::new(MapData {
         slots: Vec::new(),
         size: 0,
         props: Vec::new(),
+        index: HashMap::new(),
+        seed: collection_seed(),
     })))
 }
 
@@ -739,44 +1070,69 @@ fn new_set() -> Value {
         slots: Vec::new(),
         size: 0,
         props: Vec::new(),
+        index: HashMap::new(),
+        seed: collection_seed(),
     })))
 }
 
 fn map_set(data: &Rc<RefCell<MapData>>, key: Value, value: Value) -> JsResult<()> {
     let key = canonical_key(key);
     let mut data = data.borrow_mut();
-    for (existing, slot_value) in data.slots.iter_mut().flatten() {
-        if existing.same_value_zero(&key) {
+    if let Some(position) = data.find_slot(&key) {
+        if let Some((_, slot_value)) = &mut data.slots[position] {
             *slot_value = value;
-            return Ok(());
         }
+        return Ok(());
     }
+    // Tombstones count toward the cap, as before: slots are
+    // never compacted (live iterators index into them), so
+    // delete/clear do not make room for new keys at the cap.
     if data.slots.len() >= MAX_ARRAY {
         return Err(throw_error(
             "RangeError",
             "Map exceeds the Crabby JS subset cap".into(),
         ));
     }
+    let position = data.slots.len();
+    data.index_slot(&key, position);
     data.slots.push(Some((key, value)));
     data.size += 1;
     Ok(())
 }
 
 fn map_get(data: &Rc<RefCell<MapData>>, key: &Value) -> Option<Value> {
-    data.borrow().slots.iter().find_map(|slot| match slot {
-        Some((existing, value)) if existing.same_value_zero(key) => Some(value.clone()),
-        _ => None,
-    })
+    let data = data.borrow();
+    let position = data.find_slot(key)?;
+    match &data.slots[position] {
+        Some((_, value)) => Some(value.clone()),
+        None => None,
+    }
+}
+
+fn map_delete(data: &Rc<RefCell<MapData>>, key: &Value) -> bool {
+    let mut data = data.borrow_mut();
+    let Some(position) = data.find_slot(key) else {
+        return false;
+    };
+    data.slots[position] = None;
+    data.size -= 1;
+    data.unindex_slot(key, position);
+    true
+}
+
+fn map_clear(data: &Rc<RefCell<MapData>>) {
+    let mut data = data.borrow_mut();
+    for slot in data.slots.iter_mut() {
+        *slot = None;
+    }
+    data.size = 0;
+    data.index.clear();
 }
 
 fn set_add(data: &Rc<RefCell<SetData>>, value: Value) -> JsResult<()> {
     let value = canonical_key(value);
     let mut data = data.borrow_mut();
-    if data
-        .slots
-        .iter()
-        .any(|slot| matches!(slot, Some(existing) if existing.same_value_zero(&value)))
-    {
+    if data.find_slot(&value).is_some() {
         return Ok(());
     }
     if data.slots.len() >= MAX_ARRAY {
@@ -785,16 +1141,35 @@ fn set_add(data: &Rc<RefCell<SetData>>, value: Value) -> JsResult<()> {
             "Set exceeds the Crabby JS subset cap".into(),
         ));
     }
+    let position = data.slots.len();
+    data.index_slot(&value, position);
     data.slots.push(Some(value));
     data.size += 1;
     Ok(())
 }
 
 fn set_has(data: &Rc<RefCell<SetData>>, value: &Value) -> bool {
-    data.borrow()
-        .slots
-        .iter()
-        .any(|slot| matches!(slot, Some(existing) if existing.same_value_zero(value)))
+    data.borrow().find_slot(value).is_some()
+}
+
+fn set_delete(data: &Rc<RefCell<SetData>>, value: &Value) -> bool {
+    let mut data = data.borrow_mut();
+    let Some(position) = data.find_slot(value) else {
+        return false;
+    };
+    data.slots[position] = None;
+    data.size -= 1;
+    data.unindex_slot(value, position);
+    true
+}
+
+fn set_clear(data: &Rc<RefCell<SetData>>) {
+    let mut data = data.borrow_mut();
+    for slot in data.slots.iter_mut() {
+        *slot = None;
+    }
+    data.size = 0;
+    data.index.clear();
 }
 
 fn set_values(data: &Rc<RefCell<SetData>>) -> Vec<Value> {
@@ -1156,6 +1531,13 @@ fn string_cap_error() -> Flow {
     throw_error(
         "RangeError",
         "string exceeds the Crabby JS subset cap".into(),
+    )
+}
+
+fn object_cap_error() -> Flow {
+    throw_error(
+        "RangeError",
+        "object exceeds the Crabby JS subset cap".into(),
     )
 }
 
@@ -5590,14 +5972,13 @@ impl<'d> Interp<'d> {
             }
             Expr::Spread(inner) => self.eval(inner, env),
             Expr::Object(pairs) => {
+                // Indexed pair building: spreading a cap-sized
+                // array/string/object used to linear-scan the
+                // pairs per copied key (quadratic in one
+                // expression), and repeated spreads could grow
+                // the object past every other subset cap.
                 let mut out: Vec<(String, Value)> = Vec::new();
-                let set_pair = |out: &mut Vec<(String, Value)>, key: String, value: Value| {
-                    if let Some(slot) = out.iter_mut().find(|(k, _)| *k == key) {
-                        slot.1 = value;
-                    } else {
-                        out.push((key, value));
-                    }
-                };
+                let mut pair_index = PairIndex::new();
                 for (key, value_expr) in pairs {
                     if key == "\u{0}spread" {
                         // Object spread: own enumerable pairs are
@@ -5606,18 +5987,24 @@ impl<'d> Interp<'d> {
                             Value::Object(spread) => {
                                 for (k, v) in spread.borrow().iter() {
                                     if !k.starts_with("__crabby_") {
-                                        set_pair(&mut out, k.clone(), v.clone());
+                                        pair_index
+                                            .set(&mut out, k.clone(), v.clone())
+                                            .map_err(|()| object_cap_error())?;
                                     }
                                 }
                             }
                             Value::Array(items) => {
                                 for (i, v) in items.borrow().iter().enumerate() {
-                                    set_pair(&mut out, i.to_string(), v.clone());
+                                    pair_index
+                                        .set(&mut out, i.to_string(), v.clone())
+                                        .map_err(|()| object_cap_error())?;
                                 }
                             }
                             Value::Str(text) => {
                                 for (i, c) in text.chars().enumerate() {
-                                    set_pair(&mut out, i.to_string(), Value::Str(c.to_string()));
+                                    pair_index
+                                        .set(&mut out, i.to_string(), Value::Str(c.to_string()))
+                                        .map_err(|()| object_cap_error())?;
                                 }
                             }
                             Value::Null | Value::Undefined => {}
@@ -5625,7 +6012,9 @@ impl<'d> Interp<'d> {
                                 if let Some(props) = collection_props(other) {
                                     for (k, v) in props {
                                         if !k.starts_with("__crabby_") {
-                                            set_pair(&mut out, k, v);
+                                            pair_index
+                                                .set(&mut out, k, v)
+                                                .map_err(|()| object_cap_error())?;
                                         }
                                     }
                                 }
@@ -5634,7 +6023,9 @@ impl<'d> Interp<'d> {
                         continue;
                     }
                     let value = self.eval(value_expr, env)?;
-                    set_pair(&mut out, key.clone(), value);
+                    pair_index
+                        .set(&mut out, key.clone(), value)
+                        .map_err(|()| object_cap_error())?;
                 }
                 Ok(Value::obj(out))
             }
@@ -10231,23 +10622,9 @@ fn map_method(name: &str) -> Option<Value> {
                         )?;
                         Ok(this)
                     }
-                    "delete" => {
-                        let mut data = data.borrow_mut();
-                        for slot in data.slots.iter_mut() {
-                            if matches!(slot, Some((key, _)) if key.same_value_zero(&arg0)) {
-                                *slot = None;
-                                data.size -= 1;
-                                return Ok(Value::Bool(true));
-                            }
-                        }
-                        Ok(Value::Bool(false))
-                    }
+                    "delete" => Ok(Value::Bool(map_delete(&data, &arg0))),
                     "clear" => {
-                        let mut data = data.borrow_mut();
-                        for slot in data.slots.iter_mut() {
-                            *slot = None;
-                        }
-                        data.size = 0;
+                        map_clear(&data);
                         Ok(Value::Undefined)
                     }
                     "forEach" => {
@@ -10421,23 +10798,9 @@ fn set_method(name: &str) -> Option<Value> {
                         Ok(this)
                     }
                     "has" => Ok(Value::Bool(set_has(&data, &arg0))),
-                    "delete" => {
-                        let mut data = data.borrow_mut();
-                        for slot in data.slots.iter_mut() {
-                            if matches!(slot, Some(value) if value.same_value_zero(&arg0)) {
-                                *slot = None;
-                                data.size -= 1;
-                                return Ok(Value::Bool(true));
-                            }
-                        }
-                        Ok(Value::Bool(false))
-                    }
+                    "delete" => Ok(Value::Bool(set_delete(&data, &arg0))),
                     "clear" => {
-                        let mut data = data.borrow_mut();
-                        for slot in data.slots.iter_mut() {
-                            *slot = None;
-                        }
-                        data.size = 0;
+                        set_clear(&data);
                         Ok(Value::Undefined)
                     }
                     "forEach" => {
@@ -10537,18 +10900,7 @@ fn set_method(name: &str) -> Option<Value> {
                         }
                         for value in other.values() {
                             let canonical = canonical_key(value);
-                            let mut borrowed = result_data.borrow_mut();
-                            let mut removed = false;
-                            for slot in borrowed.slots.iter_mut() {
-                                if matches!(slot, Some(v) if v.same_value_zero(&canonical)) {
-                                    *slot = None;
-                                    borrowed.size -= 1;
-                                    removed = true;
-                                    break;
-                                }
-                            }
-                            drop(borrowed);
-                            if !removed {
+                            if !set_delete(result_data, &canonical) {
                                 set_add(result_data, canonical)?;
                             }
                         }
@@ -11630,27 +11982,49 @@ fn json_escape(s: &str) -> String {
 fn json_parse(text: &str) -> Result<Value, String> {
     let chars: Vec<char> = text.chars().collect();
     let mut pos = 0usize;
+    // Node budget: every parsed value (object keys included)
+    // charges one, capped at MAX_ARRAY like every other
+    // collection producer. The JS entry point's input is
+    // already a capped string, but `response.json()` feeds
+    // this a body up to the 4 MiB engine cap, where
+    // `[1,1,1,...]` otherwise built a multi-million-element
+    // array (each node far larger than its two input bytes)
+    // past the array cap. Duplicate object keys dedupe
+    // through the pair index (last value wins, first
+    // position kept, per spec) instead of accumulating
+    // shadowed pairs that property lookup then scanned.
+    let mut budget = MAX_ARRAY;
     fn skip_ws(chars: &[char], pos: &mut usize) {
         while chars.get(*pos).is_some_and(|c| c.is_whitespace()) {
             *pos += 1;
         }
     }
-    fn parse_value(chars: &[char], pos: &mut usize, depth: usize) -> Result<Value, String> {
+    fn parse_value(
+        chars: &[char],
+        pos: &mut usize,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Result<Value, String> {
         if depth > 128 {
             return Err("JSON nesting too deep".into());
         }
+        if *budget == 0 {
+            return Err("JSON value count exceeds the Crabby subset cap".into());
+        }
+        *budget -= 1;
         skip_ws(chars, pos);
         match chars.get(*pos) {
             Some('{') => {
                 *pos += 1;
                 let mut pairs = Vec::new();
+                let mut pair_index = PairIndex::new();
                 skip_ws(chars, pos);
                 if chars.get(*pos) == Some(&'}') {
                     *pos += 1;
                     return Ok(Value::obj(pairs));
                 }
                 loop {
-                    let key = match &parse_value(chars, pos, depth + 1)? {
+                    let key = match &parse_value(chars, pos, depth + 1, budget)? {
                         Value::Str(s) => s.clone(),
                         _ => return Err("JSON object key is not a string".into()),
                     };
@@ -11659,8 +12033,10 @@ fn json_parse(text: &str) -> Result<Value, String> {
                         return Err("expected ':' in JSON object".into());
                     }
                     *pos += 1;
-                    let value = parse_value(chars, pos, depth + 1)?;
-                    pairs.push((key, value));
+                    let value = parse_value(chars, pos, depth + 1, budget)?;
+                    pair_index
+                        .set(&mut pairs, key, value)
+                        .map_err(|()| "JSON object exceeds the Crabby subset cap".to_string())?;
                     skip_ws(chars, pos);
                     match chars.get(*pos) {
                         Some(',') => *pos += 1,
@@ -11682,7 +12058,7 @@ fn json_parse(text: &str) -> Result<Value, String> {
                     return Ok(Value::arr(items));
                 }
                 loop {
-                    items.push(parse_value(chars, pos, depth + 1)?);
+                    items.push(parse_value(chars, pos, depth + 1, budget)?);
                     skip_ws(chars, pos);
                     match chars.get(*pos) {
                         Some(',') => *pos += 1,
@@ -11733,7 +12109,7 @@ fn json_parse(text: &str) -> Result<Value, String> {
             None => Err("unexpected end of JSON".into()),
         }
     }
-    let value = parse_value(&chars, &mut pos, 0)?;
+    let value = parse_value(&chars, &mut pos, 0, &mut budget)?;
     skip_ws(&chars, &mut pos);
     if pos != chars.len() {
         return Err("trailing characters after JSON value".into());
@@ -12709,6 +13085,7 @@ fn group_by(interp: &mut Interp, args: &[Value], as_map: bool) -> JsResult<Value
         Ok(result)
     } else {
         let mut pairs: Vec<(String, Value)> = Vec::new();
+        let mut pair_index = PairIndex::new();
         for (index, item) in items.into_iter().enumerate() {
             let key = interp
                 .call_value(
@@ -12717,9 +13094,20 @@ fn group_by(interp: &mut Interp, args: &[Value], as_map: bool) -> JsResult<Value
                     &[item.clone(), Value::Num(index as f64)],
                 )?
                 .to_js_string();
-            match pairs.iter().find(|(k, _)| *k == key) {
-                Some((_, Value::Array(group))) => group.borrow_mut().push(item),
-                _ => pairs.push((key, Value::arr(vec![item]))),
+            // Indexed group lookup: a distinct key per item
+            // used to rescan every group so far per item.
+            let existing =
+                pair_index
+                    .position(&pairs, &key)
+                    .and_then(|position| match &pairs[position].1 {
+                        Value::Array(group) => Some(group.clone()),
+                        _ => None,
+                    });
+            match existing {
+                Some(group) => group.borrow_mut().push(item),
+                None => pair_index
+                    .set(&mut pairs, key, Value::arr(vec![item]))
+                    .map_err(|()| object_cap_error())?,
             }
         }
         Ok(Value::obj(pairs))
@@ -17164,6 +17552,14 @@ impl<'d> Interp<'d> {
                                     "Object.assign: target is null or undefined".into(),
                                 ));
                             }
+                            // One index across all sources: the
+                            // target's pairs are mutated only
+                            // through it below (collecting a
+                            // source's props runs no script), so
+                            // it stays valid between sources.
+                            // Applying a large source used to
+                            // linear-scan the target per property.
+                            let mut pair_index = PairIndex::batched();
                             for source in &args[1.min(args.len())..] {
                                 if matches!(source, Value::Null | Value::Undefined) {
                                     continue;
@@ -17198,8 +17594,51 @@ impl<'d> Interp<'d> {
                                         })
                                         .unwrap_or_default(),
                                 };
-                                for (k, v) in props {
-                                    object_set_own(&target, &k, v);
+                                // A cap throw partway leaves the
+                                // target partially assigned, as a
+                                // throwing setter would in spec.
+                                match &target {
+                                    Value::Object(pairs) => {
+                                        let mut pairs = pairs.borrow_mut();
+                                        pair_index.prepare(&pairs, props.len());
+                                        for (k, v) in props {
+                                            pair_index
+                                                .set(&mut pairs, k, v)
+                                                .map_err(|()| object_cap_error())?;
+                                        }
+                                    }
+                                    Value::Map(data) => {
+                                        let mut data = data.borrow_mut();
+                                        pair_index.prepare(&data.props, props.len());
+                                        for (k, v) in props {
+                                            pair_index
+                                                .set(&mut data.props, k, v)
+                                                .map_err(|()| object_cap_error())?;
+                                        }
+                                    }
+                                    Value::Set(data) => {
+                                        let mut data = data.borrow_mut();
+                                        pair_index.prepare(&data.props, props.len());
+                                        for (k, v) in props {
+                                            pair_index
+                                                .set(&mut data.props, k, v)
+                                                .map_err(|()| object_cap_error())?;
+                                        }
+                                    }
+                                    Value::Iterator(data) => {
+                                        let mut data = data.borrow_mut();
+                                        pair_index.prepare(&data.props, props.len());
+                                        for (k, v) in props {
+                                            pair_index
+                                                .set(&mut data.props, k, v)
+                                                .map_err(|()| object_cap_error())?;
+                                        }
+                                    }
+                                    _ => {
+                                        for (k, v) in props {
+                                            object_set_own(&target, &k, v);
+                                        }
+                                    }
                                 }
                             }
                             Ok(target)
@@ -17210,6 +17649,7 @@ impl<'d> Interp<'d> {
                         Value::native("fromEntries", |interp, _t, args| {
                             let source = args.first().cloned().unwrap_or(Value::Undefined);
                             let mut pairs: Vec<(String, Value)> = Vec::new();
+                            let mut pair_index = PairIndex::new();
                             for item in iterable_items(&source)? {
                                 if !item.is_object_like() {
                                     return Err(type_error(format!(
@@ -17219,11 +17659,9 @@ impl<'d> Interp<'d> {
                                 }
                                 let key = interp.get_prop(&item, "0")?.to_js_string();
                                 let value = interp.get_prop(&item, "1")?;
-                                if let Some(slot) = pairs.iter_mut().find(|(k, _)| *k == key) {
-                                    slot.1 = value;
-                                } else {
-                                    pairs.push((key, value));
-                                }
+                                pair_index
+                                    .set(&mut pairs, key, value)
+                                    .map_err(|()| object_cap_error())?;
                             }
                             Ok(Value::obj(pairs))
                         }),
@@ -27455,6 +27893,249 @@ mod tests {
                  upperCap=RangeError | caseOk=abc/ABC | \
                  fromCharCap=RangeError | fromCharOk=Hi | \
                  splitLimit=a/b/a/b | splitCap=RangeError | splitOk=a/b/c"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn map_and_set_lookups_are_indexed_not_quadratic() {
+        // Map/Set get/has/set/add/delete used to linear-scan
+        // every slot per call: building a 40k-entry collection
+        // in a loop (well inside the step budget, which never
+        // charged the scans) was ~1.6e9 comparisons. The hash
+        // index must keep exact slot order, tombstone,
+        // NaN/-0, and identity-key semantics.
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const m = new Map();
+            for (let i = 0; i < 40000; i++) { m.set("k" + i, i); }
+            let sum = 0;
+            for (let i = 0; i < 40000; i++) { sum += m.get("k" + i); }
+            out.push("map=" + m.size + "/" + sum);
+            m.set("k0", -1);
+            out.push("upd=" + m.size + "/" + m.get("k0") + "/" + [...m.keys()][0]);
+            out.push("del=" + m.delete("k1") + "/" + m.has("k1") + "/" + m.size);
+            m.set("k1", 111);
+            const keys = [...m.keys()];
+            out.push("readd=" + keys[keys.length - 1] + "/" + m.get("k1"));
+            const special = new Map();
+            special.set(NaN, "nan");
+            special.set(-0, "zero");
+            special.set(0, "zero2");
+            out.push("special=" + special.size + "/" + special.get(NaN) + "/" +
+              special.get(-0) + "/" + [...special.keys()].join(","));
+            const o1 = {};
+            const om = new Map([[o1, 1], [{}, 2]]);
+            out.push("objkey=" + om.get(o1) + "/" + om.get({}));
+            m.clear();
+            out.push("clear=" + m.size + "/" + m.has("k2"));
+            m.set("after", 1);
+            out.push("afterClear=" + [...m.keys()].join(",") + "/" + m.get("after"));
+            const s = new Set();
+            for (let i = 0; i < 40000; i++) { s.add(i); }
+            s.add(1);
+            let ssum = 0;
+            for (let i = 0; i < 40000; i++) { if (s.has(i)) { ssum += i; } }
+            out.push("set=" + s.size + "/" + ssum);
+            out.push("setDel=" + s.delete(2) + "/" + s.has(2) + "/" + s.size);
+            const a = new Set();
+            const b = new Set();
+            for (let i = 0; i < 20000; i++) { a.add(i); b.add(i + 10000); }
+            out.push("union=" + a.union(b).size);
+            out.push("inter=" + a.intersection(b).size);
+            out.push("diff=" + a.difference(b).size);
+            out.push("sym=" + a.symmetricDifference(b).size);
+            out.push("subset=" + new Set([1, 2]).isSubsetOf(a) + "/" +
+              a.isSupersetOf(new Set([1, 2])) + "/" +
+              a.isDisjointFrom(new Set([999999])));
+            const strSet = new Set(["a", "b", "a", NaN, NaN, -0, 0]);
+            out.push("strSet=" + strSet.size + "/" + [...strSet].join(","));
+            document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "map=40000/799980000 | upd=40000/-1/k0 | del=true/false/39999 | \
+                 readd=k1/111 | special=2/nan/zero2/NaN,0 | objkey=1/undefined | \
+                 clear=0/false | afterClear=after/1 | set=40000/799980000 | \
+                 setDel=true/false/39999 | union=30000 | inter=10000 | \
+                 diff=10000 | sym=20000 | subset=true/true/true | \
+                 strSet=4/a,b,NaN,0"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn object_builders_are_indexed_not_quadratic() {
+        // Object spread, Object.assign, Object.fromEntries,
+        // and Object/Map.groupBy inserted one key at a time
+        // with a linear scan per key, so a cap-sized source
+        // was quadratic inside a single native call. Duplicate
+        // keys keep first position and last value throughout.
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const arr = [];
+            for (let i = 0; i < 30000; i++) { arr.push(i); }
+            const spread = { ...arr };
+            out.push("spread=" + Object.keys(spread).length + "/" + spread[0] + "/" + spread[29999]);
+            const strSpread = { ...("x".repeat(30000)) };
+            out.push("strSpread=" + Object.keys(strSpread).length + "/" + strSpread[29999]);
+            const over = { a: 1, b: 2, ...{ a: 9, c: 3 } };
+            out.push("over=" + Object.keys(over).join(",") + "/" + over.a);
+            const entries = [];
+            for (let i = 0; i < 30000; i++) { entries.push(["k" + i, i]); }
+            const from = Object.fromEntries(entries);
+            out.push("from=" + Object.keys(from).length + "/" + from.k29999);
+            const dup = Object.fromEntries([["a", 1], ["b", 2], ["a", 3]]);
+            out.push("dup=" + Object.keys(dup).join(",") + "/" + dup.a);
+            const target = { k0: -1, keep: 1 };
+            Object.assign(target, from);
+            out.push("assign=" + Object.keys(target).length + "/" + target.k0 + "/" + target.keep);
+            const assignDup = Object.assign({ a: 1 }, { a: 2, b: 3 }, { a: 4 });
+            out.push("assignDup=" + Object.keys(assignDup).join(",") + "/" + assignDup.a);
+            const grouped = Object.groupBy(arr, i => "g" + i);
+            out.push("group=" + Object.keys(grouped).length + "/" + grouped.g29999[0]);
+            const grouped2 = Object.groupBy([1, 2, 3, 4], i => i % 2 ? "odd" : "even");
+            out.push("group2=" + grouped2.odd.join(",") + "/" + grouped2.even.join(","));
+            const mapGrouped = Map.groupBy(arr, i => "g" + (i % 100));
+            out.push("mapGroup=" + mapGrouped.size + "/" + mapGrouped.get("g7").length);
+            const parsed = JSON.parse('{"a":1,"b":2,"a":3}');
+            out.push("jsonDup=" + parsed.a + "/" + Object.keys(parsed).join(","));
+            document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "spread=30000/0/29999 | strSpread=30000/x | over=a,b,c/9 | \
+                 from=30000/29999 | dup=a,b/3 | assign=30001/0/1 | \
+                 assignDup=a,b/4 | group=30000/29999 | group2=1,3/2,4 | \
+                 mapGroup=100/300 | jsonDup=3/a,b"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn json_parse_node_cap_and_duplicate_keys() {
+        // response.json() feeds json_parse bodies up to the
+        // 4 MiB engine cap, past what a capped JS string can
+        // express, so the node cap is pinned at this level:
+        // `[1,1,...]` must stop at MAX_ARRAY values instead
+        // of building a multi-million-element array.
+        let dup = json_parse("{\"a\":1,\"b\":2,\"a\":3}").unwrap();
+        assert!(matches!(object_get_own(&dup, "a"), Some(Value::Num(n)) if n == 3.0));
+        assert_eq!(
+            object_keys(Some(&dup)),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        let ok_text = format!("[{}1]", "1,".repeat(400_000));
+        let ok = json_parse(&ok_text).unwrap();
+        assert!(matches!(&ok, Value::Array(items) if items.borrow().len() == 400_001));
+        let big_text = format!("[{}1]", "1,".repeat(1_100_000));
+        let err = match json_parse(&big_text) {
+            Ok(_) => panic!("over-cap JSON parsed"),
+            Err(err) => err,
+        };
+        assert!(err.contains("cap"), "{err}");
+    }
+
+    #[test]
+    fn map_and_set_cap_counts_tombstones() {
+        // At the cap, updating an existing key still works
+        // and a new key throws; deleting does not make room
+        // (slots are never compacted, so tombstones count),
+        // exactly as the pre-index scan behaved.
+        {
+            let map = new_map();
+            let Value::Map(data) = &map else {
+                panic!("map")
+            };
+            for i in 0..MAX_ARRAY {
+                assert!(map_set(data, Value::Num(i as f64), Value::Num(i as f64)).is_ok());
+            }
+            assert!(map_set(data, Value::Num(0.0), Value::Num(-1.0)).is_ok());
+            assert!(map_set(data, Value::Num(-2.0), Value::Num(0.0)).is_err());
+            assert!(map_delete(data, &Value::Num(1.0)));
+            assert!(map_get(data, &Value::Num(1.0)).is_none());
+            assert!(map_set(data, Value::Num(-2.0), Value::Num(0.0)).is_err());
+            assert_eq!(data.borrow().size, MAX_ARRAY - 1);
+        }
+        {
+            let set = new_set();
+            let Value::Set(data) = &set else {
+                panic!("set")
+            };
+            for i in 0..MAX_ARRAY {
+                assert!(set_add(data, Value::Num(i as f64)).is_ok());
+            }
+            assert!(set_add(data, Value::Num(0.0)).is_ok());
+            assert!(set_add(data, Value::Num(-2.0)).is_err());
+            assert!(set_delete(data, &Value::Num(1.0)));
+            assert!(!set_has(data, &Value::Num(1.0)));
+            assert!(set_add(data, Value::Num(-2.0)).is_err());
+            assert_eq!(data.borrow().size, MAX_ARRAY - 1);
+        }
+    }
+
+    #[test]
+    fn pair_index_cap_and_assign_targets() {
+        // The object-builder cap: replacing an existing key at
+        // MAX_ARRAY pairs works, a new key is refused (the
+        // callers turn this into a catchable RangeError).
+        let mut pairs: Vec<(String, Value)> = (0..MAX_ARRAY)
+            .map(|i| (format!("k{i}"), Value::Num(i as f64)))
+            .collect();
+        let mut pair_index = PairIndex::new();
+        assert!(pair_index
+            .set(&mut pairs, "k0".into(), Value::Num(-1.0))
+            .is_ok());
+        assert!(pair_index
+            .set(&mut pairs, "new".into(), Value::Num(0.0))
+            .is_err());
+        assert_eq!(pairs.len(), MAX_ARRAY);
+        assert!(matches!(pairs[0].1, Value::Num(n) if n == -1.0));
+
+        // Object.assign onto Map/Set own-props (the indexed
+        // non-Object target arms) and unhashable keys
+        // (location: strict_eq never equates it, so it is not
+        // indexed and duplicates accumulate exactly as the
+        // pre-index scan behaved).
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const m = new Map();
+            Object.assign(m, { a: 1 }, { a: 2, b: 3 });
+            out.push("mapAssign=" + m.a + "/" + m.b + "/" + m.size);
+            const s = new Set();
+            Object.assign(s, { c: 4 });
+            out.push("setAssign=" + s.c + "/" + s.size);
+            const lm = new Map();
+            lm.set(location, 1);
+            lm.set(location, 2);
+            out.push("locKey=" + lm.size + "/" + lm.get(location) + "/" +
+              lm.has(location) + "/" + lm.delete(location));
+            const ls = new Set();
+            ls.add(location);
+            ls.add(location);
+            out.push("locSet=" + ls.size + "/" + ls.has(location));
+            out.push("delMissing=" + m.delete("nope") + "/" + s.delete("nope"));
+            document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "mapAssign=2/3/0 | setAssign=4/0 | locKey=2/undefined/false/false | \
+                 locSet=2/false | delMissing=false/false"
             ),
             "{text}"
         );

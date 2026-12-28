@@ -78,6 +78,49 @@ hex delegations are pinned by foundation's own
   `to_text` and search file-store `escape` use
   `escape_field_replace_chain`; both D-Bus AUTH EXTERNAL
   uid encodings use `hex_encode` (byte-identical).
+### Chief 0041 cycle 2026-12-28 lane 1: Browser -- Map/Set and object-builder quadratics indexed, JSON.parse node cap
+
+- Own JS engine (`crates/crabby-browser/src/js.rs`,
+  AI-assisted, Roshan-directed): `Map`/`Set`
+  get/has/set/add/delete are hash-indexed instead of
+  linear-scanning every slot per call, so building or
+  probing a large collection in a loop is no longer
+  quadratic inside the step budget (which never charged
+  the scans). Slot order, tombstone/iterator behaviour,
+  NaN/-0 key unification, identity keys, and the
+  `MAX_ARRAY` cap (tombstones still count toward it;
+  updating an existing key at the cap still works) are
+  unchanged; set operations and structured-clone
+  Map/Set rebuilds inherit the index. Key hashing is
+  seeded per instance so colliding keys cannot be
+  precomputed offline.
+- Object-building paths that inserted one key at a time
+  with a linear scan per key -- object literal/spread
+  (including array/string spread), `Object.assign`
+  (one index across all sources; a tiny batch onto a
+  huge target stays a scan), `Object.fromEntries`,
+  `Object.groupBy` (`Map.groupBy` via the Map index),
+  and `JSON.parse` objects -- now build through a
+  lazily-built key index with the same first-position /
+  last-value duplicate semantics, and refuse to grow
+  past the `MAX_ARRAY` subset object cap with a
+  catchable `RangeError` (replacing an existing key at
+  the cap still works). Direct `obj[key] = value`
+  assignment on an already-huge object still scans;
+  that needs an object-storage change and is not
+  claimed here.
+- `JSON.parse` charges every parsed value (keys
+  included) against a `MAX_ARRAY` node budget:
+  `response.json()` bodies up to the 4 MiB engine cap
+  could otherwise build multi-million-node values past
+  every collection cap. Duplicate keys now dedupe
+  (last value wins, first position kept, per spec)
+  instead of accumulating shadowed pairs. Covered by
+  `map_and_set_lookups_are_indexed_not_quadratic`,
+  `object_builders_are_indexed_not_quadratic`,
+  `json_parse_node_cap_and_duplicate_keys`, and
+  `map_and_set_cap_counts_tombstones`, and
+  `pair_index_cap_and_assign_targets`.
 
 ### Chief 2341 cycle 2026-12-27 lane 5: Shell/Search/notifications -- quadratic and hostile-amplification bundle
 
