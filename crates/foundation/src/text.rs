@@ -696,6 +696,15 @@ pub fn plain_uint(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s.len() == 1 || !s.starts_with('0'))
 }
 
+/// Reject a flag or field given more than once.
+pub fn reject_duplicate(seen: bool, name: &str) -> Result<(), String> {
+    if seen {
+        Err(format!("{name} given more than once"))
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -704,9 +713,9 @@ mod tests {
         escape_field, escape_field_replace_chain, escape_pipe_comma_field, escape_pipe_field,
         find_bytes, finite_clamp, fold_line, hex_encode, is_format_char, json_quote, money,
         one_of_field, parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
-        parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, skip_ws, unescape_field,
-        unhex, url_encode, utf8_len, valid_record_text, valid_record_text_short, valid_store_text,
-        valid_store_text_short, wide, write_json_string, yes_no_field,
+        parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, reject_duplicate, skip_ws,
+        unescape_field, unhex, url_encode, utf8_len, valid_record_text, valid_record_text_short,
+        valid_store_text, valid_store_text_short, wide, write_json_string, yes_no_field,
     };
 
     #[test]
@@ -1210,6 +1219,15 @@ mod tests {
         assert_eq!(money(5, "USD"), "USD 0.05");
         assert_eq!(money(100, "EUR"), "EUR 1.00");
         assert_eq!(money(123_456, "USD"), "USD 1234.56");
+    }
+
+    #[test]
+    fn reject_duplicate_rejects_seen_only() {
+        assert_eq!(reject_duplicate(false, "--flag"), Ok(()));
+        assert_eq!(
+            reject_duplicate(true, "--flag"),
+            Err("--flag given more than once".to_string())
+        );
     }
 
     #[test]
