@@ -1867,9 +1867,12 @@ fn replay_overrides(
     // First row per id still wins.
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (id, kind) in rows {
-        if !seen.insert(id.clone()) {
+        // Contains-then-insert: duplicate rows allocate
+        // nothing for the seen-set (chief1111, Remy note).
+        if seen.contains(&id) {
             continue;
         }
+        seen.insert(id.clone());
         let Some(value) = overrides.get(&id) else {
             continue;
         };
@@ -1973,7 +1976,21 @@ fn text_overlay_known(
                 lines[i] = format!("{key}={translated}");
             }
             None if extra_prefixes.iter().any(|p| key.starts_with(p)) => {
-                first_line.insert(key.clone(), lines.len());
+                // Index the appended line under the key a
+                // rescan would derive from it (trimmed, before
+                // the first '='), not the raw override key
+                // (chief1111, Remy #2356 note): a whitespace-
+                // padded or '='-carrying extra-prefix key was
+                // findable/replaceable by a later identical
+                // override only through this index, where the
+                // old rescan appended again. Lookup above
+                // still uses the raw key, as the rescan did.
+                let derived = key
+                    .split_once('=')
+                    .map_or(key.as_str(), |(k, _)| k)
+                    .trim()
+                    .to_string();
+                first_line.entry(derived).or_insert(lines.len());
                 lines.push(format!("{key}={value}"));
             }
             None => {}
@@ -4016,5 +4033,32 @@ mod chief1011_tests {
         })
         .unwrap();
         assert!(applied.is_empty(), "{applied:?}");
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_overlay_appended_key_index_matches_rescan() {
+        // Remy #2356 note: a whitespace-padded or
+        // '='-carrying extra-prefix key appends again on a
+        // later identical override (the rescan never matched
+        // it), while the plain derived key replaces the
+        // first appended line carrying that derived key
+        // (monitor.b=x=3), exactly as the rescan did.
+        let overrides = StoredOverrides(vec![
+            (" monitor.a ".into(), "1".into()),
+            (" monitor.a ".into(), "2".into()),
+            ("monitor.b=x".into(), "3".into()),
+            ("monitor.b=x".into(), "4".into()),
+            ("monitor.b".into(), "5".into()),
+        ]);
+        let out = text_overlay_known("enabled=true", &overrides, &["monitor.", " monitor."]);
+        assert_eq!(
+            out,
+            "enabled=true\n monitor.a =1\n monitor.a =2\nmonitor.b=5\nmonitor.b=x=4"
+        );
     }
 }

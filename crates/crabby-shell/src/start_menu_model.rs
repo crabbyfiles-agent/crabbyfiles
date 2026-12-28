@@ -444,18 +444,13 @@ impl StartPins {
                             // Dedup within the folder line too
                             // (proof21): "a,a,b" kept a twice and
                             // ungroup duplicated its grid cell.
-                            let mut seen_apps: Vec<String> = Vec::new();
+                            let mut seen_apps: std::collections::HashSet<String> =
+                                std::collections::HashSet::new();
                             let app_ids: Vec<String> = apps
                                 .split(',')
                                 .filter_map(|a| clean_id(&unesc(a)))
                                 .filter(|a| s.is_pinned(a) && s.folder_of(a).is_none())
-                                .filter(|a| {
-                                    let first = !seen_apps.contains(a);
-                                    if first {
-                                        seen_apps.push(a.clone());
-                                    }
-                                    first
-                                })
+                                .filter(|a| seen_apps.insert(a.clone()))
                                 .take(MAX_FOLDER_APPS)
                                 .collect();
                             if app_ids.len() >= 2 && !s.folders.iter().any(|f| f.id == id) {
@@ -488,11 +483,21 @@ impl StartPins {
             .collect();
         let mut seen = BTreeSet::new();
         let mut rebuilt = Vec::new();
+        // Indexes (chief1111): the stored order line is
+        // unbounded, and folder/pin resolution rescanned
+        // both lists per entry. is_pinned canonicalizes
+        // (clean_id) before matching, so the pin set is
+        // consulted through the same canonical form.
+        let folder_ids: std::collections::HashSet<&str> =
+            s.folders.iter().map(|f| f.id.as_str()).collect();
+        let pin_ids: std::collections::HashSet<&str> =
+            s.pins.iter().map(|p| p.app_id.as_str()).collect();
         for o in order {
             let resolves = if let Some(fid) = o.strip_prefix("folder:") {
-                s.folders.iter().any(|f| f.id == fid)
+                folder_ids.contains(fid)
             } else {
-                s.is_pinned(&o) && !in_folder.contains(o.as_str())
+                clean_id(&o).is_some_and(|id| pin_ids.contains(id.as_str()))
+                    && !in_folder.contains(o.as_str())
             };
             if resolves && seen.insert(o.clone()) {
                 rebuilt.push(o);
@@ -1340,5 +1345,24 @@ mod proof25_tests {
             hits,
             ["exact1", "exact2", "prefix", "word", "substr", "subseq"]
         );
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_order_rebuild_dedupes_and_resolves() {
+        let mut text = String::from(
+            "crabby-start-pins\t1\npin\tfiles\tFiles\npin\tterm\tTerm\npin\tnotes\tNotes\n",
+        );
+        text.push_str("folder\tf1\tGroup\tterm,notes,term\n");
+        // Stored order: folder member top-level, duplicates,
+        // unknowns.
+        text.push_str("order\tterm,folder:f1,files,files,ghost,folder:f1\n");
+        let pins = StartPins::from_text(&text);
+        assert_eq!(pins.order, ["folder:f1", "files"]);
+        assert_eq!(pins.folders()[0].app_ids, ["term", "notes"]);
     }
 }

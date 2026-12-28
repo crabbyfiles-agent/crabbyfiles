@@ -1213,6 +1213,20 @@ impl NotificationsSettings {
                 "focus schedule",
             );
         }
+        // Folded profile-id index (chief1111): profile()
+        // rescans the pub profile list per schedule (and
+        // again for manual/session below), so a forged
+        // over-cap profile list made validate quadratic
+        // even though the profile loop itself breaks.
+        // eq_ignore_ascii_case against the trimmed query is
+        // exactly folded-set membership.
+        let profile_ids: std::collections::HashSet<String> = self
+            .focus
+            .profiles
+            .iter()
+            .map(|p| p.id.to_ascii_lowercase())
+            .collect();
+        let known_profile = |id: &str| profile_ids.contains(&id.trim().to_ascii_lowercase());
         for schedule in &self.focus.schedules {
             if schedules_over_cap {
                 break;
@@ -1224,7 +1238,7 @@ impl NotificationsSettings {
                     format!("invalid schedule id {:?}", schedule.id),
                 ));
             }
-            if self.focus.profile(&schedule.profile_id).is_none() {
+            if !known_profile(&schedule.profile_id) {
                 errors.push(ConfigError::new(
                     format!("{base}.profile"),
                     format!(
@@ -1309,7 +1323,7 @@ impl NotificationsSettings {
         // unknown id is still refused here.
         if self.focus.manual_dnd_until_unix.is_some() {
             if let Some(id) = &self.focus.manual_profile_id {
-                if self.focus.profile(id).is_none() {
+                if !known_profile(id) {
                     errors.push(ConfigError::new(
                         "focus.manual_profile",
                         format!("manual do not disturb references unknown profile {id:?}"),
@@ -1318,7 +1332,7 @@ impl NotificationsSettings {
             }
         }
         if let Some(session) = &self.focus.active_session {
-            if self.focus.profile(&session.profile_id).is_none() {
+            if !known_profile(&session.profile_id) {
                 errors.push(ConfigError::new(
                     "focus.session.profile",
                     format!(
@@ -1405,10 +1419,16 @@ impl NotificationsSettings {
         for profile in &mut self.focus.profiles {
             profile.id = profile.id.trim().to_ascii_lowercase();
             profile.name = profile.name.trim().to_string();
+            // Set membership (chief1111): allowed lists are
+            // uncapped per profile, so the Vec contains scan
+            // was quadratic; output is sorted below either
+            // way, first spelling kept.
+            let mut seen_allowed: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             let mut allowed: Vec<String> = Vec::new();
             for app_id in &profile.allowed_app_ids {
                 let key = app_id.trim().to_ascii_lowercase();
-                if !allowed.contains(&key) {
+                if seen_allowed.insert(key.clone()) {
                     allowed.push(key);
                 }
             }
@@ -5422,5 +5442,52 @@ mod lock_badges_evaluate_tests {
         assert!(!s.apps[0].show_on_lock_screen);
         let dup = "version=1\napp.Foo.enabled=false\nAPP.foo.enabled=true\n";
         assert!(NotificationsSettings::from_config_text(dup).is_err());
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_normalized_allowed_and_profile_index() {
+        let mut s = NotificationsSettings::default();
+        let mut profile = FocusProfile::new("work", "Work", FocusKind::Work);
+        profile.allowed_app_ids = (0..5000).map(|i| format!(" App{} ", i % 50)).collect();
+        s.focus.profiles.push(profile);
+        // Schedule references the profile padded/upper-case:
+        // known, exactly as profile() answered.
+        s.focus.schedules.push(FocusSchedule {
+            id: "s1".into(),
+            profile_id: " WORK ".into(),
+            enabled: false,
+            weekdays_mask: 0x1f,
+            start: TimeOfDay::from_minutes(540).unwrap(),
+            end: TimeOfDay::from_minutes(1020).unwrap(),
+        });
+        let errors = s.validate();
+        assert!(
+            !errors
+                .iter()
+                .any(|e| e.message.contains("unknown focus profile")),
+            "{errors:?}"
+        );
+        let s = s.normalized();
+        assert_eq!(s.focus.profiles[0].allowed_app_ids.len(), 50);
+        assert_eq!(s.focus.profiles[0].allowed_app_ids[0], "app0");
+        // Unknown profile still refused.
+        let mut s = NotificationsSettings::default();
+        s.focus.schedules.push(FocusSchedule {
+            id: "s1".into(),
+            profile_id: "ghost".into(),
+            enabled: false,
+            weekdays_mask: 0x1f,
+            start: TimeOfDay::from_minutes(540).unwrap(),
+            end: TimeOfDay::from_minutes(1020).unwrap(),
+        });
+        assert!(s
+            .validate()
+            .iter()
+            .any(|e| e.message.contains("unknown focus profile")));
     }
 }

@@ -1736,7 +1736,6 @@ fn toggle(
     r
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Look up `nid` through a previously built id->index map,
 /// revalidating the indexed slot: if the center was mutated
 /// after the index was built (dismiss/remove inline in a
@@ -1753,6 +1752,7 @@ fn indexed_notification<'a>(
         .filter(|item| item.id == nid)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_inbox(
     app: &mut App,
     text: &Text,
@@ -6520,9 +6520,11 @@ mod chief1011_tests {
         // later slot now holds a different notification.
         let shifted = &items[1..];
         for n in shifted {
+            // Every shifted slot holds the *next* notification
+            // (or is out of range), so a revalidated lookup
+            // misses outright -- never the wrong card.
             assert!(
-                indexed_notification(shifted, &index, n.id).is_none()
-                    || indexed_notification(shifted, &index, n.id).map(|x| x.id) == Some(n.id),
+                indexed_notification(shifted, &index, n.id).is_none(),
                 "stale index returned the wrong card for {}",
                 n.id
             );

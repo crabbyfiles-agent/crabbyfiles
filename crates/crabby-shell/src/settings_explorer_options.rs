@@ -217,13 +217,18 @@ pub struct FolderViewMemory {
 
 impl FolderViewMemory {
     pub fn validate(&self) -> Result<(), ExplorerError> {
-        for (i, entry) in self.entries.iter().enumerate() {
+        // Hash set (chief1111): entries is pub and validate
+        // has no cap check, so the prefix scan was
+        // quadratic on a forged list. First error (invalid
+        // before duplicate, in list order) is unchanged.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for entry in &self.entries {
             if !valid_path(&entry.path) {
                 return Err(ExplorerError::InvalidPath(entry.path.clone()));
             }
             // Duplicate paths are ambiguous: recall serves the
             // first while serialization emits both.
-            if self.entries[..i].iter().any(|e| e.path == entry.path) {
+            if !seen.insert(entry.path.as_str()) {
                 return Err(ExplorerError::DuplicatePath(entry.path.clone()));
             }
         }
@@ -1062,5 +1067,35 @@ mod chief0311_tests {
             FolderViewMode::Details
         );
         assert_eq!(skipped, 203);
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_validate_first_error_order() {
+        let entry = |path: &str| FolderViewEntry {
+            path: path.into(),
+            view_mode: FolderViewMode::Details,
+            sort_key: SortKey::Name,
+            ascending: true,
+        };
+        let mut memory = FolderViewMemory {
+            entries: (0..5000).map(|i| entry(&format!("/tmp/f{i}"))).collect(),
+        };
+        assert!(memory.validate().is_ok());
+        memory.entries.push(entry("/tmp/f0"));
+        assert!(matches!(
+            memory.validate(),
+            Err(ExplorerError::DuplicatePath(p)) if p == "/tmp/f0"
+        ));
+        // Invalid path before the duplicate still wins.
+        memory.entries.insert(0, entry("bad\u{1}path"));
+        assert!(matches!(
+            memory.validate(),
+            Err(ExplorerError::InvalidPath(_))
+        ));
     }
 }

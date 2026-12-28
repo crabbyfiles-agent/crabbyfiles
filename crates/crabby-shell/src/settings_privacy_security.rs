@@ -2389,7 +2389,8 @@ impl PrivacySecuritySettings {
                 "No password is required when the device wakes",
             ));
         }
-        let mut seen: Vec<(&str, PermissionKind)> = Vec::new();
+        let mut seen: std::collections::HashSet<(&str, PermissionKind)> =
+            std::collections::HashSet::new();
         for g in &self.app_grants {
             if !valid_app_id(&g.app_id) {
                 issues.push(Issue::error(
@@ -2410,7 +2411,7 @@ impl PrivacySecuritySettings {
                     ),
                 ));
             } else {
-                seen.push((&g.app_id, g.kind));
+                seen.insert((g.app_id.as_str(), g.kind));
             }
             if g.kind != PermissionKind::Files && g.scope.is_some() {
                 issues.push(Issue::error(
@@ -4503,6 +4504,32 @@ mod proof26_tests {
         assert_ne!(
             s.check_app_at("org.example.Files", PermissionKind::Files, None, 0),
             Access::Allowed
+        );
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_validate_duplicate_grants() {
+        let mut s = PrivacySecuritySettings::default();
+        s.app_grants = (0..5000)
+            .map(|i| AppGrant {
+                app_id: format!("app{}", i % 10),
+                kind: PermissionKind::Camera,
+                decision: Decision::Ask,
+                scope: None,
+            })
+            .collect();
+        let issues = s.validate(0);
+        assert_eq!(
+            issues
+                .iter()
+                .filter(|i| i.code == "duplicate-app-grant")
+                .count(),
+            4990
         );
     }
 }

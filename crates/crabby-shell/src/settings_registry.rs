@@ -5269,3 +5269,25 @@ mod chief1011_tests {
         assert_eq!(text_overlay("a=1\nb=2\n", &[]), "a=1\nb=2");
     }
 }
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_overlay_rejects_padded_and_equals_keys() {
+        // Registry overlay validates keys before indexing
+        // (Remy #2356 note): padded/'=' keys never append,
+        // so they cannot become findable later either.
+        let out = text_overlay(
+            "a=1",
+            &[
+                (" b ".into(), "2".into()),
+                ("c=d".into(), "3".into()),
+                ("b".into(), "4".into()),
+                ("b".into(), "5".into()),
+            ],
+        );
+        assert_eq!(out, "a=1\nb=5");
+    }
+}

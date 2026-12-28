@@ -1233,14 +1233,23 @@ pub fn parse_passwd(text: &str) -> Vec<Account> {
         if f.len() < 4 {
             continue;
         }
-        let name_claimed = !claimed_names.insert(f[0]);
+        // Only identities that could ever be accepted need
+        // claiming (chief1111): an empty/control/whitespace
+        // name and an out-of-range uid are rejected on every
+        // later row too, so claiming them only grew the sets
+        // with the hostile file. Claimed uids are now
+        // bounded by the accepted 1000..60000 range; valid
+        // names from malformed rows still claim, as before.
+        let name_claimed = !f[0].is_empty()
+            && !f[0].chars().any(|c| c.is_control() || c.is_whitespace())
+            && !claimed_names.insert(f[0]);
         let ids = match (canonical(f[2]), canonical(f[3])) {
             (Some(uid), Some(gid)) => Some((uid, gid)),
             _ => None,
         };
         let uid_claimed = match ids {
-            Some((uid, _)) => !claimed_uids.insert(uid),
-            None => false,
+            Some((uid, _)) if (1000..60000).contains(&uid) => !claimed_uids.insert(uid),
+            _ => false,
         };
         if f.len() != 7 || name_claimed || uid_claimed {
             continue;
@@ -1948,9 +1957,8 @@ pub fn snapshot() -> Snapshot {
         }
     }
     // Printers (CUPS).
-    let cups_conf =
-        crate::read_text_capped(Path::new("/etc/cups/printers.conf"), 4 * 1024 * 1024)
-            .unwrap_or_default();
+    let cups_conf = crate::read_text_capped(Path::new("/etc/cups/printers.conf"), 4 * 1024 * 1024)
+        .unwrap_or_default();
     let printers = parse_cups_printers(&cups_conf);
     let system_default_printer = [
         home.join(".cups/lpoptions"),
@@ -1958,8 +1966,7 @@ pub fn snapshot() -> Snapshot {
     ]
     .iter()
     .find_map(|p| {
-        crate::read_text_capped(p, 1024 * 1024)
-            .and_then(|t| parse_lpoptions_default(&t))
+        crate::read_text_capped(p, 1024 * 1024).and_then(|t| parse_lpoptions_default(&t))
     });
     // Startup entries (user autostart; system count for context).
     let mut autostart = Vec::new();
@@ -2064,17 +2071,16 @@ pub fn snapshot() -> Snapshot {
         .ok()
         .filter(|v| !v.trim().is_empty())
         .or_else(|| {
-            crate::read_text_capped(Path::new("/etc/locale.conf"), 64 * 1024)
-                .and_then(|t| {
-                    t.lines().find_map(|l| {
-                        l.trim()
-                            .strip_prefix("LANG=")
-                            .map(|v| v.trim().trim_matches('"').to_string())
-                    })
+            crate::read_text_capped(Path::new("/etc/locale.conf"), 64 * 1024).and_then(|t| {
+                t.lines().find_map(|l| {
+                    l.trim()
+                        .strip_prefix("LANG=")
+                        .map(|v| v.trim().trim_matches('"').to_string())
                 })
+            })
         });
-    let keymap = crate::read_text_capped(Path::new("/etc/vconsole.conf"), 64 * 1024)
-        .and_then(|t| {
+    let keymap =
+        crate::read_text_capped(Path::new("/etc/vconsole.conf"), 64 * 1024).and_then(|t| {
             t.lines().find_map(|l| {
                 l.trim()
                     .strip_prefix("KEYMAP=")
@@ -5260,11 +5266,9 @@ pub fn set_default_app_mimes(mimes: &[&str], desktop_id: &str) -> std::io::Resul
     // Present-but-unreadable/oversize must not fall back to
     // empty and be overwritten, wiping every other default;
     // only a missing mimeapps.list starts empty.
-    let Some(mut text) = crate::read_text_capped(&path, 1024 * 1024).or_else(|| {
-        std::fs::symlink_metadata(&path)
-            .is_err()
-            .then(String::new)
-    }) else {
+    let Some(mut text) = crate::read_text_capped(&path, 1024 * 1024)
+        .or_else(|| std::fs::symlink_metadata(&path).is_err().then(String::new))
+    else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "mimeapps.list unreadable or oversize; refusing to overwrite it",
@@ -5283,11 +5287,9 @@ pub fn reset_default_apps() -> std::io::Result<()> {
     // Present-but-unreadable/oversize must not fall back to
     // empty and be overwritten, wiping every other default;
     // only a missing mimeapps.list starts empty.
-    let Some(mut text) = crate::read_text_capped(&path, 1024 * 1024).or_else(|| {
-        std::fs::symlink_metadata(&path)
-            .is_err()
-            .then(String::new)
-    }) else {
+    let Some(mut text) = crate::read_text_capped(&path, 1024 * 1024)
+        .or_else(|| std::fs::symlink_metadata(&path).is_err().then(String::new))
+    else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "mimeapps.list unreadable or oversize; refusing to overwrite it",
@@ -8929,5 +8931,27 @@ mod chief1011_tests {
         assert_eq!(accounts.len(), 512);
         assert_eq!(accounts[0].uid, 1000);
         assert_eq!(accounts[511].uid, 1511);
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_passwd_claimed_identities() {
+        // A valid name on a malformed/out-of-range row still
+        // claims the name; a duplicate in-range uid claims
+        // against the later row; out-of-range uids never
+        // become acceptable by repetition.
+        let text = "claimed:x:10:10:C:/home/c:/bin/bash\n\
+                    claimed:x:1000:1000:C:/home/c:/bin/bash\n\
+                    first:x:1001:1001:F:/home/f:/bin/bash\n\
+                    second:x:1001:1001:S:/home/s:/bin/bash\n\
+                    low:x:10:10:L:/home/l:/bin/bash\n\
+                    low2:x:10:10:L:/home/l:/bin/bash\n";
+        let accounts = parse_passwd(text);
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].name, "first");
     }
 }
