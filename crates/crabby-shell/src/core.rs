@@ -3096,9 +3096,23 @@ impl LaunchHistory {
         if installed_execs.is_empty() {
             return 0;
         }
+        // At most MAX_LAUNCH_HISTORY record execs can match,
+        // so one pass over the installed list against that set
+        // replaces a slice rescan per record (records x
+        // installed). Exact-match semantics unchanged.
+        let record_execs: std::collections::HashSet<&str> =
+            self.records.iter().map(|r| r.exec.as_str()).collect();
+        let mut matched: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for exec in installed_execs {
+            if record_execs.contains(exec) {
+                matched.insert(exec);
+                if matched.len() == record_execs.len() {
+                    break;
+                }
+            }
+        }
         let before = self.records.len();
-        self.records
-            .retain(|r| installed_execs.contains(&r.exec.as_str()));
+        self.records.retain(|r| matched.contains(r.exec.as_str()));
         before - self.records.len()
     }
 
@@ -4558,5 +4572,32 @@ mod proof26_tests {
         );
         assert_eq!(l.prune(&["a"]), 1);
         assert!(l.positions.contains_key("a"));
+    }
+}
+
+#[cfg(test)]
+mod chief0741_tests {
+    use super::*;
+
+    #[test]
+    fn chief0741_launch_history_prune_matched_set() {
+        let mut h = LaunchHistory::new();
+        for exec in ["files", "mail", "gone"] {
+            assert!(h.record(exec, 100));
+        }
+        // Empty installed list prunes nothing (discovery
+        // failure must not wipe history).
+        assert_eq!(h.prune(&[]), 0);
+        assert_eq!(h.len(), 3);
+        // Matches at the end of a huge installed list, with
+        // duplicates and a padded look-alike that must not
+        // match (exact exec strings only).
+        let mut installed: Vec<String> = (0..20_000).map(|i| format!("other{i}")).collect();
+        installed.push(" mail ".into());
+        installed.push("files".into());
+        installed.push("files".into());
+        let refs: Vec<&str> = installed.iter().map(|s| s.as_str()).collect();
+        assert_eq!(h.prune(&refs), 2);
+        assert_eq!(h.records()[0].exec, "files");
     }
 }

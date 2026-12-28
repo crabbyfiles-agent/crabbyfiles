@@ -4839,5 +4839,25 @@ mod chief0641_tests {
         let off: std::collections::HashSet<String> =
             ["m\u{200b}ail".to_string()].into_iter().collect();
         assert_eq!(c.purge_digest_summaries_for_apps(&off), 0);
+        // Paren-containing id: the batched length-slice check
+        // matches the single-app `(id)` marker exactly,
+        // including a suffix look-alike that must not purge.
+        c.post_reserved(
+            NewNotification::new(
+                DIGEST_APP_ID,
+                DIGEST_APP_NAME,
+                "summary",
+                "Odd (a(b) (1):\n  hi",
+            ),
+            NOW,
+            DIGEST_APP_ID,
+        )
+        .unwrap();
+        let off: std::collections::HashSet<String> = ["x(b".to_string()].into_iter().collect();
+        assert_eq!(c.purge_digest_summaries_for_apps(&off), 0);
+        assert_eq!(c.items().len(), 1);
+        let off: std::collections::HashSet<String> = ["a(b".to_string()].into_iter().collect();
+        assert_eq!(c.purge_digest_summaries_for_apps(&off), 1);
+        assert!(c.items().is_empty());
     }
 }

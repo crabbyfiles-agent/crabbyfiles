@@ -924,7 +924,10 @@ impl SearchHistory {
     /// Drop entries older than the retention window. Returns count.
     pub fn prune(&mut self, settings: &HistorySettings, now_unix: i64) -> usize {
         let before = self.entries.len();
-        let cutoff = now_unix - i64::from(settings.retention_days) * 86_400;
+        // Saturating: a forged/backdated `now_unix` near
+        // i64::MIN must not overflow (debug panic; release
+        // wrap would prune everything).
+        let cutoff = now_unix.saturating_sub(i64::from(settings.retention_days) * 86_400);
         self.entries.retain(|e| e.unix_secs >= cutoff);
         self.entries.truncate(settings.max_entries.max(1) as usize);
         before - self.entries.len()
@@ -1297,7 +1300,10 @@ impl PermissionHistory {
     }
     pub fn prune(&mut self, settings: &PermissionHistorySettings, now_unix: i64) -> usize {
         let before = self.entries.len();
-        let cutoff = now_unix - i64::from(settings.retention_days) * 86_400;
+        // Saturating: a forged/backdated `now_unix` near
+        // i64::MIN must not overflow (debug panic; release
+        // wrap would prune everything).
+        let cutoff = now_unix.saturating_sub(i64::from(settings.retention_days) * 86_400);
         self.entries.retain(|e| e.unix_secs >= cutoff);
         self.entries.truncate(settings.max_entries.max(1) as usize);
         before - self.entries.len()
@@ -3857,5 +3863,53 @@ mod proof29_tests {
         assert!(!glob_match(&"a".repeat(513), &"a".repeat(513)));
         assert!(glob_match("\u{130}", "i\u{307}"));
         assert!(!glob_match("*a*a*a*b", &"a".repeat(4097)));
+    }
+}
+
+#[cfg(test)]
+mod chief0741_tests {
+    use super::*;
+
+    #[test]
+    fn chief0741_history_prune_cutoff_saturates() {
+        let settings = HistorySettings {
+            retention_days: 3650,
+            max_entries: 10,
+            ..Default::default()
+        };
+        let mut h = SearchHistory::default();
+        assert!(h.record(
+            &settings,
+            false,
+            SearchHistoryEntry {
+                query: "report".into(),
+                unix_secs: 0,
+                source: SearchSource::Files,
+                result_count: 1,
+                opened_path: None,
+            },
+        ));
+        // Backdated clock at the i64 floor: cutoff saturates
+        // instead of wrapping past the entry and pruning it.
+        assert_eq!(h.prune(&settings, i64::MIN), 0);
+        assert_eq!(h.entries().len(), 1);
+        let perm_settings = PermissionHistorySettings {
+            retention_days: 3650,
+            max_entries: 10,
+            ..Default::default()
+        };
+        let mut ph = PermissionHistory::default();
+        assert!(ph.record(
+            &perm_settings,
+            PermissionHistoryEntry {
+                unix_secs: 0,
+                action: AgentAction::SearchFiles,
+                path: None,
+                decision: Decision::Allow,
+                reason: String::new(),
+            },
+        ));
+        assert_eq!(ph.prune(&perm_settings, i64::MIN), 0);
+        assert_eq!(ph.entries().len(), 1);
     }
 }
