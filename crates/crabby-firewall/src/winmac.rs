@@ -3580,6 +3580,25 @@ mod remy_mustfix_winmac_tests {
             format!("colleague: y:a123 y=1e10 alice:bb {s}"),
             format!("colleague: y:a123 y:1 alice:bb {s}"),
             format!("colleague: y:a123 sealed:1 alice:bb {s}"),
+            // Non-ASCII mixed segment at any run
+            // length / count, and the
+            // nested-assignment judged head: same
+            // judged chain in every sink.
+            format!("colleague: y:a123 \u{fe}123456=2 alice:bb {s}"),
+            format!("colleague: y:a123 1111\u{fe}=2 alice:bb {s}"),
+            format!("colleague: y:a123 1234\u{fe}\u{fe}\u{fe}\u{fe}=2 alice:bb {s}"),
+            format!("colleague: hunterx y=\u{fe}1\u{fe}1\u{fe}1 alice:bb {s}"),
+            format!("colleague: y:123a y=\u{fe}1\u{fe}1\u{fe}1 alice:bb {s}"),
+            format!("colleague: y:a123 a123456=2 alice:bb {s}"),
+            format!("colleague: hunterx y=a1a1a1 alice:bb {s}"),
+            format!("colleague: y:1=2 y=1e2 alice:bb {s}"),
+            format!("colleague: y:1=2 user@example.com alice:bb {s}"),
+            format!("colleague: x=y:1=2 y=1e2 alice:bb {s}"),
+            format!("colleague: y:12=34 y=1e2 alice:bb {s}"),
+            format!("colleague: x=1=2 y=1e2 alice:bb {s}"),
+            format!("colleague: y:a=b y=1e2 alice:bb {s}"),
+            format!("colleague: y:\u{967}=\u{968} y=1e2 alice:bb {s}"),
+            format!("colleague: example.com:8080 y=1e2 alice:bb {s}"),
         ] {
             assert!(has_secret_assignment(&case), "gate parity {case:?}");
             assert!(!sanitize_excerpt(&case, 300).contains(&s));
@@ -3791,6 +3810,12 @@ mod remy_mustfix_winmac_tests {
             "colleague: y:a123 1=2 paris",
             "colleague: y:a123 y=1e2 paris",
             "colleague: y:a123 y:1 paris",
+            "colleague: y:a123 \u{fe}123456=2 paris",
+            "colleague: y:1=2 y=1e2 paris",
+            "colleague: y:1=2 user@example.com paris",
+            "colleague: theme=dark=blue y=1e2 alice:bb",
+            "colleague: y:dark=blue y=1e2 alice:bb",
+            "colleague: example.com:8080 y=1e2 paris",
         ] {
             assert!(
                 !has_secret_assignment(innocent),
