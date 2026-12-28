@@ -174,12 +174,13 @@ fn central_entries(data: &[u8]) -> Result<Vec<CentralEntry>> {
         return Err(ArchiveError::Unsupported("zip64"));
     }
     // Bound the reservation by the declared directory size
-    // (every central entry is at least its 46-byte fixed part):
-    // a tiny file declaring 65k entries must not reserve for
+    // (every central entry is at least its 46-byte fixed part)
+    // and by the file itself: a tiny file declaring 65k entries
+    // and a multi-megabyte directory must not reserve for
     // them. Entries physically present beyond a lying cd_size
     // still parse; the vec just grows.
     let cd_size = u32le(data, eocd + 12)? as usize;
-    let mut entries = Vec::with_capacity(total.min(cd_size / 46));
+    let mut entries = Vec::with_capacity(total.min(cd_size.min(data.len()) / 46));
     let mut pos = cd_offset as usize;
     for _ in 0..total {
         if data.get(pos..pos + 4) != Some(b"PK\x01\x02") {
@@ -1260,5 +1261,26 @@ mod tests {
         zip[pos] ^= 0xFF;
         let err = decrypt_zip_entry(&zip, 0, b"pw").unwrap_err();
         assert!(err.to_string().contains("corrupt"), "{err}");
+    }
+
+    #[test]
+    fn chief0741_central_entries_lying_cd_size_still_parses() {
+        // One physical central entry; EOCD declares a huge
+        // cd_size. The reservation is bounded by the file
+        // itself, and parsing is unchanged.
+        let mut data = Vec::new();
+        let mut central = vec![0u8; 46];
+        central[0..4].copy_from_slice(b"PK\x01\x02");
+        data.extend_from_slice(&central);
+        let cd_offset = 0u32;
+        let mut eocd = vec![0u8; 22];
+        eocd[0..4].copy_from_slice(b"PK\x05\x06");
+        eocd[8..10].copy_from_slice(&1u16.to_le_bytes());
+        eocd[10..12].copy_from_slice(&1u16.to_le_bytes());
+        eocd[12..16].copy_from_slice(&3_000_000u32.to_le_bytes());
+        eocd[16..20].copy_from_slice(&cd_offset.to_le_bytes());
+        data.extend_from_slice(&eocd);
+        let entries = central_entries(&data).unwrap();
+        assert_eq!(entries.len(), 1);
     }
 }

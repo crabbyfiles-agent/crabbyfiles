@@ -35,7 +35,7 @@
 //!   writes another OS's bin metadata, and the app still sends
 //!   deletions through the OS on Windows/macOS.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -386,31 +386,21 @@ pub struct PruneCandidate {
     pub reason: PruneReason,
 }
 
-/// Identity tuple a prune candidate is re-checked against:
-/// (name_os, original_path, deletion_date, bytes).
-type PruneMatchKey = (OsString, PathBuf, String, u64);
-
-fn prune_match_key(candidate: &PruneCandidate) -> PruneMatchKey {
-    (
-        candidate.name_os.clone(),
-        candidate.original_path.clone(),
-        candidate.deletion_date.clone(),
-        candidate.bytes,
-    )
-}
-
-fn prune_match_set(current: &[TrashEntry]) -> HashSet<PruneMatchKey> {
-    current
-        .iter()
-        .map(|e| {
-            (
-                e.item.name_os.clone(),
-                e.item.original_path.clone(),
-                e.item.deletion_date.clone(),
-                e.size.bytes,
-            )
-        })
-        .collect()
+/// Live revalidation of one prune candidate immediately before
+/// deletion: re-read its `.trashinfo` and re-size its payload
+/// and compare against the reviewed key. A listing snapshot
+/// taken at the start of the apply would delete an item whose
+/// size (or identity) changed after an earlier candidate in
+/// the same plan was deleted; re-reading the whole root per
+/// candidate is candidates x entries. This reads only the
+/// candidate itself.
+fn prune_candidate_still_matches(trash: &Trash, candidate: &PruneCandidate) -> bool {
+    let Some(item) = trash.read_item(&candidate.name_os) else {
+        return false;
+    };
+    item.original_path == candidate.original_path
+        && item.deletion_date == candidate.deletion_date
+        && trash_payload_size(&item.trashed_path, TRASH_SIZE_MAX_ENTRIES).bytes == candidate.bytes
 }
 
 /// A prune plan: exactly the items execution may delete.
@@ -1266,21 +1256,16 @@ impl Trash {
             ));
         }
         // The fingerprint binds the reviewed plan; re-check each
-        // candidate against the live trash so an item replaced
-        // since review (same name, different payload) is not
-        // deleted under the old confirmation.
-        let current = self.entries(TrashSort::DeletedOldest)?;
-        // Hash the live listing once: rescanning it per
-        // candidate is quadratic on a large trash. A matched
-        // key is consumed only on successful deletion, so a
-        // duplicate candidate still fails as changed (as it
-        // did when the listing was re-read), while a failed
-        // delete leaves the key matchable for a retry row.
-        let mut live = prune_match_set(&current);
+        // candidate live, immediately before deleting it, so an
+        // item replaced since review -- or changed after an
+        // earlier candidate in this same apply -- is not
+        // deleted under the old confirmation. A duplicate
+        // candidate fails as changed (its item is gone); a
+        // failed delete leaves the item matchable for a retry
+        // row.
         let mut report = TrashBatchReport::default();
         for candidate in &plan.candidates {
-            let matches = live.contains(&prune_match_key(candidate));
-            if !matches {
+            if !prune_candidate_still_matches(self, candidate) {
                 report.failed.push((
                     candidate.name.clone(),
                     "changed since the prune plan was reviewed".into(),
@@ -1289,7 +1274,6 @@ impl Trash {
             }
             match self.delete_item_os(&candidate.name_os) {
                 Ok(()) => {
-                    live.remove(&prune_match_key(candidate));
                     report.done.push((
                         candidate.name.clone(),
                         self.files_dir().join(&candidate.name_os),
@@ -2180,13 +2164,13 @@ impl MultiTrash {
             ));
         }
         let mut report = TrashBatchReport::default();
-        // One live listing per root for the whole plan: the
-        // old code re-listed (and re-sized) the root's entire
-        // trash for every candidate -- candidates x entries
-        // directory walks on a large multi-volume trash.
-        // Keys are consumed on successful deletion only, as
-        // in the single-root path.
-        let mut live_by_root: HashMap<PathBuf, HashSet<PruneMatchKey>> = HashMap::new();
+        // Revalidate each candidate live, immediately before
+        // deleting it (single-item read + payload sizing), as
+        // in the single-root path: no per-root listing snapshot
+        // (which would delete an item changed after an earlier
+        // candidate, and cache a transient listing error for
+        // the whole plan), and no re-listing the root's entire
+        // trash per candidate.
         for candidate in &plan.candidates {
             let key = TrashEntryKey {
                 root: candidate.root.clone(),
@@ -2199,16 +2183,7 @@ impl MultiTrash {
                     .push((key.label(), "trash root no longer present".into()));
                 continue;
             };
-            let live = live_by_root
-                .entry(candidate.root.clone())
-                .or_insert_with(|| {
-                    trash
-                        .entries(TrashSort::DeletedOldest)
-                        .map(|current| prune_match_set(&current))
-                        .unwrap_or_default()
-                });
-            let matches = live.contains(&prune_match_key(candidate));
-            if !matches {
+            if !prune_candidate_still_matches(&trash, candidate) {
                 report.failed.push((
                     key.label(),
                     "changed since the prune plan was reviewed".into(),
@@ -2217,9 +2192,6 @@ impl MultiTrash {
             }
             match trash.delete_item_os(&candidate.name_os) {
                 Ok(()) => {
-                    if let Some(live) = live_by_root.get_mut(&candidate.root) {
-                        live.remove(&prune_match_key(candidate));
-                    }
                     report.done.push((
                         key.label(),
                         candidate.root.join("files").join(&candidate.name_os),
@@ -3442,5 +3414,57 @@ mod tests {
                 assert_eq!(parse_deletion_date_at(&written, offset), Some(unix));
             }
         }
+    }
+
+    #[test]
+    fn chief0741_multi_root_prune_revalidates_changed_candidate() {
+        let (base, multi, home_trash, usb_trash) = two_root_fixture("chief0741-prune");
+        seed(
+            &home_trash,
+            &base.join("h"),
+            "old-home.txt",
+            b"1234567890",
+            "2026-01-01T00:00:00",
+        );
+        let usb_item = seed(
+            &usb_trash,
+            &base.join("u"),
+            "old-usb.txt",
+            b"1234567890",
+            "2026-01-02T00:00:00",
+        );
+        let now = parse_deletion_date("2026-12-22T00:00:00").unwrap();
+        let policy = RetentionPolicy {
+            max_items: Some(0),
+            ..Default::default()
+        };
+        let (mut plan, problems) = multi.plan_prune(&policy, now);
+        assert!(problems.is_empty());
+        assert_eq!(plan.candidates.len(), 2);
+        // The USB item changes size after the plan was
+        // reviewed: revalidation immediately before its
+        // deletion must refuse it, while the unchanged home
+        // candidate still deletes. A duplicate row for the
+        // home candidate fails as changed.
+        fs::write(&usb_item.trashed_path, b"changed size!").unwrap();
+        let dup = plan
+            .candidates
+            .iter()
+            .find(|c| c.name == "old-home.txt")
+            .unwrap()
+            .clone();
+        plan.candidates.push(dup);
+        let report = multi.apply_prune(&plan, &plan.fingerprint()).unwrap();
+        assert_eq!(report.done_count(), 1, "{report:?}");
+        assert_eq!(report.failed.len(), 2, "{report:?}");
+        assert!(report
+            .failed
+            .iter()
+            .all(|(_, e)| e.contains("changed since")));
+        let left = usb_trash.list().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].original_name(), "old-usb.txt");
+        assert!(home_trash.list().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&base);
     }
 }
