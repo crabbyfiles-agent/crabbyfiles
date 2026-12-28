@@ -135,7 +135,8 @@ impl Redactor {
     /// matches end to end, multibyte included, however
     /// its spelling splits into words and whatever
     /// separator characters join them (`vault/ref`,
-    /// `vault~ref` and `vault ref` are the same key);
+    /// `vault~ref`, `vault ref`, `vault:ref` and
+    /// `vault=ref` are the same key);
     /// text separator runs of any length join likewise,
     /// since runs are disjoint and scanning one stays
     /// linear in the text.
@@ -1823,18 +1824,27 @@ fn classify_key(
     }
     // Extra keys also match camelCase/compound forms:
     // `myVaultRef:` for extra key `vault_ref`.
+    // First/last-byte gate: exact and prefixed forms share
+    // the extra key's first byte, suffixed forms its last,
+    // so most prefixes skip the per-key string compares
+    // (this runs for every phrase prefix at every boundary).
+    let first_byte = normalized.as_bytes().first().copied();
+    let last_byte = normalized.as_bytes().last().copied();
     if ctx.extra_keys.iter().any(|k| {
-        k == normalized
+        (k.as_bytes().first().copied() == first_byte
+            && (k == normalized
+                || (normalized.len() > k.len()
+                    && normalized.starts_with(k.as_str())
+                    && matches!(
+                        &normalized[k.len()..],
+                        "id" | "key" | "token" | "value" | "secret" | "password" | "code"
+                    ))))
             // Camel/compound forms need a real qualifier:
             // `myVaultRef` / `vault_ref_id` match `vault_ref`,
             // a one-letter affix (`vaultrefx`) does not.
-            || (normalized.len() > k.len() + 1 && normalized.ends_with(k.as_str()))
-            || (normalized.len() > k.len()
-                && normalized.starts_with(k.as_str())
-                && matches!(
-                    &normalized[k.len()..],
-                    "id" | "key" | "token" | "value" | "secret" | "password" | "code"
-                ))
+            || (k.as_bytes().last().copied() == last_byte
+                && normalized.len() > k.len() + 1
+                && normalized.ends_with(k.as_str()))
     }) {
         let kind = if normalized.contains("password") || normalized.contains("passphrase") {
             KeyKind::Password
@@ -1852,6 +1862,7 @@ fn classify_key(
     // Digest context-only parameters: innocent names that
     // are sensitive inside a Digest exchange.
     if ctx.digest_context
+        && normalized.len() <= 9
         && matches!(
             normalized,
             "username"
@@ -1877,10 +1888,14 @@ fn classify_key(
     // Exact table in a hash map: this runs at every word
     // boundary, and a 60-arm string match per key-phrase
     // prefix made separator floods (`a.` repeats) slow.
+    // The pair table gates the hash lookup on the prefix's
+    // first/last bytes (built from the same names, so it
+    // cannot drift): most flood prefixes share no
+    // first/last pair with any exact name.
     static EXACT: std::sync::OnceLock<std::collections::HashMap<&'static str, KeyKind>> =
         std::sync::OnceLock::new();
-    let exact = EXACT
-        .get_or_init(|| {
+    let exact_map = {
+        EXACT.get_or_init(|| {
             let mut map = std::collections::HashMap::new();
             for (names, kind) in [
                 (
@@ -2003,8 +2018,30 @@ fn classify_key(
             }
             map
         })
-        .get(normalized)
-        .copied();
+    };
+    static EXACT_PAIRS: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
+    let exact_pairs = EXACT_PAIRS.get_or_init(|| {
+        let mut pairs = vec![false; 128 * 128];
+        for name in exact_map.keys() {
+            let bytes = name.as_bytes();
+            pairs[bytes[0] as usize * 128 + bytes[bytes.len() - 1] as usize] = true;
+        }
+        pairs
+    });
+    // Longest exact name is 18 bytes; longer prefixes
+    // (compound phrases run to the 128 bound) skip the
+    // hash of the whole prefix.
+    let exact = match (first_byte, last_byte) {
+        (Some(first), Some(last))
+            if normalized.len() <= 18
+                && first < 128
+                && last < 128
+                && exact_pairs[first as usize * 128 + last as usize] =>
+        {
+            exact_map.get(normalized).copied()
+        }
+        _ => None,
+    };
     if let Some(kind) = exact {
         // Explicit-only keys: `key=…`/`response=…` redact,
         // but implicit prose (`key findings`, `auth failed`,
@@ -2090,6 +2127,40 @@ fn classify_key(
         ("otp", KeyKind::Code),
         ("pin", KeyKind::Code),
     ];
+    // Suffix compounds cap at suffix + 16 qualifier bytes
+    // (longest suffix 13), and every suffix ends in one of
+    // these triples: longer/other-ending prefixes cannot
+    // classify here and skip the scan. (The unbounded
+    // `key` compound above is already judged.)
+    if normalized.len() > 29
+        || !matches!(
+            normalized
+                .as_bytes()
+                .get(normalized.len().saturating_sub(3)..),
+            Some(
+                b"ion"
+                    | b"kie"
+                    | b"ase"
+                    | b"ord"
+                    | b"swd"
+                    | b"ode"
+                    | b"key"
+                    | b"als"
+                    | b"ial"
+                    | b"ure"
+                    | b"ret"
+                    | b"ken"
+                    | b"srf"
+                    | b"otp"
+                    | b"uth"
+                    | b"psk"
+                    | b"pwd"
+                    | b"pin"
+            )
+        )
+    {
+        return None;
+    }
     for (suffix, kind) in SUFFIXES {
         if normalized.len() > suffix.len()
             && normalized.len() <= suffix.len() + 16
@@ -3193,13 +3264,21 @@ fn parse_key_value(
 }
 
 /// Separator characters that join key words: every
-/// non-alphanumeric except the value separators
-/// `:`/`=`, quote delimiters and markup brackets, which
-/// terminate a key phrase instead. Admission strips the
-/// same category when normalising extra keys, so the
-/// two judgements cannot drift apart.
+/// non-alphanumeric, terminators (`:`/`=`, quote
+/// delimiters, markup brackets) included. Admission
+/// strips the same category when normalising extra
+/// keys, so the two judgements cannot drift apart:
+/// phrase collection crosses terminators and the
+/// longest-prefix classification plus the value guards
+/// in `parse_key_value` decide whether a crossed
+/// terminator joined a key (`pass:word: …`) or
+/// separated a key from its value (`password: …`).
+/// Folded (fullwidth/curly) and encoded (`%3A`,
+/// `&#58;`, literal `\u003a`) terminators decode to
+/// the same characters in `norm_stream`, so they take
+/// the same path.
 fn is_key_separator(ch: char) -> bool {
-    !ch.is_alphanumeric() && !matches!(ch, ':' | '=' | '"' | '\'' | '`' | '<' | '>')
+    !ch.is_alphanumeric()
 }
 
 /// Match a (possibly spaced/quoted/compound) key followed
@@ -3248,27 +3327,37 @@ fn match_key_value(norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize, usize, 
     }
     // Collect words joined by separator runs: any
     // non-alphanumeric run joins (`api_key`, `x-api-key`,
-    // `pass.word`, `vault/ref`, `vault~ref`), matching
-    // admission, which strips every non-alphanumeric
-    // when normalising — a finite separator list would
-    // admit keys whose own spelling then leaks. Only the
-    // value separators `:`/`=`, quote delimiters and
-    // markup brackets stop the phrase: they terminate a
-    // key rather than join its words.
+    // `pass.word`, `vault/ref`, `vault~ref`), terminators
+    // included (`pass:word`, `vault=ref`, `vault"ref`),
+    // matching admission, which strips every
+    // non-alphanumeric when normalising — a finite
+    // separator list would admit keys whose own spelling
+    // then leaks. Crossing a terminator does not by
+    // itself make the fused phrase a key: prefixes are
+    // tried longest-first below and only a prefix that
+    // classifies, with a value the guards accept, matches.
     // Stack buffers only: this runs at every word boundary
-    // and must not allocate per boundary. Caps derive
-    // from the admitted keys, not from their mere
+    // and must not allocate per boundary. The word cap
+    // derives from the admitted keys, not from their mere
     // presence: every word is at least one normalised
-    // character, so a phrase with more words (or more
-    // normalised characters) than the longest admitted
-    // key can never match it, and a short extra key
-    // leaves the historical built-in caps untouched, so
-    // separator floods stay cheap. The character floor
-    // covers the longest built-in multi-word shapes
-    // (exact keys and suffix-plus-qualifier phrases).
+    // character, so a phrase with more words than the
+    // longest admitted key can never match it, and a short
+    // extra key leaves the historical built-in word cap
+    // untouched, so separator floods stay cheap. Phrase
+    // characters run to the classification bound instead:
+    // compound forms classify past any admitted/exact key
+    // (an extra key plus an `id`/`value`/`code` suffix, an
+    // extra key with a glued qualifier, a qualifier plus
+    // `key`), so a phrase cap derived from the admitted
+    // keys alone would strand those phrases unclassified.
     let word_cap = 16.max(ctx.max_extra_key_chars).min(MAX_EXTRA_KEY_CHARS);
-    let phrase_cap = 29.max(ctx.max_extra_key_chars);
+    let phrase_cap = MAX_EXTRA_KEY_CHARS;
     let mut words = [(0usize, 0usize); MAX_EXTRA_KEY_CHARS];
+    // Separator run after each word contained a terminator
+    // (`:`/`=`/quote/bracket): the whole-consumption guard
+    // below only re-judges a shorter prefix when the
+    // winning phrase actually crossed one past it.
+    let mut terminator_after = [false; MAX_EXTRA_KEY_CHARS];
     let mut word_count = 0usize;
     let mut phrase_chars = 0usize;
     while word_count < word_cap {
@@ -3287,10 +3376,11 @@ fn match_key_value(norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize, usize, 
         words[word_count] = (start, pos);
         word_count += 1;
         if phrase_chars > phrase_cap {
-            // Past every admitted/built-in phrase bound:
-            // longer prefixes only get longer. (A single
-            // long word still classifies below: compound
-            // suffix/extra-key forms judge it whole.)
+            // Past the classification bound: longer prefixes
+            // only get longer, and prefixes at or under the
+            // bound still classify below. (A single long word
+            // still classifies below: compound suffix/
+            // extra-key forms judge it whole.)
             break;
         }
         // Separator runs join at any length: runs between
@@ -3298,6 +3388,9 @@ fn match_key_value(norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize, usize, 
         // in the text, and a run past an arbitrary cap
         // would leak the admitted key it joins.
         while pos < norm.len() && is_key_separator(norm[pos].ch) {
+            if matches!(norm[pos].ch, ':' | '=' | '"' | '\'' | '`' | '<' | '>') {
+                terminator_after[word_count - 1] = true;
+            }
             pos += 1;
         }
         if pos >= norm.len() || !norm[pos].ch.is_alphanumeric() {
@@ -3347,13 +3440,30 @@ fn match_key_value(norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize, usize, 
         if cumulative_chars[k - 1] > MAX_EXTRA_KEY_CHARS {
             continue;
         }
-        if k > 1 && cumulative_chars[k - 1] > phrase_cap {
-            continue;
-        }
         let prefix = &normalized[..cumulative[k - 1]];
         let Some(class) = classify_key(prefix, norm, &words[..k], ctx) else {
             continue;
         };
+        // A numbered/plural tail across a terminator is the
+        // shorter key's value, not part of its name:
+        // `tokens: 5 remaining` is a count (the shorter
+        // parse's count guard decides), not the fused
+        // `tokens5` key eating `remaining`. An admitted
+        // extra key spelled exactly that way still judges.
+        if k > 1 && terminator_after[k - 2] {
+            let (last_start, last_end) = words[k - 1];
+            let numbered_tail = norm[last_start..last_end]
+                .iter()
+                .all(|n| n.ch.is_ascii_digit())
+                || (last_end - last_start == 1 && norm[last_start].ch == 's');
+            if numbered_tail
+                && !ctx.extra_keys.iter().any(|e| e == prefix)
+                && classify_key(&normalized[..cumulative[k - 2]], norm, &words[..k - 1], ctx)
+                    .is_some()
+            {
+                continue;
+            }
+        }
         // A compound phrase that already contains a
         // credential-shaped word is key+value, not a longer
         // key (`Bearer hunter2secret, hunter2secret` must
@@ -3369,7 +3479,51 @@ fn match_key_value(norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize, usize, 
             continue;
         }
         if let Some(m) = parse_key_value(norm, words[k - 1].1, &class, quoted_key) {
-            return Some(m);
+            // Whole-consumption guard: a phrase that crossed
+            // a terminator past a shorter header/digest/
+            // password key must not shrink that key's value
+            // to the fused phrase's tail (`Cookie:
+            // session=abc; other=SECRET` is the header's
+            // whole value, not the `cookiesession` pair;
+            // `password: api key SECRET horse` is the whole
+            // passphrase). The shorter key wins only when
+            // its own parse consumes further than the fused
+            // phrase's, so `password:key: SECRET` and
+            // `secret:key: SECRET` still judge on the fused
+            // key, whose value lies past the shorter parse.
+            let mut whole: Option<(usize, usize, usize)> = None;
+            for j in 1..k {
+                if !(j..k).any(|b| terminator_after[b - 1])
+                    || cumulative_chars[j - 1] > MAX_EXTRA_KEY_CHARS
+                {
+                    continue;
+                }
+                let Some(short_class) =
+                    classify_key(&normalized[..cumulative[j - 1]], norm, &words[..j], ctx)
+                else {
+                    continue;
+                };
+                if !matches!(
+                    short_class.kind,
+                    KeyKind::Header | KeyKind::Digest | KeyKind::Password
+                ) || (j > 1
+                    && short_class.compound
+                    && !short_class.qualifier_ok
+                    && words[1..j]
+                        .iter()
+                        .any(|&(start, _)| credential_shaped_token(norm, start)))
+                {
+                    continue;
+                }
+                if let Some(short_m) =
+                    parse_key_value(norm, words[j - 1].1, &short_class, quoted_key)
+                {
+                    if short_m.2 > m.2 && whole.map(|w| short_m.2 >= w.2).unwrap_or(true) {
+                        whole = Some(short_m);
+                    }
+                }
+            }
+            return Some(whole.unwrap_or(m));
         }
     }
     None
@@ -5221,6 +5375,146 @@ mod tests {
         }
         assert!(contains_secret("pass/word: hunter2secret"));
         assert!(!redact("pass/word: hunter2secret").contains("hunter2secret"));
+        // Terminator separators join the same way:
+        // admission strips `:`/`=`/quotes/brackets like
+        // every other non-alphanumeric, so a key admitted
+        // in a terminator spelling, and an admitted key
+        // spelled with terminators in text, must judge
+        // end to end (contains + display + capped) in
+        // explicit and spaced forms. Folded (fullwidth/
+        // curly) and encoded spellings decode to the same
+        // terminators and take the same path; built-in
+        // keys join likewise.
+        let assert_redacts = |r: &Redactor, text: &str| {
+            assert!(r.contains_secret(text), "{text:?} not judged");
+            assert!(
+                !r.redact(text).contains("hunter2secret"),
+                "{text:?} leaked: {}",
+                r.redact(text)
+            );
+            assert!(
+                !r.redact_capped(text, 500).contains("hunter2secret"),
+                "{text:?} capped leaked: {}",
+                r.redact_capped(text, 500)
+            );
+        };
+        for joiner in [":", "=", "\"", "'", "`", "<", ">"] {
+            let key = format!("vault{joiner}ref");
+            let r = Redactor::with_extra_keys(&[&key]);
+            assert_eq!(r.extra_keys.len(), 1, "key {key:?}");
+            for sep in [": ", " "] {
+                assert_redacts(&r, &format!("{key}{sep}hunter2secret"));
+            }
+            let r = Redactor::with_extra_keys(&["vault ref"]);
+            for sep in [": ", " "] {
+                assert_redacts(&r, &format!("vault{joiner}ref{sep}hunter2secret"));
+            }
+            assert_redacts(
+                &Redactor::new(),
+                &format!("pass{joiner}word: hunter2secret"),
+            );
+        }
+        for joiner in [
+            "\u{ff1a}", "\u{ff1d}", "\u{ff02}", "\u{ff1c}", "\u{ff1e}", "\u{201c}", "\u{201d}",
+            "\u{2018}", "\u{2019}",
+        ] {
+            let key = format!("vault{joiner}ref");
+            let r = Redactor::with_extra_keys(&[&key]);
+            assert_eq!(r.extra_keys.len(), 1, "key {key:?}");
+            assert_redacts(&r, &format!("{key}: hunter2secret"));
+            let r = Redactor::with_extra_keys(&["vault ref"]);
+            assert_redacts(&r, &format!("vault{joiner}ref: hunter2secret"));
+            assert_redacts(
+                &Redactor::new(),
+                &format!("pass{joiner}word: hunter2secret"),
+            );
+        }
+        for joiner in [
+            "%3A", "%3D", "%22", "%27", "%60", "%3C", "%3E", "&#58;", "&#61;", "&#34;", "\\u003a",
+            "\\u003d", "\\u0022",
+        ] {
+            let r = Redactor::with_extra_keys(&["vault ref"]);
+            assert_redacts(&r, &format!("vault{joiner}ref: hunter2secret"));
+            assert_redacts(
+                &Redactor::new(),
+                &format!("pass{joiner}word: hunter2secret"),
+            );
+        }
+        // Compound phrases classify past the admitted/
+        // exact key length, up to the classification
+        // bound: an extra key split across words plus an
+        // `id`/`value`/`code` suffix, an extra key with a
+        // glued qualifier, and a built-in qualifier plus
+        // `key` in implicit form.
+        let extra30 = "k".repeat(30);
+        let r = Redactor::with_extra_keys(&[&extra30]);
+        assert_eq!(r.extra_keys.len(), 1);
+        for suffix in ["id", "value", "code"] {
+            for sep in [": ", " "] {
+                assert_redacts(
+                    &r,
+                    &format!(
+                        "{} {}{suffix}{sep}hunter2secret",
+                        "k".repeat(15),
+                        "k".repeat(15)
+                    ),
+                );
+            }
+        }
+        let r = Redactor::with_extra_keys(&["vault ref"]);
+        for sep in [": ", " "] {
+            assert_redacts(
+                &r,
+                &format!("{}vault ref{sep}hunter2secret", "a".repeat(30)),
+            );
+        }
+        assert_redacts(
+            &Redactor::new(),
+            &format!("{} key hunter2secret", "a".repeat(27)),
+        );
+        assert_redacts(
+            &Redactor::new(),
+            &format!("{} key: hunter2secret", "a".repeat(27)),
+        );
+        // Whole-consumption neighbours: crossing a
+        // terminator must not shrink a header/passphrase
+        // value to the fused phrase's tail, and a fused
+        // key past a shorter key still judges.
+        let r = Redactor::with_extra_keys(&["vault ref"]);
+        for text in [
+            "Cookie: session=abc123; other=hunter2secret",
+            "Set-Cookie: session=abc123; other=hunter2secret",
+            "Cookie: theme=dark; session=hunter2secret",
+            "secret:key: hunter2secret",
+            "password:key: hunter2secret",
+        ] {
+            assert_redacts(&r, text);
+        }
+        assert!(
+            !r.redact("Cookie: session=abc123; other=hunter2secret")
+                .contains("abc123"),
+            "cookie header not consumed whole"
+        );
+        assert!(
+            !r.redact("password: api key hunter2secret horse")
+                .contains("horse"),
+            "passphrase tail leaked"
+        );
+        // Benign neighbours stand in every sink.
+        for text in [
+            "session: GNOME",
+            "password field is required",
+            "key findings",
+            "auth failed",
+            "/run/media/user/USB",
+            "meeting at 12:30",
+            "ratio: 3:2",
+            "tokens: 5 remaining",
+        ] {
+            assert!(!r.contains_secret(text), "{text:?} judged secret");
+            assert_eq!(r.redact(text), text, "{text:?} over-redacted");
+            assert_eq!(r.redact_capped(text, 500), text, "{text:?} capped changed");
+        }
         // Flood bound with a short extra key present:
         // caps derive from the admitted key, so spaced /
         // dashed single-letter floods stay near the
