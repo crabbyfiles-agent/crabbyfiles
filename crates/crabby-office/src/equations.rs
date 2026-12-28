@@ -2,6 +2,7 @@
 //! Partial-base audit: base existed, this manager layer was absent.
 //! Honest scope: recorded model only; no document was read and no equation was typeset. Strict atomic 0600 sidecar; bounds/duplicates refuse, never clamp; secret-shaped refused.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -187,12 +188,10 @@ impl EquationsBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err("too many entries; refusing".into());
         }
-        for (i, e) in self.entries.iter().enumerate() {
+        let mut seen_entries_name: HashSet<String> = HashSet::new();
+        for e in &self.entries {
             e.validate()?;
-            if self.entries[..i]
-                .iter()
-                .any(|x| x.name.to_lowercase() == e.name.to_lowercase())
-            {
+            if !seen_entries_name.insert(e.name.to_lowercase()) {
                 return Err(format!(
                     "equations {} recorded twice; refusing duplicate",
                     e.name

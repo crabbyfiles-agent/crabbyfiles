@@ -13,6 +13,7 @@
 //! oversized files are refused and bounds refuse rather
 //! than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -247,12 +248,10 @@ impl CfManagerBook {
         if self.rules.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} rules; refusing"));
         }
-        for (i, rule) in self.rules.iter().enumerate() {
+        let mut seen_rules_name: HashSet<String> = HashSet::new();
+        for rule in &self.rules {
             rule.validate()?;
-            if self.rules[..i]
-                .iter()
-                .any(|r| r.name.eq_ignore_ascii_case(&rule.name))
-            {
+            if !seen_rules_name.insert(rule.name.to_ascii_lowercase()) {
                 return Err(format!(
                     "cf rule {:?} is recorded twice; refusing",
                     rule.name

@@ -15,6 +15,7 @@
 //! (0600); symlink / corrupt / oversized files are refused
 //! and bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -325,12 +326,10 @@ impl Bibliography {
                 "bibliography already records {MAX_SOURCES} sources; refusing"
             ));
         }
-        for (i, source) in self.sources.iter().enumerate() {
+        let mut seen_sources_key: HashSet<String> = HashSet::new();
+        for source in &self.sources {
             source.validate()?;
-            if self.sources[..i]
-                .iter()
-                .any(|s| s.key.eq_ignore_ascii_case(&source.key))
-            {
+            if !seen_sources_key.insert(source.key.to_ascii_lowercase()) {
                 return Err(format!(
                     "bibliography already records key {:?}; refusing a duplicate",
                     source.key

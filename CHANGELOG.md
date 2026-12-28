@@ -6,6 +6,54 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1611 cycle 2026-12-27 lane 3: Backup+Office -- quadratic duplicate scans indexed, fold-once search
+
+- Every `entries[..i].iter().any(...)` prefix duplicate
+  scan and every `Vec::contains` seen-list in
+  `crates/crabby-backup` and `crates/crabby-office`
+  validation is now a hash-set insert (exact, ASCII-folded,
+  Unicode-folded, or composite keys matching the old
+  comparison exactly): backup sets/templates, job
+  deps/priority/health, hooks, media rotation, encryption
+  audit, notification rules, restore compare/tags/remap,
+  catalog search, drill/transfer/lint policy keys, and the
+  office books (consolidation, defined names, custom
+  shows, data connections, dv/cf managers, bibliography,
+  cross-refs, doc properties, equations, solver, text
+  boxes, array formulas, autocorrect, external links,
+  figures index, footnotes, mail merge, master document,
+  presenter, readability, slide animation/master/
+  transitions, sparklines, subtotals, theme variants,
+  what-if, writer sections, inspector, tracked changes).
+  Per-entry validation still runs before the duplicate
+  check for that entry, so error precedence and messages
+  are unchanged.
+- Order-preserving dedup keeps first occurrence/spelling:
+  editor sources/excludes fields, GFS prune candidates
+  (keep-wins), retention prune ids, manifest singleton
+  records, signing key ids, consolidation sources,
+  tracked-change authors, filter colours/values (cached
+  sort keys), groupby leaf groups, custom-show coverage,
+  master-document order gaps, workbook duplicate sheets.
+- Nested scans indexed: job-deps order plan (blocked/
+  placed/longest were cubic), tracked-changes final
+  blocks, slide-animation duplicate-order findings,
+  restore-remap target collisions (pairs still emit in
+  pairwise order), subtotals outline row groups, timeline
+  restore case-collision check, unique job id suffixes.
+- Fold-once: catalog pattern matching no longer clones
+  the folded pattern per path and borrows already-folded
+  paths; timeline search/picker borrow folded paths;
+  restore-remap validation folds each prefix/path once
+  instead of twice. MODE/MODE.SNGL (sheet and math funcs)
+  counts in one pass, ties to the first-encountered value,
+  -0/0 counted as one value, NaN never the mode.
+- Pinning tests cover dedup order, keep-wins pruning,
+  pattern folding (including expanding Unicode folds),
+  job-deps waves/blocked/critical path, collision pair
+  order, final-block/author order, duplicate-order pair
+  order, and MODE tie/signed-zero behavior.
+
 ### Chief 1611 cycle 2026-12-27 lane 5: Core/Explorer -- quadratic scans and repeated folds removed across eight modules
 
 Semantics-preserving performance/hardening bundle in

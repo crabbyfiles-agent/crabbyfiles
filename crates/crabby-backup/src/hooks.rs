@@ -26,6 +26,7 @@
 //! one job; symlink / corrupt / oversized files are
 //! refused and bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -327,7 +328,7 @@ impl Hook {
                 self.env_names.len()
             ));
         }
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for name in &self.env_names {
             if name.contains('=') {
                 return Err(format!(
@@ -368,13 +369,12 @@ impl Hook {
                 }
                 None => {}
             }
-            if seen.contains(&upper) {
+            if !seen.insert(upper) {
                 return Err(format!(
                     "hook {:?} repeats env name {name:?}; refusing",
                     self.id
                 ));
             }
-            seen.push(upper);
         }
         Ok(())
     }
@@ -440,14 +440,13 @@ impl HooksBook {
         if self.hooks.len() > MAX_HOOKS {
             return Err(format!("already {MAX_HOOKS} hooks; refusing"));
         }
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for hook in &self.hooks {
             hook.validate()?;
             let key = hook.id.to_ascii_lowercase();
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!("hook {:?} repeats; refusing a duplicate", hook.id));
             }
-            seen.push(key);
         }
         Ok(())
     }

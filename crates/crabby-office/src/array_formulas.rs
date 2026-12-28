@@ -2,6 +2,7 @@
 //! Partial-base audit: base existed, this manager layer was absent.
 //! Honest scope: recorded model only; no cell was read and no formula was evaluated. Strict atomic 0600 sidecar; bounds/duplicates refuse, never clamp; secret-shaped refused.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -168,12 +169,10 @@ impl ArrayFormulasBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err("too many entries; refusing".into());
         }
-        for (i, e) in self.entries.iter().enumerate() {
+        let mut seen_entries_cell: HashSet<String> = HashSet::new();
+        for e in &self.entries {
             e.validate()?;
-            if self.entries[..i]
-                .iter()
-                .any(|x| x.cell.to_lowercase() == e.cell.to_lowercase())
-            {
+            if !seen_entries_cell.insert(e.cell.to_lowercase()) {
                 return Err(format!(
                     "array_formulas {} recorded twice; refusing duplicate",
                     e.cell

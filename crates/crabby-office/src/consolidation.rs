@@ -12,6 +12,7 @@
 //! atomic owner-only (0600); symlink / corrupt / oversized
 //! files are refused and bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -234,7 +235,7 @@ impl ConsolidationBook {
         if self.sources().len() > MAX_SOURCES {
             return Err(format!("already {MAX_SOURCES} sources; refusing"));
         }
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for row in &self.rows {
             row.validate()?;
             let key = format!(
@@ -242,10 +243,9 @@ impl ConsolidationBook {
                 row.source.to_ascii_lowercase(),
                 row.label.to_ascii_lowercase()
             );
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!("consolidation row {:?}/{:?} repeats; refusing a duplicate (combine it in the source first)", row.source, row.label));
             }
-            seen.push(key);
         }
         Ok(())
     }
@@ -273,9 +273,13 @@ impl ConsolidationBook {
     }
 
     pub fn sources(&self) -> Vec<String> {
+        // First-seen order and first spelling win, as
+        // before; the folded set replaces the linear
+        // case-insensitive rescan per row.
         let mut out: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for row in &self.rows {
-            if !out.iter().any(|s| s.eq_ignore_ascii_case(&row.source)) {
+            if seen.insert(row.source.to_ascii_lowercase()) {
                 out.push(row.source.clone());
             }
         }
@@ -791,5 +795,18 @@ mod tests {
             book.target = bad.into();
             assert!(book.validate().is_err(), "{bad:?} must refuse");
         }
+    }
+}
+
+#[cfg(test)]
+mod lane3_pinning_tests {
+    use super::*;
+
+    #[test]
+    fn sources_keep_first_spelling_and_order() {
+        let book =
+            ConsolidationBook::parse_spec("target", "sum", "Sales|a|1;sales|b|2;OPS|c|3;Sales|d|4")
+                .unwrap();
+        assert_eq!(book.sources(), vec!["Sales", "OPS"]);
     }
 }

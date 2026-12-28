@@ -10,6 +10,7 @@
 //! symlink / corrupt / oversized files are refused and
 //! bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -293,12 +294,10 @@ impl JobHealthBook {
                 "already {MAX_ENTRIES} job health entries; refusing"
             ));
         }
-        for (i, entry) in self.entries.iter().enumerate() {
+        let mut seen_entries_job: HashSet<String> = HashSet::new();
+        for entry in &self.entries {
             entry.validate()?;
-            if self.entries[..i]
-                .iter()
-                .any(|e| e.job.eq_ignore_ascii_case(&entry.job))
-            {
+            if !seen_entries_job.insert(entry.job.to_ascii_lowercase()) {
                 return Err(format!(
                     "health job {:?} is recorded twice; refusing duplicate",
                     entry.job

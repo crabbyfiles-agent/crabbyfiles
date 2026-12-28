@@ -14,6 +14,7 @@
 //! symlink / corrupt / oversized files are refused and
 //! bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -223,9 +224,10 @@ impl SparklinesBook {
                 "already {MAX_ENTRIES} sparklines entries; refusing"
             ));
         }
-        for (i, e) in self.entries.iter().enumerate() {
+        let mut seen_cells: HashSet<&str> = HashSet::new();
+        for e in &self.entries {
             e.validate()?;
-            if self.entries[..i].iter().any(|x| x.cell == e.cell) {
+            if !seen_cells.insert(e.cell.as_str()) {
                 return Err(format!(
                     "sparkline cell {0} is recorded twice; refusing duplicate",
                     e.cell

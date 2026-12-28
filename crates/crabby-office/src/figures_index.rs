@@ -13,6 +13,7 @@
 //! symlink / corrupt / oversized files are refused and
 //! bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -121,7 +122,7 @@ fn canonical_u64(text: &str) -> Option<u64> {
     foundation::text::canonical_u64_option(text)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CaptionKind {
     Figure,
     Table,
@@ -255,7 +256,7 @@ impl IndexEntry {
                 self.pages.len()
             ));
         }
-        let mut seen: Vec<u64> = Vec::new();
+        let mut seen: HashSet<u64> = HashSet::new();
         for page in &self.pages {
             if *page == 0 || *page > MAX_PAGE {
                 return Err(format!(
@@ -263,13 +264,12 @@ impl IndexEntry {
                     self.term
                 ));
             }
-            if seen.contains(page) {
+            if !seen.insert(*page) {
                 return Err(format!(
                     "index entry {:?} repeats page {page}; refusing",
                     self.term
                 ));
             }
-            seen.push(*page);
         }
         Ok(())
     }
@@ -333,12 +333,10 @@ impl FiguresIndex {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} index entries; refusing"));
         }
-        for (i, caption) in self.captions.iter().enumerate() {
+        let mut seen_captions: HashSet<(CaptionKind, u64)> = HashSet::new();
+        for caption in &self.captions {
             caption.validate()?;
-            if self.captions[..i]
-                .iter()
-                .any(|c| c.kind == caption.kind && c.number == caption.number)
-            {
+            if !seen_captions.insert((caption.kind, caption.number)) {
                 return Err(format!(
                     "{} {} is already recorded; refusing a duplicate caption",
                     caption.kind.label(),
@@ -346,12 +344,10 @@ impl FiguresIndex {
                 ));
             }
         }
-        for (i, entry) in self.entries.iter().enumerate() {
+        let mut seen_entries_term: HashSet<String> = HashSet::new();
+        for entry in &self.entries {
             entry.validate()?;
-            if self.entries[..i]
-                .iter()
-                .any(|e| e.term.eq_ignore_ascii_case(&entry.term))
-            {
+            if !seen_entries_term.insert(entry.term.to_ascii_lowercase()) {
                 return Err(format!(
                     "index term {:?} is already recorded; refusing a duplicate",
                     entry.term

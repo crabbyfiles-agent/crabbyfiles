@@ -21,6 +21,7 @@
 //! owner-only (0600); symlink / corrupt / oversized files
 //! are refused and bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -289,7 +290,7 @@ impl DefinedNamesBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} defined names; refusing"));
         }
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for entry in &self.entries {
             entry.validate()?;
             let key = format!(
@@ -302,14 +303,13 @@ impl DefinedNamesBook {
                     String::new()
                 }
             );
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!(
                     "defined name {:?} ({}) repeats; refusing a duplicate",
                     entry.name,
                     entry.scope.key()
                 ));
             }
-            seen.push(key);
         }
         Ok(())
     }

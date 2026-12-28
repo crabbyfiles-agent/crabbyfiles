@@ -761,8 +761,9 @@ impl Retention {
             }
         }
         let mut out: Vec<String> = Vec::new();
+        let mut emitted: HashSet<&str> = HashSet::new();
         for (id, _) in snapshots {
-            if !keep_ids.contains(id.as_str()) && !out.contains(id) {
+            if !keep_ids.contains(id.as_str()) && emitted.insert(id.as_str()) {
                 out.push(id.clone());
             }
         }
@@ -1339,7 +1340,7 @@ impl SnapshotManifest {
         // Singleton records seen so far; a second header/snapshot/job/
         // created/parent line means a hand-edited or spliced manifest,
         // and silently taking the last one would hide that.
-        let mut seen_singletons: Vec<&str> = Vec::new();
+        let mut seen_singletons: HashSet<&str> = HashSet::new();
         // `chunk` records collected in file order, attached to
         // their file records after the parse; indices must run
         // 0,1,2,... per file exactly as the writer emits them.
@@ -1381,10 +1382,9 @@ impl SnapshotManifest {
                     | "parent"
                     | "parent-manifest-sha256"
             ) {
-                if seen_singletons.contains(&parts[0]) {
+                if !seen_singletons.insert(parts[0]) {
                     return Err(bad(&format!("duplicate {} record", parts[0])));
                 }
-                seen_singletons.push(parts[0]);
             }
             match parts[0] {
                 "crabby-backup-manifest" => {

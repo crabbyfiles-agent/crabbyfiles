@@ -15,6 +15,7 @@
 //! (0600); symlink / corrupt / oversized files are
 //! refused and bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -162,9 +163,10 @@ impl RestoreTagsBook {
         if self.points.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} restore points; refusing"));
         }
-        for (i, point) in self.points.iter().enumerate() {
+        let mut seen_points: HashSet<&str> = HashSet::new();
+        for point in &self.points {
             point.validate()?;
-            if self.points[..i].iter().any(|p| p.point == point.point) {
+            if !seen_points.insert(point.point.as_str()) {
                 return Err(format!(
                     "restore point {:?} is recorded twice; refusing",
                     point.point

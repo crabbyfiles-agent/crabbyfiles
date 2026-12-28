@@ -16,6 +16,7 @@
 //! than clamp. Snapshot text itself is never stored, only
 //! its measured counts.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -341,17 +342,16 @@ impl ReadabilityBook {
         if self.snapshots.len() > MAX_SNAPSHOTS {
             return Err(format!("already {MAX_SNAPSHOTS} snapshots; refusing"));
         }
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for snap in &self.snapshots {
             snap.validate()?;
             let key = snap.label.to_ascii_lowercase();
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!(
                     "readability snapshot {:?} repeats; refusing a duplicate",
                     snap.label
                 ));
             }
-            seen.push(key);
         }
         Ok(())
     }
