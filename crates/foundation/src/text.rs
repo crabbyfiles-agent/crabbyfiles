@@ -91,6 +91,16 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Value of one hex digit byte, either case; `None` otherwise.
+pub fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Hex decoding for test fixtures: two digits per byte, panicking
 /// on malformed input exactly as the local test helpers did.
 pub fn unhex(s: &str) -> Vec<u8> {
@@ -774,12 +784,13 @@ mod tests {
         canonical_u32_option, canonical_u64_len20_option, canonical_u64_option,
         canonical_usize_option, clamp_boundary, clean_line, escape_field,
         escape_field_replace_chain, escape_pipe_comma_field, escape_pipe_field, find_bytes,
-        finite_clamp, fold_line, hex_encode, is_format_char, is_word_char, json_quote, money,
-        one_of_field, parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
-        parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, reject_duplicate, skip_ws,
-        truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode, utf8_len,
-        valid_object_path, valid_record_text, valid_record_text_short, valid_store_text,
-        valid_store_text_short, wide, write_json_string, yes_no_field,
+        finite_clamp, fold_line, hex_encode, hex_val, is_format_char, is_word_char, json_quote,
+        money, one_of_field, parse_bool, parse_canonical_u64_field,
+        parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
+        plain_uint, reject_duplicate, skip_ws, truncate_bytes, truncate_bytes_string,
+        unescape_field, unhex, url_encode, utf8_len, valid_object_path, valid_record_text,
+        valid_record_text_short, valid_store_text, valid_store_text_short, wide, write_json_string,
+        yes_no_field,
     };
 
     #[test]
@@ -1341,6 +1352,19 @@ mod tests {
         assert_eq!(truncate_bytes_string("aé", 2), "a");
         assert_eq!(truncate_bytes_string("aé", 3), "aé");
         assert_eq!(truncate_bytes_string("", 0), "");
+    }
+
+    #[test]
+    fn hex_val_pins_digit_ranges_and_rejects_others() {
+        assert_eq!(hex_val(b'0'), Some(0));
+        assert_eq!(hex_val(b'9'), Some(9));
+        assert_eq!(hex_val(b'a'), Some(10));
+        assert_eq!(hex_val(b'f'), Some(15));
+        assert_eq!(hex_val(b'A'), Some(10));
+        assert_eq!(hex_val(b'F'), Some(15));
+        for bad in [b'g', b'G', b'/', b':', b' ', 0, 255] {
+            assert_eq!(hex_val(bad), None, "{bad}");
+        }
     }
 
     #[test]
