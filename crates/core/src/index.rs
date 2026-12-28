@@ -131,10 +131,19 @@ impl IndexedEntry {
         } else {
             meta.is_dir()
         };
-        let extension = path
-            .extension()
-            .map(|e| e.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
+        // Borrow the extension when already lowercase ASCII
+        // (the overwhelmingly common case during a crawl);
+        // fold only when needed. `to_lowercase` on a
+        // non-ASCII extension is preserved via the owned arm.
+        let extension: Cow<'_, str> = match path.extension() {
+            Some(ext) => match ext.to_str() {
+                Some(ext) if ext.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) => {
+                    Cow::Borrowed(ext)
+                }
+                _ => Cow::Owned(ext.to_string_lossy().to_lowercase()),
+            },
+            None => Cow::Borrowed(""),
+        };
         let kind = if is_dir {
             Kind::Folder
         } else if is_symlink && extension.is_empty() {
@@ -152,15 +161,23 @@ impl IndexedEntry {
             },
             Err(_) => (0, 0),
         };
-        let name = path.file_name().map(|n| n.to_string_lossy());
         let mut flags = 0u8;
         if is_dir {
             flags |= FLAG_DIR;
         }
-        if name
-            .as_deref()
-            .is_some_and(|n| n.starts_with('.') && n.len() > 1)
-        {
+        // Hidden check on the borrowed name; lossy only for
+        // non-UTF-8 names (same judgement as before).
+        let hidden = match path.file_name() {
+            Some(name) => match name.to_str() {
+                Some(name) => name.starts_with('.') && name.len() > 1,
+                None => {
+                    let name = name.to_string_lossy();
+                    name.starts_with('.') && name.len() > 1
+                }
+            },
+            None => false,
+        };
+        if hidden {
             flags |= FLAG_HIDDEN;
         }
         if is_symlink {
@@ -322,6 +339,7 @@ pub const INDEX_MEMORY_BUDGET_BYTES: usize = 100 * 1024 * 1024;
 /// caches, build output, VCS internals, package stores and the
 /// Windows per-user AppData tree, which alone can hold millions
 /// of files nobody searches by name.
+#[cfg(test)]
 const JUNK_DIRS: &[&str] = &[
     "node_modules",
     ".git",
@@ -347,6 +365,39 @@ const JUNK_DIRS: &[&str] = &[
     "Code Cache",
     "GPUCache",
 ];
+
+/// Exact junk-dir name test (same set as the
+/// test-only `JUNK_DIRS` documented list); a match the
+/// compiler can dispatch by length instead of a linear
+/// scan with an `OsStr` comparison per entry per crawl.
+fn is_junk_dir_name(name: &str) -> bool {
+    matches!(
+        name,
+        "node_modules"
+            | ".git"
+            | ".hg"
+            | ".svn"
+            | "target"
+            | ".cache"
+            | ".cargo"
+            | ".rustup"
+            | ".nuget"
+            | ".gradle"
+            | ".m2"
+            | "AppData"
+            | "__pycache__"
+            | ".venv"
+            | ".next"
+            | ".nuxt"
+            | ".turbo"
+            | "$Recycle.Bin"
+            | "System Volume Information"
+            | ".Trash"
+            | "CacheStorage"
+            | "Code Cache"
+            | "GPUCache"
+    )
+}
 
 impl Default for IndexOptions {
     fn default() -> Self {
@@ -1222,7 +1273,16 @@ impl FileIndex {
                     None => continue,
                 },
             };
-            let name_lower = name.to_lowercase();
+            // Borrow when already lowercase ASCII instead of
+            // folding (allocating) every matched name.
+            let name_lower: Cow<'_, str> = if name
+                .bytes()
+                .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+            {
+                Cow::Borrowed(&name)
+            } else {
+                Cow::Owned(name.to_lowercase())
+            };
             // None = no positive name terms (pure-operator or
             // content query): neutral score, recency decides.
             // OR groups score their best alternative and duplicate
@@ -2117,8 +2177,8 @@ fn crawl(
         options.skip_junk_dirs
             && path
                 .file_name()
-                .map(|n| JUNK_DIRS.iter().any(|j| n == *j))
-                .unwrap_or(false)
+                .and_then(|n| n.to_str())
+                .is_some_and(is_junk_dir_name)
     };
     // Reserve from the old index size when rebuilding so the
     // entry vec does not double-copy its way up next to the old
@@ -3067,5 +3127,36 @@ mod tests {
             "junk subtree survived a pruned update"
         );
         assert!(index.entry(&dir.path().join("keep.txt")).is_some());
+    }
+}
+
+#[cfg(test)]
+mod chief1611_tests {
+    use super::*;
+    use crate::entry::testutil::TempDir;
+
+    #[test]
+    fn ranked_search_and_junk_skip_unchanged() {
+        let dir = TempDir::new("index-1611");
+        dir.write("Report.PDF", b"quarterly");
+        dir.write("report-notes.txt", b"notes");
+        dir.write("node_modules/pkg/index.js", b"junk");
+        dir.write(".hidden.txt", b"hidden");
+        let (index, _stats) = FileIndex::build(&[dir.path().to_path_buf()]);
+        let (hits, total) = index.search_ranked_limit("report", 10, 1_800_000_000);
+        assert_eq!(total, 2);
+        let names: Vec<String> = hits.iter().map(|h| h.entry.name().into_owned()).collect();
+        assert!(names.contains(&"Report.PDF".to_string()), "{names:?}");
+        assert!(names.contains(&"report-notes.txt".to_string()), "{names:?}");
+        // Junk directories are not indexed.
+        let (hits, total) = index.search_limit("index.js", 10);
+        assert_eq!(total, 0);
+        assert!(hits.is_empty());
+        assert!(is_junk_dir_name("node_modules"));
+        assert!(is_junk_dir_name("System Volume Information"));
+        assert!(!is_junk_dir_name("node_modules2"));
+        for junk in JUNK_DIRS {
+            assert!(is_junk_dir_name(junk), "{junk}");
+        }
     }
 }

@@ -179,21 +179,19 @@ fn path_len(path: &Path) -> usize {
 /// preferred extreme first via negation/saturation; every rule
 /// ends in (path length, path) or path alone so the choice is
 /// total and deterministic regardless of input order.
-fn keeper_rank(rule: KeepRule, path: &Path, modified: Option<i64>) -> (i64, usize, PathBuf) {
+fn keeper_rank(rule: KeepRule, path: &Path, modified: Option<i64>) -> (i64, usize) {
+    // The path itself is the final tiebreak, compared by
+    // reference at the call site instead of cloned into
+    // every rank key.
     match rule {
         KeepRule::Newest => (
             modified.map(|m| m.saturating_neg()).unwrap_or(i64::MAX),
             path_len(path),
-            path.to_path_buf(),
         ),
-        KeepRule::Oldest => (
-            modified.unwrap_or(i64::MAX),
-            path_len(path),
-            path.to_path_buf(),
-        ),
-        KeepRule::ShortestPath => (0, path_len(path), path.to_path_buf()),
-        KeepRule::LongestPath => (0, usize::MAX - path_len(path), path.to_path_buf()),
-        KeepRule::FirstPath => (0, 0, path.to_path_buf()),
+        KeepRule::Oldest => (modified.unwrap_or(i64::MAX), path_len(path)),
+        KeepRule::ShortestPath => (0, path_len(path)),
+        KeepRule::LongestPath => (0, usize::MAX - path_len(path)),
+        KeepRule::FirstPath => (0, 0),
     }
 }
 
@@ -226,18 +224,46 @@ fn normalized(path: &Path) -> PathBuf {
 /// normalized spelling and the resolved (canonical) location,
 /// so neither `..` spellings nor symlinked parents can smuggle
 /// a protected copy out of its prefix (chief1541).
-fn under_prefix(path: &Path, prefix: &Path) -> bool {
-    if normalized(path).starts_with(normalized(prefix)) {
-        return true;
-    }
-    match (fs::canonicalize(path), fs::canonicalize(prefix)) {
-        (Ok(p), Ok(root)) => p.starts_with(&root),
-        _ => false,
-    }
+/// A protected/preferred prefix with its normalized and
+/// canonical spellings computed once. The old per-path
+/// check re-normalized and re-canonicalized the prefix
+/// (two syscalls + allocations) for every copy in every
+/// group.
+struct PrefixMatcher {
+    normalized: PathBuf,
+    canonical: Option<PathBuf>,
 }
 
-fn is_protected(path: &Path, prefixes: &[PathBuf]) -> bool {
-    prefixes.iter().any(|p| under_prefix(path, p))
+impl PrefixMatcher {
+    fn new(prefix: &Path) -> PrefixMatcher {
+        PrefixMatcher {
+            normalized: normalized(prefix),
+            canonical: fs::canonicalize(prefix).ok(),
+        }
+    }
+
+    /// Same judgement as the old `under_prefix`, given the
+    /// path's precomputed normalized spelling and a lazily
+    /// canonicalized path (canonicalization only happens
+    /// when the lexical check does not already match).
+    fn matches(
+        &self,
+        normalized_path: &Path,
+        canonical_path: &mut Option<Option<PathBuf>>,
+        path: &Path,
+    ) -> bool {
+        if normalized_path.starts_with(&self.normalized) {
+            return true;
+        }
+        let Some(root) = &self.canonical else {
+            return false;
+        };
+        let canon = canonical_path.get_or_insert_with(|| fs::canonicalize(path).ok());
+        match canon {
+            Some(p) => p.starts_with(root),
+            None => false,
+        }
+    }
 }
 
 /// Identity of the stored copy a path names: `(device, inode)`
@@ -275,6 +301,13 @@ fn copy_identity(path: &Path) -> String {
 /// appearing in two groups is removed at most once (first group
 /// wins; later groups keep it as protected-by-plan).
 pub fn build_plan(groups: &[DuplicateGroup], options: &PlanOptions) -> DuplicatePlan {
+    // Prefix spellings resolved once for the whole plan.
+    let prefer = options.prefer_prefix.as_deref().map(PrefixMatcher::new);
+    let protected_prefixes: Vec<PrefixMatcher> = options
+        .protected_prefixes
+        .iter()
+        .map(|p| PrefixMatcher::new(p))
+        .collect();
     let mut claimed: HashSet<String> = HashSet::new();
     let mut plan_groups = Vec::new();
     for group in groups {
@@ -282,48 +315,77 @@ pub fn build_plan(groups: &[DuplicateGroup], options: &PlanOptions) -> Duplicate
         // (chief1541): `sub/../a.txt`, a symlinked-parent
         // spelling, and a hard link to `a.txt` are not extra
         // copies a plan may trash while keeping `a.txt`.
-        let mut paths: Vec<PathBuf> = Vec::new();
+        // Each surviving copy's identity, normalized spelling,
+        // preferred/protected verdicts, and mtime are computed
+        // exactly once and reused for keeper choice and the
+        // removal split (the old form re-stat'ed, re-formatted
+        // the identity, and re-canonicalized prefixes up to
+        // three times per copy).
+        struct Copy {
+            path: PathBuf,
+            identity: String,
+            preferred: bool,
+            protected: bool,
+            rank: (i64, usize),
+        }
+        let mut copies: Vec<Copy> = Vec::new();
         let mut identities: HashSet<String> = HashSet::new();
         for path in &group.paths {
-            if identities.insert(copy_identity(path)) {
-                paths.push(path.clone());
+            let identity = copy_identity(path);
+            if !identities.insert(identity.clone()) {
+                continue;
             }
+            let normalized_path = normalized(path);
+            let mut canonical_path: Option<Option<PathBuf>> = None;
+            let preferred = prefer
+                .as_ref()
+                .is_some_and(|p| p.matches(&normalized_path, &mut canonical_path, path));
+            let protected = protected_prefixes
+                .iter()
+                .any(|p| p.matches(&normalized_path, &mut canonical_path, path));
+            copies.push(Copy {
+                rank: keeper_rank(options.rule, path, modified_unix(path)),
+                path: path.clone(),
+                identity,
+                preferred,
+                protected,
+            });
         }
-        if paths.len() < 2 {
+        if copies.len() < 2 {
             continue;
         }
         // Keeper: preferred-prefix copies first, then protected
-        // copies, then the rule — each tier ranked by the rule.
-        let rank = |path: &PathBuf| {
-            let preferred = options
-                .prefer_prefix
-                .as_ref()
-                .is_some_and(|p| under_prefix(path, p));
-            let protected = is_protected(path, &options.protected_prefixes);
-            (
-                !preferred,
-                !protected,
-                keeper_rank(options.rule, path, modified_unix(path)),
-            )
-        };
-        let keep = paths.iter().min_by_key(|p| rank(p)).unwrap().clone();
+        // copies, then the rule -- each tier ranked by the rule,
+        // path as the final tiebreak.
+        let keep_at = copies
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                (!a.preferred, !a.protected, a.rank, &a.path).cmp(&(
+                    !b.preferred,
+                    !b.protected,
+                    b.rank,
+                    &b.path,
+                ))
+            })
+            .map(|(i, _)| i)
+            .unwrap();
+        let keep = copies[keep_at].path.clone();
         let mut remove = Vec::new();
         let mut protected = Vec::new();
-        for path in &paths {
-            if *path == keep {
+        for (i, copy) in copies.into_iter().enumerate() {
+            if i == keep_at {
                 continue;
             }
-            if is_protected(path, &options.protected_prefixes)
-                || claimed.contains(&copy_identity(path))
-            {
-                protected.push(path.clone());
+            if copy.protected || claimed.contains(&copy.identity) {
+                protected.push(copy.path);
             } else {
-                claimed.insert(copy_identity(path));
-                remove.push(path.clone());
+                claimed.insert(copy.identity);
+                remove.push(copy.path);
             }
         }
-        remove.sort();
-        protected.sort();
+        remove.sort_unstable();
+        protected.sort_unstable();
         plan_groups.push(PlanGroup {
             size: group.size,
             sha256_hex: group.sha256_hex.clone(),
@@ -372,11 +434,18 @@ pub fn reclaimable_report(plan: &DuplicatePlan) -> ReclaimableReport {
                 .extension()
                 .map(|e| e.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
-            let entry = by_ext.entry(ext).or_default();
+            // Clone-free hit path for the common repeat ext.
+            let entry = match by_ext.get_mut(&ext) {
+                Some(entry) => entry,
+                None => by_ext.entry(ext).or_default(),
+            };
             entry.0 = entry.0.saturating_add(group.size);
             entry.1 += 1;
-            let folder = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-            let entry = by_folder.entry(folder).or_default();
+            let folder = path.parent().unwrap_or_else(|| Path::new(""));
+            let entry = match by_folder.get_mut(folder) {
+                Some(entry) => entry,
+                None => by_folder.entry(folder.to_path_buf()).or_default(),
+            };
             entry.0 = entry.0.saturating_add(group.size);
             entry.1 += 1;
         }
@@ -402,35 +471,53 @@ pub fn reclaimable_report(plan: &DuplicatePlan) -> ReclaimableReport {
 /// serialization behind [`DuplicatePlan::fingerprint`], so it must
 /// cover every field that affects execution.
 pub fn format_plan_text(plan: &DuplicatePlan) -> String {
-    let mut out = String::new();
-    out.push_str(&format!(
-        "Duplicate cleanup plan (keep rule: {})\n",
+    use std::fmt::Write as _;
+    // Streamed into one pre-sized buffer (this text is also
+    // hashed for the fingerprint, so it is built on every
+    // confirmation check); bytes unchanged.
+    let capacity = plan.groups.iter().fold(128usize, |acc, g| {
+        acc.saturating_add(g.keep.as_os_str().len() + g.sha256_hex.len() + 64)
+            .saturating_add(
+                g.remove
+                    .iter()
+                    .chain(&g.protected)
+                    .fold(0usize, |a, p| a.saturating_add(p.as_os_str().len() + 16)),
+            )
+    });
+    let mut out = String::with_capacity(capacity);
+    let _ = writeln!(
+        out,
+        "Duplicate cleanup plan (keep rule: {})",
         plan.rule.label()
-    ));
-    out.push_str(&format!(
-        "{} group(s), {} file(s) to trash, {} bytes reclaimable\n",
+    );
+    let _ = writeln!(
+        out,
+        "{} group(s), {} file(s) to trash, {} bytes reclaimable",
         plan.groups.len(),
         plan.files_to_remove(),
         plan.reclaimable_bytes()
-    ));
+    );
     for group in &plan.groups {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "\n{} bytes, sha256 {}\n  keep    {}\n",
             group.size,
             escape_display_text(&group.sha256_hex),
             escape_display_text(&group.keep.to_string_lossy())
-        ));
+        );
         for path in &group.remove {
-            out.push_str(&format!(
-                "  trash   {}\n",
+            let _ = writeln!(
+                out,
+                "  trash   {}",
                 escape_display_text(&path.to_string_lossy())
-            ));
+            );
         }
         for path in &group.protected {
-            out.push_str(&format!(
-                "  protect {}\n",
+            let _ = writeln!(
+                out,
+                "  protect {}",
                 escape_display_text(&path.to_string_lossy())
-            ));
+            );
         }
     }
     out
@@ -1091,5 +1178,52 @@ mod chief1541_tests {
         assert!(result.is_err(), "keeper alias must refuse wholesale");
         assert!(a.exists(), "keeper must survive");
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod chief1611_tests {
+    use super::*;
+    use crate::duplicates::DuplicateGroup;
+    use crate::entry::testutil::TempDir;
+
+    #[test]
+    fn build_plan_tiers_claims_and_text_unchanged() {
+        let dir = TempDir::new("dupplan-1611");
+        let keep = dir.write("keep/a.txt", b"same body");
+        let copy = dir.write("elsewhere/a.txt", b"same body");
+        let guarded = dir.write("guarded/a.txt", b"same body");
+        let other = dir.write("aaa/b.txt", b"same body");
+        let group = |paths: Vec<PathBuf>| DuplicateGroup {
+            size: 9,
+            sha256_hex: "ab".repeat(32),
+            paths,
+        };
+        let options = PlanOptions {
+            rule: KeepRule::FirstPath,
+            protected_prefixes: vec![dir.path().join("guarded")],
+            prefer_prefix: Some(dir.path().join("keep")),
+        };
+        // Second group re-lists `copy`: claimed by group one,
+        // so it is protected there, never removed twice.
+        let plan = build_plan(
+            &[
+                group(vec![copy.clone(), guarded.clone(), keep.clone()]),
+                group(vec![other.clone(), copy.clone()]),
+            ],
+            &options,
+        );
+        assert_eq!(plan.groups.len(), 2);
+        let first = plan.groups.iter().find(|g| g.keep == keep).unwrap();
+        assert_eq!(first.remove, [copy.clone()]);
+        assert_eq!(first.protected, [guarded.clone()]);
+        let second = plan.groups.iter().find(|g| g.keep == other).unwrap();
+        assert!(second.remove.is_empty());
+        assert_eq!(second.protected, [copy.clone()]);
+        let text = format_plan_text(&plan);
+        assert!(text.starts_with("Duplicate cleanup plan (keep rule: first-path)\n"));
+        assert!(text.contains("2 group(s), 1 file(s) to trash, 9 bytes reclaimable\n"));
+        assert!(text.contains(&format!("  keep    {}\n", keep.display())));
+        assert_eq!(plan.fingerprint().len(), 64);
     }
 }
