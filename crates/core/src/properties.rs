@@ -1945,10 +1945,12 @@ fn read_flac_tags(data: &[u8]) -> PropertiesResult<TagSet> {
         let (_, entries) = parse_vorbis_entries(&block.body)?;
         for (key, value) in entries {
             if let Some(field) = TagField::from_vorbis_key(&key) {
-                // Dedup before touching the value: a hostile
-                // comment block can repeat one key with a huge
-                // value thousands of times; only the first
-                // non-empty value is ever kept.
+                // First non-empty wins. Note
+                // `parse_vorbis_entries` has already decoded
+                // every (key, value) String, so this dedup
+                // only skips the trim scan and retention of
+                // repeats -- bounded by the comment block
+                // either way, no amplification either way.
                 if !fields.iter().any(|(f, _)| *f == field) && !value.trim().is_empty() {
                     fields.push((field, value));
                 }
@@ -2396,9 +2398,11 @@ fn ogg_fields_from_entries(entries: &[Vec<u8>]) -> Vec<(TagField, String)> {
     let mut fields: Vec<(TagField, String)> = Vec::new();
     for raw in entries {
         if let Some(field) = ogg_entry_field(raw) {
-            // Dedup before decoding: repeated keys with huge
-            // values must not each allocate a lossy String
-            // only to be discarded (first non-empty wins).
+            // Dedup before lossy decoding: repeated keys with
+            // huge values must not each allocate a lossy
+            // String only to be discarded (first non-empty
+            // wins). The raw entries themselves were already
+            // materialised by `ogg_comment_parts`.
             if fields.iter().any(|(f, _)| *f == field) {
                 continue;
             }
@@ -2571,7 +2575,6 @@ fn write_png(chunks: &[PngChunk]) -> Vec<u8> {
     out
 }
 
-/// (keyword, value) of a text chunk, if it is one and decodes.
 /// Keyword of a PNG text chunk without decoding (or, for
 /// zTXt/iTXt, inflating) its value.
 fn png_text_keyword(chunk: &PngChunk) -> Option<String> {
@@ -2582,6 +2585,7 @@ fn png_text_keyword(chunk: &PngChunk) -> Option<String> {
     Some(String::from_utf8_lossy(&chunk.body[..nul]).into_owned())
 }
 
+/// (keyword, value) of a text chunk, if it is one and decodes.
 fn png_text_entry(chunk: &PngChunk) -> Option<(String, String)> {
     if !matches!(&chunk.chunk_type, b"tEXt" | b"iTXt" | b"zTXt") {
         return None;
@@ -3844,6 +3848,10 @@ fn pdf_dict_get<'a>(dict: &'a [(String, PdfValue)], key: &str) -> Option<&'a Pdf
 struct PdfParser<'a> {
     data: &'a [u8],
     pos: usize,
+    /// Furthest offset reached, including lookahead probes that
+    /// rewind `pos`: the metered span a candidate parse touched,
+    /// used to charge the candidate-parse work budget.
+    peak: usize,
 }
 
 const PDF_MAX_DEPTH: usize = 32;
@@ -3855,7 +3863,11 @@ fn pdf_invalid(msg: &str) -> PropertiesError {
 
 impl<'a> PdfParser<'a> {
     fn new(data: &'a [u8], pos: usize) -> PdfParser<'a> {
-        PdfParser { data, pos }
+        PdfParser {
+            data,
+            pos,
+            peak: pos,
+        }
     }
 
     fn skip_ws_comments(&mut self) {
@@ -3873,6 +3885,7 @@ impl<'a> PdfParser<'a> {
                 break;
             }
         }
+        self.peak = self.peak.max(self.pos);
     }
 
     fn peek_token(&mut self) -> &'a [u8] {
@@ -3902,11 +3915,18 @@ impl<'a> PdfParser<'a> {
         {
             end += 1;
         }
+        self.peak = self.peak.max(end);
         self.pos = save;
         &self.data[start..end]
     }
 
     fn parse_value(&mut self, depth: usize) -> PropertiesResult<PdfValue> {
+        let result = self.parse_value_inner(depth);
+        self.peak = self.peak.max(self.pos);
+        result
+    }
+
+    fn parse_value_inner(&mut self, depth: usize) -> PropertiesResult<PdfValue> {
         if depth > PDF_MAX_DEPTH {
             return Err(pdf_invalid("object nesting too deep"));
         }
@@ -4088,7 +4108,9 @@ impl<'a> PdfParser<'a> {
                         let mut probe = PdfParser::new(self.data, self.pos);
                         probe.skip_ws_comments();
                         probe.pos += gen_token.len();
-                        if probe.peek_token() == b"R" {
+                        let is_ref = probe.peek_token() == b"R";
+                        self.peak = self.peak.max(probe.peak);
+                        if is_ref {
                             probe.skip_ws_comments();
                             probe.pos += 1;
                             self.pos = probe.pos;
@@ -4428,6 +4450,50 @@ fn pdf_trailer_at(
     }
 }
 
+/// Total work budget for confirming matching object candidates
+/// in one lookup. A hostile file can repeat a matching header
+/// whose dictionary parse runs to EOF (unterminated string,
+/// nested dictionaries) at every repeat, so confirming each
+/// candidate is quadratic in file size even though the header
+/// scan itself is linear. Each candidate parse is charged the
+/// span it touched (parser peak minus its offset, plus a fixed
+/// per-candidate cost); stream searches and inflation are
+/// charged likewise. The budget is a multiple of the file size
+/// plus slack, far above what disjoint legitimate definitions
+/// cost. Exhaustion is an error the caller must propagate --
+/// never a silent "not found", which would fail open (catalog
+/// read as XMP-absent, or a colliding object number allocated).
+/// The check runs before each candidate, so a lookup that
+/// examined every candidate still reports its true result even
+/// if the last parse spent the budget.
+struct PdfCandidateBudget {
+    remaining: usize,
+}
+
+impl PdfCandidateBudget {
+    fn new(data_len: usize) -> PdfCandidateBudget {
+        PdfCandidateBudget {
+            // Slack covers one capped metadata-stream inflate
+            // (4 MiB output cap) on top of the linear term.
+            remaining: data_len
+                .saturating_mul(8)
+                .saturating_add((1 << 20) + (4 << 20)),
+        }
+    }
+
+    fn check(&self) -> PropertiesResult<()> {
+        if self.remaining == 0 {
+            Err(pdf_invalid("object candidate parse budget exceeded"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn charge(&mut self, work: usize) {
+        self.remaining = self.remaining.saturating_sub(work.saturating_add(64));
+    }
+}
+
 /// Parse `n g obj <dict>` at a byte offset.
 fn pdf_parse_indirect_at(
     data: &[u8],
@@ -4437,13 +4503,54 @@ fn pdf_parse_indirect_at(
     Ok((num, gen, dict))
 }
 
+/// [`pdf_parse_indirect_at`] charged to a candidate budget.
+/// The caller checks the budget before each candidate.
+fn pdf_parse_indirect_at_metered(
+    data: &[u8],
+    offset: usize,
+    budget: &mut PdfCandidateBudget,
+) -> PropertiesResult<(u32, u32, Vec<(String, PdfValue)>)> {
+    let (num, gen, dict, _pos) = pdf_parse_indirect_full_metered(data, offset, budget)?;
+    Ok((num, gen, dict))
+}
+
 /// As [`pdf_parse_indirect_at`], plus the offset just past the
 /// dictionary (where a `stream` keyword would start).
 fn pdf_parse_indirect_full(
     data: &[u8],
     offset: usize,
 ) -> PropertiesResult<(u32, u32, Vec<(String, PdfValue)>, usize)> {
+    pdf_parse_indirect_impl(data, offset).0
+}
+
+/// [`pdf_parse_indirect_full`] charged to a candidate budget.
+fn pdf_parse_indirect_full_metered(
+    data: &[u8],
+    offset: usize,
+    budget: &mut PdfCandidateBudget,
+) -> PropertiesResult<(u32, u32, Vec<(String, PdfValue)>, usize)> {
+    let (result, work) = pdf_parse_indirect_impl(data, offset);
+    budget.charge(work);
+    result
+}
+
+fn pdf_parse_indirect_impl(
+    data: &[u8],
+    offset: usize,
+) -> (
+    PropertiesResult<(u32, u32, Vec<(String, PdfValue)>, usize)>,
+    usize,
+) {
     let mut parser = PdfParser::new(data, offset);
+    let result = pdf_parse_indirect_with(&mut parser, data);
+    let work = parser.peak.saturating_sub(offset);
+    (result, work)
+}
+
+fn pdf_parse_indirect_with(
+    parser: &mut PdfParser<'_>,
+    data: &[u8],
+) -> PropertiesResult<(u32, u32, Vec<(String, PdfValue)>, usize)> {
     let num = match parser.parse_value(0)? {
         PdfValue::Number(tok) => tok
             .parse::<u32>()
@@ -4476,55 +4583,121 @@ fn pdf_parse_indirect_full(
 /// digit token, the generation a bare optionally-`+`-signed digit
 /// token, both fitting `u32`, then the literal `obj`. A header
 /// whose dictionary does not parse is still reported here;
-/// callers confirm by parsing only matching candidates, so a
-/// hostile file full of non-matching (or nested, overlapping)
-/// object dictionaries costs one linear scan, not a full
-/// dictionary parse per digit.
+/// callers confirm by parsing only matching candidates under a
+/// total work budget ([`PdfCandidateBudget`]), so a hostile file
+/// full of non-matching (or nested, overlapping) object
+/// dictionaries costs one linear scan, and matching-but-malformed
+/// candidates cannot force a full dictionary parse per repeat.
 fn pdf_object_header_at(data: &[u8], at: usize) -> Option<(u32, u32)> {
-    pdf_object_header_at_cached(data, at, &mut None)
+    pdf_object_header_at_cached(data, at, &mut PdfSkipMemo::default())
 }
 
-/// [`PdfParser::skip_ws_comments`] with a one-entry comment-end
-/// cache `(comment_start, end)`: a `%` starting inside the
-/// cached comment shares its end (the first newline at/after
-/// the cached start), so a hostile run like `1 % 1 % 1 % ...`
-/// with no newline -- every digit a probe, every probe's
-/// comment scanning to EOF -- stays linear instead of
-/// quadratic. Semantics are identical, including headers
-/// embedded in comments counting as candidates.
-fn pdf_skip_ws_comments(
-    data: &[u8],
-    mut pos: usize,
-    comment_end_cache: &mut Option<(usize, usize)>,
-) -> usize {
-    loop {
-        while pos < data.len() && matches!(data[pos], 0 | b'\t' | b'\n' | 0x0C | b'\r' | b' ') {
-            pos += 1;
-        }
-        if pos < data.len() && data[pos] == b'%' {
-            match *comment_end_cache {
-                Some((start, end)) if start <= pos && pos < end => {
-                    pos = end;
-                }
-                _ => {
-                    let start = pos;
-                    while pos < data.len() && !matches!(data[pos], b'\n' | b'\r') {
-                        pos += 1;
-                    }
-                    *comment_end_cache = Some((start, pos));
-                }
-            }
-        } else {
-            break;
-        }
+/// Memoized [`PdfParser::skip_ws_comments`] outcomes for one
+/// header scan. A one-entry comment-end cache is evicted by a
+/// second comment (or a long whitespace run after the comment),
+/// so probes embedded in `1 0% 1 0% ...` followed by another
+/// long comment -- or a long whitespace run -- before `obj`
+/// rescanned that tail per probe, quadratic. Instead: comment
+/// and whitespace intervals are recorded as discovered (a probe
+/// landing inside a known interval jumps to its end, and a scan
+/// that reaches a known interval jumps over it, so each byte is
+/// scanned as part of a segment at most once), and every
+/// landing position visited is memoized to the final skip
+/// outcome with path compression (so a probe landing one
+/// segment later does not re-walk the remaining segments).
+/// Semantics are identical, including headers embedded in
+/// comments counting as candidates.
+#[derive(Default)]
+struct PdfSkipMemo {
+    /// Landing position -> final skip outcome.
+    outcomes: HashMap<usize, usize>,
+    /// Comment interval start -> end (the newline, or EOF).
+    comments: BTreeMap<usize, usize>,
+    /// Whitespace interval start -> end (first non-whitespace).
+    whitespace: BTreeMap<usize, usize>,
+}
+
+impl PdfSkipMemo {
+    /// End of the recorded interval containing `pos`, if any.
+    fn interval_end(intervals: &BTreeMap<usize, usize>, pos: usize) -> Option<usize> {
+        intervals
+            .range(..=pos)
+            .next_back()
+            .and_then(|(_, &end)| (pos < end).then_some(end))
     }
-    pos
+
+    /// Scan one segment (whitespace run or comment) starting at
+    /// `pos`, reusing and recording intervals. Returns the
+    /// segment end, always past `pos`.
+    fn segment_end(
+        intervals: &mut BTreeMap<usize, usize>,
+        data: &[u8],
+        pos: usize,
+        is_segment_byte: fn(u8) -> bool,
+    ) -> usize {
+        if let Some(end) = Self::interval_end(intervals, pos) {
+            return end;
+        }
+        // A known interval starting ahead on this segment can be
+        // jumped over once the bytes up to it check out; those
+        // bytes then belong to the merged interval recorded
+        // below, so no byte is segment-scanned twice.
+        let next = intervals
+            .range(pos + 1..)
+            .next()
+            .map(|(&start, &end)| (start, end));
+        let limit = next.map_or(data.len(), |(start, _)| start);
+        let mut end = pos;
+        while end < limit && is_segment_byte(data[end]) {
+            end += 1;
+        }
+        if end == limit {
+            if let Some((_, next_end)) = next {
+                end = next_end;
+            }
+        }
+        intervals.insert(pos, end);
+        end
+    }
+
+    fn skip(&mut self, data: &[u8], pos: usize) -> usize {
+        if let Some(&outcome) = self.outcomes.get(&pos) {
+            return outcome;
+        }
+        let mut visited: Vec<usize> = Vec::new();
+        let mut cur = pos;
+        let outcome = loop {
+            if let Some(&outcome) = self.outcomes.get(&cur) {
+                break outcome;
+            }
+            match data.get(cur) {
+                Some(&b) if matches!(b, 0 | b'\t' | b'\n' | 0x0C | b'\r' | b' ') => {
+                    visited.push(cur);
+                    cur = Self::segment_end(&mut self.whitespace, data, cur, |b| {
+                        matches!(b, 0 | b'\t' | b'\n' | 0x0C | b'\r' | b' ')
+                    });
+                }
+                Some(b'%') => {
+                    visited.push(cur);
+                    cur = Self::segment_end(&mut self.comments, data, cur, |b| {
+                        !matches!(b, b'\n' | b'\r')
+                    });
+                }
+                _ => break cur,
+            }
+        };
+        for landing in visited {
+            self.outcomes.insert(landing, outcome);
+        }
+        self.outcomes.insert(pos, outcome);
+        outcome
+    }
 }
 
 fn pdf_object_header_at_cached(
     data: &[u8],
     at: usize,
-    comment_end_cache: &mut Option<(usize, usize)>,
+    skip_memo: &mut PdfSkipMemo,
 ) -> Option<(u32, u32)> {
     fn bare_token(data: &[u8], start: usize) -> &[u8] {
         let mut end = start;
@@ -4568,11 +4741,11 @@ fn pdf_object_header_at_cached(
     }
     let num_token = bare_token(data, at);
     let num = uint_token(num_token, false)?;
-    let mut pos = pdf_skip_ws_comments(data, at + num_token.len(), comment_end_cache);
+    let mut pos = skip_memo.skip(data, at + num_token.len());
     let gen_token = bare_token(data, pos);
     let gen = uint_token(gen_token, true)?;
     pos += gen_token.len();
-    pos = pdf_skip_ws_comments(data, pos, comment_end_cache);
+    pos = skip_memo.skip(data, pos);
     if !data[pos..].starts_with(b"obj") {
         return None;
     }
@@ -4583,13 +4756,13 @@ fn pdf_object_header_at_cached(
 /// (dictionary not yet parsed; see [`pdf_object_header_at`]).
 fn pdf_scan_object_offsets(data: &[u8], num: u32, gen: u32) -> Vec<usize> {
     let mut offsets = Vec::new();
-    let mut comment_end_cache = None;
+    let mut skip_memo = PdfSkipMemo::default();
     let mut i = 0usize;
     while i < data.len() {
         // Object headers start with a digit after whitespace/BOL.
         if data[i].is_ascii_digit()
             && (i == 0 || data[i - 1].is_ascii_whitespace())
-            && pdf_object_header_at_cached(data, i, &mut comment_end_cache) == Some((num, gen))
+            && pdf_object_header_at_cached(data, i, &mut skip_memo) == Some((num, gen))
         {
             offsets.push(i);
         }
@@ -4605,11 +4778,17 @@ fn pdf_scan_object_offsets(data: &[u8], num: u32, gen: u32) -> Vec<usize> {
 /// dictionary parses. Computed in one scan so allocating a
 /// fresh number past a long run of defined objects is linear
 /// instead of one full-file scan per candidate.
-fn pdf_defined_gen0_numbers(data: &[u8], trailer: &PdfTrailer, from: u32) -> HashSet<u32> {
+fn pdf_defined_gen0_numbers(
+    data: &[u8],
+    trailer: &PdfTrailer,
+    from: u32,
+) -> PropertiesResult<HashSet<u32>> {
+    let mut budget = PdfCandidateBudget::new(data.len());
     let mut defined: HashSet<u32> = HashSet::new();
     for (&num, &offset) in &trailer.xref_offsets {
         if num >= from {
-            if let Ok((n, _g, _dict)) = pdf_parse_indirect_at(data, offset) {
+            budget.check()?;
+            if let Ok((n, _g, _dict)) = pdf_parse_indirect_at_metered(data, offset, &mut budget) {
                 if n == num {
                     defined.insert(num);
                 }
@@ -4619,11 +4798,11 @@ fn pdf_defined_gen0_numbers(data: &[u8], trailer: &PdfTrailer, from: u32) -> Has
     // Candidate offsets per number, ascending; each dictionary
     // is parsed at most once, and only until one parses.
     let mut candidates: HashMap<u32, Vec<usize>> = HashMap::new();
-    let mut comment_end_cache = None;
+    let mut skip_memo = PdfSkipMemo::default();
     let mut i = 0usize;
     while i < data.len() {
         if data[i].is_ascii_digit() && (i == 0 || data[i - 1].is_ascii_whitespace()) {
-            if let Some((num, 0)) = pdf_object_header_at_cached(data, i, &mut comment_end_cache) {
+            if let Some((num, 0)) = pdf_object_header_at_cached(data, i, &mut skip_memo) {
                 if num >= from && !defined.contains(&num) {
                     candidates.entry(num).or_default().push(i);
                 }
@@ -4632,31 +4811,36 @@ fn pdf_defined_gen0_numbers(data: &[u8], trailer: &PdfTrailer, from: u32) -> Has
         i += 1;
     }
     for (num, offsets) in candidates {
-        if offsets
-            .iter()
-            .any(|&offset| pdf_parse_indirect_at(data, offset).is_ok())
-        {
-            defined.insert(num);
+        for &offset in &offsets {
+            budget.check()?;
+            if pdf_parse_indirect_at_metered(data, offset, &mut budget).is_ok() {
+                defined.insert(num);
+                break;
+            }
         }
     }
-    defined
+    Ok(defined)
 }
 
 /// Locate the newest plain (uncompressed) definition of an object
 /// dictionary. Trailer-referenced objects (info, catalog) may not
 /// live in object streams, so a plain definition must exist;
 /// classic-xref offsets are tried first, then a header scan
-/// (newest definition last in the file wins).
+/// (newest definition last in the file wins). Matching-but-
+/// malformed candidates are confirmed under a total work
+/// budget; exhausting it is an error, not "not found".
 fn pdf_find_object_dict(
     data: &[u8],
     trailer: &PdfTrailer,
     num: u32,
     gen: u32,
-) -> Option<Vec<(String, PdfValue)>> {
+) -> PropertiesResult<Option<Vec<(String, PdfValue)>>> {
+    let mut budget = PdfCandidateBudget::new(data.len());
     if let Some(&offset) = trailer.xref_offsets.get(&num) {
-        if let Ok((n, _g, dict)) = pdf_parse_indirect_at(data, offset) {
+        budget.check()?;
+        if let Ok((n, _g, dict)) = pdf_parse_indirect_at_metered(data, offset, &mut budget) {
             if n == num {
-                return Some(dict);
+                return Ok(Some(dict));
             }
         }
     }
@@ -4666,13 +4850,14 @@ fn pdf_find_object_dict(
     // forward scan kept last, without parsing every
     // non-matching dictionary in the file.
     for offset in pdf_scan_object_offsets(data, num, gen).into_iter().rev() {
-        if let Ok((n, g, dict)) = pdf_parse_indirect_at(data, offset) {
+        budget.check()?;
+        if let Ok((n, g, dict)) = pdf_parse_indirect_at_metered(data, offset, &mut budget) {
             if n == num && g == gen {
-                return Some(dict);
+                return Ok(Some(dict));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// Current info dictionary plus its object reference when indirect.
@@ -4687,7 +4872,7 @@ fn pdf_info_dict(
             let (num, gen) = value
                 .as_ref()
                 .ok_or_else(|| pdf_invalid("/Info is not a reference or dictionary"))?;
-            let dict = pdf_find_object_dict(data, trailer, num, gen).ok_or_else(|| {
+            let dict = pdf_find_object_dict(data, trailer, num, gen)?.ok_or_else(|| {
                 PropertiesError::Unsupported(format!(
                     "PDF info object {num} {gen} is not a plain object (compressed or missing)"
                 ))
@@ -4946,20 +5131,22 @@ fn pdf_info_target(
     data: &[u8],
     trailer: &PdfTrailer,
     existing: Option<(u32, u32)>,
-) -> (u32, u32, u32) {
+) -> PropertiesResult<(u32, u32, u32)> {
     let size = pdf_dict_get(&trailer.dict, "Size")
         .and_then(PdfValue::as_int)
         .filter(|s| *s > 0)
         .unwrap_or(1) as u32;
     match existing {
-        Some((num, gen)) if gen < 65_535 => (num, gen + 1, size.max(num + 1)),
+        Some((num, gen)) if gen < 65_535 => Ok((num, gen + 1, size.max(num.saturating_add(1)))),
         _ => {
             let mut num = size.max(1);
-            let defined = pdf_defined_gen0_numbers(data, trailer, num);
+            let defined = pdf_defined_gen0_numbers(data, trailer, num)?;
             while defined.contains(&num) {
-                num += 1;
+                num = num
+                    .checked_add(1)
+                    .ok_or_else(|| pdf_invalid("no free object number below the u32 limit"))?;
             }
-            (num, 0, num + 1)
+            Ok((num, 0, num.saturating_add(1)))
         }
     }
 }
@@ -5043,10 +5230,15 @@ enum PdfXmpState {
 
 /// Catalog dictionary plus its reference, when /Root is a plain
 /// indirect object.
-fn pdf_catalog(data: &[u8], trailer: &PdfTrailer) -> Option<((u32, u32), Vec<(String, PdfValue)>)> {
-    let (num, gen) = pdf_dict_get(&trailer.dict, "Root")?.as_ref()?;
+fn pdf_catalog(
+    data: &[u8],
+    trailer: &PdfTrailer,
+) -> PropertiesResult<Option<((u32, u32), Vec<(String, PdfValue)>)>> {
+    let Some((num, gen)) = pdf_dict_get(&trailer.dict, "Root").and_then(PdfValue::as_ref) else {
+        return Ok(None);
+    };
     let dict = pdf_find_object_dict(data, trailer, num, gen)?;
-    Some(((num, gen), dict))
+    Ok(dict.map(|dict| ((num, gen), dict)))
 }
 
 /// Newest plain definition of an object with its stream body
@@ -5071,9 +5263,16 @@ fn pdf_object_stream(
     // Newest definition last in the file wins; xref offset first
     // only when it is also the newest, so try by descending offset.
     offsets.sort_unstable_by(|a, b| b.cmp(a));
+    let mut budget = PdfCandidateBudget::new(data.len());
     let mut last_err = "metadata object is not a plain object".to_string();
     for offset in offsets {
-        match pdf_stream_at(data, offset, num, gen) {
+        if budget.check().is_err() {
+            // Not "not a plain object": remaining candidates
+            // were never examined, so the caller must treat
+            // the packet as unreadable, not absent.
+            return Err("object candidate parse budget exceeded".to_string());
+        }
+        match pdf_stream_at(data, offset, num, gen, &mut budget) {
             Ok(found) => return Ok(found),
             // A scan candidate whose dictionary does not parse
             // was never a candidate under the old full-parse
@@ -5110,17 +5309,20 @@ fn pdf_stream_at(
     offset: usize,
     num: u32,
     gen: u32,
+    budget: &mut PdfCandidateBudget,
 ) -> Result<(Vec<(String, PdfValue)>, Vec<u8>), PdfStreamAtError> {
-    let (n, g, dict, mut pos) = pdf_parse_indirect_full(data, offset)
+    let (n, g, dict, mut pos) = pdf_parse_indirect_full_metered(data, offset, budget)
         .map_err(|_| PdfStreamAtError::NotCandidate("unparseable object".to_string()))?;
     if n != num || g != gen {
         return Err(PdfStreamAtError::NotCandidate(
             "object number mismatch".to_string(),
         ));
     }
+    let dict_end = pos;
     while pos < data.len() && data[pos].is_ascii_whitespace() {
         pos += 1;
     }
+    budget.charge(pos - dict_end);
     if !data[pos..].starts_with(b"stream") {
         return Err(PdfStreamAtError::Failed(
             "metadata object has no stream".to_string(),
@@ -5149,10 +5351,14 @@ fn pdf_stream_at(
                 .ok_or_else(|| "metadata stream truncated".to_string())?
         }
         _ => {
-            let end = data[pos..]
+            // Without /Length each candidate searches for
+            // `endstream` to EOF; charge the searched span so
+            // overlapping candidates cannot repeat it unbounded.
+            let found = data[pos..]
                 .windows(b"endstream".len())
-                .position(|w| w == b"endstream")
-                .ok_or_else(|| "metadata stream has no endstream".to_string())?;
+                .position(|w| w == b"endstream");
+            budget.charge(found.map_or(data.len() - pos, |end| end + b"endstream".len()));
+            let end = found.ok_or_else(|| "metadata stream has no endstream".to_string())?;
             let mut slice = &data[pos..pos + end];
             while matches!(slice.last(), Some(b'\n' | b'\r')) {
                 slice = &slice[..slice.len() - 1];
@@ -5187,6 +5393,11 @@ fn pdf_stream_at(
             ))
         }
     };
+    // Charge the decode up front at its bounded worst case:
+    // raw bytes plus, for FlateDecode, the full output cap (a
+    // small overlapping bomb candidate must not inflate to the
+    // cap per repeat for free).
+    budget.charge(raw.len() + if flate { PDF_XMP_MAX_BYTES } else { 0 });
     let decoded = if flate {
         // FlateDecode is zlib-wrapped DEFLATE; core inflate is raw,
         // so unwrap and verify the Adler-32 trailer. A bare raw
@@ -5227,8 +5438,12 @@ fn pdf_stream_at(
 }
 
 fn pdf_xmp_state(data: &[u8], trailer: &PdfTrailer) -> PdfXmpState {
-    let Some((_, catalog)) = pdf_catalog(data, trailer) else {
-        return PdfXmpState::Absent;
+    let catalog = match pdf_catalog(data, trailer) {
+        Ok(Some((_, catalog))) => catalog,
+        Ok(None) => return PdfXmpState::Absent,
+        // Budget exhaustion is not absence: edits must refuse
+        // rather than leave a possibly-present packet stale.
+        Err(e) => return PdfXmpState::Unreadable(e.to_string()),
     };
     let Some(metadata) = pdf_dict_get(&catalog, "Metadata") else {
         return PdfXmpState::Absent;
@@ -5409,10 +5624,11 @@ fn xmp_namespaces(tags: &[XmlTag]) -> HashMap<String, String> {
 /// For each opening tag, the index of its matching closing tag
 /// (same name, nesting counted), or `None` when it never
 /// closes. One stack pass per name instead of rescanning the
-/// remaining tags for every managed element: a packet of
-/// tens of thousands of unclosed managed elements was
-/// quadratic. Matches the old per-element depth scan exactly,
-/// including unmatched closing tags being ignored.
+/// remaining tags for every managed element. Matches the old
+/// per-element depth scan exactly, including unmatched
+/// closing tags being ignored. (The parse path additionally
+/// skips re-evaluating nested empty elements; see
+/// [`xmp_parse_fields`].)
 fn xmp_matching_closes(tags: &[XmlTag]) -> Vec<Option<usize>> {
     let mut matches: Vec<Option<usize>> = vec![None; tags.len()];
     let mut open: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -5484,7 +5700,13 @@ fn xmp_decode_entities(raw: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         let tail = &rest[at..];
-        let Some(semi) = tail.find(';').filter(|e| *e <= 12) else {
+        // Search only the entity window: an unbounded `find`
+        // rescans the tail for every `&` in a packet with no
+        // `;`, quadratic.
+        let Some(semi) = tail.as_bytes()[..tail.len().min(13)]
+            .iter()
+            .position(|b| *b == b';')
+        else {
             out.push('&');
             rest = &tail[1..];
             continue;
@@ -5659,6 +5881,24 @@ fn xmp_parse_fields(text: &str) -> PdfXmpFields {
             value
         }
     }
+    // Covered span per field: when an element's raw value is
+    // empty and its inner XML contains no `&`, every
+    // same-field element nested inside it is empty too (its
+    // inner text and rdf:li items are a subset of an
+    // already-empty span; the `&` guard excludes an entity
+    // reference split across the nested element boundary,
+    // which can decode to whitespace outside while leaving
+    // literal text inside), so re-evaluating each nested
+    // repeat -- tens of thousands of unclosed or nested-empty
+    // managed elements, each rescanning the remaining packet
+    // -- is skipped. Attribute forms still run per tag. A
+    // total element-value work cap backstops the shapes the
+    // covered span cannot prove empty (a trackNumber whose
+    // raw value is present but not a bare integer, nested
+    // repeatedly): past the cap, element forms are skipped
+    // and attribute forms still apply.
+    let mut covered_until = [0usize; XMP_VALUE_FIELDS];
+    let mut value_work_remaining = text.len().saturating_mul(8).saturating_add(64 * 1024);
     for (idx, tag) in tags.iter().enumerate() {
         // Attribute forms on rdf:Description and friends.
         for (name, value, _, _) in &tag.attrs {
@@ -5674,21 +5914,25 @@ fn xmp_parse_fields(text: &str) -> PdfXmpFields {
         if tag.closing || tag.self_closing {
             continue;
         }
-        for (prefix, uri, local) in XMP_MANAGED[..XMP_VALUE_FIELDS].iter() {
+        for (field_idx, (prefix, uri, local)) in XMP_MANAGED[..XMP_VALUE_FIELDS].iter().enumerate()
+        {
             if !xmp_qname_is(&tag.name, &namespaces, prefix, uri, local) {
                 continue;
             }
-            let close_start = closes[idx].map_or(text.len(), |close_idx| tags[close_idx].start);
-            let target = slot(&mut fields, local);
-            if target.is_none() {
-                *target = clean(
-                    local,
-                    xmp_element_value(
-                        &text[tag.end..close_start],
-                        matches!(*local, "creator" | "composer"),
-                    ),
-                );
+            if slot(&mut fields, local).is_some() || tag.start < covered_until[field_idx] {
+                continue;
             }
+            let close_start = closes[idx].map_or(text.len(), |close_idx| tags[close_idx].start);
+            let inner = &text[tag.end..close_start];
+            if inner.len() > value_work_remaining {
+                continue;
+            }
+            value_work_remaining -= inner.len();
+            let raw = xmp_element_value(inner, matches!(*local, "creator" | "composer"));
+            if raw.is_none() && !inner.contains('&') {
+                covered_until[field_idx] = covered_until[field_idx].max(close_start);
+            }
+            *slot(&mut fields, local) = clean(local, raw);
         }
     }
     fields
@@ -5969,18 +6213,20 @@ fn pdf_xmp_desired(
 
 /// Allocate a fresh object number at/after /Size, skipping defined
 /// objects and numbers already claimed by this update.
-fn pdf_allocate_object(data: &[u8], trailer: &PdfTrailer, taken: &[u32]) -> u32 {
+fn pdf_allocate_object(data: &[u8], trailer: &PdfTrailer, taken: &[u32]) -> PropertiesResult<u32> {
     let size = pdf_dict_get(&trailer.dict, "Size")
         .and_then(PdfValue::as_int)
         .filter(|s| *s > 0)
         .unwrap_or(1) as u32;
     let mut num = size.max(1);
-    let defined = pdf_defined_gen0_numbers(data, trailer, num);
+    let defined = pdf_defined_gen0_numbers(data, trailer, num)?;
     let taken: HashSet<u32> = taken.iter().copied().collect();
     while taken.contains(&num) || defined.contains(&num) {
-        num += 1;
+        num = num
+            .checked_add(1)
+            .ok_or_else(|| pdf_invalid("no free object number below the u32 limit"))?;
     }
-    num
+    Ok(num)
 }
 
 /// Objects revising the catalog + metadata stream so the packet
@@ -5991,8 +6237,10 @@ fn pdf_xmp_sync_objects(
     state: &PdfXmpState,
     fields: &PdfXmpFields,
     taken: &[u32],
-) -> Option<(Vec<PdfAppendObject>, PdfValue)> {
-    let ((root_num, root_gen), catalog) = pdf_catalog(data, trailer)?;
+) -> PropertiesResult<Option<(Vec<PdfAppendObject>, PdfValue)>> {
+    let Some(((root_num, root_gen), catalog)) = pdf_catalog(data, trailer)? else {
+        return Ok(None);
+    };
     let (packet_text, metadata_ref, mut metadata_dict) = match state {
         PdfXmpState::Packet(packet) => (
             xmp_rewrite_packet(&packet.text, fields),
@@ -6005,10 +6253,10 @@ fn pdf_xmp_sync_objects(
         ),
         PdfXmpState::Absent => (
             xmp_fresh_packet(fields),
-            (pdf_allocate_object(data, trailer, taken), 0),
+            (pdf_allocate_object(data, trailer, taken)?, 0),
             Vec::new(),
         ),
-        PdfXmpState::Unreadable(_) => return None,
+        PdfXmpState::Unreadable(_) => return Ok(None),
     };
     metadata_dict
         .retain(|(key, _)| !matches!(key.as_str(), "Length" | "Filter" | "DecodeParms" | "DP"));
@@ -6035,7 +6283,7 @@ fn pdf_xmp_sync_objects(
     } else {
         root_gen
     };
-    Some((
+    Ok(Some((
         vec![
             PdfAppendObject {
                 num: metadata_ref.0,
@@ -6046,7 +6294,7 @@ fn pdf_xmp_sync_objects(
             PdfAppendObject::dict(root_num, new_root_gen, cleaned_catalog),
         ],
         PdfValue::Ref(root_num, new_root_gen),
-    ))
+    )))
 }
 
 fn edit_pdf(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
@@ -6076,7 +6324,7 @@ fn edit_pdf(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
     if edits
         .iter()
         .any(|edit| pdf_field_key(edit.field).is_none() && edit.value.is_some())
-        && pdf_catalog(data, &trailer).is_none()
+        && pdf_catalog(data, &trailer)?.is_none()
     {
         return Err(PropertiesError::Unsupported(
             "PDF Album/Track/Composer editing (catalog is not a plain object, nowhere to store XMP)"
@@ -6127,7 +6375,7 @@ fn edit_pdf(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
         PdfXmpState::Absent => {
             (info_changed || xmp_only_set)
                 && desired_xmp.any()
-                && pdf_catalog(data, &trailer).is_some()
+                && pdf_catalog(data, &trailer)?.is_some()
         }
         PdfXmpState::Unreadable(reason) => {
             if info_changed || xmp_only_edited {
@@ -6145,7 +6393,7 @@ fn edit_pdf(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
         .cloned()
         .ok_or_else(|| pdf_invalid("trailer has no /Root"))?;
     let mut objects: Vec<PdfAppendObject> = Vec::new();
-    let (num, gen, mut size) = pdf_info_target(data, &trailer, existing_ref);
+    let (num, gen, mut size) = pdf_info_target(data, &trailer, existing_ref)?;
     let info_ref = if info_changed {
         revised.retain(|(k, _)| k != "ModDate");
         revised.push((
@@ -6165,7 +6413,7 @@ fn edit_pdf(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
     };
     let mut new_root = root;
     if xmp_needed {
-        match pdf_xmp_sync_objects(data, &trailer, &xmp_state, &desired_xmp, &[info_ref.0]) {
+        match pdf_xmp_sync_objects(data, &trailer, &xmp_state, &desired_xmp, &[info_ref.0])? {
             Some((xmp_objects, synced_root)) => {
                 objects.extend(xmp_objects);
                 new_root = synced_root;
@@ -6216,7 +6464,7 @@ fn strip_pdf(
     let mut new_root = root.clone();
     if options.exif || options.all_tags {
         if let Some((root_num, root_gen)) = root.as_ref() {
-            if let Some(catalog) = pdf_find_object_dict(data, &trailer, root_num, root_gen) {
+            if let Some(catalog) = pdf_find_object_dict(data, &trailer, root_num, root_gen)? {
                 if pdf_dict_get(&catalog, "Metadata").is_some() {
                     let cleaned: Vec<(String, PdfValue)> = catalog
                         .into_iter()
@@ -6259,7 +6507,7 @@ fn strip_pdf(
                 let mut fields = packet.fields.clone();
                 fields.description = None;
                 if let Some((xmp_objects, synced_root)) =
-                    pdf_xmp_sync_objects(data, &trailer, &xmp_state, &fields, &[])
+                    pdf_xmp_sync_objects(data, &trailer, &xmp_state, &fields, &[])?
                 {
                     objects.extend(xmp_objects);
                     new_root = synced_root;
@@ -6277,7 +6525,7 @@ fn strip_pdf(
     if revised == info && objects.is_empty() {
         return Ok(data.to_vec());
     }
-    let (num, gen, size) = pdf_info_target(data, &trailer, existing_ref);
+    let (num, gen, size) = pdf_info_target(data, &trailer, existing_ref)?;
     let size = objects
         .iter()
         .map(|object| object.num + 1)
@@ -8518,7 +8766,9 @@ mod tests {
         let (root_num, root_gen) = pdf_dict_get(&trailer.dict, "Root")
             .and_then(PdfValue::as_ref)
             .unwrap();
-        let catalog = pdf_find_object_dict(&out, &trailer, root_num, root_gen).unwrap();
+        let catalog = pdf_find_object_dict(&out, &trailer, root_num, root_gen)
+            .unwrap()
+            .unwrap();
         assert!(pdf_dict_get(&catalog, "Metadata").is_none());
         assert!(pdf_dict_get(&catalog, "Pages").is_some());
         assert_eq!(
@@ -8796,7 +9046,7 @@ mod tests {
         assert!(text.contains("<xmp:CreatorTool>KeepTool 1.0</xmp:CreatorTool>"));
         assert!(text.contains("<xmp:ModifyDate>"));
         let trailer = pdf_parse_trailer(&edited).unwrap();
-        let (_, catalog) = pdf_catalog(&edited, &trailer).unwrap();
+        let (_, catalog) = pdf_catalog(&edited, &trailer).unwrap().unwrap();
         assert!(pdf_dict_get(&catalog, "Lang").is_some());
         assert!(pdf_dict_get(&catalog, "Metadata").is_some());
         // Read-back agrees, and re-applying the same edit is a no-op.
@@ -9259,10 +9509,16 @@ mod tests {
             startxref: 0,
             xref_offsets: BTreeMap::new(),
         };
-        let dict = pdf_find_object_dict(&data, &trailer, 7, 0).unwrap();
+        let dict = pdf_find_object_dict(&data, &trailer, 7, 0)
+            .unwrap()
+            .unwrap();
         assert_eq!(pdf_info_string(&dict, "Title").as_deref(), Some("plus"));
-        assert!(pdf_find_object_dict(&data, &trailer, 7, 1).is_none());
-        assert!(pdf_find_object_dict(&data, &trailer, 999, 0).is_none());
+        assert!(pdf_find_object_dict(&data, &trailer, 7, 1)
+            .unwrap()
+            .is_none());
+        assert!(pdf_find_object_dict(&data, &trailer, 999, 0)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -9284,11 +9540,17 @@ mod tests {
             startxref: 0,
             xref_offsets,
         };
-        let defined = pdf_defined_gen0_numbers(&data, &trailer, 10);
+        let defined = pdf_defined_gen0_numbers(&data, &trailer, 10).unwrap();
         assert!(defined.contains(&2000) && defined.contains(&2005));
         assert!(!defined.contains(&2003) && !defined.contains(&2001));
-        assert_eq!(pdf_allocate_object(&data, &trailer, &[2001, 2002]), 2003);
-        assert_eq!(pdf_info_target(&data, &trailer, None), (2001, 0, 2002));
+        assert_eq!(
+            pdf_allocate_object(&data, &trailer, &[2001, 2002]).unwrap(),
+            2003
+        );
+        assert_eq!(
+            pdf_info_target(&data, &trailer, None).unwrap(),
+            (2001, 0, 2002)
+        );
     }
 
     #[test]
@@ -9389,11 +9651,164 @@ mod tests {
             startxref: 0,
             xref_offsets: BTreeMap::new(),
         };
-        let dict = pdf_find_object_dict(&data, &trailer, 7, 0).unwrap();
+        let dict = pdf_find_object_dict(&data, &trailer, 7, 0)
+            .unwrap()
+            .unwrap();
         assert_eq!(pdf_info_string(&dict, "Title").as_deref(), Some("kept"));
         // Defined-number scan over the same hostile prefix.
-        let defined = pdf_defined_gen0_numbers(&data, &trailer, 1);
+        let defined = pdf_defined_gen0_numbers(&data, &trailer, 1).unwrap();
         assert!(defined.contains(&7));
         assert!(!defined.contains(&1));
+    }
+
+    #[test]
+    fn chief0741_xmp_unclosed_and_nested_empty_managed_elements_linear() {
+        // 50k unclosed managed elements: the first evaluation
+        // covers the rest (raw value empty), no quadratic
+        // rescan of the remaining packet per repeat.
+        let packet = "<dc:title>".repeat(50_000);
+        assert_eq!(xmp_parse_fields(&packet).title, None);
+        // Closed-but-empty nesting is the same shape.
+        let packet = "<dc:title>".repeat(20_000) + &"</dc:title>".repeat(20_000);
+        assert_eq!(xmp_parse_fields(&packet).title, None);
+        // Attribute forms inside a covered span still run.
+        let packet = "<dc:title><rdf:Description dc:title=\"Attr\"/></dc:title>";
+        assert_eq!(xmp_parse_fields(packet).title.as_deref(), Some("Attr"));
+        // An entity split across the nested boundary decodes
+        // to whitespace outside but leaves literal text inside:
+        // the covered-span skip must not hide the inner value.
+        let packet = "<dc:title>&#32<dc:title>;</dc:title></dc:title>";
+        assert_eq!(xmp_parse_fields(packet).title.as_deref(), Some(";"));
+        // trackNumber present-but-invalid outside, valid inside.
+        let packet =
+            "<xmpDM:trackNumber>x<xmpDM:trackNumber>5</xmpDM:trackNumber></xmpDM:trackNumber>";
+        assert_eq!(xmp_parse_fields(packet).track_number.as_deref(), Some("5"));
+        // Repeated invalid unclosed trackNumbers hit the work
+        // cap instead of rescanning the tail per repeat.
+        let packet = "<xmpDM:trackNumber>x".repeat(20_000);
+        assert_eq!(xmp_parse_fields(&packet).track_number, None);
+        // Entity decoding with no ';' anywhere stays linear
+        // and verbatim; real entities still decode.
+        let amps = "&".repeat(100_000);
+        assert_eq!(xmp_decode_entities(&amps), amps);
+        assert_eq!(xmp_decode_entities("a&#65;&amp;b"), "aA&b");
+    }
+
+    #[test]
+    fn chief0741_pdf_skip_memo_two_comments_and_whitespace() {
+        // Probes embedded in a comment, followed by a second
+        // long comment before `obj`: every probe is a (1, 0)
+        // header, and the memoized skip must not rescan the
+        // second comment per probe.
+        let mut data = " 1 0%".repeat(30_000).into_bytes();
+        data.extend_from_slice(b"\n%");
+        data.extend_from_slice(&vec![b'B'; 200_000]);
+        data.extend_from_slice(b"\nobj <<>>");
+        assert_eq!(pdf_scan_object_offsets(&data, 1, 0).len(), 30_000);
+        // Whitespace-run variant: cache hit on the comment,
+        // then a long whitespace run before `obj`.
+        let mut data = " 1 0%".repeat(30_000).into_bytes();
+        data.extend_from_slice(b"\n");
+        data.extend_from_slice(&vec![b' '; 200_000]);
+        data.extend_from_slice(b"obj <<>>");
+        assert_eq!(pdf_scan_object_offsets(&data, 1, 0).len(), 30_000);
+        // Memoized skip equals the naive parser skip at every
+        // position, probed forwards and backwards (interval
+        // reuse in both directions).
+        let data: &[u8] = b"  % comment 1 0 obj\n\t%second\r\n   7 0 obj %tail\n  x";
+        for order in [0usize, 1] {
+            let mut memo = PdfSkipMemo::default();
+            let positions: Vec<usize> = if order == 0 {
+                (0..=data.len()).collect()
+            } else {
+                (0..=data.len()).rev().collect()
+            };
+            for pos in positions {
+                let mut naive = PdfParser::new(data, pos);
+                naive.skip_ws_comments();
+                assert_eq!(memo.skip(data, pos), naive.pos, "pos {pos} order {order}");
+            }
+        }
+    }
+
+    #[test]
+    fn chief0741_pdf_candidate_budget_errors_not_fail_open() {
+        let trailer = PdfTrailer {
+            dict: Vec::new(),
+            startxref: 0,
+            xref_offsets: BTreeMap::new(),
+        };
+        // Matching-but-malformed candidates: each dictionary
+        // parse runs an unterminated literal string to EOF.
+        // The lookup must error on budget, not return None
+        // after quadratic work.
+        let data = "5 0 obj << /A (x ".repeat(20_000).into_bytes();
+        let err = pdf_find_object_dict(&data, &trailer, 5, 0).unwrap_err();
+        assert!(err.to_string().contains("budget"), "{err}");
+        // Catalog lookup surfaces as XMP-unreadable, not absent.
+        let trailer = PdfTrailer {
+            dict: vec![("Root".to_string(), PdfValue::Ref(5, 0))],
+            startxref: 0,
+            xref_offsets: BTreeMap::new(),
+        };
+        match pdf_xmp_state(&data, &trailer) {
+            PdfXmpState::Unreadable(reason) => {
+                assert!(reason.contains("budget"), "{reason}")
+            }
+            _ => panic!("budget exhaustion must not read as XMP-absent"),
+        }
+        // Distinct malformed numbers: defined-set computation
+        // errors instead of returning a partial set that
+        // allocation could collide with.
+        let mut data = Vec::new();
+        for n in 100..20_100u32 {
+            data.extend_from_slice(format!("{n} 0 obj << /A (x ").as_bytes());
+        }
+        let trailer = PdfTrailer {
+            dict: vec![("Size".to_string(), PdfValue::Number("100".to_string()))],
+            startxref: 0,
+            xref_offsets: BTreeMap::new(),
+        };
+        let err = pdf_defined_gen0_numbers(&data, &trailer, 100).unwrap_err();
+        assert!(err.to_string().contains("budget"), "{err}");
+        assert!(pdf_allocate_object(&data, &trailer, &[]).is_err());
+        // Stream candidates with no endstream: each search
+        // runs to EOF; budget errors instead of the generic
+        // not-a-plain-object after quadratic searching.
+        let data = "4 0 obj <<>> stream\n".repeat(20_000).into_bytes();
+        let trailer = PdfTrailer {
+            dict: Vec::new(),
+            startxref: 0,
+            xref_offsets: BTreeMap::new(),
+        };
+        let err = pdf_object_stream(&data, &trailer, 4, 0).unwrap_err();
+        assert!(err.contains("budget"), "{err}");
+    }
+
+    #[test]
+    fn chief0741_flac_repeated_keys_first_nonempty_wins() {
+        let mut entries: Vec<(String, String)> = vec![
+            ("TITLE".to_string(), String::new()),
+            ("TITLE".to_string(), "Keeper".to_string()),
+        ];
+        for _ in 0..2_000 {
+            entries.push(("TITLE".to_string(), "x".repeat(4_096)));
+        }
+        entries.push(("ARTIST".to_string(), "Singer".to_string()));
+        let body = build_vorbis_body("test-vendor", &entries);
+        let mut data = b"fLaC".to_vec();
+        data.push(0);
+        data.extend_from_slice(&[0, 0, 34]);
+        data.extend_from_slice(&[0u8; 34]);
+        data.push(0x84);
+        data.extend_from_slice(&[
+            (body.len() >> 16) as u8,
+            (body.len() >> 8) as u8,
+            body.len() as u8,
+        ]);
+        data.extend_from_slice(&body);
+        let tags = read_flac_tags(&data).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("Keeper"));
+        assert_eq!(tags.get(TagField::Artist), Some("Singer"));
     }
 }

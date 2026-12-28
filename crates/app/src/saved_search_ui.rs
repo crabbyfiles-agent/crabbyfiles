@@ -277,26 +277,11 @@ impl App {
             return Some(total);
         }
         let (hits, _) = index.search_limit(&collection.query, usize::MAX.min(100_000));
-        // Ancestor-set root membership (see core
-        // Collection::evaluate_in): O(depth) per hit instead
-        // of O(roots), empty root matches everything.
-        let roots: std::collections::HashSet<&std::path::Path> =
-            collection.roots.iter().map(|r| r.as_path()).collect();
-        let dotted: Vec<&std::path::Path> = collection
-            .roots
-            .iter()
-            .map(|r| r.as_path())
-            .filter(|r| r.components().any(|c| c == std::path::Component::ParentDir))
-            .collect();
-        Some(
-            hits.iter()
-                .filter(|e| {
-                    roots.contains(std::path::Path::new(""))
-                        || e.path.ancestors().any(|a| roots.contains(a))
-                        || dotted.iter().any(|r| e.path.starts_with(r))
-                })
-                .count(),
-        )
+        // Same hybrid root membership as core
+        // Collection::evaluate_in (few roots: prefix scan;
+        // many: ancestor-set probing).
+        let roots = crabby_core::RootSet::new(&collection.roots);
+        Some(hits.iter().filter(|e| roots.contains(&e.path)).count())
     }
 
     pub(crate) fn draw_saved_search_manager(

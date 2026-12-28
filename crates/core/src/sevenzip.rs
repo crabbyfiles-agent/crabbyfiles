@@ -850,21 +850,26 @@ fn folder_packed_range(
     archive_len: usize,
 ) -> Result<(usize, usize)> {
     let mut pack_index = 0usize;
-    let mut offset = 32u64 + info.pack_pos;
+    // Pack sizes are hostile u64s: saturate every sum so an
+    // overflowing total lands in packed_range's truncation
+    // error instead of panicking (debug) or wrapping to a
+    // small in-range offset (release).
+    let mut offset = 32u64.saturating_add(info.pack_pos);
     for (i, folder) in info.folders.iter().enumerate() {
         let mut size = 0u64;
         for _ in 0..folder.packed_in.len() {
-            size += info
-                .pack_sizes
-                .get(pack_index)
-                .copied()
-                .ok_or(ArchiveError::Invalid("7z pack sizes missing"))?;
+            size = size.saturating_add(
+                info.pack_sizes
+                    .get(pack_index)
+                    .copied()
+                    .ok_or(ArchiveError::Invalid("7z pack sizes missing"))?,
+            );
             pack_index += 1;
         }
         if i == index {
             return packed_range(offset, size, archive_len);
         }
-        offset += size;
+        offset = offset.saturating_add(size);
     }
     Err(ArchiveError::Invalid("7z folder index"))
 }
@@ -880,7 +885,7 @@ fn folder_packed_range(
 fn folder_packed_offsets(info: &StreamsInfo) -> Vec<Option<(u64, u64)>> {
     let mut offsets = Vec::with_capacity(info.folders.len());
     let mut pack_index = 0usize;
-    let mut offset = 32u64 + info.pack_pos;
+    let mut offset = 32u64.saturating_add(info.pack_pos);
     let mut missing = false;
     for folder in &info.folders {
         if missing {
@@ -890,7 +895,7 @@ fn folder_packed_offsets(info: &StreamsInfo) -> Vec<Option<(u64, u64)>> {
         let mut size = 0u64;
         for _ in 0..folder.packed_in.len() {
             match info.pack_sizes.get(pack_index) {
-                Some(n) => size += n,
+                Some(n) => size = size.saturating_add(*n),
                 None => missing = true,
             }
             pack_index += 1;
@@ -899,7 +904,7 @@ fn folder_packed_offsets(info: &StreamsInfo) -> Vec<Option<(u64, u64)>> {
             offsets.push(None);
         } else {
             offsets.push(Some((offset, size)));
-            offset += size;
+            offset = offset.saturating_add(size);
         }
     }
     offsets
@@ -908,8 +913,10 @@ fn folder_packed_offsets(info: &StreamsInfo) -> Vec<Option<(u64, u64)>> {
 fn packed_range(offset: u64, size: u64, archive_len: usize) -> Result<(usize, usize)> {
     let start =
         usize::try_from(offset).map_err(|_| ArchiveError::Invalid("7z pack offset overflow"))?;
+    let size =
+        usize::try_from(size).map_err(|_| ArchiveError::Invalid("7z packed data truncated"))?;
     let end = start
-        .checked_add(size as usize)
+        .checked_add(size)
         .filter(|&e| e <= archive_len)
         .ok_or(ArchiveError::Invalid("7z packed data truncated"))?;
     Ok((start, end))
@@ -1192,7 +1199,7 @@ fn parse_archive(data: &[u8], password: Option<&[u8]>) -> Result<Parsed> {
                         None
                     });
                 assignments[next_file] = Some((folder_idx, offset, sub_size, digest));
-                offset += sub_size;
+                offset = offset.saturating_add(sub_size);
                 next_file += 1;
             }
         }
@@ -1209,7 +1216,7 @@ fn parse_archive(data: &[u8], password: Option<&[u8]>) -> Result<Parsed> {
                     let mut ok = true;
                     for _ in 0..folder.packed_in.len() {
                         match info.pack_sizes.get(pack_index) {
-                            Some(n) => size += n,
+                            Some(n) => size = size.saturating_add(*n),
                             None => ok = false,
                         }
                         pack_index += 1;
@@ -4200,5 +4207,39 @@ mod tests {
             packed_range_from(offsets[2], 150).unwrap_err().to_string(),
             folder_packed_range(&info, 2, 150).unwrap_err().to_string()
         );
+    }
+
+    #[test]
+    fn chief0741_pack_size_sums_saturate_not_overflow() {
+        // Hostile pack sizes near u64::MAX: sums saturate and
+        // land in the truncation error, never panic or wrap
+        // to a small in-range offset. Untouched early folders
+        // still resolve.
+        let folder = |packed: usize| Folder {
+            coders: Vec::new(),
+            bind_pairs: Vec::new(),
+            packed_in: vec![0; packed],
+            unpack_sizes: Vec::new(),
+            digest: None,
+        };
+        let info = StreamsInfo {
+            pack_pos: u64::MAX,
+            pack_sizes: vec![10, u64::MAX, 1, u64::MAX],
+            folders: vec![folder(1), folder(2), folder(1)],
+            sub_num: vec![1; 3],
+            sub_sizes: vec![Vec::new(); 3],
+            sub_digests: vec![Vec::new(); 3],
+        };
+        let offsets = folder_packed_offsets(&info);
+        assert_eq!(offsets[0], Some((u64::MAX, 10)));
+        assert_eq!(offsets[1], Some((u64::MAX, u64::MAX)));
+        assert_eq!(offsets[2], Some((u64::MAX, u64::MAX)));
+        for i in 0..3 {
+            let err = folder_packed_range(&info, i, 10_000).unwrap_err();
+            assert!(
+                err.to_string().contains("overflow") || err.to_string().contains("truncated"),
+                "folder {i}: {err}"
+            );
+        }
     }
 }

@@ -6,6 +6,64 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0741 cycle 2026-12-28 lane 2: Explorer/catalog -- XMP/PDF quadratics, collections, trash prune
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Fix-forward for the post-merge reviews of #2307 and #2314.
+Semantics preserved except where a hostile input is now
+refused by an explicit bound, noted below.
+
+- PDF XMP: unclosed or nested-empty managed elements no
+  longer rescan the remaining packet per repeat. A per-field
+  covered span skips same-field elements nested inside an
+  element whose raw value was empty (attribute forms still
+  run; an entity split across the nested boundary is not
+  covered), and a total element-value work cap backstops
+  shapes the covered span cannot prove empty (repeated
+  invalid trackNumber nesting) -- past the cap element forms
+  are skipped, attribute forms still apply. Entity decoding
+  no longer rescans the tail for every `&` when no `;`
+  exists.
+- PDF object lookup: whitespace/comment skipping in the
+  header probe memoizes skip outcomes and comment/whitespace
+  intervals instead of a one-entry comment cache, so probes
+  embedded in a comment followed by a second long comment
+  (or a long whitespace run) stay linear. Confirming
+  matching-but-malformed candidates (dictionary parses,
+  `endstream` searches, metadata inflation) now runs under
+  a total work budget (a multiple of file size plus slack);
+  exhausting it is an error propagated to the caller --
+  catalog reads report XMP unreadable rather than absent,
+  and fresh-object allocation refuses rather than risk a
+  colliding number. Object-number allocation no longer
+  overflows at the u32 limit.
+- Collections: root membership is hybrid -- few roots keep
+  the exact `starts_with` scan, many roots probe an ancestor
+  hash set with no dotted-root special case (`..` roots are
+  ancestors of paths spelled through them). This avoids
+  both results x roots and the ancestor-hashing depth
+  regression for few-root collections. Shared by core
+  evaluation and the saved-search result count. Known gap:
+  a Windows prefix-only root (`C:`) can miss in the
+  many-roots path.
+- Trash prune: each candidate is revalidated live
+  (single-item `.trashinfo` re-read plus payload re-size)
+  immediately before deletion, in both single- and
+  multi-root apply. An item changed after an earlier
+  candidate in the same plan, or since review, fails as
+  changed instead of deleting against a listing snapshot;
+  no listing error is cached across candidates.
+- Thumbnail cache: `invalidate_path` uses a path-to-variants
+  index, O(variants) instead of O(slots) per call.
+- ZIP/7z notes: the ZipCrypto central-directory reservation
+  is bounded by the file size as well as the declared
+  directory size; 7z pack-size/offset sums saturate instead
+  of overflowing on hostile u64 sizes.
+- Claim corrections: FLAC repeated-key dedup only skips the
+  trim scan/retention (entries are already decoded); Ogg
+  dedup is before lossy decoding but after raw-entry
+  materialisation.
+
 ### Chief 0641 cycle 2026-12-28 lane 1: Browser -- hostile-input and quadratic bundle
 
 AI-assisted, Roshan-directed. No new dependencies; CI off.

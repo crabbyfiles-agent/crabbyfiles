@@ -482,6 +482,53 @@ pub struct Collection {
     pub roots: Vec<PathBuf>,
 }
 
+/// Prepared root-membership test for collection results:
+/// `path` is under some root iff `path.starts_with(root)`.
+///
+/// Hybrid: with few roots the plain `starts_with` scan is
+/// cheapest and exact. With many roots, results x roots is
+/// quadratic, so membership goes through a hash set of roots
+/// probed with the result's ancestors (`starts_with(root)`
+/// iff some ancestor, itself included, equals `root`
+/// component-wise -- including `..`-containing roots, which
+/// are ancestors of paths spelled through them). Hashing an
+/// ancestor costs O(its depth), so the set path is
+/// O(depth^2) component hashes per result; that is why it is
+/// only used when roots are numerous enough for the scan to
+/// be worse. An empty root is a prefix of every path but an
+/// ancestor of no absolute one, so it is special-cased. An
+/// empty root list matches everything (unscoped collection).
+/// Known gap in the set path: a Windows prefix-only root
+/// (e.g. `C:`) is not an ancestor of `C:\\a` under component
+/// equality, so with more than the threshold of roots such a
+/// root can miss; the few-roots scan stays exact.
+pub struct RootSet<'a> {
+    roots: &'a [PathBuf],
+    set: Option<HashSet<&'a Path>>,
+}
+
+/// Root count above which [`RootSet`] switches to ancestor
+/// probing.
+const ROOT_SET_SCAN_MAX: usize = 8;
+
+impl<'a> RootSet<'a> {
+    pub fn new(roots: &'a [PathBuf]) -> RootSet<'a> {
+        let set =
+            (roots.len() > ROOT_SET_SCAN_MAX).then(|| roots.iter().map(|r| r.as_path()).collect());
+        RootSet { roots, set }
+    }
+
+    pub fn contains(&self, path: &Path) -> bool {
+        if self.roots.is_empty() {
+            return true;
+        }
+        match &self.set {
+            None => self.roots.iter().any(|r| path.starts_with(r)),
+            Some(set) => set.contains(Path::new("")) || path.ancestors().any(|a| set.contains(a)),
+        }
+    }
+}
+
 impl Collection {
     pub fn new(name: impl Into<String>, query: impl Into<String>, roots: Vec<PathBuf>) -> Self {
         Collection {
@@ -494,33 +541,11 @@ impl Collection {
     /// Evaluate against an already-built index (fast path for the UI, which
     /// keeps one index of the user's folders).
     pub fn evaluate_in(&self, index: &SearchIndex) -> Vec<PathBuf> {
-        // Root membership via the result's own ancestors:
-        // `path.starts_with(root)` for some root iff some
-        // ancestor of `path` (itself included) is a root, so
-        // a hash set of roots answers in O(depth) instead of
-        // O(roots) per result (results x roots on a
-        // many-root collection over a large index).
-        let roots: HashSet<&Path> = self.roots.iter().map(|r| r.as_path()).collect();
-        // Roots with `..` components are not ancestors of
-        // anything under component equality; keep the exact
-        // prefix scan for those (normally none).
-        let dotted: Vec<&Path> = self
-            .roots
-            .iter()
-            .map(|r| r.as_path())
-            .filter(|r| r.components().any(|c| c == std::path::Component::ParentDir))
-            .collect();
+        let roots = RootSet::new(&self.roots);
         index
             .search(&self.query)
             .into_iter()
-            .filter(|e| {
-                // An empty root is a prefix of every path but
-                // is not an ancestor of an absolute one.
-                roots.is_empty()
-                    || roots.contains(Path::new(""))
-                    || e.path.ancestors().any(|a| roots.contains(a))
-                    || dotted.iter().any(|r| e.path.starts_with(r))
-            })
+            .filter(|e| roots.contains(&e.path))
             .map(|e| e.path.clone())
             .collect()
     }
@@ -3659,5 +3684,61 @@ mod chief1611_tests {
             rule.destination(Path::new("/base"), Path::new("/x/a.txt"), 0),
             PathBuf::from("/base/{bogus}/a.txt")
         );
+    }
+
+    #[test]
+    fn chief0741_root_set_dotted_and_hybrid_equivalence() {
+        // Every pinned root spelling, alone (prefix-scan path)
+        // and padded past the threshold (ancestor-set path),
+        // must agree with plain `starts_with` on every path.
+        let root_spellings = [
+            "..", "../..", "a/..", "./a/../b", ".", "./a", "a//b", "a/.", "", "/abs", "pics",
+        ];
+        let paths = [
+            "../x",
+            "../../x",
+            "a/../x",
+            "./a/../b/c",
+            "./a/x",
+            "a/b/c",
+            "a/x",
+            "pics2/x",
+            "pics/x",
+            "/abs/x",
+            "x",
+            "./x",
+            "a/./b/c",
+            "..",
+            ".",
+            "/x",
+        ];
+        for spelling in root_spellings {
+            for padded in [false, true] {
+                let mut roots = vec![PathBuf::from(spelling)];
+                if padded {
+                    for i in 0..8 {
+                        roots.push(PathBuf::from(format!("dummy{i}")));
+                    }
+                }
+                let set = RootSet::new(&roots);
+                for path in paths {
+                    let expected = roots.iter().any(|r| Path::new(path).starts_with(r));
+                    assert_eq!(
+                        set.contains(Path::new(path)),
+                        expected,
+                        "root {spelling:?} padded {padded} path {path:?}"
+                    );
+                }
+            }
+        }
+        // Many dotted roots: membership without per-result scan.
+        let roots: Vec<PathBuf> = (0..1_000)
+            .map(|i| PathBuf::from(format!("r{i}/../x")))
+            .collect();
+        let set = RootSet::new(&roots);
+        assert!(set.contains(Path::new("r999/../x/y")));
+        assert!(!set.contains(Path::new("q/../x/y")));
+        // Empty root list is unscoped.
+        assert!(RootSet::new(&[]).contains(Path::new("/anywhere")));
     }
 }

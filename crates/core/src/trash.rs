@@ -445,49 +445,56 @@ impl Trash {
             let Some(name_os) = strip_os_suffix(&file_name, ".trashinfo") else {
                 continue;
             };
-            if Self::validate_name_os(&name_os).is_err() {
-                continue;
+            if let Some(item) = self.read_item(&name_os) {
+                items.push(item);
             }
-            // The info file itself must be a plain file: a
-            // planted symlink would let a crafted target dictate
-            // where restore writes.
-            match fs::symlink_metadata(entry.path()) {
-                Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
-                _ => continue,
-            }
-            // Bounded read: a hostile or corrupt multi-GB
-            // .trashinfo must not be loaded whole. Real entries
-            // are a few hundred bytes; 64 KiB is generous.
-            let Ok(mut file) = foundation::fs::open_regular_nofollow(&entry.path()) else {
-                continue;
-            };
-            let mut bytes = Vec::new();
-            if std::io::Read::by_ref(&mut file)
-                .take(64 * 1024 + 1)
-                .read_to_end(&mut bytes)
-                .is_err()
-                || bytes.len() > 64 * 1024
-            {
-                continue;
-            }
-            let Some((original_path, date)) = parse_trashinfo(&bytes) else {
-                continue;
-            };
-            let trashed_path = self.files_dir().join(&name_os);
-            let Ok(payload) = fs::symlink_metadata(&trashed_path) else {
-                continue; // orphaned info: health() reports it
-            };
-            items.push(TrashItem {
-                name: name_os.to_string_lossy().into_owned(),
-                name_os,
-                is_dir: payload.is_dir() && !payload.file_type().is_symlink(),
-                trashed_path,
-                original_path,
-                deletion_date: date,
-            });
         }
         items.sort_by(|a, b| os_str_bytes(&a.name_os).cmp(&os_str_bytes(&b.name_os)));
         Ok(items)
+    }
+
+    /// One usable item by byte-exact trash name, read live:
+    /// well-formed `.trashinfo` *and* payload present, exactly
+    /// the criteria [`Self::list`] applies. `None` when absent,
+    /// malformed, or unreadable right now. Lets a caller
+    /// revalidate a single item immediately before acting on
+    /// it instead of trusting a listing snapshot.
+    pub(crate) fn read_item(&self, name_os: &OsStr) -> Option<TrashItem> {
+        if Self::validate_name_os(name_os).is_err() {
+            return None;
+        }
+        let info_path = self.info_path_for_name(name_os);
+        // The info file itself must be a plain file: a
+        // planted symlink would let a crafted target dictate
+        // where restore writes.
+        match fs::symlink_metadata(&info_path) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+            _ => return None,
+        }
+        // Bounded read: a hostile or corrupt multi-GB
+        // .trashinfo must not be loaded whole. Real entries
+        // are a few hundred bytes; 64 KiB is generous.
+        let mut file = foundation::fs::open_regular_nofollow(&info_path).ok()?;
+        let mut bytes = Vec::new();
+        if std::io::Read::by_ref(&mut file)
+            .take(64 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() > 64 * 1024
+        {
+            return None;
+        }
+        let (original_path, date) = parse_trashinfo(&bytes)?;
+        let trashed_path = self.files_dir().join(name_os);
+        let payload = fs::symlink_metadata(&trashed_path).ok()?;
+        Some(TrashItem {
+            name: name_os.to_string_lossy().into_owned(),
+            name_os: name_os.to_os_string(),
+            is_dir: payload.is_dir() && !payload.file_type().is_symlink(),
+            trashed_path,
+            original_path,
+            deletion_date: date,
+        })
     }
 
     /// Restore an item (by trash name) to its original location.

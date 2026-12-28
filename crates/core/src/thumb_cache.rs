@@ -90,8 +90,15 @@ pub struct ThumbCache<V> {
     /// and invalidate -- scrolling a grid touches the cache per
     /// visible cell per frame, so that was O(entries) per cell.
     /// Index links make touch/evict/remove O(1) with no key
-    /// clones; freed slots are recycled via `free`.
+    /// clones; freed slots are recycled via `free`, and the
+    /// by-path index makes `invalidate_path` O(variants).
     slots: Vec<Option<Slot<V>>>,
+    /// Path -> live slot indices for that path (all
+    /// size/mtime/box variants), so `invalidate_path` touches
+    /// only the path's own entries instead of scanning every
+    /// slot per call (bulk invalidation of k paths was
+    /// O(k x slots)).
+    by_path: HashMap<PathBuf, HashSet<usize>>,
     free: Vec<usize>,
     head: Option<usize>,
     tail: Option<usize>,
@@ -106,6 +113,7 @@ impl<V> ThumbCache<V> {
         ThumbCache {
             map: HashMap::new(),
             slots: Vec::new(),
+            by_path: HashMap::new(),
             free: Vec::new(),
             head: None,
             tail: None,
@@ -214,6 +222,12 @@ impl<V> ThumbCache<V> {
         self.unlink(idx);
         let slot = self.slots[idx].take().expect("live slot");
         self.map.remove(&slot.key);
+        if let Some(idxs) = self.by_path.get_mut(&slot.key.path) {
+            idxs.remove(&idx);
+            if idxs.is_empty() {
+                self.by_path.remove(&slot.key.path);
+            }
+        }
         self.free.push(idx);
         slot.bytes
     }
@@ -256,6 +270,10 @@ impl<V> ThumbCache<V> {
                 self.slots.len() - 1
             }
         };
+        self.by_path
+            .entry(key.path.clone())
+            .or_default()
+            .insert(idx);
         self.map.insert(key, idx);
         self.link_tail(idx);
         self.evict_to_bounds();
@@ -275,12 +293,13 @@ impl<V> ThumbCache<V> {
     /// Drop every variant (sizes/staleness) of one path — e.g. after
     /// the file is edited, renamed over, or deleted. Returns count.
     pub fn invalidate_path(&mut self, path: &Path) -> usize {
+        // Only this path's variants, via the by-path index:
+        // O(variants), not O(slots).
         let idxs: Vec<usize> = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, slot)| slot.as_ref().filter(|s| s.key.path == path).map(|_| idx))
-            .collect();
+            .by_path
+            .get(path)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default();
         for idx in &idxs {
             self.bytes -= self.remove_slot(*idx);
         }
@@ -321,6 +340,7 @@ impl<V> ThumbCache<V> {
     pub fn clear(&mut self) -> (usize, usize) {
         let freed = (self.map.len(), self.bytes);
         self.map.clear();
+        self.by_path.clear();
         self.slots.clear();
         self.free.clear();
         self.head = None;
@@ -626,5 +646,39 @@ mod tests {
         assert!(cache.is_empty());
         // Lifetime stats survive a clear.
         assert_eq!(cache.snapshot().stats.hits, 1);
+    }
+
+    #[test]
+    fn chief0741_invalidate_path_variants_via_index() {
+        let mut cache: ThumbCache<u32> = ThumbCache::new(100_000, 1_000);
+        // Three variants of one path, plus neighbours.
+        for (i, w) in [64u32, 128, 256].into_iter().enumerate() {
+            cache.insert(
+                ThumbKey::new(PathBuf::from("/photos/a.jpg"), 10, 1, w, w),
+                i as u32,
+                100,
+            );
+        }
+        for i in 0..100 {
+            cache.insert(key(i as u64), i, 100);
+        }
+        assert_eq!(cache.invalidate_path(Path::new("/photos/a.jpg")), 3);
+        assert_eq!(cache.invalidate_path(Path::new("/photos/a.jpg")), 0);
+        assert_eq!(cache.len(), 100);
+        // Re-insert after invalidation, evict, and clear: the
+        // by-path index must stay consistent throughout.
+        cache.insert(
+            ThumbKey::new(PathBuf::from("/photos/a.jpg"), 10, 1, 64, 64),
+            9,
+            100,
+        );
+        assert_eq!(cache.invalidate_path(Path::new("/photos/a.jpg")), 1);
+        cache.set_budget(1_000, 5);
+        assert!(cache.len() <= 5);
+        let remaining = cache.len();
+        cache.clear();
+        assert_eq!(cache.invalidate_path(Path::new("/photos/1.jpg")), 0);
+        assert_eq!(cache.len(), 0);
+        let _ = remaining;
     }
 }
