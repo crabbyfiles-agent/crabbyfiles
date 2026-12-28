@@ -149,7 +149,7 @@ pub(crate) const EXTRA_STRINGS: &[(&str, [&str; 5])] = &[
     ("settings.density_sub", ["पंक्ति ऊँचाई + अंतर", "Altura da linha + espaçamento", "行高 + 间距", "행 높이 + 간격", "Altezza riga + spaziatura"]),
     ("settings.font_size", ["फ़ॉन्ट आकार", "Tamanho da fonte", "字体大小", "글꼴 크기", "Dimensione carattere"]),
     ("settings.ui_scale", ["UI स्केल", "Escala da interface", "界面缩放", "UI 배율", "Scala interfaccia"]),
-    ("settings.ui_scale_sub", ["전체, 75~200%", "Tudo, 75-200%", "全部，75-200%", "전체, 75-200%", "Tutto, 75-200%"]),
+    ("settings.ui_scale_sub", ["सब कुछ, 75-200%", "Tudo, 75-200%", "全部，75-200%", "전체, 75~200%", "Tutto, 75-200%"]),
     ("settings.text_scale", ["पाठ आकार", "Tamanho do texto", "文本大小", "텍스트 크기", "Dimensione testo"]),
     ("settings.text_scale_sub", ["केवल पाठ, 80-225%", "Só texto, 80-225%", "仅文本，80-225%", "텍스트만, 80-225%", "Solo testo, 80-225%"]),
     ("settings.preview_pane", ["पूर्वावलोकन फलक", "Painel de pré-visualização", "预览窗格", "미리 보기 창", "Riquadro anteprima"]),
