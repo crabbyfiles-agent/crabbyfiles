@@ -927,7 +927,11 @@ impl DevicesConfig {
     fn parse_inner(text: &str) -> (DevicesConfig, Vec<ConfigIssue>) {
         let mut c = DevicesConfig::default();
         let mut issues = Vec::new();
-        let mut seen: Vec<String> = Vec::new();
+        // Seen-set: a 1 MiB state file holds ~100k short
+        // keys, and the Vec scan made parsing quadratic.
+        // First value wins under either spelling; issue
+        // wording/order unchanged.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
@@ -944,14 +948,14 @@ impl DevicesConfig {
             // First value wins (proof26): an appended duplicate —
             // under either spelling — must not flip a toggle the
             // file already declared; strict parse reports it.
-            if seen.iter().any(|s| s == key) {
+            if seen.contains(key) {
                 issues.push(ConfigIssue {
                     key: format!("devices.{key}"),
                     message: "duplicate key; first value wins".into(),
                 });
                 continue;
             }
-            seen.push(key.to_string());
+            seen.insert(key.to_string());
             let v = v.trim().trim_matches('"');
             let mut bool_into = |slot: &mut bool| match v {
                 "true" => *slot = true,
@@ -4357,5 +4361,29 @@ mod proof32_tests {
         assert_eq!(pct("BAT0"), Some(None), "capacity 250 clamped to 100");
         assert_eq!(pct("BAT1"), Some(None), "capacity -5 clamped to 0");
         assert_eq!(pct("BAT2"), Some(Some(73)));
+    }
+}
+
+#[cfg(test)]
+mod chief0741_tests {
+    use super::*;
+
+    #[test]
+    fn chief0741_devices_seen_set_semantics() {
+        // Prefixed/bare spellings are the same key, first
+        // value wins, duplicate issue wording unchanged, and
+        // many unknown keys keep line-order issues.
+        let mut text = String::from("bluetooth_enabled=true\ndevices.bluetooth_enabled=false\n");
+        for i in 0..20_000 {
+            text.push_str(&format!("unknown{i}=1\n"));
+        }
+        text.push_str("unknown0=2\n");
+        let errors = DevicesConfig::parse_checked(&text).unwrap_err();
+        assert_eq!(errors[0].key, "devices.bluetooth_enabled");
+        assert_eq!(errors[0].message, "duplicate key; first value wins");
+        assert_eq!(errors.len(), 20_002);
+        assert_eq!(errors[20_001].key, "devices.unknown0");
+        assert_eq!(errors[20_001].message, "duplicate key; first value wins");
+        assert!(DevicesConfig::parse(&text).bluetooth_enabled);
     }
 }

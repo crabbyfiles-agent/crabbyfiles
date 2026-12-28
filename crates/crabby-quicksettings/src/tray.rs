@@ -368,7 +368,7 @@ pub(crate) fn is_format_spoof(c: char) -> bool {
 /// How a neighbour counts for the Unicode Final_Sigma rule:
 /// cased, case-ignorable (skipped when looking for the nearest
 /// cased letter), or neither.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SigmaNeighbor {
     Cased,
     CaseIgnorable,
@@ -387,7 +387,10 @@ enum SigmaNeighbor {
 /// skip-first scan. Only `Σ`/`σ`/`ς` defeat the probe (their
 /// own fold adds a third sigma variant) and the Greek fast
 /// path already classifies those as cased.
-fn sigma_neighbor(c: char, cache: &mut Vec<(char, SigmaNeighbor)>) -> SigmaNeighbor {
+fn sigma_neighbor(
+    c: char,
+    cache: &mut std::collections::HashMap<char, SigmaNeighbor>,
+) -> SigmaNeighbor {
     use SigmaNeighbor::*;
     if c.is_ascii() {
         return if c.is_ascii_alphabetic() {
@@ -401,12 +404,21 @@ fn sigma_neighbor(c: char, cache: &mut Vec<(char, SigmaNeighbor)>) -> SigmaNeigh
     if matches!(c, '\u{0300}'..='\u{036f}') {
         return CaseIgnorable;
     }
+    // U+037A GREEK YPOGEGRAMMENI is `Lm`: case-ignorable for
+    // the Final_Sigma rule (skip-first, like `ʰ`) despite also
+    // having the Lowercase property, so it must not take the
+    // Greek cased fast path below. It is the only char in the
+    // fast-path ranges the probe disagrees with (sweep-pinned
+    // in `chief0741_sigma_neighbor_sweep`).
+    if c == '\u{037a}' {
+        return CaseIgnorable;
+    }
     if (c.is_lowercase() || c.is_uppercase())
         && matches!(c, '\u{0370}'..='\u{03ff}' | '\u{1f00}'..='\u{1fff}')
     {
         return Cased;
     }
-    if let Some(&(_, class)) = cache.iter().find(|&&(seen, _)| seen == c) {
+    if let Some(&class) = cache.get(&c) {
         return class;
     }
     let mut buf = [0u8; 14];
@@ -431,7 +443,7 @@ fn sigma_neighbor(c: char, cache: &mut Vec<(char, SigmaNeighbor)>) -> SigmaNeigh
         // Unreachable for non-sigma chars; sigma itself is
         // cased via the Greek fast path above.
         .unwrap_or(Other);
-    cache.push((c, class));
+    cache.insert(c, class);
     class
 }
 
@@ -805,7 +817,8 @@ impl TrayItem {
             // Nearest non-case-ignorable neighbour on each
             // side, in two linear passes over the capped
             // field (never past it).
-            let mut cache: Vec<(char, SigmaNeighbor)> = Vec::new();
+            let mut cache: std::collections::HashMap<char, SigmaNeighbor> =
+                std::collections::HashMap::new();
             let classes: Vec<SigmaNeighbor> = chars
                 .iter()
                 .map(|&c| sigma_neighbor(c, &mut cache))
@@ -2370,5 +2383,69 @@ mod chief0311_tests {
         // Query side folds as a whole string too.
         assert!(item("ας", "app", "").matches_query("ΑΣ"));
         assert!(!item("ασα", "app", "").matches_query("ΑΣ"));
+        // U+037A GREEK YPOGEGRAMMENI is case-ignorable (Lm)
+        // despite its Lowercase property: skipped on both
+        // sides, so the sigma before it is final, a sigma
+        // after only it is medial, and a cased letter past
+        // it still makes the sigma medial.
+        assert!(item("ΑΣ\u{037a}", "app", "").matches_query("ας"));
+        assert!(!item("\u{037a}Σ", "app", "").matches_query("ς"));
+        assert!(item("\u{037a}Σ", "app", "").matches_query("σ"));
+        assert!(item("ΑΣ\u{037a}Α", "app", "").matches_query("ασ"));
+        assert!(!item("ΑΣ\u{037a}Α", "app", "").matches_query("ας"));
+    }
+
+    #[test]
+    fn chief0741_sigma_neighbor_sweep() {
+        // Pin stream-vs-whole-string equivalence over every
+        // char in/around the fast-path ranges (ASCII,
+        // combining + Greek, Greek Extended neighbours): the
+        // fast paths are exactly where the std probe's
+        // correctness cannot help (U+037A was the residual).
+        let mut cache = std::collections::HashMap::new();
+        let ranges = [0x00..=0x7fu32, 0x0250..=0x0450, 0x1e00..=0x2100];
+        for range in ranges {
+            for u in range {
+                let Some(c) = char::from_u32(u) else {
+                    continue;
+                };
+                // Reference classification via the probe
+                // string itself.
+                let probe = format!("{c}\u{03a3}1A{c}\u{03a3}").to_lowercase();
+                let sigmas: Vec<char> = probe
+                    .chars()
+                    .filter(|&x| x == '\u{03c3}' || x == '\u{03c2}')
+                    .collect();
+                let expected = match sigmas.as_slice() {
+                    ['\u{03c2}', '\u{03c2}'] => SigmaNeighbor::Cased,
+                    ['\u{03c3}', '\u{03c2}'] => SigmaNeighbor::CaseIgnorable,
+                    ['\u{03c3}', '\u{03c3}'] => SigmaNeighbor::Other,
+                    // Only the sigma variants defeat the probe;
+                    // they are cased.
+                    _ => SigmaNeighbor::Cased,
+                };
+                assert_eq!(
+                    sigma_neighbor(c, &mut cache),
+                    expected,
+                    "U+{u:04X} misclassified"
+                );
+                // Stream check: the whole folded field as
+                // query must match (equal length, so substring
+                // means the stream equals whole-string
+                // folding). Spoof/whitespace neighbours are
+                // filtered/trimmed on the query side, so they
+                // are covered by the classification pin only.
+                if is_format_spoof(c) || c.is_whitespace() {
+                    continue;
+                }
+                for field in [format!("ΑΣ{c}"), format!("{c}Σ"), format!("ΑΣ{c}Α")] {
+                    let folded = field.to_lowercase();
+                    assert!(
+                        item(&field, "", "").matches_query(&folded),
+                        "field {field:?} folded {folded:?} (U+{u:04X})"
+                    );
+                }
+            }
+        }
     }
 }
