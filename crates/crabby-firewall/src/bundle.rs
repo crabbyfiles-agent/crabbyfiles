@@ -8500,15 +8500,46 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
             // stand: protection keeps those tokens
             // placeholdered, and no judged chain
             // arms here).
+            // Equals-class assignment and
+            // separator-only intermediates behind a
+            // judged value under an outer label
+            // (`colleague: y:a123 y=z alice:bb`,
+            // `colleague: y:a123 ~ alice:bb`,
+            // `colleague: hunterx y=z alice:bb`,
+            // nested digit-first
+            // `colleague: x/y:123a y=z alice:bb`
+            // leaked the follower while the
+            // no-outer spelling and the identity /
+            // e-mail / bracket intermediates judged
+            // it): the intermediate re-arms follower
+            // judgement exactly like the identity
+            // intermediate, in either tail order or
+            // script; an ordinary follower stands
+            // (`colleague: y:a123 y=z paris` keeps
+            // sequence protection whole). An equals
+            // intermediate that itself reads
+            // segmented-credential (`y=z`) redacts
+            // exactly like the no-outer key-position
+            // spelling; an ordinary equals
+            // assignment (`theme=dark`) and the
+            // separator spelling stand like the
+            // identity intermediate.
             if judged_chain_next
-                && !colon_segmented_credential_value(token)
+                && (!colon_segmented_credential_value(token)
+                    || equals_assignment_intermediate(token))
                 && (is_placeholder_token(token, placeholder)
-                    || ordinary_identity_intermediate(token))
+                    || ordinary_identity_intermediate(token)
+                    || separator_only_token(token).0)
             {
                 generic_next = true;
                 status_next = true;
                 credential_next = true;
-                out.push_str(token);
+                if equals_assignment_intermediate(token) && colon_segmented_credential_value(token)
+                {
+                    out.push_str(placeholder);
+                } else {
+                    out.push_str(token);
+                }
                 continue;
             }
             // Colon-segmented credential value behind
@@ -13254,6 +13285,68 @@ fn ordinary_identity_intermediate(token: &str) -> bool {
         && !credential_shaped_value(&decoded)
 }
 
+/// Equals-class assignment intermediate (`y=z`,
+/// `yy=zz`) behind a judged value: a plain
+/// ordinary assignment whose first assignment
+/// separator group carries no colon class. The
+/// segmented-credential judgement reads the short
+/// equals tail as a credential value
+/// (`y=z` like `alice:bb`), so the chain scan and
+/// the supplement intermediate branch expired on
+/// it behind an outer label
+/// (`colleague: y:a123 y=z alice:bb` leaked the
+/// follower while `y:a123 y=z alice:bb` and the
+/// longer-core `theme=dark` intermediate judged
+/// it, and the colon spelling `y:z` redacted as
+/// the value itself). Separator class, not tail
+/// length, is the judgement: a colon-class
+/// assignment with a credential tail
+/// (`alice:bb`) is the follower, an equals-class
+/// ordinary assignment is the intermediate, in
+/// either tail order, script or outer spelling.
+fn equals_assignment_intermediate(token: &str) -> bool {
+    if !plain_ordinary_assignment(token) {
+        return false;
+    }
+    let mut decoded = token.to_string();
+    for _ in 0..3 {
+        if !decoded.contains(['%', '&', '\\']) {
+            break;
+        }
+        let next = decode_key_escapes(&percent_decode_key(&decoded));
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
+    let assignment_class = |c: char| {
+        matches!(crabby_redact::fold_char(c), ':' | '=')
+            || matches!(unicode_joiner(c), Some(':' | '='))
+    };
+    let colon_class =
+        |c: char| crabby_redact::fold_char(c) == ':' || unicode_joiner(c) == Some(':');
+    let chars: Vec<char> = decoded.chars().collect();
+    let mut saw_alnum = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if saw_alnum && label_separator_material(c) && assignment_class(c) {
+            let mut has_colon = false;
+            while i < chars.len()
+                && label_separator_material(chars[i])
+                && assignment_class(chars[i])
+            {
+                has_colon |= colon_class(chars[i]);
+                i += 1;
+            }
+            return !has_colon;
+        }
+        saw_alnum |= c.is_alphanumeric();
+        i += 1;
+    }
+    false
+}
+
 /// Credential follower behind ordinary intermediates
 /// (`y:123a user@example.com alice:bb`,
 /// `y:z~w a@b.co alice:bb` stood whole while
@@ -13292,11 +13385,32 @@ fn judged_chain_follower_credential(tail: &str, require_intermediate: bool) -> b
         // also reads as a plain ordinary
         // assignment; skipping it expired the
         // chain exactly like the e-mail
-        // intermediate did).
-        if colon_segmented_credential_value(next) {
+        // intermediate did). An equals-class
+        // ordinary assignment intermediate
+        // (`y=z`, `yy=zz`) is not that follower:
+        // its short tail reads segmented-
+        // credential by shape, but separator
+        // class is the judgement, exactly like
+        // the longer-core `theme=dark`
+        // intermediate that already carried the
+        // chain behind an outer label.
+        if colon_segmented_credential_value(next) && !equals_assignment_intermediate(next) {
             return saw_intermediate || !require_intermediate;
         }
         if separator_only_token(next).0 {
+            // Separator intermediate (`~`, `-`,
+            // `=` behind a judged value): the
+            // chain carries through it exactly
+            // like an identity intermediate
+            // (`y:a123 ~ alice:bb` judged both,
+            // `colleague: y:a123 ~ alice:bb`
+            // leaked the follower, and
+            // `note: y:a\u{b2} = alice:bb` the
+            // same one outer spelling over).
+            // An ordinary follower behind the
+            // separator still stands
+            // (`colleague: y:a123 ~ paris`).
+            saw_intermediate = true;
             continue;
         }
         if ordinary_identity_intermediate(next)
@@ -25581,6 +25695,98 @@ mod remy_mustfix_bundle_tests {
             "12:30 alice:bb",
             "example.com:8080 alice:bb",
             "y=a123 alice:smith alice:bb",
+        ] {
+            assert_eq!(
+                redact_secret_tokens(innocent),
+                innocent,
+                "display {innocent:?}"
+            );
+            assert!(!contains_secret(innocent), "contains {innocent:?}");
+            assert_eq!(
+                redact_before_cap(innocent, 300),
+                innocent,
+                "capped {innocent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remy_2404_outer_equals_separator_chain() {
+        // Outer label + equals / separator
+        // intermediate: judged-chain arming must
+        // not expire by outer-label or nested-head
+        // spelling, in either tail order or script,
+        // exactly like the no-outer spelling and
+        // the identity / e-mail / bracket
+        // intermediates. The equals assignment /
+        // separator intermediate stands like the
+        // identity intermediate; the credential
+        // follower judges in every sink.
+        for case in [
+            "colleague: y:a123 y=z alice:bb",
+            "colleague: y:a123 ~ alice:bb",
+            "colleague: y:a\u{b2} y=z alice:bb",
+            "colleague: y:a\u{ff11}\u{ff12} y=z alice:bb",
+            "colleague: y:a\u{967}\u{968}\u{969} y=z alice:bb",
+            "colleague: \u{fe}y:a123 y=z alice:bb",
+            "colleague: y:a123\u{fe} y=z alice:bb",
+            "x: y:a\u{b2} ~ alice:bb",
+            "note: y:a\u{b2} = alice:bb",
+            "colleague: x/y:123a y=z alice:bb",
+            "colleague: x~y:123a y=z alice:bb",
+            "colleague: x=y:123a y=z alice:bb",
+            "colleague: x/y:a123 y=z alice:bb",
+            "colleague: x~y:a123 y=z alice:bb",
+            "colleague: x=y:a123 y=z alice:bb",
+            "colleague y:a123 y=z alice:bb",
+            "colleague: y:123a y=z alice:bb",
+            "colleague: y:a123 yy=zz alice:bb",
+            "colleague: y:a123 y=zz alice:bb",
+            "colleague: y:a123 yy=z alice:bb",
+            "colleague: y:a123 - alice:bb",
+            "colleague: y:a123 = alice:bb",
+            "colleague: hunterx y=z alice:bb",
+            "colleague: hunterx ~ alice:bb",
+            "colleague: y:a123 alice:smith y=z alice:bb",
+            "colleague: y:a123 y=z y=w alice:bb",
+            "colleague: y:a123 ~ ~ alice:bb",
+        ] {
+            assert!(
+                !redact_secret_tokens(case).contains("alice:bb"),
+                "display {case:?} -> {:?}",
+                redact_secret_tokens(case)
+            );
+            assert!(contains_secret(case), "contains {case:?}");
+            assert!(
+                !redact_before_cap(case, 300).contains("alice:bb"),
+                "capped {case:?} -> {:?}",
+                redact_before_cap(case, 300)
+            );
+        }
+        // Long head under the outer label, either
+        // tail order: judgement must not expire
+        // by head length.
+        for tail in ["a123", "123a"] {
+            let long = format!("colleague: {}:{tail} y=z alice:bb", "y".repeat(300));
+            assert!(
+                !redact_secret_tokens(&long).contains("alice:bb"),
+                "long display {tail}"
+            );
+            assert!(contains_secret(&long), "long contains {tail}");
+            assert!(
+                !redact_before_cap(&long, 300).contains("alice:bb"),
+                "long capped {tail}"
+            );
+        }
+        for innocent in [
+            "y:a.1 alice:bb",
+            "y:a123 alice:bb",
+            "y:a1 alice:bb",
+            "colleague: y:a123 y=z paris",
+            "colleague: y:a123 ~ paris",
+            "colleague: y:a123 = paris",
+            "colleague: y:a123 paris",
+            "y:a123 y=z paris",
         ] {
             assert_eq!(
                 redact_secret_tokens(innocent),

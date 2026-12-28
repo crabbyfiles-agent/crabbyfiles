@@ -3546,6 +3546,23 @@ mod remy_mustfix_winmac_tests {
             format!("colleague: x=y:a123 alice:smith alice:bb {s}"),
             format!("x=y:a123 alice:smith alice:bb {s}"),
             format!("{}:a123 alice:smith alice:bb {s}", "y".repeat(300)),
+            // Outer label + equals / separator
+            // intermediate: judged chain in either
+            // tail order or script, nested heads
+            // included.
+            format!("colleague: y:a123 y=z alice:bb {s}"),
+            format!("colleague: y:a123 ~ alice:bb {s}"),
+            format!("colleague: y:a\u{b2} y=z alice:bb {s}"),
+            format!("colleague: y:a\u{967}\u{968}\u{969} y=z alice:bb {s}"),
+            format!("x: y:a\u{b2} ~ alice:bb {s}"),
+            format!("note: y:a\u{b2} = alice:bb {s}"),
+            format!("colleague: x/y:123a y=z alice:bb {s}"),
+            format!("colleague: x~y:123a y=z alice:bb {s}"),
+            format!("colleague: x=y:123a y=z alice:bb {s}"),
+            format!("colleague: y:123a y=z alice:bb {s}"),
+            format!("colleague: hunterx y=z alice:bb {s}"),
+            format!("colleague: y:a123 y=z y=w alice:bb {s}"),
+            format!("colleague: {}:a123 y=z alice:bb {s}", "y".repeat(300)),
         ] {
             assert!(has_secret_assignment(&case), "gate parity {case:?}");
             assert!(!sanitize_excerpt(&case, 300).contains(&s));
@@ -3751,6 +3768,9 @@ mod remy_mustfix_winmac_tests {
             "y:a.1 alice:smith paris",
             "colleague: y:a123 [::1]:8080 paris",
             "y:a\u{967}\u{968}\u{969} y=z paris",
+            "colleague: y:a123 y=z paris",
+            "colleague: y:a123 ~ paris",
+            "colleague: y:a123 = paris",
         ] {
             assert!(
                 !has_secret_assignment(innocent),
