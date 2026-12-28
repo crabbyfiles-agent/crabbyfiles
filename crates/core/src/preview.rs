@@ -1529,6 +1529,11 @@ fn structured_preview(name: &str, data: &[u8], max_lines: usize, doc: &mut Previ
 
 /// Indent JSON by structure (string-aware); invalid JSON degrades to
 /// plain lines rather than an error — this is a preview, not a parser.
+/// Display indent cap for structured previews: nesting depth is
+/// attacker-controlled (a few KiB of `[[[[...`), and uncapped
+/// `"  ".repeat(depth)` per line amplifies quadratically.
+const MAX_PREVIEW_INDENT: usize = 64;
+
 fn pretty_json(text: &str) -> Vec<String> {
     let mut lines = Vec::new();
     let mut cur = String::new();
@@ -1538,7 +1543,11 @@ fn pretty_json(text: &str) -> Vec<String> {
     let push = |lines: &mut Vec<String>, cur: &mut String, indent: usize| {
         let trimmed = cur.trim();
         if !trimmed.is_empty() {
-            lines.push(format!("{}{}", "  ".repeat(indent), trimmed));
+            lines.push(format!(
+                "{}{}",
+                "  ".repeat(indent.min(MAX_PREVIEW_INDENT)),
+                trimmed
+            ));
         }
         cur.clear();
     };
@@ -1606,7 +1615,11 @@ fn pretty_xml(text: &str) -> Vec<String> {
             if closing {
                 depth = depth.saturating_sub(1);
             }
-            lines.push(format!("{}<{}", "  ".repeat(depth), tag));
+            lines.push(format!(
+                "{}<{}",
+                "  ".repeat(depth.min(MAX_PREVIEW_INDENT)),
+                tag
+            ));
             if !closing && !self_closing && !tag.starts_with('!') && !tag.starts_with('?') {
                 depth += 1;
             }
@@ -1615,7 +1628,11 @@ fn pretty_xml(text: &str) -> Vec<String> {
             let end = rest.find('<').unwrap_or(rest.len());
             let chunk = rest[..end].trim();
             if !chunk.is_empty() {
-                lines.push(format!("{}{}", "  ".repeat(depth), chunk));
+                lines.push(format!(
+                    "{}{}",
+                    "  ".repeat(depth.min(MAX_PREVIEW_INDENT)),
+                    chunk
+                ));
             }
             rest = &rest[end..];
         }
@@ -3776,6 +3793,23 @@ mod tests {
             preview_handler_for("bundle.zip", b"PK\x03\x04rest"),
             PreviewHandlerKind::Archive
         );
+    }
+
+    #[test]
+    fn chief0211_structured_preview_indent_capped() {
+        // Deep nesting must not amplify into quadratic indent bytes.
+        for lines in [
+            pretty_json(&"[".repeat(5000)),
+            pretty_xml(&"<a>".repeat(5000)),
+        ] {
+            assert!(!lines.is_empty());
+            for line in &lines {
+                let indent = line.len() - line.trim_start().len();
+                assert!(indent <= MAX_PREVIEW_INDENT * 2, "indent {indent}");
+            }
+        }
+        // Ordinary nesting keeps its exact indent.
+        assert_eq!(pretty_json("{\"a\":[1]}")[1], "  \"a\": [");
     }
 
     #[test]

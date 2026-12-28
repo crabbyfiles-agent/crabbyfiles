@@ -330,7 +330,8 @@ impl ArchiveTree {
         // budget runs out mid-chain they are rolled back so no
         // empty implicit folders leak into the listing.
         let arena_mark = self.nodes.len();
-        let mut created: Vec<(usize, String)> = Vec::new(); // (parent, full)
+        // (parent, full, parent child count before this insert)
+        let mut created: Vec<(usize, String, usize)> = Vec::new();
         let mut parent = 0usize;
         let mut full = String::new();
         for part in &parts {
@@ -343,8 +344,14 @@ impl ArchiveTree {
                 continue;
             }
             if self.nodes.len() >= limits.max_nodes {
-                for (p, f) in created.iter().rev() {
-                    self.nodes[*p].children.retain(|&c| c < arena_mark);
+                // Each created node was appended last to its
+                // parent's children and nothing else was appended
+                // there during this insert, so truncating to the
+                // recorded count rolls back in O(1) instead of
+                // rescanning a possibly huge child list per node
+                // (and again on every later budget-tripping entry).
+                for (p, f, children_before) in created.iter().rev() {
+                    self.nodes[*p].children.truncate(*children_before);
                     self.by_path.remove(f);
                 }
                 self.nodes.truncate(arena_mark);
@@ -353,8 +360,9 @@ impl ArchiveTree {
             let idx = self.nodes.len();
             self.nodes.push(Node::new(part.to_string(), full.clone()));
             self.by_path.insert(full.clone(), idx);
+            let children_before = self.nodes[parent].children.len();
             self.nodes[parent].children.push(idx);
-            created.push((parent, full.clone()));
+            created.push((parent, full.clone(), children_before));
             parent = idx;
         }
         let node = &mut self.nodes[parent];
@@ -929,6 +937,33 @@ mod tests {
         assert_eq!(root.len(), 1, "no leaked implicit x/ folder");
         assert_eq!(root[0].name, "a");
         assert_eq!(tree.children("a")[0].name, "b");
+    }
+
+    #[test]
+    fn chief0211_node_budget_rollback_with_many_root_children() {
+        // Rollback after a budget trip must remove only the created
+        // chain, however many siblings the parent already has, and
+        // repeat cleanly for every later budget-tripping entry.
+        let mut entries: Vec<ArchiveEntry> = (0..1000)
+            .map(|i| entry(&format!("f{i}.txt"), 1, false))
+            .collect();
+        for i in 0..100 {
+            entries.push(entry(&format!("newdir{i}/file.txt"), 1, false));
+        }
+        let limits = BrowseLimits {
+            max_depth: 256,
+            max_nodes: 1002, // root + 1000 files + 1 transient dir
+        };
+        let tree = ArchiveTree::build_with_limits(&entries, limits);
+        assert_eq!(tree.diagnostics().skipped.len(), 100);
+        assert!(tree
+            .diagnostics()
+            .skipped
+            .iter()
+            .all(|(_, r)| *r == UnsafeReason::NodeBudget));
+        let root = tree.children("");
+        assert_eq!(root.len(), 1000);
+        assert!(root.iter().all(|r| !r.name.starts_with("newdir")));
     }
 
     #[test]
