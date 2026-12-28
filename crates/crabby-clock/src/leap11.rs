@@ -58,7 +58,7 @@ fn valid_offset(offset_min: i32) -> bool {
 }
 
 fn finite_in(v: f64, lo: f64, hi: f64) -> bool {
-    v.is_finite() && v >= lo && v <= hi
+    foundation::text::finite_in(v, lo, hi)
 }
 
 /// Bidi/zero-width format characters that must not ride

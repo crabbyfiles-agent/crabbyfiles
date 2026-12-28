@@ -22,7 +22,7 @@
 
 use crate::filter_rules::message_size_bytes;
 use crate::{FolderKind, MailStore, Message};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 pub const MAX_FOCUS_ROWS: usize = 500;
 pub const MAX_SNOOZES: usize = 10_000;
@@ -72,7 +72,27 @@ impl FocusRow {
 
 /// Explainable triage score. Deterministic; every point has a
 /// named reason so the queue order can be audited.
+/// Lowercased recipients of every Sent message, built once
+/// per queue: rescanning (and re-lowercasing) the whole
+/// store for every scored message was quadratic.
+fn known_correspondents(store: &MailStore) -> HashSet<String> {
+    store
+        .messages
+        .iter()
+        .filter(|m| folder_kind(store, m) == Some(FolderKind::Sent))
+        .flat_map(|m| m.to.iter().map(|a| a.email.to_ascii_lowercase()))
+        .collect()
+}
+
 pub fn focus_score(store: &MailStore, msg: &Message, now: i64) -> (i64, Vec<String>) {
+    focus_score_indexed(msg, now, &known_correspondents(store))
+}
+
+fn focus_score_indexed(
+    msg: &Message,
+    now: i64,
+    known_correspondents: &HashSet<String>,
+) -> (i64, Vec<String>) {
     let mut score: i64 = 0;
     let mut reasons = Vec::new();
     if !msg.flags.read {
@@ -83,9 +103,9 @@ pub fn focus_score(store: &MailStore, msg: &Message, now: i64) -> (i64, Vec<Stri
         score += 40;
         reasons.push("flagged +40".into());
     }
-    let age_days = ((now - msg.date_unix).max(0)) / 86_400;
+    let age_days = now.saturating_sub(msg.date_unix).max(0) / 86_400;
     if !msg.flags.read && age_days >= 1 {
-        let pts = (age_days * 2).min(30);
+        let pts = age_days.saturating_mul(2).min(30);
         score += pts;
         reasons.push(format!("unread {age_days}d +{pts}"));
     }
@@ -111,11 +131,7 @@ pub fn focus_score(store: &MailStore, msg: &Message, now: i64) -> (i64, Vec<Stri
         reasons.push("has attachment +5".into());
     }
     // A sender you have answered before is a known correspondent.
-    let sender = msg.from.email.to_ascii_lowercase();
-    let known = store.messages.iter().any(|m| {
-        folder_kind(store, m) == Some(FolderKind::Sent)
-            && m.to.iter().any(|a| a.email.to_ascii_lowercase() == sender)
-    });
+    let known = known_correspondents.contains(&msg.from.email.to_ascii_lowercase());
     if known {
         score += 15;
         reasons.push("known correspondent +15".into());
@@ -130,6 +146,7 @@ pub fn focus_score(store: &MailStore, msg: &Message, now: i64) -> (i64, Vec<Stri
 
 /// Ranked inbox queue: snoozed and trash/spam/draft excluded.
 pub fn focus_queue(store: &MailStore, now: i64, limit: usize) -> Vec<FocusRow> {
+    let known = known_correspondents(store);
     let mut rows: Vec<FocusRow> = store
         .messages
         .iter()
@@ -141,14 +158,14 @@ pub fn focus_queue(store: &MailStore, now: i64, limit: usize) -> Vec<FocusRow> {
                 && !store.snoozed.is_snoozed(&m.id, now)
         })
         .map(|m| {
-            let (score, reasons) = focus_score(store, m, now);
+            let (score, reasons) = focus_score_indexed(m, now, &known);
             FocusRow {
                 message_id: m.id.clone(),
                 subject: clean(&m.subject, 200),
                 sender: clean(&m.from.email, 200),
                 score,
                 reasons,
-                age_days: ((now - m.date_unix).max(0)) / 86_400,
+                age_days: now.saturating_sub(m.date_unix).max(0) / 86_400,
                 unread: !m.flags.read,
                 flagged: m.flags.flagged,
             }
@@ -271,15 +288,17 @@ impl WaitingOn {
 /// whose In-Reply-To/References cite its Message-ID. A nudge
 /// is drafted as text only; nothing is sent or queued.
 pub fn waiting_on(store: &MailStore, now: i64, min_days: i64) -> Vec<WaitingOn> {
-    let replied: Vec<String> = store
+    // Borrowed hash set: cloning every reference of every
+    // message and linear-scanning it per Sent message was
+    // quadratic in both time and allocation.
+    let replied: HashSet<&str> = store
         .messages
         .iter()
         .flat_map(|m| {
-            let mut v: Vec<String> = m.references.clone();
-            if let Some(r) = &m.in_reply_to {
-                v.push(r.clone());
-            }
-            v
+            m.references
+                .iter()
+                .map(String::as_str)
+                .chain(m.in_reply_to.as_deref())
         })
         .collect();
     let mut out: Vec<WaitingOn> = store
@@ -287,12 +306,12 @@ pub fn waiting_on(store: &MailStore, now: i64, min_days: i64) -> Vec<WaitingOn> 
         .iter()
         .filter(|m| folder_kind(store, m) == Some(FolderKind::Sent) && !m.flags.deleted)
         .filter_map(|m| {
-            let days = (now - m.date_unix) / 86_400;
+            let days = now.saturating_sub(m.date_unix) / 86_400;
             if days < min_days.max(1) {
                 return None;
             }
             if let Some(mid) = &m.message_id_header {
-                if replied.iter().any(|r| r == mid) {
+                if replied.contains(mid.as_str()) {
                     return None;
                 }
             }
@@ -504,7 +523,11 @@ mod tests {
     use crate::{demo_mailbox, Address, Attachment, Flags};
 
     fn msg(id: &str, folder: &str, subject: &str, date: i64) -> Message {
-        let mut m = demo_mailbox(date).messages.into_iter().next().unwrap();
+        let mut m = demo_mailbox(1_800_000_000)
+            .messages
+            .into_iter()
+            .next()
+            .unwrap();
         m.id = id.into();
         m.folder_id = folder.into();
         m.subject = subject.into();
@@ -724,5 +747,34 @@ mod tests {
         let with = folder_forecasts(&store, now, Some(row.bytes + 30_000));
         let row2 = with.iter().find(|f| f.folder_id == inbox).unwrap();
         assert!(row2.days_to_quota.unwrap() > 0.0);
+    }
+
+    #[test]
+    fn extreme_dates_and_waiting_on_reply_set() {
+        let now = 1_800_000_000;
+        let mut store = demo_mailbox(now);
+        let sent = store
+            .system_folder(&store.accounts[0].id.clone(), FolderKind::Sent)
+            .unwrap()
+            .id
+            .clone();
+        let inbox = store
+            .system_folder(&store.accounts[0].id.clone(), FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let mut old = msg("old", &sent, "Ping", i64::MIN);
+        old.message_id_header = Some("old@x".into());
+        let mut answered = msg("ans", &sent, "Ping2", now - 10 * 86_400);
+        answered.message_id_header = Some("ans@x".into());
+        let mut reply = msg("rep", &inbox, "Re: Ping2", now);
+        reply.references = vec!["ans@x".into()];
+        store.messages = vec![old, answered, reply];
+        let waiting = waiting_on(&store, now, 3);
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].message_id, "old");
+        // Focus scoring a hostile-dated message must not overflow.
+        let (score, _) = focus_score(&store, &store.messages[0].clone(), i64::MAX);
+        assert!(score > 0);
     }
 }

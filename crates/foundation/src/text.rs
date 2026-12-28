@@ -675,6 +675,11 @@ pub fn url_encode(s: &str) -> String {
     out
 }
 
+/// Whether `value` is finite and inside `[lo, hi]`.
+pub fn finite_in(value: f64, lo: f64, hi: f64) -> bool {
+    value.is_finite() && value >= lo && value <= hi
+}
+
 /// Clamp finite `v` into `[lo, hi]`; non-finite values yield `fallback`.
 pub fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
     if v.is_finite() {
@@ -784,8 +789,8 @@ mod tests {
         canonical_u32_option, canonical_u64_len20_option, canonical_u64_option,
         canonical_usize_option, clamp_boundary, clean_line, escape_field,
         escape_field_replace_chain, escape_pipe_comma_field, escape_pipe_field, find_bytes,
-        finite_clamp, fold_line, hex_encode, hex_val, is_format_char, is_word_char, json_quote,
-        money, one_of_field, parse_bool, parse_canonical_u64_field,
+        finite_clamp, finite_in, fold_line, hex_encode, hex_val, is_format_char, is_word_char,
+        json_quote, money, one_of_field, parse_bool, parse_canonical_u64_field,
         parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
         plain_uint, reject_duplicate, skip_ws, truncate_bytes, truncate_bytes_string,
         unescape_field, unhex, url_encode, utf8_len, valid_object_path, valid_record_text,
@@ -1253,6 +1258,20 @@ mod tests {
         assert_eq!(skip_ws(b"", 0), 0);
         // Other control bytes are not whitespace here.
         assert_eq!(skip_ws(b"\x0b\x0c x", 0), 0);
+    }
+
+    #[test]
+    fn finite_in_pins_bounds_and_rejects_non_finite() {
+        assert!(finite_in(0.0, 0.0, 1.0));
+        assert!(finite_in(1.0, 0.0, 1.0));
+        assert!(finite_in(0.5, 0.0, 1.0));
+        assert!(!finite_in(-0.5, 0.0, 1.0));
+        assert!(!finite_in(1.5, 0.0, 1.0));
+        assert!(!finite_in(f64::NAN, 0.0, 1.0));
+        assert!(!finite_in(f64::INFINITY, 0.0, 1.0));
+        assert!(!finite_in(f64::NEG_INFINITY, 0.0, 1.0));
+        // Empty range admits nothing, as in the copies this replaces.
+        assert!(!finite_in(0.5, 1.0, 0.0));
     }
 
     #[test]
