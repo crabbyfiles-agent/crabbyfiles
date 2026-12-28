@@ -604,7 +604,11 @@ fn node(
 /// `MAX_LABEL_CHARS - suffix_len` so node()'s re-sanitise
 /// cannot truncate the distinguishing suffix away.
 fn disambiguated_label(clean: &str, index: usize) -> String {
-    let suffix = format!(" ({})", index.saturating_add(1));
+    disambiguated_label_number(clean, index.saturating_add(1))
+}
+
+fn disambiguated_label_number(clean: &str, number: usize) -> String {
+    let suffix = format!(" ({number})");
     // `clean` is already redacted; narrowing it to make
     // room for the suffix only cuts redacted text.
     let base = sanitize_display_text(clean, MAX_LABEL_CHARS.saturating_sub(suffix.len()));
@@ -620,11 +624,20 @@ fn unique_disambiguated_label(
     taken: &std::collections::HashSet<String>,
 ) -> String {
     let mut candidate = disambiguated_label(clean, index);
-    for _ in 0..16 {
+    // The append-chain reaches a fixed point at the label cap,
+    // so a taken set containing every chain label (literal
+    // display names) exhausted the old bounded retry and
+    // returned a duplicate. After the chain, vary the number:
+    // taken is finite, so a fresh suffix always exists.
+    for attempt in 0..taken.len() + 32 {
         if !taken.contains(&candidate) {
             break;
         }
-        candidate = disambiguated_label(&candidate, index);
+        candidate = if attempt < 16 {
+            disambiguated_label(&candidate, index)
+        } else {
+            disambiguated_label_number(clean, index.saturating_add(attempt + 1))
+        };
     }
     candidate
 }
@@ -3135,6 +3148,32 @@ mod foundation_wrapper_tests {
             tree[0].detail.contains("selected user"),
             "{}",
             tree[0].detail
+        );
+    }
+}
+
+#[cfg(test)]
+mod chief1141_tests {
+    use super::*;
+
+    #[test]
+    fn chief1141_unique_label_survives_collision_chain() {
+        // Every label the old bounded retry chain can produce
+        // is already taken (literal display names): the result
+        // must still be unique, not a duplicate announcement.
+        let mut taken = std::collections::HashSet::new();
+        let mut candidate = disambiguated_label("Alice", 0);
+        for _ in 0..40 {
+            taken.insert(candidate.clone());
+            candidate = disambiguated_label(&candidate, 0);
+        }
+        let label = unique_disambiguated_label("Alice", 0, &taken);
+        assert!(!taken.contains(&label), "duplicate label {label:?}");
+        assert!(label.chars().count() <= MAX_LABEL_CHARS);
+        // Ordinary disambiguation unchanged.
+        assert_eq!(
+            unique_disambiguated_label("Alice", 0, &std::collections::HashSet::new()),
+            "Alice (1)"
         );
     }
 }

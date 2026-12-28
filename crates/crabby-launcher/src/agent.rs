@@ -303,6 +303,15 @@ fn clean_detail(s: &str) -> String {
     clean_capped(s, MAX_AUDIT_DETAIL_CHARS)
 }
 
+/// App-id prefix for an audit detail, capped at the detail
+/// ceiling before formatting: refusals that run before id
+/// validation must not copy a megabyte caller id into a
+/// string `clean_detail` then truncates. The capped detail
+/// is unchanged (the id leads it).
+fn audit_id(app_id: &str) -> String {
+    app_id.chars().take(MAX_AUDIT_DETAIL_CHARS).collect()
+}
+
 fn valid_now(now: i64) -> bool {
     (0..=MAX_UNIX_SECS).contains(&now)
 }
@@ -872,7 +881,7 @@ impl AgentApi {
             self.log(
                 now,
                 action,
-                format!("{app_id}: refused, launch not permitted"),
+                format!("{}: refused, launch not permitted", audit_id(app_id)),
                 false,
                 presented,
                 "no state changed",
@@ -884,7 +893,7 @@ impl AgentApi {
                 self.log(
                     now,
                     action,
-                    format!("{app_id}: refused, confirmation required"),
+                    format!("{}: refused, confirmation required", audit_id(app_id)),
                     false,
                     false,
                     "no state changed",
@@ -896,7 +905,10 @@ impl AgentApi {
             self.log(
                 now,
                 action,
-                format!("{app_id}: refused, timestamp outside supported range"),
+                format!(
+                    "{}: refused, timestamp outside supported range",
+                    audit_id(app_id)
+                ),
                 false,
                 presented,
                 "no state changed",
@@ -939,7 +951,7 @@ impl AgentApi {
             self.log(
                 now,
                 action,
-                format!("{app_id}: refused, extra arguments exceed caps"),
+                format!("{}: refused, extra arguments exceed caps", audit_id(app_id)),
                 false,
                 presented,
                 "no state changed",
@@ -957,7 +969,7 @@ impl AgentApi {
             self.log(
                 now,
                 action,
-                format!("{app_id}: no such app"),
+                format!("{}: no such app", audit_id(app_id)),
                 false,
                 presented,
                 "no state changed",
@@ -972,7 +984,7 @@ impl AgentApi {
             self.log(
                 now,
                 action,
-                format!("{app_id}: refused, discovered apps not allowed"),
+                format!("{}: refused, discovered apps not allowed", audit_id(app_id)),
                 false,
                 presented,
                 "no state changed",
@@ -1049,7 +1061,10 @@ impl AgentApi {
             self.log(
                 now,
                 "launch",
-                format!("{app_id}: refused, extra arguments require preview/commit"),
+                format!(
+                    "{}: refused, extra arguments require preview/commit",
+                    audit_id(app_id)
+                ),
                 false,
                 confirmed,
                 "no state changed",
@@ -1081,8 +1096,15 @@ impl AgentApi {
         if self.pending.len() >= MAX_PENDING_LAUNCHES {
             self.pending.remove(0);
         }
-        let token = self.next_token;
-        self.next_token = self.next_token.saturating_add(1).max(1);
+        // Wrapping allocation that skips zero and every live
+        // pending token: saturating at u64::MAX would hand
+        // duplicate tokens to concurrent previews, and commit
+        // would consume the first match, not the presented one.
+        let mut token = self.next_token;
+        while token == 0 || self.pending.iter().any(|p| p.token == token) {
+            token = token.wrapping_add(1);
+        }
+        self.next_token = token.wrapping_add(1);
         let preview = LaunchPreview {
             token,
             fingerprint: plan_fingerprint(&plan),
@@ -1241,7 +1263,7 @@ impl AgentApi {
             self.log(
                 now,
                 "set_pinned",
-                format!("{app_id}: refused, pin changes not permitted"),
+                format!("{}: refused, pin changes not permitted", audit_id(app_id)),
                 false,
                 confirmed,
                 "no state changed",
@@ -1252,7 +1274,7 @@ impl AgentApi {
             self.log(
                 now,
                 "set_pinned",
-                format!("{app_id}: refused, confirmation required"),
+                format!("{}: refused, confirmation required", audit_id(app_id)),
                 false,
                 false,
                 "no state changed",
@@ -1263,7 +1285,10 @@ impl AgentApi {
             self.log(
                 now,
                 "set_pinned",
-                format!("{app_id}: refused, timestamp outside supported range"),
+                format!(
+                    "{}: refused, timestamp outside supported range",
+                    audit_id(app_id)
+                ),
                 false,
                 confirmed,
                 "no state changed",
@@ -1285,7 +1310,7 @@ impl AgentApi {
             self.log(
                 now,
                 "set_pinned",
-                format!("{app_id}: no such app"),
+                format!("{}: no such app", audit_id(app_id)),
                 false,
                 confirmed,
                 "no state changed",
@@ -1301,7 +1326,7 @@ impl AgentApi {
             self.log(
                 now,
                 "set_pinned",
-                format!("{app_id} already pinned={pinned}; no change"),
+                format!("{} already pinned={pinned}; no change", audit_id(app_id)),
                 true,
                 confirmed,
                 "no state changed",
@@ -1312,7 +1337,7 @@ impl AgentApi {
             self.log(
                 now,
                 "set_pinned",
-                format!("{app_id}: refused, pin cap reached"),
+                format!("{}: refused, pin cap reached", audit_id(app_id)),
                 false,
                 confirmed,
                 "no state changed",
@@ -1324,7 +1349,7 @@ impl AgentApi {
             self.log(
                 now,
                 "set_pinned",
-                format!("{app_id}: pin change did not take effect"),
+                format!("{}: pin change did not take effect", audit_id(app_id)),
                 false,
                 confirmed,
                 "no state changed",
@@ -1334,7 +1359,7 @@ impl AgentApi {
         self.log(
             now,
             "set_pinned",
-            format!("{app_id} pinned {before} -> {pinned}"),
+            format!("{} pinned {before} -> {pinned}", audit_id(app_id)),
             true,
             confirmed,
             &format!("set pinned={before} to undo"),
@@ -1921,5 +1946,51 @@ mod proof61_tests {
             let err = api.preview_launch("suite:files", &args, NOW).unwrap_err();
             assert!(err.contains("invalid extra arguments"), "{err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod chief1141_tests {
+    use super::*;
+
+    fn api() -> AgentApi {
+        AgentApi::new(
+            Registry::with_suite(),
+            AgentPermissions {
+                can_read: true,
+                can_launch: true,
+                can_launch_discovered: false,
+                can_pin: true,
+                require_confirmation: true,
+            },
+        )
+    }
+
+    #[test]
+    fn chief1141_preview_tokens_never_duplicate_at_exhaustion() {
+        let mut api = api();
+        api.next_token = u64::MAX;
+        let first = api.preview_launch("suite:files", &[], 1_000).unwrap();
+        let second = api.preview_launch("suite:clock", &[], 1_000).unwrap();
+        assert_ne!(first.token, second.token, "live previews share a token");
+        assert_ne!(first.token, 0);
+        assert_ne!(second.token, 0);
+        // Each commit consumes its own preview, in either order.
+        let plan = api.commit_launch(&second, true, 1_000).unwrap();
+        assert_eq!(plan.app_id, "suite:clock");
+        let plan = api.commit_launch(&first, true, 1_000).unwrap();
+        assert_eq!(plan.app_id, "suite:files");
+    }
+
+    #[test]
+    fn chief1141_audit_detail_bounded_for_huge_app_id() {
+        let mut api = AgentApi::new(Registry::with_suite(), AgentPermissions::default());
+        let huge = "a".repeat(1_000_000);
+        assert!(api.launch(&huge, &[], true, 1_000).is_err());
+        let detail = &api.audit()[0].detail;
+        assert!(
+            detail.chars().count() <= MAX_AUDIT_DETAIL_CHARS,
+            "{detail:.80}"
+        );
     }
 }

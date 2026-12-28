@@ -405,6 +405,11 @@ pub fn downloads_dir(override_dir: Option<&Path>) -> PathBuf {
 /// Collision-free path inside `dir` for `filename`:
 /// `name.ext`, then `name (2).ext`, `name (3).ext`, ...
 pub fn unique_path(dir: &Path, filename: &str) -> PathBuf {
+    // chief1111: sanitize here too (like part_path_for): this
+    // is a public entry point, and a hostile "../x" filename
+    // must never escape `dir` even if a caller forgot.
+    let clean = sanitize_filename(filename);
+    let filename = clean.as_str();
     // symlink_metadata, not exists(): a dangling symlink at
     // the candidate name must count as taken, otherwise
     // save_download retries the same name forever (hard_link
@@ -883,6 +888,18 @@ pub fn range_verdict(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_unique_path_sanitizes_traversal() {
+        let dir = std::env::temp_dir().join("chief1111-unique-path");
+        let _ = std::fs::create_dir_all(&dir);
+        let p = unique_path(&dir, "../../evil.txt");
+        assert_eq!(p.parent(), Some(dir.as_path()), "{p:?}");
+        assert!(p
+            .file_name()
+            .is_some_and(|n| n != ".." && !n.to_string_lossy().contains('/')));
+        assert_eq!(unique_path(&dir, "a.txt"), dir.join("a.txt"));
+    }
 
     fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs

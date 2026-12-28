@@ -722,9 +722,13 @@ pub fn is_valid_grant_pattern(pattern: &str) -> bool {
 /// Keep only valid grant patterns, deduplicated, order
 /// preserved. Used by every layer that stores grants.
 pub fn sanitize_grants(grants: Vec<String>) -> Vec<String> {
+    // HashSet dedupe, order preserved: a linear `contains`
+    // scan per grant made a large host-supplied grant list
+    // quadratic before any session could open.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out: Vec<String> = Vec::new();
     for grant in grants {
-        if is_valid_grant_pattern(&grant) && !out.contains(&grant) {
+        if is_valid_grant_pattern(&grant) && seen.insert(grant.clone()) {
             out.push(grant);
         }
     }
@@ -797,6 +801,12 @@ pub struct Registry {
     /// (except reading `bus.audit`) until the host rebuilds the
     /// registry. See [`Registry::audit_sink_error`].
     audit_error: Option<String>,
+    /// The u64 sequence space is spent (a crafted persistent
+    /// log whose head sits at `u64::MAX`, or the entry that
+    /// just took MAX): further records would reuse MAX as a
+    /// duplicate seq, so recording stops and `audit_error`
+    /// gates new work instead.
+    audit_seq_exhausted: bool,
 }
 
 impl Default for Registry {
@@ -819,6 +829,7 @@ impl Registry {
             undos: Vec::new(),
             audit_sink: None,
             audit_error: None,
+            audit_seq_exhausted: false,
         }
     }
 
@@ -878,12 +889,29 @@ impl Registry {
         path: impl Into<PathBuf>,
         config: AuditConfig,
     ) -> Result<(), BusError> {
+        // Setup-time only: attaching (or re-attaching) a sink
+        // after entries exist resets `next_seq` to the file's
+        // head + 1, duplicating seqs already in the ring and
+        // silently dropping the previous sink. Rebuild the
+        // registry to change audit files.
+        if self.audit_sink.is_some() || !self.audit.is_empty() || self.audit_seq_exhausted {
+            return Err(BusError::Failed {
+                reason: "audit file must be set once, before any audit entries are recorded".into(),
+            });
+        }
         let path = path.into();
         let sink =
             PersistentAuditLog::open(path.clone(), config).map_err(|e| BusError::Failed {
                 reason: format!("audit sink {}: {e}", path.display()),
             })?;
         self.next_seq = sink.head().seq.saturating_add(1);
+        if sink.head().seq == u64::MAX {
+            // No successor seq exists: the next record would
+            // duplicate the head's MAX. Fail closed now.
+            self.audit_seq_exhausted = true;
+            self.audit_error =
+                Some("audit sequence exhausted at u64::MAX; refusing unaudited work".into());
+        }
         self.audit_sink = Some(sink);
         Ok(())
     }
@@ -1147,6 +1175,11 @@ impl Registry {
         undo_id: Option<String>,
         now_unix: i64,
     ) {
+        if self.audit_seq_exhausted {
+            // Never mint a duplicate MAX seq; the sticky
+            // audit_error already gates new work.
+            return;
+        }
         const AUDIT_RING_CAP: usize = 4096;
         // Privacy: search-like actions may embed query text in
         // plan/error details; record length only, never the text.
@@ -1203,6 +1236,13 @@ impl Registry {
             }
         }
         self.next_seq = entry.seq.saturating_add(1);
+        if entry.seq == u64::MAX {
+            self.audit_seq_exhausted = true;
+            if self.audit_error.is_none() {
+                self.audit_error =
+                    Some("audit sequence exhausted at u64::MAX; refusing unaudited work".into());
+            }
+        }
         self.audit.push(entry);
         let live = self.audit.len() - self.audit_ring_head;
         if live > AUDIT_RING_CAP {
@@ -2466,6 +2506,62 @@ pub fn opt_str_arr(args: &Json, key: &str) -> Result<Vec<String>, BusError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1141_sanitize_grants_dedupes_large_lists_in_order() {
+        let mut grants: Vec<String> = (0..20_000)
+            .map(|i| format!("app{}.verb{}", i % 500, i % 40))
+            .collect();
+        grants.push("bogus pattern".into());
+        grants.push("*".into());
+        grants.push("*".into());
+        let out = sanitize_grants(grants);
+        // First occurrence wins, order preserved, invalid and
+        // duplicate patterns dropped.
+        assert_eq!(out.first().map(String::as_str), Some("app0.verb0"));
+        assert_eq!(out.last().map(String::as_str), Some("*"));
+        let unique: std::collections::HashSet<&String> = out.iter().collect();
+        assert_eq!(unique.len(), out.len());
+        assert!(!out.iter().any(|g| g == "bogus pattern"));
+    }
+
+    #[test]
+    fn chief1141_audit_seq_exhaustion_never_duplicates_max() {
+        let mut reg = Registry::new();
+        reg.next_seq = u64::MAX - 1;
+        reg.record_external_denial("agent", "files.copy", "denied".into(), 100);
+        reg.record_external_denial("agent", "files.copy", "denied".into(), 101);
+        // The MAX entry is recorded once; further records are
+        // refused instead of reusing MAX, and the sticky
+        // error gates new work.
+        reg.record_external_denial("agent", "files.copy", "denied".into(), 102);
+        let seqs: Vec<u64> = reg.audit_log().iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![u64::MAX - 1, u64::MAX]);
+        assert!(reg.audit_sink_error().is_some());
+    }
+
+    #[test]
+    fn chief1141_set_audit_file_once_before_entries_only() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-chief1141-audit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // After in-memory entries: refused, and no file is
+        // created by the refused attach.
+        let mut late = Registry::new();
+        late.record_external_denial("agent", "files.copy", "denied".into(), 100);
+        let late_path = dir.join("late.log");
+        assert!(late.set_audit_file(&late_path).is_err());
+        assert!(!late_path.exists());
+        // Once at setup succeeds; a second attach (which
+        // would reset next_seq and drop the first sink) is
+        // refused.
+        let mut reg = Registry::new();
+        reg.set_audit_file(dir.join("audit.log")).unwrap();
+        assert!(reg.set_audit_file(dir.join("other.log")).is_err());
+        assert!(!dir.join("other.log").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     pub(super) fn desc(
         id: &str,

@@ -751,6 +751,13 @@ impl SnapshotStore {
     }
     /// Allocate the id for the next captured snapshot.
     pub fn alloc_snapshot_id(&mut self) -> u64 {
+        // chief1111: MAX is the exhausted sentinel and 0
+        // means exhausted; saturating at MAX reused it as a
+        // duplicate snapshot id on every later capture.
+        if self.next_id >= u64::MAX {
+            self.next_id = u64::MAX;
+            return 0;
+        }
         let id = self.next_id.max(1);
         self.next_id = id.saturating_add(1);
         id
@@ -827,7 +834,8 @@ impl SnapshotStore {
         now_unix: i64,
         policy: RetentionPolicy,
     ) -> PruneReport {
-        if snapshot.is_empty() {
+        if snapshot.is_empty() || snapshot.id == u64::MAX {
+            // chief1111: MAX id would saturate next_id.
             return PruneReport {
                 removed_ids: Vec::new(),
                 kept: self.snapshots.len(),
@@ -1648,6 +1656,21 @@ impl SnapshotStore {
             report.snapshots_dropped += 1;
         }
         store.snapshots.sort_by_key(|s| (s.created_unix, s.id));
+        if store.next_id == u64::MAX || store.snapshots.iter().any(|s| s.id == u64::MAX) {
+            // chief1111: renumber crafted MAX ids (remapping
+            // the run marker) so allocation cannot reuse MAX.
+            let mut remap = std::collections::HashMap::new();
+            for (i, snapshot) in store.snapshots.iter_mut().enumerate() {
+                remap.insert(snapshot.id, (i + 1) as u64);
+                snapshot.id = (i + 1) as u64;
+            }
+            if let Some(marker) = &mut store.running {
+                if let Some(id) = marker.snapshot_id {
+                    marker.snapshot_id = remap.get(&id).copied();
+                }
+            }
+            store.next_id = store.snapshots.len() as u64 + 1;
+        }
         LoadedStore { store, report }
     }
 
@@ -1939,6 +1962,23 @@ fn parse_snapshot_block(text: &str, report: &mut LoadReport) -> Option<SessionSn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_alloc_exhaustion_never_reuses_max() {
+        let mut store = SnapshotStore::new();
+        store.next_id = u64::MAX;
+        assert_eq!(store.alloc_snapshot_id(), 0);
+        assert_eq!(store.alloc_snapshot_id(), 0);
+        store.next_id = u64::MAX - 1;
+        assert_eq!(store.alloc_snapshot_id(), u64::MAX - 1);
+        assert_eq!(store.alloc_snapshot_id(), 0);
+        let report = store.add_snapshot(
+            snapshot(u64::MAX, 1, &["https://a.example/"]),
+            2,
+            RetentionPolicy::default(),
+        );
+        assert_eq!(report.kept, 0);
+    }
     use crate::session::NavEntry;
 
     fn session_with(urls: &[&str]) -> Session {

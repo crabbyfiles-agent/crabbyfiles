@@ -172,6 +172,28 @@ pub(crate) fn ensure_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Write a scoped executor state file: create the scoped
+/// parent directory first, then write atomically at 0600.
+/// Shared by the host-leg modules.
+pub fn write_scoped(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        ensure_dir(parent)?;
+    }
+    write_atomic_0600(path, text)
+}
+
+/// Append one IPP attribute (value tag, big-endian u16 name
+/// length, name, big-endian u16 value length, value) to an
+/// IPP message under construction. Shared by the host-leg
+/// modules.
+pub fn ipp_attr(out: &mut Vec<u8>, tag: u8, name: &str, value: &[u8]) {
+    out.push(tag);
+    out.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    out.extend_from_slice(value);
+}
+
 fn sanitize(detail: &str) -> String {
     detail
         .chars()
@@ -3299,6 +3321,43 @@ mod tests {
             .unwrap_err()
             .contains("is not a directory"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_scoped_creates_parent_and_refuses_unscoped() {
+        let base = temp_dir("write-scoped");
+        let nested = base.join("a").join("b").join("state.txt");
+        write_scoped(&nested, "one\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "one\n");
+        // Overwrite in place through the same scoped parent.
+        write_scoped(&nested, "two\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "two\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&nested).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // A relative parent refuses in ensure_dir's vocabulary
+        // before any write is attempted.
+        assert!(write_scoped(Path::new("relative/state.txt"), "x")
+            .unwrap_err()
+            .contains("is not absolute"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ipp_attr_appends_tag_name_and_value_big_endian() {
+        let mut out = vec![0x01];
+        ipp_attr(&mut out, 0x47, "attributes-charset", b"utf-8");
+        // Additional-value form: empty name, integer value.
+        ipp_attr(&mut out, 0x23, "", &3i32.to_be_bytes());
+        let mut expected = vec![0x01, 0x47, 0x00, 0x12];
+        expected.extend_from_slice(b"attributes-charset");
+        expected.extend_from_slice(&[0x00, 0x05]);
+        expected.extend_from_slice(b"utf-8");
+        expected.extend_from_slice(&[0x23, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x03]);
+        assert_eq!(out, expected);
     }
 
     #[test]

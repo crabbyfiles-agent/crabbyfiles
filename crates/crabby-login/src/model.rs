@@ -223,9 +223,14 @@ impl LoginUser {
             .filter(|w| !w.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
-        let initials = crabby_auth::initials_for(&cleaned, &self.username);
+        // Username bounded like the display name: a hand-built
+        // megabyte username must not be scanned whole for two
+        // initials.
+        let mut bounded_username: String = self.username.chars().take(256).collect();
+        let initials = crabby_auth::initials_for(&cleaned, &bounded_username);
         wipe_string(&mut bounded);
         wipe_string(&mut cleaned);
+        wipe_string(&mut bounded_username);
         initials
     }
 }
@@ -1204,6 +1209,11 @@ pub(crate) fn valid_identity(id: &str) -> bool {
     // is alphanumeric/`_`/`$` (trailing `-`/`+`/`@`/`.` is
     // punctuation junk, not an identity), `@` appears at
     // most once, and `$` only as the single final character.
+    // Length first: chars().last() on a megabyte id walks it
+    // whole just to reject it for length afterwards.
+    if id.is_empty() || id.len() > 256 {
+        return false;
+    }
     let first_ok = id
         .chars()
         .next()
@@ -1212,9 +1222,7 @@ pub(crate) fn valid_identity(id: &str) -> bool {
         .chars()
         .last()
         .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'));
-    !id.is_empty()
-        && id.len() <= 256
-        && first_ok
+    first_ok
         && last_ok
         && !id.contains("..")
         && id.bytes().filter(|b| *b == b'@').count() <= 1
@@ -2246,7 +2254,14 @@ impl GreeterController {
             let known: std::collections::HashSet<&str> = if self.users.len() > 512 {
                 std::collections::HashSet::new()
             } else {
-                self.users.iter().map(|u| u.username.as_str()).collect()
+                // Lockout keys are valid identities (<=256
+                // bytes); longer readout usernames can never
+                // match one and are not hashed into the set.
+                self.users
+                    .iter()
+                    .map(|u| u.username.as_str())
+                    .filter(|name| name.len() <= 256)
+                    .collect()
             };
             // Churn must not erase active throttling (login6):
             // only zero-failure entries for departed users go.
@@ -4785,5 +4800,59 @@ mod login_residual_model_tests {
             "{}",
             c.announcement
         );
+    }
+}
+
+#[cfg(test)]
+mod chief1141_tests {
+    use super::*;
+
+    #[test]
+    fn chief1141_valid_identity_length_boundary() {
+        assert!(valid_identity(&"a".repeat(256)));
+        assert!(!valid_identity(&"a".repeat(257)));
+        assert!(!valid_identity(&"a".repeat(1_000_000)));
+        assert!(valid_identity("alice"));
+        assert!(!valid_identity(""));
+        assert!(!valid_identity("-alice"));
+    }
+
+    #[test]
+    fn chief1141_initials_bounded_username() {
+        let u = LoginUser::new(
+            "a".repeat(1_000_000),
+            "Alice Smith",
+            1000,
+            "/bin/bash",
+            "",
+            false,
+        );
+        assert_eq!(u.initials(), "AS");
+    }
+
+    #[test]
+    fn chief1141_lockout_eviction_ignores_oversize_usernames() {
+        // Readout usernames past the identity cap can never be a
+        // lockout key; eviction must still work (and not hash
+        // megabyte names into the known set).
+        let users: Vec<LoginUser> = (0..512)
+            .map(|i| {
+                LoginUser::new(
+                    format!("{}{i}", "u".repeat(100_000)),
+                    "User",
+                    1000 + i as u32,
+                    "/bin/bash",
+                    "",
+                    false,
+                )
+            })
+            .collect();
+        let mut c = GreeterController::new(users, sample_sessions(), "s".into(), "s".into());
+        c.lockouts = (0..512)
+            .map(|i| (format!("departed{i}"), LockoutState::default()))
+            .collect();
+        let _ = c.lockout_mut("newuser");
+        assert!(c.lockouts.len() <= 512);
+        assert!(c.lockouts.iter().any(|(id, _)| id == "newuser"));
     }
 }

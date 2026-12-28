@@ -55,6 +55,139 @@ fix pinned by a test.
   invalid stars/windows; auto-update next-window scan is
   computed once per plan, not per deferred update.
 
+### Chief 1141 cycle 2026-12-28 lane 1: Agent/auth/security hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Offline/headless proof only; real-hardware proof still owed.
+Semantics preserved except the hostile-input refusals noted.
+
+- Audit sequence exhaustion: the entry that takes seq
+  u64::MAX is recorded once, then recording stops and the
+  sticky audit error gates new work instead of minting
+  duplicate MAX seqs; a persistent log whose head is already
+  MAX fails closed at attach. `set_audit_file` is setup-time
+  only (once, before any entries): re-attaching no longer
+  resets next_seq into duplicate seqs or silently drops the
+  previous sink.
+- Quarantine: `QuarantineStore::default()` now matches
+  `new()` (derived Default minted id 0, the failure sentinel,
+  and serialized a registry its own parser refuses);
+  publicly pushed entries with id 0 or u64::MAX no longer
+  serialize into an unreadable registry.
+- Confirmation tokens: issuing near i64::MAX refuses with
+  InvalidTtl instead of saturating expiry into a record
+  already expired at its own issuance instant.
+- TOTP percent-decoding rejects "%+1"-style escapes
+  (from_str_radix accepted a leading '+' as hex).
+- Quadratic scans removed: grant sanitization dedupes via
+  HashSet (order preserved), lock readout counts emitted
+  chars incrementally, and approval blockers apply the
+  1200-char arguments cap before the duplicate-key JSON
+  scan, so oversized manually built views cannot force
+  quadratic work (still blocked, as too long).
+
+### Chief 1141 lane 3: task-manager / shell-dll / TLS hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Nearby JNI audited clean (no changes). TLS fixes are in the
+quarantined non-default `prototype` feature.
+
+- Task manager: injected/oversized state is capped at every
+  ingestion and export boundary (agent strings, tracker rows,
+  history, report listings, CSV/JSON, tree prefs, affinity
+  presets); quadratic scans removed (passwd duplicates,
+  net/disk dedupe, history prune, XML entity decode, .lnk
+  extra-data signatures, findings formatting); boundary
+  arithmetic saturates (selection/scroll deltas, CPU list,
+  state totals, capped reads); BOM .desktop toggle and
+  entity-spelled plist `Disabled` keys no longer report
+  success without taking effect.
+- Shell DLL: VP8L periodic-transform scan now has a 2 MiB
+  per-file aggregate budget across chunks/frames (was
+  ~625M scan iterations from ~2,000 crafted VP8L chunks
+  in one RIFF); exhaustion refuses rather than skipping.
+- TLS prototype: failed SPKI classification is cached
+  (serial-varied duplicates no longer re-pay point
+  validation); EKU OID count capped at 64 and extension
+  count at 128 with hash-set duplicate checks (was
+  quadratic on a ~60 KiB EKU value); server chain shape
+  caps are checked before parsing chain certs.
+
+### Chief 1141 cycle 2026-12-28 lane 2: launcher/login/lock/wm hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Offline/headless proof only; real-hardware proof still owed.
+Semantics preserved except the hostile-input refusals noted.
+
+- Launcher: search refuses >32 distinct tokens whole instead of
+  silently widening results; category/slug caps bind before and
+  inside expansion; discovered working_dir capped/spoof-checked;
+  name folds capped; Windows-component reasons fully deduped;
+  env-var expansion output capped at the command ceiling;
+  parser size caps precede content scans; launch display bounded
+  by plan ceilings with redaction judged before the cap; preview
+  tokens wrap past u64::MAX skipping zero/live tokens.
+- Login: identity length checked before whole-string scans;
+  remembered lookups reject over-cap values unscanned;
+  lexical_normalize no longer quadratic on deep `..` runs;
+  disambiguated labels stay unique through collision chains at
+  the length cap; identity sort uses a cached key.
+- Lock: batch/agent label disambiguation no longer clones the
+  skeleton set per row (quadratic at the shown cap); forged
+  node-id char counts bounded.
+- WM: persist serialize/deserialize membership checks are hash
+  sets, not quadratic scans at restore caps; EWMH and Wayland
+  sync refuse forged over-cap MRU/z (Wayland: all collections)
+  whole and quarantine refused upserts instead of counting a
+  stale twin as synced/focusable; workspace/monitor resolution
+  refuses over-cap forged collections unscanned; retile_all
+  caps distinct forged workspaces; framebuffer geometry
+  validates scale and clamps dimensions/pixels.
+- 26 new chief1141_* boundary tests pin the fixes.
+
+### Chief 1111 cycle 2026-12-28 lane 1: Browser hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Offline/headless proof only; real-hardware proof still owed.
+Semantics preserved except the hostile-input refusals noted.
+
+- Counter exhaustion: extension tabs seed/decode/replace at
+  i64::MAX no longer panics or wraps into reused ids
+  (allocation preflighted, no partial mutation); reading
+  list and restore stores renumber crafted u64::MAX ids on
+  load and refuse allocation at the exhausted sentinel
+  instead of reusing MAX as a duplicate; bookmarks/downloads
+  likewise refuse at MAX. Reload count saturates.
+- Web storage load is O(1) accounting per line (was quadratic
+  rescanning the origin per line) and charges duplicate keys
+  by delta only; total entry count capped at 262,144 on load
+  and set so empty entries cannot grow unbounded.
+- Site-isolation key parses the URL: IPv6 origins no longer
+  all key to "https://[", userinfo/case no longer pollute the
+  key, opaque (file/data) origins key per-URL by hash.
+- Public suffix: a single label ("com", "localhost") is a
+  public suffix (cookie Domain= supercookie gate), and empty
+  interior labels ("co..uk") are invalid, not collapsed.
+- URLPattern: concrete host percent-decodes exactly once
+  ("example%252ecom" no longer matches "example.com");
+  over-u32 port digit strings are rejected instead of
+  canonicalizing to port 0.
+- Transport security truncations fail closed: Referrer-Policy
+  scans all tokens (last recognized wins past 16 junk tokens),
+  padded X-Frame-Options DENY is honored, and an over-cap
+  Permissions-Policy denies the sensitive default-self
+  features instead of dropping a late restriction.
+- Header injection: multipart part Content-Type and boundary
+  are validated at the encoder (invalid values fall back,
+  never interpolate CR/LF); WebSocket request head strips
+  control characters from key/origin/cookie.
+- Favicon candidates are byte-capped per URL (data: by the
+  icon cap, others 8 KiB), not count-only. Download
+  unique_path sanitizes its filename itself, so a hostile
+  "../x" cannot escape the target directory via the public
+  API. Autofill profile deserialize bounds scan and value
+  length; IPv6 loopback origins allow autofill again and
+  userinfo cannot spoof localhost. DOM arena shadow/template
 
 ### Chief 1011 cycle 2026-12-28 lane 4: Backup/Office/Store -- #2340 fix-forward
 

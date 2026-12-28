@@ -1304,12 +1304,26 @@ fn merge_rule(out: &mut ResolvedPlacement, rule: &WindowRule) {
 /// exist (caller keeps the current workspace and should
 /// surface the miss, not invent a workspace silently).
 fn unique_ws(wm: &Wm, id: u64) -> Option<u64> {
+    // chief1141: over-cap forged collections resolve to
+    // nothing instead of being scanned whole (the take(2)
+    // filter still walks every record when fewer than two
+    // match, and a duplicate past the cap is invisible to
+    // the capped name search, so it is ambiguous anyway).
+    if wm.workspaces.len() > MAX_WORKSPACES {
+        return None;
+    }
     (wm.workspaces.iter().filter(|w| w.id == id).take(2).count() == 1).then_some(id)
 }
 fn unique_mon(wm: &Wm, id: u64) -> Option<u64> {
+    if wm.monitors.len() > MAX_MONITORS {
+        return None;
+    }
     (wm.monitors.iter().filter(|m| m.id == id).take(2).count() == 1).then_some(id)
 }
 pub fn resolve_workspace(wm: &Wm, target: &WorkspaceTarget, monitor: u64) -> Option<u64> {
+    if wm.workspaces.len() > MAX_WORKSPACES || wm.monitors.len() > MAX_MONITORS {
+        return None;
+    }
     match target {
         WorkspaceTarget::Name(name) => {
             // Exact name, case-insensitive as documented on
@@ -1379,6 +1393,11 @@ pub fn resolve_monitor(
     pointer_monitor: Option<u64>,
     workspace: Option<u64>,
 ) -> Option<u64> {
+    // chief1141: see unique_ws — over-cap forged
+    // collections are ambiguous and unscanned.
+    if wm.monitors.len() > MAX_MONITORS || wm.workspaces.len() > MAX_WORKSPACES {
+        return None;
+    }
     match target {
         MonitorTarget::Primary => {
             // Two monitors flagged primary (forged model)
@@ -2992,6 +3011,76 @@ mod wm_depth_tests {
             resolve_monitor(&wm, MonitorTarget::Primary, None, None),
             None
         );
+    }
+
+    #[test]
+    fn chief1141_resolve_refuses_overcap_forged_collections() {
+        // At the caps resolution still works; one past
+        // either cap every target resolves to nothing
+        // (ambiguous + unscanned), however valid the
+        // named target looks.
+        let mut wm = demo_wm();
+        let mon = wm.primary_monitor().unwrap().id;
+        let ws_name = wm.workspaces[0].name.clone();
+        let ws_id = wm.workspaces[0].id;
+        while wm.workspaces.len() < MAX_WORKSPACES {
+            let mut ws = wm.workspaces[0].clone();
+            ws.id = 5000 + wm.workspaces.len() as u64;
+            ws.name = format!("extra{}", ws.id);
+            wm.workspaces.push(ws);
+        }
+        assert_eq!(
+            resolve_workspace(&wm, &WorkspaceTarget::Name(ws_name.clone()), mon),
+            Some(ws_id)
+        );
+        assert_eq!(
+            resolve_monitor(&wm, MonitorTarget::Primary, None, None),
+            Some(mon)
+        );
+        let mut ws = wm.workspaces[0].clone();
+        ws.id = 5999;
+        ws.name = "past-cap".into();
+        wm.workspaces.push(ws);
+        assert_eq!(wm.workspaces.len(), MAX_WORKSPACES + 1);
+        assert_eq!(
+            resolve_workspace(&wm, &WorkspaceTarget::Name(ws_name), mon),
+            None
+        );
+        assert_eq!(
+            resolve_workspace(&wm, &WorkspaceTarget::Index(1), mon),
+            None
+        );
+        assert_eq!(
+            resolve_monitor(&wm, MonitorTarget::Primary, None, None),
+            None
+        );
+
+        let mut wm = demo_wm();
+        let mon = wm.primary_monitor().unwrap().id;
+        while wm.monitors.len() < MAX_MONITORS {
+            let mut m = wm.monitors[0].clone();
+            m.id = 6000 + wm.monitors.len() as u64;
+            m.primary = false;
+            wm.monitors.push(m);
+        }
+        assert_eq!(
+            resolve_monitor(&wm, MonitorTarget::Primary, None, None),
+            Some(mon)
+        );
+        let mut m = wm.monitors[0].clone();
+        m.id = 6999;
+        m.primary = false;
+        wm.monitors.push(m);
+        assert_eq!(wm.monitors.len(), MAX_MONITORS + 1);
+        assert_eq!(
+            resolve_monitor(&wm, MonitorTarget::Primary, None, None),
+            None
+        );
+        assert_eq!(
+            resolve_monitor(&wm, MonitorTarget::Pointer, Some(mon), None),
+            None
+        );
+        assert_eq!(resolve_workspace(&wm, &WorkspaceTarget::Current, mon), None);
     }
 
     #[test]

@@ -119,8 +119,17 @@ fn label_skeleton(label: &str) -> String {
 /// Append a positional suffix until `base` no longer
 /// collides with `others`, truncating the base (never the
 /// suffix) to the label cap.
-fn suffixed_label(base: &str, idx: usize, others: &std::collections::HashSet<String>) -> String {
-    for n in 1..=others.len() + 2 {
+fn suffixed_label(
+    base: &str,
+    idx: usize,
+    // Collision predicate + an upper bound on the number
+    // of colliding skeletons (chief1141): agent_tree used
+    // to clone/rebuild the whole others set per duplicate
+    // row, quadratic over the shown user set.
+    collides: &dyn Fn(&str) -> bool,
+    max_colliders: usize,
+) -> String {
+    for n in 1..=max_colliders + 2 {
         let suffix = if n == 1 {
             format!(" (User {})", idx.saturating_add(1))
         } else {
@@ -131,7 +140,7 @@ fn suffixed_label(base: &str, idx: usize, others: &std::collections::HashSet<Str
             "{}{suffix}",
             base.chars().take(keep).collect::<String>().trim_end()
         );
-        if !others.contains(&label_skeleton(&candidate)) {
+        if !collides(&label_skeleton(&candidate)) {
             return candidate;
         }
     }
@@ -224,7 +233,7 @@ fn agent_user_label(users: &[crate::model::UserAccount], idx: usize) -> String {
     if !others.contains(&label_skeleton(&base)) && (!duplicate_id || base == positional) {
         return base;
     }
-    suffixed_label(&base, idx, &others)
+    suffixed_label(&base, idx, &|skel| others.contains(skel), others.len())
 }
 
 fn parse_user_node_index(id: &str) -> Option<usize> {
@@ -253,7 +262,10 @@ fn agent_tree(mut nodes: Vec<AccessNode>, controller: &LockController) -> Vec<Ac
         // outside it must pass redaction unchanged.
         let grammar_id = shell::is_grammar_node_id(&node.id);
         let id_ok = !node.id.is_empty()
-            && node.id.chars().count() <= shell::MAX_LABEL_CHARS
+            // Bounded count (chief1141): forged node ids
+            // are not walked whole to fail the cap.
+            && node.id.chars().take(shell::MAX_LABEL_CHARS + 1).count()
+                <= shell::MAX_LABEL_CHARS
             && shell::sanitize_display_text(&node.id, shell::MAX_LABEL_CHARS) == node.id
             && (grammar_id || redact_secrets(&node.id) == node.id);
         if !id_ok || !seen_ids.insert(node.id.clone()) {
@@ -320,13 +332,23 @@ fn agent_tree(mut nodes: Vec<AccessNode>, controller: &LockController) -> Vec<Ac
             final_skeletons.insert(skeleton);
             continue;
         }
-        let mut others = final_skeletons.clone();
-        for other in &original_skeletons {
-            if other != &skeleton || duplicate_label {
-                others.insert(other.clone());
-            }
-        }
-        nodes[pos].label = suffixed_label(&nodes[pos].label, idx, &others);
+        // Predicate over the shared sets (chief1141):
+        // cloning final + re-inserting every original
+        // skeleton per duplicate row was quadratic.
+        let label = {
+            let collides = |skel: &str| {
+                final_skeletons.contains(skel)
+                    || (original_skeletons.contains(skel)
+                        && (skel != skeleton.as_str() || duplicate_label))
+            };
+            suffixed_label(
+                &nodes[pos].label,
+                idx,
+                &collides,
+                final_skeletons.len() + original_skeletons.len(),
+            )
+        };
+        nodes[pos].label = label;
         final_skeletons.insert(label_skeleton(&nodes[pos].label));
     }
     if truncated {
@@ -1736,6 +1758,44 @@ mod lock_depth2_tests {
         assert!(user_labels[1].contains("(User 2)"), "{user_labels:?}");
         assert_eq!(user_labels[2], "Carol");
         assert!(tree.len() <= MAX_AGENT_TREE_NODES);
+    }
+
+    #[test]
+    fn chief1141_agent_tree_duplicate_labels_at_cap_stay_unique() {
+        // 512 duplicate user rows (shown-set cap) plus an
+        // over-cap node id: labels stay positional/unique
+        // and the forged id is replaced, not walked whole.
+        let users: Vec<_> = (0..512)
+            .map(|i| UserAccount::new(&format!("u{i}"), "Alice", "", true))
+            .collect();
+        let controller = LockController::new(users, CredentialKind::Pin);
+        let mut nodes: Vec<AccessNode> = (0..512)
+            .map(|i| AccessNode {
+                id: format!("user:{i}"),
+                role: crate::shell::AccessRole::Button,
+                label: "Alice".into(),
+                value: String::new(),
+                detail: String::new(),
+                enabled: true,
+                focusable: true,
+            })
+            .collect();
+        nodes.push(AccessNode {
+            id: "x".repeat(shell::MAX_LABEL_CHARS + 1),
+            role: crate::shell::AccessRole::Status,
+            label: "Status".into(),
+            value: String::new(),
+            detail: String::new(),
+            enabled: true,
+            focusable: false,
+        });
+        let tree = agent_tree(nodes, &controller);
+        let labels: Vec<&str> = tree[..512].iter().map(|n| n.label.as_str()).collect();
+        assert_eq!(labels[0], "Alice (User 1)");
+        assert_eq!(labels[511], "Alice (User 512)");
+        let unique: std::collections::HashSet<_> = labels.iter().collect();
+        assert_eq!(unique.len(), 512);
+        assert_eq!(tree[512].id, "node:512");
     }
 
     #[test]

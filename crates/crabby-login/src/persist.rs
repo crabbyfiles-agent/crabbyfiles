@@ -1358,6 +1358,12 @@ impl GreeterPrefs {
         if self.last_user.is_some() && users.len() > 8192 {
             return None;
         }
+        // Past the identity cap a remembered value can match
+        // no valid readout row; select nobody without scanning
+        // comparisons against every row.
+        if self.last_user.as_deref().is_some_and(|n| n.len() > 256) {
+            return None;
+        }
         match &self.last_user {
             // Duplicate usernames are ambiguous (login5):
             // preselecting the first binds to a uid prefs
@@ -1390,7 +1396,7 @@ impl GreeterPrefs {
             // Same scan cap as `user_index_opt`: not found
             // within the cap reads as missing, never as a
             // reason to walk an unbounded readout.
-            Some(name) => !users.iter().take(8192).any(|u| &u.username == name),
+            Some(name) => name.len() > 256 || !users.iter().take(8192).any(|u| &u.username == name),
             None => false,
         }
     }
@@ -1400,6 +1406,9 @@ impl GreeterPrefs {
             return None;
         }
         if self.last_session.is_some() && sessions.len() > 2048 {
+            return None;
+        }
+        if self.last_session.as_deref().is_some_and(|n| n.len() > 256) {
             return None;
         }
         match &self.last_session {
@@ -1421,7 +1430,7 @@ impl GreeterPrefs {
     }
     pub fn remembered_session_missing(&self, sessions: &[DesktopSession]) -> bool {
         match &self.last_session {
-            Some(id) => !sessions.iter().take(2048).any(|s| &s.id == id),
+            Some(id) => id.len() > 256 || !sessions.iter().take(2048).any(|s| &s.id == id),
             None => false,
         }
     }
@@ -2699,5 +2708,34 @@ mod login_residual_persist_tests {
             ),
             "IoError(PermissionDenied)"
         );
+    }
+}
+
+#[cfg(test)]
+mod chief1141_tests {
+    use super::*;
+    use crate::model::{sample_sessions, sample_users};
+
+    #[test]
+    fn chief1141_remembered_lookup_oversize_value_selects_nobody() {
+        let users = sample_users();
+        let sessions = sample_sessions();
+        let mut prefs = GreeterPrefs::default();
+        // Boundary: a valid remembered name still resolves.
+        prefs.last_user = Some(users[0].username.clone());
+        assert_eq!(prefs.user_index_opt(&users), Some(0));
+        assert!(!prefs.remembered_user_missing(&users));
+        // Oversize remembered values (past any valid identity)
+        // select nobody and read as missing, without scanning
+        // comparisons against every readout row.
+        prefs.last_user = Some("a".repeat(1_000_000));
+        assert_eq!(prefs.user_index_opt(&users), None);
+        assert!(prefs.remembered_user_missing(&users));
+        prefs.last_session = Some(sessions[0].id.clone());
+        assert_eq!(prefs.session_index_opt(&sessions), Some(0));
+        assert!(!prefs.remembered_session_missing(&sessions));
+        prefs.last_session = Some("s".repeat(1_000_000));
+        assert_eq!(prefs.session_index_opt(&sessions), None);
+        assert!(prefs.remembered_session_missing(&sessions));
     }
 }
