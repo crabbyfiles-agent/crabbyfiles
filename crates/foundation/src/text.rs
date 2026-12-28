@@ -715,6 +715,19 @@ pub fn argb_channels(color: u32) -> (u8, u8, u8, u8) {
     )
 }
 
+/// True for a D-Bus object path of 2..=255 bytes: leading `/`, no
+/// trailing `/`, and every element non-empty ASCII alphanumeric/`_`.
+/// The root path `/` itself is excluded.
+pub fn valid_object_path(path: &str) -> bool {
+    path.len() > 1
+        && path.len() <= 255
+        && path.starts_with('/')
+        && !path.ends_with('/')
+        && path[1..]
+            .split('/')
+            .all(|el| !el.is_empty() && el.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -725,8 +738,9 @@ mod tests {
         hex_encode, is_format_char, json_quote, money, one_of_field, parse_bool,
         parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
         parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, reject_duplicate, skip_ws,
-        unescape_field, unhex, url_encode, utf8_len, valid_record_text, valid_record_text_short,
-        valid_store_text, valid_store_text_short, wide, write_json_string, yes_no_field,
+        unescape_field, unhex, url_encode, utf8_len, valid_object_path, valid_record_text,
+        valid_record_text_short, valid_store_text, valid_store_text_short, wide, write_json_string,
+        yes_no_field,
     };
 
     #[test]
@@ -1246,6 +1260,18 @@ mod tests {
         assert_eq!(argb_channels(0x1122_3344), (0x11, 0x22, 0x33, 0x44));
         assert_eq!(argb_channels(0), (0, 0, 0, 0));
         assert_eq!(argb_channels(u32::MAX), (255, 255, 255, 255));
+    }
+
+    #[test]
+    fn valid_object_path_pins_legacy_bounds() {
+        for ok in ["/a", "/org/freedesktop/DBus", "/a_1/B2"] {
+            assert!(valid_object_path(ok), "{ok}");
+        }
+        assert!(valid_object_path(&format!("/{}", "a".repeat(254))));
+        for bad in ["", "/", "a", "/a/", "//a", "/a//b", "/a-b", "/a.b", "/é"] {
+            assert!(!valid_object_path(bad), "{bad}");
+        }
+        assert!(!valid_object_path(&format!("/{}", "a".repeat(255))));
     }
 
     #[test]

@@ -469,13 +469,7 @@ pub(crate) fn valid_tray_bus_name(name: &str) -> bool {
 
 /// Strict D-Bus object-path shape for item/menu paths.
 pub(crate) fn valid_tray_object_path(path: &str) -> bool {
-    path.len() > 1
-        && path.len() <= 255
-        && path.starts_with('/')
-        && !path.ends_with('/')
-        && path[1..]
-            .split('/')
-            .all(|el| !el.is_empty() && el.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+    foundation::text::valid_object_path(path)
 }
 
 /// An SNI `Id`: a stable app identifier, not display text.

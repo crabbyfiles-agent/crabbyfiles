@@ -202,15 +202,7 @@ pub struct ExtendedFolderStatus {
 /// Days from civil date (Howard Hinnant's algorithm), the
 /// inverse of the crate's `civil_from_days`.
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    // Preserve this wrapper's legacy out-of-range month mapping
-    // (`mp = (m + 9) % 12`, with the year shifted only for
-    // `m <= 2`) while delegating the arithmetic: pick the
-    // canonical month with the same `mp`, and offset the year so
-    // foundation's own Jan/Feb shift lands on the same base year.
-    let mp = m.wrapping_add(9) % 12;
-    let canonical_month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let canonical_year = y + i64::from(canonical_month <= 2) - i64::from(m <= 2);
-    foundation::time::days_from_civil(canonical_year, canonical_month, d)
+    foundation::time::days_from_civil_any_month(y, m, d)
 }
 
 /// Parse an IMAP date-time (`15-Dec-2026 10:00:00 +0000`, day
