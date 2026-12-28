@@ -62,7 +62,7 @@
 //! whose attributes mark a Unix symlink is extracted as a regular
 //! file holding the target text, never as a symlink.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -862,17 +862,65 @@ fn folder_packed_range(
             pack_index += 1;
         }
         if i == index {
-            let start = usize::try_from(offset)
-                .map_err(|_| ArchiveError::Invalid("7z pack offset overflow"))?;
-            let end = start
-                .checked_add(size as usize)
-                .filter(|&e| e <= archive_len)
-                .ok_or(ArchiveError::Invalid("7z packed data truncated"))?;
-            return Ok((start, end));
+            return packed_range(offset, size, archive_len);
         }
         offset += size;
     }
     Err(ArchiveError::Invalid("7z folder index"))
+}
+
+/// Packed `(offset, size)` per folder in one pass, for callers
+/// touching many folders: resolving each folder's range from
+/// scratch rescans every earlier folder, quadratic at the
+/// folder-count cap. `None` from the first folder whose pack
+/// sizes are missing onward, so a caller touching folders in
+/// order reports the same error at the same folder as
+/// [`folder_packed_range`] would, and untouched later folders
+/// never fail an earlier read.
+fn folder_packed_offsets(info: &StreamsInfo) -> Vec<Option<(u64, u64)>> {
+    let mut offsets = Vec::with_capacity(info.folders.len());
+    let mut pack_index = 0usize;
+    let mut offset = 32u64 + info.pack_pos;
+    let mut missing = false;
+    for folder in &info.folders {
+        if missing {
+            offsets.push(None);
+            continue;
+        }
+        let mut size = 0u64;
+        for _ in 0..folder.packed_in.len() {
+            match info.pack_sizes.get(pack_index) {
+                Some(n) => size += n,
+                None => missing = true,
+            }
+            pack_index += 1;
+        }
+        if missing {
+            offsets.push(None);
+        } else {
+            offsets.push(Some((offset, size)));
+            offset += size;
+        }
+    }
+    offsets
+}
+
+fn packed_range(offset: u64, size: u64, archive_len: usize) -> Result<(usize, usize)> {
+    let start =
+        usize::try_from(offset).map_err(|_| ArchiveError::Invalid("7z pack offset overflow"))?;
+    let end = start
+        .checked_add(size as usize)
+        .filter(|&e| e <= archive_len)
+        .ok_or(ArchiveError::Invalid("7z packed data truncated"))?;
+    Ok((start, end))
+}
+
+fn packed_range_from(
+    offset_size: Option<(u64, u64)>,
+    archive_len: usize,
+) -> Result<(usize, usize)> {
+    let (offset, size) = offset_size.ok_or(ArchiveError::Invalid("7z pack sizes missing"))?;
+    packed_range(offset, size, archive_len)
 }
 
 // ---------- files info ----------
@@ -1048,8 +1096,9 @@ fn parse_header_bytes(
             K_ENCODED_HEADER => {
                 let info = parse_streams_info(&mut cur)?;
                 let mut decoded = Vec::new();
+                let packed_offsets = folder_packed_offsets(&info);
                 for i in 0..info.folders.len() {
-                    let (start, end) = folder_packed_range(&info, i, archive.len())?;
+                    let (start, end) = packed_range_from(packed_offsets[i], archive.len())?;
                     decoded.extend_from_slice(&decode_folder(
                         &info.folders[i],
                         &archive[start..end],
@@ -1172,6 +1221,10 @@ fn parse_archive(data: &[u8], password: Option<&[u8]>) -> Result<Parsed> {
         None => Vec::new(),
     };
 
+    // Folder method labels are rebuilt per entry otherwise:
+    // a solid folder with many coders and many entries would
+    // re-join the same label for every file.
+    let mut method_labels: HashMap<usize, String> = HashMap::new();
     let mut entries = Vec::with_capacity(files.names.len());
     for i in 0..files.names.len() {
         let has_stream = !files.empty_stream[i];
@@ -1190,12 +1243,17 @@ fn parse_archive(data: &[u8], password: Option<&[u8]>) -> Result<Parsed> {
             match (folder_index, &streams) {
                 (Some(f), Some(info)) => {
                     let folder = &info.folders[f];
-                    let method = folder
-                        .coders
-                        .iter()
-                        .map(|c| coder_label(&c.id))
-                        .collect::<Vec<_>>()
-                        .join("+");
+                    let method = method_labels
+                        .entry(f)
+                        .or_insert_with(|| {
+                            folder
+                                .coders
+                                .iter()
+                                .map(|c| coder_label(&c.id))
+                                .collect::<Vec<_>>()
+                                .join("+")
+                        })
+                        .clone();
                     let solid = info.sub_num.get(f).copied().unwrap_or(1) > 1;
                     let folder_packed_size = folder_packed.get(f).copied().flatten();
                     (
@@ -1411,9 +1469,15 @@ pub fn extract_7z_with_password_progress_with_report(
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
     let mut done: u64 = 0;
-    // Decode each folder once, on first use.
+    // Decode each folder once, on first use. Packed offsets
+    // are resolved in one pass up front (errors still surface
+    // only when a folder is first touched).
     let mut folder_cache: Vec<Option<Vec<u8>>> = match &parsed.streams {
         Some(info) => vec![None; info.folders.len()],
+        None => Vec::new(),
+    };
+    let packed_offsets: Vec<Option<(u64, u64)>> = match &parsed.streams {
+        Some(info) => folder_packed_offsets(info),
         None => Vec::new(),
     };
     for entry in &parsed.entries {
@@ -1434,7 +1498,7 @@ pub fn extract_7z_with_password_progress_with_report(
             let info = parsed.streams.as_ref().unwrap();
             let folder_idx = entry.folder_index.unwrap();
             if folder_cache[folder_idx].is_none() {
-                let (start, end) = folder_packed_range(info, folder_idx, data.len())?;
+                let (start, end) = packed_range_from(packed_offsets[folder_idx], data.len())?;
                 folder_cache[folder_idx] = Some(decode_folder(
                     &info.folders[folder_idx],
                     &data[start..end],
@@ -4097,5 +4161,44 @@ mod tests {
         let entries = list_7z(&bytes).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(read_7z_entry(&bytes, &entries[0]).unwrap(), b"one");
+    }
+
+    #[test]
+    fn chief0541_folder_packed_offsets_match_per_folder_ranges() {
+        // Hand-built streams info: folders with 0, 1, and 2
+        // packed streams, then a folder whose pack sizes run
+        // out. The one-pass offsets must agree with resolving
+        // each folder from scratch, including where the
+        // missing-sizes error lands.
+        let folder = |packed: usize| Folder {
+            coders: Vec::new(),
+            bind_pairs: Vec::new(),
+            packed_in: vec![0; packed],
+            unpack_sizes: Vec::new(),
+            digest: None,
+        };
+        let info = StreamsInfo {
+            pack_pos: 100,
+            pack_sizes: vec![10, 20, 30],
+            folders: vec![folder(0), folder(1), folder(2), folder(1), folder(1)],
+            sub_num: vec![1; 5],
+            sub_sizes: vec![Vec::new(); 5],
+            sub_digests: vec![Vec::new(); 5],
+        };
+        let offsets = folder_packed_offsets(&info);
+        assert_eq!(
+            offsets,
+            vec![Some((132, 0)), Some((132, 10)), Some((142, 50)), None, None]
+        );
+        for i in 0..info.folders.len() {
+            let from_offsets = packed_range_from(offsets[i], 10_000).map_err(|e| e.to_string());
+            let from_scratch = folder_packed_range(&info, i, 10_000).map_err(|e| e.to_string());
+            assert_eq!(from_offsets, from_scratch, "folder {i}");
+        }
+        // Truncation error identity also matches.
+        assert_eq!(
+            packed_range_from(offsets[2], 150).unwrap_err().to_string(),
+            folder_packed_range(&info, 2, 150).unwrap_err().to_string()
+        );
     }
 }

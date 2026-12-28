@@ -173,7 +173,13 @@ fn central_entries(data: &[u8]) -> Result<Vec<CentralEntry>> {
     if total == 0xFFFF || cd_offset == 0xFFFF_FFFF {
         return Err(ArchiveError::Unsupported("zip64"));
     }
-    let mut entries = Vec::with_capacity(total);
+    // Bound the reservation by the declared directory size
+    // (every central entry is at least its 46-byte fixed part):
+    // a tiny file declaring 65k entries must not reserve for
+    // them. Entries physically present beyond a lying cd_size
+    // still parse; the vec just grows.
+    let cd_size = u32le(data, eocd + 12)? as usize;
+    let mut entries = Vec::with_capacity(total.min(cd_size / 46));
     let mut pos = cd_offset as usize;
     for _ in 0..total {
         if data.get(pos..pos + 4) != Some(b"PK\x01\x02") {
