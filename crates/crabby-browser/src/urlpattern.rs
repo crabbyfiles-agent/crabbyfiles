@@ -993,32 +993,27 @@ pub fn split_init_input(init: &UrlPatternInit) -> Option<Vec<String>> {
             }
         }
     }
-    parts[0] = parts[0].trim_end_matches(':').to_ascii_lowercase();
+    {
+        let mut scheme = std::mem::take(&mut parts[0]);
+        while scheme.ends_with(':') {
+            scheme.pop();
+        }
+        scheme.make_ascii_lowercase();
+        parts[0] = scheme;
+    }
     parts[3] = if parts[3].starts_with('[') {
-        canonicalize_ipv6_host(&parts[3].clone())?
+        canonicalize_ipv6_host(&std::mem::take(&mut parts[3]))?
     } else {
-        canonicalize_host(&parts[3].clone())?
+        canonicalize_host(&std::mem::take(&mut parts[3]))?
     };
-    parts[4] = canonical_concrete_port(&parts[4].clone(), &parts[0].clone())?;
-    parts[5] = encode_concrete(&remove_dot_segments(&parts[5].clone()), "^{}");
-    parts[6] = encode_concrete(
-        parts[6]
-            .strip_prefix('?')
-            .unwrap_or(&parts[6])
-            .to_string()
-            .as_str(),
-        "",
-    );
-    parts[7] = encode_concrete(
-        parts[7]
-            .strip_prefix('#')
-            .unwrap_or(&parts[7])
-            .to_string()
-            .as_str(),
-        "",
-    );
-    parts[1] = encode_concrete(&parts[1].clone(), "/:;=@[\\]^|");
-    parts[2] = encode_concrete(&parts[2].clone(), "/:;=@[\\]^|");
+    parts[4] = canonical_concrete_port(&std::mem::take(&mut parts[4]), &parts[0])?;
+    parts[5] = encode_concrete(&remove_dot_segments(&std::mem::take(&mut parts[5])), "^{}");
+    let search = std::mem::take(&mut parts[6]);
+    parts[6] = encode_concrete(search.strip_prefix('?').unwrap_or(&search), "");
+    let hash = std::mem::take(&mut parts[7]);
+    parts[7] = encode_concrete(hash.strip_prefix('#').unwrap_or(&hash), "");
+    parts[1] = encode_concrete(&std::mem::take(&mut parts[1]), "/:;=@[\\]^|");
+    parts[2] = encode_concrete(&std::mem::take(&mut parts[2]), "/:;=@[\\]^|");
     Some(parts)
 }
 

@@ -407,13 +407,16 @@ impl JobDepsBook {
         // rescans of `blocked`/`placed`/`longest` (and
         // `get`) inside the wave loop were cubic in the
         // node count. Discovery/placement order and every
-        // emitted line are unchanged; names are unique
-        // case-insensitively after validate_graph above.
-        let by_folded: HashMap<String, &JobNode> = self
-            .nodes
-            .iter()
-            .map(|n| (n.name.to_ascii_lowercase(), n))
-            .collect();
+        // emitted line are unchanged. Duplicate folded names
+        // are not refused here (validate_graph does not check
+        // them), and the old `get()` scan was first-wins, so
+        // the index is first-wins too.
+        let mut by_folded: HashMap<String, &JobNode> = HashMap::new();
+        for node in &self.nodes {
+            by_folded
+                .entry(node.name.to_ascii_lowercase())
+                .or_insert(node);
+        }
         let mut blocked: Vec<String> = Vec::new();
         let mut blocked_folded: HashSet<String> = HashSet::new();
         loop {
@@ -498,7 +501,11 @@ impl JobDepsBook {
                 .filter_map(|d| longest.get(&d.to_ascii_lowercase()).copied())
                 .max()
                 .unwrap_or(0);
-            longest.insert(name.to_ascii_lowercase(), base + node.est_minutes);
+            // First-wins, as the old `longest.iter().find`
+            // scan was, for duplicate folded names.
+            longest
+                .entry(name.to_ascii_lowercase())
+                .or_insert(base + node.est_minutes);
         }
         let critical = longest.values().copied().max().unwrap_or(0);
         lines.push(format!(
@@ -896,6 +903,29 @@ mod lane3_pinning_tests {
         assert!(text.contains("blocked: \"Scratch\" is disabled"), "{text}");
         assert!(
             text.contains("blocked: \"Report\" depends on a disabled or blocked job"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn order_plan_duplicate_folded_names_first_wins() {
+        // Duplicate folded names differing in estimate: name
+        // resolution was first-wins before indexing, so the
+        // critical path uses the first node's 10 minutes.
+        let node = |name: &str, est_minutes: u64, enabled: bool| JobNode {
+            name: name.into(),
+            depends_on: Vec::new(),
+            group: String::new(),
+            est_minutes,
+            enabled,
+        };
+        let book = JobDepsBook {
+            nodes: vec![node("Docs", 10, true), node("docs", 99, true)],
+        };
+        let text = book.order_plan().unwrap().join("\n");
+        assert!(text.contains("wave 1: Docs, docs"), "{text}");
+        assert!(
+            text.contains("Critical path estimate: ~10 min"),
             "{text}"
         );
     }

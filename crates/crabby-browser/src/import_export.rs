@@ -520,8 +520,13 @@ pub fn canonical_folder_path(segments: &[String], max_depth: usize) -> (Vec<Stri
         }
         out.push(collapsed);
     }
-    while out.join("/").chars().count() > MAX_FOLDER_PATH_CHARS && out.len() > 1 {
-        out.pop();
+    // Track the joined length instead of re-joining and
+    // re-counting after every pop (quadratic on deep paths).
+    let mut joined_chars: usize =
+        out.iter().map(|s| s.chars().count()).sum::<usize>() + out.len().saturating_sub(1);
+    while joined_chars > MAX_FOLDER_PATH_CHARS && out.len() > 1 {
+        let popped = out.pop().expect("len > 1");
+        joined_chars -= popped.chars().count() + 1;
         truncated = true;
     }
     (out, truncated)
@@ -2013,21 +2018,21 @@ pub fn plan_export(
 
     if policy.include_bookmarks {
         let mut sorted: Vec<&Bookmark> = bookmarks.items().iter().collect();
-        sorted.sort_by(|a, b| {
-            a.folder
-                .to_ascii_lowercase()
-                .cmp(&b.folder.to_ascii_lowercase())
-                .then(
-                    a.title
-                        .to_ascii_lowercase()
-                        .cmp(&b.title.to_ascii_lowercase()),
-                )
-                .then(a.url.cmp(&b.url))
+        // Fold each key once, not twice per comparison.
+        sorted.sort_by_cached_key(|b| {
+            (
+                b.folder.to_ascii_lowercase(),
+                b.title.to_ascii_lowercase(),
+                b.url.clone(),
+            )
         });
         for bookmark in sorted {
             if let Some(prefix) = &folder_prefix {
                 let folder = bookmark.folder.to_ascii_lowercase();
-                if folder != *prefix && !folder.starts_with(&format!("{prefix}/")) {
+                let under_prefix = folder.len() > prefix.len()
+                    && folder.starts_with(prefix.as_str())
+                    && folder.as_bytes()[prefix.len()] == b'/';
+                if folder != *prefix && !under_prefix {
                     report.excluded_filter += 1;
                     continue;
                 }

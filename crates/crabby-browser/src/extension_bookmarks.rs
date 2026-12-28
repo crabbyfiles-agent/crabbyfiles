@@ -256,7 +256,7 @@ impl Default for BookmarkTree {
 }
 
 fn clean_title(raw: &str) -> Result<String, String> {
-    if raw.chars().count() > MAX_BOOKMARK_TITLE_CHARS {
+    if raw.chars().take(MAX_BOOKMARK_TITLE_CHARS + 1).count() > MAX_BOOKMARK_TITLE_CHARS {
         return Err(format!(
             "bookmark title past the {MAX_BOOKMARK_TITLE_CHARS}-character cap"
         ));
@@ -507,11 +507,13 @@ impl BookmarkTree {
                         continue;
                     }
                     let title = node.title.to_lowercase();
-                    let url = node.url.as_deref().unwrap_or_default().to_lowercase();
-                    if tokens
-                        .iter()
-                        .all(|t| title.contains(t.as_str()) || url.contains(t.as_str()))
-                    {
+                    let matched = tokens.iter().all(|t| title.contains(t.as_str())) || {
+                        let url = node.url.as_deref().unwrap_or_default().to_lowercase();
+                        tokens
+                            .iter()
+                            .all(|t| title.contains(t.as_str()) || url.contains(t.as_str()))
+                    };
+                    if matched {
                         out.push(self.view(node));
                     }
                 }

@@ -1138,7 +1138,8 @@ pub fn open_service_workers(dir: &std::path::Path) -> std::io::Result<()> {
                             .iter_mut()
                             .find(|r| r.scope == scope)
                         {
-                            if tag.chars().count() <= MAX_SYNC_TAG_CHARS
+                            if tag.chars().take(MAX_SYNC_TAG_CHARS + 1).count()
+                                <= MAX_SYNC_TAG_CHARS
                                 && reg.sync_tags.len() < MAX_SYNC_TAGS
                                 && !reg.sync_tags.contains(&tag)
                             {
@@ -1802,7 +1803,7 @@ pub fn sw_registration_by_scope(scope: &str) -> Option<Registration> {
 /// Background sync: register a tag (de-duplicated). Err on an
 /// unknown scope, an over-long tag, or the tag cap.
 pub fn sw_sync_register(scope: &str, tag: &str) -> Result<(), String> {
-    if tag.chars().count() > MAX_SYNC_TAG_CHARS {
+    if tag.chars().take(MAX_SYNC_TAG_CHARS + 1).count() > MAX_SYNC_TAG_CHARS {
         return Err("background sync tag is too long".into());
     }
     let mut store = lock_sw();

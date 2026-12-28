@@ -118,7 +118,7 @@ impl Rng {
     }
     /// Uniform in `0..n` (n > 0).
     fn below(&mut self, n: u32) -> u32 {
-        (self.next() % n.max(1) as u64) as u32
+        foundation::checksum::xorshift64_below(&mut self.0, n.max(1) as u64) as u32
     }
     /// Uniform in `-range..=range`.
     fn signed(&mut self, range: i32) -> i32 {

@@ -82,9 +82,27 @@ pub fn xorshift64_next(state: &mut u64) -> u64 {
     x
 }
 
+/// Draw the next plain xorshift64 value and reduce it below
+/// `n`. Panics on `n == 0` after advancing state, matching
+/// the local `below` copies this replaces; callers that guard
+/// zero keep their guard at the call site.
+pub fn xorshift64_below(state: &mut u64, n: u64) -> u64 {
+    xorshift64_next(state) % n
+}
+
+/// Reduce a drawn value below `n`; `n == 0` yields 0. Callers
+/// draw exactly once before calling, so generator state
+/// advances the same whether or not `n` is zero.
+pub fn below_max1(value: u64, n: usize) -> usize {
+    (value % n.max(1) as u64) as usize
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{adler32, adler32_chunked, crc32, png_chunk, xorshift64_next, xorshift64star_next};
+    use super::{
+        adler32, adler32_chunked, below_max1, crc32, png_chunk, xorshift64_below, xorshift64_next,
+        xorshift64star_next,
+    };
 
     #[test]
     fn known_vectors() {
@@ -129,6 +147,28 @@ mod tests {
         let mut zero = 0u64;
         assert_eq!(xorshift64_next(&mut zero), 0);
         assert_eq!(zero, 0);
+    }
+
+    #[test]
+    fn xorshift64_below_advances_once_and_pins_modulo() {
+        // First plain draw from seed 1 is 0x4082_2041 (pinned
+        // above); below reduces that single draw.
+        let mut state = 1u64;
+        assert_eq!(xorshift64_below(&mut state, 10), 0x4082_2041 % 10);
+        assert_eq!(state, 0x4082_2041);
+        let mut state = 1u64;
+        assert_eq!(xorshift64_below(&mut state, 1), 0);
+        assert_eq!(state, 0x4082_2041);
+    }
+
+    #[test]
+    fn below_max1_pins_zero_and_modulo() {
+        assert_eq!(below_max1(0, 0), 0);
+        assert_eq!(below_max1(u64::MAX, 0), 0);
+        assert_eq!(below_max1(7, 1), 0);
+        assert_eq!(below_max1(7, 7), 0);
+        assert_eq!(below_max1(8, 7), 1);
+        assert_eq!(below_max1(u64::MAX, 10), 5);
     }
 
     #[test]

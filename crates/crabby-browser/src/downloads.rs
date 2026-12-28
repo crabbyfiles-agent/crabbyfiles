@@ -189,16 +189,13 @@ pub fn parse_content_disposition(value: &str) -> (bool, Option<String>) {
         if let Some((name, raw)) = part.split_once('=') {
             // First occurrence wins: a duplicate parameter
             // must not swap the suggested name.
-            match name.trim().to_ascii_lowercase().as_str() {
-                "filename" if !seen_filename => {
-                    seen_filename = true;
-                    filename = Some(unquote(raw));
-                }
-                "filename*" if !seen_filename_star => {
-                    seen_filename_star = true;
-                    filename_star = decode_rfc5987(&unquote(raw));
-                }
-                _ => {}
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("filename") && !seen_filename {
+                seen_filename = true;
+                filename = Some(unquote(raw));
+            } else if name.eq_ignore_ascii_case("filename*") && !seen_filename_star {
+                seen_filename_star = true;
+                filename_star = decode_rfc5987(&unquote(raw));
             }
         }
     }
@@ -273,11 +270,8 @@ pub fn decide(
 /// an existing extension (the server's name wins).
 fn ensure_extension(filename: String, mime: &str) -> String {
     let has_ext = filename
-        .rsplit('.')
-        .next()
-        .map(|ext| ext.len() >= 1 && ext.len() <= 10 && filename.contains('.'))
-        .unwrap_or(false)
-        && !filename.ends_with('.');
+        .rfind('.')
+        .is_some_and(|dot| (1..=10).contains(&(filename.len() - dot - 1)));
     if has_ext {
         return filename;
     }
@@ -309,7 +303,7 @@ pub fn is_executable_name(filename: &str) -> bool {
     let lower = filename.to_ascii_lowercase();
     let lower = lower.trim_end_matches(['.', ' ']);
     let lower = lower.split(':').next().unwrap_or(lower);
-    let lower = lower.trim_end_matches(['.', ' ']).to_string();
+    let lower = lower.trim_end_matches(['.', ' ']);
     let ext = lower.rsplit('.').next().unwrap_or("");
     if matches!(
         ext,

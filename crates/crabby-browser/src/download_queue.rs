@@ -691,6 +691,7 @@ pub fn allocate_bandwidth(weights: &[u64], cap_bps: u64, min_share_bps: u64) -> 
 /// volumes), the stem/extension split uses the last dot
 /// unless it leads the name (dotfiles keep their name).
 pub fn de_collide_filename(filename: &str, taken: &BTreeSet<String>) -> String {
+    use std::fmt::Write as _;
     let clean = sanitize_filename(filename);
     if !taken.contains(&clean.to_ascii_lowercase()) {
         return clean;
@@ -699,10 +700,18 @@ pub fn de_collide_filename(filename: &str, taken: &BTreeSet<String>) -> String {
         Some(dot) if dot > 0 => (&clean[..dot], &clean[dot..]),
         _ => (clean.as_str(), ""),
     };
+    // Probe with one reused lowercased buffer (the taken set is
+    // keyed by lowercased names); only the winning candidate
+    // is formatted in its original case. The old loop allocated
+    // a candidate plus its lowercase for every collision.
+    let stem_lower = stem.to_ascii_lowercase();
+    let ext_lower = ext.to_ascii_lowercase();
+    let mut probe = String::with_capacity(stem_lower.len() + ext_lower.len() + 8);
     for n in 2..=10_000u32 {
-        let candidate = format!("{stem} ({n}){ext}");
-        if !taken.contains(&candidate.to_ascii_lowercase()) {
-            return candidate;
+        probe.clear();
+        let _ = write!(probe, "{stem_lower} ({n}){ext_lower}");
+        if !taken.contains(&probe) {
+            return format!("{stem} ({n}){ext}");
         }
     }
     // Pathological collision count: fall back to a name
@@ -1141,6 +1150,17 @@ pub fn plan_download_queue(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn de_collide_many_collisions_pin_numbering() {
+        let mut taken = std::collections::BTreeSet::new();
+        taken.insert("report.pdf".to_string());
+        for n in 2..50 {
+            taken.insert(format!("report ({n}).pdf"));
+        }
+        assert_eq!(de_collide_filename("Report.PDF", &taken), "Report (50).PDF");
+        assert_eq!(de_collide_filename("fresh.txt", &taken), "fresh.txt");
+    }
 
     fn cand(id: u64, url: &str) -> QueueCandidate {
         QueueCandidate {
