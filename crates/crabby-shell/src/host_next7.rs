@@ -57,15 +57,7 @@ use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 
-use crate::host_exec::{ensure_dir, hash_hex, journal};
-use crate::settings_applet_backends::write_atomic_0600;
-
-fn write_scoped(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        ensure_dir(parent)?;
-    }
-    write_atomic_0600(path, text)
-}
+use crate::host_exec::{ensure_dir, hash_hex, journal, write_scoped};
 
 fn read_scoped_text(path: &Path, cap: usize) -> Result<Option<String>, String> {
     // Single-open bounded enforcement in core; vocabulary here.
