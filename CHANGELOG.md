@@ -59,11 +59,37 @@ refused/coalesced by an explicit bound, noted below.
   first (whitespace and trailing-`=` rules unchanged;
   over-cap now reports the cap before a bad remainder);
   `btoa` enforces the encoded-size cap before allocating.
-- Pinning tests: 11 new `chief0641b` tests covering the
+- URLPattern: dot-segment removal collects segments once
+  (slash-heavy paths were quadratic); non-ASCII host
+  labels over 64 chars refuse before quadratic punycode
+  (valid IDNA labels encode to at most 63 bytes);
+  duplicate group-name check uses a set (many-group
+  patterns rescanned prior names, before the regex cap
+  could reject them).
+- Gzip: fixed-Huffman tables build once (`OnceLock`)
+  instead of per block (empty fixed blocks forced two
+  allocations each at zero output); `identity`/empty
+  content-encoding now honors `max_output` like every
+  other path.
+- Extension background: `update()` enforces the same
+  granted-permission cap as `register()` (shared
+  validation before clone/sort and before any state
+  mutation; it previously stored an unbounded list that
+  wake scans walked and state encoding emitted past
+  decode's own cap); generation/deadline arithmetic
+  saturates instead of overflowing on crafted state.
+- Permission planner: parent origins cap at the 16
+  nearest and slice the host instead of re-joining
+  labels (1000-label hosts made parents and per-parent
+  lookups quadratic, x512 in a batch; farther ancestors
+  no longer inherit, the deny-by-default direction).
+- Pinning tests: 15 new `chief0641b` tests covering the
   animation panic/queue/property bounds, font list caps,
   clone byte size, site-data refusal bound and origin
   counts, print range/PDF selection, anchor soup, picker
-  termination, catalog stability, and base64/btoa caps.
+  termination, catalog stability, base64/btoa caps,
+  URLPattern hostile inputs, gzip identity/empty blocks,
+  extension update caps, and parent-origin capping.
 
 ### Chief 0541 cycle 2026-12-28 lane 5: Backup+Office+Store -- quadratic-scan bundle
 

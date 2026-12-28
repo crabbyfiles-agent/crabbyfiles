@@ -367,6 +367,12 @@ fn canonical_host_label(label: &str) -> Option<String> {
     let lowered: String = decoded.chars().flat_map(|c| c.to_lowercase()).collect();
     if lowered.is_ascii() {
         Some(lowered)
+    } else if lowered.chars().take(65).count() > 64 {
+        // Punycode is quadratic in distinct code points and
+        // a valid IDNA label encodes to at most 63 bytes
+        // (so at most ~59 input chars); longer non-ASCII
+        // labels are invalid, refuse before encoding.
+        None
     } else {
         Some(format!("xn--{}", punycode_encode(&lowered)))
     }
@@ -626,9 +632,12 @@ fn remove_dot_segments(path: &str) -> String {
         return path.to_string();
     }
     let absolute = path.starts_with('/');
+    // Segments collected once: recounting split('/') per
+    // empty segment made slash-heavy paths quadratic.
+    let segments: Vec<&str> = path.split('/').collect();
     let mut out: Vec<&str> = Vec::new();
     let mut trailing_slash = false;
-    for (i, seg) in path.split('/').enumerate() {
+    for (i, seg) in segments.iter().enumerate() {
         if i == 0 && seg.is_empty() && absolute {
             continue;
         }
@@ -639,14 +648,14 @@ fn remove_dot_segments(path: &str) -> String {
             trailing_slash = true;
         } else if seg.is_empty() {
             // Interior or trailing empty segment (// or final /).
-            if i + 1 == path.split('/').count() {
+            if i + 1 == segments.len() {
                 trailing_slash = true;
             } else {
-                out.push(seg);
+                out.push(*seg);
                 trailing_slash = false;
             }
         } else {
-            out.push(seg);
+            out.push(*seg);
             trailing_slash = false;
         }
     }
@@ -1038,7 +1047,9 @@ enum Token {
 #[derive(Default)]
 struct ParseState {
     wildcard: usize,
-    names: Vec<String>,
+    /// Group names seen (duplicate check); a set, since a
+    /// Vec scan per group made many-group patterns quadratic.
+    names: std::collections::HashSet<String>,
     has_regexp: bool,
 }
 
@@ -1110,7 +1121,7 @@ fn parse_tokens(
                         "URLPattern: duplicate group name '{name}' in {component} pattern"
                     ));
                 }
-                state.names.push(name.clone());
+                state.names.insert(name.clone());
                 let (regex, next) = if j < chars.len() && chars[j] == '(' {
                     let (text, after) = read_balanced(&chars, j)?;
                     validate_custom_regex(&text)?;
@@ -3163,5 +3174,39 @@ mod tests {
             ..Default::default()
         })
         .is_none());
+    }
+
+    #[test]
+    fn chief0641b_hostile_pattern_and_host_inputs_bounded() {
+        // Slash-heavy path: dot-segment removal is linear
+        // now (segments collected once).
+        let slashes = format!("{}.", "/".repeat(50_000));
+        let cleaned = remove_dot_segments(&slashes);
+        assert!(cleaned.ends_with('/') && !cleaned.contains('.'));
+        assert_eq!(remove_dot_segments("/a/b/../c/"), "/a/c/");
+        assert_eq!(remove_dot_segments("/a/./b"), "/a/b");
+        // Over-long non-ASCII label refused before punycode;
+        // a real IDNA label still encodes.
+        let label: String = (0..20_000u32)
+            .filter_map(|i| char::from_u32(0x4e00 + i))
+            .collect();
+        assert_eq!(canonical_host_label(&label), None);
+        assert_eq!(
+            canonical_host_label("m\u{fc}nchen").as_deref(),
+            Some("xn--mnchen-3ya")
+        );
+        // Many-group pattern constructs (set-based duplicate
+        // check); duplicates still refuse.
+        let pathname = (0..50).map(|i| format!("/:a{i}")).collect::<String>();
+        let built = UrlPattern::from_init(&UrlPatternInit {
+            pathname: Some(pathname),
+            ..Default::default()
+        });
+        assert!(built.is_ok(), "{built:?}");
+        assert!(UrlPattern::from_init(&UrlPatternInit {
+            pathname: Some("/:id/:id".into()),
+            ..Default::default()
+        })
+        .is_err());
     }
 }
