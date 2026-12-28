@@ -2875,7 +2875,7 @@ impl<T: Transport> ImapClient<T> {
             modified: parse_modified_uids(&tagged),
             ..ConditionalStoreResult::default()
         };
-        for line in &lines {
+        let records = lines.iter().filter_map(|line| {
             if let Some(MailboxEvent::FlagsChanged {
                 uid: Some(uid),
                 flags,
@@ -2883,13 +2883,13 @@ impl<T: Transport> ImapClient<T> {
                 ..
             }) = parse_untagged_event(&line.text)
             {
-                if result.modified.contains(&uid) {
-                    result.conflict_state.push((uid, flags, modseq));
-                } else {
-                    result.updated.push((uid, flags, modseq));
-                }
+                Some((uid, flags, modseq))
+            } else {
+                None
             }
-        }
+        });
+        (result.updated, result.conflict_state) =
+            partition_conditional_fetch(&result.modified, records);
         Ok(result)
     }
 
@@ -5354,6 +5354,34 @@ fn parse_modified_uids(tagged: &str) -> Vec<u64> {
     uids.sort_unstable();
     uids.dedup();
     uids
+}
+
+/// Split conditional-STORE FETCH records into applied
+/// (`updated`) and conflicted (`conflict_state`) by
+/// membership in `modified`, preserving record order and
+/// duplicates in each half. `modified` comes from
+/// [`parse_modified_uids`], which sorts and dedupes, so
+/// membership is a binary search: a linear `contains` per
+/// FETCH line was quadratic when a hostile reply carried
+/// both a huge MODIFIED set and a huge repeat stream
+/// (each capped at 100k lines).
+fn partition_conditional_fetch(
+    modified: &[u64],
+    records: impl IntoIterator<Item = (u64, Flags, Option<u64>)>,
+) -> (
+    Vec<(u64, Flags, Option<u64>)>,
+    Vec<(u64, Flags, Option<u64>)>,
+) {
+    let mut updated = Vec::new();
+    let mut conflict_state = Vec::new();
+    for record in records {
+        if modified.binary_search(&record.0).is_ok() {
+            conflict_state.push(record);
+        } else {
+            updated.push(record);
+        }
+    }
+    (updated, conflict_state)
 }
 
 /// RFC 7888: may an APPEND literal of `len` octets be sent
@@ -13057,6 +13085,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn chief0641_conditional_fetch_partition_order_and_duplicates() {
+        // MODIFIED membership by binary search over the
+        // sorted/deduped parse: record order and repeated
+        // records are preserved in each half, at scale.
+        let modified: Vec<u64> = (0..10_000u64).map(|i| i * 2).collect();
+        let records = (0..20_000u64).map(|uid| (uid, Flags::default(), Some(uid)));
+        let (updated, conflict) = partition_conditional_fetch(&modified, records);
+        assert_eq!(conflict.len(), 10_000);
+        assert_eq!(updated.len(), 10_000);
+        assert!(conflict.iter().all(|(uid, _, _)| uid % 2 == 0));
+        assert!(updated.iter().all(|(uid, _, _)| uid % 2 == 1));
+        assert_eq!(conflict[0].0, 0);
+        assert_eq!(updated[0].0, 1);
+        // Duplicates stay duplicated, in arrival order.
+        let (updated, conflict) = partition_conditional_fetch(
+            &[43],
+            [
+                (43, Flags::default(), Some(1)),
+                (42, Flags::default(), Some(2)),
+                (43, Flags::default(), Some(3)),
+            ],
+        );
+        assert_eq!(updated.iter().map(|r| r.0).collect::<Vec<_>>(), vec![42]);
+        assert_eq!(
+            conflict.iter().map(|r| r.2).collect::<Vec<_>>(),
+            vec![Some(1), Some(3)]
+        );
+        // parse_modified_uids sorts and dedupes (the
+        // invariant the binary search relies on).
+        assert_eq!(
+            parse_modified_uids("a OK [MODIFIED 9,3:4,3] done"),
+            vec![3, 4, 9]
+        );
     }
 
     #[test]

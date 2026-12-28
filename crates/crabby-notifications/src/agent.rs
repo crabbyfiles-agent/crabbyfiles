@@ -239,16 +239,25 @@ impl AgentApi {
     }
 
     fn register_issued(&mut self, items: &[Notification]) {
+        // Index the registry by id once: rescanning it per
+        // item is items x registry comparisons on every
+        // snapshot call, even when no ids collide. Bucket
+        // order is registry order, so the exact-duplicate
+        // check sees the same candidates as the old scan.
+        let mut by_id: std::collections::HashMap<u64, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (i, issued) in self.issued_snapshots.iter().enumerate() {
+            by_id.entry(issued.id).or_default().push(i);
+        }
         for item in items.iter().filter(|n| !n.transient) {
-            // Same-id prefilter: exact equality compares
-            // bodies, and a full snapshot re-registering
-            // against a full registry must not be quadratic
-            // in body size for distinct ids.
-            if !self
-                .issued_snapshots
-                .iter()
-                .any(|issued| issued.id == item.id && *issued == *item)
-            {
+            let duplicate = by_id
+                .get(&item.id)
+                .is_some_and(|bucket| bucket.iter().any(|&i| self.issued_snapshots[i] == *item));
+            if !duplicate {
+                by_id
+                    .entry(item.id)
+                    .or_default()
+                    .push(self.issued_snapshots.len());
                 self.issued_snapshots.push(item.clone());
             }
         }
@@ -387,10 +396,18 @@ impl AgentApi {
         // provenance: their provenance was consumed when they
         // came back, and refusing the whole retry would strand
         // the remainder. They are skipped, not re-restored.
+        // Live items indexed by id once (first match, as
+        // `center.get`): a linear get per snapshot item is
+        // snapshot x live comparisons.
+        let mut live_by_id: std::collections::HashMap<u64, &Notification> =
+            std::collections::HashMap::new();
+        for live in self.center.items() {
+            live_by_id.entry(live.id).or_insert(live);
+        }
         let snapshot: Vec<Notification> = snapshot
             .into_iter()
             .filter(|item| {
-                !self.center.get(item.id).is_some_and(|live| {
+                !live_by_id.get(&item.id).is_some_and(|live| {
                     live.app_id == item.app_id
                         && live.title == item.title
                         && live.body == item.body
@@ -408,14 +425,23 @@ impl AgentApi {
         // compares bodies) off distinct-id pairs.
         let mut claimed = vec![false; self.issued_snapshots.len()];
         let mut claimed_indices: Vec<usize> = Vec::with_capacity(snapshot.len());
+        // Registry indexed by id once, buckets in registry
+        // order: the first unclaimed exact match is the
+        // same index the old whole-registry scan found,
+        // without snapshot x registry comparisons.
+        let mut issued_by_id: std::collections::HashMap<u64, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (i, issued) in self.issued_snapshots.iter().enumerate() {
+            issued_by_id.entry(issued.id).or_default().push(i);
+        }
         for item in &snapshot {
-            match self
-                .issued_snapshots
-                .iter()
-                .enumerate()
-                .find(|(i, issued)| !claimed[*i] && issued.id == item.id && *issued == item)
-            {
-                Some((i, _)) => {
+            match issued_by_id.get(&item.id).and_then(|bucket| {
+                bucket
+                    .iter()
+                    .copied()
+                    .find(|&i| !claimed[i] && self.issued_snapshots[i] == *item)
+            }) {
+                Some(i) => {
                     claimed[i] = true;
                     claimed_indices.push(i);
                 }
@@ -2958,5 +2984,57 @@ mod notifications7_tests {
         assert!(api.restore_items(vec![item], true, NOW).is_err());
         // Oversized search query refuses without trimming it.
         assert!(api.search(&" ".repeat(100_000), NOW).is_err());
+    }
+}
+
+#[cfg(test)]
+mod chief0641_tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_372_330;
+
+    #[test]
+    fn chief0641_issued_index_same_id_variants() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_dismiss: true,
+            can_snooze: true,
+            ..AgentPermissions::default()
+        };
+        let mut center = Center::default();
+        for i in 0..50 {
+            center
+                .post(
+                    NewNotification::new("mail", "Mail", &format!("T{i}"), "body"),
+                    NOW,
+                )
+                .unwrap();
+        }
+        let mut api = AgentApi::new(center, perms);
+        // Re-registering the same snapshot adds no duplicates.
+        let snap = api.snapshot_items(NOW).unwrap();
+        let again = api.snapshot_items(NOW).unwrap();
+        assert_eq!(snap.len(), 50);
+        assert_eq!(again.len(), 50);
+        assert_eq!(api.issued_snapshots.len(), 50);
+        // A same-id variant (snoozed) registers beside the
+        // original; both restore exactly once, in any order.
+        let original = snap.iter().find(|n| n.title == "T0").unwrap().clone();
+        api.set_snoozed_until(original.id, Some(NOW + 3600), NOW)
+            .unwrap();
+        let variant = api.get(original.id, NOW).unwrap().unwrap();
+        assert_ne!(variant, original);
+        assert_eq!(api.issued_snapshots.len(), 51);
+        assert!(api.dismiss(original.id, NOW).unwrap());
+        assert_eq!(api.restore_items(vec![variant], true, NOW).unwrap(), 1);
+        assert!(api.dismiss(original.id, NOW).unwrap());
+        assert_eq!(
+            api.restore_items(vec![original.clone()], true, NOW)
+                .unwrap(),
+            1
+        );
+        assert!(api.dismiss(original.id, NOW).unwrap());
+        // Provenance for both variants is now consumed.
+        assert!(api.restore_items(vec![original], true, NOW).is_err());
     }
 }

@@ -988,6 +988,42 @@ pub(crate) fn canonical_app_id(raw: &str) -> Result<String, String> {
     Ok(cleaned.to_lowercase())
 }
 
+/// The identity-bearing head of a digest group header line,
+/// or `None` for indented title lines. Headers are
+/// `Name (app_id) (count)[, N critical]:` (legacy:
+/// `Name (app_id):`); the colon may be missing on a
+/// body-truncated final header. Stripping the optional
+/// tails leaves a head ending in the `(app_id)` marker.
+fn digest_header_head(line: &str) -> Option<&str> {
+    if line.starts_with(char::is_whitespace) {
+        return None; // title lines are indented
+    }
+    let head = line.strip_suffix(':').unwrap_or(line);
+    // Optional ", N critical" tail.
+    let head = match head.rsplit_once(", ") {
+        Some((before, tail))
+            if tail
+                .strip_suffix(" critical")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) =>
+        {
+            before
+        }
+        _ => head,
+    };
+    // Optional " (count)" tail.
+    let head = match head.rsplit_once(" (") {
+        Some((before, tail))
+            if tail
+                .strip_suffix(')')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) =>
+        {
+            before
+        }
+        _ => head,
+    };
+    Some(head)
+}
+
 /// Identity-bearing optional text (`category`, `group_key`,
 /// `sound_name`): coalescing and sound lookup match on these
 /// values, so sanitizing/truncating one onto another value
@@ -2519,18 +2555,34 @@ impl Center {
 
     /// Clear every live item. Critical items survive unless
     /// `include_critical` is set (the GUI asks first).
-    pub fn clear_all(&mut self, now_unix: i64, include_critical: bool) -> usize {
+    /// One-pass partition of live items into kept/closed,
+    /// preserving original order in both, with a single
+    /// batched digest removal. `remove(i)` per closed item
+    /// plus a digest rescan per id were both quadratic at
+    /// the item cap (same fix as `expire_due_ids`).
+    fn partition_closed(&mut self, close: impl Fn(&Notification) -> bool) -> Vec<Notification> {
+        if !self.items.iter().any(|n| close(n)) {
+            return Vec::new();
+        }
         let mut closed: Vec<Notification> = Vec::new();
-        let mut i = 0;
-        while i < self.items.len() {
-            if include_critical || self.items[i].urgency != Urgency::Critical {
-                let n = self.items.remove(i);
-                self.digest.remove(n.id);
+        let mut kept: Vec<Notification> = Vec::with_capacity(self.items.len());
+        for n in std::mem::take(&mut self.items) {
+            if close(&n) {
                 closed.push(n);
             } else {
-                i += 1;
+                kept.push(n);
             }
         }
+        self.items = kept;
+        if !closed.is_empty() {
+            let closed_ids: std::collections::HashSet<u64> = closed.iter().map(|n| n.id).collect();
+            self.digest.remove_ids(&closed_ids);
+        }
+        closed
+    }
+
+    pub fn clear_all(&mut self, now_unix: i64, include_critical: bool) -> usize {
+        let closed = self.partition_closed(|n| include_critical || n.urgency != Urgency::Critical);
         let cleared = closed.len();
         self.record_closed_block(closed, now_unix, CloseReason::Cleared);
         cleared
@@ -2541,17 +2593,7 @@ impl Center {
             return 0;
         };
         let app_id = app_id.as_str();
-        let mut closed: Vec<Notification> = Vec::new();
-        let mut i = 0;
-        while i < self.items.len() {
-            if self.items[i].app_id == app_id {
-                let n = self.items.remove(i);
-                self.digest.remove(n.id);
-                closed.push(n);
-            } else {
-                i += 1;
-            }
-        }
+        let closed = self.partition_closed(|n| n.app_id == app_id);
         let n = closed.len();
         self.record_closed_block(closed, now_unix, CloseReason::Cleared);
         n
@@ -2572,19 +2614,9 @@ impl Center {
         } else {
             ids.iter().copied().collect()
         };
-        let mut closed: Vec<Notification> = Vec::new();
-        let mut i = 0;
-        while i < self.items.len() {
-            if want.contains(&self.items[i].id)
-                && (include_critical || self.items[i].urgency != Urgency::Critical)
-            {
-                let n = self.items.remove(i);
-                self.digest.remove(n.id);
-                closed.push(n);
-            } else {
-                i += 1;
-            }
-        }
+        let closed = self.partition_closed(|n| {
+            want.contains(&n.id) && (include_critical || n.urgency != Urgency::Critical)
+        });
         let cleared = closed.len();
         self.record_closed_block(closed, now_unix, CloseReason::Cleared);
         cleared
@@ -2648,37 +2680,48 @@ impl Center {
         };
         let marker = format!("({app_id})");
         let hit = |body: &str| {
-            body.lines().any(|line| {
-                if line.starts_with(char::is_whitespace) {
-                    return false; // title lines are indented
-                }
-                // Colon may be missing on a body-truncated
-                // final header; suffix parsing still applies.
-                let head = line.strip_suffix(':').unwrap_or(line);
-                // Optional ", N critical" tail.
-                let head = match head.rsplit_once(", ") {
-                    Some((before, tail))
-                        if tail.strip_suffix(" critical").is_some_and(|n| {
-                            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
-                        }) =>
-                    {
-                        before
-                    }
-                    _ => head,
-                };
-                // Optional " (count)" tail, then the marker
-                // must end the header.
-                let head = match head.rsplit_once(" (") {
-                    Some((before, tail))
-                        if tail.strip_suffix(')').is_some_and(|n| {
-                            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
-                        }) =>
-                    {
-                        before
-                    }
-                    _ => head,
-                };
-                head.ends_with(&marker)
+            body.lines()
+                .filter_map(digest_header_head)
+                .any(|head| head.ends_with(&marker))
+        };
+        let before = self.items.len() + self.history.len();
+        self.items
+            .retain(|n| n.app_id != DIGEST_APP_ID || !hit(&n.body));
+        self.history
+            .retain(|h| h.app_id != DIGEST_APP_ID || !hit(&h.body));
+        before - (self.items.len() + self.history.len())
+    }
+
+    /// Batched form of [`Center::purge_digest_summaries_for_app`]
+    /// for restore: purging per history-off app rescanned and
+    /// re-parsed every item/history body once per app (up to
+    /// the permission cap). One pass here; each header is
+    /// parsed once and its trailing `(app_id)` marker checked
+    /// against the set by trying each distinct id length, so
+    /// ids containing `(` still match exactly as the
+    /// single-app `ends_with` marker check does.
+    pub(crate) fn purge_digest_summaries_for_apps(
+        &mut self,
+        app_ids: &std::collections::HashSet<String>,
+    ) -> usize {
+        let canonical: std::collections::HashSet<String> = app_ids
+            .iter()
+            .filter_map(|id| canonical_app_id(id).ok())
+            .collect();
+        if canonical.is_empty() {
+            return 0;
+        }
+        let mut lengths: Vec<usize> = canonical.iter().map(|id| id.len()).collect();
+        lengths.sort_unstable();
+        lengths.dedup();
+        let hit = |body: &str| {
+            body.lines().filter_map(digest_header_head).any(|head| {
+                head.ends_with(')')
+                    && lengths.iter().any(|&len| {
+                        head.len() >= len + 2
+                            && head.as_bytes()[head.len() - len - 2] == b'('
+                            && canonical.contains(&head[head.len() - len - 1..head.len() - 1])
+                    })
             })
         };
         let before = self.items.len() + self.history.len();
@@ -3142,9 +3185,7 @@ impl Center {
             .collect();
         self.history.retain(|h| !off.contains(&h.app_id));
         // Embedded digest summaries carry the same titles.
-        for app_id in &off {
-            self.purge_digest_summaries_for_app(app_id, "");
-        }
+        self.purge_digest_summaries_for_apps(&off);
         self.schedules = ScheduleSet::new();
         let policy = self.digest.policy;
         self.digest = DigestQueue::new(policy);
@@ -4731,5 +4772,72 @@ mod lane4_tests {
         assert!(c.history().len() <= 1, "{:?}", c.history().len());
         assert!(c.expire_due_ids(1_800_000_500).is_empty());
         assert!(c.history().len() <= 1);
+    }
+}
+
+#[cfg(test)]
+mod chief0641_tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn post(c: &mut Center, app: &str, title: &str, critical: bool) -> u64 {
+        let mut n = NewNotification::new(app, app, title, "");
+        if critical {
+            n = n.urgency(Urgency::Critical);
+        }
+        c.post(n, NOW).unwrap().id.unwrap()
+    }
+
+    #[test]
+    fn chief0641_clear_partition_order_and_critical() {
+        let mut c = Center::default();
+        post(&mut c, "mail", "A", false);
+        post(&mut c, "chat", "B", true);
+        post(&mut c, "mail", "C", false);
+        post(&mut c, "chat", "D", false);
+        // Items are newest-first: D, C, B, A.
+        assert_eq!(c.clear_group("mail", NOW + 1), 2);
+        let kept: Vec<&str> = c.items().iter().map(|n| n.title.as_str()).collect();
+        assert_eq!(kept, ["D", "B"]);
+        let hist: Vec<&str> = c.history().iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(hist, ["C", "A"]);
+        // Critical survives clear_all without the flag.
+        assert_eq!(c.clear_all(NOW + 2, false), 1);
+        assert_eq!(c.items().len(), 1);
+        assert_eq!(c.items()[0].title, "B");
+        assert_eq!(c.clear_all(NOW + 3, true), 1);
+        assert!(c.items().is_empty());
+        // Clearing nothing is a no-op.
+        assert_eq!(c.clear_all(NOW + 4, true), 0);
+        assert_eq!(c.clear_group("mail", NOW + 4), 0);
+    }
+
+    #[test]
+    fn chief0641_purge_digest_summaries_batch() {
+        let mut c = Center::default();
+        let body = "Mail (mail) (2), 1 critical:\n  hi\nChat (chat) (1):\n  yo\nNews (news) (3):\n  see (mail) (9):";
+        c.post_reserved(
+            NewNotification::new(DIGEST_APP_ID, DIGEST_APP_NAME, "summary", body),
+            NOW,
+            DIGEST_APP_ID,
+        )
+        .unwrap();
+        // Neither off app is in the summary headers: the
+        // indented `(mail)` title mention is not provenance,
+        // and `news` alone does not match the batch.
+        let off: std::collections::HashSet<String> = ["victim".to_string()].into_iter().collect();
+        assert_eq!(c.purge_digest_summaries_for_apps(&off), 0);
+        assert_eq!(c.items().len(), 1);
+        // One of several off apps in the headers purges it.
+        let off: std::collections::HashSet<String> = ["victim".to_string(), "chat".to_string()]
+            .into_iter()
+            .collect();
+        assert_eq!(c.purge_digest_summaries_for_apps(&off), 1);
+        assert!(c.items().is_empty());
+        // Invalid ids purge nothing.
+        let off: std::collections::HashSet<String> =
+            ["m\u{200b}ail".to_string()].into_iter().collect();
+        assert_eq!(c.purge_digest_summaries_for_apps(&off), 0);
     }
 }

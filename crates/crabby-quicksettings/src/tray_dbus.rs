@@ -848,12 +848,16 @@ pub fn resolve_signal_item(
     // unique owner is the sender (learned at fetch time via
     // GetNameOwner — most items share /StatusNotifierItem, so
     // path alone cannot identify the sender's item).
-    let owned = |service: &str| {
-        service == sender
-            || owners
-                .iter()
-                .any(|(svc, owner)| svc == service && owner == sender)
-    };
+    // Services owned by the sender, indexed once: rescanning
+    // the owners list per registered item is items x owners
+    // string comparisons per signal, and a signal burst
+    // repeats it per message.
+    let owned_services: std::collections::HashSet<&str> = owners
+        .iter()
+        .filter(|(_, owner)| owner == sender)
+        .map(|(svc, _)| svc.as_str())
+        .collect();
+    let owned = |service: &str| service == sender || owned_services.contains(service);
     if let Some(item) = items
         .iter()
         .find(|i| owned(&i.service) && (i.path == path || i.menu_path == path))
@@ -2966,6 +2970,50 @@ mod icon_decode_tests {
                     "/StatusNotifierItem".to_string()
                 ),
             ])
+        );
+    }
+}
+
+#[cfg(test)]
+mod chief0641_tests {
+    use super::*;
+
+    #[test]
+    fn chief0641_signal_resolution_owner_index() {
+        let mut registry = TrayRegistry::new();
+        for (service, id) in [
+            ("org.example.Mail", "mail"),
+            ("org.example.Chat", "chat"),
+            ("org.example.News", "news"),
+        ] {
+            let item = item_from_props(
+                service,
+                "/StatusNotifierItem",
+                &[
+                    ("Id".to_string(), Value::String(id.into())),
+                    ("Title".to_string(), Value::String(id.into())),
+                ],
+            );
+            registry.try_register(item).unwrap();
+        }
+        // Many unrelated owners plus the real one: resolution
+        // still lands on the sender's registered service.
+        let mut owners: Vec<(String, String)> = (0..200)
+            .map(|i| (format!("org.example.Other{i}"), format!(":1.{}", 1000 + i)))
+            .collect();
+        owners.push(("org.example.Chat".to_string(), ":1.42".to_string()));
+        assert_eq!(
+            resolve_signal_item(&registry, &owners, ":1.42", "/StatusNotifierItem"),
+            Some((
+                "org.example.Chat".to_string(),
+                "/StatusNotifierItem".to_string()
+            ))
+        );
+        // A sender owning nothing at a shared path stays
+        // ambiguous, however many owners are recorded.
+        assert_eq!(
+            resolve_signal_item(&registry, &owners, ":1.7", "/StatusNotifierItem"),
+            None
         );
     }
 }

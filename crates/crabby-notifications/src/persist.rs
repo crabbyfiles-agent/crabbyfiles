@@ -2378,9 +2378,10 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
     }
     merged.schedules = set;
     merged.digest = merge_digest(&base.digest, &local.digest, &disk.digest);
-    for old_id in reassigned_old_ids {
-        merged.digest.remove(old_id);
-    }
+    // Batched: digest.remove rescans the entry list per id.
+    merged
+        .digest
+        .remove_ids(&reassigned_old_ids.iter().copied().collect());
     merged.prune_digest_to_live();
     merged
 }
