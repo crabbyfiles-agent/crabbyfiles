@@ -6,6 +6,52 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1111 cycle 2026-12-28 lane 1: Browser hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Offline/headless proof only; real-hardware proof still owed.
+Semantics preserved except the hostile-input refusals noted.
+
+- Counter exhaustion: extension tabs seed/decode/replace at
+  i64::MAX no longer panics or wraps into reused ids
+  (allocation preflighted, no partial mutation); reading
+  list and restore stores renumber crafted u64::MAX ids on
+  load and refuse allocation at the exhausted sentinel
+  instead of reusing MAX as a duplicate; bookmarks/downloads
+  likewise refuse at MAX. Reload count saturates.
+- Web storage load is O(1) accounting per line (was quadratic
+  rescanning the origin per line) and charges duplicate keys
+  by delta only; total entry count capped at 262,144 on load
+  and set so empty entries cannot grow unbounded.
+- Site-isolation key parses the URL: IPv6 origins no longer
+  all key to "https://[", userinfo/case no longer pollute the
+  key, opaque (file/data) origins key per-URL by hash.
+- Public suffix: a single label ("com", "localhost") is a
+  public suffix (cookie Domain= supercookie gate), and empty
+  interior labels ("co..uk") are invalid, not collapsed.
+- URLPattern: concrete host percent-decodes exactly once
+  ("example%252ecom" no longer matches "example.com");
+  over-u32 port digit strings are rejected instead of
+  canonicalizing to port 0.
+- Transport security truncations fail closed: Referrer-Policy
+  scans all tokens (last recognized wins past 16 junk tokens),
+  padded X-Frame-Options DENY is honored, and an over-cap
+  Permissions-Policy denies the sensitive default-self
+  features instead of dropping a late restriction.
+- Header injection: multipart part Content-Type and boundary
+  are validated at the encoder (invalid values fall back,
+  never interpolate CR/LF); WebSocket request head strips
+  control characters from key/origin/cookie.
+- Favicon candidates are byte-capped per URL (data: by the
+  icon cap, others 8 KiB), not count-only. Download
+  unique_path sanitizes its filename itself, so a hostile
+  "../x" cannot escape the target directory via the public
+  API. Autofill profile deserialize bounds scan and value
+  length; IPv6 loopback origins allow autofill again and
+  userinfo cannot spoof localhost. DOM arena shadow/template
+  allocation respects the node cap; picker directory listing
+  caps at 10,000 entries.
+
 ### Chief 1011 cycle 2026-12-28 lane 4: Backup/Office/Store -- #2340 fix-forward
 
 AI-assisted, Roshan-directed. No new dependencies; CI off.

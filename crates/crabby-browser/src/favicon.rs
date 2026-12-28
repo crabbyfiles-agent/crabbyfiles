@@ -232,7 +232,17 @@ pub fn discover_candidates(doc: &Document) -> Vec<String> {
                                     && url.as_bytes()[..prefix.len()]
                                         .eq_ignore_ascii_case(prefix.as_bytes())
                             });
-                        if scheme_ok {
+                        // chief1111: count cap alone retained
+                        // 512 multi-MB data: URLs; bound bytes
+                        // per candidate (data: by the icon cap).
+                        let byte_ok = if url.len() >= 11
+                            && url.as_bytes()[..11].eq_ignore_ascii_case(b"data:image/")
+                        {
+                            url.len() <= MAX_FAVICON_BYTES / 3 * 4 + 1024
+                        } else {
+                            url.len() <= 8192
+                        };
+                        if scheme_ok && byte_ok {
                             let size = declared_size(el.attr("sizes"));
                             // Prefer >=32 closest to 48; unknown
                             // sizes sit between known-good and
@@ -613,6 +623,17 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_candidate_byte_cap() {
+        let big = "A".repeat(MAX_FAVICON_BYTES * 2);
+        let html = format!(
+            "<html><head><link rel=\"icon\" href=\"data:image/png;base64,{big}\"><link rel=\"icon\" href=\"/ok.png\"></head></html>"
+        );
+        let doc = crate::engine::parse_html(&html, "https://example.com/");
+        let got = discover_candidates(&doc);
+        assert_eq!(got, vec!["https://example.com/ok.png".to_string()]);
+    }
     use crate::engine::parse_html;
 
     fn png_bytes(w: u32, h: u32, argb: u32) -> Vec<u8> {

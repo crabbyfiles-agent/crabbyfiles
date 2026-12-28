@@ -27,6 +27,9 @@ pub const MAX_STORAGE_BYTES_PER_ORIGIN: usize = 5 * 1024 * 1024;
 /// Total cap across origins, so many subdomains cannot fill
 /// the disk 5 MiB at a time.
 pub const MAX_STORAGE_BYTES_TOTAL: usize = 64 * 1024 * 1024;
+/// Entry-count cap (chief1111): byte quotas alone admit
+/// millions of empty entries from a hostile file/page.
+pub const MAX_STORAGE_ENTRIES_TOTAL: usize = 262_144;
 /// Bound on the persisted file read at open.
 const MAX_STORAGE_FILE_BYTES: u64 = 96 * 1024 * 1024;
 pub const STORAGE_FILE: &str = "web-storage.txt";
@@ -84,7 +87,17 @@ pub fn open_web_storage(dir: &Path) -> std::io::Result<()> {
         Ok(text) => {
             // Enforce the same quotas on load as on set: a
             // corrupt or hostile file cannot exceed them.
+            // chief1111: account in O(1) per line. The old
+            // load rescanned the origin's entries per line
+            // (quadratic on a hostile file of tiny entries)
+            // and charged duplicate keys twice, dropping
+            // later legitimate entries. Replacement now
+            // charges only the delta, and entry count is
+            // capped so empty entries cannot grow unbounded.
             let mut total = 0usize;
+            let mut entry_count = 0usize;
+            let mut origin_totals: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
             for line in text.lines() {
                 let fields: Vec<&str> = line.split('\t').collect();
                 if fields.len() == 3 {
@@ -95,12 +108,33 @@ pub fn open_web_storage(dir: &Path) -> std::io::Result<()> {
                         continue;
                     }
                     let entry_bytes = key.len() + value.len();
-                    if loaded.origin_bytes(&origin) + entry_bytes > MAX_STORAGE_BYTES_PER_ORIGIN
-                        || total + entry_bytes > MAX_STORAGE_BYTES_TOTAL
+                    let replaced = loaded
+                        .origins
+                        .get(&origin)
+                        .and_then(|entries| entries.get(&key))
+                        .map(|old| key.len() + old.len())
+                        .unwrap_or(0);
+                    let origin_total = origin_totals.get(&origin).copied().unwrap_or(0);
+                    if origin_total - replaced + entry_bytes > MAX_STORAGE_BYTES_PER_ORIGIN
+                        || total - replaced + entry_bytes > MAX_STORAGE_BYTES_TOTAL
+                        || (replaced == 0
+                            && !loaded
+                                .origins
+                                .get(&origin)
+                                .is_some_and(|entries| entries.contains_key(&key))
+                            && entry_count >= MAX_STORAGE_ENTRIES_TOTAL)
                     {
                         continue;
                     }
-                    total += entry_bytes;
+                    if !loaded
+                        .origins
+                        .get(&origin)
+                        .is_some_and(|entries| entries.contains_key(&key))
+                    {
+                        entry_count += 1;
+                    }
+                    total = total - replaced + entry_bytes;
+                    origin_totals.insert(origin.clone(), origin_total - replaced + entry_bytes);
                     loaded.origins.entry(origin).or_default().insert(key, value);
                 }
             }
@@ -217,6 +251,14 @@ pub fn storage_set(origin: &str, key: &str, value: &str) -> Result<(), String> {
     if total - replaced + key.len() + value.len() > MAX_STORAGE_BYTES_TOTAL {
         return Err("localStorage total quota exceeded (64 MiB)".to_string());
     }
+    let is_new = !store
+        .origins
+        .get(origin)
+        .is_some_and(|entries| entries.contains_key(key));
+    if is_new && store.origins.values().map(|e| e.len()).sum::<usize>() >= MAX_STORAGE_ENTRIES_TOTAL
+    {
+        return Err("localStorage entry-count quota exceeded".to_string());
+    }
     store
         .origins
         .entry(origin.to_string())
@@ -274,6 +316,32 @@ pub fn clear_web_storage() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_load_duplicate_keys_charge_delta_only() {
+        let dir = std::env::temp_dir().join(format!("chief1111-storage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Same key repeated with a near-quota value, then a
+        // small distinct key: double-charging duplicates
+        // used to drop the distinct key.
+        let big = "x".repeat(MAX_STORAGE_BYTES_PER_ORIGIN / 2);
+        let text = format!(
+            "https://dup.example\tk\t{big}\nhttps://dup.example\tk\t{big}\nhttps://dup.example\tsmall\tv\n"
+        );
+        std::fs::write(dir.join(STORAGE_FILE), text).unwrap();
+        open_web_storage(&dir).unwrap();
+        assert_eq!(
+            storage_get("https://dup.example", "small").as_deref(),
+            Some("v")
+        );
+        assert_eq!(
+            storage_get("https://dup.example", "k").map(|v| v.len()),
+            Some(big.len())
+        );
+        storage_clear_origin("https://dup.example");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn origins_partition_by_scheme_host_port() {

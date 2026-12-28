@@ -249,6 +249,10 @@ pub fn mime_for_ext(ext: &str) -> Option<&'static str> {
 /// names) are excluded; files failing `accept` are excluded
 /// (folders always show so the user can keep navigating).
 /// Unreadable entries are skipped, never faked.
+/// chief1111: picker listing cap; a hostile directory with
+/// millions of entries must not materialize unbounded.
+pub const MAX_PICKER_ENTRIES: usize = 10_000;
+
 pub fn list_dir(dir: &Path, accept: &str) -> Vec<FileEntry> {
     let mut out = Vec::new();
     let filter = AcceptFilter::parse(accept);
@@ -256,6 +260,9 @@ pub fn list_dir(dir: &Path, accept: &str) -> Vec<FileEntry> {
         return out;
     };
     for entry in read.flatten() {
+        if out.len() >= MAX_PICKER_ENTRIES {
+            break;
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
@@ -302,6 +309,17 @@ fn home_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_list_dir_cap_constant() {
+        assert_eq!(MAX_PICKER_ENTRIES, 10_000);
+        let dir = std::env::temp_dir().join(format!("chief1111-picker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        assert_eq!(list_dir(&dir, "").len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn hex_normalizes() {
