@@ -3610,16 +3610,25 @@ impl App {
                 self.stash_scroll();
                 // A new tab from a grouped tab joins its group.
                 let group_id = self.session.active().group_id;
-                let idx = self.session.open_start_tab();
-                if let Some(gid) = group_id {
-                    self.session.add_tab_to_group(idx, gid);
+                match self.session.open_start_tab() {
+                    Some(idx) => {
+                        if let Some(gid) = group_id {
+                            self.session.add_tab_to_group(idx, gid);
+                        }
+                        self.page_scroll = 0.0;
+                        self.page_scroll_x = 0.0;
+                        self.address_focused = true;
+                        self.address.clear();
+                        self.omnibox.close();
+                        self.status = self.tr("new_tab");
+                    }
+                    None => {
+                        self.status = format!(
+                            "Tab limit reached ({}); close a tab first",
+                            crate::session::MAX_TABS
+                        );
+                    }
                 }
-                self.page_scroll = 0.0;
-                self.page_scroll_x = 0.0;
-                self.address_focused = true;
-                self.address.clear();
-                self.omnibox.close();
-                self.status = self.tr("new_tab");
             }
             Action::Back => self.go(-1),
             Action::Forward => self.go(1),

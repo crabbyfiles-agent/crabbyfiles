@@ -1687,7 +1687,9 @@ pub fn import_tear_off(session: &mut Session, plan: &TearOffPlan) -> usize {
     for torn in &plan.tabs {
         let last = session.tabs().len() - 1;
         session.activate(last);
-        let idx = session.open_tab(NavEntry::new(&torn.url, &torn.title), false);
+        let Some(idx) = session.open_tab(NavEntry::new(&torn.url, &torn.title), false) else {
+            break; // tab cap: remaining arrivals are refused, count says so
+        };
         session.restore_tab_state(
             idx,
             torn.zoom,
@@ -1714,10 +1716,13 @@ pub fn import_tear_off(session: &mut Session, plan: &TearOffPlan) -> usize {
     if let Some(idx) = indices.get(active_pos) {
         session.activate(*idx);
     }
+    if indices.is_empty() {
+        return 0;
+    }
     if let Some(start_id) = replace_start {
         session.take_tabs(&[start_id]);
     }
-    plan.tabs.len()
+    indices.len()
 }
 
 #[cfg(test)]

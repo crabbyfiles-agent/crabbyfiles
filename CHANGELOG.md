@@ -6,6 +6,59 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1011 cycle 2026-12-28 lane 1: Browser -- Remy #2338 fix-forward, hostile-input audit
+
+AI-assisted (Muse chief lane), Roshan-directed. No new
+dependencies; CI off. Fix-forward for Remy's post-merge
+REQUEST CHANGES on #2338 (comment 8154295453), plus the
+continued hostile-input audit of `crates/crabby-browser`.
+Semantics preserved except where a hostile input is now
+refused by an explicit bound, noted below.
+
+- Find-in-page: the match cap now binds retained
+  (post-whole-word-filter) matches; whole-word is decided
+  inline, so a run of intra-word matches no longer hides a
+  later standalone match.
+- Declarative net request candidate index: the out-link
+  walk breaks at an already-stamped node (its chain was
+  stamped with it), ending per-position chain walks for
+  nested-suffix literals. Host-suffix probing only
+  lowercases/hashes suffixes short enough to be a bucket
+  key. `apply_substitution` enforces the template cap
+  itself and refuses crafted out-of-range group ranges.
+- Reader extraction rewritten single-pass: no more
+  whole-document lowercasing per dropped element or
+  per-paragraph rescans (both quadratic); nested chrome
+  no longer leaks, unclosed final block keeps its text.
+- Menus: exhausted-sequence state round-trips across
+  extensions (restore no longer trips create's counter
+  guard); auto-id allocation checks a set, not a scan per
+  candidate.
+- Session: `MAX_TABS` binds every live path (new tab,
+  open, duplicate, restore-closed), returning `None` at
+  the cap without consuming a closed tab.
+- Content-script planning: candidate+skipped
+  materialization is bounded before generation
+  (`MAX_PLAN_CANDIDATES`); past it the plan refuses whole.
+- Reporting: total endpoint-group/NEL-policy caps across
+  origins, hand-built groups re-validated at registration,
+  report-id counter reserves `u64::MAX`, persisted stats
+  saturate instead of panicking.
+- Notifications: total stored-byte budget keeps issued
+  state reloadable; generated-id exhaustion refuses
+  instead of looping; permission map capped with a named
+  refusal.
+- Download queue: over-limit candidates are no longer
+  URL-preprocessed or allowed to claim target filenames.
+- Permissions-Policy: a sensitive feature's restriction
+  evicts a junk member instead of being dropped at the
+  feature cap.
+- Pins: install `audit_dropped` saturation and decode
+  wording; bookmarks/downloads crafted `next_id` decode
+  refusal (already sound, now pinned). 15 new
+  `chief1011_*` tests; full crate suite offline:
+  1,182 lib + 21 bin passed, 1 ignored. Headless/offline
+  proof only; hardware proof still owed.
 ### Chief 1011 cycle 2026-12-28 lane 5: Shell/Settings/Search/notifications/quicksettings -- review notes closed, parser quadratics
 
 AI-assisted, Roshan-directed. No new dependencies; CI off.
