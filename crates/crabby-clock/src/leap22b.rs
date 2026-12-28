@@ -57,7 +57,7 @@ pub const MAX_ITEMS22B: usize = 10_000;
 pub const MAX_MODE22: u32 = 1_000;
 
 fn finite_in22b(value: f64, lo: f64, hi: f64) -> bool {
-    value.is_finite() && value >= lo && value <= hi
+    foundation::text::finite_in(value, lo, hi)
 }
 
 fn positive22b(value: f64, hi: f64) -> bool {
