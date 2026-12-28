@@ -7390,6 +7390,39 @@ mod tests {
     }
 
     #[test]
+    fn shared_bit_writer_code_matches_former_local_loop_for_used_widths() {
+        // Pin the n=0 divergence: the former local manual loop was a
+        // no-op at n=0, the shared reverse_bits shift is not. Every
+        // deflate_fixed call site passes a constant n in {5, 7, 8, 9},
+        // never 0; for those widths both formulations agree exactly.
+        for (code, n) in [
+            (0u32, 5u32),
+            (31, 5),
+            (0, 7),
+            (0x7f, 7),
+            (0x30, 8),
+            (0xff, 8),
+            (0x190, 9),
+            (0x1ff, 9),
+        ] {
+            let mut rev = 0u32;
+            for i in 0..n {
+                if code & (1 << (n - 1 - i)) != 0 {
+                    rev |= 1 << i;
+                }
+            }
+            let mut w = BitWriter::new();
+            w.code(code, n);
+            let expected = if n <= 8 {
+                vec![rev as u8]
+            } else {
+                vec![rev as u8, (rev >> 8) as u8]
+            };
+            assert_eq!(w.finish(), expected, "code={code:#x} n={n}");
+        }
+    }
+
+    #[test]
     fn health_export_retention_agent_verbs() {
         let state = sample_state(now_unix());
         let perms: BTreeSet<Permission> =
