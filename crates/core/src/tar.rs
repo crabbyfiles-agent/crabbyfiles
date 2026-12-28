@@ -210,6 +210,56 @@ fn pax_get<'a>(records: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
+/// Indexed form of a global (`g`) pax header. A hostile archive can
+/// pair one huge global header with many entries; cloning and
+/// rescanning every record per entry amplifies it quadratically, so
+/// the global records are indexed once (last record wins, matching
+/// `pax_get`) and only the ordered sparse 0.0 pairs are retained.
+#[derive(Default)]
+struct GlobalPax {
+    scalars: std::collections::HashMap<String, String>,
+    sparse_seq: Vec<(String, String)>,
+}
+
+impl GlobalPax {
+    fn from_records(records: Vec<(String, String)>) -> Self {
+        let mut global = GlobalPax::default();
+        for (k, v) in records {
+            if k == "GNU.sparse.offset" || k == "GNU.sparse.numbytes" {
+                global.sparse_seq.push((k.clone(), v.clone()));
+            }
+            global.scalars.insert(k, v);
+        }
+        global
+    }
+}
+
+/// Effective pax view for one entry: per-file records override the
+/// indexed global header, without cloning either.
+struct EffectivePax<'a> {
+    global: &'a GlobalPax,
+    pending: &'a [(String, String)],
+}
+
+impl EffectivePax<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        pax_get(self.pending, key).or_else(|| self.global.scalars.get(key).map(String::as_str))
+    }
+    fn has_sparse_offset(&self) -> bool {
+        self.global.scalars.contains_key("GNU.sparse.offset")
+            || self.pending.iter().any(|(k, _)| k == "GNU.sparse.offset")
+    }
+    /// Sparse 0.0 offset/numbytes records in effective order:
+    /// global pairs first, then per-file pairs.
+    fn sparse_records(&self) -> impl Iterator<Item = &(String, String)> {
+        self.global.sparse_seq.iter().chain(
+            self.pending
+                .iter()
+                .filter(|(k, _)| k == "GNU.sparse.offset" || k == "GNU.sparse.numbytes"),
+        )
+    }
+}
+
 // ---------- reader ----------
 
 struct Pending {
@@ -221,7 +271,21 @@ struct Pending {
 pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
     let mut entries = Vec::new();
     let mut pos = 0usize;
-    let mut global_pax: Vec<(String, String)> = Vec::new();
+    let mut global_pax = GlobalPax::default();
+    // Cumulative budget for sparse 0.0 offset/numbytes records
+    // examined across the whole listing. A global header's pairs
+    // are re-expanded into every entry's sparse map, so one huge
+    // global header plus many zero-size entries would otherwise
+    // retain entries x pairs tuples (and rescan them) from a
+    // small archive. Per-file records are proportional to the
+    // archive itself (each record is >20 bytes on disk), so
+    // scaling with the input size never refuses them; only
+    // global re-expansion can exhaust this.
+    let mut sparse_records_left = (data.len() / 8).max(65_536);
+    // Lazily computed last nonzero offset, so a run of zero blocks
+    // does not rescan the whole tail per block (quadratic on a
+    // hostile mostly-zero archive).
+    let mut last_nonzero: Option<Option<usize>> = None;
     let mut pending = Pending {
         long_name: None,
         long_link: None,
@@ -240,7 +304,8 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
         }
         let block = &data[pos..pos + BLOCK];
         if block.iter().all(|&b| b == 0) {
-            if data[pos..].iter().all(|&b| b == 0) {
+            let last = *last_nonzero.get_or_insert_with(|| data.iter().rposition(|&b| b != 0));
+            if last.map_or(true, |last| last < pos) {
                 break;
             }
             // Lone zero block with more data after it: skip and continue.
@@ -267,7 +332,7 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
                 continue;
             }
             b'g' => {
-                global_pax = parse_pax(&data[data_start..data_end])?;
+                global_pax = GlobalPax::from_records(parse_pax(&data[data_start..data_end])?);
                 pos = next;
                 continue;
             }
@@ -289,9 +354,12 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
             _ => {}
         }
 
-        // Effective pax records: global first, per-file overrides.
-        let mut pax = global_pax.clone();
-        pax.extend(pending.pax.iter().cloned());
+        // Effective pax records: global first, per-file overrides,
+        // viewed without cloning the global header per entry.
+        let pax = EffectivePax {
+            global: &global_pax,
+            pending: &pending.pax,
+        };
 
         let mut name = parse_string(&block[0..100]);
         let magic = &block[257..263];
@@ -304,7 +372,7 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
         if let Some(long) = pending.long_name.take() {
             name = long;
         }
-        if let Some(path) = pax_get(&pax, "path") {
+        if let Some(path) = pax.get("path") {
             name = path.to_string();
         }
 
@@ -319,20 +387,20 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
         if let Some(long) = pending.long_link.take() {
             link_name = Some(long);
         }
-        if let Some(linkpath) = pax_get(&pax, "linkpath") {
+        if let Some(linkpath) = pax.get("linkpath") {
             link_name = Some(linkpath.to_string());
         }
 
         let mode = parse_u64(&block[100..108])? as u32;
         let mut mtime = parse_number(&block[136..148])? as i64;
-        if let Some(m) = pax_get(&pax, "mtime") {
+        if let Some(m) = pax.get("mtime") {
             if let Ok(f) = m.parse::<f64>() {
                 mtime = f.trunc() as i64;
             }
         }
 
         let mut size = header_size;
-        if let Some(s) = pax_get(&pax, "size") {
+        if let Some(s) = pax.get("size") {
             size = s
                 .parse()
                 .map_err(|_| ArchiveError::Invalid("pax size not a number"))?;
@@ -413,15 +481,15 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
             continue;
         }
 
-        if let Some(major) = pax_get(&pax, "GNU.sparse.major") {
+        if let Some(major) = pax.get("GNU.sparse.major") {
             match major {
                 "1" => {
                     // Map is text at the start of the data, padded to a
                     // 512 boundary: count, then offset/length lines.
-                    if let Some(n) = pax_get(&pax, "GNU.sparse.name") {
+                    if let Some(n) = pax.get("GNU.sparse.name") {
                         name = n.to_string();
                     }
-                    if let Some(r) = pax_get(&pax, "GNU.sparse.realsize") {
+                    if let Some(r) = pax.get("GNU.sparse.realsize") {
                         size = r
                             .parse()
                             .map_err(|_| ArchiveError::Invalid("sparse realsize"))?;
@@ -436,17 +504,17 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
                     return Err(ArchiveError::Unsupported("GNU.sparse major version"));
                 }
             }
-        } else if pax_get(&pax, "GNU.sparse.map").is_some() {
+        } else if pax.get("GNU.sparse.map").is_some() {
             // 0.1: map in pax header, data is just the chunks.
-            if let Some(n) = pax_get(&pax, "GNU.sparse.name") {
+            if let Some(n) = pax.get("GNU.sparse.name") {
                 name = n.to_string();
             }
-            if let Some(r) = pax_get(&pax, "GNU.sparse.size") {
+            if let Some(r) = pax.get("GNU.sparse.size") {
                 size = r
                     .parse()
                     .map_err(|_| ArchiveError::Invalid("sparse size"))?;
             }
-            let map_str = pax_get(&pax, "GNU.sparse.map").unwrap();
+            let map_str = pax.get("GNU.sparse.map").unwrap();
             let nums: Vec<u64> = map_str
                 .split(',')
                 .map(|s| s.trim().parse())
@@ -458,16 +526,22 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
             let map: Vec<(u64, u64)> = nums.chunks(2).map(|c| (c[0], c[1])).collect();
             stored_size = map.iter().map(|(_, l)| l).sum();
             sparse = Some(map);
-        } else if pax.iter().any(|(k, _)| k == "GNU.sparse.offset") {
+        } else if pax.has_sparse_offset() {
             // 0.0: repeated offset/numbytes record pairs.
-            if let Some(r) = pax_get(&pax, "GNU.sparse.size") {
+            if let Some(r) = pax.get("GNU.sparse.size") {
                 size = r
                     .parse()
                     .map_err(|_| ArchiveError::Invalid("sparse size"))?;
             }
             let mut map = Vec::new();
             let mut cur_off: Option<u64> = None;
-            for (k, v) in &pax {
+            for (k, v) in pax.sparse_records() {
+                if sparse_records_left == 0 {
+                    return Err(ArchiveError::LimitExceeded(
+                        "tar sparse 0.0 record expansion budget exceeded".to_string(),
+                    ));
+                }
+                sparse_records_left -= 1;
                 match k.as_str() {
                     "GNU.sparse.offset" => {
                         cur_off = Some(
@@ -1465,6 +1539,94 @@ mod tests {
         assert!(entries
             .iter()
             .any(|e| e.is_dir() && e.name.starts_with("dir")));
+    }
+
+    #[test]
+    fn chief0211_global_pax_indexed_and_zero_blocks_skipped() {
+        fn append(out: &mut Vec<u8>, name: &str, typeflag: u8, payload: &[u8]) {
+            write_ustar_header(out, "", name, payload.len() as u64, typeflag, 0o644, 0, "");
+            out.extend_from_slice(payload);
+            let pad = (BLOCK - payload.len() % BLOCK) % BLOCK;
+            out.resize(out.len() + pad, 0);
+        }
+        // Global header: last mtime wins, a large comment record is
+        // indexed once instead of cloned per entry.
+        let mut global = Vec::new();
+        pax_record(&mut global, "mtime", "111");
+        pax_record(&mut global, "comment", &"x".repeat(8192));
+        pax_record(&mut global, "mtime", "112");
+        let mut data = Vec::new();
+        append(&mut data, "global", b'g', &global);
+        append(&mut data, "a.txt", b'0', b"a");
+        // Per-file pax overrides the global value.
+        let mut local = Vec::new();
+        pax_record(&mut local, "mtime", "222");
+        append(&mut data, "pax", b'x', &local);
+        append(&mut data, "b.txt", b'0', b"b");
+        // Lone zero blocks mid-archive are skipped; trailing zero
+        // blocks end the listing (without rescanning the tail).
+        data.resize(data.len() + BLOCK * 3, 0);
+        append(&mut data, "c.txt", b'0', b"c");
+        data.resize(data.len() + BLOCK * 64, 0);
+        let entries = list_tar(&data).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a.txt", "b.txt", "c.txt"]);
+        assert_eq!(entries[0].mtime, 112);
+        assert_eq!(entries[1].mtime, 222);
+        assert_eq!(entries[2].mtime, 112);
+    }
+
+    #[test]
+    fn chief0211_global_sparse_pairs_ordered_and_expansion_bounded() {
+        fn append(out: &mut Vec<u8>, name: &str, typeflag: u8, payload: &[u8]) {
+            write_ustar_header(out, "", name, payload.len() as u64, typeflag, 0o644, 0, "");
+            out.extend_from_slice(payload);
+            let pad = (BLOCK - payload.len() % BLOCK) % BLOCK;
+            out.resize(out.len() + pad, 0);
+        }
+        // Small case: global sparse 0.0 pairs keep order, per-file
+        // pairs append after them, and a later entry reuses only
+        // the global pairs.
+        let mut global = Vec::new();
+        pax_record(&mut global, "GNU.sparse.size", "100");
+        pax_record(&mut global, "GNU.sparse.offset", "0");
+        pax_record(&mut global, "GNU.sparse.numbytes", "2");
+        pax_record(&mut global, "GNU.sparse.offset", "10");
+        pax_record(&mut global, "GNU.sparse.numbytes", "3");
+        let mut data = Vec::new();
+        append(&mut data, "global", b'g', &global);
+        let mut local = Vec::new();
+        pax_record(&mut local, "GNU.sparse.offset", "20");
+        pax_record(&mut local, "GNU.sparse.numbytes", "1");
+        append(&mut data, "pax", b'x', &local);
+        append(&mut data, "a.bin", b'0', b"abcdef");
+        append(&mut data, "b.bin", b'0', b"ghijk");
+        let entries = list_tar(&data).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].size, 100);
+        assert_eq!(entries[0].sparse, Some(vec![(0, 2), (10, 3), (20, 1)]));
+        assert_eq!(entries[0].stored_size, 6);
+        assert_eq!(entries[1].sparse, Some(vec![(0, 2), (10, 3)]));
+        assert_eq!(entries[1].stored_size, 5);
+
+        // Hostile case: ~20k zero-length global pairs re-expanded
+        // over 10k zero-size entries must be refused by the
+        // cumulative budget, not retained/scanned per entry.
+        let mut global = Vec::new();
+        pax_record(&mut global, "GNU.sparse.size", "1000000");
+        for _ in 0..20_000 {
+            pax_record(&mut global, "GNU.sparse.offset", "0");
+            pax_record(&mut global, "GNU.sparse.numbytes", "0");
+        }
+        let mut data = Vec::new();
+        append(&mut data, "global", b'g', &global);
+        for i in 0..10_000 {
+            append(&mut data, &format!("f{i}"), b'0', b"");
+        }
+        assert!(matches!(
+            list_tar(&data),
+            Err(ArchiveError::LimitExceeded(_))
+        ));
     }
 
     #[test]
