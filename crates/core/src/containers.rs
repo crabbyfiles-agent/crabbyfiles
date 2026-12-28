@@ -15,6 +15,8 @@
 //! Thin `ar` archives (`!<thin>`, members external to the file)
 //! are refused by name instead of listing phantom entries.
 
+use std::collections::HashMap;
+
 use crate::archive::{ArchiveError, Result};
 
 /// Cap on listed entries, matching the app layer's listing cap.
@@ -85,6 +87,17 @@ pub fn read_container_entry(data: &[u8], entry: &ContainerEntry) -> Result<Vec<u
     }
     if total != entry.size {
         return Err(ArchiveError::Invalid("container entry size mismatch"));
+    }
+    // Extents of one entry partition its bytes in every real
+    // container, so their total cannot exceed the image.
+    // Overlapping extents repeating the same bytes are the
+    // only way past it, and would amplify a small image into
+    // an unbounded copy here (extract paths budget-check the
+    // size, this read path is also called directly).
+    if total > data.len() as u64 {
+        return Err(ArchiveError::LimitExceeded(
+            "container entry extents overlap beyond the image size".into(),
+        ));
     }
     let capacity = usize::try_from(entry.size.min(64 << 20))
         .map_err(|_| ArchiveError::Invalid("container entry size"))?;
@@ -165,6 +178,11 @@ pub fn list_ar(data: &[u8]) -> Result<Vec<ContainerEntry>> {
     }
     let mut entries = Vec::new();
     let mut string_table: &[u8] = &[];
+    // Resolved GNU long names by string-table offset: many
+    // members can reference the same offset, and rescanning
+    // the table line for each is quadratic in member count.
+    // Cleared whenever a new string table replaces the old.
+    let mut long_names: HashMap<usize, String> = HashMap::new();
     let mut pos = 8usize;
     while pos + 60 <= data.len() {
         let header = &data[pos..pos + 60];
@@ -192,6 +210,7 @@ pub fn list_ar(data: &[u8]) -> Result<Vec<ContainerEntry>> {
             // Symbol table: consumed, not a file entry.
         } else if raw_name == "//" {
             string_table = &data[data_start..data_end];
+            long_names.clear();
         } else {
             let (name, extents, entry_size) = if let Some(rest) = raw_name.strip_prefix("#1/") {
                 // BSD: first `rest` bytes of the member are the name.
@@ -214,32 +233,36 @@ pub fn list_ar(data: &[u8]) -> Result<Vec<ContainerEntry>> {
                 let offset: usize = rest
                     .parse()
                     .map_err(|_| ArchiveError::Invalid("ar long-name offset"))?;
-                let tail = string_table.get(offset..).ok_or(ArchiveError::Invalid(
-                    "ar long-name offset past string table",
-                ))?;
-                // The name must be terminated inside the table;
-                // an unterminated tail used to be silently
-                // truncated at the cap, listing a name the
-                // archive does not contain.
-                let line_end = tail
-                    .iter()
-                    .position(|&b| b == b'\n')
-                    .ok_or(ArchiveError::Invalid("ar long name not terminated"))?;
-                // GNU terminates with "/\n"; the slash is the
-                // terminator, not part of the name.
-                let end = if line_end > 0 && tail[line_end - 1] == b'/' {
-                    line_end - 1
-                } else {
-                    line_end
+                let name = match long_names.get(&offset) {
+                    Some(name) => name.clone(),
+                    None => {
+                        let tail = string_table.get(offset..).ok_or(ArchiveError::Invalid(
+                            "ar long-name offset past string table",
+                        ))?;
+                        // The name must be terminated inside the table;
+                        // an unterminated tail used to be silently
+                        // truncated at the cap, listing a name the
+                        // archive does not contain.
+                        let line_end = tail
+                            .iter()
+                            .position(|&b| b == b'\n')
+                            .ok_or(ArchiveError::Invalid("ar long name not terminated"))?;
+                        // GNU terminates with "/\n"; the slash is the
+                        // terminator, not part of the name.
+                        let end = if line_end > 0 && tail[line_end - 1] == b'/' {
+                            line_end - 1
+                        } else {
+                            line_end
+                        };
+                        if end > MAX_NAME_BYTES {
+                            return Err(ArchiveError::Invalid("ar member name too long"));
+                        }
+                        let name = String::from_utf8_lossy(&tail[..end]).into_owned();
+                        long_names.insert(offset, name.clone());
+                        name
+                    }
                 };
-                if end > MAX_NAME_BYTES {
-                    return Err(ArchiveError::Invalid("ar member name too long"));
-                }
-                (
-                    String::from_utf8_lossy(&tail[..end]).into_owned(),
-                    vec![(data_start, size)],
-                    size as u64,
-                )
+                (name, vec![(data_start, size)], size as u64)
             } else {
                 (
                     raw_name.trim_end_matches('/').to_string(),
@@ -1420,5 +1443,49 @@ mod tests {
         assert!(iso_date(&[124, 2, 29, 0, 0, 0, 0]).is_some()); // 2024 leap
         assert!(iso_date(&[124, 6, 15, 24, 0, 0, 0]).is_none());
         assert!(iso_date(&[124, 13, 1, 0, 0, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn chief0541_ar_repeated_long_name_and_overlapping_extents() {
+        // Many members referencing one long-name offset, then a
+        // replacement string table: the memo must not serve the
+        // old table's name for the same offset.
+        let mut img = b"!<arch>\n".to_vec();
+        img.extend(ar_member("//", 0, 0o100644, b"shared-long-name.txt/\n"));
+        for _ in 0..2000 {
+            img.extend(ar_member("/0", 0, 0o100644, b"x"));
+        }
+        img.extend(ar_member("//", 0, 0o100644, b"replacement-name.txt/\n"));
+        img.extend(ar_member("/0", 0, 0o100644, b"y"));
+        let entries = list_ar(&img).unwrap();
+        assert_eq!(entries.len(), 2001);
+        assert!(entries[..2000]
+            .iter()
+            .all(|e| e.name == "shared-long-name.txt"));
+        assert_eq!(entries[2000].name, "replacement-name.txt");
+
+        // Overlapping extents whose total exceeds the image
+        // are refused instead of copying the same bytes
+        // repeatedly; a disjoint multi-extent entry whose
+        // total fits the image still reads.
+        let data = vec![7u8; 1024];
+        let mut entry = ContainerEntry {
+            name: "x".into(),
+            size: 2048,
+            is_dir: false,
+            modified_unix: None,
+            mode: None,
+            link_target: None,
+            extents: vec![(0, 1024), (0, 1024)],
+            cpio_checksum: None,
+            detail: String::new(),
+        };
+        assert!(matches!(
+            read_container_entry(&data, &entry),
+            Err(ArchiveError::LimitExceeded(_))
+        ));
+        entry.size = 1024;
+        entry.extents = vec![(0, 512), (512, 512)];
+        assert_eq!(read_container_entry(&data, &entry).unwrap(), data);
     }
 }

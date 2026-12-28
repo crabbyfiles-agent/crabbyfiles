@@ -47,6 +47,67 @@ AI-assisted, Roshan-directed. Semantics-preserving
   style ids, ODS CF/DV grouping boxes and first-ref-wins,
   and rejected/cancelled decode non-blocking.
 
+### Chief 0541 cycle 2026-12-28 lane 4: Explorer/catalog -- hostile-amplification and quadratic bundle
+
+AI-assisted, Roshan-directed. Semantics-preserving except
+where a hostile input is now refused by an explicit bound;
+no new dependencies.
+
+- PDF properties: object lookup uses a cheap `n g obj`
+  header probe (token/comment/number acceptance mirroring
+  the full parser) and parses dictionaries only for matching
+  candidates, newest first, instead of parsing every object
+  dictionary in the file per lookup (comment skipping is
+  end-cached, so comment-embedded digit runs stay linear);
+  fresh-object allocation
+  computes the defined-number set in one scan instead of a
+  full-file scan per candidate. Metadata-stream error
+  strings are unchanged, including the xref-offset case.
+- PDF XMP: namespace declarations are hash-indexed
+  (first declaration wins, as before) instead of rescanning
+  the declaration list per tag/attribute, and matching
+  closing tags are precomputed with one stack pass instead
+  of rescanning the remaining tags per managed element
+  (unclosed-element and unmatched-close behavior unchanged).
+- Treemap: layout and click lookup use prefix sums with a
+  binary-searched split instead of re-summing the slice at
+  every node, which was quadratic per frame on size-skewed
+  folders; tiles are identical. Columns layout scans/clones
+  the selection once per frame instead of twice.
+- 7z: encoded-header decoding and extraction resolve
+  folder packed offsets in one pass instead of rescanning
+  earlier folders per folder (missing-pack-sizes and
+  truncation errors land on the same folder), and folder
+  method labels are cached per folder instead of re-joined
+  per entry.
+- RPM: string-array validation is memoized per offset
+  (resuming where a larger count continues) with a
+  cumulative scanned-bytes budget (16x the store) bounding
+  shifted-offset overlap; plain bad arrays keep their exact
+  errors. `ar` GNU long names are memoized per string-table
+  offset, cleared when a new table replaces the old.
+- Containers: an entry whose extents total more than the
+  image (only possible via overlapping extents repeating
+  the same bytes) is refused with `LimitExceeded` instead
+  of copying without bound on the direct read path.
+- Batch rename planning: nested-source detection uses an
+  ancestor-set lookup instead of the pairwise scan, fixpoint
+  membership is a hash set instead of a per-pass linear
+  `contains`, and parent-folder dedup is set-based
+  (first-seen order preserved).
+- ZIP crypto: the central-directory reservation is bounded
+  by the declared directory size; directory mtime restore
+  sorts by a cached depth key instead of recounting path
+  components per comparison.
+- Pinning tests per site (`chief0541_*`): PDF header-probe
+  acceptance/newest-parseable/allocate-run/stream errors,
+  XMP first-wins namespaces with thousands of prefixes plus
+  nested/unclosed managed elements, treemap tiles and click
+  lookup against the verbatim re-summing reference, 7z
+  one-pass offsets against per-folder ranges, RPM shared
+  arrays plus budget refusal, `ar` repeated/replaced-table
+  long names, and overlapping-extent refusal.
+
 ### Chief 0311 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- index next quadratic scans
 
 AI-assisted, Roshan-directed. Semantics-preserving

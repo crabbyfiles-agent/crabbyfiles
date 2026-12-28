@@ -48,7 +48,7 @@
 //!
 //! Pure `std`, no new dependencies, no telemetry.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
@@ -4437,6 +4437,181 @@ fn pdf_parse_indirect_full(
 }
 
 /// Locate the newest plain (uncompressed) definition of an object
+/// Cheap `n g obj` header probe at a digit offset: exactly the
+/// candidates for which [`pdf_parse_indirect_full`] can succeed,
+/// without parsing (and allocating) the dictionary that follows.
+/// Token boundaries, comment skipping, and number acceptance
+/// mirror `PdfParser::parse_value`: the object number is a bare
+/// digit token, the generation a bare optionally-`+`-signed digit
+/// token, both fitting `u32`, then the literal `obj`. A header
+/// whose dictionary does not parse is still reported here;
+/// callers confirm by parsing only matching candidates, so a
+/// hostile file full of non-matching (or nested, overlapping)
+/// object dictionaries costs one linear scan, not a full
+/// dictionary parse per digit.
+fn pdf_object_header_at(data: &[u8], at: usize) -> Option<(u32, u32)> {
+    pdf_object_header_at_cached(data, at, &mut None)
+}
+
+/// [`PdfParser::skip_ws_comments`] with a one-entry comment-end
+/// cache `(comment_start, end)`: a `%` starting inside the
+/// cached comment shares its end (the first newline at/after
+/// the cached start), so a hostile run like `1 % 1 % 1 % ...`
+/// with no newline -- every digit a probe, every probe's
+/// comment scanning to EOF -- stays linear instead of
+/// quadratic. Semantics are identical, including headers
+/// embedded in comments counting as candidates.
+fn pdf_skip_ws_comments(
+    data: &[u8],
+    mut pos: usize,
+    comment_end_cache: &mut Option<(usize, usize)>,
+) -> usize {
+    loop {
+        while pos < data.len() && matches!(data[pos], 0 | b'\t' | b'\n' | 0x0C | b'\r' | b' ') {
+            pos += 1;
+        }
+        if pos < data.len() && data[pos] == b'%' {
+            match *comment_end_cache {
+                Some((start, end)) if start <= pos && pos < end => {
+                    pos = end;
+                }
+                _ => {
+                    let start = pos;
+                    while pos < data.len() && !matches!(data[pos], b'\n' | b'\r') {
+                        pos += 1;
+                    }
+                    *comment_end_cache = Some((start, pos));
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn pdf_object_header_at_cached(
+    data: &[u8],
+    at: usize,
+    comment_end_cache: &mut Option<(usize, usize)>,
+) -> Option<(u32, u32)> {
+    fn bare_token(data: &[u8], start: usize) -> &[u8] {
+        let mut end = start;
+        while end < data.len()
+            && !matches!(
+                data[end],
+                0 | b'\t'
+                    | b'\n'
+                    | 0x0C
+                    | b'\r'
+                    | b' '
+                    | b'('
+                    | b')'
+                    | b'<'
+                    | b'>'
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+                    | b'/'
+                    | b'%'
+            )
+        {
+            end += 1;
+        }
+        &data[start..end]
+    }
+    fn uint_token(token: &[u8], allow_plus: bool) -> Option<u32> {
+        let digits = match token {
+            [b'+', rest @ ..] if allow_plus => rest,
+            _ => token,
+        };
+        if digits.is_empty() || !digits.iter().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut value: u32 = 0;
+        for &b in digits {
+            value = value.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+        }
+        Some(value)
+    }
+    let num_token = bare_token(data, at);
+    let num = uint_token(num_token, false)?;
+    let mut pos = pdf_skip_ws_comments(data, at + num_token.len(), comment_end_cache);
+    let gen_token = bare_token(data, pos);
+    let gen = uint_token(gen_token, true)?;
+    pos += gen_token.len();
+    pos = pdf_skip_ws_comments(data, pos, comment_end_cache);
+    if !data[pos..].starts_with(b"obj") {
+        return None;
+    }
+    Some((num, gen))
+}
+
+/// Ascending offsets of every `num gen obj` header in `data`
+/// (dictionary not yet parsed; see [`pdf_object_header_at`]).
+fn pdf_scan_object_offsets(data: &[u8], num: u32, gen: u32) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    let mut comment_end_cache = None;
+    let mut i = 0usize;
+    while i < data.len() {
+        // Object headers start with a digit after whitespace/BOL.
+        if data[i].is_ascii_digit()
+            && (i == 0 || data[i - 1].is_ascii_whitespace())
+            && pdf_object_header_at_cached(data, i, &mut comment_end_cache) == Some((num, gen))
+        {
+            offsets.push(i);
+        }
+        i += 1;
+    }
+    offsets
+}
+
+/// Object numbers `>= from` that
+/// `pdf_find_object_dict(data, trailer, num, 0)` would find:
+/// an xref offset parsing to that number (generation ignored,
+/// as there), or a plain `num 0 obj` definition whose
+/// dictionary parses. Computed in one scan so allocating a
+/// fresh number past a long run of defined objects is linear
+/// instead of one full-file scan per candidate.
+fn pdf_defined_gen0_numbers(data: &[u8], trailer: &PdfTrailer, from: u32) -> HashSet<u32> {
+    let mut defined: HashSet<u32> = HashSet::new();
+    for (&num, &offset) in &trailer.xref_offsets {
+        if num >= from {
+            if let Ok((n, _g, _dict)) = pdf_parse_indirect_at(data, offset) {
+                if n == num {
+                    defined.insert(num);
+                }
+            }
+        }
+    }
+    // Candidate offsets per number, ascending; each dictionary
+    // is parsed at most once, and only until one parses.
+    let mut candidates: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut comment_end_cache = None;
+    let mut i = 0usize;
+    while i < data.len() {
+        if data[i].is_ascii_digit() && (i == 0 || data[i - 1].is_ascii_whitespace()) {
+            if let Some((num, 0)) = pdf_object_header_at_cached(data, i, &mut comment_end_cache) {
+                if num >= from && !defined.contains(&num) {
+                    candidates.entry(num).or_default().push(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    for (num, offsets) in candidates {
+        if offsets
+            .iter()
+            .any(|&offset| pdf_parse_indirect_at(data, offset).is_ok())
+        {
+            defined.insert(num);
+        }
+    }
+    defined
+}
+
+/// Locate the newest plain (uncompressed) definition of an object
 /// dictionary. Trailer-referenced objects (info, catalog) may not
 /// live in object streams, so a plain definition must exist;
 /// classic-xref offsets are tried first, then a header scan
@@ -4454,20 +4629,19 @@ fn pdf_find_object_dict(
             }
         }
     }
-    let mut found = None;
-    let mut i = 0usize;
-    while i < data.len() {
-        // Object headers start with a digit after whitespace/BOL.
-        if data[i].is_ascii_digit() && (i == 0 || data[i - 1].is_ascii_whitespace()) {
-            if let Ok((n, g, dict)) = pdf_parse_indirect_at(data, i) {
-                if n == num && g == gen {
-                    found = Some(dict);
-                }
+    // Newest definition wins: parse matching candidates from
+    // the end of the file backwards and take the first whose
+    // dictionary parses -- the same dictionary the old
+    // forward scan kept last, without parsing every
+    // non-matching dictionary in the file.
+    for offset in pdf_scan_object_offsets(data, num, gen).into_iter().rev() {
+        if let Ok((n, g, dict)) = pdf_parse_indirect_at(data, offset) {
+            if n == num && g == gen {
+                return Some(dict);
             }
         }
-        i += 1;
     }
-    found
+    None
 }
 
 /// Current info dictionary plus its object reference when indirect.
@@ -4750,7 +4924,8 @@ fn pdf_info_target(
         Some((num, gen)) if gen < 65_535 => (num, gen + 1, size.max(num + 1)),
         _ => {
             let mut num = size.max(1);
-            while pdf_find_object_dict(data, trailer, num, 0).is_some() {
+            let defined = pdf_defined_gen0_numbers(data, trailer, num);
+            while defined.contains(&num) {
                 num += 1;
             }
             (num, 0, num + 1)
@@ -4851,20 +5026,16 @@ fn pdf_object_stream(
     num: u32,
     gen: u32,
 ) -> Result<(Vec<(String, PdfValue)>, Vec<u8>), String> {
-    let mut offsets: Vec<usize> = Vec::new();
-    if let Some(&offset) = trailer.xref_offsets.get(&num) {
-        offsets.push(offset);
-    }
-    let mut i = 0usize;
-    while i < data.len() {
-        if data[i].is_ascii_digit() && (i == 0 || data[i - 1].is_ascii_whitespace()) {
-            if let Ok((n, g, _, _)) = pdf_parse_indirect_full(data, i) {
-                if n == num && g == gen && !offsets.contains(&i) {
-                    offsets.push(i);
-                }
-            }
+    let xref_offset = trailer.xref_offsets.get(&num).copied();
+    // Header scan only: dictionaries are parsed by
+    // `pdf_stream_at` for matching candidates, newest first,
+    // instead of parsing every object dictionary in the file
+    // (and rescanning the candidate list per match).
+    let mut offsets = pdf_scan_object_offsets(data, num, gen);
+    if let Some(offset) = xref_offset {
+        if offsets.binary_search(&offset).is_err() {
+            offsets.push(offset);
         }
-        i += 1;
     }
     // Newest definition last in the file wins; xref offset first
     // only when it is also the newest, so try by descending offset.
@@ -4873,10 +5044,34 @@ fn pdf_object_stream(
     for offset in offsets {
         match pdf_stream_at(data, offset, num, gen) {
             Ok(found) => return Ok(found),
-            Err(e) => last_err = e,
+            // A scan candidate whose dictionary does not parse
+            // was never a candidate under the old full-parse
+            // scan, so it does not replace the error; the xref
+            // offset was always tried and always reports.
+            Err(PdfStreamAtError::NotCandidate(e)) if Some(offset) != xref_offset => {
+                let _ = e;
+            }
+            Err(PdfStreamAtError::NotCandidate(e) | PdfStreamAtError::Failed(e)) => {
+                last_err = e;
+            }
         }
     }
     Err(last_err)
+}
+
+/// Why [`pdf_stream_at`] failed: `NotCandidate` when the offset
+/// does not hold a parseable dictionary for the requested
+/// object (the header-scan caller treats those as absent),
+/// `Failed` for a real definition whose stream is unusable.
+enum PdfStreamAtError {
+    NotCandidate(String),
+    Failed(String),
+}
+
+impl From<String> for PdfStreamAtError {
+    fn from(message: String) -> Self {
+        PdfStreamAtError::Failed(message)
+    }
 }
 
 fn pdf_stream_at(
@@ -4884,17 +5079,21 @@ fn pdf_stream_at(
     offset: usize,
     num: u32,
     gen: u32,
-) -> Result<(Vec<(String, PdfValue)>, Vec<u8>), String> {
-    let (n, g, dict, mut pos) =
-        pdf_parse_indirect_full(data, offset).map_err(|_| "unparseable object".to_string())?;
+) -> Result<(Vec<(String, PdfValue)>, Vec<u8>), PdfStreamAtError> {
+    let (n, g, dict, mut pos) = pdf_parse_indirect_full(data, offset)
+        .map_err(|_| PdfStreamAtError::NotCandidate("unparseable object".to_string()))?;
     if n != num || g != gen {
-        return Err("object number mismatch".to_string());
+        return Err(PdfStreamAtError::NotCandidate(
+            "object number mismatch".to_string(),
+        ));
     }
     while pos < data.len() && data[pos].is_ascii_whitespace() {
         pos += 1;
     }
     if !data[pos..].starts_with(b"stream") {
-        return Err("metadata object has no stream".to_string());
+        return Err(PdfStreamAtError::Failed(
+            "metadata object has no stream".to_string(),
+        ));
     }
     pos += b"stream".len();
     // Stream data starts after CRLF or a single LF.
@@ -4903,13 +5102,17 @@ fn pdf_stream_at(
     } else if data.get(pos) == Some(&b'\n') {
         pos += 1;
     } else {
-        return Err("malformed stream keyword".to_string());
+        return Err(PdfStreamAtError::Failed(
+            "malformed stream keyword".to_string(),
+        ));
     }
     let raw: &[u8] = match pdf_dict_get(&dict, "Length").and_then(PdfValue::as_int) {
         Some(len) if len >= 0 => {
             let len = len as usize;
             if len > PDF_XMP_MAX_BYTES {
-                return Err("metadata stream too large".to_string());
+                return Err(PdfStreamAtError::Failed(
+                    "metadata stream too large".to_string(),
+                ));
             }
             data.get(pos..pos + len)
                 .ok_or_else(|| "metadata stream truncated".to_string())?
@@ -4924,22 +5127,34 @@ fn pdf_stream_at(
                 slice = &slice[..slice.len() - 1];
             }
             if slice.len() > PDF_XMP_MAX_BYTES {
-                return Err("metadata stream too large".to_string());
+                return Err(PdfStreamAtError::Failed(
+                    "metadata stream too large".to_string(),
+                ));
             }
             slice
         }
     };
     if pdf_dict_get(&dict, "DecodeParms").is_some() || pdf_dict_get(&dict, "DP").is_some() {
-        return Err("metadata stream uses decode parameters".to_string());
+        return Err(PdfStreamAtError::Failed(
+            "metadata stream uses decode parameters".to_string(),
+        ));
     }
     let flate = match pdf_dict_get(&dict, "Filter") {
         None => false,
         Some(PdfValue::Name(name)) if name == "FlateDecode" || name == "Fl" => true,
         Some(PdfValue::Array(items)) if items.len() == 1 => match &items[0] {
             PdfValue::Name(name) if name == "FlateDecode" || name == "Fl" => true,
-            _ => return Err("metadata stream filter is not FlateDecode".to_string()),
+            _ => {
+                return Err(PdfStreamAtError::Failed(
+                    "metadata stream filter is not FlateDecode".to_string(),
+                ))
+            }
         },
-        _ => return Err("metadata stream filter is not FlateDecode".to_string()),
+        _ => {
+            return Err(PdfStreamAtError::Failed(
+                "metadata stream filter is not FlateDecode".to_string(),
+            ))
+        }
     };
     let decoded = if flate {
         // FlateDecode is zlib-wrapped DEFLATE; core inflate is raw,
@@ -4965,7 +5180,9 @@ fn pdf_stream_at(
                 raw[raw.len() - 1],
             ]);
             if (b << 16 | a) != expected {
-                return Err("metadata stream Adler-32 mismatch".to_string());
+                return Err(PdfStreamAtError::Failed(
+                    "metadata stream Adler-32 mismatch".to_string(),
+                ));
             }
             out
         } else {
@@ -5140,26 +5357,53 @@ fn xmp_scan_tags(text: &str) -> Vec<XmlTag> {
     tags
 }
 
-/// xmlns prefix -> namespace URI declarations anywhere in the packet.
-fn xmp_namespaces(tags: &[XmlTag]) -> Vec<(String, String)> {
-    let mut map: Vec<(String, String)> = Vec::new();
+/// xmlns prefix -> namespace URI declarations anywhere in the
+/// packet. First declaration of a prefix wins. Indexed: a
+/// hostile packet can carry tens of thousands of distinct
+/// prefixes, and every tag/attribute lookup below would
+/// otherwise rescan the whole declaration list.
+fn xmp_namespaces(tags: &[XmlTag]) -> HashMap<String, String> {
+    let mut map: HashMap<String, String> = HashMap::new();
     for tag in tags {
         for (name, value, _, _) in &tag.attrs {
             if let Some(prefix) = name.strip_prefix("xmlns:") {
-                if !map.iter().any(|(p, _)| p == prefix) {
-                    map.push((prefix.to_string(), value.clone()));
-                }
+                map.entry(prefix.to_string())
+                    .or_insert_with(|| value.clone());
             }
         }
     }
     map
 }
 
+/// For each opening tag, the index of its matching closing tag
+/// (same name, nesting counted), or `None` when it never
+/// closes. One stack pass per name instead of rescanning the
+/// remaining tags for every managed element: a packet of
+/// tens of thousands of unclosed managed elements was
+/// quadratic. Matches the old per-element depth scan exactly,
+/// including unmatched closing tags being ignored.
+fn xmp_matching_closes(tags: &[XmlTag]) -> Vec<Option<usize>> {
+    let mut matches: Vec<Option<usize>> = vec![None; tags.len()];
+    let mut open: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, tag) in tags.iter().enumerate() {
+        if tag.closing {
+            if let Some(stack) = open.get_mut(tag.name.as_str()) {
+                if let Some(open_idx) = stack.pop() {
+                    matches[open_idx] = Some(idx);
+                }
+            }
+        } else if !tag.self_closing {
+            open.entry(tag.name.as_str()).or_default().push(idx);
+        }
+    }
+    matches
+}
+
 /// True when `qname` names `local` in namespace `uri` (conventional
 /// prefix accepted when the packet never declares it).
 fn xmp_qname_is(
     qname: &str,
-    namespaces: &[(String, String)],
+    namespaces: &HashMap<String, String>,
     conventional: &str,
     uri: &str,
     local: &str,
@@ -5170,8 +5414,8 @@ fn xmp_qname_is(
     if name != local {
         return false;
     }
-    match namespaces.iter().find(|(p, _)| p == prefix) {
-        Some((_, declared)) => declared == uri,
+    match namespaces.get(prefix) {
+        Some(declared) => declared == uri,
         None => prefix == conventional,
     }
 }
@@ -5197,7 +5441,7 @@ const XMP_MANAGED: [(&str, &str, &str); 13] = [
 /// ModifyDate/MetadataDate stamps).
 const XMP_VALUE_FIELDS: usize = 11;
 
-fn xmp_is_managed(qname: &str, namespaces: &[(String, String)]) -> bool {
+fn xmp_is_managed(qname: &str, namespaces: &HashMap<String, String>) -> bool {
     XMP_MANAGED
         .iter()
         .any(|(prefix, uri, local)| xmp_qname_is(qname, namespaces, prefix, uri, local))
@@ -5300,6 +5544,7 @@ fn xmp_clean_value(raw: String) -> Option<String> {
 fn xmp_element_value(inner: &str, join_items: bool) -> Option<String> {
     let tags = xmp_scan_tags(inner);
     let namespaces = xmp_namespaces(&tags);
+    let closes = xmp_matching_closes(&tags);
     let mut items: Vec<(Option<String>, String)> = Vec::new();
     let mut idx = 0usize;
     while idx < tags.len() {
@@ -5313,23 +5558,10 @@ fn xmp_element_value(inner: &str, join_items: bool) -> Option<String> {
                 .iter()
                 .find(|(name, _, _, _)| name == "xml:lang")
                 .map(|(_, value, _, _)| value.clone());
-            let mut depth = 1usize;
-            let mut close_start = inner.len();
-            let mut j = idx + 1;
-            while j < tags.len() {
-                if tags[j].name == tag.name {
-                    if tags[j].closing {
-                        depth -= 1;
-                        if depth == 0 {
-                            close_start = tags[j].start;
-                            break;
-                        }
-                    } else if !tags[j].self_closing {
-                        depth += 1;
-                    }
-                }
-                j += 1;
-            }
+            let (close_start, j) = match closes[idx] {
+                Some(close_idx) => (tags[close_idx].start, close_idx),
+                None => (inner.len(), tags.len()),
+            };
             if let Some(value) = xmp_clean_value(xmp_inner_text(&inner[tag.end..close_start])) {
                 items.push((lang, value));
             }
@@ -5372,6 +5604,7 @@ fn xmp_clean_track(value: Option<String>) -> Option<String> {
 fn xmp_parse_fields(text: &str) -> PdfXmpFields {
     let tags = xmp_scan_tags(text);
     let namespaces = xmp_namespaces(&tags);
+    let closes = xmp_matching_closes(&tags);
     let mut fields = PdfXmpFields::default();
     fn slot<'a>(fields: &'a mut PdfXmpFields, local: &str) -> &'a mut Option<String> {
         match local {
@@ -5414,21 +5647,7 @@ fn xmp_parse_fields(text: &str) -> PdfXmpFields {
             if !xmp_qname_is(&tag.name, &namespaces, prefix, uri, local) {
                 continue;
             }
-            let mut depth = 1usize;
-            let mut close_start = text.len();
-            for later in &tags[idx + 1..] {
-                if later.name == tag.name {
-                    if later.closing {
-                        depth -= 1;
-                        if depth == 0 {
-                            close_start = later.start;
-                            break;
-                        }
-                    } else if !later.self_closing {
-                        depth += 1;
-                    }
-                }
-            }
+            let close_start = closes[idx].map_or(text.len(), |close_idx| tags[close_idx].start);
             let target = slot(&mut fields, local);
             if target.is_none() {
                 *target = clean(
@@ -5607,6 +5826,7 @@ fn xmp_fresh_packet(fields: &PdfXmpFields) -> String {
 fn xmp_rewrite_packet(text: &str, fields: &PdfXmpFields) -> String {
     let tags = xmp_scan_tags(text);
     let namespaces = xmp_namespaces(&tags);
+    let closes = xmp_matching_closes(&tags);
     let rdf_qname = tags
         .iter()
         .find(|tag| !tag.closing && xmp_qname_is(&tag.name, &namespaces, "rdf", XMP_NS_RDF, "RDF"))
@@ -5628,21 +5848,7 @@ fn xmp_rewrite_packet(text: &str, fields: &PdfXmpFields) -> String {
             removals.push((tag.start, tag.end));
             continue;
         }
-        let mut depth = 1usize;
-        let mut span_end = tag.end;
-        for later in &tags[idx + 1..] {
-            if later.name == tag.name {
-                if later.closing {
-                    depth -= 1;
-                    if depth == 0 {
-                        span_end = later.end;
-                        break;
-                    }
-                } else if !later.self_closing {
-                    depth += 1;
-                }
-            }
-        }
+        let span_end = closes[idx].map_or(tag.end, |close_idx| tags[close_idx].end);
         removals.push((tag.start, span_end));
     }
     removals.sort_unstable();
@@ -5738,7 +5944,9 @@ fn pdf_allocate_object(data: &[u8], trailer: &PdfTrailer, taken: &[u32]) -> u32 
         .filter(|s| *s > 0)
         .unwrap_or(1) as u32;
     let mut num = size.max(1);
-    while taken.contains(&num) || pdf_find_object_dict(data, trailer, num, 0).is_some() {
+    let defined = pdf_defined_gen0_numbers(data, trailer, num);
+    let taken: HashSet<u32> = taken.iter().copied().collect();
+    while taken.contains(&num) || defined.contains(&num) {
         num += 1;
     }
     num
@@ -8945,5 +9153,171 @@ mod tests {
             read_tags(&png).unwrap().get(TagField::Album),
             Some("Batch Album")
         );
+    }
+
+    #[test]
+    fn chief0541_pdf_header_scan_matches_full_parse() {
+        // Header probe acceptance mirrors the full parser:
+        // signed generation and `obj` glued to the dictionary
+        // count, decimals/overflow/references do not.
+        assert_eq!(pdf_object_header_at(b"12 0 obj <<>>", 0), Some((12, 0)));
+        assert_eq!(pdf_object_header_at(b"12 +3 obj<<>>", 0), Some((12, 3)));
+        assert_eq!(pdf_object_header_at(b"12 -0 obj <<>>", 0), None);
+        assert_eq!(pdf_object_header_at(b"1.5 0 obj <<>>", 0), None);
+        assert_eq!(pdf_object_header_at(b"99999999999 0 obj <<>>", 0), None);
+        assert_eq!(pdf_object_header_at(b"5 0 R", 0), None);
+        assert_eq!(pdf_object_header_at(b"5 0 objx <<>>", 0), Some((5, 0)));
+
+        // Newest parseable definition wins; a malformed newest
+        // dictionary and many non-matching objects are skipped.
+        let mut data = b"7 0 obj << /Title (old) >> endobj\n".to_vec();
+        for n in 100..400 {
+            data.extend_from_slice(
+                format!("{n} 0 obj << /Filler ({}) >> endobj\n", "x".repeat(64)).as_bytes(),
+            );
+        }
+        data.extend_from_slice(b"7 +0 obj << /Title (plus) >> endobj\n");
+        data.extend_from_slice(b"7 0 obj << /Broken >> endobj\n");
+        let trailer = PdfTrailer {
+            dict: Vec::new(),
+            startxref: 0,
+            xref_offsets: BTreeMap::new(),
+        };
+        let dict = pdf_find_object_dict(&data, &trailer, 7, 0).unwrap();
+        assert_eq!(pdf_info_string(&dict, "Title").as_deref(), Some("plus"));
+        assert!(pdf_find_object_dict(&data, &trailer, 7, 1).is_none());
+        assert!(pdf_find_object_dict(&data, &trailer, 999, 0).is_none());
+    }
+
+    #[test]
+    fn chief0541_pdf_allocate_skips_defined_run_in_one_scan() {
+        let mut data = Vec::new();
+        for n in 10..=2000 {
+            data.extend_from_slice(format!("{n} 0 obj <<>> endobj\n").as_bytes());
+        }
+        // Malformed dictionary only: not defined.
+        data.extend_from_slice(b"2003 0 obj << /Broken >> endobj\n");
+        // Xref-defined under a different generation: defined,
+        // as the old per-candidate lookup also reported.
+        let xref_at = data.len();
+        data.extend_from_slice(b"2005 3 obj <<>> endobj\n");
+        let mut xref_offsets = BTreeMap::new();
+        xref_offsets.insert(2005, xref_at);
+        let trailer = PdfTrailer {
+            dict: vec![("Size".to_string(), PdfValue::Number("10".to_string()))],
+            startxref: 0,
+            xref_offsets,
+        };
+        let defined = pdf_defined_gen0_numbers(&data, &trailer, 10);
+        assert!(defined.contains(&2000) && defined.contains(&2005));
+        assert!(!defined.contains(&2003) && !defined.contains(&2001));
+        assert_eq!(pdf_allocate_object(&data, &trailer, &[2001, 2002]), 2003);
+        assert_eq!(pdf_info_target(&data, &trailer, None), (2001, 0, 2002));
+    }
+
+    #[test]
+    fn chief0541_pdf_object_stream_error_semantics_preserved() {
+        let trailer = PdfTrailer {
+            dict: Vec::new(),
+            startxref: 0,
+            xref_offsets: BTreeMap::new(),
+        };
+        // Malformed newest candidate is absent, not an error:
+        // the older real definition's stream error is reported.
+        let data = b"4 0 obj << /Length 1 >> endobj\n4 0 obj << /Broken >> endobj\n";
+        assert_eq!(
+            pdf_object_stream(data, &trailer, 4, 0).unwrap_err(),
+            "metadata object has no stream"
+        );
+        // Only a malformed candidate: not a plain object.
+        let data = b"4 0 obj << /Broken >> endobj\n";
+        assert_eq!(
+            pdf_object_stream(data, &trailer, 4, 0).unwrap_err(),
+            "metadata object is not a plain object"
+        );
+        // The xref offset was always tried: its parse failure
+        // is reported verbatim.
+        let mut xref_offsets = BTreeMap::new();
+        xref_offsets.insert(4, 0);
+        let trailer = PdfTrailer {
+            dict: Vec::new(),
+            startxref: 0,
+            xref_offsets,
+        };
+        assert_eq!(
+            pdf_object_stream(data, &trailer, 4, 0).unwrap_err(),
+            "unparseable object"
+        );
+    }
+
+    #[test]
+    fn chief0541_xmp_namespaces_first_wins_and_matching_closes() {
+        // Matching-close stack: nested same-name, unmatched
+        // close ignored, self-closing never matches.
+        let tags = xmp_scan_tags("<a><a></a></b><a/>");
+        assert_eq!(
+            xmp_matching_closes(&tags),
+            vec![None, Some(2), None, None, None]
+        );
+
+        // Thousands of distinct prefixes plus a later hostile
+        // redeclaration of dc: the first declaration wins, so
+        // the creator after the redeclaration is still managed.
+        let mut packet = String::from(
+            "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+             xmlns:dc=\"http://purl.org/dc/elements/1.1/\"",
+        );
+        for i in 0..5000 {
+            packet.push_str(&format!(" xmlns:p{i}=\"urn:{i}\""));
+        }
+        packet.push_str(
+            "></dc:title><dc:title>Real</dc:title>             <dc:description>outer<dc:description>inner</dc:description>tail</dc:description>             <rdf:Description xmlns:dc=\"urn:wrong\">             <dc:creator><rdf:Seq><rdf:li>Ann</rdf:li><rdf:li>Bob</rdf:li></rdf:Seq></dc:creator>             </rdf:Description></rdf:RDF>",
+        );
+        let fields = xmp_parse_fields(&packet);
+        assert_eq!(fields.title.as_deref(), Some("Real"));
+        assert_eq!(fields.description.as_deref(), Some("outerinnertail"));
+        assert_eq!(fields.creator.as_deref(), Some("Ann, Bob"));
+
+        // Unclosed managed element in a rewrite: only its
+        // opening tag is removed, the text stays (old depth
+        // scan fell back to the opening tag's end).
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+                      xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
+                      <dc:title>KeepMe</rdf:RDF>";
+        let rewritten = xmp_rewrite_packet(
+            packet,
+            &PdfXmpFields {
+                title: Some("New".to_string()),
+                ..PdfXmpFields::default()
+            },
+        );
+        assert!(rewritten.contains("KeepMe"), "{rewritten}");
+        assert!(rewritten.contains("New"), "{rewritten}");
+        assert!(!rewritten.contains("<dc:title>KeepMe"), "{rewritten}");
+    }
+
+    #[test]
+    fn chief0541_pdf_comment_embedded_digits_stay_linear_and_count() {
+        // A long comment full of digit/% probes with no
+        // newline until the real object: every probe's comment
+        // shares the cached end instead of rescanning to the
+        // newline. The real object after it still resolves,
+        // and a header split by comments still counts.
+        let mut data = Vec::new();
+        for _ in 0..50_000 {
+            data.extend_from_slice(b"1 % ");
+        }
+        data.extend_from_slice(b"\n7 % comment\n0 % comment\nobj << /Title (kept) >> endobj\n");
+        let trailer = PdfTrailer {
+            dict: Vec::new(),
+            startxref: 0,
+            xref_offsets: BTreeMap::new(),
+        };
+        let dict = pdf_find_object_dict(&data, &trailer, 7, 0).unwrap();
+        assert_eq!(pdf_info_string(&dict, "Title").as_deref(), Some("kept"));
+        // Defined-number scan over the same hostile prefix.
+        let defined = pdf_defined_gen0_numbers(&data, &trailer, 1);
+        assert!(defined.contains(&7));
+        assert!(!defined.contains(&1));
     }
 }

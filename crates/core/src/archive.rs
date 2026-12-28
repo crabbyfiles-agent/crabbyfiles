@@ -2087,9 +2087,11 @@ impl MtimeRestorer {
     /// Stamp queued directories deepest-first (stable for duplicate
     /// entries, so a later duplicate wins), then return the totals.
     pub fn finish(mut self) -> (usize, Vec<MtimeWarning>) {
-        // Stable sort: equal depths keep archive order.
+        // Stable sort: equal depths keep archive order. Cached
+        // key: the component count is computed once per path,
+        // not once per comparison.
         self.dirs
-            .sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+            .sort_by_cached_key(|(path, _)| std::cmp::Reverse(path.components().count()));
         for (path, secs) in std::mem::take(&mut self.dirs) {
             match stamp_mtime(&path, true, secs) {
                 Ok(()) => self.restored += 1,

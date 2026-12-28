@@ -17,6 +17,159 @@ use std::sync::mpsc::channel;
 
 pub(crate) const PREVIEW_W: f32 = 304.0;
 
+/// Prefix sums of treemap item sizes (`prefix[i]` = sum of the
+/// first `i` sizes), in `u128` so a folder of huge files cannot
+/// overflow the running total. Built once per draw/click: the
+/// recursive layout below used to re-sum its whole slice at
+/// every node, which is quadratic on a size-skewed folder (one
+/// file at least half the total splits off one item at a time,
+/// re-summing the remainder each level, every frame).
+fn treemap_prefix(items: &[(String, u64, PathBuf, bool)]) -> Vec<u128> {
+    let mut prefix = Vec::with_capacity(items.len() + 1);
+    prefix.push(0);
+    for item in items {
+        prefix.push(prefix.last().unwrap() + u128::from(item.1));
+    }
+    prefix
+}
+
+/// Split point and first-half size fraction for the treemap
+/// range `start..end` (at least two items): the first index
+/// whose cumulative size reaches half the range total, clamped
+/// so both halves are non-empty -- exactly the old linear
+/// scan's split, found by binary search over the prefix sums.
+fn treemap_split(prefix: &[u128], start: usize, end: usize) -> (usize, f32) {
+    let base = prefix[start];
+    let total = prefix[end] - base;
+    let reach = prefix[start + 1..=end].partition_point(|&cum| (cum - base) * 2 < total);
+    let split = (start + 1 + reach).min(end - 1).max(start + 1);
+    let first_total = prefix[split] - base;
+    (split, first_total as f32 / total.max(1) as f32)
+}
+
+fn treemap_layout(
+    prefix: &[u128],
+    start: usize,
+    end: usize,
+    rect: Rect,
+    out: &mut Vec<(Rect, usize)>,
+) {
+    if start >= end || rect.width() < 4.0 || rect.height() < 4.0 {
+        return;
+    }
+    if end - start == 1 {
+        out.push((rect, start));
+        return;
+    }
+    let (split, frac) = treemap_split(prefix, start, end);
+    if rect.width() >= rect.height() {
+        let w1 = rect.width() * frac;
+        treemap_layout(
+            prefix,
+            start,
+            split,
+            Rect::new(rect.left(), rect.top(), w1, rect.height()),
+            out,
+        );
+        treemap_layout(
+            prefix,
+            split,
+            end,
+            Rect::new(
+                rect.left() + w1,
+                rect.top(),
+                rect.width() - w1,
+                rect.height(),
+            ),
+            out,
+        );
+    } else {
+        let h1 = rect.height() * frac;
+        treemap_layout(
+            prefix,
+            start,
+            split,
+            Rect::new(rect.left(), rect.top(), rect.width(), h1),
+            out,
+        );
+        treemap_layout(
+            prefix,
+            split,
+            end,
+            Rect::new(
+                rect.left(),
+                rect.top() + h1,
+                rect.width(),
+                rect.height() - h1,
+            ),
+            out,
+        );
+    }
+}
+
+fn treemap_find(
+    prefix: &[u128],
+    start: usize,
+    end: usize,
+    rect: Rect,
+    point: Point,
+) -> Option<usize> {
+    if start >= end || !rect.contains(point) {
+        return None;
+    }
+    if end - start == 1 {
+        return Some(start);
+    }
+    let (split, frac) = treemap_split(prefix, start, end);
+    if rect.width() >= rect.height() {
+        let w1 = rect.width() * frac;
+        treemap_find(
+            prefix,
+            start,
+            split,
+            Rect::new(rect.left(), rect.top(), w1, rect.height()),
+            point,
+        )
+        .or_else(|| {
+            treemap_find(
+                prefix,
+                split,
+                end,
+                Rect::new(
+                    rect.left() + w1,
+                    rect.top(),
+                    rect.width() - w1,
+                    rect.height(),
+                ),
+                point,
+            )
+        })
+    } else {
+        let h1 = rect.height() * frac;
+        treemap_find(
+            prefix,
+            start,
+            split,
+            Rect::new(rect.left(), rect.top(), rect.width(), h1),
+            point,
+        )
+        .or_else(|| {
+            treemap_find(
+                prefix,
+                split,
+                end,
+                Rect::new(
+                    rect.left(),
+                    rect.top() + h1,
+                    rect.width(),
+                    rect.height() - h1,
+                ),
+                point,
+            )
+        })
+    }
+}
+
 /// Worker duplicate scan: the finder used to hash synchronously
 /// on the UI thread, freezing the window on large trees.
 pub(crate) struct DupJob {
@@ -3193,78 +3346,8 @@ impl App {
             Color::rgb(249, 115, 22),
             Color::rgb(100, 116, 139),
         ];
-        fn layout(
-            items: &[(String, u64, PathBuf, bool)],
-            rect: Rect,
-            depth: usize,
-            out: &mut Vec<(Rect, usize)>,
-            offset: usize,
-        ) {
-            if items.is_empty() || rect.width() < 4.0 || rect.height() < 4.0 {
-                return;
-            }
-            if items.len() == 1 {
-                out.push((rect, offset));
-                return;
-            }
-            let total: u64 = items.iter().map(|i| i.1).sum();
-            // Split near half by size.
-            let (mut acc, mut split) = (0u64, 1usize);
-            for (i, item) in items.iter().enumerate() {
-                acc += item.1;
-                if acc * 2 >= total {
-                    split = (i + 1).min(items.len() - 1).max(1);
-                    break;
-                }
-            }
-            let first_total: u64 = items[..split].iter().map(|i| i.1).sum();
-            let frac = first_total as f32 / total.max(1) as f32;
-            if rect.width() >= rect.height() {
-                let w1 = rect.width() * frac;
-                layout(
-                    &items[..split],
-                    Rect::new(rect.left(), rect.top(), w1, rect.height()),
-                    depth + 1,
-                    out,
-                    offset,
-                );
-                layout(
-                    &items[split..],
-                    Rect::new(
-                        rect.left() + w1,
-                        rect.top(),
-                        rect.width() - w1,
-                        rect.height(),
-                    ),
-                    depth + 1,
-                    out,
-                    offset + split,
-                );
-            } else {
-                let h1 = rect.height() * frac;
-                layout(
-                    &items[..split],
-                    Rect::new(rect.left(), rect.top(), rect.width(), h1),
-                    depth + 1,
-                    out,
-                    offset,
-                );
-                layout(
-                    &items[split..],
-                    Rect::new(
-                        rect.left(),
-                        rect.top() + h1,
-                        rect.width(),
-                        rect.height() - h1,
-                    ),
-                    depth + 1,
-                    out,
-                    offset + split,
-                );
-            }
-        }
         let mut tiles = Vec::new();
-        layout(items, area, 0, &mut tiles, 0);
+        treemap_layout(&treemap_prefix(items), 0, items.len(), area, &mut tiles);
         for (tile, idx) in tiles {
             let (name, size, _, is_dir) = &items[idx];
             let inset = Rect::new(
@@ -3302,7 +3385,7 @@ impl App {
         if self.treemap.is_none() {
             return false;
         }
-        // Recompute tiles the same way draw does (small N in a folder view).
+        // Recompute tiles the same way draw does.
         let items = self.treemap.clone().unwrap();
         let r = self.content_overlay_rect(w, h);
         let area = Rect::new(
@@ -3311,74 +3394,13 @@ impl App {
             r.width() - 32.0,
             r.height() - 66.0,
         );
-        fn find(
-            items: &[(String, u64, PathBuf, bool)],
-            rect: Rect,
-            p: Point,
-            offset: usize,
-        ) -> Option<usize> {
-            if items.is_empty() || !rect.contains(p) {
-                return None;
-            }
-            if items.len() == 1 {
-                return Some(offset);
-            }
-            let total: u64 = items.iter().map(|i| i.1).sum();
-            let (mut acc, mut split) = (0u64, 1usize);
-            for (i, item) in items.iter().enumerate() {
-                acc += item.1;
-                if acc * 2 >= total {
-                    split = (i + 1).min(items.len() - 1).max(1);
-                    break;
-                }
-            }
-            let first_total: u64 = items[..split].iter().map(|i| i.1).sum();
-            let frac = first_total as f32 / total.max(1) as f32;
-            if rect.width() >= rect.height() {
-                let w1 = rect.width() * frac;
-                find(
-                    &items[..split],
-                    Rect::new(rect.left(), rect.top(), w1, rect.height()),
-                    p,
-                    offset,
-                )
-                .or_else(|| {
-                    find(
-                        &items[split..],
-                        Rect::new(
-                            rect.left() + w1,
-                            rect.top(),
-                            rect.width() - w1,
-                            rect.height(),
-                        ),
-                        p,
-                        offset + split,
-                    )
-                })
-            } else {
-                let h1 = rect.height() * frac;
-                find(
-                    &items[..split],
-                    Rect::new(rect.left(), rect.top(), rect.width(), h1),
-                    p,
-                    offset,
-                )
-                .or_else(|| {
-                    find(
-                        &items[split..],
-                        Rect::new(
-                            rect.left(),
-                            rect.top() + h1,
-                            rect.width(),
-                            rect.height() - h1,
-                        ),
-                        p,
-                        offset + split,
-                    )
-                })
-            }
-        }
-        if let Some(idx) = find(&items, area, Point::new(x, y), 0) {
+        if let Some(idx) = treemap_find(
+            &treemap_prefix(&items),
+            0,
+            items.len(),
+            area,
+            Point::new(x, y),
+        ) {
             let (_, _, path, is_dir) = items[idx].clone();
             if is_dir {
                 self.treemap = None;
@@ -6023,5 +6045,153 @@ mod dup_remove_cache_tests {
         app.rebuild_dup_plan();
         assert!(app.dup_plan.as_ref().unwrap().is_empty());
         assert!(app.dup_remove_set.is_empty());
+    }
+
+    #[test]
+    fn chief0541_treemap_prefix_layout_matches_resumming_reference() {
+        use super::{treemap_find, treemap_layout, treemap_prefix};
+        use foundation::{Point, Rect};
+        // The pre-optimization layout, verbatim: re-sum the
+        // slice at every node, linear split scan.
+        fn reference(
+            items: &[(String, u64, PathBuf, bool)],
+            rect: Rect,
+            out: &mut Vec<(Rect, usize)>,
+            offset: usize,
+        ) {
+            if items.is_empty() || rect.width() < 4.0 || rect.height() < 4.0 {
+                return;
+            }
+            if items.len() == 1 {
+                out.push((rect, offset));
+                return;
+            }
+            let total: u64 = items.iter().map(|i| i.1).sum();
+            let (mut acc, mut split) = (0u64, 1usize);
+            for (i, item) in items.iter().enumerate() {
+                acc += item.1;
+                if acc * 2 >= total {
+                    split = (i + 1).min(items.len() - 1).max(1);
+                    break;
+                }
+            }
+            let first_total: u64 = items[..split].iter().map(|i| i.1).sum();
+            let frac = first_total as f32 / total.max(1) as f32;
+            if rect.width() >= rect.height() {
+                let w1 = rect.width() * frac;
+                reference(
+                    &items[..split],
+                    Rect::new(rect.left(), rect.top(), w1, rect.height()),
+                    out,
+                    offset,
+                );
+                reference(
+                    &items[split..],
+                    Rect::new(
+                        rect.left() + w1,
+                        rect.top(),
+                        rect.width() - w1,
+                        rect.height(),
+                    ),
+                    out,
+                    offset + split,
+                );
+            } else {
+                let h1 = rect.height() * frac;
+                reference(
+                    &items[..split],
+                    Rect::new(rect.left(), rect.top(), rect.width(), h1),
+                    out,
+                    offset,
+                );
+                reference(
+                    &items[split..],
+                    Rect::new(
+                        rect.left(),
+                        rect.top() + h1,
+                        rect.width(),
+                        rect.height() - h1,
+                    ),
+                    out,
+                    offset + split,
+                );
+            }
+        }
+        let tile_key = |tiles: &[(Rect, usize)]| {
+            tiles
+                .iter()
+                .map(|(r, i)| {
+                    (
+                        r.left().to_bits(),
+                        r.top().to_bits(),
+                        r.width().to_bits(),
+                        r.height().to_bits(),
+                        *i,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        // Skewed (split=1 repeatedly), equal, zero-size, and
+        // deterministic pseudo-random size sets.
+        let mut sets: Vec<Vec<u64>> = vec![
+            vec![1_000_000],
+            vec![1_000_000, 1, 1, 1, 1, 1, 1, 1],
+            vec![5, 5, 5, 5, 5],
+            vec![0, 0, 0, 0],
+            vec![0, 10, 0, 10, 0],
+            vec![u64::MAX / 4, u64::MAX / 4, 3],
+        ];
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for len in [2usize, 3, 17, 100, 1000] {
+            let mut sizes = Vec::new();
+            for _ in 0..len {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                sizes.push((state >> 33) % 10_000);
+            }
+            sizes.sort_by(|a, b| b.cmp(a));
+            sets.push(sizes);
+        }
+        for sizes in sets {
+            let items: Vec<(String, u64, PathBuf, bool)> = sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &size)| {
+                    (
+                        format!("f{i}"),
+                        size,
+                        PathBuf::from(format!("/f{i}")),
+                        false,
+                    )
+                })
+                .collect();
+            for area in [
+                Rect::new(0.0, 0.0, 800.0, 600.0),
+                Rect::new(10.0, 20.0, 300.0, 900.0),
+            ] {
+                let mut expected = Vec::new();
+                reference(&items, area, &mut expected, 0);
+                let prefix = treemap_prefix(&items);
+                let mut actual = Vec::new();
+                treemap_layout(&prefix, 0, items.len(), area, &mut actual);
+                assert_eq!(tile_key(&actual), tile_key(&expected), "sizes {sizes:?}");
+                // Click lookup agrees with the tile containing
+                // each tile's center (where one exists).
+                for (tile, idx) in &actual {
+                    if tile.width() > 1.0 && tile.height() > 1.0 {
+                        let center = Point::new(
+                            tile.left() + tile.width() / 2.0,
+                            tile.top() + tile.height() / 2.0,
+                        );
+                        assert_eq!(
+                            treemap_find(&prefix, 0, items.len(), area, center),
+                            Some(*idx),
+                            "sizes {sizes:?} tile {idx}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

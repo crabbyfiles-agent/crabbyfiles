@@ -244,7 +244,10 @@ impl App {
     /// deepest columns are always on screen.
     pub(crate) fn column_layout(&self, w: f32, h: f32) -> (Vec<(usize, Rect)>, Option<Rect>) {
         let area = self.content_rect(w, h);
-        let show_preview = self.selected_entries().len() == 1 && !self.selected_entries()[0].is_dir;
+        // One scan/clone of the selection, not two: this runs
+        // per frame and per click/wheel in columns view.
+        let selected = self.selected_entries();
+        let show_preview = selected.len() == 1 && !selected[0].is_dir;
         let mut widths: Vec<f32> = self.columns.iter().map(|_| COL_W).collect();
         if show_preview {
             widths.push(PREVIEW_COL_W);
