@@ -2479,7 +2479,7 @@ impl AhoCorasick {
     }
 
     fn is_word_char(c: char) -> bool {
-        c.is_alphanumeric() || c == '_'
+        foundation::text::is_word_char(c)
     }
 
     /// Find all matches, including overlapping ones, in one
