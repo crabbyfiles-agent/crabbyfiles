@@ -22,6 +22,7 @@ pub enum ParticipantError {
     TooMany,
     FieldTooLarge,
     ControlCharacter,
+    InvalidExtraLine,
     MissingUid,
     UnterminatedComponent,
 }
@@ -43,6 +44,9 @@ impl fmt::Display for ParticipantError {
             }
             ParticipantError::ControlCharacter => {
                 write!(f, "participant input contains control characters")
+            }
+            ParticipantError::InvalidExtraLine => {
+                write!(f, "participant extra line is not a safe unknown property")
             }
             ParticipantError::MissingUid => write!(f, "PARTICIPANT component missing UID"),
             ParticipantError::UnterminatedComponent => {
@@ -351,6 +355,52 @@ pub fn parse_participants(raw: &str) -> ParticipantResult<Vec<Participant>> {
     Ok(out)
 }
 
+/// Modelled/structural property names an `extra` line may
+/// not carry: emitting one raw would overwrite the modelled
+/// field (or break the component) on round-trip.
+const MODELLED_PROPERTIES: [&str; 19] = [
+    "BEGIN",
+    "END",
+    "UID",
+    "PARTICIPANT-TYPE",
+    "CALENDAR-ADDRESS",
+    "EMAIL",
+    "NAME",
+    "DESCRIPTION",
+    "SUMMARY",
+    "LOCATION",
+    "GEO",
+    "COLOR",
+    "IMAGE",
+    "CONTACT",
+    "URL",
+    "STATUS",
+    "CREATED",
+    "DTSTAMP",
+    "LAST-MODIFIED",
+];
+
+/// An `extra` line is emitted raw, so it must be exactly one
+/// unknown property line: no CR/LF/control characters (line
+/// injection), no leading whitespace (continuation), a
+/// `NAME[;PARAMS]:value` shape with a token name, and not a
+/// modelled or structural name in any case.
+fn valid_extra_line(extra: &str) -> bool {
+    if extra.is_empty() || extra.starts_with([' ', '\t']) || extra.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let Some((name_params, _value)) = extra.split_once(':') else {
+        return false;
+    };
+    let name = name_params.split(';').next().unwrap_or("");
+    !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !MODELLED_PROPERTIES
+            .iter()
+            .any(|m| name.eq_ignore_ascii_case(m))
+        && !name.eq_ignore_ascii_case("SEQUENCE")
+}
+
 /// Write one participant component with CRLF line endings, escaped
 /// text values, and 75-octet folding.
 pub fn write_participant(p: &Participant) -> ParticipantResult<String> {
@@ -398,6 +448,23 @@ pub fn write_participant(p: &Participant) -> ParticipantResult<String> {
             .any(|e| e.len() > MAX_PARTICIPANT_FIELD_BYTES)
     {
         return Err(ParticipantError::FieldTooLarge);
+    }
+    if p.extra.iter().any(|e| !valid_extra_line(e)) {
+        return Err(ParticipantError::InvalidExtraLine);
+    }
+    // Modelled values are escaped, but a raw control
+    // character (or one inside a preserved participant
+    // type) would emit a line parse refuses; refuse here.
+    let type_text = p.participant_type.as_ref().map(|t| t.as_str());
+    if type_text.is_some_and(|t| t.chars().any(|c| c.is_control() || matches!(c, ':' | ';')))
+        || fields.into_iter().any(|(_, value)| {
+            value.is_some_and(|v| {
+                v.chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\r'))
+            })
+        })
+    {
+        return Err(ParticipantError::ControlCharacter);
     }
     let mut lines: Vec<String> = vec!["BEGIN:PARTICIPANT".to_string()];
     fn push(lines: &mut Vec<String>, name: &str, value: &str) {
@@ -680,6 +747,73 @@ mod tests {
         assert!(physical[1].starts_with(" \u{e9}"));
         assert!(physical.iter().all(|l| l.len() <= 75));
         assert!(!folded.ends_with("\r\n"));
+    }
+
+    #[test]
+    fn extra_lines_cannot_inject_or_overwrite() {
+        let base = Participant {
+            uid: "p-1".into(),
+            name: Some("Ada".into()),
+            ..Default::default()
+        };
+        for extra in [
+            // Second component smuggled in one extra.
+            "X-A:1\r\nEND:PARTICIPANT\r\nBEGIN:PARTICIPANT\r\nUID:p-2",
+            "X-A:1\nUID:p-2",
+            // Modelled/structural names overwrite or break.
+            "UID:p-2",
+            "uid:p-2",
+            "NAME:mallory",
+            "END:PARTICIPANT",
+            "BEGIN:PARTICIPANT",
+            "SEQUENCE:99",
+            "EMAIL;X=1:mallory@example.com",
+            // Continuation, control, and non-property shapes.
+            " X-A:1",
+            "X-A:1\u{1}",
+            "X-A",
+            ":value",
+            "X A:1",
+            "",
+        ] {
+            let p = Participant {
+                extra: vec![extra.to_string()],
+                ..base.clone()
+            };
+            assert_eq!(
+                write_participant(&p),
+                Err(ParticipantError::InvalidExtraLine),
+                "{extra:?}"
+            );
+        }
+        // A genuine unknown property still round-trips.
+        let p = Participant {
+            extra: vec!["X-CUSTOM-THING;X-P=1:kept".into()],
+            ..base.clone()
+        };
+        let written = write_participant(&p).unwrap();
+        let back = parse_participants(&written).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].uid, "p-1");
+        assert_eq!(back[0].extra, p.extra);
+        // Control characters in modelled fields / preserved
+        // type are refused on write, not emitted raw.
+        let p = Participant {
+            name: Some("Ada\u{1}Lovelace".into()),
+            ..base.clone()
+        };
+        assert_eq!(
+            write_participant(&p),
+            Err(ParticipantError::ControlCharacter)
+        );
+        let p = Participant {
+            participant_type: Some(ParticipantType::Other("X\r\nUID:p-2".into())),
+            ..base
+        };
+        assert_eq!(
+            write_participant(&p),
+            Err(ParticipantError::ControlCharacter)
+        );
     }
 
     #[test]

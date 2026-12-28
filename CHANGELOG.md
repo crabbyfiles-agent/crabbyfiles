@@ -10,10 +10,11 @@ version (currently 0.2.0, pre-release).
 
 AI-assisted. No new dependencies; CI off.
 
-- Mail: template placeholder scanning is lazy with an
-  examined-token budget and distinct cap, an over-cap
-  template body is not scanned, and `summary()` scans
-  placeholders once; OAuth `needs_refresh` saturates at
+- Mail: template placeholder scanning is lazy, exact
+  (no examined-token budget that could miss an unknown
+  past it) and distinct-capped, over-cap subject/body
+  are not scanned, and `summary()` scans placeholders
+  once with bounded display fields; OAuth `needs_refresh` saturates at
   i64 extremes; RTF skipped destinations inside
   depth-overflow groups restore the parent group's skip
   state when they close.
@@ -22,7 +23,11 @@ AI-assisted. No new dependencies; CI off.
   round-trips at the field cap, and parse checks line
   length before copying or uppercasing; over-long
   attendee addresses are refused and over-long delegates
-  dropped instead of truncated into a different identity;
+  dropped instead of truncated into a different identity,
+  on write as well as parse (`Attendee::to_ics_line` is
+  fallible; over-long organizers are omitted); PARTICIPANT
+  `extra` lines are validated on write so they cannot
+  inject lines/components or overwrite modelled fields;
   import apply reports truncation and counts excess items
   as skipped.
 - Regression tests pin each hostile input above.

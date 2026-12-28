@@ -185,7 +185,20 @@ impl Attendee {
     }
 
     /// Serialize as one (unfolded) `ATTENDEE` content line.
-    pub fn to_ics_line(&self) -> String {
+    /// `None` when the address is over-long: writing it
+    /// truncated would name a different person, so write
+    /// refuses whole like parse does. An over-long
+    /// `DELEGATED-TO` is dropped, also like parse.
+    pub fn to_ics_line(&self) -> Option<String> {
+        if self.address.contains('@') {
+            if sanitize_addr(&self.address).is_none() {
+                return None;
+            }
+        } else if self.address.chars().take(MAX_TEXT + 1).count() > MAX_TEXT {
+            // Name-only identity: CN truncation would merge
+            // distinct long names sharing a prefix.
+            return None;
+        }
         let mut line = String::from("ATTENDEE");
         if let Some(name) = &self.display_name {
             line.push_str(&format!(";CN={}", param_value(name)));
@@ -200,11 +213,12 @@ impl Attendee {
         if self.rsvp_requested {
             line.push_str(";RSVP=TRUE");
         }
-        if let Some(to) = &self.delegated_to {
-            line.push_str(&format!(";DELEGATED-TO=\"mailto:{}\"", sanitize_addr(to)));
+        if let Some(to) = self.delegated_to.as_deref().and_then(sanitize_addr) {
+            line.push_str(&format!(";DELEGATED-TO=\"mailto:{to}\""));
         }
         if self.address.contains('@') {
-            line.push_str(&format!(":mailto:{}", sanitize_addr(&self.address)));
+            // Checked above; `?` keeps the refusal total.
+            line.push_str(&format!(":mailto:{}", sanitize_addr(&self.address)?));
         } else {
             // Name-only attendee: keep the name in CN, empty value,
             // matching the existing writer's convention.
@@ -213,7 +227,7 @@ impl Attendee {
             }
             line.push(':');
         }
-        line
+        Some(line)
     }
 }
 
@@ -225,12 +239,17 @@ fn normalize_address(addr: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn sanitize_addr(addr: &str) -> String {
-    normalize_address(addr)
+/// Sanitised address, or `None` when it exceeds the cap:
+/// truncating an identity would silently name a different
+/// person (and merge distinct long addresses sharing a
+/// prefix), so over-long addresses are refused whole.
+fn sanitize_addr(addr: &str) -> Option<String> {
+    let clean: String = normalize_address(addr)
         .chars()
         .filter(|c| !c.is_control() && !matches!(c, ' ' | '"' | ';' | ':' | ','))
-        .take(MAX_TEXT)
-        .collect()
+        .take(MAX_TEXT + 1)
+        .collect();
+    (clean.chars().count() <= MAX_TEXT).then_some(clean)
 }
 
 /// Quote a parameter value when it contains `:` `;` `,` or `"`.
@@ -533,13 +552,16 @@ pub fn build_rsvp_reply(
     push(format!("DTEND:{}", utc_stamp(event.end)));
     push(format!("SEQUENCE:{}", event.sequence));
     push(format!("SUMMARY:{}", escape_text(&event.title)));
-    if !event.organizer.is_empty() && event.organizer.contains('@') {
-        push(format!(
-            "ORGANIZER:mailto:{}",
-            sanitize_addr(&event.organizer)
-        ));
+    if let Some(organizer) =
+        sanitize_addr(&event.organizer).filter(|_| event.organizer.contains('@'))
+    {
+        push(format!("ORGANIZER:mailto:{organizer}"));
     }
-    push(attendee.to_ics_line());
+    // An over-long attendee address is omitted rather than
+    // written truncated as a different person.
+    if let Some(line) = attendee.to_ics_line() {
+        push(line);
+    }
     if let Some(comment) = comment.filter(|c| !c.trim().is_empty()) {
         push(format!(
             "COMMENT:{}",
@@ -915,8 +937,8 @@ pub fn write_freebusy(
     push(format!("DTSTAMP:{}", utc_stamp(dtstamp_utc)));
     push(format!("DTSTART:{}", utc_stamp(range_start)));
     push(format!("DTEND:{}", utc_stamp(range_end)));
-    if owner_address.contains('@') {
-        push(format!("ORGANIZER:mailto:{}", sanitize_addr(owner_address)));
+    if let Some(owner) = sanitize_addr(owner_address).filter(|_| owner_address.contains('@')) {
+        push(format!("ORGANIZER:mailto:{owner}"));
     }
     for (start, end) in store.free_busy(range_start, range_end) {
         push(format!(
@@ -1015,10 +1037,63 @@ mod tests {
         assert_eq!(attendee.role, AttendeeRole::Optional);
         assert_eq!(attendee.partstat, PartStat::Tentative);
         assert!(attendee.rsvp_requested);
-        let back = parse_attendee_line(&attendee.to_ics_line()).unwrap();
+        let back = parse_attendee_line(&attendee.to_ics_line().unwrap()).unwrap();
         assert_eq!(back, attendee);
         assert!(parse_attendee_line("ATTENDEE:").is_none());
         assert!(parse_attendee_line("ORGANIZER:mailto:a@b.example").is_none());
+    }
+
+    #[test]
+    fn attendee_write_refuses_overlong_identity() {
+        // 500-char local part + long domain: parse refuses
+        // this whole, so write must not truncate it into a
+        // different, parseable person.
+        let long = format!("{}@example.com.evil.example", "a".repeat(500));
+        assert!(Attendee::new(long).to_ics_line().is_none());
+        // Distinct long addresses sharing a prefix must not
+        // serialize to byte-identical lines.
+        let a = Attendee::new(format!("{}@example.com.aaa", "a".repeat(500)));
+        let b = Attendee::new(format!("{}@example.com.bbb", "a".repeat(500)));
+        assert!(a.to_ics_line().is_none() && b.to_ics_line().is_none());
+        // Exactly at the cap writes and round-trips whole.
+        let exact = format!(
+            "{}@example.com",
+            "a".repeat(MAX_TEXT - "@example.com".len())
+        );
+        let line = Attendee::new(exact.clone()).to_ics_line().unwrap();
+        assert_eq!(parse_attendee_line(&line).unwrap().address, exact);
+        // Over-long delegate is dropped, attendee kept.
+        let mut attendee = Attendee::new("me@example.com");
+        attendee.delegated_to = Some(format!("{}@example.com", "d".repeat(600)));
+        let line = attendee.to_ics_line().unwrap();
+        assert!(!line.contains("DELEGATED-TO"), "{line}");
+        assert!(parse_attendee_line(&line).unwrap().delegated_to.is_none());
+        // Over-long organizer is omitted, not truncated, in
+        // both documents that emit one.
+        let mut event = Event::new(
+            "e1",
+            "cal",
+            "Planning",
+            dt(2026, 12, 20, 9, 0),
+            dt(2026, 12, 20, 10, 0),
+        );
+        event.organizer = format!("{}@example.com", "o".repeat(600));
+        let doc = build_rsvp_reply(
+            &event,
+            &Attendee::new("me@example.com"),
+            None,
+            dt(2026, 12, 18, 12, 0),
+        );
+        assert!(!doc.contains("ORGANIZER"), "{doc}");
+        let store = CalendarStore::default();
+        let doc = write_freebusy(
+            &store,
+            &event.organizer,
+            dt(2026, 12, 20, 0, 0),
+            dt(2026, 12, 21, 0, 0),
+            dt(2026, 12, 18, 12, 0),
+        );
+        assert!(!doc.contains("ORGANIZER"), "{doc}");
     }
 
     #[test]
