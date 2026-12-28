@@ -28,7 +28,7 @@
 //! diagnostics name the auth *method* only.
 
 use crate::contacts::{normalize_email, AddressBook, Contact};
-use crate::interop::{message_to_eml, messages_to_mbox, parse_mbox};
+use crate::interop::{message_to_eml, messages_to_mbox};
 use crate::productivity::SavedSearch;
 use crate::search_index::parse_query;
 use crate::{parse_json, Address, Json, MailStore, Message, SearchQuery, SyncState};
@@ -535,8 +535,22 @@ impl ImportPlan {
 /// Falls back to separator splitting (`parse_mbox`) when no
 /// Content-Length header is present. Returns raw messages.
 pub fn split_mbox_content_length(text: &str) -> Vec<String> {
-    if !text.to_ascii_lowercase().contains("\ncontent-length:") {
-        return parse_mbox(text).into_iter().map(|(raw, _)| raw).collect();
+    // Case-insensitive header search without lowercasing
+    // a copy of the whole import (up to 256 MiB), and the
+    // separator fallback is capped during the split:
+    // materialising every message before the plan cap
+    // let a separator-stuffed file build millions of
+    // messages that were then discarded.
+    let has_content_length = text.match_indices('\n').any(|(i, _)| {
+        text[i + 1..]
+            .get(..15)
+            .is_some_and(|h| h.eq_ignore_ascii_case("content-length:"))
+    });
+    if !has_content_length {
+        return crate::interop::parse_mbox_capped(text, MAX_IMPORT_PLAN_MESSAGES)
+            .into_iter()
+            .map(|(raw, _)| raw)
+            .collect();
     }
     let bytes = text.as_bytes();
     let mut out = Vec::new();
@@ -583,7 +597,17 @@ pub fn split_mbox_content_length(text: &str) -> Vec<String> {
             scan = end;
         }
         let msg_end = match content_length {
-            Some(n) => (body_start + n).min(bytes.len()),
+            // Saturating: a crafted Content-Length near
+            // usize::MAX overflowed the addition, and a
+            // length landing inside a multibyte char
+            // panicked the slice below.
+            Some(n) => {
+                let mut end = body_start.saturating_add(n).min(bytes.len());
+                while end > body_start && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                end
+            }
             None => {
                 // No length: next separator or EOF.
                 let mut next = bytes.len();
@@ -1444,6 +1468,40 @@ mod tests {
         book.add(sam, 1).unwrap();
         book.add(no_mail, 1).unwrap();
         book
+    }
+
+    #[test]
+    fn chief1111_mbox_split_capped_and_content_length_hostile() {
+        // Separator-stuffed fallback stops at the plan cap
+        // during the split, not after materialising all.
+        let mut mbox = String::new();
+        for i in 0..(MAX_IMPORT_PLAN_MESSAGES + 500) {
+            mbox.push_str(&format!(
+                "From a@b Mon Jan  1 00:00:00 2024\nSubject: {i}\n\nbody\n"
+            ));
+        }
+        assert_eq!(
+            split_mbox_content_length(&mbox).len(),
+            MAX_IMPORT_PLAN_MESSAGES
+        );
+        // Crafted Content-Length near usize::MAX must not
+        // overflow the end computation.
+        let huge =
+            "From a@b Mon Jan  1 00:00:00 2024\nContent-Length: 18446744073709551615\n\nbody";
+        let out = split_mbox_content_length(huge);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].contains("body"));
+        // Content-Length landing inside a multibyte char
+        // must not panic the slice.
+        let mid = "From a@b Mon Jan  1 00:00:00 2024\nContent-Length: 1\n\n\u{e9}x";
+        let out = split_mbox_content_length(mid);
+        assert!(!out.is_empty());
+        assert!(out[0].contains("Content-Length"));
+        // Header detection is case-insensitive without a
+        // lowercased copy of the whole import.
+        let upper = "From a@b Mon Jan  1 00:00:00 2024\nCONTENT-LENGTH: 4\n\nbodyFrom x\n";
+        let out = split_mbox_content_length(upper);
+        assert_eq!(out.len(), 2);
     }
 
     #[test]

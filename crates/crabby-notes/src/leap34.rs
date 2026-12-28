@@ -130,38 +130,26 @@ pub fn note_health(store: &Store, now: i64) -> NoteHealth {
         let age_days = now.saturating_sub(note.updated_at).max(0) / 86_400;
         if age_days >= STALE_DAYS && !note.archived {
             health.stale_notes += 1;
-            push(
-                &mut health,
-                note.id,
-                &note.title,
-                "stale",
-                || format!("not edited in {age_days} day(s)"),
-            );
+            push(&mut health, note.id, &note.title, "stale", || {
+                format!("not edited in {age_days} day(s)")
+            });
         }
         if note.tags.is_empty() {
             health.untagged_notes += 1;
         }
         if note.body.trim().is_empty() {
             health.empty_notes += 1;
-            push(
-                &mut health,
-                note.id,
-                &note.title,
-                "empty",
-                || "no body text".into(),
-            );
+            push(&mut health, note.id, &note.title, "empty", || {
+                "no body text".into()
+            });
         }
         if note.notebook_id.is_none() {
             health.unfiled_notes += 1;
         }
         if orphan_set.contains(&note.id) {
-            push(
-                &mut health,
-                note.id,
-                &note.title,
-                "orphan",
-                || "no inbound or outbound wiki links".into(),
-            );
+            push(&mut health, note.id, &note.title, "orphan", || {
+                "no inbound or outbound wiki links".into()
+            });
         }
     }
     // No counts accumulate in these two loops, so stop
@@ -172,28 +160,38 @@ pub fn note_health(store: &Store, now: i64) -> NoteHealth {
             if health.rows.len() >= MAX_HEALTH_ROWS {
                 break 'dup;
             }
-            push(
-                &mut health,
-                *id,
-                title,
-                "duplicate-title",
-                || {
-                    format!(
-                        "{} notes share this title; wiki links to it are ambiguous",
-                        ids.len()
-                    )
-                },
-            );
+            push(&mut health, *id, title, "duplicate-title", || {
+                format!(
+                    "{} notes share this title; wiki links to it are ambiguous",
+                    ids.len()
+                )
+            });
         }
     }
     if health.rows.len() < MAX_HEALTH_ROWS && !broken.is_empty() {
-        // First title per note id, indexed once:
-        // `store.note()` per broken target rescanned the
-        // vault (targets x notes). First match wins, as
-        // the scan did.
-        let mut title_by_id: HashMap<Id, &str> = HashMap::with_capacity(store.notes.len());
+        // Resolve titles only for the source notes whose
+        // rows will actually be emitted (at most the
+        // remaining row slots): indexing every note's
+        // title for as little as one remaining slot made
+        // the report pay vault-size hashing/allocation,
+        // while `store.note()` per target was targets x
+        // notes. One scan collects the needed first
+        // titles (first match wins, as the scan did) and
+        // stops once all are found.
+        let remaining = MAX_HEALTH_ROWS - health.rows.len();
+        let needed: HashSet<Id> = broken
+            .iter()
+            .filter_map(|(_, _, sources)| sources.first().copied())
+            .take(remaining)
+            .collect();
+        let mut title_by_id: HashMap<Id, &str> = HashMap::with_capacity(needed.len());
         for note in &store.notes {
-            title_by_id.entry(note.id).or_insert(note.title.as_str());
+            if needed.contains(&note.id) {
+                title_by_id.entry(note.id).or_insert(note.title.as_str());
+                if title_by_id.len() == needed.len() {
+                    break;
+                }
+            }
         }
         for (target, _resolution, sources) in &broken {
             if health.rows.len() >= MAX_HEALTH_ROWS {
@@ -201,18 +199,12 @@ pub fn note_health(store: &Store, now: i64) -> NoteHealth {
             }
             if let Some(first) = sources.first() {
                 let title = title_by_id.get(first).copied().unwrap_or_default();
-                push(
-                    &mut health,
-                    *first,
-                    title,
-                    "broken-link",
-                    || {
-                        format!(
-                            "[[{target}]] resolves to no note ({} source(s))",
-                            sources.len()
-                        )
-                    },
-                );
+                push(&mut health, *first, title, "broken-link", || {
+                    format!(
+                        "[[{target}]] resolves to no note ({} source(s))",
+                        sources.len()
+                    )
+                });
             }
         }
     }
@@ -754,7 +746,9 @@ mod tests {
             .filter(|r| r.verdict == "broken-link")
             .collect();
         assert!(!broken.is_empty());
-        assert!(broken.iter().all(|r| r.note_id == source || r.note_id == first));
+        assert!(broken
+            .iter()
+            .all(|r| r.note_id == source || r.note_id == first));
         // The missing-0 row sources from the first note.
         assert!(broken
             .iter()

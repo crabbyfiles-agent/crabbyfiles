@@ -239,9 +239,6 @@ fn caret_decode(value: &str) -> String {
     out
 }
 
-/// RFC 6868 caret encoding, the inverse of [`caret_decode`], for
-/// parameter values we emit (CN, TZID): quotes, newlines and carets
-/// can never break out of the parameter.
 /// Bounded warning sink: hostile documents can generate a
 /// warning per empty list item; storing them all before the
 /// final truncation is memory amplification.
@@ -251,6 +248,37 @@ fn push_warning(warnings: &mut Vec<String>, warning: String) {
     }
 }
 
+/// Like `push_warning` but the message is only formatted
+/// when it will be kept; returns false when dropped at
+/// the cap so callers can report truncation once.
+fn push_warning_lazy(warnings: &mut Vec<String>, warning: impl FnOnce() -> String) -> bool {
+    if warnings.len() < MAX_ICS_WARNINGS {
+        warnings.push(warning());
+        true
+    } else {
+        false
+    }
+}
+
+/// Bounded snippet of attacker text for warnings/errors:
+/// formatting a whole TZID/title (line cap 4 MiB) per item
+/// amplified a small document into gigabytes of warning
+/// text that the sink then dropped.
+fn warn_snippet(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.len() <= 128 {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        let mut end = 128;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        std::borrow::Cow::Owned(format!("{}...", &text[..end]))
+    }
+}
+
+/// RFC 6868 caret encoding, the inverse of [`caret_decode`], for
+/// parameter values we emit (CN, TZID): quotes, newlines and carets
+/// can never break out of the parameter.
 fn caret_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
@@ -982,9 +1010,10 @@ fn zone_for_tzid(
         }
         None => TimeZone::named(tzid),
     };
-    if zone.kind == TzKind::NamedUnresolved {
+    if zone.kind == TzKind::NamedUnresolved && warnings.len() < MAX_ICS_WARNINGS {
         push_warning(warnings, format!(
-            "line {line}: timezone {tzid:?} preserved but offset unresolved (not in embedded tz table and no VTIMEZONE definition); times shown as wall time"
+            "line {line}: timezone {:?} preserved but offset unresolved (not in embedded tz table and no VTIMEZONE definition); times shown as wall time",
+            warn_snippet(tzid)
         ));
     }
     zone
@@ -1346,6 +1375,7 @@ fn scan_vtimezones(
     warnings: &mut Vec<String>,
 ) -> Result<Vec<VTimeZone>, IcsError> {
     let mut definitions: Vec<VTimeZone> = Vec::new();
+    let mut definition_index: HashMap<String, usize> = HashMap::new();
     // Stack of component names; props collected for the innermost
     // VTIMEZONE / observance only.
     let mut stack: Vec<String> = Vec::new();
@@ -1422,17 +1452,15 @@ fn scan_vtimezones(
                 if let Some(definition) =
                     build_vtimezone(&tz_props, std::mem::take(&mut observances), warnings)
                 {
-                    if let Some(existing) =
-                        definitions.iter_mut().find(|d| d.tzid == definition.tzid)
-                    {
+                    if let Some(&idx) = definition_index.get(&definition.tzid) {
                         push_warning(
                             warnings,
                             format!(
                                 "duplicate VTIMEZONE for {:?}; keeping the last definition",
-                                definition.tzid
+                                warn_snippet(&definition.tzid)
                             ),
                         );
-                        *existing = definition;
+                        definitions[idx] = definition;
                     } else if definitions.len() >= 512 {
                         if !definitions_capped {
                             definitions_capped = true;
@@ -1442,6 +1470,7 @@ fn scan_vtimezones(
                             );
                         }
                     } else {
+                        definition_index.insert(definition.tzid.clone(), definitions.len());
                         definitions.push(definition);
                     }
                 }
@@ -2269,6 +2298,20 @@ fn build_event(
             if capped {
                 break;
             }
+            // Filtered params once per property: cloning them
+            // (a TZID can be ~1 MiB) into a synthetic Prop per
+            // date amplified one property into gigabytes.
+            let mut single = Prop {
+                line: p.line,
+                name: p.name.clone(),
+                params: p
+                    .params
+                    .iter()
+                    .filter(|(k, v)| !(k == "VALUE" && v.eq_ignore_ascii_case("PERIOD")))
+                    .cloned()
+                    .collect(),
+                value: String::new(),
+            };
             for item in p.value.split(',') {
                 // Cap during accumulation, not after sorting a
                 // hostile multi-million-item list.
@@ -2341,17 +2384,8 @@ fn build_event(
                     }
                     None => item,
                 };
-                let single = Prop {
-                    line: p.line,
-                    name: p.name.clone(),
-                    params: p
-                        .params
-                        .iter()
-                        .filter(|(k, v)| !(k == "VALUE" && v.eq_ignore_ascii_case("PERIOD")))
-                        .cloned()
-                        .collect(),
-                    value: item.to_string(),
-                };
+                single.value.clear();
+                single.value.push_str(item);
                 let mut decoded = decode_time_prop(&single, definitions, warnings)?;
                 // A zoned EXDATE/RDATE names an instant;
                 // occurrences are wall times in the DTSTART
@@ -2926,39 +2960,60 @@ pub fn merge_import(store: &mut CalendarStore, import: IcsImport) -> MergeReport
     report.calendar_id = target_id.clone();
     report.calendar_created = create_calendar;
 
-    let mut planned: Vec<Event> = Vec::new();
+    // Indexes once: rescanning the store per imported event
+    // was import x store (x3 scans), and merge warnings were
+    // uncapped with full titles formatted per event.
+    let mut uid_elsewhere: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut existing_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for e in &store.events {
+        existing_ids.insert(e.id.as_str());
+        if e.calendar_id != target_id {
+            uid_elsewhere.insert(e.uid());
+        }
+    }
+    // (event, already in store) decided during planning so
+    // the apply loop needs no borrowed store index.
+    let mut planned: Vec<(Event, bool)> = Vec::new();
     let mut planned_index: HashMap<String, usize> = HashMap::new();
+    let mut merge_warnings_dropped = 0usize;
     for mut event in import.events {
         for problem in event.validate() {
-            report
-                .warnings
-                .push(format!("imported {:?}: {problem}", event.title));
+            if !push_warning_lazy(&mut report.warnings, || {
+                format!("imported {:?}: {problem}", warn_snippet(&event.title))
+            }) {
+                merge_warnings_dropped += 1;
+            }
         }
-        if store
-            .events
-            .iter()
-            .any(|e| e.uid() == event.uid() && e.calendar_id != target_id)
-        {
-            report.warnings.push(format!(
-                "skipped {:?}: UID already exists in another calendar",
-                event.title
-            ));
+        if uid_elsewhere.contains(event.uid()) {
+            if !push_warning_lazy(&mut report.warnings, || {
+                format!(
+                    "skipped {:?}: UID already exists in another calendar",
+                    warn_snippet(&event.title)
+                )
+            }) {
+                merge_warnings_dropped += 1;
+            }
             continue;
         }
         event.calendar_id = target_id.clone();
         match planned_index.get(&event.id) {
             Some(&idx) => {
-                report.warnings.push(format!(
-                    "duplicate event {:?} in one import; kept the highest SEQUENCE revision",
-                    event.title
-                ));
-                if revision_supersedes(&event, &planned[idx]) {
-                    planned[idx] = event;
+                if !push_warning_lazy(&mut report.warnings, || {
+                    format!(
+                        "duplicate event {:?} in one import; kept the highest SEQUENCE revision",
+                        warn_snippet(&event.title)
+                    )
+                }) {
+                    merge_warnings_dropped += 1;
+                }
+                if revision_supersedes(&event, &planned[idx].0) {
+                    planned[idx].0 = event;
                 }
             }
             None => {
                 planned_index.insert(event.id.clone(), planned.len());
-                planned.push(event);
+                let existed = existing_ids.contains(event.id.as_str());
+                planned.push((event, existed));
             }
         }
     }
@@ -2966,13 +3021,18 @@ pub fn merge_import(store: &mut CalendarStore, import: IcsImport) -> MergeReport
     if create_calendar {
         store.add_calendar(import.calendar.clone());
     }
-    for event in planned {
-        if store.event(&event.id).is_some() {
+    for (event, existed) in planned {
+        if existed {
             report.updated += 1;
         } else {
             report.added += 1;
         }
         store.add_event(event);
+    }
+    if merge_warnings_dropped > 0 {
+        report.warnings.push(format!(
+            "further merge warnings truncated at {MAX_ICS_WARNINGS} ({merge_warnings_dropped} dropped)"
+        ));
     }
     report
 }
@@ -3101,12 +3161,18 @@ fn write_ics_method(
                 );
             }
         }
+        // First-wins lowercase-address map once per event:
+        // scanning partstats per attendee was 5000x5000.
+        let mut partstat_by_address: HashMap<String, &str> = HashMap::new();
+        for (address, partstat) in &event.attendee_partstats {
+            partstat_by_address
+                .entry(address.to_ascii_lowercase())
+                .or_insert(partstat.as_str());
+        }
         for attendee in &event.attendees {
-            let partstat = event
-                .attendee_partstats
-                .iter()
-                .find(|(a, _)| a.eq_ignore_ascii_case(attendee))
-                .map(|(_, p)| p.as_str());
+            let partstat = partstat_by_address
+                .get(&attendee.to_ascii_lowercase())
+                .copied();
             let partstat_param = match partstat {
                 Some(p) if matches!(p, "ACCEPTED" | "DECLINED" | "TENTATIVE" | "DELEGATED") => {
                     format!(";PARTSTAT={p}")
@@ -6775,5 +6841,18 @@ mod hostile_reference_tests {
                 assert_eq!(back, secs, "{text}");
             }
         }
+    }
+
+    #[test]
+    fn chief1241_push_warning_lazy_cap() {
+        let mut warnings = vec!["x".to_string(); MAX_ICS_WARNINGS];
+        let mut formatted = false;
+        let kept = push_warning_lazy(&mut warnings, || {
+            formatted = true;
+            "y".to_string()
+        });
+        assert!(!kept);
+        assert!(!formatted, "dropped warning must not be formatted");
+        assert_eq!(warnings.len(), MAX_ICS_WARNINGS);
     }
 }
