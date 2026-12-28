@@ -453,11 +453,7 @@ fn opt_mins(mins: Option<u32>) -> String {
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
-    match s {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
+    foundation::text::parse_bool(s)
 }
 
 fn parse_opt_mins(s: &str) -> Option<Option<u32>> {
