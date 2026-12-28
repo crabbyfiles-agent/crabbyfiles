@@ -12,7 +12,7 @@
 //! symlink / corrupt / oversized files are refused and
 //! bounds refuse rather than clamp.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -319,12 +319,38 @@ impl CrossRefsBook {
     /// Audit: dangling refs, duplicate labels, unreferenced
     /// targets, forward page jumps.
     pub fn findings(&self) -> Vec<String> {
+        // First-wins folded-id index, referenced-id set and
+        // (kind, folded label) groups built once instead of
+        // rescanning targets per reference, references per
+        // target, and every target pair for duplicate labels.
+        // Duplicate-id resolution stays first-match (as
+        // `target` scans), and duplicate-label lines keep
+        // their (i, j) order interleaved with each target's
+        // unreferenced line.
+        let mut by_folded_id: HashMap<String, &XrefTarget> = HashMap::new();
+        for target in &self.targets {
+            by_folded_id
+                .entry(target.id.to_ascii_lowercase())
+                .or_insert(target);
+        }
+        let referenced: HashSet<String> = self
+            .refs
+            .iter()
+            .map(|r| r.target_id.to_ascii_lowercase())
+            .collect();
+        let mut label_groups: HashMap<(&str, String), Vec<usize>> = HashMap::new();
+        for (i, target) in self.targets.iter().enumerate() {
+            label_groups
+                .entry((target.kind.as_str(), target.label.to_ascii_lowercase()))
+                .or_default()
+                .push(i);
+        }
         let mut lines = Vec::new();
         if self.targets.is_empty() && self.refs.is_empty() {
             lines.push("empty: no cross-reference targets or references recorded".into());
         }
         for reference in &self.refs {
-            if self.target(&reference.target_id).is_none() {
+            if !by_folded_id.contains_key(&reference.target_id.to_ascii_lowercase()) {
                 lines.push(format!(
                     "dangling: reference in {:?} (page {}) points at unrecorded target {:?}",
                     reference.source, reference.page, reference.target_id
@@ -332,19 +358,17 @@ impl CrossRefsBook {
             }
         }
         for (i, a) in self.targets.iter().enumerate() {
-            for b in &self.targets[i + 1..] {
-                if a.kind == b.kind && a.label.eq_ignore_ascii_case(&b.label) {
+            if let Some(group) = label_groups.get(&(a.kind.as_str(), a.label.to_ascii_lowercase()))
+            {
+                for &j in group.iter().filter(|&&j| j > i) {
+                    let b = &self.targets[j];
                     lines.push(format!(
                         "duplicate-label: targets {:?} and {:?} share the {} label {:?}",
                         a.id, b.id, a.kind, a.label
                     ));
                 }
             }
-            if !self
-                .refs
-                .iter()
-                .any(|r| r.target_id.eq_ignore_ascii_case(&a.id))
-            {
+            if !referenced.contains(&a.id.to_ascii_lowercase()) {
                 lines.push(format!(
                     "unreferenced: target {:?} ({:?}) is pointed at by no reference",
                     a.id, a.label
@@ -352,7 +376,7 @@ impl CrossRefsBook {
             }
         }
         for reference in &self.refs {
-            if let Some(target) = self.target(&reference.target_id) {
+            if let Some(target) = by_folded_id.get(&reference.target_id.to_ascii_lowercase()) {
                 if target.page > reference.page && target.kind != "heading" {
                     lines.push(format!(
                         "forward: reference in {:?} (page {}) points ahead to {:?} on page {}",
@@ -373,12 +397,20 @@ impl CrossRefsBook {
     /// Insert-reference plan: exact text per reference;
     /// dangling references are named and excluded.
     pub fn plan(&self) -> Vec<String> {
+        // First-wins folded-id index instead of a target scan
+        // per reference; resolution is unchanged.
+        let mut by_folded_id: HashMap<String, &XrefTarget> = HashMap::new();
+        for target in &self.targets {
+            by_folded_id
+                .entry(target.id.to_ascii_lowercase())
+                .or_insert(target);
+        }
         let mut lines = vec![format!(
             "Insert-reference plan for document {:?}:",
             self.document
         )];
         for reference in &self.refs {
-            match self.target(&reference.target_id) {
+            match by_folded_id.get(&reference.target_id.to_ascii_lowercase()) {
                 Some(target) => lines.push(format!(
                     "  in {:?} (page {}) insert {:?}",
                     reference.source,
@@ -728,5 +760,48 @@ mod tests {
             book.document = bad.into();
             assert!(book.validate().is_err(), "{bad:?} must refuse");
         }
+    }
+
+    #[test]
+    fn chief0641_findings_duplicate_id_first_wins_and_order() {
+        let book = CrossRefsBook {
+            document: "Doc".into(),
+            targets: vec![
+                XrefTarget {
+                    id: "Fig".into(),
+                    kind: "figure".into(),
+                    label: "Sales".into(),
+                    page: 9,
+                },
+                XrefTarget {
+                    id: "fig".into(),
+                    kind: "figure".into(),
+                    label: "SALES".into(),
+                    page: 2,
+                },
+                XrefTarget {
+                    id: "tab".into(),
+                    kind: "table".into(),
+                    label: "Sales".into(),
+                    page: 3,
+                },
+            ],
+            refs: vec![XrefRef {
+                source: "Intro".into(),
+                target_id: "FIG".into(),
+                page: 1,
+            }],
+        };
+        assert_eq!(
+            book.findings(),
+            vec![
+                "duplicate-label: targets \"Fig\" and \"fig\" share the figure label \"Sales\""
+                    .to_string(),
+                "unreferenced: target \"tab\" (\"Sales\") is pointed at by no reference"
+                    .to_string(),
+                "forward: reference in \"Intro\" (page 1) points ahead to \"Fig\" on page 9"
+                    .to_string(),
+            ]
+        );
     }
 }

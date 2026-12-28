@@ -4436,17 +4436,25 @@ impl Sheet {
     }
     /// Numeric values inside a rule range (finite only).
     fn cf_numbers(&self, rule: &CfRule) -> Vec<f64> {
-        let mut out = Vec::new();
-        for row in rule.lo.row..=rule.hi.row {
-            for col in rule.lo.col..=rule.hi.col {
-                if let CellValue::Number(n) = self.value(CellAddr::new(col, row)) {
-                    if n.is_finite() {
-                        out.push(n);
-                    }
-                }
-            }
-        }
-        out
+        // Iterate the value cache instead of the declared
+        // range: `value` reads only the cache, so empty
+        // range cells contribute nothing, and a rule pushed
+        // directly into the pub `cf_rules` (bypassing the
+        // range cap at `add_cf_rule`) cannot force a
+        // whole-grid scan per aggregate evaluation. Sorted
+        // back into the old row-major order so float sums
+        // and thresholds see identical input order.
+        let mut found: Vec<(u32, u32, f64)> = self
+            .cache
+            .iter()
+            .filter(|(addr, _)| rule.contains(**addr))
+            .filter_map(|(addr, value)| match value {
+                CellValue::Number(n) if n.is_finite() => Some((addr.row, addr.col, *n)),
+                _ => None,
+            })
+            .collect();
+        found.sort_by_key(|&(row, col, _)| (row, col));
+        found.into_iter().map(|(_, _, n)| n).collect()
     }
     /// Evaluate a CellIs operand / formula text at `addr`:
     /// formula text is translated from the rule's top-left
@@ -4515,14 +4523,15 @@ impl Sheet {
                     return false;
                 }
                 let key = cf_value_key(&value);
+                // Cache iteration, not the declared range
+                // (see `cf_numbers`); the empty key is
+                // distinct from every present value's key.
                 let mut count = 0usize;
-                'scan: for row in rule.lo.row..=rule.hi.row {
-                    for col in rule.lo.col..=rule.hi.col {
-                        if cf_value_key(&self.value(CellAddr::new(col, row))) == key {
-                            count += 1;
-                            if count > 1 {
-                                break 'scan; // both answers decided
-                            }
+                for (addr, cached) in &self.cache {
+                    if rule.contains(*addr) && cf_value_key(cached) == key {
+                        count += 1;
+                        if count > 1 {
+                            break; // both answers decided
                         }
                     }
                 }
@@ -4834,12 +4843,9 @@ impl Sheet {
             CfKind::Duplicate { unique } => {
                 let mut freq: std::collections::HashMap<String, usize> =
                     std::collections::HashMap::new();
-                for row in rule.lo.row..=rule.hi.row {
-                    for col in rule.lo.col..=rule.hi.col {
-                        let v = self.value(CellAddr::new(col, row));
-                        if !matches!(v, CellValue::Empty) {
-                            *freq.entry(cf_value_key(&v)).or_default() += 1;
-                        }
+                for (addr, v) in &self.cache {
+                    if rule.contains(*addr) && !matches!(v, CellValue::Empty) {
+                        *freq.entry(cf_value_key(v)).or_default() += 1;
                     }
                 }
                 return freq
@@ -4882,15 +4888,29 @@ impl Sheet {
             }
             _ => {}
         }
-        let mut count = 0;
-        for row in rule.lo.row..=rule.hi.row {
-            for col in rule.lo.col..=rule.hi.col {
-                if self.cf_matches(rule, CellAddr::new(col, row)) {
-                    count += 1;
+        // Every non-Formula kind matches only present
+        // (cached) values -- empties match nothing -- so
+        // count over the cache instead of the declared
+        // range. A Formula rule can match empty cells
+        // address-by-address, so it keeps the range scan
+        // (bounded by the range cap for rules added through
+        // `add_cf_rule`).
+        if matches!(rule.kind, CfKind::Formula(_)) {
+            let mut count = 0;
+            for row in rule.lo.row..=rule.hi.row {
+                for col in rule.lo.col..=rule.hi.col {
+                    if self.cf_matches(rule, CellAddr::new(col, row)) {
+                        count += 1;
+                    }
                 }
             }
+            return count;
         }
-        count
+        self.cache
+            .keys()
+            .filter(|addr| rule.contains(**addr))
+            .filter(|addr| self.cf_matches(rule, **addr))
+            .count()
     }
     /// Merged ranges, normalized inclusive (top-left,
     /// bottom-right) pairs sorted by anchor, non-overlapping,
@@ -22214,5 +22234,51 @@ mod lane3_pinning_tests {
         assert_eq!(s.display(CellAddr::parse("A3").unwrap()), "0");
         s.set(CellAddr::parse("A4").unwrap(), "=MODE(1,2,3)");
         assert_eq!(s.display(CellAddr::parse("A4").unwrap()), "#N/A");
+    }
+
+    #[test]
+    fn chief0641_cf_counts_over_huge_declared_range_use_cache() {
+        // A rule constructed directly (pub fields, bypassing
+        // the add-time range cap) over the whole grid: counts
+        // come from the few cached values, empties match
+        // nothing for non-Formula kinds, and a Formula rule
+        // still matches empty cells in a small range.
+        let mut s = Sheet::new("t");
+        let a = |t: &str| CellAddr::parse(t).unwrap();
+        s.set(a("A1"), "5");
+        s.set(a("A2"), "5");
+        s.set(a("B1"), "9");
+        let huge = |kind: CfKind| CfRule {
+            lo: a("A1"),
+            hi: CellAddr::new(16_383, 1_048_575),
+            kind,
+            style: CfStyle::default(),
+            stop_if_true: false,
+        };
+        assert_eq!(
+            s.cf_match_count(&huge(CfKind::Duplicate { unique: false })),
+            2
+        );
+        assert_eq!(
+            s.cf_match_count(&huge(CfKind::Duplicate { unique: true })),
+            1
+        );
+        assert_eq!(
+            s.cf_match_count(&huge(CfKind::AboveAverage {
+                below: false,
+                equal: false
+            })),
+            1
+        );
+        assert!(s.cf_matches(&huge(CfKind::Duplicate { unique: false }), a("A1")));
+        assert!(!s.cf_matches(&huge(CfKind::Duplicate { unique: false }), a("B1")));
+        let formula = CfRule {
+            lo: a("A1"),
+            hi: a("C1"),
+            kind: CfKind::Formula("TRUE".into()),
+            style: CfStyle::default(),
+            stop_if_true: false,
+        };
+        assert_eq!(s.cf_match_count(&formula), 3);
     }
 }

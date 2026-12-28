@@ -1613,7 +1613,22 @@ impl Document {
     }
     pub fn to_markdown(&self) -> String {
         let mut out = String::new();
-        for (i, block) in self.blocks.iter().enumerate() {
+        // Numbered-list counters per level in one pass
+        // instead of `list_number(i)` rescanning every
+        // preceding block per numbered paragraph (quadratic
+        // on a long list). A numbered block at level l
+        // resets shallower counters, increments its own and
+        // leaves deeper ones; any other block resets all --
+        // exactly `list_number`'s restart rule.
+        let mut counters = [0usize; 256];
+        for block in &self.blocks {
+            match block {
+                Block::Para(p) if p.list == ListKind::Numbered => {
+                    counters[..usize::from(p.level)].fill(0);
+                    counters[usize::from(p.level)] += 1;
+                }
+                _ => counters.fill(0),
+            }
             match block {
                 Block::Para(p) => {
                     let prefix = match (p.style, p.list) {
@@ -1623,7 +1638,7 @@ impl Document {
                         (ParaStyle::Quote, _) => "> ",
                         (_, ListKind::Bullet) => "- ",
                         (_, ListKind::Numbered) => {
-                            out.push_str(&format!("{}. ", self.list_number(i).unwrap_or(1)));
+                            out.push_str(&format!("{}. ", counters[usize::from(p.level)].max(1)));
                             ""
                         }
                         _ => "",
@@ -2494,5 +2509,47 @@ mod tests {
         let pages: usize = doc.para(0).unwrap().text().parse().unwrap();
         assert!(pages >= 2, "{pages}");
         assert!(!doc.insert_page_field(0, FieldKind::TocTitle));
+    }
+
+    #[test]
+    fn chief0641_markdown_numbering_levels_match_list_number() {
+        // Deeper items restart shallower counters (b is 1
+        // again) and a shallower item does not restart
+        // deeper ones (b1 continues a1/a2); a plain
+        // paragraph resets everything. Markdown numbers
+        // must equal `list_number` at every block.
+        let mut doc = Document::new("t");
+        let num = |s: &str, level: u8| {
+            let mut p = Paragraph::new(s);
+            p.list = ListKind::Numbered;
+            p.level = level;
+            Block::Para(p)
+        };
+        doc.blocks = vec![
+            num("a", 0),
+            num("a1", 1),
+            num("a2", 1),
+            num("b", 0),
+            num("b1", 1),
+            Block::Para(Paragraph::new("break")),
+            num("c", 1),
+            num("d", 0),
+        ];
+        let md = doc.to_markdown();
+        for (i, expected) in [
+            (0, "1. a"),
+            (1, "1. a1"),
+            (2, "2. a2"),
+            (3, "1. b"),
+            (4, "3. b1"),
+            (6, "1. c"),
+            (7, "1. d"),
+        ] {
+            assert!(md.contains(expected), "{md}");
+            assert_eq!(
+                doc.list_number(i).map(|n| n.to_string()),
+                expected.split('.').next().map(str::to_string)
+            );
+        }
     }
 }

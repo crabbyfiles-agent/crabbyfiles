@@ -1686,37 +1686,60 @@ pub fn plan_uninstall(
     }
 
     // Orphans: requirements of the removal set that no
-    // remaining installed app requires. Iterated, because
-    // removing an orphan can orphan its own requirements.
-    loop {
-        let mut orphans: BTreeMap<String, String> = BTreeMap::new();
-        for removed in removal.keys() {
-            if let Some(deps) = requires.get(removed) {
-                for dep in deps {
-                    if removal.contains_key(dep) {
-                        continue;
-                    }
-                    let still_needed = dependents
-                        .get(dep)
-                        .is_some_and(|ds| ds.iter().any(|d| !removal.contains_key(d)));
-                    if !still_needed {
-                        orphans
-                            .entry(dep.clone())
-                            .or_insert_with(|| removed.clone());
+    // remaining installed app requires. Layered by round
+    // with a remaining-dependent count per app instead of
+    // rescanning the whole removal set (and each
+    // requirement's dependents) per round -- a chain
+    // orphaned one app per round, cubic overall. Round
+    // membership and attribution are unchanged: an app
+    // orphans in the round its last dependent enters the
+    // removal set, attributed to the smallest removed
+    // dependent (the old scan visited removal keys in
+    // sorted order and kept the first).
+    {
+        let mut remaining_dependents: BTreeMap<&str, usize> = dependents
+            .iter()
+            // Total dependents; each is decremented once when
+            // it enters the removal frontier, so zero means
+            // every dependent is being removed.
+            .map(|(dep, ds)| (dep.as_str(), ds.len()))
+            .collect();
+        let mut frontier: Vec<String> = removal.keys().cloned().collect();
+        loop {
+            let mut orphans: Vec<String> = Vec::new();
+            for removed in &frontier {
+                if let Some(deps) = requires.get(removed) {
+                    for dep in deps {
+                        if removal.contains_key(dep) {
+                            continue;
+                        }
+                        if let Some(count) = remaining_dependents.get_mut(dep.as_str()) {
+                            *count -= 1;
+                            if *count == 0 {
+                                orphans.push(dep.clone());
+                            }
+                        }
                     }
                 }
             }
-        }
-        if orphans.is_empty() {
-            break;
-        }
-        if policy.remove_orphans {
-            for (orphan, by) in orphans {
-                removal.insert(orphan, UninstallReason::OrphanedBy(by));
+            if orphans.is_empty() {
+                break;
             }
-        } else {
-            plan.kept_orphans = orphans.keys().cloned().collect();
-            break;
+            orphans.sort();
+            if policy.remove_orphans {
+                for orphan in &orphans {
+                    let by = dependents[orphan.as_str()]
+                        .iter()
+                        .next()
+                        .expect("an orphan has a removed dependent")
+                        .clone();
+                    removal.insert(orphan.clone(), UninstallReason::OrphanedBy(by));
+                }
+                frontier = orphans;
+            } else {
+                plan.kept_orphans = orphans;
+                break;
+            }
         }
     }
 
@@ -1737,41 +1760,62 @@ pub fn plan_uninstall(
     plan.warnings.dedup();
 
     // Removal order: dependents first. Kahn over the removal
-    // set with alphabetical tie-break; a cycle blocks.
+    // set with alphabetical tie-break; a cycle blocks. The
+    // ready set is maintained by unplaced-dependent counts
+    // instead of rescanning every removal key and its
+    // dependents per placed app (quadratic on a chain);
+    // the greedy smallest-ready order is unchanged.
     let mut ordered: Vec<PlannedUninstall> = Vec::new();
-    let mut placed: BTreeSet<String> = BTreeSet::new();
-    while placed.len() < removal.len() {
-        let next = removal
+    {
+        let mut unplaced_dependents: BTreeMap<&str, usize> = removal
             .keys()
-            .filter(|id| !placed.contains(*id))
-            .find(|id| {
-                // Ready when every dependent inside the removal
-                // set is already placed.
-                dependents.get(*id).is_none_or(|ds| {
-                    ds.iter()
-                        .filter(|d| removal.contains_key(*d))
-                        .all(|d| placed.contains(d))
-                })
+            .map(|id| {
+                (
+                    id.as_str(),
+                    dependents
+                        .get(id)
+                        .map(|ds| ds.iter().filter(|d| removal.contains_key(*d)).count())
+                        .unwrap_or(0),
+                )
             })
-            .cloned();
-        let Some(id) = next else {
+            .collect();
+        let mut ready: std::collections::BTreeSet<&str> = unplaced_dependents
+            .iter()
+            .filter(|(_, &count)| count == 0)
+            .map(|(&id, _)| id)
+            .collect();
+        while let Some(id) = ready.iter().next().copied() {
+            ready.remove(id);
+            ordered.push(PlannedUninstall {
+                version: installed_map[id].clone(),
+                reason: removal[id].clone(),
+                app_id: id.to_string(),
+            });
+            if let Some(deps) = requires.get(id) {
+                for dep in deps {
+                    if let Some(count) = unplaced_dependents.get_mut(dep.as_str()) {
+                        *count -= 1;
+                        if *count == 0 {
+                            ready.insert(dep.as_str());
+                        }
+                    }
+                }
+            }
+        }
+        if ordered.len() < removal.len() {
+            let placed: std::collections::HashSet<&str> =
+                ordered.iter().map(|p| p.app_id.as_str()).collect();
             let stuck: Vec<&str> = removal
                 .keys()
-                .filter(|id| !placed.contains(*id))
                 .map(String::as_str)
+                .filter(|id| !placed.contains(id))
                 .collect();
             plan.blockers.push(format!(
                 "dependency cycle among installed apps: {}",
                 stuck.join(", ")
             ));
             return plan;
-        };
-        placed.insert(id.clone());
-        ordered.push(PlannedUninstall {
-            version: installed_map[id.as_str()].clone(),
-            reason: removal[&id].clone(),
-            app_id: id,
-        });
+        }
     }
     plan.ordered = ordered;
     plan
@@ -2224,6 +2268,54 @@ mod tests {
             plan.ordered[3].reason,
             UninstallReason::OrphanedBy(ref by) if by == "lib"
         ));
+    }
+
+    #[test]
+    fn chief0641_uninstall_orphan_attribution_and_cycle_stuck() {
+        let installed = inst(&["alpha", "zeta", "shared", "base"]);
+        let relations = vec![
+            urel("zeta", &["shared"]),
+            urel("alpha", &["shared"]),
+            urel("shared", &["base"]),
+        ];
+        let policy = UninstallPolicy {
+            cascade_dependents: false,
+            remove_orphans: true,
+        };
+        let plan = plan_uninstall(
+            &["zeta".into(), "alpha".into()],
+            &installed,
+            &relations,
+            &[],
+            &policy,
+        );
+        assert!(plan.can_proceed(), "{:?}", plan.blockers);
+        let ids: Vec<&str> = plan.ordered.iter().map(|a| a.app_id.as_str()).collect();
+        assert_eq!(ids, vec!["alpha", "zeta", "shared", "base"]);
+        // Shared orphans only once both dependents go, and is
+        // attributed to the smallest removed dependent.
+        assert!(matches!(
+            plan.ordered[2].reason,
+            UninstallReason::OrphanedBy(ref by) if by == "alpha"
+        ));
+        assert!(matches!(
+            plan.ordered[3].reason,
+            UninstallReason::OrphanedBy(ref by) if by == "shared"
+        ));
+        // Cycle inside the removal set names both, sorted.
+        let installed = inst(&["a", "b"]);
+        let relations = vec![urel("a", &["b"]), urel("b", &["a"])];
+        let plan = plan_uninstall(
+            &["b".into(), "a".into()],
+            &installed,
+            &relations,
+            &[],
+            &UninstallPolicy::default(),
+        );
+        assert_eq!(
+            plan.blockers,
+            vec!["dependency cycle among installed apps: a, b".to_string()]
+        );
     }
 
     #[test]
