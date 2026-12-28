@@ -37,6 +37,12 @@ pub const STORAGE_FILE: &str = "web-storage.txt";
 #[derive(Default)]
 struct Store {
     origins: BTreeMap<String, BTreeMap<String, String>>,
+    /// Running entry count across origins, maintained on
+    /// load/set/remove/clear so the entry-cap check in
+    /// `storage_set` is O(1) instead of rescanning every
+    /// origin per new-key insert (quadratic toward the cap
+    /// after a hostile load).
+    entry_count: usize,
     dir: Option<PathBuf>,
 }
 
@@ -67,6 +73,7 @@ pub fn origin_for_url(url: &str) -> Option<String> {
 pub fn open_web_storage(dir: &Path) -> std::io::Result<()> {
     let mut loaded = Store {
         origins: BTreeMap::new(),
+        entry_count: 0,
         dir: Some(dir.to_path_buf()),
     };
     let read = (|| -> std::io::Result<String> {
@@ -138,6 +145,7 @@ pub fn open_web_storage(dir: &Path) -> std::io::Result<()> {
                     loaded.origins.entry(origin).or_default().insert(key, value);
                 }
             }
+            loaded.entry_count = entry_count;
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
@@ -255,8 +263,7 @@ pub fn storage_set(origin: &str, key: &str, value: &str) -> Result<(), String> {
         .origins
         .get(origin)
         .is_some_and(|entries| entries.contains_key(key));
-    if is_new && store.origins.values().map(|e| e.len()).sum::<usize>() >= MAX_STORAGE_ENTRIES_TOTAL
-    {
+    if is_new && store.entry_count >= MAX_STORAGE_ENTRIES_TOTAL {
         return Err("localStorage entry-count quota exceeded".to_string());
     }
     store
@@ -264,24 +271,39 @@ pub fn storage_set(origin: &str, key: &str, value: &str) -> Result<(), String> {
         .entry(origin.to_string())
         .or_default()
         .insert(key.to_string(), value.to_string());
+    if is_new {
+        store.entry_count += 1;
+    }
     store.save();
     Ok(())
 }
 
 pub fn storage_remove(origin: &str, key: &str) {
     let mut store = lock();
-    if let Some(entries) = store.origins.get_mut(origin) {
-        entries.remove(key);
-        if entries.is_empty() {
-            store.origins.remove(origin);
-        }
+    let existed = store.origins.contains_key(origin);
+    let removed = store
+        .origins
+        .get_mut(origin)
+        .is_some_and(|entries| entries.remove(key).is_some());
+    if removed {
+        store.entry_count = store.entry_count.saturating_sub(1);
+    }
+    if store
+        .origins
+        .get(origin)
+        .is_some_and(|entries| entries.is_empty())
+    {
+        store.origins.remove(origin);
+    }
+    if existed {
         store.save();
     }
 }
 
 pub fn storage_clear_origin(origin: &str) {
     let mut store = lock();
-    if store.origins.remove(origin).is_some() {
+    if let Some(entries) = store.origins.remove(origin) {
+        store.entry_count = store.entry_count.saturating_sub(entries.len());
         store.save();
     }
 }
@@ -298,17 +320,15 @@ pub fn storage_keys(origin: &str) -> Vec<String> {
 /// counts. Values are never returned here.
 pub fn storage_counts() -> (usize, usize) {
     let store = lock();
-    (
-        store.origins.len(),
-        store.origins.values().map(|e| e.len()).sum(),
-    )
+    (store.origins.len(), store.entry_count)
 }
 
 /// Remove all origins. Returns entries removed.
 pub fn clear_web_storage() -> usize {
     let mut store = lock();
-    let removed: usize = store.origins.values().map(|e| e.len()).sum();
+    let removed = store.entry_count;
     store.origins.clear();
+    store.entry_count = 0;
     store.save();
     removed
 }
@@ -340,6 +360,37 @@ mod tests {
             Some(big.len())
         );
         storage_clear_origin("https://dup.example");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entry_cap_pinned_on_load_and_set_paths() {
+        let dir = std::env::temp_dir().join(format!("storage-entry-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut text = String::new();
+        for i in 0..MAX_STORAGE_ENTRIES_TOTAL {
+            text.push_str(&format!("https://cap.example\tk{i}\t\n"));
+        }
+        // One past the cap on load: dropped.
+        text.push_str("https://cap.example\tover\tv\n");
+        std::fs::write(dir.join(STORAGE_FILE), text).unwrap();
+        open_web_storage(&dir).unwrap();
+        assert_eq!(storage_counts().1, MAX_STORAGE_ENTRIES_TOTAL);
+        assert_eq!(storage_get("https://cap.example", "over"), None);
+        // New key at cap refused; replacing existing allowed.
+        assert!(storage_set("https://cap.example", "new", "v").is_err());
+        assert!(storage_set("https://other.example", "new", "v").is_err());
+        storage_set("https://cap.example", "k0", "v").unwrap();
+        // Removing frees exactly one slot.
+        storage_remove("https://cap.example", "k0");
+        storage_set("https://cap.example", "new", "v").unwrap();
+        assert_eq!(storage_counts().1, MAX_STORAGE_ENTRIES_TOTAL);
+        // Clearing the origin frees all its slots.
+        storage_clear_origin("https://cap.example");
+        assert_eq!(storage_counts().1, 0);
+        storage_set("https://cap.example", "a", "1").unwrap();
+        storage_clear_origin("https://cap.example");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
