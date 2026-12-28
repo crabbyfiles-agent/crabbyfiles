@@ -36,6 +36,24 @@ pub const MAX_FAVICON_CANDIDATES: usize = 8;
 /// Base64 ceiling for the stored PNG thumbnail. A 48x48 PNG
 /// is far below this; the cap stops profile bloat.
 pub const MAX_FAVICON_B64_CHARS: usize = 96 * 1024;
+/// Aggregate byte budget across retained discovery
+/// candidates: enough for the final candidate cap at the
+/// per-candidate data: ceiling, no more.
+pub const MAX_FAVICON_CANDIDATE_BYTES_TOTAL: usize =
+    MAX_FAVICON_CANDIDATES * (MAX_FAVICON_BYTES / 3 * 4 + 1024);
+
+type CandidateScore = (u32, i64, u32, usize);
+
+/// Prune retained candidates to the best 64 by score;
+/// returns aggregate retained URL bytes.
+fn prune_candidates(best: &mut std::collections::HashMap<String, CandidateScore>) -> usize {
+    let mut kept: Vec<(String, CandidateScore)> = best.drain().collect();
+    kept.sort_by(|a, b| a.1.cmp(&b.1));
+    kept.truncate(64);
+    let retained = kept.iter().map(|(url, _)| url.len()).sum();
+    *best = kept.into_iter().collect();
+    retained
+}
 
 /// A captured favicon: re-encoded PNG thumbnail plus the
 /// provenance needed to label it honestly in the UI.
@@ -207,8 +225,8 @@ pub fn discover_candidates(doc: &Document) -> Vec<String> {
     // the top 8 unless it reappears with a better tuple
     // (which re-inserts it) -- so pruning past 512 entries
     // down to the best 64 changes nothing observable.
-    type Score = (u32, i64, u32, usize);
-    let mut best: std::collections::HashMap<String, Score> = std::collections::HashMap::new();
+    let mut best: std::collections::HashMap<String, CandidateScore> =
+        std::collections::HashMap::new();
     let mut order = 0usize;
     // Iterative preorder walk (same visit/order sequence as
     // the old recursion, whose depth a hostile DOM could
@@ -263,10 +281,7 @@ pub fn discover_candidates(doc: &Document) -> Vec<String> {
                                 None => {
                                     best.insert(url, score);
                                     if best.len() > 512 {
-                                        let mut kept: Vec<(String, Score)> = best.drain().collect();
-                                        kept.sort_by(|a, b| a.1.cmp(&b.1));
-                                        kept.truncate(64);
-                                        best = kept.into_iter().collect();
+                                        prune_candidates(&mut best);
                                     }
                                 }
                             }
@@ -282,7 +297,7 @@ pub fn discover_candidates(doc: &Document) -> Vec<String> {
             }
         }
     }
-    let mut scored: Vec<(Score, String)> =
+    let mut scored: Vec<(CandidateScore, String)> =
         best.into_iter().map(|(url, score)| (score, url)).collect();
     scored.sort_by(|a, b| a.0.cmp(&b.0));
     scored
@@ -623,6 +638,25 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_aggregate_byte_budget() {
+        // 100 distinct near-cap data: candidates: pruning
+        // must bound aggregate retained bytes, not only
+        // the entry count, and keep the best-scored.
+        let mut best: std::collections::HashMap<String, CandidateScore> =
+            std::collections::HashMap::new();
+        for i in 0..100usize {
+            let url = format!("data:image/png;base64,{}", "A".repeat(100_000 - i));
+            best.insert(url, (0, 0, 0, i));
+        }
+        let retained = prune_candidates(&mut best);
+        assert!(
+            retained <= MAX_FAVICON_CANDIDATE_BYTES_TOTAL,
+            "retained {retained} over aggregate budget"
+        );
+        assert!(best.values().any(|score| score.3 == 0));
+    }
 
     #[test]
     fn chief1111_candidate_byte_cap() {
