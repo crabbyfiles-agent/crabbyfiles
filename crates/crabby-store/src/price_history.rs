@@ -389,8 +389,10 @@ impl PriceHistory {
         // low/high span only the latest currency.
         struct AppPrices<'a> {
             latest: &'a PriceObservation,
-            // (currency, low, high) per currency seen.
-            ranges: Vec<(&'a str, u64, u64)>,
+            // (low, high) per currency seen; keyed map so a
+            // hand-built book with many distinct currencies
+            // stays linear (ranges order is never output).
+            ranges: std::collections::HashMap<&'a str, (u64, u64)>,
         }
         let mut apps: Vec<(&str, AppPrices<'_>)> = Vec::new();
         let mut app_index: std::collections::HashMap<&str, usize> =
@@ -409,7 +411,7 @@ impl PriceHistory {
                         observation.app_id.as_str(),
                         AppPrices {
                             latest: observation,
-                            ranges: Vec::new(),
+                            ranges: std::collections::HashMap::new(),
                         },
                     ));
                     apps.len() - 1
@@ -419,29 +421,19 @@ impl PriceHistory {
             if observation.observed_unix >= entry.latest.observed_unix {
                 entry.latest = observation;
             }
-            match entry
+            let range = entry
                 .ranges
-                .iter_mut()
-                .find(|(currency, _, _)| *currency == observation.currency)
-            {
-                Some((_, low, high)) => {
-                    *low = (*low).min(observation.price_cents);
-                    *high = (*high).max(observation.price_cents);
-                }
-                None => entry.ranges.push((
-                    observation.currency.as_str(),
-                    observation.price_cents,
-                    observation.price_cents,
-                )),
-            }
+                .entry(observation.currency.as_str())
+                .or_insert((observation.price_cents, observation.price_cents));
+            range.0 = range.0.min(observation.price_cents);
+            range.1 = range.1.max(observation.price_cents);
         }
         for (app_id, entry) in &apps {
             let latest = entry.latest;
             let (low, high) = entry
                 .ranges
-                .iter()
-                .find(|(currency, _, _)| *currency == latest.currency)
-                .map(|(_, low, high)| (*low, *high))
+                .get(latest.currency.as_str())
+                .copied()
                 .unwrap_or((0, 0));
             lines.push(format!(
                 "{}: current {}, lowest {}, highest {}",
