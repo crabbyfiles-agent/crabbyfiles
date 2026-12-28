@@ -321,15 +321,15 @@ impl ExplorerSettings {
         ];
         // Canonical export (proof24): valid paths only,
         // first twin wins, capped.
-        let mut seen_paths: Vec<&str> = Vec::new();
+        let mut seen_paths: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for entry in self.folder_views.entries.iter().filter(|e| {
             if seen_paths.len() >= MAX_FOLDER_VIEWS
                 || !valid_path(&e.path)
-                || seen_paths.contains(&e.path.as_str())
+                || seen_paths.contains(e.path.as_str())
             {
                 return false;
             }
-            seen_paths.push(&e.path);
+            seen_paths.insert(&e.path);
             true
         }) {
             lines.push(format!(
@@ -360,7 +360,11 @@ impl ExplorerSettings {
         // silently overwriting the earlier persisted view.
         // Tracked across the whole parse so eviction past the
         // cap cannot resurrect a duplicate either (proof17).
-        let mut seen_folder_views: Vec<String> = Vec::new();
+        // HashSet, not a Vec scan: a 256 KiB text can carry
+        // tens of thousands of folder_view lines, and the
+        // linear contains made parsing quadratic in lines.
+        let mut seen_folder_views: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -408,10 +412,9 @@ impl ExplorerSettings {
                         // (proof24): a later valid twin must
                         // not surrender-claim it.
                         let path = unesc(value.split(':').next().unwrap_or(""));
-                        if seen_folder_views.contains(&path) {
+                        if !seen_folder_views.insert(path.clone()) {
                             return None;
                         }
-                        seen_folder_views.push(path.clone());
                         let parts: Vec<&str> = value.split(':').collect();
                         if parts.len() != 4 {
                             return None;
@@ -1026,5 +1029,42 @@ mod proof24_tests {
         let (back, skipped) = ExplorerSettings::from_text(&s.to_text()).unwrap();
         assert_eq!(back.folder_views.entries.len(), 1);
         assert_eq!(skipped, 0, "to_text emitted duplicate/control folder views");
+    }
+}
+
+#[cfg(test)]
+mod chief0311_tests {
+    use super::*;
+
+    #[test]
+    fn chief0311_folder_view_dedup_first_wins() {
+        let mut s = ExplorerSettings::default();
+        for _ in 0..50 {
+            s.folder_views.entries.push(FolderViewEntry {
+                path: "/home/u/docs".into(),
+                view_mode: FolderViewMode::Details,
+                sort_key: SortKey::Name,
+                ascending: true,
+            });
+        }
+        let text = s.to_text();
+        assert_eq!(text.matches("explorer.folder_view=").count(), 1, "{text}");
+        // Parse: first row wins, repeats counted skipped; a
+        // malformed first row still claims its path.
+        let mut input = String::from(
+            "explorer.folder_view=/a:details:name:true\nexplorer.folder_view=/a:icons:size:false\n",
+        );
+        for _ in 0..200 {
+            input.push_str("explorer.folder_view=/a:icons:size:false\n");
+        }
+        input
+            .push_str("explorer.folder_view=/b:bogus\nexplorer.folder_view=/b:details:name:true\n");
+        let (back, skipped) = ExplorerSettings::from_text(&input).unwrap();
+        assert_eq!(back.folder_views.entries.len(), 1);
+        assert_eq!(
+            back.folder_views.entries[0].view_mode,
+            FolderViewMode::Details
+        );
+        assert_eq!(skipped, 203);
     }
 }
