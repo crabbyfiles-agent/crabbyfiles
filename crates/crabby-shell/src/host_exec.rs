@@ -172,6 +172,16 @@ pub(crate) fn ensure_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Write a scoped executor state file: create the scoped
+/// parent directory first, then write atomically at 0600.
+/// Shared by the host-leg modules.
+pub fn write_scoped(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        ensure_dir(parent)?;
+    }
+    write_atomic_0600(path, text)
+}
+
 fn sanitize(detail: &str) -> String {
     detail
         .chars()
@@ -3298,6 +3308,29 @@ mod tests {
         assert!(ensure_dir(&file.join("child"))
             .unwrap_err()
             .contains("is not a directory"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_scoped_creates_parent_and_refuses_unscoped() {
+        let base = temp_dir("write-scoped");
+        let nested = base.join("a").join("b").join("state.txt");
+        write_scoped(&nested, "one\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "one\n");
+        // Overwrite in place through the same scoped parent.
+        write_scoped(&nested, "two\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "two\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&nested).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // A relative parent refuses in ensure_dir's vocabulary
+        // before any write is attempted.
+        assert!(write_scoped(Path::new("relative/state.txt"), "x")
+            .unwrap_err()
+            .contains("is not absolute"));
         let _ = std::fs::remove_dir_all(&base);
     }
 
