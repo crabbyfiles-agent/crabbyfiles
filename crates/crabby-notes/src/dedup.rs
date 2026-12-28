@@ -297,12 +297,8 @@ pub fn find_duplicates(store: &Store, threshold_milli: u32) -> Result<DedupRepor
 
     // Clusters: union-find over exact + near links.
     let mut parent: Vec<usize> = (0..scanned.len()).collect();
-    fn find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
+    fn find(parent: &mut [usize], x: usize) -> usize {
+        foundation::checksum::union_find(parent, x)
     }
     for (i, j) in exact_links.iter().chain(near_links.iter()) {
         let (ri, rj) = (find(&mut parent, *i), find(&mut parent, *j));
