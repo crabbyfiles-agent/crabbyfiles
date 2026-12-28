@@ -1290,6 +1290,28 @@ mod tests {
         assert_eq!(head.matches("\r\n").count(), 9, "{head}");
     }
 
+    #[test]
+    fn subprotocol_crlf_cannot_smuggle_header() {
+        // `subprotocols` is a pub field: a post-construction
+        // mutation (upstream bug) must not interpolate CR/LF
+        // or non-token bytes into the request head.
+        let mut hs =
+            ClientHandshake::with_key("wss://e.com/chat", &["chat".into()], None, "k".into())
+                .unwrap();
+        hs.subprotocols = vec![
+            "chat".into(),
+            "x\r\nInjected: 4".into(),
+            "a b".into(),
+            "a,b".into(),
+        ];
+        let head = String::from_utf8(hs.request_head(None, None)).unwrap();
+        assert!(!head.contains("\r\nInjected"), "{head}");
+        assert!(
+            head.contains("Sec-WebSocket-Protocol: chat\r\n"),
+            "{head}"
+        );
+    }
+
     fn server_frame(fin: bool, opcode: Opcode, payload: &[u8]) -> Vec<u8> {
         encode_frame(Role::Server, fin, opcode, payload, None).unwrap()
     }
