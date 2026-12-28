@@ -638,18 +638,32 @@ impl KeyboardSettings {
 
     /// Pairs of enabled shortcuts claiming the same chord.
     pub fn conflicts(&self) -> Vec<(&Shortcut, &Shortcut)> {
-        let mut out = Vec::new();
-        for (i, a) in self.shortcuts.iter().enumerate() {
-            if !a.enabled {
-                continue;
+        // Group by chord first (chief1111): the pairwise
+        // scan was quadratic in the pub shortcut list even
+        // when no two chords matched. Pair output itself is
+        // inherently pairwise for a shared chord; pairs are
+        // re-sorted into the old (first, second) index
+        // order, so the result is identical.
+        let mut by_chord: std::collections::HashMap<&KeyChord, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (i, s) in self.shortcuts.iter().enumerate() {
+            if s.enabled {
+                by_chord.entry(&s.chord).or_default().push(i);
             }
-            for b in self.shortcuts.iter().skip(i + 1) {
-                if b.enabled && a.chord == b.chord {
-                    out.push((a, b));
+        }
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for idxs in by_chord.values() {
+            for (a, &i) in idxs.iter().enumerate() {
+                for &j in &idxs[a + 1..] {
+                    pairs.push((i, j));
                 }
             }
         }
-        out
+        pairs.sort_unstable();
+        pairs
+            .into_iter()
+            .map(|(i, j)| (&self.shortcuts[i], &self.shortcuts[j]))
+            .collect()
     }
 }
 
@@ -1287,15 +1301,13 @@ impl InputSettings {
                 format!("shortcuts {:?} and {:?} both claim {}", a.id, b.id, a.chord),
             );
         }
-        let mut ids: Vec<&str> = Vec::new();
+        let mut ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for s in &self.keyboard.shortcuts {
-            if ids.contains(&s.id.as_str()) {
+            if !ids.insert(s.id.as_str()) {
                 err(
                     "keyboard.shortcuts",
                     format!("duplicate shortcut id {:?}", s.id),
                 );
-            } else {
-                ids.push(s.id.as_str());
             }
         }
 
@@ -2907,5 +2919,49 @@ mod chief0641_tests {
         let (s, warnings) = InputSettings::from_config_text(&text);
         assert!(s.agent.enabled);
         assert!(warnings.iter().any(|w| w.contains("duplicate key")));
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    fn shortcut(id: &str, chord: &str, enabled: bool) -> Shortcut {
+        Shortcut {
+            id: id.into(),
+            chord: KeyChord::parse(chord).unwrap(),
+            action: "act".into(),
+            enabled,
+        }
+    }
+
+    #[test]
+    fn chief1111_conflicts_pair_order_and_disabled() {
+        let mut k = KeyboardSettings::default();
+        k.shortcuts = vec![
+            shortcut("a", "Ctrl+Alt+A", true),
+            shortcut("b", "Ctrl+Alt+B", true),
+            shortcut("c", "Ctrl+Alt+A", true),
+            shortcut("d", "Ctrl+Alt+B", true),
+            shortcut("e", "Ctrl+Alt+A", true),
+            shortcut("f", "Ctrl+Alt+A", false),
+        ];
+        let pairs: Vec<(&str, &str)> = k
+            .conflicts()
+            .iter()
+            .map(|(a, b)| (a.id.as_str(), b.id.as_str()))
+            .collect();
+        assert_eq!(pairs, [("a", "c"), ("a", "e"), ("b", "d"), ("c", "e")]);
+        // Distinct chords at scale: no pairs.
+        k.shortcuts = (0..2000)
+            .map(|i| {
+                shortcut(
+                    &format!("s{i}"),
+                    &format!("Ctrl+Alt+F{}", i % 12 + 1),
+                    i < 12,
+                )
+            })
+            .collect();
+        assert!(k.conflicts().is_empty());
     }
 }

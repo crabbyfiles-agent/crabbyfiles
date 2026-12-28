@@ -284,7 +284,11 @@ impl Reviews {
                 ReviewState::Approved => {
                     summary.approved += 1;
                     stars_total += u64::from(review.stars);
-                    summary.distribution[usize::from(review.stars - 1)] += 1;
+                    // Directly constructed stars outside 1..=5
+                    // must not panic this read path.
+                    if (1..=5).contains(&review.stars) {
+                        summary.distribution[usize::from(review.stars - 1)] += 1;
+                    }
                 }
                 ReviewState::Pending => summary.pending += 1,
                 ReviewState::Flagged => summary.flagged += 1,
@@ -688,6 +692,28 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&home);
     }
+    #[test]
+    fn chief1111_summary_for_invalid_stars_no_panic() {
+        let mut book = Reviews::default();
+        book.entries.push(Review {
+            id: "app#ada#1".into(),
+            app_id: "app".into(),
+            author: "Ada".into(),
+            stars: 0,
+            title: "T".into(),
+            body: "B".into(),
+            at_unix: 1,
+            state: ReviewState::Approved,
+            helpful: 0,
+        });
+        let app = "app".to_string();
+        let summary = book.summary_for(&app);
+        assert_eq!(summary.distribution, [0; 5]);
+        book.entries[0].stars = 6;
+        let summary = book.summary_for(&app);
+        assert_eq!(summary.distribution, [0; 5]);
+    }
+
     #[test]
     fn chief1441_decode_refuses_oversized_input_by_name() {
         let over = "x".repeat(MAX_REVIEWS_BYTES + 1);

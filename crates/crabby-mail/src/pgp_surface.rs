@@ -1186,7 +1186,11 @@ pub fn normalize_fingerprint_input(input: &str) -> Option<String> {
         .chars()
         .filter(|c| !matches!(c, ' ' | '-' | ':' | '\t' | '\r' | '\n'))
         .collect();
-    if cleaned.len() > 2 && cleaned[..2].eq_ignore_ascii_case("0x") {
+    if cleaned.len() > 2
+        && cleaned
+            .get(..2)
+            .is_some_and(|p| p.eq_ignore_ascii_case("0x"))
+    {
         cleaned = cleaned[2..].to_string();
     }
     let cleaned = cleaned.to_ascii_uppercase();
@@ -2820,6 +2824,19 @@ mod tests {
             list_help: None,
             list_subscribe: None,
         }
+    }
+
+    #[test]
+    fn chief1111_fingerprint_multibyte_input_no_panic() {
+        // Byte 2 inside a multibyte char panicked the old
+        // cleaned[..2] prefix check.
+        assert_eq!(normalize_fingerprint_input("\u{e9}abc"), None);
+        assert_eq!(normalize_fingerprint_input("\u{1f600}0123456789"), None);
+        let hex = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            normalize_fingerprint_input(&format!("0x{hex}")).as_deref(),
+            Some("0123456789ABCDEF0123456789ABCDEF01234567")
+        );
     }
 
     #[test]

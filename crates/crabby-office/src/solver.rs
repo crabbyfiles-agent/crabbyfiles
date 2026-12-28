@@ -90,7 +90,7 @@ impl SolverModel {
             ));
         }
         for v in [self.target, self.low, self.high] {
-            if v.abs() > 1_000_000_000 {
+            if v.unsigned_abs() > 1_000_000_000 {
                 return Err("solver value over bound; refusing".into());
             }
         }
@@ -468,6 +468,10 @@ mod tests {
     #[test]
     fn bounds_refuse() {
         assert!(SolverBook::parse_spec("S", "0", "X|max|0|U|10|1|simplex|ready").is_err());
+        assert!(
+            SolverBook::parse_spec("S", "0", "X|max|-9223372036854775808|U|0|5|simplex|ready")
+                .is_err()
+        );
         assert!(SolverBook::parse_spec("password=x", "", "").is_err());
     }
     #[test]

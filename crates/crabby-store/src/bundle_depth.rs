@@ -384,12 +384,22 @@ impl BundleDepthBook {
                     entry.bundle_id, entry.state
                 ));
             }
+            // Checked before any mutation: a hand-built
+            // paid=u64::MAX wrapped to 0 in release and passed
+            // the post-mutation cap validation, silently
+            // zeroing the paid amount; refusing after pushing
+            // the owned item would still mutate the book.
+            let paid = entry
+                .paid_cents
+                .checked_add(entry.pending_cents)
+                .filter(|total| *total <= MAX_PRICE_CENTS)
+                .ok_or("bundle depth price out of range; refusing")?;
             let added = entry.pending.clone();
             entry.owned_items.push(added.clone());
             if (entry.owned_items.len() as u64) > entry.total_items {
                 entry.total_items = entry.owned_items.len() as u64;
             }
-            entry.paid_cents += entry.pending_cents;
+            entry.paid_cents = paid;
             entry.state = "updated".into();
             entry.pending = "-".into();
             entry.pending_cents = 0;
@@ -758,6 +768,40 @@ mod tests {
         assert!(findings.contains("update-pending: bundle"), "{findings}");
         assert!(!book.plan().is_empty());
         assert!(book.lines(50).join("\n").contains("model only"));
+    }
+    #[test]
+    fn chief1111_apply_update_paid_wrap_refused() {
+        let entry = |paid: u64, pending: u64| BundleDepthEntry {
+            bundle_id: "pack".into(),
+            title: "Pack".into(),
+            currency: "USD".into(),
+            paid_cents: paid,
+            owned_items: vec!["a".into()],
+            total_items: 2,
+            state: "update-pending".into(),
+            pending: "b".into(),
+            pending_cents: pending,
+        };
+        let mut book = BundleDepthBook {
+            library: "L".into(),
+            entries: vec![entry(u64::MAX, 1)],
+        };
+        assert!(book.apply_record("apply-update:pack").is_err());
+        assert_eq!(book.entries[0].paid_cents, u64::MAX, "book unchanged");
+        assert_eq!(book.entries[0].owned_items, vec!["a".to_string()]);
+        assert_eq!(book.entries[0].state, "update-pending");
+        // Boundary: exactly at cap succeeds, cap+1 refuses.
+        let mut book = BundleDepthBook {
+            library: "L".into(),
+            entries: vec![entry(MAX_PRICE_CENTS - 1, 1)],
+        };
+        book.apply_record("apply-update:pack").unwrap();
+        assert_eq!(book.entries[0].paid_cents, MAX_PRICE_CENTS);
+        let mut book = BundleDepthBook {
+            library: "L".into(),
+            entries: vec![entry(MAX_PRICE_CENTS, 1)],
+        };
+        assert!(book.apply_record("apply-update:pack").is_err());
     }
     #[test]
     fn bounds_duplicates_and_secrets_refuse() {

@@ -1722,7 +1722,12 @@ impl SoundSettings {
                 errors.push(SoundError::EmptyName("per-app display name"));
             }
         }
-        if !devices.is_empty() {
+        // Only build the device index when some stored id will
+        // actually be checked against it.
+        let any_device_check = self.output_device_id.is_some()
+            || self.input_device_id.is_some()
+            || self.per_app.iter().any(|a| a.output_device_id.is_some());
+        if !devices.is_empty() && any_device_check {
             // First device per id, indexed once: checking every
             // per-app output device with a linear find was
             // per_app x devices. First match wins, as `find` did.
@@ -7518,5 +7523,50 @@ mod chief0741_tests {
             })
             .collect();
         assert_eq!(dups, ["a", "a", "b"]);
+    }
+}
+
+#[cfg(test)]
+mod chief1011_tests {
+    use super::*;
+
+    #[test]
+    fn chief1011_device_by_id_duplicate_first_wins() {
+        // Duplicate device ids in the enumerated list: the
+        // first device wins the index, as the old linear
+        // `find` did. Exercised through a validate path that
+        // actually checks devices (non-empty list, stored id
+        // present), both ways round.
+        let mut s = SoundSettings::default();
+        s.output_device_id = Some("dup".into());
+        let out_first = [
+            AudioDevice::new("dup", "Out", Direction::Output),
+            AudioDevice::new("dup", "In", Direction::Input),
+        ];
+        assert!(
+            s.validate(&out_first).is_empty(),
+            "{:?}",
+            s.validate(&out_first)
+        );
+        let in_first = [
+            AudioDevice::new("dup", "In", Direction::Input),
+            AudioDevice::new("dup", "Out", Direction::Output),
+        ];
+        let errors = s.validate(&in_first);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(matches!(
+            &errors[0],
+            SoundError::WrongDirection { device } if device == "dup"
+        ));
+        // Per-app ids check against the same first-wins index.
+        let mut s = SoundSettings::default();
+        let mut app = PerAppVolume::new("a", "A");
+        app.output_device_id = Some("dup".into());
+        s.per_app.push(app);
+        assert!(s.validate(&out_first).is_empty());
+        assert_eq!(s.validate(&in_first).len(), 1);
+        // No stored ids: devices are not consulted at all.
+        let s = SoundSettings::default();
+        assert!(s.validate(&in_first).is_empty());
     }
 }

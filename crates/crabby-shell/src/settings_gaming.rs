@@ -1079,7 +1079,11 @@ pub struct GameProfile {
 }
 
 impl GameProfile {
-    fn validate(&self, compat_ids: &[String], errors: &mut Vec<ValidationError>) {
+    fn validate(
+        &self,
+        compat_ids: &std::collections::HashSet<&str>,
+        errors: &mut Vec<ValidationError>,
+    ) {
         if !is_slug(&self.id) {
             errors.push(ValidationError::new(
                 "game.id",
@@ -1107,7 +1111,7 @@ impl GameProfile {
             }
         }
         if let Some(id) = &self.compat_profile_id {
-            if !compat_ids.iter().any(|c| c == id) {
+            if !compat_ids.contains(id.as_str()) {
                 errors.push(ValidationError::new(
                     "game.compat_profile_id",
                     "references an unknown compat profile",
@@ -1581,18 +1585,19 @@ impl GamingSettings {
                 "must contain 1..=32 profiles",
             ));
         }
-        let mut compat_ids: Vec<String> = Vec::new();
+        // Hash sets (chief1111): validate() runs over the
+        // pub lists past their caps, so the Vec contains
+        // scans (and a clone per profile) were quadratic on
+        // a forged config. Duplicate errors still fire per
+        // repeat occurrence, in list order.
+        let mut compat_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for p in &self.compat_profiles {
-            if compat_ids.contains(&p.id) {
+            if !compat_ids.insert(p.id.as_str()) {
                 e.push(ValidationError::new("compat.id", "duplicate profile id"));
             }
-            compat_ids.push(p.id.clone());
             p.validate(&mut e);
         }
-        if !compat_ids
-            .iter()
-            .any(|id| id == &self.default_compat_profile_id)
-        {
+        if !compat_ids.contains(self.default_compat_profile_id.as_str()) {
             e.push(ValidationError::new(
                 "default_compat_profile_id",
                 "references an unknown compat profile",
@@ -1603,12 +1608,11 @@ impl GamingSettings {
         if self.games.len() > MAX_GAME_PROFILES {
             e.push(ValidationError::new("games", "at most 64 game profiles"));
         }
-        let mut game_ids: Vec<&str> = Vec::new();
+        let mut game_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for g in &self.games {
-            if game_ids.contains(&g.id.as_str()) {
+            if !game_ids.insert(g.id.as_str()) {
                 e.push(ValidationError::new("game.id", "duplicate game id"));
             }
-            game_ids.push(&g.id);
             g.validate(&compat_ids, &mut e);
         }
 
@@ -1945,6 +1949,16 @@ impl GamingSettings {
         let mut cfg = Self::default();
         let mut compat: Vec<CompatProfile> = Vec::new();
         let mut games: Vec<GameProfile> = Vec::new();
+        // Bounded distinct collection (chief1111):
+        // normalized() keeps the first profile/game per id
+        // and truncates to the caps, so only the first
+        // MAX_* distinct ids can survive. Collecting every
+        // compat=/game= line first materialised a hostile
+        // file whole (env/args included) before that cap.
+        let mut compat_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut games_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut saw_compat = false;
+        let mut saw_game = false;
         // First value wins per scalar key (matching
         // settings_accounts): an appended duplicate must not
         // enable the agent, drop confirmation, or flip a deny
@@ -2096,13 +2110,23 @@ impl GamingSettings {
                 "fps_limiter.frame_pacing" => set_bool!(cfg.fps_limiter.frame_pacing),
                 "default_compat_profile_id" => cfg.default_compat_profile_id = v.into(),
                 "compat" => {
-                    if let Some(p) = parse_compat_line(v) {
-                        compat.push(p);
+                    if compat.len() < MAX_COMPAT_PROFILES {
+                        if let Some(p) = parse_compat_line(v) {
+                            saw_compat = true;
+                            if compat_seen.insert(p.id.clone()) {
+                                compat.push(p);
+                            }
+                        }
                     }
                 }
                 "game" => {
-                    if let Some(g) = parse_game_line(v) {
-                        games.push(g);
+                    if games.len() < MAX_GAME_PROFILES {
+                        if let Some(g) = parse_game_line(v) {
+                            saw_game = true;
+                            if games_seen.insert(g.id.clone()) {
+                                games.push(g);
+                            }
+                        }
                     }
                 }
                 "agent.enabled" => set_bool!(cfg.agent.enabled),
@@ -2132,10 +2156,10 @@ impl GamingSettings {
                 }
             }
         }
-        if !compat.is_empty() {
+        if saw_compat {
             cfg.compat_profiles = compat;
         }
-        if !games.is_empty() {
+        if saw_game {
             cfg.games = games;
         }
         cfg.normalized()
@@ -4298,5 +4322,49 @@ mod chief0641_tests {
         text.push_str("agent.enabled=true\nagent.enabled=false\n");
         let cfg = GamingSettings::parse(&text);
         assert!(cfg.agent.enabled);
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_parse_collects_first_distinct_profiles_only() {
+        // Duplicate flood first, then distinct profiles past
+        // the caps: first distinct ids win, caps hold, and
+        // a later duplicate cannot replace the first copy.
+        let mut text = String::new();
+        for _ in 0..5000 {
+            text.push_str("compat=native|Native|native||false|false|none|||\n");
+            text.push_str("game=g0|Game0|g0.exe|auto|||\n");
+        }
+        for i in 1..100 {
+            text.push_str(&format!("compat=p{i}|P{i}|native||false|false|none|||\n"));
+            text.push_str(&format!("game=g{i}|Game{i}|g{i}.exe|auto|||\n"));
+        }
+        text.push_str("compat=native|Hijack|native||false|false|none|||\n");
+        let cfg = GamingSettings::parse(&text);
+        assert_eq!(cfg.compat_profiles.len(), MAX_COMPAT_PROFILES);
+        assert_eq!(cfg.compat_profiles[0].name, "Native");
+        assert_eq!(cfg.compat_profiles[31].id, "p31");
+        assert_eq!(cfg.games.len(), MAX_GAME_PROFILES);
+        assert_eq!(cfg.games[63].id, "g63");
+        // Validate duplicate errors fire per repeat.
+        let mut forged = GamingSettings::default();
+        forged.games = vec![
+            forged.games.first().cloned().unwrap_or(GameProfile {
+                id: "g".into(),
+                title: "G".into(),
+                executable: "g.exe".into(),
+                gpu: GpuPreference::Auto,
+                fps_override: None,
+                compat_profile_id: None,
+                game_mode_override: None,
+            });
+            3
+        ];
+        let errors = forged.validate();
+        assert_eq!(errors.iter().filter(|e| e.field == "game.id").count(), 2);
     }
 }

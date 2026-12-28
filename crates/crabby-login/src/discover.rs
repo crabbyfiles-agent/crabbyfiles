@@ -326,11 +326,17 @@ pub(crate) fn euid() -> u32 {
 /// spelling like `/tmp/../usr/share/...` is judged by where
 /// it lands, not how it is spelled.
 fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
+    use std::path::Component;
+    // Component stack, rebuilt once at the end: asking the
+    // accumulated PathBuf for its last component per `..`
+    // rescanned every component, quadratic on a deep path
+    // with many parent runs.
+    let mut prefix: Option<std::ffi::OsString> = None;
+    let mut rooted = false;
+    let mut stack: Vec<std::ffi::OsString> = Vec::new();
     for comp in path.components() {
-        use std::path::Component;
         match comp {
-            Component::RootDir => out.push("/"),
+            Component::RootDir => rooted = true,
             Component::CurDir => {}
             Component::ParentDir => {
                 // `..` pops a real component; at the root it
@@ -338,16 +344,25 @@ fn lexical_normalize(path: &Path) -> PathBuf {
                 // with nothing to pop it is preserved —
                 // dropping it would judge `../usr` as `usr`
                 // and lose where the path actually lands.
-                let last_is_normal = matches!(out.components().last(), Some(Component::Normal(_)));
-                if last_is_normal {
-                    out.pop();
-                } else if !out.has_root() {
-                    out.push("..");
+                if stack.last().is_some_and(|last| last != "..") {
+                    stack.pop();
+                } else if !rooted {
+                    stack.push("..".into());
                 }
             }
-            Component::Normal(part) => out.push(part),
-            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::Normal(part) => stack.push(part.to_os_string()),
+            Component::Prefix(p) => prefix = Some(p.as_os_str().to_os_string()),
         }
+    }
+    let mut out = PathBuf::new();
+    if let Some(prefix) = prefix {
+        out.push(prefix);
+    }
+    if rooted {
+        out.push("/");
+    }
+    for part in stack {
+        out.push(part);
     }
     out
 }
@@ -4313,5 +4328,47 @@ mod login10_tests {
         // Numeric statuses keep their honest Debug.
         let shown = format!("{:?}", PasswdParseStatus::default());
         assert!(shown.contains("truncated"), "{shown}");
+    }
+}
+
+#[cfg(test)]
+mod chief1141_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn chief1141_lexical_normalize_deep_parent_runs() {
+        // Many normal components then many `..`: linear stack
+        // walk, exact same result as component popping.
+        let mut deep = PathBuf::from("/usr/share");
+        for i in 0..5_000 {
+            deep.push(format!("d{i}"));
+        }
+        for _ in 0..5_000 {
+            deep.push("..");
+        }
+        assert_eq!(lexical_normalize(&deep), PathBuf::from("/usr/share"));
+        assert_eq!(
+            lexical_normalize(Path::new("/tmp/../usr/share")),
+            PathBuf::from("/usr/share")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("/../../etc")),
+            PathBuf::from("/etc")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("../usr/share")),
+            PathBuf::from("../usr/share")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("a/b/../../c")),
+            PathBuf::from("c")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("a/../../../c")),
+            PathBuf::from("../../c")
+        );
+        assert_eq!(lexical_normalize(Path::new("/")), PathBuf::from("/"));
+        assert_eq!(lexical_normalize(Path::new("a/./b")), PathBuf::from("a/b"));
     }
 }

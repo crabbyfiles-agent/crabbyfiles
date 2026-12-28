@@ -105,7 +105,7 @@ pub mod productivity;
 pub use productivity::{
     snooze_until, PendingSend, RenderedTemplate, ReplyTemplate, SavedSearch, Signature,
     SnoozePreset, SnoozeQueue, SnoozedMessage, UndoSendQueue, MAX_SAVED_SEARCHES,
-    UNDO_SEND_WINDOW_SECS,
+    MAX_SNOOZED_ID_BYTES, MAX_SNOOZED_MESSAGES, UNDO_SEND_WINDOW_SECS,
 };
 
 pub mod wiring;
@@ -485,8 +485,8 @@ pub use threading::{
 pub use i18n::{folder_label, tr, Locale};
 pub use interop::{
     message_invite, message_to_eml, messages_to_mbox, parse_calendar_invite, parse_mbox,
-    rfc2822_date, rsvp_draft, unsubscribe_actions, CalendarInvite, ImportReport, Rsvp,
-    UnsubscribeAction, MAX_IMPORT_BYTES, MAX_IMPORT_MESSAGES,
+    parse_mbox_capped, rfc2822_date, rsvp_draft, unsubscribe_actions, CalendarInvite, ImportReport,
+    Rsvp, UnsubscribeAction, MAX_IMPORT_BYTES, MAX_IMPORT_MESSAGES,
 };
 
 pub use agent::{
@@ -11313,12 +11313,7 @@ impl BitWriter {
 }
 
 fn lit_code(sym: u16) -> (u32, u32) {
-    match sym {
-        0..=143 => (0x30 + sym as u32, 8),
-        144..=255 => (0x190 + (sym as u32 - 144), 9),
-        256..=279 => (sym as u32 - 256, 7),
-        _ => (0xc0 + (sym as u32 - 280), 8),
-    }
+    foundation::checksum::lit_code(sym)
 }
 
 const LEN_BASE: [u16; 29] = [
@@ -11558,8 +11553,17 @@ mod tests {
     fn thread_participants_dedup_first_appearance_order() {
         let mut store = MailStore::new();
         let acc = store.add_account("D", "d@example.com");
-        let inbox = store.system_folder(&acc, FolderKind::Inbox).unwrap().id.clone();
-        for (from, at) in [("Maya", NOW), ("Alex", NOW + 1), ("Maya", NOW + 2), ("Alex", NOW + 3)] {
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        for (from, at) in [
+            ("Maya", NOW),
+            ("Alex", NOW + 1),
+            ("Maya", NOW + 2),
+            ("Alex", NOW + 3),
+        ] {
             store.add_message(demo_msg(
                 &acc,
                 &inbox,

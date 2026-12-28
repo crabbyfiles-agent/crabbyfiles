@@ -368,7 +368,7 @@ impl Note {
             Some(r) if r.at < now && r.at.div_euclid(86_400) < now.div_euclid(86_400) => {
                 ReminderState::Overdue
             }
-            Some(r) if r.at <= now + 86_400 => ReminderState::DueSoon,
+            Some(r) if r.at <= now.saturating_add(86_400) => ReminderState::DueSoon,
             Some(_) => ReminderState::Upcoming,
         }
     }
@@ -499,25 +499,47 @@ pub fn diff_bodies(old: &str, new: &str) -> RevisionDiff {
         diff.added = new_mid.iter().map(|l| l.to_string()).collect();
         return diff;
     }
-    // LCS lengths table over the middles.
+    // LCS lengths table over the middles. Lines are
+    // interned to ids first (each line hashed once):
+    // comparing line bytes per DP cell made the cell
+    // cap meaningless for long lines -- 2,000 x 2,000
+    // 8 KiB lines sharing a prefix compared gigabytes.
+    // The table is one flat buffer: a Vec of row Vecs
+    // allocated once per old line (millions of
+    // allocations for a tall, narrow diff).
     let (n, m) = (old_mid.len(), new_mid.len());
-    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    let mut line_ids: std::collections::HashMap<&str, u32> =
+        std::collections::HashMap::with_capacity(n + m);
+    fn intern<'a>(line_ids: &mut std::collections::HashMap<&'a str, u32>, line: &'a str) -> u32 {
+        let next = line_ids.len() as u32;
+        *line_ids.entry(line).or_insert(next)
+    }
+    let old_ids: Vec<u32> = old_mid
+        .iter()
+        .map(|line| intern(&mut line_ids, line))
+        .collect();
+    let new_ids: Vec<u32> = new_mid
+        .iter()
+        .map(|line| intern(&mut line_ids, line))
+        .collect();
+    let width = m + 1;
+    let mut dp = vec![0u32; (n + 1) * width];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            dp[i][j] = if old_mid[i] == new_mid[j] {
-                dp[i + 1][j + 1] + 1
+            dp[i * width + j] = if old_ids[i] == new_ids[j] {
+                dp[(i + 1) * width + j + 1] + 1
             } else {
-                dp[i + 1][j].max(dp[i][j + 1])
+                dp[(i + 1) * width + j].max(dp[i * width + j + 1])
             };
         }
     }
     let (mut i, mut j) = (0, 0);
     while i < n && j < m {
-        if old_mid[i] == new_mid[j] {
+        if old_ids[i] == new_ids[j] {
             diff.unchanged += 1;
             i += 1;
             j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
+        } else if dp[(i + 1) * width + j] >= dp[i * width + j + 1] {
             diff.removed.push(old_mid[i].to_string());
             i += 1;
         } else {
@@ -991,8 +1013,10 @@ impl Store {
             .collect();
         if mine.len() > MAX_REVISIONS_PER_NOTE {
             mine.sort_unstable();
-            let drop: std::collections::HashSet<Id> =
-                mine[..mine.len() - MAX_REVISIONS_PER_NOTE].iter().copied().collect();
+            let drop: std::collections::HashSet<Id> = mine[..mine.len() - MAX_REVISIONS_PER_NOTE]
+                .iter()
+                .copied()
+                .collect();
             self.revisions.retain(|r| !drop.contains(&r.id));
         }
         Some(id)
@@ -2228,6 +2252,34 @@ mod tests {
         assert!(s.purge(id));
         assert!(s.revisions_for(id).is_empty());
         assert!(s.revisions.is_empty());
+    }
+
+    #[test]
+    fn chief1011_diff_long_lines_and_extreme_now() {
+        // Long shared-prefix lines: interning keeps the
+        // DP exact (moved line still detected) without
+        // per-cell byte compares.
+        let pad = "x".repeat(8_192);
+        let old = format!("{pad}a\n{pad}b\n{pad}c\n");
+        let new = format!("{pad}b\n{pad}a\n{pad}c\n");
+        let d = diff_bodies(&old, &new);
+        assert_eq!(d.unchanged, 2);
+        assert_eq!(d.removed.len() + d.added.len(), 2);
+        // Tall narrow diff: flat DP, exact wholesale-free
+        // result.
+        let old: String = (0..5_000).map(|i| format!("line {i}\n")).collect();
+        let new = old.replace("line 4999\n", "changed\n");
+        let d = diff_bodies(&old, &new);
+        assert_eq!(d.removed, vec!["line 4999".to_string()]);
+        assert_eq!(d.added, vec!["changed".to_string()]);
+        assert_eq!(d.unchanged, 4_999);
+        // Extreme now does not overflow reminder_state.
+        let mut store = Store::new();
+        let id = store.create_note("t", "b", None, 0);
+        store.notes[0].reminder = Some(Reminder::once(1_800_000_000));
+        let note = store.note(id).unwrap();
+        assert_eq!(note.reminder_state(i64::MAX), ReminderState::Overdue);
+        assert_eq!(note.reminder_state(i64::MIN), ReminderState::Upcoming);
     }
 
     #[test]

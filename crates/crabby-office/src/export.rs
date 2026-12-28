@@ -1151,10 +1151,14 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
         }
         out.push_str("</mergeCells>");
     }
-    if let Some(f) = &sheet.filter {
+    if let Some(f) = sheet.filter.as_ref().filter(|f| f.in_grid()) {
         // CT_Worksheet: autoFilter follows mergeCells.
         out.push_str(&format!("<autoFilter ref=\"{}\">", f.reference()));
-        for (col, column) in &f.criteria {
+        for (col, column) in f
+            .criteria
+            .iter()
+            .filter(|(col, _)| **col >= f.lo.col && **col <= f.hi.col)
+        {
             if let Some(top) = &column.top {
                 out.push_str(&format!(
                     "<filterColumn colId=\"{}\"><top10 top=\"{}\" percent=\"{}\" val=\"{}\"/></filterColumn>",
@@ -2652,7 +2656,8 @@ fn ods_error_xml(code: &str) -> (String, String) {
 const ODS_MATERIALISE_MAX_CELLS: u64 = 100_000;
 
 fn ods_range_cells(lo: CellAddr, hi: CellAddr) -> u64 {
-    u64::from(hi.col.abs_diff(lo.col) + 1) * u64::from(hi.row.abs_diff(lo.row) + 1)
+    // Widen before +1 (full-width abs_diff is u32::MAX).
+    (u64::from(hi.col.abs_diff(lo.col)) + 1).saturating_mul(u64::from(hi.row.abs_diff(lo.row)) + 1)
 }
 
 /// Sheet-qualified ODF address: `Data.A1`, `'My Sheet'.A1`.
@@ -3607,7 +3612,7 @@ fn ods_content_xml(sheets: &[Sheet], names: &[String]) -> String {
     let filtered: Vec<(&Sheet, &String)> = sheets
         .iter()
         .zip(names)
-        .filter(|(sh, _)| sh.filter.is_some())
+        .filter(|(sh, _)| sh.filter.as_ref().is_some_and(|f| f.in_grid()))
         .collect();
     if !filtered.is_empty() {
         db_ranges.push_str("<table:database-ranges>");
@@ -3623,7 +3628,11 @@ fn ods_content_xml(sheets: &[Sheet], names: &[String]) -> String {
             ));
             if !f.criteria.is_empty() {
                 db_ranges.push_str("<table:filter><table:filter-and>");
-                for (col, column) in &f.criteria {
+                for (col, column) in f
+                    .criteria
+                    .iter()
+                    .filter(|(col, _)| **col >= f.lo.col && **col <= f.hi.col)
+                {
                     let field = col - f.lo.col;
                     if let Some(top) = &column.top {
                         // ODF top/bottom values/percent

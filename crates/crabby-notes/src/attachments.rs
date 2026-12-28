@@ -337,6 +337,9 @@ pub fn referenced_paths(body: &str) -> Vec<String> {
     out
 }
 
+/// Most missing-reference entries an audit retains.
+pub const MAX_MISSING_REFERENCES: usize = 10_000;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AttachmentReport {
     pub total_attachments: usize,
@@ -348,8 +351,12 @@ pub struct AttachmentReport {
     /// Attachments no note body references (safe-to-review list;
     /// never auto-deleted).
     pub orphans: Vec<Id>,
-    /// `(note_id, path)` body references with no attachment.
+    /// `(note_id, path)` body references with no attachment,
+    /// capped at [`MAX_MISSING_REFERENCES`] retained entries.
     pub missing_references: Vec<(Id, String)>,
+    /// Missing references past the retained cap (counted,
+    /// not retained: a hostile body can mint millions).
+    pub missing_references_truncated: usize,
     /// Attachments without a recorded hash (cannot verify).
     pub unverifiable: Vec<Id>,
 }
@@ -392,10 +399,25 @@ pub fn audit(store: &Store) -> AttachmentReport {
             // records must saturate the total, not overflow.
             report.total_bytes = report.total_bytes.saturating_add(att.size_bytes);
             match &att.sha256_hex {
-                Some(hash) => by_hash
-                    .entry(hash.to_ascii_lowercase())
-                    .or_default()
-                    .push((att.id, att.size_bytes)),
+                Some(hash) => {
+                    // Clone-on-miss: entry(to_ascii_lowercase)
+                    // cloned every hash even when the group
+                    // already existed.
+                    if hash.bytes().all(|b| !b.is_ascii_uppercase()) {
+                        if !by_hash.contains_key(hash.as_str()) {
+                            by_hash.insert(hash.clone(), Vec::new());
+                        }
+                        by_hash
+                            .get_mut(hash.as_str())
+                            .expect("group present")
+                            .push((att.id, att.size_bytes));
+                    } else {
+                        by_hash
+                            .entry(hash.to_ascii_lowercase())
+                            .or_default()
+                            .push((att.id, att.size_bytes));
+                    }
+                }
                 None => report.unverifiable.push(att.id),
             }
             if !referenced_set.contains(att.relative_path.as_str()) {
@@ -404,7 +426,11 @@ pub fn audit(store: &Store) -> AttachmentReport {
         }
         for path in referenced {
             if !attachment_paths.contains(path.as_str()) {
-                report.missing_references.push((note.id, path));
+                if report.missing_references.len() < MAX_MISSING_REFERENCES {
+                    report.missing_references.push((note.id, path));
+                } else {
+                    report.missing_references_truncated += 1;
+                }
             }
         }
     }
@@ -446,7 +472,17 @@ pub fn quota_exceeded(store: &Store, quota_bytes: Option<u64>, incoming_bytes: u
         None => false,
         // Subtract form: a saturating-add compare would call
         // total=u64::MAX + 1 "within" a u64::MAX quota.
-        Some(quota) => incoming_bytes > quota.saturating_sub(audit(store).total_bytes),
+        // Direct saturating sum: routing through audit()
+        // parsed every note body to answer a totals
+        // question.
+        Some(quota) => {
+            let total = store
+                .notes
+                .iter()
+                .flat_map(|note| note.attachments.iter())
+                .fold(0u64, |total, att| total.saturating_add(att.size_bytes));
+            incoming_bytes > quota.saturating_sub(total)
+        }
     }
 }
 

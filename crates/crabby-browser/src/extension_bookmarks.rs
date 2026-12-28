@@ -2079,6 +2079,25 @@ mod tests {
         assert!(restored
             .set_managed(&[("M".into(), Some("https://e.example/".into()))], 2_000)
             .is_err());
-        assert_eq!(restored.get(&[(u64::MAX - 1).to_string()]).unwrap().len(), 1);
+        assert_eq!(
+            restored.get(&[(u64::MAX - 1).to_string()]).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn chief1011_bookmark_crafted_next_id_refused_at_decode() {
+        // Decode already validates next_id clears every
+        // stored id: pin it, so create can never overwrite
+        // a live node from crafted state.
+        let mut tree = BookmarkTree::new();
+        let node = create(&mut tree, None, "Live", Some("https://e.example/"), 1_000);
+        for crafted in [0, 4, node.id.parse::<u64>().unwrap()] {
+            tree.next_id = crafted;
+            assert!(
+                BookmarkTree::from_state(&tree.save_state()).is_err(),
+                "next_id {crafted}"
+            );
+        }
     }
 }

@@ -126,11 +126,23 @@ pub fn union_find(parent: &mut [usize], mut x: usize) -> usize {
     x
 }
 
+/// Fixed-Huffman literal/length code for `sym` as
+/// `(code, bit length)`, matching the local `lit_code`
+/// copies this replaces.
+pub fn lit_code(sym: u16) -> (u32, u32) {
+    match sym {
+        0..=143 => (0x30 + sym as u32, 8),
+        144..=255 => (0x190 + (sym as u32 - 144), 9),
+        256..=279 => (sym as u32 - 256, 7),
+        _ => (0xc0 + (sym as u32 - 280), 8),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        adler32, adler32_chunked, below_max1, below_with, crc32, png_chunk, union_find, unit_f64,
-        xorshift64_below, xorshift64_next, xorshift64star_next,
+        adler32, adler32_chunked, below_max1, below_with, crc32, lit_code, png_chunk, union_find,
+        unit_f64, xorshift64_below, xorshift64_next, xorshift64star_next,
     };
 
     #[test]
@@ -232,6 +244,18 @@ mod tests {
         assert_eq!(parent, vec![0, 0, 1, 1, 4]);
         assert_eq!(union_find(&mut parent, 4), 4);
         assert_eq!(union_find(&mut parent, 0), 0);
+    }
+
+    #[test]
+    fn lit_code_pins_fixed_huffman_ranges() {
+        assert_eq!(lit_code(0), (0x30, 8));
+        assert_eq!(lit_code(143), (0xbf, 8));
+        assert_eq!(lit_code(144), (0x190, 9));
+        assert_eq!(lit_code(255), (0x1ff, 9));
+        assert_eq!(lit_code(256), (0, 7));
+        assert_eq!(lit_code(279), (23, 7));
+        assert_eq!(lit_code(280), (0xc0, 8));
+        assert_eq!(lit_code(287), (0xc7, 8));
     }
 
     #[test]

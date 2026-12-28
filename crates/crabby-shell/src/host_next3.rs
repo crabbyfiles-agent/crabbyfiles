@@ -62,17 +62,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::host_deep::dbus_wire;
-use crate::host_exec::{ensure_dir, hash_hex, journal, scoped_dir};
+use crate::host_exec::{ensure_dir, hash_hex, ipp_attr, journal, scoped_dir, write_scoped};
 use crate::host_next;
 use crate::host_next2::{self, InotifyEvent};
-use crate::settings_applet_backends::write_atomic_0600;
-
-fn write_scoped(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        ensure_dir(parent)?;
-    }
-    write_atomic_0600(path, text)
-}
 
 // ------------------------------------------------------------ leg 1: recursive inotify
 
@@ -2852,14 +2844,6 @@ pub fn wasm_control_proof(state_dir: &Path, now: i64) -> Result<Vec<String>, Str
 pub const IPP_OP_GET_PRINTER_ATTRS: u16 = 0x000b;
 pub const IPP_OP_GET_JOBS: u16 = 0x000a;
 pub const IPP_READONLY_OPS: &[u16] = &[IPP_OP_GET_PRINTER_ATTRS, IPP_OP_GET_JOBS, 0x0009, 0x0010];
-
-fn ipp_attr(out: &mut Vec<u8>, tag: u8, name: &str, value: &[u8]) {
-    out.push(tag);
-    out.extend_from_slice(&(name.len() as u16).to_be_bytes());
-    out.extend_from_slice(name.as_bytes());
-    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
-    out.extend_from_slice(value);
-}
 
 /// Build a read-only IPP request. Mutating ops (Print-Job,
 /// Cancel-Job, Hold-Job, Release-Job, subscriptions create)

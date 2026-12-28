@@ -144,16 +144,22 @@ fn base_user_label(users: &[crate::model::UserAccount], idx: usize, max_chars: u
 fn disambiguated_label(
     base: &str,
     idx: usize,
-    other_skeletons: &std::collections::HashSet<String>,
+    // Collision test as a predicate, not an owned set
+    // (chief1141): the batch caller used to clone the whole
+    // shown-skeleton set per row, quadratic allocation over
+    // up to MAX_TREE_USERS rows. `other_count` is the exact
+    // number of colliding skeletons, bounding suffix tries.
+    collides: &dyn Fn(&str) -> bool,
+    other_count: usize,
     max_chars: usize,
 ) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    if !other_skeletons.contains(&label_skeleton(base)) {
+    if !collides(&label_skeleton(base)) {
         return base.to_string();
     }
-    for n in 1..=other_skeletons.len() + 1 {
+    for n in 1..=other_count + 1 {
         let suffix = if n == 1 {
             format!(" (User {})", idx.saturating_add(1))
         } else {
@@ -173,7 +179,7 @@ fn disambiguated_label(
             };
             compact.chars().take(max_chars).collect()
         };
-        if !other_skeletons.contains(&label_skeleton(&candidate)) {
+        if !collides(&label_skeleton(&candidate)) {
             return candidate;
         }
     }
@@ -202,7 +208,8 @@ pub(crate) fn unique_user_label(
     disambiguated_label(
         &base_user_label(users, idx, max_chars),
         idx,
-        &other_skeletons,
+        &|skel| other_skeletons.contains(skel),
+        other_skeletons.len(),
         max_chars,
     )
 }
@@ -233,11 +240,17 @@ fn unique_user_labels(
             // Others = every shown skeleton except this
             // row's own occurrence: a skeleton shared with
             // another row still counts as a collision.
-            let mut others = all.clone();
-            if counts[skeletons[pos].as_str()] <= 1 {
-                others.remove(&skeletons[pos]);
-            }
-            disambiguated_label(&bases[pos], idx, &others, max_chars)
+            // Predicate over the shared set (chief1141):
+            // cloning `all` per row was quadratic.
+            let own = &skeletons[pos];
+            let own_unique = counts[own.as_str()] <= 1;
+            disambiguated_label(
+                &bases[pos],
+                idx,
+                &|skel| all.contains(skel) && !(own_unique && skel == own.as_str()),
+                all.len() - usize::from(own_unique),
+                max_chars,
+            )
         })
         .collect()
 }
@@ -368,8 +381,10 @@ pub(crate) fn is_grammar_node_id(id: &str) -> bool {
 }
 
 fn is_valid_node_id(id: &str) -> bool {
+    // Bounded count (chief1141): a forged megabyte id must
+    // not be walked whole just to fail the cap.
     !id.is_empty()
-        && id.chars().count() <= MAX_LABEL_CHARS
+        && id.chars().take(MAX_LABEL_CHARS + 1).count() <= MAX_LABEL_CHARS
         && sanitize_display_text(id, MAX_LABEL_CHARS) == id
         && (is_grammar_node_id(id) || is_clean_label(id, MAX_LABEL_CHARS))
 }
@@ -1716,6 +1731,41 @@ mod lock8_tests {
         // Batch labels (tree path) agree and stay distinct.
         let batch = unique_user_labels(&users, &[0, 1, 2], 80);
         assert_eq!(batch, labels);
+    }
+
+    #[test]
+    fn chief1141_batch_labels_at_shown_cap_match_single() {
+        // Full shown set (MAX_TREE_USERS + 1 rows): duplicate
+        // names, a literal name equal to row 0's generated
+        // suffix, and one unique name. Batch labels must
+        // match the single-row path exactly (the predicate
+        // refactor must not change collision semantics).
+        let mut users: Vec<_> = (0..MAX_TREE_USERS - 1)
+            .map(|i| user(&format!("u{i}"), "Alice"))
+            .collect();
+        users.push(user("lit", "Alice (User 1)"));
+        users.push(user("zed", "Zed"));
+        assert_eq!(users.len(), MAX_TREE_USERS + 1);
+        let indices: Vec<usize> = (0..users.len()).collect();
+        let batch = unique_user_labels(&users, &indices, MAX_LABEL_CHARS);
+        assert_eq!(batch.len(), users.len());
+        // Row 0's first suffix is taken by the literal row.
+        assert_eq!(batch[0], "Alice (User 1-2)");
+        assert_eq!(batch[MAX_TREE_USERS - 1], "Alice (User 1)");
+        assert_eq!(batch[MAX_TREE_USERS], "Zed");
+        let unique: std::collections::HashSet<_> = batch.iter().collect();
+        assert_eq!(unique.len(), batch.len(), "labels not unique");
+        for &i in &[0usize, 1, MAX_TREE_USERS - 1, MAX_TREE_USERS] {
+            assert_eq!(
+                batch[i],
+                unique_user_label(&users, i, MAX_LABEL_CHARS),
+                "row {i}"
+            );
+        }
+        assert!(batch.iter().all(|l| l.chars().count() <= MAX_LABEL_CHARS));
+        // Over-cap node id fails the bounded count.
+        assert!(!is_valid_node_id(&"x".repeat(MAX_LABEL_CHARS + 1)));
+        assert!(is_valid_node_id("user:3"));
     }
 
     #[test]

@@ -59,16 +59,8 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use crate::host_deep::dbus_wire;
-use crate::host_exec::{ensure_dir, hash_hex, journal};
+use crate::host_exec::{ensure_dir, hash_hex, journal, write_scoped};
 use crate::host_next;
-use crate::settings_applet_backends::write_atomic_0600;
-
-fn write_scoped(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        ensure_dir(parent)?;
-    }
-    write_atomic_0600(path, text)
-}
 
 // ------------------------------------------------------------ leg 1: inotify watch
 

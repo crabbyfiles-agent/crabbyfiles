@@ -201,12 +201,21 @@ pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
         }
         v.parse().ok()
     }
-    let mut out: Vec<PasswdEntry> = Vec::new();
+    // Indexed live set with tombstones: every line used to
+    // scan `out` for its name and uid (and retain-scan on a
+    // poison), so a hostile file cycling entries under the
+    // 4096 cap was lines x cap. Semantics unchanged: the cap
+    // counts live entries, a poisoned entry's name is freed
+    // (it left `out`), and its uid stays poisoned.
+    let mut out: Vec<Option<PasswdEntry>> = Vec::new();
+    let mut live = 0usize;
+    let mut live_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut live_uid_slot: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     // Two names sharing one uid is ambiguous identity
     // (proof36): both rows are poisoned, never first-wins.
-    let mut poisoned_uids: Vec<u32> = Vec::new();
+    let mut poisoned_uids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for line in text.lines() {
-        if out.len() >= 4096 {
+        if live >= 4096 {
             break;
         }
         // Exactly seven fields, canonical ids, no trimming:
@@ -232,27 +241,51 @@ pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
             || f[6].len() > 256
             || f[5].chars().any(|c| c.is_control())
             || f[6].chars().any(|c| c.is_control() || c.is_whitespace())
-            || out.iter().any(|e| e.name == name)
+            || live_names.contains(name)
         {
             continue;
         }
         if poisoned_uids.contains(&uid) {
             continue;
         }
-        if out.iter().any(|e| e.uid == uid) {
-            poisoned_uids.push(uid);
-            out.retain(|e| e.uid != uid);
+        if let Some(slot) = live_uid_slot.remove(&uid) {
+            poisoned_uids.insert(uid);
+            if let Some(entry) = out[slot].take() {
+                live_names.remove(&entry.name);
+                live -= 1;
+            }
             continue;
         }
-        out.push(PasswdEntry {
+        // Periodic tombstone compaction (chief1111, Remy
+        // #2356 note): poison cycles left one dead slot per
+        // poisoned entry, so `out` grew with the hostile
+        // file even though live entries stay under the cap.
+        // Compacting when dead slots dominate bounds it by
+        // ~2x the live cap; live order, the name set, and
+        // poisoned uids are untouched, only slot indices
+        // are rebuilt.
+        if out.len() >= 8192 && live * 2 < out.len() {
+            out.retain(|e| e.is_some());
+            live_uid_slot.clear();
+            for (slot, entry) in out.iter().enumerate() {
+                if let Some(entry) = entry {
+                    live_uid_slot.insert(entry.uid, slot);
+                }
+            }
+        }
+        live_names.insert(name.to_string());
+        live_uid_slot.insert(uid, out.len());
+        live += 1;
+        out.push(Some(PasswdEntry {
             name: name.to_string(),
             uid,
             gid,
             full_name: sanitize(f[4].split(',').next().unwrap_or(""), 128),
             home: f[5].to_string(),
             shell: f[6].to_string(),
-        });
+        }));
     }
+    let mut out: Vec<PasswdEntry> = out.into_iter().flatten().collect();
     out.sort_by_key(|e| e.uid);
     out
 }
@@ -263,7 +296,9 @@ pub fn parse_admin_members(group_text: &str) -> BTreeSet<String> {
     // Exact rows only, and a duplicated admin group is
     // ambiguous: its members are not unioned (fail closed).
     let mut by_group: Vec<(&str, Vec<String>)> = Vec::new();
-    let mut poisoned: Vec<&str> = Vec::new();
+    // Set, not Vec: a hostile group file pushes one poison
+    // marker per duplicate/bad-gid admin line (chief1111).
+    let mut poisoned: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for line in group_text.lines().take(65_536) {
         let f: Vec<&str> = line.split(':').collect();
         if f.len() != 4 || !matches!(f[0], "sudo" | "wheel" | "admin") {
@@ -273,11 +308,11 @@ pub fn parse_admin_members(group_text: &str) -> BTreeSet<String> {
             || !f[2].bytes().all(|b| b.is_ascii_digit())
             || (f[2].len() > 1 && f[2].starts_with('0'))
         {
-            poisoned.push(f[0]);
+            poisoned.insert(f[0]);
             continue;
         }
         if by_group.iter().any(|(g, _)| *g == f[0]) {
-            poisoned.push(f[0]);
+            poisoned.insert(f[0]);
             continue;
         }
         let members: Vec<String> = f[3]
@@ -293,7 +328,7 @@ pub fn parse_admin_members(group_text: &str) -> BTreeSet<String> {
     }
     let mut out = BTreeSet::new();
     for (group, members) in by_group {
-        if !poisoned.contains(&group) {
+        if !poisoned.contains(group) {
             out.extend(members);
         }
     }
@@ -492,11 +527,10 @@ impl AccountsSnapshot {
             &crate::read_text_capped(std::path::Path::new("/etc/passwd"), 16 * 1024 * 1024)
                 .unwrap_or_default(),
         );
-        let admins =
-            parse_admin_members(
-                &crate::read_text_capped(std::path::Path::new("/etc/group"), 16 * 1024 * 1024)
-                    .unwrap_or_default(),
-            );
+        let admins = parse_admin_members(
+            &crate::read_text_capped(std::path::Path::new("/etc/group"), 16 * 1024 * 1024)
+                .unwrap_or_default(),
+        );
         let euid = crate::read_text_capped(std::path::Path::new("/proc/self/status"), 64 * 1024)
             .and_then(|t| parse_effective_uid(&t));
         let user_env = std::env::var("USER").ok();
@@ -1405,7 +1439,9 @@ impl AccountsSettings {
         let mut s = AccountsSettings::default();
         // First value wins per key: an appended duplicate
         // line must not flip a security toggle.
-        let mut seen: Vec<&str> = Vec::new();
+        // Seen-set: unknown keys are inserted too, so a file
+        // of unique unknown keys made the Vec scan quadratic.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -1427,10 +1463,9 @@ impl AccountsSettings {
                 "false" => Some(false),
                 _ => None,
             };
-            if seen.contains(&k) {
+            if !seen.insert(k) {
                 continue;
             }
-            seen.push(k);
             match k {
                 "signin.auto_login" => {
                     if let Some(b) = bool_of(v) {
@@ -3295,5 +3330,70 @@ mod proof36_tests {
         assert_eq!(text.matches("Sam@Example.com").count(), 1, "{text}");
         assert!(!text.contains("sam@example.COM"), "{text}");
         assert!(text.contains("jo@example.com"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod chief1011_tests {
+    use super::*;
+
+    #[test]
+    fn chief1011_passwd_poison_cycle_and_seen_set() {
+        // Poison frees the name but not the uid: the same name
+        // may reappear under a fresh uid, the poisoned uid may
+        // not, and duplicate live names keep the first.
+        let text = "alice:x:1000:1000:A:/home/alice:/bin/bash\n\
+                    bob:x:1000:1000:B:/home/bob:/bin/bash\n\
+                    alice:x:1001:1001:A2:/home/alice:/bin/bash\n\
+                    carol:x:1000:1000:C:/home/carol:/bin/bash\n\
+                    alice:x:1002:1002:A3:/home/alice:/bin/bash\n";
+        let entries = parse_passwd(text);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].name, "alice");
+        assert_eq!(entries[0].uid, 1001);
+        // Unique-unknown-key-heavy config: first value wins,
+        // unknown duplicates change nothing.
+        let mut text = String::new();
+        for i in 0..20_000 {
+            text.push_str(&format!("unknown{i}=x\n"));
+        }
+        text.push_str("signin.auto_login=true\nsignin.auto_login=false\n");
+        let s = AccountsSettings::parse(&text);
+        assert!(s.sign_in.auto_login);
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_passwd_poison_cycles_compact_and_stay_poisoned() {
+        // >8192 tombstones trigger compaction; live entries,
+        // poisoned uids, and freed names survive it.
+        let mut text = String::from("keeper:x:1000:1000:K:/home/keeper:/bin/bash\n");
+        for i in 0..9000u32 {
+            let uid = 2000 + i;
+            text.push_str(&format!("a{i}:x:{uid}:{uid}:A:/home/a:/bin/bash\n"));
+            text.push_str(&format!("b{i}:x:{uid}:{uid}:B:/home/b:/bin/bash\n"));
+        }
+        // Poisoned uid stays poisoned after compaction; a
+        // freed name may reappear under a fresh uid.
+        text.push_str("zombie:x:2000:2000:Z:/home/z:/bin/bash\n");
+        text.push_str("a0:x:60000:60000:A:/home/a0:/bin/bash\n");
+        let entries = parse_passwd(&text);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["keeper", "a0"]);
+        // Admin-group poison markers dedupe: a duplicated
+        // sudo row poisons sudo only, however often repeated.
+        let mut group = String::from("sudo:x:27:alice\n");
+        for _ in 0..5000 {
+            group.push_str("sudo:x:27:bob\n");
+        }
+        group.push_str("wheel:x:10:carol\n");
+        let members = parse_admin_members(&group);
+        assert!(!members.contains("alice"));
+        assert!(!members.contains("bob"));
+        assert!(members.contains("carol"));
     }
 }

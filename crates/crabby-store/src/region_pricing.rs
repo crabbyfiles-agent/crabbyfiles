@@ -778,4 +778,41 @@ mod tests {
             book(1_200_000_000_001).findings()
         );
     }
+
+    #[test]
+    fn chief1011_variance_boundary_above_old_u64_overflow() {
+        // Remy #2340 note: pin the +20% boundary above
+        // where the old u64 `min * 6 / 5` form overflowed
+        // (min > u64::MAX / 6), not only at 10^12. Exact
+        // +20% is not over; one cent past it is.
+        let price = |cents: u64, region: &str| RegionPrice {
+            app_id: "com.example.app".into(),
+            region: region.into(),
+            currency: "USD".into(),
+            price_cents: cents,
+            tax_inclusive: false,
+            available: true,
+            rate_milli: 1000,
+        };
+        let min = 4_000_000_000_000_000_000u64;
+        assert!(min > u64::MAX / 6);
+        let book = |max_cents: u64| RegionPricingBook {
+            entries: vec![price(min, "US"), price(max_cents, "DE")],
+            ..Default::default()
+        };
+        let exact = min / 5 * 6;
+        assert!(
+            !book(exact).findings().iter().any(|l| l.contains("variance")),
+            "{:?}",
+            book(exact).findings()
+        );
+        assert!(
+            book(exact + 1)
+                .findings()
+                .iter()
+                .any(|l| l.contains("variance")),
+            "{:?}",
+            book(exact + 1).findings()
+        );
+    }
 }

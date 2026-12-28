@@ -175,18 +175,34 @@ pub fn merge_busy_periods(periods: &[BusyPeriod]) -> Vec<BusyPeriod> {
         .collect();
     sorted.sort_by_key(|p| (p.start, p.end));
     let mut out: Vec<BusyPeriod> = Vec::new();
+    // Only the latest entry of each type can absorb the
+    // next period: same-type entries are disjoint with
+    // increasing ends (a new entry is created only when
+    // every same-type entry ends before its start, and
+    // input is start-sorted), so if an earlier same-type
+    // entry reached this period's start, the later entry
+    // would start after it and could not be in `out` yet.
+    // The previous reverse scan for a matching entry was
+    // quadratic on many disjoint periods (every period
+    // rescanned all of `out` and matched nothing).
+    let mut last_of_type: [Option<usize>; 4] = [None; 4];
     for period in sorted {
-        match out
-            .iter_mut()
-            .rev()
-            .find(|last| last.fbtype == period.fbtype && period.start <= last.end)
-        {
-            Some(last) => {
-                if period.end > last.end {
-                    last.end = period.end;
+        let slot = match period.fbtype {
+            FbType::Free => 0,
+            FbType::Busy => 1,
+            FbType::BusyUnavailable => 2,
+            FbType::BusyTentative => 3,
+        };
+        match last_of_type[slot] {
+            Some(index) if period.start <= out[index].end => {
+                if period.end > out[index].end {
+                    out[index].end = period.end;
                 }
             }
-            None => out.push(period),
+            _ => {
+                last_of_type[slot] = Some(out.len());
+                out.push(period);
+            }
         }
     }
     out.sort_by_key(|p| (p.start, p.end));
@@ -195,36 +211,60 @@ pub fn merge_busy_periods(periods: &[BusyPeriod]) -> Vec<BusyPeriod> {
 
 /// Per-attendee busy index for candidate evaluation:
 /// scanning every busy period per candidate was
-/// candidates (20k) x attendees (64) x periods (10k).
-/// Periods sort by start; a segment tree over maximum
-/// end prunes ranges that cannot overlap the buffered
-/// span, so a candidate visits only overlapping periods
-/// (plus O(log n) nodes). Overlap sums are unchanged --
-/// overlapping periods still each contribute, exactly as
-/// the scan summed them. Hard-busy start/end sets answer
-/// the packing-bonus probe in O(1).
+/// candidates (20k) x attendees (64) x periods (10k),
+/// and a segment tree over maximum end only pruned
+/// non-overlapping ranges -- when every period spans
+/// the window (long out-of-office / all-day duplicates)
+/// every candidate still visited every period.
+///
+/// Candidates in one search share a fixed buffered span
+/// length and advance on a minute grid, so
+/// [`BusySweep`] walks them in order instead. One
+/// period's overlap-minutes as a function of the span
+/// start is piecewise: rising one minute per minute
+/// while the span end crosses the period, flat while
+/// either contains the other, falling while the span
+/// start crosses it, zero outside. Between consecutive
+/// candidates every period with no breakpoint strictly
+/// inside the step therefore changes by exactly
+/// `slope * step_minutes` (the step is whole minutes,
+/// so the floor in `overlap_minutes` shifts by the
+/// same amount); periods with a breakpoint inside the
+/// step are recomputed exactly, once per breakpoint.
+/// Total work per attendee is O(periods log periods +
+/// candidates + breakpoints), independent of how many
+/// periods overlap each candidate. Overlap sums are
+/// unchanged -- overlapping periods still each
+/// contribute, exactly as the scan summed them.
+/// Hard-busy start/end sets answer the packing-bonus
+/// probe in O(1).
 struct BusyIndex {
-    periods: Vec<BusyPeriod>,
-    /// Segment tree of maximum `end`, size 2 * `base`.
-    max_end: Vec<DateTime>,
-    base: usize,
+    /// Valid (`end > start`), non-`Free` periods in
+    /// epoch seconds; `Free` and invalid periods
+    /// contribute zero overlap, as the scan summed them.
+    periods: Vec<SweepPeriod>,
     hard_starts: std::collections::HashSet<DateTime>,
     hard_ends: std::collections::HashSet<DateTime>,
 }
 
+#[derive(Clone, Copy)]
+struct SweepPeriod {
+    start: i64,
+    end: i64,
+    tentative: bool,
+}
+
 impl BusyIndex {
     fn new(busy: &[BusyPeriod]) -> Self {
-        let mut periods: Vec<BusyPeriod> = busy.to_vec();
-        periods.sort_by_key(|p| (p.start, p.end));
-        let base = periods.len().next_power_of_two().max(1);
-        let epoch = DateTime::midnight(Date::new(i32::MIN, 1, 1).unwrap());
-        let mut max_end = vec![epoch; 2 * base];
-        for (i, period) in periods.iter().enumerate() {
-            max_end[base + i] = period.end;
-        }
-        for i in (1..base).rev() {
-            max_end[i] = max_end[2 * i].max(max_end[2 * i + 1]);
-        }
+        let periods = busy
+            .iter()
+            .filter(|p| p.end > p.start && p.fbtype != FbType::Free)
+            .map(|p| SweepPeriod {
+                start: p.start.epoch_seconds_as_utc(),
+                end: p.end.epoch_seconds_as_utc(),
+                tentative: p.fbtype == FbType::BusyTentative,
+            })
+            .collect();
         let mut hard_starts = std::collections::HashSet::new();
         let mut hard_ends = std::collections::HashSet::new();
         for period in busy {
@@ -235,48 +275,216 @@ impl BusyIndex {
         }
         Self {
             periods,
-            max_end,
-            base,
             hard_starts,
             hard_ends,
         }
     }
 
-    /// `(hard, tentative)` overlap minutes with the
-    /// buffered span, summed per period as the scan did.
-    fn overlap_sums(&self, buffered_start: DateTime, buffered_end: DateTime) -> (i64, i64) {
-        let hi = self
-            .periods
-            .partition_point(|p| p.start < buffered_end);
-        let mut hard = 0i64;
-        let mut tentative = 0i64;
-        // Iterative segment-tree walk over [0, hi).
-        let mut stack = vec![(1usize, 0usize, self.base)];
-        while let Some((node, l, r)) = stack.pop() {
-            if l >= hi || self.max_end[node] <= buffered_start {
-                continue;
-            }
-            if r - l == 1 {
-                if l < self.periods.len() {
-                    let period = &self.periods[l];
-                    let overlap = period.overlap_minutes(buffered_start, buffered_end);
-                    match period.fbtype {
-                        FbType::Busy | FbType::BusyUnavailable => hard += overlap,
-                        FbType::BusyTentative => tentative += overlap,
-                        FbType::Free => {}
-                    }
-                }
-                continue;
-            }
-            let mid = (l + r) / 2;
-            stack.push((2 * node, l, mid));
-            stack.push((2 * node + 1, mid, r));
-        }
-        (hard, tentative)
+    fn sweep(&self, span_minutes: i64) -> BusySweep<'_> {
+        BusySweep::new(self, span_minutes)
     }
 
     fn packs_against(&self, buffered_start: DateTime, buffered_end: DateTime) -> bool {
         self.hard_ends.contains(&buffered_start) || self.hard_starts.contains(&buffered_end)
+    }
+}
+
+/// Candidate-order sweep over one attendee's busy
+/// periods for a fixed buffered span length; see
+/// [`BusyIndex`]. `advance` must be called with the
+/// buffered starts in candidate order (any
+/// non-decreasing whole-minute steps; anything else
+/// falls back to an exact rescan for that candidate).
+struct BusySweep<'a> {
+    index: &'a BusyIndex,
+    span_seconds: i64,
+    /// `(breakpoint epoch second, period index)`, sorted.
+    events: Vec<(i64, usize)>,
+    event_pos: usize,
+    /// Per-period slope just after `current` (-1/0/+1).
+    slopes: Vec<i8>,
+    /// Rising/falling period counts, `[hard, tentative]`.
+    rising: [i64; 2],
+    falling: [i64; 2],
+    /// `(hard, tentative)` overlap-minute sums at
+    /// `current`.
+    sums: [i64; 2],
+    current: Option<i64>,
+    dirty_stamp: Vec<u32>,
+    update_stamp: Vec<u32>,
+    stamp: u32,
+    dirty: Vec<usize>,
+    updates: Vec<usize>,
+}
+
+impl<'a> BusySweep<'a> {
+    fn new(index: &'a BusyIndex, span_minutes: i64) -> Self {
+        let span_seconds = span_minutes.saturating_mul(60);
+        let mut events: Vec<(i64, usize)> = Vec::with_capacity(index.periods.len() * 4);
+        for (i, period) in index.periods.iter().enumerate() {
+            // Breakpoints of the overlap function in the
+            // span start: span end enters/leaves the
+            // period, span start enters/leaves it.
+            events.push((period.start.saturating_sub(span_seconds), i));
+            events.push((period.end.saturating_sub(span_seconds), i));
+            events.push((period.start, i));
+            events.push((period.end, i));
+        }
+        events.sort_unstable();
+        Self {
+            index,
+            span_seconds,
+            events,
+            event_pos: 0,
+            slopes: vec![0; index.periods.len()],
+            rising: [0; 2],
+            falling: [0; 2],
+            sums: [0; 2],
+            current: None,
+            dirty_stamp: vec![0; index.periods.len()],
+            update_stamp: vec![0; index.periods.len()],
+            stamp: 0,
+            dirty: Vec::new(),
+            updates: Vec::new(),
+        }
+    }
+
+    fn overlap_at(&self, period: &SweepPeriod, start: i64) -> i64 {
+        let overlap = period
+            .end
+            .min(start.saturating_add(self.span_seconds))
+            .saturating_sub(period.start.max(start));
+        if overlap > 0 {
+            overlap / 60
+        } else {
+            0
+        }
+    }
+
+    /// Slope of the overlap function just after `start`.
+    fn slope_after(&self, period: &SweepPeriod, start: i64) -> i8 {
+        let rise_end = (period.end.saturating_sub(self.span_seconds)).min(period.start);
+        let fall_start = (period.end.saturating_sub(self.span_seconds)).max(period.start);
+        if period.start.saturating_sub(self.span_seconds) <= start && start < rise_end {
+            1
+        } else if fall_start <= start && start < period.end {
+            -1
+        } else {
+            0
+        }
+    }
+
+    fn class(period: &SweepPeriod) -> usize {
+        usize::from(period.tentative)
+    }
+
+    fn reset(&mut self, start: i64) {
+        self.sums = [0; 2];
+        self.rising = [0; 2];
+        self.falling = [0; 2];
+        for (i, period) in self.index.periods.iter().enumerate() {
+            self.sums[Self::class(period)] += self.overlap_at(period, start);
+            let slope = self.slope_after(period, start);
+            self.slopes[i] = slope;
+            match slope {
+                1 => self.rising[Self::class(period)] += 1,
+                -1 => self.falling[Self::class(period)] += 1,
+                _ => {}
+            }
+        }
+        self.event_pos = self.events.partition_point(|event| event.0 <= start);
+        self.current = Some(start);
+    }
+
+    /// `(hard, tentative)` overlap minutes for the
+    /// buffered span starting at `start` (epoch seconds).
+    fn advance(&mut self, start: i64) -> (i64, i64) {
+        match self.current {
+            Some(current) if start == current => {}
+            Some(current) if start > current && (start - current) % 60 == 0 => {
+                self.step(current, start);
+            }
+            _ => self.reset(start),
+        }
+        (self.sums[0], self.sums[1])
+    }
+
+    fn refresh_slope(&mut self, i: usize, start: i64) {
+        let period = &self.index.periods[i];
+        let class = Self::class(period);
+        match self.slopes[i] {
+            1 => self.rising[class] -= 1,
+            -1 => self.falling[class] -= 1,
+            _ => {}
+        }
+        let slope = self.slope_after(period, start);
+        self.slopes[i] = slope;
+        match slope {
+            1 => self.rising[class] += 1,
+            -1 => self.falling[class] += 1,
+            _ => {}
+        }
+    }
+
+    fn step(&mut self, current: i64, next: i64) {
+        let step_minutes = (next - current) / 60;
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            // Stamp wrapped: clear marks and restart at 1
+            // so stale marks cannot alias this step.
+            self.dirty_stamp.iter_mut().for_each(|mark| *mark = 0);
+            self.update_stamp.iter_mut().for_each(|mark| *mark = 0);
+            self.stamp = 1;
+        }
+        let stamp = self.stamp;
+        self.dirty.clear();
+        self.updates.clear();
+        while self.event_pos < self.events.len() && self.events[self.event_pos].0 <= next {
+            let (when, i) = self.events[self.event_pos];
+            self.event_pos += 1;
+            if when < next {
+                // Breakpoint strictly inside the step
+                // (`when > current` holds: earlier events
+                // were consumed by reset/previous steps):
+                // this period's slope prediction does not
+                // cover the whole step.
+                if self.dirty_stamp[i] != stamp {
+                    self.dirty_stamp[i] = stamp;
+                    self.dirty.push(i);
+                }
+            } else if self.update_stamp[i] != stamp {
+                // Breakpoint exactly at `next`: the old
+                // slope covers the step up to it, the new
+                // slope applies from `next` on.
+                self.update_stamp[i] = stamp;
+                self.updates.push(i);
+            }
+        }
+        let mut delta = [
+            step_minutes * (self.rising[0] - self.falling[0]),
+            step_minutes * (self.rising[1] - self.falling[1]),
+        ];
+        for &i in &self.dirty {
+            let period = &self.index.periods[i];
+            let class = Self::class(period);
+            delta[class] -= step_minutes * i64::from(self.slopes[i]);
+            delta[class] += self.overlap_at(period, next) - self.overlap_at(period, current);
+        }
+        self.sums[0] += delta[0];
+        self.sums[1] += delta[1];
+        // Refresh slopes at `next` for every period whose
+        // regime may have changed during the step.
+        for k in 0..self.dirty.len() {
+            let i = self.dirty[k];
+            self.refresh_slope(i, next);
+        }
+        for k in 0..self.updates.len() {
+            let i = self.updates[k];
+            if self.dirty_stamp[i] != stamp {
+                self.refresh_slope(i, next);
+            }
+        }
+        self.current = Some(next);
     }
 }
 
@@ -551,18 +759,6 @@ fn verdict_for(
     verdict_with_overlaps(attendee, start, end, hard_overlap, tentative_overlap)
 }
 
-fn verdict_for_indexed(
-    attendee: &AttendeeAvailability,
-    index: &BusyIndex,
-    start: DateTime,
-    end: DateTime,
-    buffered_start: DateTime,
-    buffered_end: DateTime,
-) -> AttendeeVerdict {
-    let (hard_overlap, tentative_overlap) = index.overlap_sums(buffered_start, buffered_end);
-    verdict_with_overlaps(attendee, start, end, hard_overlap, tentative_overlap)
-}
-
 fn verdict_with_overlaps(
     attendee: &AttendeeAvailability,
     start: DateTime,
@@ -736,9 +932,25 @@ pub fn find_meeting_slots(
         first_epoch
     };
     let duration = i64::from(request.duration_minutes);
-    let busy_indexes: Vec<BusyIndex> =
-        attendees.iter().map(|a| BusyIndex::new(&a.busy)).collect();
+    let busy_indexes: Vec<BusyIndex> = attendees.iter().map(|a| BusyIndex::new(&a.busy)).collect();
+    // One sweep per attendee over the candidate grid:
+    // the buffered span length is fixed for the search.
+    let span_minutes = duration
+        + i64::from(request.buffer_before_minutes)
+        + i64::from(request.buffer_after_minutes);
+    let mut busy_sweeps: Vec<BusySweep<'_>> = busy_indexes
+        .iter()
+        .map(|index| index.sweep(span_minutes))
+        .collect();
     let mut candidates: Vec<SlotCandidate> = Vec::new();
+    // Fallback (clamped-span) overlap cache: at the
+    // representable-date clamp many candidates share one
+    // buffered span, and rescanning every busy period per
+    // candidate was quadratic. Keyed by attendee index
+    // and buffered span epochs; verdict dressing (local
+    // times) is still computed per candidate.
+    let mut fallback_overlaps: std::collections::HashMap<(usize, i64, i64), (i64, i64)> =
+        std::collections::HashMap::new();
     let mut evaluated = 0usize;
     let mut start = DateTime::from_epoch_seconds_utc(first_epoch);
     loop {
@@ -749,13 +961,50 @@ pub fn find_meeting_slots(
         evaluated += 1;
         let buffered_start = start.add_minutes(-i64::from(request.buffer_before_minutes));
         let buffered_end = end.add_minutes(i64::from(request.buffer_after_minutes));
-        let verdicts: Vec<AttendeeVerdict> = attendees
-            .iter()
-            .zip(&busy_indexes)
-            .map(|(a, index)| {
-                verdict_for_indexed(a, index, start, end, buffered_start, buffered_end)
-            })
-            .collect();
+        // The sweep assumes the buffered span is exactly
+        // `span_minutes` long in epoch seconds; at the
+        // representable-date clamp that can break, and
+        // the linear scan stays the exact fallback.
+        let buffered_start_epoch = buffered_start.epoch_seconds_as_utc();
+        let span_exact = buffered_end.epoch_seconds_as_utc()
+            == buffered_start_epoch.saturating_add(span_minutes.saturating_mul(60));
+        let buffered_end_epoch = buffered_end.epoch_seconds_as_utc();
+        let mut verdicts: Vec<AttendeeVerdict> = Vec::with_capacity(attendees.len());
+        for (idx, (a, sweep)) in attendees.iter().zip(busy_sweeps.iter_mut()).enumerate() {
+            if span_exact {
+                let (hard_overlap, tentative_overlap) = sweep.advance(buffered_start_epoch);
+                verdicts.push(verdict_with_overlaps(
+                    a,
+                    start,
+                    end,
+                    hard_overlap,
+                    tentative_overlap,
+                ));
+            } else {
+                let key = (idx, buffered_start_epoch, buffered_end_epoch);
+                let (hard_overlap, tentative_overlap) =
+                    *fallback_overlaps.entry(key).or_insert_with(|| {
+                        let mut hard = 0i64;
+                        let mut tentative = 0i64;
+                        for period in &a.busy {
+                            let overlap = period.overlap_minutes(buffered_start, buffered_end);
+                            match period.fbtype {
+                                FbType::Busy | FbType::BusyUnavailable => hard += overlap,
+                                FbType::BusyTentative => tentative += overlap,
+                                FbType::Free => {}
+                            }
+                        }
+                        (hard, tentative)
+                    });
+                verdicts.push(verdict_with_overlaps(
+                    a,
+                    start,
+                    end,
+                    hard_overlap,
+                    tentative_overlap,
+                ));
+            }
+        }
         let viable = verdicts
             .iter()
             .all(|v| !v.required || !v.state.disqualifies_required());
@@ -1972,8 +2221,12 @@ mod tests {
         // separately, tentative 60, free ignored; a hard
         // period ending at 09:45 packs.
         a.busy.push(
-            BusyPeriod::new(dt(2026, 12, 21, 10, 0), dt(2026, 12, 21, 10, 30), FbType::Busy)
-                .unwrap(),
+            BusyPeriod::new(
+                dt(2026, 12, 21, 10, 0),
+                dt(2026, 12, 21, 10, 30),
+                FbType::Busy,
+            )
+            .unwrap(),
         );
         a.busy.push(
             BusyPeriod::new(
@@ -1992,8 +2245,12 @@ mod tests {
             .unwrap(),
         );
         a.busy.push(
-            BusyPeriod::new(dt(2026, 12, 21, 10, 0), dt(2026, 12, 21, 11, 0), FbType::Free)
-                .unwrap(),
+            BusyPeriod::new(
+                dt(2026, 12, 21, 10, 0),
+                dt(2026, 12, 21, 11, 0),
+                FbType::Free,
+            )
+            .unwrap(),
         );
         busy(&mut a, dt(2026, 12, 21, 9, 0), dt(2026, 12, 21, 9, 45));
         let attendees = vec![a];
@@ -2013,6 +2270,157 @@ mod tests {
         // Scores differ only by the lateness term
         // (explain_slot anchors at the candidate start).
         assert_eq!(found.score, explained.score - 10);
+    }
+
+    #[test]
+    fn chief1011_busy_sweep_matches_scan_all_span_and_seconds() {
+        // The candidate sweep must reproduce the linear
+        // scan exactly when every period spans the whole
+        // window (the segment tree's worst case), with
+        // second-offset edges, periods shorter/longer/
+        // equal to the buffered span, duplicates, and a
+        // granularity that lands breakpoints both on and
+        // between candidate starts.
+        let base = dt(2026, 12, 21, 0, 0);
+        let mut periods: Vec<BusyPeriod> = Vec::new();
+        // 500 duplicates spanning everything, hard and
+        // tentative.
+        for _ in 0..500 {
+            periods.push(BusyPeriod {
+                start: base.add_minutes(-10_000),
+                end: base.add_minutes(10_000),
+                fbtype: FbType::Busy,
+            });
+            periods.push(BusyPeriod {
+                start: base.add_minutes(-9_000).add_seconds(17),
+                end: base.add_minutes(9_000).add_seconds(41),
+                fbtype: FbType::BusyTentative,
+            });
+        }
+        // Deterministic pseudo-random periods with
+        // second offsets around the candidate range.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let types = [
+            FbType::Busy,
+            FbType::BusyUnavailable,
+            FbType::BusyTentative,
+            FbType::Free,
+        ];
+        for _ in 0..2_000 {
+            let start_min = (next() % 5_000) as i64 - 1_000;
+            let len_min = (next() % 300) as i64 + 1;
+            let start = base
+                .add_minutes(start_min)
+                .add_seconds((next() % 60) as i64);
+            let end = start.add_minutes(len_min).add_seconds((next() % 60) as i64);
+            periods.push(BusyPeriod {
+                start,
+                end,
+                fbtype: types[(next() % 4) as usize],
+            });
+        }
+        // Span 60 (45 duration + 10/5 buffers); steps of
+        // 7 minutes over three days.
+        let index = BusyIndex::new(&periods);
+        let mut sweep = index.sweep(60);
+        let mut start = base.add_minutes(-10);
+        for _ in 0..620 {
+            let buffered_end = start.add_minutes(60);
+            let mut hard = 0i64;
+            let mut tentative = 0i64;
+            for period in &periods {
+                let overlap = period.overlap_minutes(start, buffered_end);
+                match period.fbtype {
+                    FbType::Busy | FbType::BusyUnavailable => hard += overlap,
+                    FbType::BusyTentative => tentative += overlap,
+                    FbType::Free => {}
+                }
+            }
+            assert_eq!(
+                sweep.advance(start.epoch_seconds_as_utc()),
+                (hard, tentative),
+                "sweep != scan at {}",
+                start.iso()
+            );
+            start = start.add_minutes(7);
+        }
+        // End-to-end: 10,000 spanning duplicates through
+        // find_meeting_slots equal explain_slot's scan.
+        let mut a = attendee("a@example.com", "UTC");
+        for _ in 0..10_000 {
+            a.busy.push(BusyPeriod {
+                start: base.add_minutes(-100_000),
+                end: base.add_minutes(100_000),
+                fbtype: FbType::Busy,
+            });
+        }
+        let attendees = vec![a];
+        let explained = explain_slot(&attendees, dt(2026, 12, 21, 10, 0), 60, 0, 0);
+        assert_eq!(explained.verdicts[0].overlap_minutes, 600_000);
+        let mut request = monday_request();
+        request.granularity_minutes = 1;
+        request.include_conflicting = true;
+        request.max_results = MAX_SLOTS_RETURNED;
+        let slots = find_meeting_slots(&attendees, &request).unwrap();
+        let found = slots
+            .iter()
+            .find(|c| c.start == dt(2026, 12, 21, 10, 0))
+            .expect("10:00 candidate evaluated");
+        assert_eq!(found.verdicts, explained.verdicts);
+    }
+
+    #[test]
+    fn chief1011_merge_busy_periods_disjoint_and_nested_types() {
+        // Many disjoint periods (the reverse scan's
+        // quadratic shape), interleaved types, a long
+        // period absorbing a later same-type period
+        // across a nested other-type entry, and touching
+        // periods merging. Exact output pinned.
+        let base = dt(2026, 12, 21, 0, 0);
+        let mut periods: Vec<BusyPeriod> = Vec::new();
+        for i in 0..5_000i64 {
+            periods.push(BusyPeriod {
+                start: base.add_minutes(i * 10),
+                end: base.add_minutes(i * 10 + 5),
+                fbtype: FbType::Busy,
+            });
+            periods.push(BusyPeriod {
+                start: base.add_minutes(i * 10 + 2),
+                end: base.add_minutes(i * 10 + 7),
+                fbtype: FbType::BusyTentative,
+            });
+        }
+        let merged = merge_busy_periods(&periods);
+        assert_eq!(merged.len(), 10_000);
+        assert_eq!(merged[0].fbtype, FbType::Busy);
+        assert_eq!(merged[1].fbtype, FbType::BusyTentative);
+        assert_eq!(merged[9_999].start, base.add_minutes(4_999 * 10 + 2));
+        // Long busy absorbs later busy across nested
+        // tentative; touching extends; a gap starts new.
+        let periods = vec![
+            BusyPeriod::new(base, base.add_minutes(100), FbType::Busy).unwrap(),
+            BusyPeriod::new(
+                base.add_minutes(10),
+                base.add_minutes(20),
+                FbType::BusyTentative,
+            )
+            .unwrap(),
+            BusyPeriod::new(base.add_minutes(50), base.add_minutes(150), FbType::Busy).unwrap(),
+            BusyPeriod::new(base.add_minutes(150), base.add_minutes(160), FbType::Busy).unwrap(),
+            BusyPeriod::new(base.add_minutes(200), base.add_minutes(210), FbType::Busy).unwrap(),
+        ];
+        let merged = merge_busy_periods(&periods);
+        assert_eq!(merged.len(), 3, "{merged:?}");
+        assert_eq!(merged[0].start, base);
+        assert_eq!(merged[0].end, base.add_minutes(160));
+        assert_eq!(merged[1].fbtype, FbType::BusyTentative);
+        assert_eq!(merged[2].start, base.add_minutes(200));
     }
 
     #[test]

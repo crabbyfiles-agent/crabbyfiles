@@ -1129,7 +1129,8 @@ impl NetworkSettings {
         let mut cfg = NetworkSettings::default();
         let mut issues: Vec<ValidationError> = Vec::new();
         let mut section = String::new();
-        let mut seen: Vec<String> = Vec::new();
+        // Seen-set: unknown keys inserted too (quadratic Vec).
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         // Indexed collections under construction.
         let mut saved: BTreeMap<usize, SavedWifi> = BTreeMap::new();
         let mut vpns: BTreeMap<usize, VpnProfile> = BTreeMap::new();
@@ -1183,11 +1184,11 @@ impl NetworkSettings {
                 ));
                 continue;
             }
-            if seen.contains(&full) {
+            if seen.contains(full.as_str()) {
                 issues.push(ValidationError::new(&full, "duplicate key"));
                 continue;
             }
-            seen.push(full.clone());
+            seen.insert(full.clone());
 
             // Typed value extraction helpers (record issue, keep default).
             let as_bool = |issues: &mut Vec<ValidationError>| -> Option<bool> {
@@ -2140,8 +2141,13 @@ pub fn snapshot() -> NetworkSnapshot {
         }
     }
     // Interfaces known only to /proc/net/dev (rare) still get a row.
+    // Name index (chief1111): the any-scan per counter row
+    // was interfaces x counters. Rows pushed below join
+    // the set, exactly as they joined the Vec scan.
+    let mut iface_names: std::collections::HashSet<String> =
+        interfaces.iter().map(|i| i.name.clone()).collect();
     for (name, counters) in &dev_counters {
-        if !interfaces.iter().any(|i| &i.name == name) {
+        if iface_names.insert(name.clone()) {
             interfaces.push(InterfaceSnapshot {
                 kind: classify_interface(name, wireless.contains_key(name), None, None),
                 state: LinkState::Unknown,
@@ -4067,8 +4073,12 @@ pub fn scan_wifi_networks_with(runner: Runner<'_>) -> Result<Vec<WifiNetwork>, B
                             (f.len() >= 2 && f[1].contains("wireless")).then(|| f[0].clone())
                         })
                         .collect();
+                    // Set membership (chief1111): nets x saved
+                    // profiles rescanned nmcli output whole.
+                    let saved: std::collections::HashSet<&str> =
+                        saved.iter().map(|s| s.as_str()).collect();
                     for n in &mut nets {
-                        n.saved = saved.iter().any(|s| s == &n.ssid);
+                        n.saved = saved.contains(n.ssid.as_str());
                     }
                 }
             }

@@ -173,10 +173,8 @@ pub fn note_content_hash(note: &Note, notebook_name: Option<&str>) -> String {
 }
 
 /// [`note_content_hash`] with the title taken from
-/// `title` instead of the note: conflict-copy dedupe
-/// normalises the copy's title back to the remote title,
-/// and cloning the whole note (body up to 16 MiB) per
-/// candidate just to swap the title was the amplification.
+/// `title` instead of the note, without cloning the
+/// note to swap the title.
 fn note_content_hash_titled(note: &Note, title: &str, notebook_name: Option<&str>) -> String {
     let mut buf = Vec::new();
     let mut field = |bytes: &[u8]| {
@@ -940,6 +938,102 @@ impl MergeIndexes {
     }
 }
 
+/// Length of `parts` joined by U+001F, without joining.
+fn joined_len<'a>(parts: impl Iterator<Item = &'a str>) -> usize {
+    let mut total = 0usize;
+    let mut count = 0usize;
+    for part in parts {
+        total = total.saturating_add(part.len());
+        count += 1;
+    }
+    total.saturating_add(count.saturating_sub(1))
+}
+
+/// Equality of two part lists joined by U+001F, without
+/// allocating either join. This is deliberately not
+/// part-list equality: a part may itself contain
+/// U+001F (tag normalisation does not strip it), so
+/// `["a\u{1f}b"]` and `["a", "b"]` join identically --
+/// the content hash cannot tell them apart, and dedupe
+/// identity must not either. The length precheck means
+/// the byte comparison is bounded by the shorter join.
+fn joined_eq<A: AsRef<str>, B: AsRef<str>>(a: &[A], b: &[B]) -> bool {
+    if joined_len(a.iter().map(AsRef::as_ref)) != joined_len(b.iter().map(AsRef::as_ref)) {
+        return false;
+    }
+    fn joined_bytes<'x, T: AsRef<str>>(parts: &'x [T]) -> impl Iterator<Item = u8> + 'x {
+        parts.iter().enumerate().flat_map(|(i, part)| {
+            let separator = if i == 0 { None } else { Some(0x1fu8) };
+            separator.into_iter().chain(part.as_ref().bytes())
+        })
+    }
+    joined_bytes(a).eq(joined_bytes(b))
+}
+
+/// True when `candidate` is the conflict copy of
+/// `remote`: exactly the fields [`note_content_hash`]
+/// hashes, with the candidate's title already checked
+/// against the conflict-copy name by the caller (the
+/// hash normalised it back to the remote title, so the
+/// title field is equal by construction). Comparing
+/// fields directly replaces hashing every candidate
+/// per Conflict action -- candidates sharing the cheap
+/// conditions each paid a full body copy into the hash
+/// buffer plus SHA-256 (body up to 16 MiB), and the
+/// remote was rehashed per action too. Direct equality
+/// is the hash-input equality, so dedupe behaviour is
+/// identical barring a SHA-256 collision, and it exits
+/// at the first differing field with the body compared
+/// last. `reminder` equality is exactly the hashed
+/// reminder field: absent vs present differs, and
+/// `ReminderRepeat::encode` is injective over
+/// (freq, interval, remaining, until, anchor_day), so
+/// equal fields mean equal reminders.
+fn conflict_copy_matches(
+    candidate: &Note,
+    candidate_notebook: Option<&str>,
+    remote: &Note,
+    remote_notebook: Option<&str>,
+    remote_attachment_hashes: &[&str],
+) -> bool {
+    if candidate.body.len() != remote.body.len()
+        || candidate.pinned != remote.pinned
+        || candidate.archived != remote.archived
+        || candidate.trashed != remote.trashed
+        || candidate.reminder != remote.reminder
+    {
+        return false;
+    }
+    if candidate_notebook.unwrap_or("") != remote_notebook.unwrap_or("") {
+        return false;
+    }
+    if !joined_eq(&candidate.tags, &remote.tags) {
+        return false;
+    }
+    // Attachment hashes enter the content hash sorted
+    // and U+001F-joined; the length precheck rejects
+    // before collecting/sorting the candidate's.
+    if joined_len(
+        candidate
+            .attachments
+            .iter()
+            .filter_map(|a| a.sha256_hex.as_deref()),
+    ) != joined_len(remote_attachment_hashes.iter().copied())
+    {
+        return false;
+    }
+    let mut candidate_hashes: Vec<&str> = candidate
+        .attachments
+        .iter()
+        .filter_map(|a| a.sha256_hex.as_deref())
+        .collect();
+    candidate_hashes.sort_unstable();
+    if !joined_eq(&candidate_hashes, remote_attachment_hashes) {
+        return false;
+    }
+    candidate.body == remote.body
+}
+
 /// Validate a fetched remote note before it touches the local
 /// store. Remote content is untrusted input: field sizes and
 /// tag/attachment counts are checked, and a bad note is a
@@ -1214,15 +1308,22 @@ pub fn apply_merge_plan(
                 let remote = &remote;
                 // Idempotent re-apply: the same Conflict plan
                 // applied twice must not insert a second copy.
-                // Identity is the full content hash (title
+                // Identity is the full hashed content (title
                 // normalised back from the conflict-copy name,
                 // notebook by name): same name+body with
                 // different tags/pin/reminder/attachments is a
                 // different remote version and must insert, not
-                // dedupe away.
+                // dedupe away. Fields are compared directly
+                // (see `conflict_copy_matches`) instead of
+                // hashing each candidate body per action.
                 let prefix = format!("{sync_id}-conflict-");
-                let remote_hash =
-                    note_content_hash(remote, remote_notebooks.get(sync_id).map(String::as_str));
+                let remote_notebook = remote_notebooks.get(sync_id).map(String::as_str);
+                let mut remote_attachment_hashes: Vec<&str> = remote
+                    .attachments
+                    .iter()
+                    .filter_map(|a| a.sha256_hex.as_deref())
+                    .collect();
+                remote_attachment_hashes.sort_unstable();
                 let existing = indexes
                     .ids_with_sync_prefix(&prefix)
                     .into_iter()
@@ -1235,26 +1336,17 @@ pub fn apply_merge_plan(
                                 if n.title != *conflict_copy_name {
                                     return false;
                                 }
-                                // Cheap necessary conditions
-                                // before hashing a candidate
-                                // body (up to 16 MiB) per
-                                // Conflict action: equal hashes
-                                // over length-prefixed fields
-                                // require these to match.
-                                if n.body.len() != remote.body.len()
-                                    || n.tags.len() != remote.tags.len()
-                                    || n.pinned != remote.pinned
-                                    || n.archived != remote.archived
-                                    || n.reminder != remote.reminder
-                                {
-                                    return false;
-                                }
                                 let notebook_name = n
                                     .notebook_id
                                     .and_then(|nb| indexes.notebook_name_by_id.get(&nb))
                                     .map(String::as_str);
-                                note_content_hash_titled(n, &remote.title, notebook_name)
-                                    == remote_hash
+                                conflict_copy_matches(
+                                    n,
+                                    notebook_name,
+                                    remote,
+                                    remote_notebook,
+                                    &remote_attachment_hashes,
+                                )
                             })
                     });
                 if let Some(existing_id) = existing {
@@ -1927,6 +2019,126 @@ mod tests {
         let copy = store.note(rep3.conflicts[0].1).unwrap();
         assert_eq!(copy.tags, vec!["personal".to_string(), "work".to_string()]);
         assert!(copy.pinned);
+    }
+
+    #[test]
+    fn chief1011_conflict_dedupe_join_ambiguity_and_edges() {
+        // Tag-join ambiguity: a stored copy whose tags
+        // are ["a\u{1f}b"] has the same content hash as a
+        // remote tagged ["a", "b"] (the hash joins with
+        // U+001F), so re-apply must dedupe, not insert a
+        // second copy. The old tags.len() cheap condition
+        // rejected this candidate before hashing.
+        let mut store = Store::new();
+        let local = store.create_note("Trip", "local", None, 100);
+        let mut known: BTreeMap<u64, String> = [(local, "a".into())].into();
+        let mut remote_store = Store::new();
+        let r = remote_store.create_note("Trip", "remote", None, 200);
+        remote_store.add_tag(r, "a", 200);
+        remote_store.add_tag(r, "b", 200);
+        let remote_notes: BTreeMap<String, Note> =
+            [("a".into(), remote_store.note(r).unwrap().clone())].into();
+        let plan = vec![MergeAction::Conflict {
+            sync_id: "a".into(),
+            conflict_copy_name: "Trip (conflict from phone 2026-12-28)".into(),
+        }];
+        let first = apply_merge_plan(
+            &mut store,
+            &mut known,
+            &plan,
+            &remote_notes,
+            &BTreeMap::new(),
+            300,
+        );
+        let copy_id = first.conflicts[0].1;
+        let copy_pos = store.notes.iter().position(|n| n.id == copy_id).unwrap();
+        store.notes[copy_pos].tags = vec!["a\u{1f}b".into()];
+        let count = store.notes.len();
+        let second = apply_merge_plan(
+            &mut store,
+            &mut known,
+            &plan,
+            &remote_notes,
+            &BTreeMap::new(),
+            400,
+        );
+        assert_eq!(store.notes.len(), count, "join-ambiguous copy dedupes");
+        assert_eq!(second.conflicts, first.conflicts);
+
+        // Direct field-identity edges mirror the hash:
+        // trashed and reminder-repeat differences are
+        // different content; notebook None vs "" and
+        // attachment-hash join ambiguity are not.
+        let base = store.note(copy_id).unwrap().clone();
+        let mut remote = base.clone();
+        remote.tags = vec!["a".into(), "b".into()];
+        assert!(conflict_copy_matches(&base, None, &remote, Some(""), &[]));
+        assert!(!conflict_copy_matches(
+            &base,
+            Some("Work"),
+            &remote,
+            Some("work"),
+            &[]
+        ));
+        let mut trashed = base.clone();
+        trashed.trashed = true;
+        assert!(!conflict_copy_matches(&trashed, None, &remote, None, &[]));
+        let reminder = |anchor_day: u8| {
+            Some(crate::model::Reminder {
+                at: 1_800_000_000,
+                done: false,
+                repeat: Some(crate::model::ReminderRepeat {
+                    freq: crate::model::ReminderFreq::Daily,
+                    interval: 1,
+                    remaining: None,
+                    until: None,
+                    anchor_day,
+                }),
+            })
+        };
+        let mut with_reminder = base.clone();
+        with_reminder.reminder = reminder(15);
+        let mut remote_reminder = remote.clone();
+        remote_reminder.reminder = reminder(16);
+        assert!(!conflict_copy_matches(
+            &with_reminder,
+            None,
+            &remote_reminder,
+            None,
+            &[]
+        ));
+        remote_reminder.reminder = reminder(15);
+        assert!(conflict_copy_matches(
+            &with_reminder,
+            None,
+            &remote_reminder,
+            None,
+            &[]
+        ));
+        // Attachment hash join ambiguity, as with tags.
+        let mut with_att = base.clone();
+        with_att.attachments = vec![crate::model::Attachment {
+            id: 1,
+            file_name: "x.png".into(),
+            size_bytes: 3,
+            sha256_hex: Some("x\u{1f}y".into()),
+            relative_path: "attachments/x.png".into(),
+            mime: "image/png".into(),
+        }];
+        assert!(conflict_copy_matches(
+            &with_att,
+            None,
+            &remote,
+            None,
+            &["x", "y"]
+        ));
+        assert!(!conflict_copy_matches(
+            &with_att,
+            None,
+            &remote,
+            None,
+            &["x", "z"]
+        ));
     }
 
     #[test]

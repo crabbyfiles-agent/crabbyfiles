@@ -308,8 +308,8 @@ fn parse_desktop_entry_in(
     id_stem: &str,
     current_desktop: Option<&str>,
 ) -> Option<AppEntry> {
-    if has_unicode_whitespace(text)
-        || !text_within_caps(text)
+    if !text_within_caps(text)
+        || has_unicode_whitespace(text)
         || id_stem.is_empty()
         || !field_within_caps(id_stem, 512)
         || spoofy(id_stem)
@@ -478,11 +478,18 @@ fn parse_desktop_entry_in(
         return None;
     }
     if let Some(desktop) = current_desktop.filter(|d| !d.is_empty()) {
-        let current: Vec<&str> = desktop.split(':').collect();
+        // Bounded set: the env value is caller-controlled and
+        // must not collect/hash without limit (real values
+        // name a handful of desktops).
+        let current: std::collections::HashSet<&str> = desktop
+            .split(':')
+            .filter(|d| d.len() <= 128)
+            .take(64)
+            .collect();
         if only_show_in
             .as_ref()
-            .is_some_and(|l| !l.iter().any(|d| current.contains(&d.as_str())))
-            || not_show_in.iter().any(|d| current.contains(&d.as_str()))
+            .is_some_and(|l| !l.iter().any(|d| current.contains(d.as_str())))
+            || not_show_in.iter().any(|d| current.contains(d.as_str()))
         {
             return None;
         }
@@ -819,14 +826,16 @@ pub fn parse_url_shortcut(text: &str, name: &str) -> Option<AppEntry> {
     // Any format/control spoof anywhere in the file refuses
     // whole: per-line trim() would silently strip trailing
     // separators and repair the target into a clean URL.
+    // Size caps before content scans: a megabyte-plus file
+    // must be refused by length, not walked first.
+    if !text_within_caps(text) || !field_within_caps(name, 512) {
+        return None;
+    }
     if has_unicode_whitespace(text)
         || text.chars().any(|c| {
             crate::is_format_spoof(c) || (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
         })
     {
-        return None;
-    }
-    if !text_within_caps(text) || !field_within_caps(name, 512) {
         return None;
     }
     let mut url = String::new();
@@ -1024,12 +1033,18 @@ fn windows_component_reasons(path: &str, what: &str) -> Vec<String> {
                 "its {what} path has a component Windows would strip dots/spaces from"
             ));
         }
-        let stem = comp
+        // Reserved names are at most 4 chars; longer stems
+        // cannot match and are not copied/uppercased.
+        let stem_raw = comp
             .split('.')
             .next()
             .unwrap_or_default()
-            .trim_end_matches(['.', ' '])
-            .to_ascii_uppercase();
+            .trim_end_matches(['.', ' ']);
+        let stem = if stem_raw.len() <= 4 {
+            stem_raw.to_ascii_uppercase()
+        } else {
+            String::new()
+        };
         if matches!(
             stem.as_str(),
             "CON"
@@ -1058,7 +1073,18 @@ fn windows_component_reasons(path: &str, what: &str) -> Vec<String> {
             reasons.push(format!("its {what} path names a reserved Windows device"));
         }
     }
-    reasons.dedup();
+    // Full dedup, first occurrence order kept: alternating
+    // bad component kinds defeat consecutive-only dedup and
+    // would join thousands of copies into the entry note.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    reasons.retain(|r| {
+        if seen.contains(r) {
+            false
+        } else {
+            seen.insert(r.clone());
+            true
+        }
+    });
     reasons
 }
 
@@ -1114,7 +1140,7 @@ pub fn parse_shortcut_fixture(text: &str) -> Option<AppEntry> {
     // Exact keys only (proof170): duplicates, aliases
     // (TargetPath/Args/Description), case variants and padded
     // lines/values poison whole, never first-wins or repair.
-    if has_unicode_whitespace(text) || !text_within_caps(text) {
+    if !text_within_caps(text) || has_unicode_whitespace(text) {
         return None;
     }
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1309,8 +1335,11 @@ pub fn lnk_placeholder(name: &str, folder: &str) -> AppEntry {
     // The file stem/folder are attacker-chosen display text:
     // a spoof-bearing or oversize one is never shown raw.
     let clean = |s: &str| -> String {
+        if s.len() > 512 * 4 {
+            return String::new();
+        }
         let t = s.trim();
-        if t.is_empty() || spoofy(t) || has_unicode_whitespace(t) || !field_within_caps(t, 512) {
+        if t.is_empty() || !field_within_caps(t, 512) || spoofy(t) || has_unicode_whitespace(t) {
             String::new()
         } else {
             t.to_string()
@@ -1357,6 +1386,24 @@ pub fn lnk_placeholder(name: &str, folder: &str) -> AppEntry {
 /// reference, a quote, or control/format characters is also
 /// unresolved rather than spliced into the path.
 fn expand_env_vars(s: &str) -> (String, bool) {
+    expand_env_vars_with(s, &mut |name| {
+        std::env::var(name).ok().or_else(|| {
+            std::env::vars_os()
+                .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.to_string_lossy().into_owned())
+        })
+    })
+}
+
+/// [`expand_env_vars`] with the environment lookup injected.
+/// The expanded output is capped at the command-field ceiling:
+/// repeated references to a long value must not amplify one
+/// bounded stored field into megabytes of argv/note text.
+/// Over-cap expansion returns the stored spelling unresolved
+/// (shown honestly, marked not launchable by the caller).
+/// Each distinct variable is resolved once per expansion, so
+/// repeated references do not re-scan the environment.
+fn expand_env_vars_with(s: &str, lookup: &mut dyn FnMut(&str) -> Option<String>) -> (String, bool) {
     const PATH_VARS: &[&str] = &[
         "SystemRoot",
         "windir",
@@ -1377,14 +1424,28 @@ fn expand_env_vars(s: &str) -> (String, bool) {
         "TEMP",
         "TMP",
     ];
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::with_capacity(s.len().min(MAX_COMMAND_CHARS));
     let mut unresolved = false;
+    let mut cache: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
     let mut rest = s;
+    // Append one piece under the output cap; on overflow the
+    // whole expansion is unresolved rather than truncated
+    // into a different path.
+    macro_rules! push_capped {
+        ($piece:expr) => {
+            if out.len() + $piece.len() > MAX_COMMAND_CHARS {
+                return (s.to_string(), true);
+            } else {
+                out.push_str($piece);
+            }
+        };
+    }
     while let Some(start) = rest.find('%') {
-        out.push_str(&rest[..start]);
+        push_capped!(&rest[..start]);
         let after = &rest[start + 1..];
         let Some(end) = after.find('%') else {
-            out.push_str(&rest[start..]);
+            push_capped!(&rest[start..]);
             return (out, unresolved);
         };
         let name = &after[..end];
@@ -1393,16 +1454,20 @@ fn expand_env_vars(s: &str) -> (String, bool) {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '(' | ')' | '-' | ' '))
         {
-            out.push('%');
+            push_capped!("%");
             rest = after;
             continue;
         }
         let value = if PATH_VARS.iter().any(|p| p.eq_ignore_ascii_case(name)) {
-            std::env::var(name).ok().or_else(|| {
-                std::env::vars_os()
-                    .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(name))
-                    .map(|(_, v)| v.to_string_lossy().into_owned())
-            })
+            let key = name.to_ascii_lowercase();
+            match cache.get(&key) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let resolved = lookup(name);
+                    cache.insert(key, resolved.clone());
+                    resolved
+                }
+            }
         } else {
             None
         };
@@ -1414,18 +1479,18 @@ fn expand_env_vars(s: &str) -> (String, bool) {
                     && !v.contains('"')
                     && !spoofy(&v) =>
             {
-                out.push_str(&v)
+                push_capped!(&v);
             }
             _ => {
                 unresolved = true;
-                out.push('%');
-                out.push_str(name);
-                out.push('%');
+                push_capped!("%");
+                push_capped!(name);
+                push_capped!("%");
             }
         }
         rest = &after[end + 1..];
     }
-    out.push_str(rest);
+    push_capped!(rest);
     (out, unresolved)
 }
 
@@ -1508,20 +1573,24 @@ pub fn parse_lnk_shortcut(
     folder: &str,
     lnk_dir: Option<&Path>,
 ) -> Option<AppEntry> {
-    if name.trim().is_empty()
+    if name.len() > 512 * 4
+        || !field_within_caps(name, 512)
+        || name.trim().is_empty()
         || name != name.trim()
         || spoofy(name)
         || has_unicode_whitespace(name)
-        || !field_within_caps(name, 512)
     {
         return None;
     }
-    let folder =
-        if spoofy(folder) || has_unicode_whitespace(folder) || !field_within_caps(folder, 512) {
-            ""
-        } else {
-            folder
-        };
+    let folder = if folder.len() > 512 * 4
+        || !field_within_caps(folder, 512)
+        || spoofy(folder)
+        || has_unicode_whitespace(folder)
+    {
+        ""
+    } else {
+        folder
+    };
     let lnk = parse_lnk(bytes)?;
 
     // Pick the target: LinkInfo first, stored relative path as
@@ -2745,5 +2814,55 @@ mod launcher_depth_tests {
         assert!(parse_url_shortcut(dup, "Example").is_none());
         let dup_url = "[InternetShortcut]\nURL=https://example.com/\nURL=https://evil.example/\n";
         assert!(parse_url_shortcut(dup_url, "Example").is_none());
+    }
+}
+
+#[cfg(test)]
+mod chief1141_tests {
+    use super::*;
+
+    #[test]
+    fn chief1141_windows_reasons_dedup_alternating_components() {
+        // Alternating bad component kinds defeat consecutive-only
+        // dedup: thousands of copies of two reasons joined into
+        // the entry note.
+        let path = "C:\\".to_string() + &"..\\x:y\\".repeat(2_000) + "tool.exe";
+        let reasons = windows_component_reasons(&path, "target");
+        assert_eq!(reasons.len(), 2, "{reasons:?}");
+        assert!(reasons[0].contains("traversal"));
+        assert!(reasons[1].contains("alternate-data-stream"));
+        // Reserved-device + trailing-dot alternation likewise.
+        let path = "C:\\".to_string() + &"CON\\bad.\\".repeat(500) + "tool.exe";
+        let reasons = windows_component_reasons(&path, "target");
+        assert_eq!(reasons.len(), 2, "{reasons:?}");
+        // A clean path stays clean.
+        assert!(windows_component_reasons("C:\\Apps\\tool.exe", "target").is_empty());
+    }
+
+    #[test]
+    fn chief1141_expand_env_vars_output_capped_and_cached() {
+        // One bounded stored field must not amplify through
+        // repeated references to a long (but in-cap) value.
+        let value = format!("C:\\{}", "a".repeat(4_000));
+        let mut lookups = 0usize;
+        let input = "%PUBLIC%\\".repeat(100);
+        let (out, unresolved) = expand_env_vars_with(&input, &mut |name| {
+            lookups += 1;
+            (name == "PUBLIC").then(|| value.clone())
+        });
+        assert!(unresolved, "over-cap expansion is unresolved, not spliced");
+        assert_eq!(out, input, "stored spelling shown honestly");
+        assert_eq!(lookups, 1, "repeated reference resolved once");
+        // Ordinary expansion unchanged, case-insensitive.
+        let (out, unresolved) = expand_env_vars_with("%public%\\tool.exe", &mut |name| {
+            name.eq_ignore_ascii_case("PUBLIC")
+                .then(|| "C:\\Users\\Public".to_string())
+        });
+        assert_eq!(out, "C:\\Users\\Public\\tool.exe");
+        assert!(!unresolved);
+        // Unknown variables stay unresolved in place.
+        let (out, unresolved) = expand_env_vars_with("%NOPE%\\tool.exe", &mut |_| None);
+        assert_eq!(out, "%NOPE%\\tool.exe");
+        assert!(unresolved);
     }
 }

@@ -476,7 +476,9 @@ impl ReadingList {
             self.items.insert(0, item);
             return Some(id);
         }
-        if self.items.len() >= MAX_READING_ITEMS {
+        if self.items.len() >= MAX_READING_ITEMS || self.next_id == u64::MAX {
+            // chief1111: MAX is the exhausted sentinel;
+            // saturating reused it as a duplicate id.
             return None;
         }
         let id = self.next_id;
@@ -1023,8 +1025,8 @@ impl ReadingList {
                 }
                 continue;
             }
-            if self.items.len() >= MAX_READING_ITEMS {
-                break;
+            if self.items.len() >= MAX_READING_ITEMS || self.next_id == u64::MAX {
+                break; // chief1111: exhausted id sentinel
             }
             let title = {
                 let cleaned = clean_display_text(&link.title, crate::library::MAX_TITLE_CHARS);
@@ -1238,6 +1240,16 @@ impl ReadingList {
                 favicon,
             });
         }
+        if list.next_id == u64::MAX {
+            // chief1111: crafted id at MAX left next_id
+            // saturated, so the next save reused MAX as a
+            // duplicate. Renumber (order preserved) instead
+            // of dropping the list.
+            for (i, item) in list.items.iter_mut().enumerate() {
+                item.id = (i + 1) as u64;
+            }
+            list.next_id = list.items.len() as u64 + 1;
+        }
         list
     }
 }
@@ -1390,6 +1402,21 @@ fn unescape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_max_id_renumbered_on_load() {
+        let text = format!(
+            "crabby-reading-list v3\n{}\t1\t-\thttps://e.com/\tt\t\t\t-\t-\n",
+            u64::MAX
+        );
+        let mut list = ReadingList::deserialize(&text);
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].id, 1);
+        let id = list.save("https://f.com/", "t", &[], "", 2).unwrap();
+        assert_eq!(id, 2);
+        list.next_id = u64::MAX;
+        assert_eq!(list.save("https://g.com/", "t", &[], "", 3), None);
+    }
 
     #[test]
     fn save_dedupes_by_normalized_url_and_refreshes() {

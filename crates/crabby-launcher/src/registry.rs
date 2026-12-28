@@ -123,14 +123,18 @@ impl Category {
         // Exact list grammar (proof170): semicolon-terminated,
         // no empty/padded/duplicate tokens; a malformed list
         // is Other whole, never partially repaired.
-        if categories.is_empty() {
+        // Byte ceiling for the largest valid list (32 tokens of
+        // 64 chars, 4 bytes each, plus separators) checked
+        // before collecting: a semicolon flood must not
+        // materialise a vector of slices first.
+        if categories.is_empty() || categories.len() > 32 * 64 * 4 + 32 {
             return Category::Other;
         }
         let Some(body) = categories.strip_suffix(';') else {
             return Category::Other;
         };
         let tokens: Vec<&str> = body.split(';').collect();
-        if tokens.len() > 32 || tokens.iter().any(|t| t.chars().count() > 64) {
+        if tokens.len() > 32 || tokens.iter().any(|t| t.chars().take(65).count() > 64) {
             return Category::Other;
         }
         if tokens
@@ -211,6 +215,19 @@ pub const MAX_REGISTRY_APPS: usize = 8_192;
 pub const MAX_ENTRY_NAME_CHARS: usize = 256;
 pub const MAX_ENTRY_TEXT_CHARS: usize = 1_024;
 pub const MAX_ENTRY_ICON_CHARS: usize = 512;
+
+/// Lowercase sort/tiebreak key for an entry name, folded from
+/// at most the entry-name cap: valid entries are already
+/// within it, and a hand-built megabyte name must not make
+/// every listing/search allocate a full folded copy.
+fn fold_name_capped(name: &str) -> String {
+    let end = name
+        .char_indices()
+        .nth(MAX_ENTRY_NAME_CHARS)
+        .map(|(i, _)| i)
+        .unwrap_or(name.len());
+    name[..end].to_lowercase()
+}
 
 impl AppEntry {
     pub fn program(&self) -> Option<&str> {
@@ -691,8 +708,14 @@ impl Registry {
         }
         // Precomputed sets: duplicate/shadow checks stay linear
         // in the corpus size instead of quadratic.
-        let mut ids: std::collections::HashSet<String> =
-            self.apps.iter().map(|a| a.id.clone()).collect();
+        // Only ids a clean candidate could equal are cloned
+        // into the set (clean ids are at most MAX_ID_CHARS).
+        let mut ids: std::collections::HashSet<String> = self
+            .apps
+            .iter()
+            .filter(|a| a.id.len() <= crate::persist::MAX_ID_CHARS * 4)
+            .map(|a| a.id.clone())
+            .collect();
         let suite_keys: std::collections::HashSet<String> = self
             .apps
             .iter()
@@ -712,8 +735,11 @@ impl Registry {
             // fields get the same spoof/cap treatment: they are
             // rendered in search results and the detail pane.
             if e.source == AppSource::Suite
-                || e.id.to_ascii_lowercase().starts_with("suite:")
+                || e.id
+                    .get(..6)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("suite:"))
                 || crate::persist::clean_app_id(&e.id).is_none()
+                || e.name.len() > MAX_ENTRY_NAME_CHARS * 4
                 || e.name.trim().is_empty()
                 || e.name.trim() != e.name
                 || text_bad(&e.name, MAX_ENTRY_NAME_CHARS)
@@ -721,6 +747,9 @@ impl Registry {
                 || text_bad(&e.keywords, MAX_ENTRY_TEXT_CHARS)
                 || text_bad(&e.note, MAX_ENTRY_TEXT_CHARS)
                 || text_bad(&e.icon_name, MAX_ENTRY_ICON_CHARS)
+                || e.working_dir
+                    .as_deref()
+                    .is_some_and(|d| text_bad(d, crate::launch::MAX_WORKING_DIR_CHARS))
                 || e.argv.len() > crate::launch::MAX_PLAN_ARGS + 1
                 || e.argv.iter().any(|a| {
                     a.chars()
@@ -876,7 +905,7 @@ impl Registry {
             .filter_map(|(id, u)| {
                 by_id
                     .get(id.as_str())
-                    .map(|a| (frecency_score(u, now_unix), a.name.to_lowercase(), *a))
+                    .map(|a| (frecency_score(u, now_unix), fold_name_capped(&a.name), *a))
             })
             .filter(|(score, _, _)| *score > 0.0)
             .collect();
@@ -940,7 +969,7 @@ impl Registry {
             .apps
             .iter()
             .filter(|a| a.category == category)
-            .map(|a| (a.name.to_lowercase(), a))
+            .map(|a| (fold_name_capped(&a.name), a))
             .collect();
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         rows.into_iter().map(|(_, a)| a).collect()
@@ -968,7 +997,7 @@ impl Registry {
         let mut rows: Vec<(String, &AppEntry)> = self
             .apps
             .iter()
-            .map(|a| (a.name.to_lowercase(), a))
+            .map(|a| (fold_name_capped(&a.name), a))
             .collect();
         rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
         rows.into_iter().map(|(_, a)| a).collect()
@@ -1010,12 +1039,18 @@ impl Registry {
         }
         // (folded token, long enough for the acronym tier)
         let mut tokens: Vec<(String, bool)> = Vec::new();
-        for t in query.split_whitespace().take(32) {
+        for t in query.split_whitespace() {
             if t.chars().take(65).count() > 64 {
                 return Vec::new();
             }
             let t = t.to_lowercase();
             if !tokens.iter().any(|(seen, _)| *seen == t) {
+                // More than 32 distinct tokens: refuse whole.
+                // Dropping the extras would silently widen the
+                // AND result set (duplicates still collapse).
+                if tokens.len() >= 32 {
+                    return Vec::new();
+                }
                 let acronym_ok = t.chars().take(2).count() >= 2;
                 tokens.push((t, acronym_ok));
             }
@@ -1043,7 +1078,7 @@ impl Registry {
                 }
             }
             if tokens.is_empty() {
-                scored.push((0, app.name.to_lowercase(), app));
+                scored.push((0, fold_name_capped(&app.name), app));
                 continue;
             }
             let name = lower_capped(&app.name, MAX_ENTRY_NAME_CHARS);
@@ -1126,7 +1161,7 @@ impl Registry {
                     // app over near-ties; ancient heavy use fades.
                     score += frecency_boost(u, now_unix);
                 }
-                scored.push((score, app.name.to_lowercase(), app));
+                scored.push((score, fold_name_capped(&app.name), app));
             }
         }
         // Tiebreak folds each matched name once instead of
@@ -1156,6 +1191,11 @@ pub fn slugify(name: &str) -> String {
         // that displays as a different app.
         if c.is_alphanumeric() && !crate::is_format_spoof(c) {
             for lc in c.to_lowercase() {
+                // Lowercase expansion can yield several chars;
+                // the cap binds inside it, not just per input.
+                if out_chars >= 64 {
+                    break;
+                }
                 out.push(lc);
                 out_chars += 1;
             }
@@ -1763,5 +1803,149 @@ mod lane4_tests {
         assert!(reg.get("desktop:atcap").is_some());
         assert!(reg.get("desktop:over").is_none());
         assert!(reg.get("desktop:huge").is_none());
+    }
+}
+
+#[cfg(test)]
+mod chief1141_tests {
+    use super::*;
+
+    fn entry(id: &str, name: &str) -> AppEntry {
+        AppEntry {
+            id: id.into(),
+            name: name.into(),
+            description: String::new(),
+            category: Category::Other,
+            keywords: String::new(),
+            argv: Vec::new(),
+            working_dir: None,
+            icon: IconGlyph::Generic,
+            icon_name: String::new(),
+            source: AppSource::DesktopFile,
+            terminal: false,
+            launchable: false,
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn chief1141_search_never_drops_tokens_past_cap() {
+        let mut reg = Registry::with_suite();
+        let mut e = entry("desktop:tokens", "Token App");
+        e.keywords = (0..32)
+            .map(|i| format!("tok{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(reg.add_discovered(vec![e]), 1);
+        let q32 = (0..32)
+            .map(|i| format!("tok{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(reg.search_at(&q32, None, 0).len(), 1, "32 distinct tokens");
+        // A 33rd distinct token must not be silently dropped:
+        // dropping it widens the AND result set.
+        assert!(
+            reg.search_at(&format!("{q32} zzzqq"), None, 0).is_empty(),
+            "33rd non-matching token"
+        );
+        assert!(
+            reg.search_at(&format!("{q32} tok32"), None, 0).is_empty(),
+            "33 distinct tokens refused whole"
+        );
+        // Duplicates of one token are one token, however many.
+        let dup = "token ".repeat(40);
+        assert_eq!(reg.search_at(&dup, None, 0).len(), 1);
+        // An overlong token past the cap is refused, not dropped.
+        assert!(reg
+            .search_at(&format!("{q32} {}", "x".repeat(65)), None, 0)
+            .is_empty());
+    }
+
+    #[test]
+    fn chief1141_categories_bounded_before_collect() {
+        assert_eq!(
+            Category::from_desktop_categories("Network;WebBrowser;"),
+            Category::Internet
+        );
+        // Semicolon flood / oversize token: Other, bounded work.
+        assert_eq!(
+            Category::from_desktop_categories(&";".repeat(100_000)),
+            Category::Other
+        );
+        assert_eq!(
+            Category::from_desktop_categories(&format!("{};", "x".repeat(100_000))),
+            Category::Other
+        );
+        // Boundary: 32 tokens ok, 33 refused; 64-char token ok, 65 refused.
+        let mut toks = vec!["Network".to_string()];
+        toks.extend((0..31).map(|i| format!("Unknown{i}")));
+        assert_eq!(
+            Category::from_desktop_categories(&format!("{};", toks.join(";"))),
+            Category::Internet
+        );
+        toks.push("Unknown31".into());
+        assert_eq!(
+            Category::from_desktop_categories(&format!("{};", toks.join(";"))),
+            Category::Other
+        );
+        assert_eq!(
+            Category::from_desktop_categories(&format!("{};Network;", "x".repeat(64))),
+            Category::Internet
+        );
+        assert_eq!(
+            Category::from_desktop_categories(&format!("{};Network;", "x".repeat(65))),
+            Category::Other
+        );
+    }
+
+    #[test]
+    fn chief1141_slugify_cap_holds_under_lowercase_expansion() {
+        // U+0130 lowercases to two chars (i + combining dot).
+        assert_eq!(
+            slugify(&format!("{}\u{130}", "a".repeat(62)))
+                .chars()
+                .count(),
+            64
+        );
+        let s = slugify(&format!("{}\u{130}", "a".repeat(63)));
+        assert_eq!(s.chars().count(), 64, "{s:?}");
+        assert!(s.ends_with('i'));
+        assert_eq!(
+            slugify(&format!("{}\u{130}", "a".repeat(64)))
+                .chars()
+                .count(),
+            64
+        );
+        assert_eq!(slugify("LibreOffice Writer"), "libreoffice-writer");
+    }
+
+    #[test]
+    fn chief1141_add_discovered_caps_working_dir_and_precap_fields() {
+        let mut reg = Registry::with_suite();
+        let mut at_cap = entry("desktop:wd-cap", "Wd Cap");
+        at_cap.working_dir = Some(format!("/{}", "a".repeat(4095)));
+        let mut over = entry("desktop:wd-over", "Wd Over");
+        over.working_dir = Some(format!("/{}", "a".repeat(4096)));
+        let mut spoof = entry("desktop:wd-spoof", "Wd Spoof");
+        spoof.working_dir = Some("/tmp/\u{202e}evil".into());
+        let mut huge = entry("desktop:wd-huge", "Wd Huge");
+        huge.working_dir = Some("a".repeat(1_000_000));
+        let suite_claim = entry("SUITE:evil", "Suite Claim");
+        let huge_id = entry(&"a".repeat(1_000_000), "Huge Id");
+        let huge_name = entry("desktop:huge-name", &" ".repeat(1_000_000));
+        let added = reg.add_discovered(vec![
+            at_cap,
+            over,
+            spoof,
+            huge,
+            suite_claim,
+            huge_id,
+            huge_name,
+        ]);
+        assert_eq!(added, 1);
+        assert!(reg.get("desktop:wd-cap").is_some());
+        for id in ["desktop:wd-over", "desktop:wd-spoof", "desktop:wd-huge"] {
+            assert!(reg.get(id).is_none(), "{id}");
+        }
     }
 }

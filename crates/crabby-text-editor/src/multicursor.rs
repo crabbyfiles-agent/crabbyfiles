@@ -817,11 +817,7 @@ impl MultiCursor {
 }
 
 fn clamp_boundary(text: &str, offset: usize) -> usize {
-    let mut o = offset.min(text.len());
-    while o > 0 && !text.is_char_boundary(o) {
-        o -= 1;
-    }
-    o
+    foundation::text::clamp_boundary(text, offset)
 }
 
 /// Multi-cursor horizontal steps are grapheme steps, like

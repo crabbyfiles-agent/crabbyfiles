@@ -125,7 +125,9 @@ impl CfRule {
                 RULE_KINDS.join("|")
             ));
         }
-        if self.threshold.abs() > MAX_THRESHOLD || self.threshold2.abs() > MAX_THRESHOLD {
+        if self.threshold.unsigned_abs() > MAX_THRESHOLD as u64
+            || self.threshold2.unsigned_abs() > MAX_THRESHOLD as u64
+        {
             return Err("cf rule threshold out of range; refusing".into());
         }
         if self.kind == "between" && self.threshold > self.threshold2 {
@@ -711,6 +713,14 @@ mod tests {
         assert!(CfManagerBook::parse_spec("W", "", "A|B2|greater|1|0|1|no|s").is_err());
         assert!(CfManagerBook::parse_spec("W", "", "A|A1:B2|between|9|1|1|no|s").is_err());
         assert!(CfManagerBook::parse_spec("W", "", "A|A1:B2|greater|1|0|0|no|s").is_err());
+        // i64::MIN: abs() panicked in debug and wrapped
+        // negative in release, passing the bound fail-open.
+        assert!(CfManagerBook::parse_spec(
+            "W",
+            "",
+            "A|A1:B2|greater|-9223372036854775808|0|1|no|s"
+        )
+        .is_err());
         let mut book = CfManagerBook::demo();
         assert!(
             book.apply_record("High|A1:B2|greater|1|0|9|no|s").is_err(),

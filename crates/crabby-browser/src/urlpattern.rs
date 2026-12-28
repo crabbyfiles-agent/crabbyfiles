@@ -364,6 +364,15 @@ fn punycode_encode(label: &str) -> String {
 /// through lowercased. `None` on malformed percent escapes.
 fn canonical_host_label(label: &str) -> Option<String> {
     let decoded = percent_decode_host(label)?;
+    canonical_decoded_host_label(&decoded)
+}
+
+/// chief1111: label canonicalization for already-decoded
+/// text. canonicalize_host percent-decodes the whole host
+/// once; routing its labels through canonical_host_label
+/// decoded a second time, so "example%252ecom" matched
+/// "example.com" while navigation sees a different host.
+fn canonical_decoded_host_label(decoded: &str) -> Option<String> {
     let lowered: String = decoded.chars().flat_map(|c| c.to_lowercase()).collect();
     if lowered.is_ascii() {
         Some(lowered)
@@ -491,7 +500,7 @@ fn canonicalize_host(host: &str) -> Option<String> {
     }
     let mut labels = Vec::new();
     for label in decoded.split('.') {
-        labels.push(canonical_host_label(label)?);
+        labels.push(canonical_decoded_host_label(label)?);
     }
     Some(labels.join("."))
 }
@@ -880,7 +889,17 @@ fn canonical_concrete_port(port: &str, scheme: &str) -> Option<String> {
     if !port.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let value: u32 = port.trim_start_matches('0').parse().unwrap_or(0);
+    // chief1111: an over-u32 digit string used to fall back
+    // to port 0 and match a :0 pattern; reject it instead.
+    let trimmed = port.trim_start_matches('0');
+    if trimmed.len() > 5 {
+        return None;
+    }
+    let value: u32 = if trimmed.is_empty() {
+        0
+    } else {
+        trimmed.parse().ok()?
+    };
     if value > 65535 {
         return None;
     }
@@ -2426,6 +2445,29 @@ fn split_pattern(pattern: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_host_decoded_once_and_port_overflow_rejected() {
+        assert_eq!(
+            canonicalize_host("example%252ecom").as_deref(),
+            Some("example%2ecom")
+        );
+        assert_eq!(
+            canonicalize_host("example%2ecom").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(canonical_concrete_port("4294967296", "https"), None);
+        assert_eq!(
+            canonical_concrete_port("000000000000000000000443", "https").as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            canonical_concrete_port("65535", "https").as_deref(),
+            Some("65535")
+        );
+        assert_eq!(canonical_concrete_port("65536", "https"), None);
+        assert_eq!(canonical_concrete_port("0", "https").as_deref(), Some("0"));
+    }
 
     fn group(m: &UrlPatternMatch, component: &str, name: &str) -> Option<String> {
         m.component(component)?
