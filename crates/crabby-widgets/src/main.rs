@@ -1946,11 +1946,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         }
     }
     fn dup(seen: bool, name: &str) -> Result<(), String> {
-        if seen {
-            Err(format!("{name} given more than once"))
-        } else {
-            Ok(())
-        }
+        foundation::text::reject_duplicate(seen, name)
     }
     while let Some(arg) = it.next() {
         count += 1;
