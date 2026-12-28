@@ -83,7 +83,7 @@ fn bounded_unix(unix: i64) -> bool {
 }
 
 fn finite_in(value: f64, lo: f64, hi: f64) -> bool {
-    value.is_finite() && value >= lo && value <= hi
+    foundation::text::finite_in(value, lo, hi)
 }
 
 /// A computed result, refused (`None`) when it is not

@@ -77,7 +77,7 @@ pub const CHINESE_FIRST_YEAR17: i64 = 1900;
 pub const CHINESE_LAST_YEAR17: i64 = 2100;
 
 fn finite_in17(value: f64, lo: f64, hi: f64) -> bool {
-    value.is_finite() && value >= lo && value <= hi
+    foundation::text::finite_in(value, lo, hi)
 }
 
 /// A `CivilDate` built through its public fields can be
