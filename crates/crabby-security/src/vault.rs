@@ -4253,7 +4253,7 @@ mod tests {
     }
 
     fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+        foundation::text::hex_encode(bytes)
     }
 
     fn sample_vault() -> UnlockedVault {
