@@ -124,7 +124,10 @@ impl Redactor {
     /// [`MAX_EXTRA_KEYS_EXAMINED`] keys are examined and
     /// at most [`MAX_EXTRA_KEY_RAW_CHARS`] raw characters
     /// per key, so separator-heavy or rejected-key floods
-    /// are not walked whole.
+    /// are not walked whole. The matcher honours the full
+    /// admitted bound: a key of up to
+    /// [`MAX_EXTRA_KEY_CHARS`] normalised characters
+    /// matches end to end, multibyte included.
     pub fn with_extra_keys(keys: &[&str]) -> Self {
         let mut r = Self::new();
         for k in keys.iter().take(MAX_EXTRA_KEYS_EXAMINED) {
@@ -3234,7 +3237,11 @@ fn match_key_value(norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize, usize, 
         if pos == start {
             break;
         }
-        let long_word = pos - start > 64;
+        // A word past the extra-key admission bound can
+        // never be (part of) an admitted key; stop the
+        // phrase there. The bound is in characters, the
+        // same unit admission judges.
+        let long_word = pos - start > MAX_EXTRA_KEY_CHARS;
         words[word_count] = (start, pos);
         word_count += 1;
         if long_word {
@@ -3256,13 +3263,25 @@ fn match_key_value(norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize, usize, 
     }
     // Normalised key text in a stack buffer; each
     // word-prefix is a slice of it (cumulative lengths).
-    let mut buf = [0u8; 256];
+    // Sized for the full extra-key admission bound:
+    // MAX_EXTRA_KEY_CHARS characters at up to 4 bytes
+    // each, so every admitted key can actually match —
+    // admission and matcher judge the same bound, in
+    // characters, not bytes.
+    let mut buf = [0u8; MAX_EXTRA_KEY_CHARS * 4];
     let mut buf_len = 0usize;
     let mut cumulative = [0usize; 16];
+    let mut cumulative_chars = [0usize; 16];
+    let mut chars_so_far = 0usize;
     for (idx, &(start, end)) in words[..word_count].iter().enumerate() {
-        for n in &norm[start..end.min(start + 64)] {
+        for n in &norm[start..end.min(start + MAX_EXTRA_KEY_CHARS)] {
             let mut enc = [0u8; 4];
             let bytes = n.ch.encode_utf8(&mut enc).as_bytes();
+            // Count every iterated character, fitted or
+            // not, so a buffer-truncated prefix always
+            // reports past the bound and is skipped above
+            // rather than classified as a shorter key.
+            chars_so_far += 1;
             if buf_len + bytes.len() > buf.len() {
                 break;
             }
@@ -3270,13 +3289,19 @@ fn match_key_value(norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize, usize, 
             buf_len += bytes.len();
         }
         cumulative[idx] = buf_len;
+        cumulative_chars[idx] = chars_so_far;
     }
     let normalized = std::str::from_utf8(&buf[..buf_len]).unwrap_or("");
     for k in (1..=word_count).rev() {
-        let prefix = &normalized[..cumulative[k - 1]];
-        if prefix.len() > 64 {
+        // Past the admission bound a prefix cannot be an
+        // admitted key (and the buffer may hold only part
+        // of it), so it is never classified. A prefix at
+        // or under the bound is always whole in the
+        // buffer: 128 characters fit in 512 bytes.
+        if cumulative_chars[k - 1] > MAX_EXTRA_KEY_CHARS {
             continue;
         }
+        let prefix = &normalized[..cumulative[k - 1]];
         let Some(class) = classify_key(prefix, norm, &words[..k], ctx) else {
             continue;
         };
@@ -5056,5 +5081,34 @@ mod tests {
         let at_raw = format!("vaultref{}", "-".repeat(MAX_EXTRA_KEY_RAW_CHARS - 8));
         let r = Redactor::with_extra_keys(&[&at_raw]);
         assert_eq!(r.extra_keys.len(), 1);
+        // Admission is not protection: every admitted key
+        // must match end to end. Pin redaction (not just
+        // admission length) at and past the old 64-byte
+        // matcher cap — 65-char Cyrillic (130 bytes), a
+        // 65-char ASCII key, and full-bound 128-char keys
+        // in both scripts — in spaced, `:` and `=` forms.
+        for key in [
+            "\u{0436}".repeat(65),
+            "k".repeat(65),
+            "k".repeat(MAX_EXTRA_KEY_CHARS),
+            "\u{0436}".repeat(MAX_EXTRA_KEY_CHARS),
+        ] {
+            let r = Redactor::with_extra_keys(&[&key]);
+            assert_eq!(r.extra_keys.len(), 1);
+            for sep in [" ", ": ", "="] {
+                let text = format!("{key}{sep}hunter2secret");
+                assert!(
+                    r.contains_secret(&text),
+                    "key len {} sep {sep:?}",
+                    key.len()
+                );
+                let out = r.redact(&text);
+                assert!(
+                    !out.contains("hunter2secret"),
+                    "key len {} sep {sep:?} leaked: {out}",
+                    key.len()
+                );
+            }
+        }
     }
 }

@@ -81,7 +81,10 @@ AI-assisted. No new dependencies.
 - Redact extra keys are judged by character count (multibyte
   keys within bounds are kept), raw scan and examined-key
   counts are bounded, and the ignore-past-bounds policy is
-  documented as deliberate.
+  documented as deliberate. The key matcher honours the full
+  admitted bound (128 normalised characters, multibyte
+  included) instead of capping prefixes at 64 bytes, so an
+  admitted key always matches end to end.
 - Office CF Formula rules with over-long directly constructed
   expressions are refused instead of memoising per-cell copies.
 - Store review summaries count only 1-5 star approved reviews.
