@@ -685,14 +685,19 @@ pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// Format `cents` as `<currency> <units>.<two-digit cents>`.
+pub fn money(cents: u64, currency: &str) -> String {
+    format!("{currency} {}.{:02}", cents / 100, cents % 100)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         bounded_field, canonical_i32_option, canonical_i64_option, canonical_u32_option,
         canonical_u64_len20_option, canonical_u64_option, canonical_usize_option, clean_line,
         escape_field, escape_field_replace_chain, escape_pipe_comma_field, escape_pipe_field,
-        find_bytes, finite_clamp, fold_line, hex_encode, is_format_char, json_quote, one_of_field,
-        parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
+        find_bytes, finite_clamp, fold_line, hex_encode, is_format_char, json_quote, money,
+        one_of_field, parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
         parse_trimmed_canonical_u64_field, parse_u64_field, skip_ws, unescape_field, unhex,
         url_encode, utf8_len, valid_record_text, valid_record_text_short, valid_store_text,
         valid_store_text_short, wide, write_json_string, yes_no_field,
@@ -1191,5 +1196,13 @@ mod tests {
     #[should_panic]
     fn find_bytes_empty_needle_panics() {
         let _ = find_bytes(b"abc", b"");
+    }
+
+    #[test]
+    fn money_formats_units_and_two_digit_cents() {
+        assert_eq!(money(0, "USD"), "USD 0.00");
+        assert_eq!(money(5, "USD"), "USD 0.05");
+        assert_eq!(money(100, "EUR"), "EUR 1.00");
+        assert_eq!(money(123_456, "USD"), "USD 1234.56");
     }
 }
