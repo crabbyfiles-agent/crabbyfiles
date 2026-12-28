@@ -15,7 +15,7 @@
 //! owner-only (0600) write, symlink / corrupt / oversized
 //! files refused.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -302,6 +302,93 @@ impl FieldMapping {
     }
 }
 
+/// One template piece with its field already resolved to a
+/// source column index.
+enum Segment<'a> {
+    Literal(&'a str),
+    Field { name: &'a str, column: usize },
+}
+
+/// Parse a template once, resolving each placeholder to its
+/// column index. Error order matches the old per-record
+/// scan exactly: stray/unclosed placeholder, unmapped
+/// field and missing column are reported at the first
+/// placeholder that has them, in template order; duplicate
+/// mapping fields and duplicate columns resolve first-match,
+/// as the old `find`/`position` scans did. `plan_merge`
+/// previously re-parsed the template and rescanned the
+/// mapping and column lists for every placeholder of every
+/// record.
+fn resolve_template<'a>(
+    template: &'a str,
+    source: &MergeSource,
+    mapping: &FieldMapping,
+) -> Result<Vec<Segment<'a>>, String> {
+    let mut column_of_field: HashMap<&str, &str> = HashMap::new();
+    for (field, column) in &mapping.pairs {
+        column_of_field.entry(field.as_str()).or_insert(column);
+    }
+    let mut column_index: HashMap<&str, usize> = HashMap::new();
+    for (i, column) in source.columns.iter().enumerate() {
+        column_index.entry(column.as_str()).or_insert(i);
+    }
+    let mut segments = Vec::new();
+    let mut rest = template;
+    loop {
+        let Some(open) = rest.find("{{") else {
+            if rest.contains("}}") {
+                return Err("mail-merge template has a stray }} placeholder".into());
+            }
+            if !rest.is_empty() {
+                segments.push(Segment::Literal(rest));
+            }
+            break;
+        };
+        if rest[..open].contains("}}") {
+            return Err("mail-merge template has a stray }} placeholder".into());
+        }
+        if open > 0 {
+            segments.push(Segment::Literal(&rest[..open]));
+        }
+        let after = &rest[open + 2..];
+        let close = after
+            .find("}}")
+            .ok_or("mail-merge template has an unclosed {{ placeholder")?;
+        let name = after[..close].trim();
+        let column = column_of_field
+            .get(name)
+            .ok_or_else(|| format!("mail-merge field {name:?} is not mapped"))?;
+        let idx = column_index
+            .get(column)
+            .copied()
+            .ok_or_else(|| format!("mail-merge column {column:?} is not in the source"))?;
+        segments.push(Segment::Field { name, column: idx });
+        rest = &after[close + 2..];
+    }
+    Ok(segments)
+}
+
+fn render_segments(segments: &[Segment<'_>], row: &[String], capacity: usize) -> String {
+    // A record value carrying "{{field}}" text is inserted
+    // literally, never rescanned and substituted by a later
+    // field (segments were resolved from the template only).
+    let mut out = String::with_capacity(capacity);
+    for segment in segments {
+        match segment {
+            Segment::Literal(text) => out.push_str(text),
+            Segment::Field { name, column } => {
+                let value = &row[*column];
+                if value.trim().is_empty() {
+                    out.push_str(&format!("[missing: {name}]"));
+                } else {
+                    out.push_str(value);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Render one record. Empty mapped values render as a
 /// visible `[missing: field]` marker, never silently blank.
 pub fn preview_record(
@@ -317,49 +404,8 @@ pub fn preview_record(
             source.records.len()
         )
     })?;
-    // Single pass over the template: any placeholder spacing
-    // renders, and a record value carrying "{{field}}" text
-    // is inserted literally, never rescanned and substituted
-    // by a later field.
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    loop {
-        let Some(open) = rest.find("{{") else {
-            if rest.contains("}}") {
-                return Err("mail-merge template has a stray }} placeholder".into());
-            }
-            out.push_str(rest);
-            break;
-        };
-        if rest[..open].contains("}}") {
-            return Err("mail-merge template has a stray }} placeholder".into());
-        }
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 2..];
-        let close = after
-            .find("}}")
-            .ok_or("mail-merge template has an unclosed {{ placeholder")?;
-        let name = after[..close].trim();
-        let column = mapping
-            .pairs
-            .iter()
-            .find(|(f, _)| f == name)
-            .map(|(_, c)| c)
-            .ok_or_else(|| format!("mail-merge field {name:?} is not mapped"))?;
-        let idx = source
-            .columns
-            .iter()
-            .position(|c| c == column)
-            .ok_or_else(|| format!("mail-merge column {column:?} is not in the source"))?;
-        let value = &row[idx];
-        if value.trim().is_empty() {
-            out.push_str(&format!("[missing: {name}]"));
-        } else {
-            out.push_str(value);
-        }
-        rest = &after[close + 2..];
-    }
-    Ok(out)
+    let segments = resolve_template(template, source, mapping)?;
+    Ok(render_segments(&segments, row, template.len()))
 }
 
 /// Merge-to-documents plan: exact targets named, missing
@@ -417,32 +463,70 @@ pub fn plan_merge(
     let mut names = Vec::new();
     let mut missing = Vec::new();
     let mut estimated_chars = 0usize;
+    // Resolved lazily at the same points the old per-record
+    // scans ran, so an empty source still reports no
+    // template/mapping error and error precedence per
+    // record (preview, then missing, then name field) is
+    // unchanged; each is computed once, not per record.
+    let mut segments: Option<Vec<Segment<'_>>> = None;
+    let mut pair_columns: Option<Vec<usize>> = None;
+    let mut name_column: Option<Result<usize, String>> = None;
     for (i, row) in source.records.iter().enumerate() {
-        let rendered = preview_record(template, source, mapping, i)?;
+        if segments.is_none() {
+            segments = Some(resolve_template(template, source, mapping)?);
+        }
+        let rendered = render_segments(
+            segments.as_ref().expect("just resolved"),
+            row,
+            template.len(),
+        );
         estimated_chars = estimated_chars.saturating_add(rendered.chars().count());
-        for (field, column) in &mapping.pairs {
-            let idx = source
-                .columns
-                .iter()
-                .position(|c| c == column)
-                .expect("mapping validated");
+        if pair_columns.is_none() {
+            let mut column_index: HashMap<&str, usize> = HashMap::new();
+            for (idx, column) in source.columns.iter().enumerate() {
+                column_index.entry(column.as_str()).or_insert(idx);
+            }
+            pair_columns = Some(
+                mapping
+                    .pairs
+                    .iter()
+                    .map(|(_, column)| {
+                        *column_index
+                            .get(column.as_str())
+                            .expect("mapping validated")
+                    })
+                    .collect(),
+            );
+        }
+        for ((field, _), &idx) in mapping
+            .pairs
+            .iter()
+            .zip(pair_columns.as_ref().expect("just resolved"))
+        {
             if row[idx].trim().is_empty() {
                 missing.push(format!("record {} field {field:?}", i + 1));
             }
         }
         let name = match name_field {
             Some(field) => {
-                let column = mapping
-                    .pairs
-                    .iter()
-                    .find(|(f, _)| f == field)
-                    .map(|(_, c)| c)
-                    .ok_or_else(|| format!("name field {field:?} is not a template field"))?;
-                let idx = source
-                    .columns
-                    .iter()
-                    .position(|c| c == column)
-                    .expect("mapping validated");
+                if name_column.is_none() {
+                    name_column = Some(
+                        mapping
+                            .pairs
+                            .iter()
+                            .find(|(f, _)| f == field)
+                            .map(|(_, c)| c)
+                            .ok_or_else(|| format!("name field {field:?} is not a template field"))
+                            .map(|column| {
+                                source
+                                    .columns
+                                    .iter()
+                                    .position(|c| c == column)
+                                    .expect("mapping validated")
+                            }),
+                    );
+                }
+                let idx = name_column.as_ref().expect("just resolved").clone()?;
                 let value = row[idx].trim();
                 if value.is_empty() {
                     format!("merged-{:04}", i + 1)
@@ -1009,5 +1093,38 @@ mod tests {
         assert!(save_merge_jobs(&dir, &jobs).is_err());
         assert!(!merge_jobs_path(&dir).exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief0641_plan_merge_first_match_and_error_order() {
+        // Duplicate columns and duplicate mapping fields
+        // resolve first-match; a value carrying placeholder
+        // text renders literally.
+        let source = MergeSource {
+            columns: vec!["name".into(), "name".into()],
+            records: vec![vec!["{{name}}".into(), "second".into()]],
+        };
+        let mapping = FieldMapping {
+            pairs: vec![
+                ("name".into(), "name".into()),
+                ("name".into(), "name".into()),
+            ],
+        };
+        assert_eq!(
+            preview_record("Hi {{name}}", &source, &mapping, 0).unwrap(),
+            "Hi {{name}}"
+        );
+        let plan = plan_merge("Hi {{name}}", &source, &mapping, Some("name")).unwrap();
+        assert_eq!(plan.names, vec!["merged-0001---name--".to_string()]);
+        // Unmapped field before a later stray placeholder:
+        // the unmapped error wins, as in the old scan.
+        let err = preview_record("{{nope}} }}", &source, &mapping, 0).unwrap_err();
+        assert!(err.contains("not mapped"), "{err}");
+        // No records: no template error, as before.
+        let empty = MergeSource {
+            columns: vec!["name".into()],
+            records: Vec::new(),
+        };
+        assert!(plan_merge("{{nope}}", &empty, &mapping, Some("nope")).is_ok());
     }
 }

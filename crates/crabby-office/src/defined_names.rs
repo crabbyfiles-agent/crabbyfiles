@@ -21,7 +21,7 @@
 //! owner-only (0600); symlink / corrupt / oversized files
 //! are refused and bounds refuse rather than clamp.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -426,37 +426,59 @@ impl DefinedNamesBook {
     /// Audit findings: unused names, oversized ranges and
     /// overlapping references on the same sheet.
     pub fn audit_lines(&self) -> Vec<String> {
+        // Parse each reference once and group entries by
+        // folded sheet instead of re-parsing both references
+        // for every pair (and `cells()` re-parsing again):
+        // pairs on different sheets can never overlap.
+        // Overlap lines keep global (i, j) order, and an
+        // unparseable reference still falls back to A1.
+        let rects: Vec<(u64, u64, u64, u64)> = self
+            .entries
+            .iter()
+            .map(|e| parse_reference(&e.reference).unwrap_or((1, 1, 1, 1)))
+            .collect();
         let mut lines = Vec::new();
-        for entry in &self.entries {
+        for (entry, &(c1, r1, c2, r2)) in self.entries.iter().zip(&rects) {
             if entry.uses == 0 {
                 lines.push(format!(
                     "unused: {} has no recorded formula uses",
                     entry.name
                 ));
             }
-            if entry.cells() > LARGE_RANGE_CELLS {
+            let cells = (c2 - c1 + 1) * (r2 - r1 + 1);
+            if cells > LARGE_RANGE_CELLS {
                 lines.push(format!(
                     "large: {} covers {} cells (over {LARGE_RANGE_CELLS})",
-                    entry.name,
-                    entry.cells()
+                    entry.name, cells
                 ));
             }
         }
-        for i in 0..self.entries.len() {
-            for j in (i + 1)..self.entries.len() {
-                let (a, b) = (&self.entries[i], &self.entries[j]);
-                if !a.sheet.eq_ignore_ascii_case(&b.sheet) {
-                    continue;
-                }
-                let (ac1, ar1, ac2, ar2) = parse_reference(&a.reference).unwrap_or((1, 1, 1, 1));
-                let (bc1, br1, bc2, br2) = parse_reference(&b.reference).unwrap_or((1, 1, 1, 1));
-                if ac1 <= bc2 && bc1 <= ac2 && ar1 <= br2 && br1 <= ar2 {
-                    lines.push(format!(
-                        "overlap: {} ({}) overlaps {} ({}) on {}",
-                        a.name, a.reference, b.name, b.reference, a.sheet
-                    ));
+        let mut by_sheet: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, entry) in self.entries.iter().enumerate() {
+            by_sheet
+                .entry(entry.sheet.to_ascii_lowercase())
+                .or_default()
+                .push(i);
+        }
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for group in by_sheet.values() {
+            for (a, &i) in group.iter().enumerate() {
+                for &j in &group[a + 1..] {
+                    let (ac1, ar1, ac2, ar2) = rects[i];
+                    let (bc1, br1, bc2, br2) = rects[j];
+                    if ac1 <= bc2 && bc1 <= ac2 && ar1 <= br2 && br1 <= ar2 {
+                        pairs.push((i, j));
+                    }
                 }
             }
+        }
+        pairs.sort_unstable();
+        for (i, j) in pairs {
+            let (a, b) = (&self.entries[i], &self.entries[j]);
+            lines.push(format!(
+                "overlap: {} ({}) overlaps {} ({}) on {}",
+                a.name, a.reference, b.name, b.reference, a.sheet
+            ));
         }
         if lines.is_empty() {
             lines.push("Audit clean: every name is used, bounded and non-overlapping.".into());
@@ -807,5 +829,36 @@ mod tests {
             book.workbook = bad.into();
             assert!(book.validate().is_err(), "{bad:?} must refuse");
         }
+    }
+
+    #[test]
+    fn chief0641_audit_overlap_order_across_sheets() {
+        // Overlaps are emitted in global entry order even
+        // though entries are grouped by folded sheet, and a
+        // same-rectangle entry on another sheet never pairs.
+        let entry = |name: &str, sheet: &str, reference: &str| NameEntry {
+            name: name.into(),
+            sheet: sheet.into(),
+            reference: reference.into(),
+            scope: NameScope::Workbook,
+            uses: 1,
+            comment: String::new(),
+        };
+        let book = DefinedNamesBook {
+            workbook: "wb".into(),
+            entries: vec![
+                entry("Alpha", "Data", "A1:B2"),
+                entry("Beta", "Other", "A1:B2"),
+                entry("Gamma", "data", "B2:C3"),
+                entry("Delta", "OTHER", "B1"),
+            ],
+        };
+        assert_eq!(
+            book.audit_lines(),
+            vec![
+                "overlap: Alpha (A1:B2) overlaps Gamma (B2:C3) on Data".to_string(),
+                "overlap: Beta (A1:B2) overlaps Delta (B1) on Other".to_string(),
+            ]
+        );
     }
 }

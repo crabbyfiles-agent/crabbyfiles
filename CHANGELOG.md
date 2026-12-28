@@ -6,6 +6,51 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0641 cycle 2026-12-28 lane 4: Backup+Office+Store -- quadratic-scan bundle
+
+AI-assisted, Roshan-directed. Semantics-preserving
+(first-match, discovery order and reason wording exact);
+no new dependencies.
+
+- Backup: job-deps cycle search and graph validation use
+  folded-name indexes instead of rescanning marks/nodes
+  and cloning dependency lists per DFS step; order-plan
+  blocked propagation and wave placement run as
+  earliest-scan events / Kahn indegrees instead of a
+  full rescan pass per chain link. Orchestration
+  deferral propagation (disabled, budget and window
+  sweeps) uses the same earliest-scan event heap instead
+  of repeated passes that cloned the remaining set; the
+  named deferred dependency is still the first one
+  deferred at that job's scan.
+- Office: cross-reference findings/plan use a first-wins
+  folded-id index, referenced set and duplicate-label
+  groups; defined-names audit parses each reference once
+  and groups by folded sheet; mail merge resolves the
+  template, field mapping and columns once instead of
+  per placeholder per record; conditional-formatting
+  aggregate/match counts iterate the value cache instead
+  of the declared range (a directly-constructed
+  whole-grid rule no longer forces a whole-grid scan;
+  Formula rules keep the range scan because they can
+  match empty cells); Markdown export numbers lists in
+  one pass instead of rescanning preceding blocks per
+  numbered paragraph.
+- Store: uninstall orphan rounds and removal ordering
+  use remaining-dependent / unplaced-dependent counts
+  instead of rescanning the removal set per round and
+  per placed app; update-notes diff classifies
+  added/removed/unchanged in one pass instead of
+  rebuilding folded key sets up to seven times per
+  report. Duplicate-note copies are still classified
+  independently.
+- 9 new pinning tests cover blocked/deferred discovery
+  order and reason timing, duplicate folded names/ids
+  first-wins, overlap order across sheets, mail-merge
+  first-match and error precedence, CF counts over a
+  whole-grid declared range, Markdown numbering levels,
+  orphan attribution, cycle stuck list, and duplicate
+  update notes.
 ### Chief 0641 cycle 2026-12-28 lane 5: Shell/Settings/Search/Notifications -- final-sigma fix, quadratic bundle
 
 AI-assisted, Roshan-directed. No new dependencies.

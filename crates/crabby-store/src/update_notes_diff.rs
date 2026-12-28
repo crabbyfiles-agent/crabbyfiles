@@ -272,44 +272,57 @@ impl UpdateNotesDiffBook {
         (note.category.key(), note.text.to_ascii_lowercase())
     }
 
-    pub fn added(&self) -> Vec<&DiffNote> {
-        // Key set instead of rescanning the old side per
-        // new note; result order is unchanged.
+    /// One classification pass: (added, removed, unchanged)
+    /// with both key sets built once. `diff_lines` and
+    /// `summary` previously called added/removed/unchanged
+    /// up to seven times, rebuilding a folded key set (and
+    /// re-folding every note) on each call. Duplicate notes
+    /// keep their old treatment: every copy is classified
+    /// independently against the other side's key set.
+    fn classified(&self) -> (Vec<&DiffNote>, Vec<&DiffNote>, Vec<&DiffNote>) {
         let old: std::collections::HashSet<(&str, String)> =
             self.old_notes.iter().map(Self::note_key).collect();
-        self.new_notes
-            .iter()
-            .filter(|n| !old.contains(&Self::note_key(n)))
-            .collect()
-    }
-    pub fn removed(&self) -> Vec<&DiffNote> {
         let new: std::collections::HashSet<(&str, String)> =
             self.new_notes.iter().map(Self::note_key).collect();
-        self.old_notes
+        let mut added = Vec::new();
+        let mut unchanged = Vec::new();
+        for note in &self.new_notes {
+            if old.contains(&Self::note_key(note)) {
+                unchanged.push(note);
+            } else {
+                added.push(note);
+            }
+        }
+        let removed = self
+            .old_notes
             .iter()
-            .filter(|o| !new.contains(&Self::note_key(o)))
-            .collect()
+            .filter(|note| !new.contains(&Self::note_key(note)))
+            .collect();
+        (added, removed, unchanged)
+    }
+
+    pub fn added(&self) -> Vec<&DiffNote> {
+        self.classified().0
+    }
+    pub fn removed(&self) -> Vec<&DiffNote> {
+        self.classified().1
     }
     pub fn unchanged(&self) -> Vec<&DiffNote> {
-        let old: std::collections::HashSet<(&str, String)> =
-            self.old_notes.iter().map(Self::note_key).collect();
-        self.new_notes
-            .iter()
-            .filter(|n| old.contains(&Self::note_key(n)))
-            .collect()
+        self.classified().2
     }
 
     pub fn diff_lines(&self) -> Vec<String> {
+        let (added, removed, unchanged) = self.classified();
         let mut lines = vec![format!(
             "{} {} -> {}: {} added, {} removed, {} unchanged",
             self.app_id,
             self.from_version,
             self.to_version,
-            self.added().len(),
-            self.removed().len(),
-            self.unchanged().len()
+            added.len(),
+            removed.len(),
+            unchanged.len()
         )];
-        for note in self.added() {
+        for note in &added {
             lines.push(format!(
                 "+ {}{}",
                 note.line(),
@@ -320,27 +333,28 @@ impl UpdateNotesDiffBook {
                 }
             ));
         }
-        for note in self.removed() {
+        for note in &removed {
             lines.push(format!("- {}", note.line()));
         }
-        for note in self.unchanged() {
+        for note in &unchanged {
             lines.push(format!("= {}", note.line()));
         }
-        if self.added().is_empty() && self.removed().is_empty() {
+        if added.is_empty() && removed.is_empty() {
             lines.push("No note changes between the recorded versions.".into());
         }
         lines
     }
 
     pub fn summary(&self) -> String {
+        let (added, removed, unchanged) = self.classified();
         format!(
             "update notes diff: {} {} -> {}, +{} -{} ={}",
             self.app_id,
             self.from_version,
             self.to_version,
-            self.added().len(),
-            self.removed().len(),
-            self.unchanged().len()
+            added.len(),
+            removed.len(),
+            unchanged.len()
         )
     }
 
@@ -623,5 +637,39 @@ mod tests {
         assert_eq!(book.removed().len(), 1);
         assert_eq!(book.added()[0].text, "Shared folders");
         assert_eq!(book.removed()[0].text, "Crash on empty");
+    }
+
+    #[test]
+    fn chief0641_diff_duplicate_notes_classified_per_copy() {
+        // Direct construction: recorded books refuse
+        // duplicates, but the pub fields allow them and the
+        // classification must stay per-copy.
+        let note = |category: NoteCategory, text: &str| DiffNote {
+            category,
+            text: text.into(),
+        };
+        let book = UpdateNotesDiffBook {
+            app_id: "com.example.app".into(),
+            from_version: "1.0.0".into(),
+            to_version: "2.0.0".into(),
+            old_notes: vec![
+                note(NoteCategory::Feature, "Sync"),
+                note(NoteCategory::Feature, "SYNC"),
+                note(NoteCategory::Fix, "Crash"),
+            ],
+            new_notes: vec![
+                note(NoteCategory::Feature, "sync"),
+                note(NoteCategory::Feature, "Sync"),
+                note(NoteCategory::Other, "New"),
+            ],
+        };
+        // Both new copies of the duplicated note are
+        // unchanged, neither old copy is removed.
+        assert_eq!(book.unchanged().len(), 2);
+        assert_eq!(book.added().len(), 1);
+        assert_eq!(book.removed().len(), 1);
+        assert!(book.summary().ends_with("+1 -1 =2"), "{}", book.summary());
+        let lines = book.diff_lines();
+        assert_eq!(lines.iter().filter(|l| l.starts_with("= ")).count(), 2);
     }
 }

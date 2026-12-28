@@ -304,10 +304,17 @@ impl JobDepsBook {
     }
 
     pub fn validate_graph(&self) -> Result<(), String> {
+        // Folded-name set once instead of a linear `get` scan
+        // per dependency edge; error order is unchanged.
+        let known: HashSet<String> = self
+            .nodes
+            .iter()
+            .map(|n| n.name.to_ascii_lowercase())
+            .collect();
         for node in &self.nodes {
             node.validate()?;
             for dep in &node.depends_on {
-                if self.get(dep).is_none() {
+                if !known.contains(&dep.to_ascii_lowercase()) {
                     return Err(format!(
                         "job {:?} depends on {dep:?}, which is not recorded; refusing an incomplete graph",
                         node.name
@@ -323,62 +330,65 @@ impl JobDepsBook {
 
     fn find_cycle(&self) -> Option<Vec<String>> {
         // Iterative DFS with an explicit path for the report.
+        // Folded-name indexes throughout: the previous form
+        // rescanned `marks` and the node list (via `get`) and
+        // cloned the dependency list on every DFS step, which
+        // is cubic on a long chain. Root order, dependency
+        // order, first-wins name resolution (duplicate folded
+        // names resolve to the first node, exactly as `get`
+        // did) and the spelled cycle path are unchanged.
         #[derive(Clone, Copy, PartialEq)]
         enum Mark {
             Visiting,
             Done,
         }
-        let mut marks: Vec<(String, Mark)> = Vec::new();
-        let mark_of = |marks: &Vec<(String, Mark)>, name: &str| {
-            marks
-                .iter()
-                .find(|(n, _)| n.eq_ignore_ascii_case(name))
-                .map(|(_, m)| *m)
-        };
+        let mut first_by_folded: HashMap<String, &JobNode> = HashMap::new();
+        for node in &self.nodes {
+            first_by_folded
+                .entry(node.name.to_ascii_lowercase())
+                .or_insert(node);
+        }
+        let mut marks: HashMap<String, Mark> = HashMap::new();
         for start in &self.nodes {
-            if mark_of(&marks, &start.name) == Some(Mark::Done) {
+            let start_folded = start.name.to_ascii_lowercase();
+            if marks.get(&start_folded) == Some(&Mark::Done) {
                 continue;
             }
-            let mut stack: Vec<(String, usize)> = vec![(start.name.clone(), 0)];
+            // (folded name, spelled name, next dep index)
+            let mut stack: Vec<(String, String, usize)> =
+                vec![(start_folded.clone(), start.name.clone(), 0)];
             let mut path: Vec<String> = vec![start.name.clone()];
-            marks.push((start.name.clone(), Mark::Visiting));
-            while let Some((name, next)) = stack.last_mut() {
-                let deps = self
-                    .get(name)
-                    .map(|n| n.depends_on.clone())
-                    .unwrap_or_default();
+            let mut path_pos: HashMap<String, usize> = HashMap::new();
+            path_pos.insert(start_folded.clone(), 0);
+            marks.insert(start_folded, Mark::Visiting);
+            while let Some((folded, _, next)) = stack.last_mut() {
+                let deps = &first_by_folded[folded.as_str()].depends_on;
                 if *next < deps.len() {
                     let dep = deps[*next].clone();
                     *next += 1;
-                    if self.get(&dep).is_none() {
+                    let dep_folded = dep.to_ascii_lowercase();
+                    if !first_by_folded.contains_key(&dep_folded) {
                         continue;
                     }
-                    match mark_of(&marks, &dep) {
+                    match marks.get(&dep_folded) {
                         Some(Mark::Visiting) => {
-                            let mut cycle: Vec<String> = path
-                                .iter()
-                                .skip_while(|n| !n.eq_ignore_ascii_case(&dep))
-                                .cloned()
-                                .collect();
+                            let at = path_pos[&dep_folded];
+                            let mut cycle: Vec<String> = path[at..].to_vec();
                             cycle.push(dep);
                             return Some(cycle);
                         }
                         Some(Mark::Done) => {}
                         None => {
-                            marks.push((dep.clone(), Mark::Visiting));
+                            marks.insert(dep_folded.clone(), Mark::Visiting);
+                            path_pos.insert(dep_folded.clone(), path.len());
                             path.push(dep.clone());
-                            stack.push((dep, 0));
+                            stack.push((dep_folded, dep, 0));
                         }
                     }
                 } else {
-                    let finished = name.clone();
-                    if let Some(entry) = marks
-                        .iter_mut()
-                        .find(|(n, _)| n.eq_ignore_ascii_case(&finished))
-                    {
-                        entry.1 = Mark::Done;
-                    }
-                    stack.pop();
+                    let (finished, _, _) = stack.pop().expect("last_mut checked");
+                    marks.insert(finished.clone(), Mark::Done);
+                    path_pos.remove(&finished);
                     path.pop();
                 }
             }
@@ -417,77 +427,164 @@ impl JobDepsBook {
                 .entry(node.name.to_ascii_lowercase())
                 .or_insert(node);
         }
-        let mut blocked: Vec<String> = Vec::new();
-        let mut blocked_folded: HashSet<String> = HashSet::new();
-        loop {
-            let mut grew = false;
-            for node in &self.nodes {
-                if blocked_folded.contains(&node.name.to_ascii_lowercase()) {
-                    continue;
-                }
-                let bad_dep = node.depends_on.iter().find(|dep| {
-                    blocked_folded.contains(&dep.to_ascii_lowercase())
-                        || by_folded
-                            .get(&dep.to_ascii_lowercase())
-                            .is_some_and(|d| !d.enabled)
-                });
-                if !node.enabled || bad_dep.is_some() {
-                    blocked_folded.insert(node.name.to_ascii_lowercase());
-                    blocked.push(node.name.clone());
-                    grew = true;
-                }
-            }
-            if !grew {
-                break;
-            }
-        }
-        let runnable: Vec<&JobNode> = self
+        // Blocked propagation as earliest-scan events instead
+        // of rescanning every node (folding every name and
+        // dependency) per pass: a reverse-order chain took a
+        // pass per node. The old scan visited entries in
+        // order, pass after pass, with a name blocked in a
+        // pass visible to later entries in that same pass;
+        // an entry therefore blocks at the earliest
+        // (pass, index) scan where it is disabled, names a
+        // disabled first-match dependency, or names a
+        // dependency blocked at an earlier scan. A min-heap
+        // over those scan times finalises each folded name
+        // once, in exactly the old discovery order (the
+        // triggering entry's spelling is what is recorded).
+        let folded: Vec<String> = self
             .nodes
             .iter()
-            .filter(|n| !blocked_folded.contains(&n.name.to_ascii_lowercase()))
+            .map(|n| n.name.to_ascii_lowercase())
             .collect();
-        let mut placed: Vec<String> = Vec::new();
-        let mut placed_folded: HashSet<String> = HashSet::new();
-        let mut wave = 0usize;
-        while placed.len() < runnable.len() {
-            wave += 1;
-            let ready: Vec<&JobNode> = runnable
-                .iter()
-                .filter(|n| !placed_folded.contains(&n.name.to_ascii_lowercase()))
-                .filter(|n| {
-                    n.depends_on
-                        .iter()
-                        .all(|d| placed_folded.contains(&d.to_ascii_lowercase()))
-                })
-                .copied()
-                .collect();
-            if ready.is_empty() {
-                return Err("dependency graph cannot be ordered; refusing".into());
-            }
-            let names: Vec<String> = ready
-                .iter()
-                .map(|n| {
-                    if n.group.is_empty() {
-                        n.name.clone()
-                    } else {
-                        format!("{} (group {})", n.name, n.group)
+        let dep_folded: Vec<Vec<String>> = self
+            .nodes
+            .iter()
+            .map(|n| {
+                let mut deps: Vec<String> = Vec::new();
+                for dep in &n.depends_on {
+                    let d = dep.to_ascii_lowercase();
+                    if !deps.contains(&d) {
+                        deps.push(d);
                     }
-                })
-                .collect();
-            lines.push(format!("  wave {wave}: {}", names.join(", ")));
-            // Exclusive groups inside one wave serialise.
-            let mut groups: HashSet<&str> = HashSet::new();
-            for node in &ready {
-                if !node.group.is_empty() && !groups.insert(node.group.as_str()) {
-                    lines.push(format!(
-                        "    note: exclusive group {:?} has more than one job in wave {wave}; they serialise within the wave",
-                        node.group
-                    ));
+                }
+                deps
+            })
+            .collect();
+        let mut dependents: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, deps) in dep_folded.iter().enumerate() {
+            for dep in deps {
+                dependents.entry(dep.as_str()).or_default().push(i);
+            }
+        }
+        let mut blocked: Vec<String> = Vec::new();
+        let mut blocked_folded: HashSet<String> = HashSet::new();
+        {
+            use std::cmp::Reverse;
+            // (pass, entry index); entry index breaks ties in
+            // scan order and identifies the triggering entry.
+            let mut heap: std::collections::BinaryHeap<Reverse<(usize, usize)>> =
+                std::collections::BinaryHeap::new();
+            for (i, node) in self.nodes.iter().enumerate() {
+                let static_bad = !node.enabled
+                    || dep_folded[i]
+                        .iter()
+                        .any(|dep| by_folded.get(dep.as_str()).is_some_and(|d| !d.enabled));
+                if static_bad {
+                    heap.push(Reverse((0, i)));
                 }
             }
-            for node in ready {
-                placed_folded.insert(node.name.to_ascii_lowercase());
-                placed.push(node.name.clone());
+            while let Some(Reverse((pass, i))) = heap.pop() {
+                if !blocked_folded.insert(folded[i].clone()) {
+                    continue;
+                }
+                blocked.push(self.nodes[i].name.clone());
+                if let Some(entries) = dependents.get(folded[i].as_str()) {
+                    for &entry in entries {
+                        if blocked_folded.contains(&folded[entry]) {
+                            continue;
+                        }
+                        let at = if entry > i { pass } else { pass + 1 };
+                        heap.push(Reverse((at, entry)));
+                    }
+                }
+            }
+        }
+        let runnable: Vec<usize> = (0..self.nodes.len())
+            .filter(|&i| !blocked_folded.contains(&folded[i]))
+            .collect();
+        // Waves by Kahn indegree over folded names instead of
+        // rescanning every runnable entry per wave (a chain
+        // is one wave per job). A dependency is satisfied
+        // when the first entry of its folded name is placed,
+        // exactly the old `placed_folded` set; an entry whose
+        // folded name was placed in an earlier wave without
+        // it can never be placed (the old filter excluded it
+        // forever) and is marked dead so the refusal still
+        // fires. Ready entries keep runnable order per wave.
+        let mut placed: Vec<String> = Vec::new();
+        let mut wave = 0usize;
+        {
+            let mut remaining_deps: Vec<usize> = dep_folded.iter().map(|deps| deps.len()).collect();
+            let mut is_placed = vec![false; self.nodes.len()];
+            let mut is_dead = vec![false; self.nodes.len()];
+            let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+            for &i in &runnable {
+                by_name.entry(folded[i].as_str()).or_default().push(i);
+            }
+            let mut ready: Vec<usize> = runnable
+                .iter()
+                .copied()
+                .filter(|&i| remaining_deps[i] == 0)
+                .collect();
+            while placed.len() < runnable.len() {
+                if ready.is_empty() {
+                    return Err("dependency graph cannot be ordered; refusing".into());
+                }
+                wave += 1;
+                ready.sort_unstable();
+                let batch = std::mem::take(&mut ready);
+                let names: Vec<String> = batch
+                    .iter()
+                    .map(|&i| {
+                        let node = &self.nodes[i];
+                        if node.group.is_empty() {
+                            node.name.clone()
+                        } else {
+                            format!("{} (group {})", node.name, node.group)
+                        }
+                    })
+                    .collect();
+                lines.push(format!("  wave {wave}: {}", names.join(", ")));
+                // Exclusive groups inside one wave serialise.
+                let mut groups: HashSet<&str> = HashSet::new();
+                for &i in &batch {
+                    let node = &self.nodes[i];
+                    if !node.group.is_empty() && !groups.insert(node.group.as_str()) {
+                        lines.push(format!(
+                            "    note: exclusive group {:?} has more than one job in wave {wave}; they serialise within the wave",
+                            node.group
+                        ));
+                    }
+                }
+                for &i in &batch {
+                    is_placed[i] = true;
+                    placed.push(self.nodes[i].name.clone());
+                }
+                let mut satisfied_names: Vec<&str> = Vec::new();
+                for &i in &batch {
+                    if !satisfied_names.contains(&folded[i].as_str()) {
+                        satisfied_names.push(folded[i].as_str());
+                    }
+                }
+                for name in satisfied_names {
+                    if let Some(entries) = by_name.get(name) {
+                        for &entry in entries {
+                            if !is_placed[entry] {
+                                is_dead[entry] = true;
+                            }
+                        }
+                    }
+                    if let Some(entries) = dependents.get(name) {
+                        for &entry in entries {
+                            if is_placed[entry] || is_dead[entry] {
+                                continue;
+                            }
+                            remaining_deps[entry] -= 1;
+                            if remaining_deps[entry] == 0 {
+                                ready.push(entry);
+                            }
+                        }
+                    }
+                }
             }
         }
         // Critical path over runnable jobs (longest chain of
@@ -924,10 +1021,7 @@ mod lane3_pinning_tests {
         };
         let text = book.order_plan().unwrap().join("\n");
         assert!(text.contains("wave 1: Docs, docs"), "{text}");
-        assert!(
-            text.contains("Critical path estimate: ~10 min"),
-            "{text}"
-        );
+        assert!(text.contains("Critical path estimate: ~10 min"), "{text}");
     }
 
     #[test]
@@ -938,5 +1032,53 @@ mod lane3_pinning_tests {
         assert!(err.contains("depends on itself"), "{err}");
         let err = JobNode::parse_spec("Docs:Photos,photos::5:yes").unwrap_err();
         assert!(err.contains("repeats dependency"), "{err}");
+    }
+
+    #[test]
+    fn chief0641_blocked_discovery_order_and_duplicate_semantics() {
+        let node = |name: &str, deps: &[&str], enabled: bool| JobNode {
+            name: name.into(),
+            depends_on: deps.iter().map(|d| d.to_string()).collect(),
+            group: String::new(),
+            est_minutes: 5,
+            enabled,
+        };
+        // Reverse chain: B blocks in pass 1 (disabled dep C),
+        // C blocks in pass 1, A only in pass 2, so the
+        // blocked lines keep B, C, A discovery order.
+        let book = JobDepsBook {
+            nodes: vec![
+                node("A", &["B"], true),
+                node("B", &["C"], true),
+                node("C", &[], false),
+                node("Solo", &[], true),
+            ],
+        };
+        let text = book.order_plan().unwrap().join("\n");
+        let at = |needle: &str| text.find(needle).unwrap();
+        assert!(at("\"B\" depends") < at("\"C\" is disabled"), "{text}");
+        assert!(at("\"C\" is disabled") < at("\"A\" depends"), "{text}");
+        // Duplicate folded name placed in an earlier wave
+        // than its twin: the twin can never be placed, so
+        // the plan refuses instead of ordering it late.
+        let book = JobDepsBook {
+            nodes: vec![
+                node("Docs", &["Photos"], true),
+                node("docs", &[], true),
+                node("Photos", &[], true),
+            ],
+        };
+        assert!(book.order_plan().is_err());
+        // Cycle spelling follows first-wins resolution: the
+        // second "x" entry's dependency is never followed.
+        let book = JobDepsBook {
+            nodes: vec![
+                node("X", &["y"], true),
+                node("x", &[], true),
+                node("Y", &["x"], true),
+            ],
+        };
+        let err = book.validate_graph().unwrap_err();
+        assert!(err.contains("X -> y -> x"), "{err}");
     }
 }
