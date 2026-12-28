@@ -98,10 +98,11 @@ per spec instead of literal text).
   `general_sibling_wide_parent_prefix_dp`,
   `custom_property_alternating_remove_redeclare`,
   `headers_combined_value_caps_on_construct_and_get`, and
-  `replacement_template_expansion_is_budgeted`. Full
-  `crabby-browser` lib suite: 1134 passed, 0 failed,
-  1 ignored (offline/headless; no real-browser or
-  hardware proof claimed).
+  `replacement_template_expansion_is_budgeted`.
+  Targeted `crabby-browser` lib tests (the 4 new pins
+  plus selector/custom-property/entry-list/regex/:has/
+  fetch-headers neighbours): 10 passed, 0 failed,
+  offline (no real-browser or hardware proof claimed).
 
 ### Chief 0211 cycle 2026-12-28 lane 2: Explorer/catalog -- hostile-amplification and quadratic bundle
 
