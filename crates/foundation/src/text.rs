@@ -674,6 +674,11 @@ pub fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
     }
 }
 
+/// Encode `s` as NUL-terminated UTF-16.
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -684,7 +689,7 @@ mod tests {
         parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
         parse_trimmed_canonical_u64_field, parse_u64_field, skip_ws, unescape_field, unhex,
         url_encode, utf8_len, valid_record_text, valid_record_text_short, valid_store_text,
-        valid_store_text_short, write_json_string, yes_no_field,
+        valid_store_text_short, wide, write_json_string, yes_no_field,
     };
 
     #[test]
@@ -1157,5 +1162,13 @@ mod tests {
         assert_eq!(finite_clamp(f32::NAN, 0.0, 1.0, 0.25), 0.25);
         assert_eq!(finite_clamp(f32::INFINITY, 0.0, 1.0, 0.25), 0.25);
         assert_eq!(finite_clamp(f32::NEG_INFINITY, 0.0, 1.0, 0.25), 0.25);
+    }
+
+    #[test]
+    fn wide_encodes_utf16_with_nul_terminator() {
+        assert_eq!(wide(""), vec![0]);
+        assert_eq!(wide("ab"), vec![0x61, 0x62, 0]);
+        // Non-BMP input becomes a surrogate pair before the terminator.
+        assert_eq!(wide("\u{1f980}"), vec![0xd83e, 0xdd80, 0]);
     }
 }
