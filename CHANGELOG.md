@@ -74,6 +74,22 @@ explicit bound, noted below.
   quadratics and saved-search count caching remain for a
   later cycle.
 
+### Bounds fix-forward: redact / office / store / notes / mail
+
+AI-assisted. No new dependencies.
+
+- Redact extra keys are judged by character count (multibyte
+  keys within bounds are kept), raw scan and examined-key
+  counts are bounded, and the ignore-past-bounds policy is
+  documented as deliberate.
+- Office CF Formula rules with over-long directly constructed
+  expressions are refused instead of memoising per-cell copies.
+- Store review summaries count only 1-5 star approved reviews.
+- Notes ENEX warnings stop formatting past the byte budget and
+  snippet note titles; mail sieve DP masks/work are budgeted
+  and fail closed past it. Restored two changelog lines lost
+  in an earlier merge.
+
 ### Chief 1411 lane 2: Mail/Calendar/Notes -- hostile-input bounds and quadratic fixes
 
 AI-assisted, Roshan-directed. No new dependencies; CI off.
@@ -384,6 +400,8 @@ Semantics preserved except the hostile-input refusals noted.
   API. Autofill profile deserialize bounds scan and value
   length; IPv6 loopback origins allow autofill again and
   userinfo cannot spoof localhost. DOM arena shadow/template
+  allocation respects the node cap; picker directory listing
+  caps at 10,000 entries.
 
 ### Chief 1011 cycle 2026-12-28 lane 4: Backup/Office/Store -- #2340 fix-forward
 

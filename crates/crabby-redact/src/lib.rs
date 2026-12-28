@@ -64,6 +64,8 @@ const MAX_SANITIZE_SCAN_CHARS: usize = 8_192;
 /// [`Redactor::with_extra_keys`]).
 pub const MAX_EXTRA_KEYS: usize = 256;
 pub const MAX_EXTRA_KEY_CHARS: usize = 128;
+pub const MAX_EXTRA_KEYS_EXAMINED: usize = 4_096;
+pub const MAX_EXTRA_KEY_RAW_CHARS: usize = 1_024;
 
 /// Per-call matching context: consumer extra keys plus
 /// whether the text carries Digest-auth context (which makes
@@ -115,27 +117,37 @@ impl Redactor {
     /// redaction quadratic in (keys × text) and a single
     /// megabyte key would be normalised and retained
     /// whole. Keys past the bounds are ignored, like
-    /// too-short keys.
+    /// too-short keys: this ignore (rather than a
+    /// redact-more fallback) is the deliberate pinned
+    /// policy, so callers needing a key protected must
+    /// keep it within the bounds. At most
+    /// [`MAX_EXTRA_KEYS_EXAMINED`] keys are examined and
+    /// at most [`MAX_EXTRA_KEY_RAW_CHARS`] raw characters
+    /// per key, so separator-heavy or rejected-key floods
+    /// are not walked whole.
     pub fn with_extra_keys(keys: &[&str]) -> Self {
         let mut r = Self::new();
-        for k in keys {
+        for k in keys.iter().take(MAX_EXTRA_KEYS_EXAMINED) {
             if r.extra_keys.len() >= MAX_EXTRA_KEYS {
                 break;
             }
-            // Bound the normalisation scan itself: a key
-            // whose first MAX_EXTRA_KEY_CHARS + 1
-            // alphanumeric characters already exceed the cap
-            // is ignored without walking the rest.
+            // Bound both scans: raw characters examined
+            // (separator floods stop early) and normalised
+            // characters retained (over-cap keys ignored
+            // without walking the rest).
             let normalized: String = k
                 .chars()
+                .take(MAX_EXTRA_KEY_RAW_CHARS)
                 .map(fold_char)
                 .filter(|c| c.is_alphanumeric())
                 .take(MAX_EXTRA_KEY_CHARS + 1)
                 .collect();
-            if normalized.len() < 4
-                || normalized.len() > MAX_EXTRA_KEY_CHARS
-                || r.extra_keys.contains(&normalized)
-            {
+            // Judge character counts, not bytes: a
+            // multibyte key within the documented character
+            // bound must be kept, and a short multibyte key
+            // must not pass the minimum on byte length.
+            let chars = normalized.chars().count();
+            if chars < 4 || chars > MAX_EXTRA_KEY_CHARS || r.extra_keys.contains(&normalized) {
                 continue;
             }
             r.extra_keys.push(normalized);
@@ -4994,5 +5006,25 @@ mod tests {
         let huge = "k".repeat(1_000_000);
         let r = Redactor::with_extra_keys(&[&at, &over, &huge, &at, "vault_ref", "vault-ref"]);
         assert_eq!(r.extra_keys.len(), 2, "{:?}", r.extra_keys.len());
+        // Multibyte keys are judged by characters, not
+        // bytes: 128-char Cyrillic kept, 129 ignored,
+        // 3-char ignored despite 6 bytes.
+        let mb_at = "\u{0436}".repeat(MAX_EXTRA_KEY_CHARS);
+        let mb_over = "\u{0436}".repeat(MAX_EXTRA_KEY_CHARS + 1);
+        let mb_short = "\u{0436}".repeat(3);
+        let mb_65 = "\u{0436}".repeat(65);
+        let r = Redactor::with_extra_keys(&[&mb_at, &mb_over, &mb_short, &mb_65]);
+        assert_eq!(r.extra_keys.len(), 2, "{:?}", r.extra_keys.len());
+        // Separator flood: raw scan is bounded, key with
+        // too few alphanumerics in the examined window is
+        // ignored; rejected-key flood stops at the
+        // examined cap (a valid key past it is not seen).
+        let sep = "-".repeat(1_000_000);
+        let r = Redactor::with_extra_keys(&[&sep, "vault_ref"]);
+        assert_eq!(r.extra_keys.len(), 1);
+        let mut flood: Vec<&str> = vec!["x"; MAX_EXTRA_KEYS_EXAMINED];
+        flood.push("vault_ref");
+        let r = Redactor::with_extra_keys(&flood);
+        assert_eq!(r.extra_keys.len(), 0);
     }
 }
