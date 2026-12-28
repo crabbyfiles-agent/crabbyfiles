@@ -236,10 +236,7 @@ impl SearchIndex {
                         continue;
                     }
                     if let Some(t) = text.as_deref() {
-                        if negated
-                            .iter()
-                            .any(|phrase| text_matches_phrases(t, &[phrase]))
-                        {
+                        if text_matches_any_phrase(t, &negated) {
                             continue;
                         }
                     }
@@ -628,6 +625,16 @@ fn content_term(phrase: &str, allow_content: bool) -> Term {
 /// `|report`); every recognised-but-invalid shape is
 /// [`Term::Never`].
 fn parse_term(raw: &str, allow_content: bool) -> Option<Term> {
+    parse_term_depth(raw, allow_content, 0)
+}
+
+/// Depth-capped term parser: leading `!`/paren/OR nesting
+/// recursed per character (stack risk) and rescanned the
+/// remainder at every level (quadratic in term length).
+fn parse_term_depth(raw: &str, allow_content: bool, depth: usize) -> Option<Term> {
+    if depth > 32 {
+        return Some(Term::Never);
+    }
     if raw.is_empty() {
         return None;
     }
@@ -640,7 +647,7 @@ fn parse_term(raw: &str, allow_content: bool) -> Option<Term> {
     if parts.len() > 1 {
         let terms: Vec<Term> = parts
             .iter()
-            .filter_map(|part| parse_term(part, false))
+            .filter_map(|part| parse_term_depth(part, false, depth + 1))
             .collect();
         return Some(match terms.len() {
             0 => Term::Never,
@@ -654,13 +661,13 @@ fn parse_term(raw: &str, allow_content: bool) -> Option<Term> {
         if inner.is_empty() {
             return Some(Term::Never);
         }
-        return parse_term(inner, false);
+        return parse_term_depth(inner, false, depth + 1);
     }
     if let Some(rest) = raw.strip_prefix('!') {
         if rest.is_empty() {
             return Some(Term::Never);
         }
-        return Some(match parse_term(rest, allow_content) {
+        return Some(match parse_term_depth(rest, allow_content, depth + 1) {
             // Negating an invalid operator stays invalid:
             // `!size:garbage` must not match everything.
             Some(Term::Never) | None => Term::Never,
@@ -1220,6 +1227,28 @@ pub(crate) fn content_tokens(text: &str) -> Vec<String> {
 pub(crate) fn text_matches_phrases(text: &str, phrases: &[&[String]]) -> bool {
     let tokens = tokenize_content(text);
     phrases.iter().all(|phrase| {
+        !phrase.is_empty()
+            && tokens.windows(phrase.len()).any(|window| {
+                window
+                    .iter()
+                    .zip(phrase.iter())
+                    .all(|(t, want)| &t.term == want)
+                    && window
+                        .windows(2)
+                        .all(|pair| pair[1].position == pair[0].position + 1)
+            })
+    })
+}
+
+/// Does `text` contain any phrase? Tokenizes once for the
+/// whole set (negated phrases previously re-tokenized the
+/// full text per phrase).
+pub(crate) fn text_matches_any_phrase(text: &str, phrases: &[&[String]]) -> bool {
+    if phrases.is_empty() {
+        return false;
+    }
+    let tokens = tokenize_content(text);
+    phrases.iter().any(|phrase| {
         !phrase.is_empty()
             && tokens.windows(phrase.len()).any(|window| {
                 window
@@ -2380,5 +2409,14 @@ mod tests {
         let mut unix = entry("report.pdf");
         unix.path = PathBuf::from("/home/user/report.pdf");
         assert!(parse_query("path:home/user").matches(&unix));
+    }
+
+    #[test]
+    fn chief1011_query_depth_capped() {
+        let deep = format!("{}report", "!".repeat(4000));
+        assert_eq!(parse_term(&deep, true), Some(Term::Never));
+        let parens = format!("{}report{}", "(".repeat(2000), ")".repeat(2000));
+        assert_eq!(parse_term(&parens, true), Some(Term::Never));
+        assert!(parse_term("!!report", true).is_some());
     }
 }

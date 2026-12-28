@@ -560,8 +560,13 @@ fn spotlight_date_to_query(op: &str, value: &str) -> Option<String> {
         };
     }
     // ISO date prefix YYYY-MM-DD.
-    if value.len() >= 10 && value.as_bytes().get(4) == Some(&b'-') {
-        let day = &value[..10];
+    if let Some(day) = value.get(..10).filter(|d| {
+        d.as_bytes().get(4) == Some(&b'-')
+            && d.bytes()
+                .enumerate()
+                .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+            && d.as_bytes().get(7) == Some(&b'-')
+    }) {
         return Some(match op {
             ">" | ">=" => format!("dm:>{day}"),
             "<" | "<=" => format!("dm:<{day}"),
@@ -2082,5 +2087,15 @@ mod tests {
             format: SavedSearchFormat::CrabbyCollection,
         };
         assert_eq!(s.execute_in(&index), [PathBuf::from("/docs/report.pdf")]);
+    }
+
+    #[test]
+    fn chief1011_spotlight_date_boundary() {
+        // Multibyte char crossing byte 10: unsupported, not a panic.
+        assert!(spotlight_date_to_query(">", "2026-01-0é").is_none());
+        assert_eq!(
+            spotlight_date_to_query(">", "2026-01-02").as_deref(),
+            Some("dm:>2026-01-02")
+        );
     }
 }

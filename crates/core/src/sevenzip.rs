@@ -203,6 +203,9 @@ impl<'a> Cursor<'a> {
         }
         Ok(value)
     }
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
     fn bitset(&mut self, count: usize) -> Result<Vec<bool>> {
         let bytes = self.bytes(count.div_ceil(8))?;
         Ok((0..count)
@@ -212,6 +215,14 @@ impl<'a> Cursor<'a> {
     /// "All defined" byte, followed by a bitset when not all defined.
     fn defined_bitset(&mut self, count: usize) -> Result<Vec<bool>> {
         if self.byte()? != 0 {
+            // An all-defined marker is one byte; every caller
+            // then reads per-item values (digests/times/attrs)
+            // from the remaining header. Refuse counts that
+            // cannot be backed by those bytes before allocating
+            // a bool per declared item.
+            if count > self.remaining().saturating_mul(8).saturating_add(1024) {
+                return Err(ArchiveError::Invalid("7z defined count exceeds header"));
+            }
             Ok(vec![true; count])
         } else {
             self.bitset(count)
@@ -219,6 +230,10 @@ impl<'a> Cursor<'a> {
     }
     fn digests(&mut self, count: usize) -> Result<Vec<Option<u32>>> {
         let defined = self.defined_bitset(count)?;
+        let defined_count = defined.iter().filter(|&&d| d).count();
+        if defined_count > self.remaining() / 4 {
+            return Err(ArchiveError::Invalid("7z truncated"));
+        }
         let mut out = Vec::with_capacity(count);
         for d in defined {
             out.push(if d { Some(self.u32le()?) } else { None });
@@ -249,10 +264,17 @@ struct Folder {
 
 impl Folder {
     fn total_in(&self) -> u64 {
-        self.coders.iter().map(|c| c.num_in).sum()
+        // Coder stream counts are hostile vint u64s: saturate
+        // instead of overflowing (the folder parse then fails
+        // on the truncated bind/packed stream lists).
+        self.coders
+            .iter()
+            .fold(0u64, |a, c| a.saturating_add(c.num_in))
     }
     fn total_out(&self) -> u64 {
-        self.coders.iter().map(|c| c.num_out).sum()
+        self.coders
+            .iter()
+            .fold(0u64, |a, c| a.saturating_add(c.num_out))
     }
     fn has_aes(&self) -> bool {
         self.coders.iter().any(|c| c.id == AES_CODER_ID)
@@ -301,7 +323,8 @@ fn parse_folder(cur: &mut Cursor) -> Result<Folder> {
             (1, 1)
         };
         let props = if flags & 0x20 != 0 {
-            let n = cur.vint()? as usize;
+            let n = usize::try_from(cur.vint()?)
+                .map_err(|_| ArchiveError::Invalid("7z coder properties truncated"))?;
             cur.bytes(n)?.to_vec()
         } else {
             Vec::new()
@@ -332,7 +355,14 @@ fn parse_folder(cur: &mut Cursor) -> Result<Folder> {
     for _ in 0..total_out - 1 {
         bind_pairs.push((cur.vint()?, cur.vint()?));
     }
-    let num_packed = total_in - (total_out - 1);
+    // Packed streams are what bind pairs do not consume; a
+    // folder declaring more outputs than inputs+1 underflowed
+    // here (panic in debug, a huge packed-stream loop in
+    // release) on a few header bytes.
+    let num_packed = total_in
+        .checked_sub(total_out - 1)
+        .filter(|&n| n > 0)
+        .ok_or(ArchiveError::Invalid("7z folder stream counts"))?;
     let packed_in = if num_packed == 1 {
         let bound_in: HashSet<u64> = bind_pairs.iter().map(|&(i, _)| i).collect();
         let first = (0..total_in)
@@ -362,11 +392,24 @@ fn parse_folder(cur: &mut Cursor) -> Result<Folder> {
 /// on read, so a later `K_NUM_UNPACK_STREAM` overwriting an
 /// earlier huge value is still accepted exactly as before.
 fn check_substream_total(sub_num: &[u64]) -> Result<()> {
+    check_substream_total_within(sub_num, usize::MAX)
+}
+
+/// As above, plus an input-proportional bound at allocation
+/// points: substreams correspond to named files (at least a
+/// two-byte name terminator each in the remaining header) or
+/// to digest/size records in it, so a total far beyond the
+/// remaining header bytes is a declaration-only amplification.
+fn check_substream_total_within(sub_num: &[u64], remaining: usize) -> Result<()> {
+    let limit = (remaining as u64)
+        .saturating_mul(8)
+        .saturating_add(4096)
+        .min(MAX_FILES);
     let mut total: u64 = 0;
     for &n in sub_num {
         total = total
             .checked_add(n)
-            .filter(|&t| t <= MAX_FILES)
+            .filter(|&t| t <= limit)
             .ok_or(ArchiveError::Invalid("7z substream count"))?;
     }
     Ok(())
@@ -453,7 +496,7 @@ fn parse_streams_info(cur: &mut Cursor) -> Result<StreamsInfo> {
                             }
                         }
                         K_CRC => {
-                            check_substream_total(&info.sub_num)?;
+                            check_substream_total_within(&info.sub_num, cur.remaining())?;
                             // Digests for every substream except folders
                             // with a single substream whose folder digest
                             // is already defined.
@@ -491,12 +534,23 @@ fn parse_streams_info(cur: &mut Cursor) -> Result<StreamsInfo> {
     if info.sub_sizes.is_empty() {
         info.sub_sizes = vec![Vec::new(); info.folders.len()];
     }
-    check_substream_total(&info.sub_num)?;
+    check_substream_total_within(&info.sub_num, cur.remaining())?;
     for (i, folder) in info.folders.iter().enumerate() {
         let n = info.sub_num[i] as usize;
-        let known: u64 = info.sub_sizes[i].iter().sum();
+        if info.sub_sizes[i].len() > n {
+            return Err(ArchiveError::Invalid("7z substream count"));
+        }
+        // Substream sizes are hostile vint u64s: a plain sum
+        // overflowed (panic/wrap past the exceed check below).
+        let known: u64 = info.sub_sizes[i]
+            .iter()
+            .try_fold(0u64, |a, &size| a.checked_add(size))
+            .ok_or(ArchiveError::Invalid("7z substream sizes exceed folder"))?;
         let total = folder.unpack_size();
-        if known > total {
+        if known > total || (info.sub_sizes[i].len() == n && n > 0 && known != total) {
+            // Explicit sizes for every substream (only
+            // reachable via repeated K_SIZE sections) must
+            // partition the folder exactly.
             return Err(ArchiveError::Invalid("7z substream sizes exceed folder"));
         }
         while info.sub_sizes[i].len() < n {
@@ -732,7 +786,7 @@ fn apply_coder(
         // BZip2; the packed stream is a complete bzip2 stream (the
         // coder properties carry the block-size level, which the
         // stream header already states).
-        [0x04, 0x02, 0x02] => crate::bzip2::decode_bzip2(input)?,
+        [0x04, 0x02, 0x02] => crate::bzip2::decode_bzip2_capped(input, expected_size)?,
         id if id == AES_CODER_ID => {
             let password = password.ok_or(ArchiveError::Unsupported(
                 "password-protected 7z data (password required)",
@@ -962,7 +1016,12 @@ fn unix_to_filetime(unix: i64) -> Option<u64> {
 
 fn parse_files_info(cur: &mut Cursor) -> Result<FilesInfo> {
     let num_files = cur.vint()?;
-    if num_files > MAX_FILES {
+    // Every listed file carries at least its name record in
+    // the remaining header (an empty name is its two-byte
+    // terminator); a count beyond that is declaration-only
+    // and must not allocate six per-file vectors.
+    let backed = (cur.remaining() as u64 / 2).saturating_add(64);
+    if num_files > MAX_FILES.min(backed) {
         return Err(ArchiveError::Invalid("7z file count"));
     }
     let n = num_files as usize;
@@ -979,7 +1038,8 @@ fn parse_files_info(cur: &mut Cursor) -> Result<FilesInfo> {
         if id == K_END {
             break;
         }
-        let size = cur.vint()? as usize;
+        let size = usize::try_from(cur.vint()?)
+            .map_err(|_| ArchiveError::Invalid("7z files info truncated"))?;
         let prop_end = cur
             .pos
             .checked_add(size)
@@ -1095,7 +1155,8 @@ fn parse_header_bytes(
                     break;
                 }
                 cur.byte()?;
-                let size = cur.vint()? as usize;
+                let size = usize::try_from(cur.vint()?)
+                    .map_err(|_| ArchiveError::Invalid("7z truncated"))?;
                 cur.bytes(size)?;
             },
             K_MAIN_STREAMS_INFO => streams = Some(parse_streams_info(&mut cur)?),
@@ -1155,10 +1216,15 @@ fn parse_archive(data: &[u8], password: Option<&[u8]>) -> Result<Parsed> {
     let next_size = u64::from_le_bytes(data[20..28].try_into().unwrap());
     let next_crc = u32::from_le_bytes(data[28..32].try_into().unwrap());
     let header_start = 32usize
-        .checked_add(next_offset as usize)
+        .checked_add(
+            usize::try_from(next_offset)
+                .map_err(|_| ArchiveError::Invalid("7z header offset overflow"))?,
+        )
         .ok_or(ArchiveError::Invalid("7z header offset overflow"))?;
     let header_end = header_start
-        .checked_add(next_size as usize)
+        .checked_add(
+            usize::try_from(next_size).map_err(|_| ArchiveError::Invalid("7z header truncated"))?,
+        )
         .filter(|&e| e <= data.len())
         .ok_or(ArchiveError::Invalid("7z header truncated"))?;
     let header = &data[header_start..header_end];
@@ -1307,6 +1373,23 @@ pub fn list_7z_with_password(data: &[u8], password: Option<&[u8]>) -> Result<Vec
     Ok(parse_archive(data, password)?.entries)
 }
 
+/// Byte range of one entry inside its decoded folder. Offset
+/// and size are hostile u64s (crafted substream sizes): every
+/// conversion/addition is checked, in both the read and the
+/// extract path (the extract path previously added plainly,
+/// panicking or wrapping into a slicing panic).
+fn entry_folder_range(entry: &SevenZipEntry, folder_len: usize) -> Result<(usize, usize)> {
+    let from = usize::try_from(entry.offset_in_folder)
+        .map_err(|_| ArchiveError::Invalid("7z entry past folder end"))?;
+    let size = usize::try_from(entry.size)
+        .map_err(|_| ArchiveError::Invalid("7z entry past folder end"))?;
+    let to = from
+        .checked_add(size)
+        .filter(|&e| e <= folder_len)
+        .ok_or(ArchiveError::Invalid("7z entry past folder end"))?;
+    Ok((from, to))
+}
+
 fn read_entry_from(
     parsed: &Parsed,
     data: &[u8],
@@ -1334,11 +1417,7 @@ fn read_entry_from(
         password,
         "wrong password or corrupt encrypted 7z entry",
     )?;
-    let from = entry.offset_in_folder as usize;
-    let to = from
-        .checked_add(entry.size as usize)
-        .filter(|&e| e <= folder_data.len())
-        .ok_or(ArchiveError::Invalid("7z entry past folder end"))?;
+    let (from, to) = entry_folder_range(entry, folder_data.len())?;
     let out = folder_data[from..to].to_vec();
     if let Some(expected) = entry.crc32 {
         let actual = crc32(&out);
@@ -1470,8 +1549,7 @@ pub fn extract_7z_with_password_progress_with_report(
         .entries
         .iter()
         .filter(|e| !e.is_dir && !e.is_anti)
-        .map(|e| e.size)
-        .sum();
+        .fold(0u64, |acc, e| acc.saturating_add(e.size));
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
@@ -1514,11 +1592,7 @@ pub fn extract_7z_with_password_progress_with_report(
                 )?);
             }
             let folder_data = folder_cache[folder_idx].as_ref().unwrap();
-            let from = entry.offset_in_folder as usize;
-            let to = from + entry.size as usize;
-            if to > folder_data.len() {
-                return Err(ArchiveError::Invalid("7z entry past folder end"));
-            }
+            let (from, to) = entry_folder_range(entry, folder_data.len())?;
             folder_data[from..to].to_vec()
         } else {
             Vec::new()
@@ -1547,7 +1621,7 @@ pub fn extract_7z_with_password_progress_with_report(
             }
         }
         written.push(path);
-        done += entry.size;
+        done = done.saturating_add(entry.size);
     }
     let _ = progress(total, total);
     let (mtimes_restored, mtime_warnings) = mtimes.finish();
@@ -4241,5 +4315,125 @@ mod tests {
                 "folder {i}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn chief1011_folder_and_substream_overflow_refused() {
+        // Folder declaring more outputs than inputs+1:
+        // num_packed underflowed (panic/wrap) before.
+        let mut data = vec![1, 0x11, 0x00, 1, 10];
+        data.extend([0u8; 18]); // 9 bind pairs
+        let mut cur = Cursor::new(&data);
+        assert!(matches!(
+            parse_folder(&mut cur),
+            Err(ArchiveError::Invalid("7z folder stream counts"))
+        ));
+        // Coder stream counts summing past u64::MAX: saturate
+        // and fail on the truncated bind list, never overflow.
+        let mut data = vec![2];
+        for _ in 0..2 {
+            data.extend([0x11, 0x00]);
+            push_vint(&mut data, u64::MAX);
+            push_vint(&mut data, u64::MAX);
+        }
+        let mut cur = Cursor::new(&data);
+        assert!(parse_folder(&mut cur).is_err());
+        // Substream sizes summing past u64::MAX.
+        let mut section = vec![K_NUM_UNPACK_STREAM, 3, K_SIZE];
+        push_vint(&mut section, u64::MAX);
+        push_vint(&mut section, u64::MAX);
+        let mut data = vec![
+            K_UNPACK_INFO,
+            K_FOLDER,
+            1,
+            0,
+            1,
+            1,
+            0,
+            K_CODERS_UNPACK_SIZE,
+            10,
+            K_END,
+            K_SUB_STREAMS_INFO,
+        ];
+        data.extend_from_slice(&section);
+        data.extend([K_END, K_END]);
+        let mut cur = Cursor::new(&data);
+        assert!(matches!(
+            parse_streams_info(&mut cur),
+            Err(ArchiveError::Invalid("7z substream sizes exceed folder"))
+        ));
+        // Repeated K_SIZE sections declaring more substream
+        // sizes than substreams.
+        let mut data = vec![
+            K_UNPACK_INFO,
+            K_FOLDER,
+            1,
+            0,
+            1,
+            1,
+            0,
+            K_CODERS_UNPACK_SIZE,
+            10,
+            K_END,
+            K_SUB_STREAMS_INFO,
+            K_NUM_UNPACK_STREAM,
+            2,
+            K_SIZE,
+            1,
+            K_SIZE,
+            1,
+            K_SIZE,
+            1,
+            K_END,
+            K_END,
+        ];
+        let mut cur = Cursor::new(&data);
+        assert!(matches!(
+            parse_streams_info(&mut cur),
+            Err(ArchiveError::Invalid("7z substream count"))
+        ));
+        data.clear();
+        // Entry range inside decoded folder: checked in both
+        // read and extract paths via the shared helper.
+        let mut entry = SevenZipEntry {
+            name: "x".into(),
+            size: u64::MAX,
+            is_dir: false,
+            is_anti: false,
+            mtime_unix: None,
+            crc32: None,
+            attrib: None,
+            has_stream: true,
+            method: String::new(),
+            packed_size: None,
+            folder_packed_size: None,
+            solid: false,
+            encrypted: false,
+            folder_index: Some(0),
+            offset_in_folder: u64::MAX - 1,
+        };
+        assert!(entry_folder_range(&entry, 16).is_err());
+        entry.offset_in_folder = 4;
+        entry.size = 12;
+        assert_eq!(entry_folder_range(&entry, 16).unwrap(), (4, 16));
+    }
+
+    #[test]
+    fn chief1011_declared_counts_backed_by_header() {
+        // 16M files declared in a handful of header bytes.
+        let mut data = vec![0xFF, 0xFF, 0xFF, 0xFF, 0x0F, K_END];
+        // vint encoding above may not be exact; build via writer helper if present is overkill:
+        // use a plain huge vint: 0xFE + 7 bytes little-endian.
+        data = vec![0xFE];
+        data.extend_from_slice(&(16_777_216u64).to_le_bytes()[..7]);
+        data.push(K_END);
+        let mut cur = Cursor::new(&data);
+        assert!(parse_files_info(&mut cur).is_err());
+        // All-defined digests with no digest bytes behind them.
+        let data = [1u8];
+        let mut cur = Cursor::new(&data);
+        assert!(cur.digests(1_000_000).is_err());
+        assert!(check_substream_total_within(&[1_000_000], 16).is_err());
+        assert!(check_substream_total_within(&[2], 16).is_ok());
     }
 }

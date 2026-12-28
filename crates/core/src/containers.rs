@@ -815,6 +815,18 @@ fn rock_ridge(record: &[u8], name_len: usize) -> (Option<String>, Option<u32>, O
     )
 }
 
+/// Whole-walk budgets for one ISO listing. Sibling
+/// directories may legitimately share an extent, so the
+/// walk is a DAG, not a tree: without a budget a small
+/// image amplifies into records-scanned x visits work and
+/// entries x deep-path retained name bytes, far beyond the
+/// entry-count cap. Budgets scale with the image (a real
+/// tree scans each record once) plus the entry cap.
+struct IsoWalkBudget {
+    records_left: usize,
+    path_bytes_left: usize,
+}
+
 fn walk_iso_dir(
     data: &[u8],
     extent: u32,
@@ -824,6 +836,7 @@ fn walk_iso_dir(
     depth: usize,
     entries: &mut Vec<ContainerEntry>,
     ancestors: &mut Vec<u32>,
+    budget: &mut IsoWalkBudget,
 ) -> Result<()> {
     if depth > MAX_ISO_DEPTH {
         return Err(ArchiveError::Invalid("ISO directory nesting too deep"));
@@ -836,13 +849,21 @@ fn walk_iso_dir(
         return Err(ArchiveError::Invalid("ISO directory extent cycle"));
     }
     ancestors.push(extent);
-    let start = extent as usize * SECTOR;
+    let start = (extent as usize)
+        .checked_mul(SECTOR)
+        .ok_or(ArchiveError::Invalid("ISO directory extent out of bounds"))?;
     let end = start
         .checked_add(size as usize)
         .filter(|&e| e <= data.len())
         .ok_or(ArchiveError::Invalid("ISO directory extent out of bounds"))?;
     let mut pos = start;
     while pos < end {
+        if budget.records_left == 0 {
+            return Err(ArchiveError::LimitExceeded(
+                "ISO directory record scan budget exceeded".into(),
+            ));
+        }
+        budget.records_left -= 1;
         let record_len = data[pos] as usize;
         if record_len == 0 {
             // Padding to the next sector boundary.
@@ -911,6 +932,13 @@ fn walk_iso_dir(
         } else {
             format!("{prefix}/{name}")
         };
+        budget.path_bytes_left =
+            budget
+                .path_bytes_left
+                .checked_sub(path.len())
+                .ok_or_else(|| {
+                    ArchiveError::LimitExceeded("ISO entry path byte budget exceeded".into())
+                })?;
         let is_dir = flags & 0x02 != 0;
         let multi_extent = flags & 0x80 != 0;
         if is_dir {
@@ -942,10 +970,13 @@ fn walk_iso_dir(
                     depth + 1,
                     entries,
                     ancestors,
+                    budget,
                 )?;
             }
         } else {
-            let data_start = entry_extent as usize * SECTOR;
+            let data_start = (entry_extent as usize)
+                .checked_mul(SECTOR)
+                .ok_or(ArchiveError::Invalid("ISO file extent out of bounds"))?;
             let data_end = data_start
                 .checked_add(entry_size as usize)
                 .filter(|&e| e <= data.len())
@@ -1018,6 +1049,10 @@ pub fn list_iso(data: &[u8]) -> Result<Vec<ContainerEntry>> {
     let tree = joliet.as_ref().unwrap_or(&primary);
     let mut entries = Vec::new();
     let mut ancestors = Vec::new();
+    let mut budget = IsoWalkBudget {
+        records_left: data.len() / 8 + MAX_CONTAINER_ENTRIES,
+        path_bytes_left: 32 << 20,
+    };
     walk_iso_dir(
         data,
         tree.root_extent,
@@ -1027,6 +1062,7 @@ pub fn list_iso(data: &[u8]) -> Result<Vec<ContainerEntry>> {
         0,
         &mut entries,
         &mut ancestors,
+        &mut budget,
     )?;
     if !primary.volume_id.is_empty() {
         if let Some(first) = entries.first_mut() {
@@ -1487,5 +1523,55 @@ mod tests {
         entry.size = 1024;
         entry.extents = vec![(0, 512), (512, 512)];
         assert_eq!(read_container_entry(&data, &entry).unwrap(), data);
+    }
+
+    #[test]
+    fn chief1011_iso_walk_budgets_bound_shared_extents() {
+        // Shared-extent DAG walks are bounded by total records
+        // scanned and retained path bytes, not just entry
+        // count: exhausting either budget refuses the listing.
+        let img = iso_fixture(false);
+        let mut entries = Vec::new();
+        let mut ancestors = Vec::new();
+        let mut budget = IsoWalkBudget {
+            records_left: 2,
+            path_bytes_left: 32 << 20,
+        };
+        assert!(matches!(
+            walk_iso_dir(
+                &img,
+                20,
+                SECTOR as u32,
+                "",
+                false,
+                0,
+                &mut entries,
+                &mut ancestors,
+                &mut budget
+            ),
+            Err(ArchiveError::LimitExceeded(_))
+        ));
+        let mut entries = Vec::new();
+        let mut ancestors = Vec::new();
+        let mut budget = IsoWalkBudget {
+            records_left: usize::MAX,
+            path_bytes_left: 1,
+        };
+        assert!(matches!(
+            walk_iso_dir(
+                &img,
+                20,
+                SECTOR as u32,
+                "",
+                false,
+                0,
+                &mut entries,
+                &mut ancestors,
+                &mut budget
+            ),
+            Err(ArchiveError::LimitExceeded(_))
+        ));
+        // The same image lists fine under the real budgets.
+        assert_eq!(list_iso(&img).unwrap().len(), 7);
     }
 }
