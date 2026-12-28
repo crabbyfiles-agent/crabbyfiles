@@ -6,6 +6,48 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0211 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- index next quadratic scans
+
+AI-assisted, Roshan-directed. Semantics-preserving
+(output order, first-match, and duplicate handling
+unchanged); no new dependencies. No fresh Remy
+must-fix residuals on #2231 (approve) or #2243
+(no comments) needed folding in.
+
+- `crabby-mail`: CardDAV multiget resolves fetched
+  cards through a first-card-per-href index instead
+  of scanning the listing per fetched card; pending
+  APPEND enqueue dedupes against a Message-ID set
+  (within-batch duplicates included, other accounts
+  unaffected); pending JMAP edit re-apply indexes
+  first message per (account, email id) instead of
+  scanning/re-parsing every message per edit (and
+  no longer clones the whole edit queue);
+  MULTISEARCH reply collection tracks folded mailbox
+  names in a set instead of re-folding every prior
+  mailbox per reply; snooze/follow-up assessment
+  indexes thread roots, subjects, and per-thread
+  reply candidates instead of rescanning messages
+  x thread nodes per follow-up.
+- `crabby-calendar`: reminder escalations resolve
+  state through a first-entry-per-key index instead
+  of scanning the escalation book per reminder.
+- `crabby-notes`: markdown-with-attachments and
+  ENEX imports resolve the imported note (and its
+  attachment records) through first-position
+  indexes extended as imports append, instead of
+  scanning the whole store per attachment/note.
+- New duplicate/edge pinning tests: duplicate
+  CardDAV listing/fetched hrefs (first card only),
+  within-batch vs cross-account APPEND dedupe,
+  duplicate JMAP identity (first message, destroy
+  skipped, queue order), duplicate message-id
+  subject (first wins), duplicate escalation key
+  (first entry wins), and duplicate recorded
+  attachment path (one record, stamped, copied
+  once). MULTISEARCH duplicate-mailbox refusal is
+  covered by the existing collect test.
+
 ### Chief 0141 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- index/bound quadratic scans
 
 AI-assisted, Roshan-directed. Semantics-preserving

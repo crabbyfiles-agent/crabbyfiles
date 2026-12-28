@@ -4719,21 +4719,45 @@ impl MailStore {
     /// copy to re-apply; the pull guard in `jmap_sync`
     /// keeps a pending-destroy email from resurrecting.
     pub fn reapply_pending_jmap_edits(&mut self) {
-        for edit in self.pending_jmap_edits.clone() {
-            if edit.destroy {
-                continue;
+        if !self.pending_jmap_edits.iter().any(|e| !e.destroy) {
+            return;
+        }
+        // First message per (account, JMAP email id), indexed
+        // once: scanning every message (and re-parsing its
+        // labels) per pending edit was edits x messages, and
+        // the whole queue was cloned to do it. Edits mutate
+        // only flags/folder, never account/labels, so the
+        // index stays valid; duplicate identities still
+        // resolve to the first message, and edits for one
+        // message still apply in queue order.
+        let mut first_by_identity: std::collections::HashMap<(String, String), usize> =
+            std::collections::HashMap::new();
+        for (i, m) in self.messages.iter().enumerate() {
+            if let Some(email_id) = jmap_email_id_from_labels(&m.labels) {
+                first_by_identity
+                    .entry((m.account_id.clone(), email_id.to_string()))
+                    .or_insert(i);
             }
-            let Some(msg) = self.messages.iter_mut().find(|m| {
-                m.account_id == edit.account_id
-                    && jmap_email_id_from_labels(&m.labels) == Some(edit.email_id.as_str())
-            }) else {
-                continue;
+        }
+        for edit_idx in 0..self.pending_jmap_edits.len() {
+            let (msg_idx, add, remove, dest) = {
+                let edit = &self.pending_jmap_edits[edit_idx];
+                if edit.destroy {
+                    continue;
+                }
+                let Some(&msg_idx) =
+                    first_by_identity.get(&(edit.account_id.clone(), edit.email_id.clone()))
+                else {
+                    continue;
+                };
+                let (add, _) = crate::jmap::flags_from_keywords(&edit.add_keywords);
+                let (remove, _) = crate::jmap::flags_from_keywords(&edit.remove_keywords);
+                (msg_idx, add, remove, edit.move_to_folder_id.clone())
             };
-            let (add, _) = crate::jmap::flags_from_keywords(&edit.add_keywords);
-            let (remove, _) = crate::jmap::flags_from_keywords(&edit.remove_keywords);
+            let msg = &mut self.messages[msg_idx];
             msg.flags.apply_delta(add, remove);
-            if let Some(dest) = &edit.move_to_folder_id {
-                msg.folder_id = dest.clone();
+            if let Some(dest) = dest {
+                msg.folder_id = dest;
             }
         }
     }
@@ -12204,6 +12228,37 @@ mod tests {
         assert!(store.pending_jmap_edits[0].destroy);
         let back = MailStore::deserialize(&store.serialize()).unwrap();
         assert_eq!(back.pending_jmap_edits, store.pending_jmap_edits);
+    }
+
+    #[test]
+    fn reapply_pending_jmap_edits_first_duplicate_identity_wins() {
+        let mut store = demo_mailbox(NOW);
+        let acc = store.accounts[0].id.clone();
+        // Two local copies share one (account, jmap id)
+        // identity; the edit must land on the first only, as
+        // the old linear find did. A destroy edit for the
+        // same identity is skipped, and a later edit in
+        // queue order still applies on top.
+        for msg in store.messages.iter_mut().take(2) {
+            msg.labels.push("jmap:dup-1".into());
+            msg.flags = Flags::default();
+        }
+        let mut destroy = PendingJmapEdit::new(&acc, "dup-1", None, NOW);
+        destroy.destroy = true;
+        destroy.add_keywords = vec!["$answered".into()];
+        let mut flag = PendingJmapEdit::new(&acc, "dup-1", None, NOW);
+        flag.add_keywords = vec!["$seen".into(), "$flagged".into()];
+        flag.move_to_folder_id = Some("folder-x".into());
+        let mut unflag = PendingJmapEdit::new(&acc, "dup-1", None, NOW);
+        unflag.remove_keywords = vec!["$flagged".into()];
+        store.pending_jmap_edits = vec![destroy, flag, unflag];
+        store.reapply_pending_jmap_edits();
+        assert!(store.messages[0].flags.read);
+        assert!(!store.messages[0].flags.flagged);
+        assert!(!store.messages[0].flags.answered);
+        assert_eq!(store.messages[0].folder_id, "folder-x");
+        assert_eq!(store.messages[1].flags, Flags::default());
+        assert_ne!(store.messages[1].folder_id, "folder-x");
     }
 
     #[test]
