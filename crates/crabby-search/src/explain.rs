@@ -1058,3 +1058,41 @@ mod chief1441_tests {
         assert_eq!(got.len(), 3);
     }
 }
+
+#[cfg(test)]
+mod chief2141_lane3_tests {
+    use super::*;
+
+    #[test]
+    fn verbatim_terms_are_skipped_case_insensitively() {
+        let titles = ["Terminal", "Quarterly report.pdf"];
+        assert!(suggest_corrections("terminal", &titles).is_empty());
+        assert!(suggest_corrections("TERMINAL", &titles).is_empty());
+        // A verbatim term is left alone while its neighbour
+        // is still corrected in place.
+        let s = suggest_corrections("terminal reprot", &titles);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(s[0].query, "terminal report");
+        assert_eq!(s[0].mistyped, "reprot");
+    }
+
+    #[test]
+    fn suggestion_ordering_distance_then_folded_query() {
+        // Within one term: equal distances order by the
+        // folded correction, spelling preserved.
+        let titles = ["Cats", "Cata", "Catb"];
+        let s = suggest_corrections("catx", &titles);
+        let queries: Vec<&str> = s.iter().map(|x| x.query.as_str()).collect();
+        assert_eq!(queries, ["Cata", "Catb", "Cats"]);
+        assert!(s.iter().all(|x| x.distance == 1));
+
+        // Across terms: the closer correction leads even
+        // when its term comes second in the query.
+        let titles = ["Terminal", "Quarterly report.pdf"];
+        let s = suggest_corrections("reprot terminl", &titles);
+        let queries: Vec<&str> = s.iter().map(|x| x.query.as_str()).collect();
+        assert_eq!(queries, ["reprot Terminal", "report terminl"]);
+        assert_eq!(s[0].distance, 1);
+        assert_eq!(s[1].distance, 2);
+    }
+}

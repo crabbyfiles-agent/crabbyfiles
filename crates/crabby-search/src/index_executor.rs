@@ -1159,22 +1159,29 @@ pub fn run_maintenance(
     let plan = plan_index_maintenance(&states, &conditions, policy);
     let mut report = ExecutionReport::default();
 
-    let mut used = vec![false; roots.len()];
+    // Plan labels are truncated to MAX_LABEL_CHARS; match
+    // on the truncated form (first unused) so a long-label
+    // root is executed, not silently skipped. Truncated
+    // labels are computed once and queued per label in
+    // root order, so each plan root pops exactly the first
+    // unused root the old position scan found, instead of
+    // re-truncating every label per plan root.
+    let mut roots_by_label: HashMap<String, std::collections::VecDeque<usize>> = HashMap::new();
+    for (i, r) in roots.iter().enumerate() {
+        let truncated: String = r
+            .label
+            .chars()
+            .take(crate::index_maintenance::MAX_LABEL_CHARS)
+            .collect();
+        roots_by_label.entry(truncated).or_default().push_back(i);
+    }
     for root_plan in &plan.roots {
-        // Plan labels are truncated to MAX_LABEL_CHARS; match
-        // on the truncated form (first unused) so a long-label
-        // root is executed, not silently skipped.
-        let Some(idx) = roots.iter().enumerate().position(|(i, r)| {
-            !used[i]
-                && r.label
-                    .chars()
-                    .take(crate::index_maintenance::MAX_LABEL_CHARS)
-                    .collect::<String>()
-                    == root_plan.label
-        }) else {
+        let Some(idx) = roots_by_label
+            .get_mut(&root_plan.label)
+            .and_then(|q| q.pop_front())
+        else {
             continue;
         };
-        used[idx] = true;
         let (_, scan, diff) = &measured[idx];
         let root = &mut roots[idx];
         let mut exec = RootExecution {
@@ -4090,5 +4097,67 @@ mod search6_tests {
         let hits = query_manifests(&[root], "id_rsa", 10, &[]);
         assert_eq!(hits.len(), 1);
         assert!(hits[0].sensitive);
+    }
+}
+
+#[cfg(test)]
+mod chief2141_lane3_tests {
+    use super::*;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-index-executor-lane3-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn duplicate_truncated_labels_execute_first_unused_root() {
+        // Two roots whose labels collide after truncation
+        // to MAX_LABEL_CHARS: the planner emits one plan
+        // entry for the shared label and the executor must
+        // run it against the first root, never the second.
+        let dir_a = temp_root("dup-label-a");
+        let dir_b = temp_root("dup-label-b");
+        std::fs::write(dir_a.join("a.txt"), "a").unwrap();
+        std::fs::write(dir_b.join("b.txt"), "b").unwrap();
+        std::fs::write(dir_b.join("c.txt"), "c").unwrap();
+        let shared = "x".repeat(crate::index_maintenance::MAX_LABEL_CHARS);
+        let label_a = format!("{shared}-first");
+        let label_b = format!("{shared}-second");
+        let mut roots = vec![
+            ManagedRoot::open(
+                &label_a,
+                RootKind::Documents,
+                dir_a.clone(),
+                dir_a.with_extension("a.manifest"),
+            ),
+            ManagedRoot::open(
+                &label_b,
+                RootKind::Documents,
+                dir_b.clone(),
+                dir_b.with_extension("b.manifest"),
+            ),
+        ];
+        let policy = MaintenancePolicy {
+            stale_after_secs: 0,
+            ..Default::default()
+        };
+        let conditions = MaintenanceConditions {
+            now: 1_000,
+            ..Default::default()
+        };
+        let (plan, report) = run_maintenance(&mut roots, &policy, conditions);
+        assert_eq!(plan.roots.len(), 1, "{plan:?}");
+        assert_eq!(report.roots.len(), 1);
+        assert_eq!(report.roots[0].label, label_a);
+        assert_eq!(report.roots[0].indexed_after, 1);
+        assert!(roots[0].manifest.entries.contains_key("a.txt"));
+        assert!(roots[1].manifest.entries.is_empty());
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }
