@@ -153,6 +153,19 @@ impl StorageUsage {
         if sizes.is_empty() {
             return Err("storage usage needs at least one category".into());
         }
+        // Count categories once: `sizes` is caller-sized with
+        // no cap, so recounting it per entry was quadratic.
+        // Error precedence is preserved exactly: scanning in
+        // order, the earliest entry that is over-bound or
+        // whose category occurs anywhere else decides, with
+        // the bound winning a tie at the same entry.
+        let mut counts = [0usize; UsageCategory::ALL.len()];
+        for (category, _) in &sizes {
+            counts[UsageCategory::ALL
+                .iter()
+                .position(|c| c == category)
+                .expect("ALL holds every category")] += 1;
+        }
         for (category, bytes) in &sizes {
             if *bytes > MAX_CATEGORY_BYTES {
                 return Err(format!(
@@ -161,7 +174,12 @@ impl StorageUsage {
                     bytes
                 ));
             }
-            if sizes.iter().filter(|(c, _)| c == category).count() > 1 {
+            if counts[UsageCategory::ALL
+                .iter()
+                .position(|c| c == category)
+                .expect("ALL holds every category")]
+                > 1
+            {
                 return Err(format!("category {} recorded twice", category.token()));
             }
         }
@@ -958,6 +976,53 @@ mod tests {
             .clear_cache_plan(Some("com.crabbyfiles.mail"), false)
             .is_err());
         assert_eq!(human_bytes(1536), "1.5 KiB");
+    }
+
+    #[test]
+    fn record_error_precedence_bound_vs_duplicate() {
+        // Pinning for the counted duplicate check: the
+        // earliest over-bound or duplicated entry decides,
+        // the bound wins a tie at the same entry, and a
+        // duplicate whose first occurrence precedes a later
+        // over-bound entry is reported first.
+        let mut usage = StorageUsage::default();
+        let over = MAX_CATEGORY_BYTES + 1;
+        // Duplicate at index 0 beats over-bound at index 2.
+        let err = usage
+            .record(
+                "com.crabbyfiles.notes",
+                vec![
+                    (UsageCategory::Cache, 1),
+                    (UsageCategory::Cache, 2),
+                    (UsageCategory::Logs, over),
+                ],
+                1,
+            )
+            .unwrap_err();
+        assert!(err.contains("category cache recorded twice"), "{err}");
+        // Over-bound at index 0 beats a later duplicate.
+        let err = usage
+            .record(
+                "com.crabbyfiles.notes",
+                vec![
+                    (UsageCategory::Logs, over),
+                    (UsageCategory::Cache, 1),
+                    (UsageCategory::Cache, 2),
+                ],
+                1,
+            )
+            .unwrap_err();
+        assert!(err.contains("exceeds the per-category bound"), "{err}");
+        // Tie at the same entry: bound wins.
+        let err = usage
+            .record(
+                "com.crabbyfiles.notes",
+                vec![(UsageCategory::Cache, over), (UsageCategory::Cache, 2)],
+                1,
+            )
+            .unwrap_err();
+        assert!(err.contains("exceeds the per-category bound"), "{err}");
+        assert!(usage.entries.is_empty(), "refusals record nothing");
     }
 
     #[test]
