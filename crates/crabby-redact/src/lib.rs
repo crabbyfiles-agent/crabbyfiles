@@ -134,7 +134,14 @@ impl Redactor {
             // Bound both scans: raw characters examined
             // (separator floods stop early) and normalised
             // characters retained (over-cap keys ignored
-            // without walking the rest).
+            // without walking the rest). A key past the raw
+            // bound is ignored whole, never admitted as its
+            // truncated prefix: the bounded probe below
+            // checks only whether a character exists past
+            // the window, without walking the rest.
+            if k.chars().nth(MAX_EXTRA_KEY_RAW_CHARS).is_some() {
+                continue;
+            }
             let normalized: String = k
                 .chars()
                 .take(MAX_EXTRA_KEY_RAW_CHARS)
@@ -5026,5 +5033,28 @@ mod tests {
         flood.push("vault_ref");
         let r = Redactor::with_extra_keys(&flood);
         assert_eq!(r.extra_keys.len(), 0);
+        // Raw-bound truncation must fail closed: a key
+        // whose first MAX_EXTRA_KEY_RAW_CHARS raw chars
+        // normalise in-bounds but which continues past
+        // the window is ignored whole, not admitted as
+        // its prefix. Trailing separators alone past the
+        // bound are likewise ignored (explicit policy).
+        let prefix_tail = format!("vaultref{}banana", "-".repeat(1016));
+        let trailing_sep = format!("vaultref{}", "-".repeat(2000));
+        let r = Redactor::with_extra_keys(&[&prefix_tail, &trailing_sep]);
+        assert_eq!(r.extra_keys.len(), 0, "{:?}", r.extra_keys);
+        // Neither the true normalised key nor the prefix
+        // gains extra-key redaction from the ignored key.
+        for text in ["vaultrefbanana: hunter2secret", "vaultref: hunter2secret"] {
+            assert_eq!(
+                r.contains_secret(text),
+                Redactor::new().contains_secret(text),
+                "{text}"
+            );
+        }
+        // Exactly at the raw bound is still admitted.
+        let at_raw = format!("vaultref{}", "-".repeat(MAX_EXTRA_KEY_RAW_CHARS - 8));
+        let r = Redactor::with_extra_keys(&[&at_raw]);
+        assert_eq!(r.extra_keys.len(), 1);
     }
 }
