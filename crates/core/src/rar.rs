@@ -245,7 +245,8 @@
 
 use crate::archive::{
     crc32, create_contained_dir, dos_datetime_to_unix, prepare_dest, safe_join,
-    write_contained_file, ArchiveError, ExtractionBudget, ExtractionReport, MtimeRestorer, Result,
+    write_contained_file, ArchiveError, ExtractionBudget, ExtractionLimits, ExtractionReport,
+    MtimeRestorer, Result,
 };
 use std::fs;
 use std::io::Read as _;
@@ -2498,8 +2499,9 @@ fn decompress_rar5(
     dict_size: u32,
     window: &[u8],
     state: &mut Rar5State,
+    unknown_cap: u64,
 ) -> Result<Vec<u8>> {
-    let cap = expected.unwrap_or(MAX_UNKNOWN_UNPACKED);
+    let cap = expected.unwrap_or_else(|| unknown_cap.min(MAX_UNKNOWN_UNPACKED));
     let base = window.len();
     let mut out: Vec<u8> = window.to_vec();
     let mut filters: Vec<Rar5Filter> = Vec::new();
@@ -2512,7 +2514,7 @@ fn decompress_rar5(
                 ArchiveError::Invalid("rar5 decoded data exceeds the unpacked size")
             } else {
                 ArchiveError::LimitExceeded(format!(
-                    "rar5 entry with unknown unpacked size exceeds {MAX_UNKNOWN_UNPACKED} decoded bytes"
+                    "rar5 entry with unknown unpacked size exceeds {cap} decoded bytes (extraction budget)"
                 ))
             });
         }
@@ -6047,7 +6049,24 @@ fn decode_entry_with_chain(
     entry: &RarEntry,
     password: Option<&[u8]>,
     chain: &mut SolidChain,
+    budget_remaining: Option<u64>,
 ) -> Result<Vec<u8>> {
+    // Unknown-size decode cap: during extraction the
+    // remaining total/ratio budget binds while decoding,
+    // not after up to 1 GiB has materialized.
+    let unknown_cap = match budget_remaining {
+        Some(remaining) => {
+            let limits = ExtractionLimits::default();
+            remaining
+                .min(
+                    limits
+                        .ratio_allowance_bytes
+                        .max(entry.packed_size.saturating_mul(limits.max_ratio)),
+                )
+                .min(MAX_UNKNOWN_UNPACKED)
+        }
+        None => MAX_UNKNOWN_UNPACKED,
+    };
     if entry.is_dir {
         return Ok(Vec::new());
     }
@@ -6265,6 +6284,7 @@ fn decode_entry_with_chain(
                 entry.dict_size,
                 &chain.window,
                 &mut chain.rar5,
+                unknown_cap,
             )
             .map_err(|e| match e {
                 ArchiveError::Invalid(_) if encryption.check_value.is_none() => {
@@ -6330,6 +6350,7 @@ fn decode_entry_with_chain(
             entry.dict_size,
             &chain.window,
             &mut chain.rar5,
+            unknown_cap,
         )?
     } else {
         decompress_rar4(
@@ -6430,7 +6451,7 @@ fn read_entry_in_context(
             i += 1;
             continue;
         }
-        let bytes = decode_entry_with_chain(volumes, entry, password, &mut chain)?;
+        let bytes = decode_entry_with_chain(volumes, entry, password, &mut chain, None)?;
         for resolved in chain.rar4.vm_resolved.drain(..) {
             if let Some(previous) = previous_data {
                 if let Some(slot) = results.iter_mut().find(|(at, _)| *at == previous) {
@@ -6488,12 +6509,31 @@ impl RarReadSession {
         *self = Self::default();
     }
 
+    fn forget(&mut self, index: usize) {
+        self.cache.retain(|(at, _)| *at != index);
+    }
+
     fn read(
         &mut self,
         volumes: &[&[u8]],
         entries: &[RarEntry],
         index: usize,
         password: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
+        self.read_capped(volumes, entries, index, password, None)
+    }
+
+    /// [`Self::read`] with the extraction budget's remaining
+    /// total threaded into unknown-size decoding, so the
+    /// cap binds during decode. `forget` drops the cached
+    /// clone of an entry the caller now owns.
+    fn read_capped(
+        &mut self,
+        volumes: &[&[u8]],
+        entries: &[RarEntry],
+        index: usize,
+        password: Option<&[u8]>,
+        budget_remaining: Option<u64>,
     ) -> Result<Vec<u8>> {
         let fingerprint = password.map(foundation::crypto::sha256);
         if fingerprint != self.password_fingerprint {
@@ -6532,7 +6572,13 @@ impl RarReadSession {
                 i += 1;
                 continue;
             }
-            let bytes = match decode_entry_with_chain(volumes, entry, password, &mut self.chain) {
+            let bytes = match decode_entry_with_chain(
+                volumes,
+                entry,
+                password,
+                &mut self.chain,
+                budget_remaining,
+            ) {
                 Ok(bytes) => bytes,
                 Err(err) => {
                     self.reset();
@@ -6624,7 +6670,7 @@ pub fn read_rar_entry_with_password(
         return read_entry_in_context(&[data], &entries, index, password);
     }
     let mut chain = SolidChain::default();
-    let result = decode_entry_with_chain(&[data], entry, password, &mut chain)?;
+    let result = decode_entry_with_chain(&[data], entry, password, &mut chain, None)?;
     if chain.rar4.vm_overlap.is_some() {
         // The entry is provisional until the next solid entry
         // completes the overlapping filter block.
@@ -6698,7 +6744,7 @@ pub fn read_rar_entry_volumes_with_password(
         return read_entry_in_context(volumes, &entries, index, password);
     }
     let mut chain = SolidChain::default();
-    let result = decode_entry_with_chain(volumes, entry, password, &mut chain)?;
+    let result = decode_entry_with_chain(volumes, entry, password, &mut chain, None)?;
     if chain.rar4.vm_overlap.is_some() {
         let entries = list_rar_volumes_with_password(volumes, password)?;
         let index = find_entry_index(&entries, entry).ok_or(ArchiveError::Unsupported(
@@ -6969,7 +7015,14 @@ fn decode_all_in_session(
             if !progress(done / 2, total) {
                 return Err(ArchiveError::Cancelled { written: 0 });
             }
-            let bytes = session.read(volumes, entries, index, password)?;
+            let bytes = session.read_capped(
+                volumes,
+                entries,
+                index,
+                password,
+                Some(actual_budget.remaining_total()),
+            )?;
+            session.forget(index);
             actual_budget.check_entry(bytes.len() as u64, Some(entry.packed_size))?;
             done = done.saturating_add(bytes.len() as u64);
             decoded.push(Some(bytes));

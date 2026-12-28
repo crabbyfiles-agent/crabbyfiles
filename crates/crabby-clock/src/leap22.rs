@@ -68,7 +68,7 @@ pub const MAX_DOSES22: usize = 1_000;
 pub const MAX_UNIX_MAGNITUDE22: i64 = 1_000_000_000_000;
 
 fn finite_in22(value: f64, lo: f64, hi: f64) -> bool {
-    value.is_finite() && value >= lo && value <= hi
+    foundation::text::finite_in(value, lo, hi)
 }
 
 fn positive22(value: f64, hi: f64) -> bool {

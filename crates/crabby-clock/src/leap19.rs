@@ -123,7 +123,7 @@ fn date_from_days19(days: i64) -> Option<CivilDate> {
 }
 
 fn finite_in19(value: f64, lo: f64, hi: f64) -> bool {
-    value.is_finite() && value >= lo && value <= hi
+    foundation::text::finite_in(value, lo, hi)
 }
 
 /// One Neumaier (improved Kahan) compensated-addition

@@ -1437,8 +1437,13 @@ pub fn html_unescape(s: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let tail = &rest[amp..];
-        let decoded = tail[1..]
-            .find(';')
+        // chief1111: search only the entity window; scanning
+        // for ';' through the whole remainder per '&' was
+        // quadratic on semicolon-free hostile text.
+        let window = &tail.as_bytes()[1..tail.len().min(12)];
+        let decoded = window
+            .iter()
+            .position(|&b| b == b';')
             .filter(|&semi| semi <= 10)
             .and_then(|semi| {
                 let entity = &tail[1..1 + semi];
@@ -2432,6 +2437,14 @@ impl Downloads {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_html_unescape_window_bounded() {
+        assert_eq!(html_unescape("&amp;&lt;&#65;&#x42;"), "&<AB");
+        let hostile = "&".repeat(100_000);
+        assert_eq!(html_unescape(&hostile).len(), 100_000);
+        assert_eq!(html_unescape("&notanentity;"), "&notanentity;");
+    }
 
     #[test]
     fn chief1111_max_next_id_refused_not_reused() {

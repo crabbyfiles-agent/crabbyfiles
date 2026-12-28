@@ -226,20 +226,24 @@ fn field_is_form_safe(name: &str, input: &FormFieldInput) -> Option<&'static str
     }
     // Reuse the autofill classifier: sensitive kinds and
     // personal-data kinds are never draft state we persist.
+    // chief1111: classify the cleaned name/label that will
+    // actually be stored; "pass\u{200b}word" cleans to
+    // "password" and must be judged as such.
+    let clean_label = crate::library::clean_display_text(&input.label, MAX_FORM_NAME_CHARS);
     let info = FieldInfo {
-        name: input.name.clone(),
+        name: name.to_string(),
         id: String::new(),
         input_type: input.input_type.clone(),
         autocomplete: input.autocomplete.clone(),
-        label: input.label.clone(),
+        label: clean_label.clone(),
         hidden: input.hidden,
     };
     if classify(&info) != FieldKind::Unknown {
         return None;
     }
     // One allocation: fold case and separators while building.
-    let mut hay = String::with_capacity(input.name.len() + input.label.len() + 1);
-    for (i, part) in [&input.name, &input.label].into_iter().enumerate() {
+    let mut hay = String::with_capacity(name.len() + clean_label.len() + 1);
+    for (i, part) in [name, clean_label.as_str()].into_iter().enumerate() {
         if i > 0 {
             hay.push(' ');
         }
@@ -1962,6 +1966,20 @@ fn parse_snapshot_block(text: &str, report: &mut LoadReport) -> Option<SessionSn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_form_secret_cleaned_name_judged() {
+        let fields = sanitize_form_fields(&[FormFieldInput {
+            name: "pass\u{200b}word".into(),
+            input_type: "text".into(),
+            value: "hunter2".into(),
+            autocomplete: String::new(),
+            label: String::new(),
+            hidden: false,
+            checked: None,
+        }]);
+        assert!(fields.is_empty(), "{fields:?}");
+    }
 
     #[test]
     fn chief1111_alloc_exhaustion_never_reuses_max() {

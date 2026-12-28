@@ -214,18 +214,43 @@ pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
     // Two names sharing one uid is ambiguous identity
     // (proof36): both rows are poisoned, never first-wins.
     let mut poisoned_uids: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    for line in text.lines() {
+    // Bound lines scanned as well as entries kept: a file of
+    // nothing but malformed rows otherwise scans forever
+    // under the live cap (chief1541). 65,536 rows is far
+    // past any real passwd and matches parse_admin_members.
+    for line in text.lines().take(65_536) {
         if live >= 4096 {
             break;
         }
         // Exactly seven fields, canonical ids, no trimming:
         // an extra colon or a padded/signed spelling is a
         // different (malformed) row, and an over-long shell
-        // must not truncate into a human shell.
-        let f: Vec<&str> = line.split(':').collect();
-        if f.len() != 7 {
+        // must not truncate into a human shell. Fields are
+        // pulled from the iterator, not collected: a line of
+        // millions of colons must not allocate a Vec per row.
+        // The length skip is safe: every kept field is capped
+        // below (name 64, home 512, shell 256, gecos display
+        // 128 chars), so a longer row can only be malformed
+        // or carry a gecos no display can use whole.
+        if line.len() > 4096 {
             continue;
         }
+        let mut fields = line.split(':');
+        let f: [&str; 7] = match (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) {
+            (Some(a), Some(b), Some(c), Some(d), Some(e), Some(g), Some(h), None) => {
+                [a, b, c, d, e, g, h]
+            }
+            _ => continue,
+        };
         let (Some(uid), Some(gid)) = (canonical_id(f[2]), canonical_id(f[3])) else {
             continue;
         };
@@ -300,11 +325,27 @@ pub fn parse_admin_members(group_text: &str) -> BTreeSet<String> {
     // marker per duplicate/bad-gid admin line (chief1111).
     let mut poisoned: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for line in group_text.lines().take(65_536) {
-        let f: Vec<&str> = line.split(':').collect();
-        if f.len() != 4 || !matches!(f[0], "sudo" | "wheel" | "admin") {
+        // Iterator fields, not a collect (chief1541): a
+        // colon-flood line must not allocate per row. No line
+        // length skip here: a member flood is capped below
+        // (4,096 kept), and skipping the whole row would
+        // also drop the legitimate members at its head.
+        let mut fields = line.split(':');
+        let f: [&str; 4] = match (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) {
+            (Some(a), Some(b), Some(c), Some(d), None) => [a, b, c, d],
+            _ => continue,
+        };
+        if !matches!(f[0], "sudo" | "wheel" | "admin") {
             continue;
         }
         if f[2].is_empty()
+            || f[2].len() > 10
             || !f[2].bytes().all(|b| b.is_ascii_digit())
             || (f[2].len() > 1 && f[2].starts_with('0'))
         {
@@ -315,6 +356,11 @@ pub fn parse_admin_members(group_text: &str) -> BTreeSet<String> {
             poisoned.insert(f[0]);
             continue;
         }
+        // Cap members kept (chief1541): one admin line naming
+        // millions of members otherwise materialises them all
+        // into the set. 4,096 is far past a real admin group;
+        // past it the row is a flood, and members beyond the
+        // cap simply do not gain admin display.
         let members: Vec<String> = f[3]
             .split(',')
             .filter(|m| {
@@ -322,6 +368,7 @@ pub fn parse_admin_members(group_text: &str) -> BTreeSet<String> {
                     && m.len() <= 64
                     && !m.chars().any(|c| c.is_control() || c.is_whitespace())
             })
+            .take(4096)
             .map(|m| m.to_string())
             .collect();
         by_group.push((f[0], members));
@@ -341,21 +388,29 @@ pub fn parse_effective_uid(status_text: &str) -> Option<u32> {
     // Exactly one Uid row with exactly four canonical ids:
     // a duplicate row is ambiguous, never first/last-wins.
     let mut found: Option<u32> = None;
-    for line in status_text.lines() {
+    // /proc/self/status is ~50 short lines; bound the scan
+    // and pull fields from the iterator so a hostile text
+    // cannot make this collect or scan without limit
+    // (chief1541). A Uid row past the bound is not found,
+    // which fails closed like a missing row.
+    for line in status_text.lines().take(4096) {
         let Some(rest) = line.strip_prefix("Uid:") else {
             continue;
         };
         if found.is_some() {
             return None;
         }
-        let fields: Vec<&str> = rest.split_whitespace().collect();
-        if fields.len() != 4
-            || !fields.iter().all(|v| {
-                !v.is_empty()
-                    && v.bytes().all(|b| b.is_ascii_digit())
-                    && !(v.len() > 1 && v.starts_with('0'))
-            })
-        {
+        let mut it = rest.split_whitespace();
+        let fields: [&str; 4] = match (it.next(), it.next(), it.next(), it.next(), it.next()) {
+            (Some(a), Some(b), Some(c), Some(d), None) => [a, b, c, d],
+            _ => return None,
+        };
+        if !fields.iter().all(|v| {
+            !v.is_empty()
+                && v.len() <= 10
+                && v.bytes().all(|b| b.is_ascii_digit())
+                && !(v.len() > 1 && v.starts_with('0'))
+        }) {
             return None;
         }
         found = fields[1].parse().ok();
@@ -1439,10 +1494,35 @@ impl AccountsSettings {
         let mut s = AccountsSettings::default();
         // First value wins per key: an appended duplicate
         // line must not flip a security toggle.
-        // Seen-set: unknown keys are inserted too, so a file
-        // of unique unknown keys made the Vec scan quadratic.
+        // Only known keys enter the seen-set (chief1541):
+        // unknown keys are ignored either way, and inserting
+        // every unique unknown key let a hostile file grow
+        // the set without bound (the old Vec scan was
+        // quadratic; the set was unbounded memory). Lines
+        // scanned and key length are bounded too: the real
+        // file is 17 short lines, and a key past 64 chars
+        // matches nothing known or credential-shaped that
+        // this parser would act on.
+        const KNOWN_KEYS: &[&str] = &[
+            "signin.auto_login",
+            "signin.require_signin_on_wake",
+            "signin.pin_length_pref",
+            "sync.enabled",
+            "sync.theme",
+            "sync.wallpaper",
+            "sync.settings",
+            "family.members",
+            "email.accounts",
+            "agent.enabled",
+            "agent.level",
+            "agent.allowed",
+            "agent.audit.enabled",
+            "agent.audit.retention_days",
+            "agent.audit.max_entries",
+            "agent.audit.log_denied",
+        ];
         let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for line in text.lines() {
+        for line in text.lines().take(65_536) {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -1451,12 +1531,12 @@ impl AccountsSettings {
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
-            let lower = k.to_ascii_lowercase();
-            if ["password", "token", "secret", "credential", "pin_value"]
-                .iter()
-                .any(|bad| lower.contains(bad))
-            {
-                continue; // never ingest credentials into this config
+            if k.len() > 64 || !KNOWN_KEYS.contains(&k) {
+                // Unknown (including credential-shaped) keys
+                // are never ingested into this config. None
+                // of the known keys is credential-shaped, so
+                // this subsumes the old substring refusal.
+                continue;
             }
             let bool_of = |v: &str| match v {
                 "true" => Some(true),
@@ -1504,8 +1584,12 @@ impl AccountsSettings {
                 }
                 "family.members" => {
                     // Bounded and deduplicated (BTreeSet).
+                    // Scan cap before the filter (chief1541):
+                    // take(64) after it scanned every invalid
+                    // item in a hostile value first.
                     s.family = v
                         .split(',')
+                        .take(4096)
                         .map(|n| sanitize(n, 32))
                         .filter(|n| validate_username(n).is_ok())
                         .take(64)
@@ -1514,6 +1598,7 @@ impl AccountsSettings {
                 "email.accounts" => {
                     s.email_accounts = v
                         .split(';')
+                        .take(4096)
                         .filter_map(|item| {
                             let mut f = item.split('|');
                             let label = f.next()?;
@@ -1538,6 +1623,7 @@ impl AccountsSettings {
                 "agent.allowed" => {
                     s.agent.allowed = v
                         .split(',')
+                        .take(4096)
                         .filter_map(AgentAction::from_key)
                         // Sensitive actions can never be pre-allowed,
                         // even by hand-editing the config file.
@@ -3395,5 +3481,95 @@ mod chief1111_tests {
         assert!(!members.contains("alice"));
         assert!(!members.contains("bob"));
         assert!(members.contains("carol"));
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5b_tests {
+    use super::*;
+
+    #[test]
+    fn chief1541_passwd_colon_flood_and_scan_bound() {
+        // A colon-flood row is skipped without collecting its
+        // fields; the valid row after it still parses.
+        let flood = ":".repeat(100_000);
+        let text = format!("{flood}\nros:x:1000:1000:Ros:/home/ros:/bin/bash\n");
+        let entries = parse_passwd(&text);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "ros");
+        // Malformed-row flood past the scan bound: the valid
+        // row beyond it is not reached (bounded work), and
+        // rows within the bound still parse.
+        let mut text = "junk\n".repeat(65_536);
+        text.push_str("ros:x:1000:1000:Ros:/home/ros:/bin/bash\n");
+        assert!(parse_passwd(&text).is_empty());
+        let text = format!(
+            "{}ros:x:1000:1000:Ros:/home/ros:/bin/bash\n",
+            "junk\n".repeat(100)
+        );
+        assert_eq!(parse_passwd(&text).len(), 1);
+    }
+
+    #[test]
+    fn chief1541_admin_members_cap_and_gid_bound() {
+        let members: Vec<String> = (0..10_000).map(|i| format!("user{i}")).collect();
+        let group = format!("sudo:x:27:{}\n", members.join(","));
+        assert_eq!(parse_admin_members(&group).len(), 4096);
+        // Over-long gid poisons the group (fail closed), and a
+        // colon-flood row is skipped, not collected.
+        let group = format!(
+            "{}\nsudo:x:{}:ros\nwheel:x:10:ros\n",
+            ":".repeat(100_000),
+            "9".repeat(50)
+        );
+        let members = parse_admin_members(&group);
+        assert!(
+            members.contains("ros"),
+            "wheel row still counts: {members:?}"
+        );
+        assert_eq!(members.len(), 1);
+    }
+
+    #[test]
+    fn chief1541_effective_uid_bounds() {
+        assert_eq!(
+            parse_effective_uid("Name:\tx\nUid:\t1000\t1001\t1000\t1000\n"),
+            Some(1001)
+        );
+        // Field flood on the Uid row and over-long ids refuse.
+        let flood = format!("Uid:\t{}\n", "1 ".repeat(10_000));
+        assert_eq!(parse_effective_uid(&flood), None);
+        assert_eq!(
+            parse_effective_uid("Uid:\t1000\t99999999999\t1000\t1000\n"),
+            None
+        );
+        // Uid row past the scan bound is not found (closed).
+        let text = format!("{}Uid:\t1000\t1000\t1000\t1000\n", "x\n".repeat(4096));
+        assert_eq!(parse_effective_uid(&text), None);
+    }
+
+    #[test]
+    fn chief1541_accounts_parse_unknown_flood_and_list_scan_caps() {
+        // Unknown-key flood does not grow the seen-set or
+        // block known keys within the line bound; first
+        // known value still wins.
+        let mut text = String::new();
+        for i in 0..1000 {
+            text.push_str(&format!("unknown.key.{i}=x\n"));
+        }
+        text.push_str("signin.auto_login=true\nsignin.auto_login=false\n");
+        text.push_str("api_token=should-not-ingest\n");
+        let s = AccountsSettings::parse(&text);
+        assert!(s.sign_in.auto_login);
+        // Known key past the line bound is not reached.
+        let text = format!("{}signin.auto_login=true\n", "junk=1\n".repeat(65_536));
+        assert!(!AccountsSettings::parse(&text).sign_in.auto_login);
+        // Family scan cap: valid member past 4,096 scanned
+        // items is not reached; one inside the cap is kept.
+        let invalid = vec!["!!"; 5000].join(",");
+        let s = AccountsSettings::parse(&format!("family.members={invalid},alice\n"));
+        assert!(s.family.is_empty(), "{:?}", s.family);
+        let s = AccountsSettings::parse("family.members=alice,!!,bob\n");
+        assert_eq!(s.family.len(), 2);
     }
 }

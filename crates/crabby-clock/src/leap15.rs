@@ -70,7 +70,7 @@ fn bounded_unix15(unix: i64) -> bool {
 }
 
 fn finite_in15(value: f64, lo: f64, hi: f64) -> bool {
-    value.is_finite() && value >= lo && value <= hi
+    foundation::text::finite_in(value, lo, hi)
 }
 
 /// One Neumaier (improved Kahan) compensated-addition

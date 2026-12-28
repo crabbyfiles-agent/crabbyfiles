@@ -102,7 +102,10 @@ impl MuteList {
             return false;
         }
         if let Some(until) = until_unix {
-            if until <= now_unix || until - now_unix > MAX_MUTE_SECS {
+            // Saturating: until=i64::MAX with now=i64::MIN
+            // must refuse, not overflow (panic in debug,
+            // wrap to a passing negative in release).
+            if until <= now_unix || until.saturating_sub(now_unix) > MAX_MUTE_SECS {
                 return false;
             }
         }
@@ -168,6 +171,12 @@ impl MuteList {
         let mut list = MuteList::new();
         let mut seen: HashSet<String> = HashSet::new();
         for line in text.lines().take(MAX_MUTED_THREADS) {
+            // Refuse over-long lines before splitn scans
+            // them: a valid line is key (<=1024) + deadline
+            // + subject (kept to 200 chars).
+            if line.len() > 4_096 {
+                continue;
+            }
             let mut parts = line.splitn(3, '\t');
             let (Some(key), Some(until), Some(subject)) =
                 (parts.next(), parts.next(), parts.next())
@@ -702,5 +711,17 @@ mod tests {
         assert_eq!(summaries.len(), 4_000);
         assert!(summaries.iter().all(|s| s.message_count == 1));
         assert!(summaries.iter().all(|s| !s.muted));
+    }
+
+    #[test]
+    fn mute_extreme_deadline_refused_not_overflow() {
+        let mut list = MuteList::new();
+        assert!(!list.mute("k", "s", Some(i64::MAX), i64::MIN));
+        assert!(list.is_empty());
+        // Over-long stored lines are skipped, valid ones kept.
+        let text = format!("{}\t\tsubject\nok\t\tsubject", "x".repeat(5_000));
+        let restored = MuteList::deserialize(&text);
+        assert_eq!(restored.len(), 1);
+        assert!(restored.is_muted("ok", 0));
     }
 }

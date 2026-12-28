@@ -716,11 +716,25 @@ impl DBusServer {
 // ---------------- Windows toast ----------------
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    // Single pass, and XML-1.0-invalid control characters
+    // become U+FFFD (invalid even as character references;
+    // raw, they make the toast XML unparseable). Tab/LF/CR
+    // are valid XML and pass through. Hand-built
+    // notifications reach here without sanitize_text on
+    // action labels, so the escaper itself must hold.
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() && !matches!(c, '\t' | '\n' | '\r') => out.push('\u{fffd}'),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Build the WinRT toast XML payload for a notification.
@@ -1470,5 +1484,18 @@ mod chief1111_tests {
         );
         addr.push_str(",k0=v2");
         assert_eq!(parse_session_bus_address(&addr), None);
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5b_tests {
+    use super::*;
+
+    #[test]
+    fn chief1541_xml_escape_invalid_controls_become_replacement() {
+        assert_eq!(
+            xml_escape("\u{1}\u{b}\u{7f}<&>\"'\t\n"),
+            "\u{fffd}\u{fffd}\u{fffd}&lt;&amp;&gt;&quot;&apos;\t\n"
+        );
     }
 }

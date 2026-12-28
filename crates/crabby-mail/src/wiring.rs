@@ -1259,15 +1259,15 @@ impl QueueStatus {
 }
 
 fn retry_label(next_attempt_unix: i64, now_unix: i64) -> String {
-    let delta = next_attempt_unix - now_unix;
+    let delta = next_attempt_unix.saturating_sub(now_unix);
     if delta <= 0 {
         "now".into()
     } else if delta < 60 {
         format!("in {delta}s")
     } else if delta < 3600 {
-        format!("in {}m", (delta + 59) / 60)
+        format!("in {}m", delta.saturating_add(59) / 60)
     } else {
-        format!("in {}h", (delta + 3599) / 3600)
+        format!("in {}h", delta.saturating_add(3599) / 3600)
     }
 }
 
@@ -2842,7 +2842,7 @@ impl IdleWatch {
         match self.state {
             IdleState::Watching => {
                 let since = self.watching_since_unix.unwrap_or(now_unix);
-                if now_unix - since >= IDLE_WATCH_REISSUE_SECS {
+                if now_unix.saturating_sub(since) >= IDLE_WATCH_REISSUE_SECS {
                     IdleAction::Reissue
                 } else {
                     IdleAction::Wait
@@ -4527,5 +4527,14 @@ mod tests {
         assert_eq!(pop3.server.host, "pop.example.com");
         assert_eq!(pop3.seen_uidls.len(), 2);
         assert!(!pop3.delete_after_download);
+    }
+
+    #[test]
+    fn retry_label_extremes_do_not_overflow() {
+        assert_eq!(
+            retry_label(i64::MAX, i64::MIN),
+            format!("in {}h", i64::MAX / 3600)
+        );
+        assert_eq!(retry_label(i64::MIN, i64::MAX), "now");
     }
 }
