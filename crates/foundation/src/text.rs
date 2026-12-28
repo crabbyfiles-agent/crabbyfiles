@@ -705,14 +705,25 @@ pub fn reject_duplicate(seen: bool, name: &str) -> Result<(), String> {
     }
 }
 
+/// Split a packed ARGB pixel into its (alpha, red, green, blue) bytes.
+pub fn argb_channels(color: u32) -> (u8, u8, u8, u8) {
+    (
+        (color >> 24) as u8,
+        (color >> 16) as u8,
+        (color >> 8) as u8,
+        color as u8,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        bounded_field, canonical_i32_option, canonical_i64_option, canonical_u32_option,
-        canonical_u64_len20_option, canonical_u64_option, canonical_usize_option, clean_line,
-        escape_field, escape_field_replace_chain, escape_pipe_comma_field, escape_pipe_field,
-        find_bytes, finite_clamp, fold_line, hex_encode, is_format_char, json_quote, money,
-        one_of_field, parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
+        argb_channels, bounded_field, canonical_i32_option, canonical_i64_option,
+        canonical_u32_option, canonical_u64_len20_option, canonical_u64_option,
+        canonical_usize_option, clean_line, escape_field, escape_field_replace_chain,
+        escape_pipe_comma_field, escape_pipe_field, find_bytes, finite_clamp, fold_line,
+        hex_encode, is_format_char, json_quote, money, one_of_field, parse_bool,
+        parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
         parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, reject_duplicate, skip_ws,
         unescape_field, unhex, url_encode, utf8_len, valid_record_text, valid_record_text_short,
         valid_store_text, valid_store_text_short, wide, write_json_string, yes_no_field,
@@ -1228,6 +1239,13 @@ mod tests {
             reject_duplicate(true, "--flag"),
             Err("--flag given more than once".to_string())
         );
+    }
+
+    #[test]
+    fn argb_channels_splits_bytes_high_to_low() {
+        assert_eq!(argb_channels(0x1122_3344), (0x11, 0x22, 0x33, 0x44));
+        assert_eq!(argb_channels(0), (0, 0, 0, 0));
+        assert_eq!(argb_channels(u32::MAX), (255, 255, 255, 255));
     }
 
     #[test]
