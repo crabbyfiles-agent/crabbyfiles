@@ -577,28 +577,52 @@ impl<'a> RootSet<'a> {
                 // Ancestors spelled deeper than the deepest
                 // root plus the path's `.` segments cannot
                 // normalize down to a root depth, so they are
-                // walked past without hashing; `.` segments
-                // are over-counted by raw dots, which only
-                // ever probes extra ancestors.
+                // walked past without hashing. Count only
+                // `.` segments (dots inside ordinary names
+                // like `a.b/a.b/...` must not defeat the
+                // filter), and track both depths
+                // incrementally: recounting components per
+                // ancestor is O(depth^2) on deep paths.
                 let max_root_depth = index.depths.last().copied().unwrap_or(0);
-                let dot_bound = path
-                    .as_os_str()
-                    .as_encoded_bytes()
-                    .iter()
-                    .filter(|&&b| b == b'.')
+                // `.` segments only, counted on spelling
+                // segments (components() already normalizes
+                // internal `.` away, so it cannot count them).
+                let bytes = path.as_os_str().as_encoded_bytes();
+                let dot_bound = bytes
+                    .split(|&b| b == b'/' || b == b'\\')
+                    .filter(|segment| *segment == b".")
                     .count();
-                let mut spelling_depth = path.ancestors().count().saturating_sub(1);
-                for ancestor in path.ancestors() {
+                let mut normalized_depth = path.components().count();
+                let ancestors: Vec<&Path> = path.ancestors().collect();
+                let mut spelling_depth = ancestors.len().saturating_sub(1);
+                for (i, ancestor) in ancestors.iter().enumerate() {
                     if spelling_depth <= max_root_depth + dot_bound
-                        && index
-                            .depths
-                            .binary_search(&ancestor.components().count())
-                            .is_ok()
+                        && index.depths.binary_search(&normalized_depth).is_ok()
                         && index.set.contains(ancestor)
                     {
                         return true;
                     }
                     spelling_depth = spelling_depth.saturating_sub(1);
+                    // Popping a `.` segment leaves the
+                    // normalized depth unchanged; popping
+                    // any other segment reduces it by one.
+                    // The popped segment is the byte range
+                    // between this ancestor and its parent.
+                    if let Some(parent) = ancestors.get(i + 1) {
+                        let parent_len = parent.as_os_str().as_encoded_bytes().len();
+                        let ancestor_len = ancestor.as_os_str().as_encoded_bytes().len();
+                        let mut segment = bytes
+                            .get(parent_len..ancestor_len)
+                            .unwrap_or(&[])
+                            .iter()
+                            .copied()
+                            .filter(|&b| b != b'/' && b != b'\\');
+                        let is_dot_segment =
+                            segment.next() == Some(b'.') && segment.next().is_none();
+                        if !is_dot_segment {
+                            normalized_depth = normalized_depth.saturating_sub(1);
+                        }
+                    }
                 }
                 false
             }
@@ -633,12 +657,17 @@ impl Collection {
         // Duplicate/nested roots must not re-walk the tree per
         // root, and the fresh index is entry-capped like the
         // persistent one.
+        // Sort first: descendants sort contiguously after
+        // their ancestor, so dedupe only compares against
+        // the last kept root instead of every kept root
+        // (O(roots^2) long-prefix comparisons otherwise).
+        let mut sorted: Vec<&PathBuf> = self.roots.iter().collect();
+        sorted.sort();
         let mut roots: Vec<&PathBuf> = Vec::new();
-        for root in &self.roots {
-            if roots.iter().any(|kept| root.starts_with(kept)) {
+        for root in sorted {
+            if roots.last().is_some_and(|kept| root.starts_with(kept)) {
                 continue;
             }
-            roots.retain(|kept| !kept.starts_with(root));
             roots.push(root);
         }
         let mut budget = crate::index::DEFAULT_MAX_ENTRIES;
@@ -3871,5 +3900,32 @@ mod chief1611_tests {
         );
         let store = LibraryStore::parse(&dup);
         assert_eq!(store.collections[0].roots, [PathBuf::from("/a")]);
+    }
+
+    #[test]
+    fn fix2412_root_set_dotted_components_and_root_dedupe() {
+        // Dots inside ordinary components must not defeat
+        // the depth filter, and membership stays exact on
+        // a deep dotted path.
+        let roots = vec![PathBuf::from("/a.b"), PathBuf::from("x.y/z.w")];
+        let set = RootSet::new(&roots);
+        let deep = format!("/a.b/{}", vec!["c.d"; 4000].join("/"));
+        assert!(set.contains(Path::new(&deep)));
+        let deep_miss = format!("/q.b/{}", vec!["c.d"; 4000].join("/"));
+        assert!(!set.contains(Path::new(&deep_miss)));
+        assert!(set.contains(Path::new("x.y/z.w/./file.txt")));
+        assert!(!set.contains(Path::new("x.y/other/file.txt")));
+        // Nested/duplicate roots dedupe to the ancestors.
+        let collection = Collection::new(
+            "c",
+            "nomatch-zzz",
+            vec![
+                PathBuf::from("/nonexistent-fix2412/a/b"),
+                PathBuf::from("/nonexistent-fix2412/a"),
+                PathBuf::from("/nonexistent-fix2412/a"),
+                PathBuf::from("/nonexistent-fix2412/a-b"),
+            ],
+        );
+        assert!(collection.evaluate().is_empty());
     }
 }

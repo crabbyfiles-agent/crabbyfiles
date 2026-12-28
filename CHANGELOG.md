@@ -6,6 +6,19 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Fix-forward on #2412 review: folder-gap, RAR, quadratic, trash, PNG caps
+
+AI-assisted. CAB/7z extraction charges the unreferenced
+solid-folder gap against the extraction budget (and 7z
+evicts folders after last use); RAR unknown-size decoding
+caps output by the remaining extraction budget during
+decode; `RootSet` depth filtering counts only `.` segments
+and tracks depth incrementally, and collection root dedupe
+sorts instead of comparing all pairs; trash emptying gates
+deletion on its snapshot and rechecks pairing before orphan
+sweeps; PNG text reads run under a cumulative decoded-text
+budget with failed fields marked attempted.
+
 ### Chief 1011/1111 cycles 2026-12-28 lane 2: Explorer/catalog -- hostile-input residuals
 
 AI-assisted, Roshan-directed. No new dependencies; CI off.
