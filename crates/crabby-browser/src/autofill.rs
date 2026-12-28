@@ -544,6 +544,15 @@ mod tests {
             "http://localhost@evil.example/form"
         ));
         assert!(!origin_allows_autofill("http://[::2]/form"));
+        // Bracketed text before '@' is userinfo, not the host.
+        assert!(!origin_allows_autofill("http://[::1]@evil.example/form"));
+        assert!(!origin_allows_autofill(
+            "http://[::1]:8080@evil.example/form"
+        ));
+        // Browsers treat '\' as an authority delimiter like '/'.
+        assert!(!origin_allows_autofill(
+            "http://evil.example\\@localhost/form"
+        ));
     }
 
     #[test]
