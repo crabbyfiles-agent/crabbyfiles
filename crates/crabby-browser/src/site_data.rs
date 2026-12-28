@@ -57,8 +57,10 @@ pub const MAX_SITE_DATA_ENTRIES: usize = 4096;
 /// Refusals recorded per normalize pass. The entry cap
 /// bounds accepted entries, but a hostile inventory could
 /// still force one refusal record per input entry
-/// (millions); past this bound refusals are counted by
-/// omission -- the list is truncated, entries still refused.
+/// (millions); past this bound the list is truncated,
+/// entries are still refused, and the omitted count is
+/// reported (`refused_omitted`) so consumers can tell a
+/// complete refusal list from a truncated one.
 pub const MAX_REFUSED_ENTRIES: usize = 4096;
 /// Sanity cap on one bucket's reported size (1 TiB). A store
 /// claiming more is corrupt, not large.
@@ -333,13 +335,16 @@ fn plausible(ts: i64, now: i64) -> bool {
 }
 
 /// Validate and canonicalize the host inventory. Returns
-/// the merged entries (sorted by origin, partition, bucket)
-/// and every refusal with its input index.
+/// the merged entries (sorted by origin, partition, bucket),
+/// refusals with their input index (capped at
+/// [`MAX_REFUSED_ENTRIES`]), and how many further refusals
+/// were omitted past that cap.
 pub fn normalize_entries(
     entries: &[SiteDataEntry],
     now: i64,
-) -> (Vec<NormalizedEntry>, Vec<RefusedEntry>) {
+) -> (Vec<NormalizedEntry>, Vec<RefusedEntry>, usize) {
     let mut refused = Vec::new();
+    let mut refused_omitted = 0usize;
     let mut merged: BTreeMap<(String, Option<String>, BucketKind), NormalizedEntry> =
         BTreeMap::new();
     for (index, entry) in entries.iter().enumerate() {
@@ -348,26 +353,30 @@ pub fn normalize_entries(
             // Every remaining entry is over-bound; record
             // refusals up to the cap and stop scanning a
             // potentially huge hostile inventory.
-            for over in index..entries.len() {
-                if refused.len() >= MAX_REFUSED_ENTRIES {
-                    break;
-                }
+            let remaining = entries.len() - index;
+            let record = remaining.min(MAX_REFUSED_ENTRIES - refused.len());
+            for over in index..index + record {
                 refused.push(RefusedEntry {
                     index: over,
                     reason: RefuseReason::OverEntryBound,
                 });
             }
+            refused_omitted += remaining - record;
             break;
         }
         if entry.bytes > MAX_ENTRY_BYTES {
             if refused.len() < MAX_REFUSED_ENTRIES {
                 refused.push(refuse(RefuseReason::BytesTooLarge));
+            } else {
+                refused_omitted += 1;
             }
             continue;
         }
         if entry.item_count > MAX_ENTRY_ITEMS {
             if refused.len() < MAX_REFUSED_ENTRIES {
                 refused.push(refuse(RefuseReason::TooManyItems));
+            } else {
+                refused_omitted += 1;
             }
             continue;
         }
@@ -376,18 +385,24 @@ pub fn normalize_entries(
         {
             if refused.len() < MAX_REFUSED_ENTRIES {
                 refused.push(refuse(RefuseReason::ImplausibleTimestamp));
+            } else {
+                refused_omitted += 1;
             }
             continue;
         }
         let Some(canon) = canonical_origin(&entry.origin) else {
             if refused.len() < MAX_REFUSED_ENTRIES {
                 refused.push(refuse(RefuseReason::InvalidOrigin));
+            } else {
+                refused_omitted += 1;
             }
             continue;
         };
         if canon.had_credentials {
             if refused.len() < MAX_REFUSED_ENTRIES {
                 refused.push(refuse(RefuseReason::OriginHadCredentials));
+            } else {
+                refused_omitted += 1;
             }
             continue;
         }
@@ -402,6 +417,8 @@ pub fn normalize_entries(
                 _ => {
                     if refused.len() < MAX_REFUSED_ENTRIES {
                         refused.push(refuse(RefuseReason::InvalidPartition));
+                    } else {
+                        refused_omitted += 1;
                     }
                     continue;
                 }
@@ -447,7 +464,7 @@ pub fn normalize_entries(
             }
         }
     }
-    (merged.into_values().collect(), refused)
+    (merged.into_values().collect(), refused, refused_omitted)
 }
 
 /// Usage rollup for one origin (first-party and partitioned
@@ -488,18 +505,22 @@ pub struct UsageReport {
     pub global_budget_bytes: u64,
     pub over_global_budget: bool,
     pub refused: Vec<RefusedEntry>,
+    /// Refusals omitted past the recording cap; nonzero
+    /// means `refused` is truncated, not complete.
+    pub refused_omitted: usize,
 }
 
 /// Account current usage against the policy. Read-only;
 /// refused entries are reported, not counted.
 pub fn usage_report(entries: &[SiteDataEntry], policy: &SiteDataPolicy, now: i64) -> UsageReport {
     let policy = policy.clone().clamped();
-    let (normalized, refused) = normalize_entries(entries, now);
+    let (normalized, refused, refused_omitted) = normalize_entries(entries, now);
     let mut origins: BTreeMap<String, OriginUsage> = BTreeMap::new();
     let mut sites: BTreeMap<String, SiteUsage> = BTreeMap::new();
     let mut report = UsageReport {
         global_budget_bytes: policy.global_budget_bytes,
         refused,
+        refused_omitted,
         ..UsageReport::default()
     };
     for entry in &normalized {
@@ -695,7 +716,7 @@ pub fn plan_write(
         return WriteDecision::Deny(WriteDenial::UnpartitionedThirdParty);
     }
 
-    let (normalized, _refused) = normalize_entries(entries, now);
+    let (normalized, _refused, _refused_omitted) = normalize_entries(entries, now);
     let same_partition = |e: &NormalizedEntry| e.partitioned_under == partition;
     let bucket_now: u64 = normalized
         .iter()
@@ -876,6 +897,9 @@ pub struct CleanupPlan {
     /// enough). Zero when not applicable or fully relieved.
     pub shortfall_bytes: u64,
     pub refused: Vec<RefusedEntry>,
+    /// Refusals omitted past the recording cap; nonzero
+    /// means `refused` is truncated, not complete.
+    pub refused_omitted: usize,
 }
 
 impl CleanupPlan {
@@ -897,7 +921,7 @@ pub fn plan_cleanup(
     now: i64,
 ) -> CleanupPlan {
     let policy = policy.clone().clamped();
-    let (normalized, refused) = normalize_entries(entries, now);
+    let (normalized, refused, refused_omitted) = normalize_entries(entries, now);
     let manual_site = match trigger {
         CleanupTrigger::ManualSite(spelling) => canonical_origin(spelling).map(|c| {
             let site = parent_origins(&c)
@@ -1053,6 +1077,7 @@ pub fn plan_cleanup(
     });
     let mut plan = CleanupPlan {
         refused,
+        refused_omitted,
         shortfall_bytes: shortfall,
         ..CleanupPlan::default()
     };
@@ -1143,7 +1168,7 @@ mod tests {
         ];
         let mut entries = entries;
         entries[4].last_accessed = NOW + MAX_CLOCK_SKEW_SECS + 1;
-        let (normalized, refused) = normalize_entries(&entries, NOW);
+        let (normalized, refused, refused_omitted) = normalize_entries(&entries, NOW);
         assert_eq!(normalized.len(), 1);
         assert_eq!(refused.len(), 6);
         let reasons: Vec<_> = refused.iter().map(|r| r.reason.name()).collect();
@@ -1163,7 +1188,7 @@ mod tests {
         b.item_count = 3;
         b.partitioned_under = Some("https://example.com".into());
         b.persistent_granted = true;
-        let (normalized, refused) = normalize_entries(&[a, b], NOW);
+        let (normalized, refused, _omitted) = normalize_entries(&[a, b], NOW);
         assert!(refused.is_empty());
         assert_eq!(normalized.len(), 1);
         assert_eq!(normalized[0].bytes, 150);
@@ -1177,7 +1202,7 @@ mod tests {
         let entries: Vec<_> = (0..MAX_SITE_DATA_ENTRIES + 3)
             .map(|i| entry(&format!("https://s{i}.example"), BucketKind::Cookies, 1))
             .collect();
-        let (normalized, refused) = normalize_entries(&entries, NOW);
+        let (normalized, refused, refused_omitted) = normalize_entries(&entries, NOW);
         assert_eq!(normalized.len(), MAX_SITE_DATA_ENTRIES);
         assert_eq!(refused.len(), 3);
         assert!(refused
@@ -1620,9 +1645,22 @@ mod tests {
         let entries: Vec<_> = (0..MAX_SITE_DATA_ENTRIES + 100_000)
             .map(|_| entry("https://example.com", BucketKind::Cookies, 1))
             .collect();
-        let (normalized, refused) = normalize_entries(&entries, NOW);
+        let (normalized, refused, refused_omitted) = normalize_entries(&entries, NOW);
         assert_eq!(normalized.len(), 1);
-        assert!(refused.len() <= MAX_REFUSED_ENTRIES, "{}", refused.len());
+        assert_eq!(refused.len(), MAX_REFUSED_ENTRIES);
+        // Truncation is reported, not silent: every
+        // over-bound entry is accounted for.
+        assert_eq!(refused_omitted, 100_000 - MAX_REFUSED_ENTRIES);
+        assert_eq!(refused.len() + refused_omitted, 100_000);
+        let report = usage_report(&entries, &SiteDataPolicy::default(), NOW);
+        assert_eq!(report.refused_omitted, refused_omitted);
+        let plan = plan_cleanup(
+            &entries,
+            &CleanupTrigger::Periodic,
+            &SiteDataPolicy::default(),
+            NOW,
+        );
+        assert_eq!(plan.refused_omitted, refused_omitted);
         // Site origin counts: two origins, one site.
         let report = usage_report(
             &[
