@@ -818,14 +818,23 @@ impl RequestView {
         // Arguments are the exact JSON the host will execute;
         // a manually built view carrying non-JSON, duplicate
         // keys, or trailing junk must not be approvable as if
-        // it were that JSON.
-        if !arguments_json_well_formed(&self.arguments) {
+        // it were that JSON. The well-formedness scan (char
+        // collect + duplicate-key check) only runs inside the
+        // approvable budget: past it the view is already
+        // blocked as too long, and scanning first let a
+        // manually built megabyte arguments string force
+        // quadratic duplicate-key work before the cap applied.
+        // Byte length bounds char count from above at 4 bytes
+        // per char, so the over-budget verdict needs no scan.
+        let arguments_too_long = self.arguments.len() > ARGUMENTS_APPROVABLE_LIMIT * 4
+            || self.arguments.chars().count() > ARGUMENTS_APPROVABLE_LIMIT;
+        if !arguments_too_long && !arguments_json_well_formed(&self.arguments) {
             blockers.push("request arguments not valid JSON");
         }
         if self.arguments_truncated {
             blockers.push("arguments truncated");
         }
-        if self.arguments.chars().count() > ARGUMENTS_APPROVABLE_LIMIT {
+        if arguments_too_long {
             blockers.push("arguments too long to verify in full");
         }
         if self.fields_truncated {
@@ -1076,6 +1085,58 @@ fn adler32(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1141_approval_blockers_cap_before_json_scan() {
+        let mut view = demo_requests(1_000).remove(0);
+        // Exactly at the approvable limit: valid JSON, no
+        // length/JSON blocker. {"a":"..."} overhead is 8.
+        view.arguments = format!(
+            "{{\"a\":\"{}\"}}",
+            "x".repeat(ARGUMENTS_APPROVABLE_LIMIT - 8)
+        );
+        assert_eq!(view.arguments.chars().count(), ARGUMENTS_APPROVABLE_LIMIT);
+        let blockers = view.approval_blockers(1_000);
+        assert!(
+            !blockers.contains(&"arguments too long to verify in full"),
+            "{blockers:?}"
+        );
+        assert!(
+            !blockers.contains(&"request arguments not valid JSON"),
+            "{blockers:?}"
+        );
+        // One char over: blocked for length.
+        view.arguments = format!(
+            "{{\"a\":\"{}\"}}",
+            "x".repeat(ARGUMENTS_APPROVABLE_LIMIT - 7)
+        );
+        assert!(view
+            .approval_blockers(1_000)
+            .contains(&"arguments too long to verify in full"));
+        // Far over the limit with duplicate keys: blocked for
+        // length without running the quadratic duplicate-key
+        // scan (no JSON blocker is reported for unscanned
+        // text, and approval stays refused).
+        let mut big = String::from("{");
+        for i in 0..5_000 {
+            if i > 0 {
+                big.push(',');
+            }
+            big.push_str(&format!("\"key{:04}\":0", i % 10));
+        }
+        big.push('}');
+        view.arguments = big;
+        let blockers = view.approval_blockers(1_000);
+        assert!(
+            blockers.contains(&"arguments too long to verify in full"),
+            "{blockers:?}"
+        );
+        assert!(
+            !blockers.contains(&"request arguments not valid JSON"),
+            "{blockers:?}"
+        );
+        assert!(!view.approvable_at(1_000));
+    }
 
     #[test]
     fn sanitize_escapes_forgery_characters() {

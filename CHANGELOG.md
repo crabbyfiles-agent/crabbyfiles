@@ -6,6 +6,37 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1141 cycle 2026-12-28 lane 1: Agent/auth/security hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Offline/headless proof only; real-hardware proof still owed.
+Semantics preserved except the hostile-input refusals noted.
+
+- Audit sequence exhaustion: the entry that takes seq
+  u64::MAX is recorded once, then recording stops and the
+  sticky audit error gates new work instead of minting
+  duplicate MAX seqs; a persistent log whose head is already
+  MAX fails closed at attach. `set_audit_file` is setup-time
+  only (once, before any entries): re-attaching no longer
+  resets next_seq into duplicate seqs or silently drops the
+  previous sink.
+- Quarantine: `QuarantineStore::default()` now matches
+  `new()` (derived Default minted id 0, the failure sentinel,
+  and serialized a registry its own parser refuses);
+  publicly pushed entries with id 0 or u64::MAX no longer
+  serialize into an unreadable registry.
+- Confirmation tokens: issuing near i64::MAX refuses with
+  InvalidTtl instead of saturating expiry into a record
+  already expired at its own issuance instant.
+- TOTP percent-decoding rejects "%+1"-style escapes
+  (from_str_radix accepted a leading '+' as hex).
+- Quadratic scans removed: grant sanitization dedupes via
+  HashSet (order preserved), lock readout counts emitted
+  chars incrementally, and approval blockers apply the
+  1200-char arguments cap before the duplicate-key JSON
+  scan, so oversized manually built views cannot force
+  quadratic work (still blocked, as too long).
+
 ### Chief 1111 cycle 2026-12-28 lane 1: Browser hostile-input audit
 
 AI-assisted, Roshan-directed. No new dependencies; CI off.
