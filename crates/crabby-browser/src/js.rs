@@ -10780,7 +10780,22 @@ fn array_prop(items: Rc<RefCell<Vec<Value>>>, name: &str) -> Value {
                 Ok(Value::arr(items[start.min(end)..end].to_vec()))
             }
             "concat" => {
-                let mut out = items.borrow().clone();
+                // Cap like push/unshift: `a = a.concat(a)` in a
+                // loop otherwise doubles past MAX_ARRAY with
+                // only a handful of interpreter steps per
+                // doubling. Total is summed (saturating) before
+                // allocating the result.
+                let total = args.iter().fold(items.borrow().len(), |acc, arg| {
+                    acc.saturating_add(match arg {
+                        Value::Array(other) => other.borrow().len(),
+                        _ => 1,
+                    })
+                });
+                if total > MAX_ARRAY {
+                    return Err(throw_error("RangeError", "array cap exceeded".into()));
+                }
+                let mut out = Vec::with_capacity(total);
+                out.extend(items.borrow().iter().cloned());
                 for arg in args {
                     match arg {
                         Value::Array(other) => out.extend(other.borrow().iter().cloned()),
@@ -10796,23 +10811,54 @@ fn array_prop(items: Rc<RefCell<Vec<Value>>>, name: &str) -> Value {
             "sort" => {
                 let mut snapshot = items.borrow().clone();
                 if matches!(arg0, Value::Func(_) | Value::Native(_)) {
-                    // Insertion sort with the JS comparator (arrays
-                    // in pages are small; step budget bounds it).
-                    for i in 1..snapshot.len() {
-                        let mut j = i;
-                        while j > 0 {
-                            let cmp = interp.call_value(
-                                &arg0,
-                                Value::Undefined,
-                                &[snapshot[j - 1].clone(), snapshot[j].clone()],
-                            )?;
-                            if cmp.to_number() > 0.0 {
-                                snapshot.swap(j - 1, j);
-                                j -= 1;
-                            } else {
-                                break;
+                    // Stable bottom-up merge sort with the JS
+                    // comparator: O(n log n) comparator calls.
+                    // The previous insertion sort was O(n^2) --
+                    // a hostile page sorting a cap-sized
+                    // (MAX_ARRAY) array in reverse order needed
+                    // ~5e11 comparator calls. Taking the left
+                    // run on cmp <= 0 (including NaN, matching
+                    // the old `> 0.0` test) keeps it stable; a
+                    // comparator throw still leaves the original
+                    // array untouched, as before.
+                    let n = snapshot.len();
+                    let mut buf = snapshot.clone();
+                    let mut width = 1usize;
+                    while width < n {
+                        let mut lo = 0usize;
+                        while lo < n {
+                            let mid = (lo + width).min(n);
+                            let hi = (lo + 2 * width).min(n);
+                            let (mut i, mut j, mut k) = (lo, mid, lo);
+                            while i < mid && j < hi {
+                                let cmp = interp.call_value(
+                                    &arg0,
+                                    Value::Undefined,
+                                    &[snapshot[i].clone(), snapshot[j].clone()],
+                                )?;
+                                if cmp.to_number() > 0.0 {
+                                    buf[k] = snapshot[j].clone();
+                                    j += 1;
+                                } else {
+                                    buf[k] = snapshot[i].clone();
+                                    i += 1;
+                                }
+                                k += 1;
                             }
+                            while i < mid {
+                                buf[k] = snapshot[i].clone();
+                                i += 1;
+                                k += 1;
+                            }
+                            while j < hi {
+                                buf[k] = snapshot[j].clone();
+                                j += 1;
+                                k += 1;
+                            }
+                            lo += 2 * width;
                         }
+                        std::mem::swap(&mut snapshot, &mut buf);
+                        width *= 2;
                     }
                 } else {
                     // Cached key: stringify once per element,
@@ -10889,8 +10935,21 @@ fn array_prop(items: Rc<RefCell<Vec<Value>>>, name: &str) -> Value {
                 Ok(acc)
             }
             "flat" => {
-                let mut out = Vec::new();
-                for item in items.borrow().iter() {
+                // Cap like push/concat: shared inner arrays
+                // (`a = [b, b, ...]; a = a.flat()`) otherwise
+                // amplify past MAX_ARRAY per call. Checked
+                // before extending each inner array so the
+                // allocation never exceeds the cap.
+                let borrowed = items.borrow();
+                let mut out: Vec<Value> = Vec::new();
+                for item in borrowed.iter() {
+                    let add = match item {
+                        Value::Array(inner) => inner.borrow().len(),
+                        _ => 1,
+                    };
+                    if out.len().saturating_add(add) > MAX_ARRAY {
+                        return Err(throw_error("RangeError", "array cap exceeded".into()));
+                    }
                     match item {
                         Value::Array(inner) => out.extend(inner.borrow().iter().cloned()),
                         other => out.push(other.clone()),
@@ -10915,10 +10974,19 @@ fn array_prop(items: Rc<RefCell<Vec<Value>>>, name: &str) -> Value {
                     .map(|v| v.to_number().max(0.0) as usize)
                     .unwrap_or(items.len() - start)
                     .min(items.len() - start);
-                let removed: Vec<Value> = items.drain(start..start + count).collect();
-                for (i, arg) in args.iter().skip(2).enumerate() {
-                    items.insert(start + i, arg.clone());
+                // Cap the resulting length like push (splice
+                // previously grew past MAX_ARRAY), and splice
+                // in one O(n + args) pass instead of an
+                // insert-per-arg O(n * args) shift loop. The
+                // cap is checked before mutating, so a refused
+                // splice leaves the array unchanged.
+                let inserts = args.len().saturating_sub(2);
+                if items.len() - count + inserts > MAX_ARRAY {
+                    return Err(throw_error("RangeError", "array cap exceeded".into()));
                 }
+                let removed: Vec<Value> = items
+                    .splice(start..start + count, args.iter().skip(2).cloned())
+                    .collect();
                 Ok(Value::arr(removed))
             }
             "toString" => Ok(Value::Str(Value::Array(items.clone()).to_js_string())),
@@ -11062,16 +11130,38 @@ fn string_prop(s: String, name: &str) -> Value {
                     parts.truncate(limit);
                     return Ok(Value::arr(parts));
                 }
-                let sep = arg(0).to_js_string();
-                if sep.is_empty() {
-                    Value::arr(s.chars().map(|c| Value::Str(c.to_string())).collect())
-                } else {
-                    Value::arr(
-                        s.split(&sep)
-                            .map(|part| Value::Str(part.to_string()))
-                            .collect(),
-                    )
+                // Honor the limit argument (previously ignored
+                // on the string-separator path, unlike the
+                // RegExp path) and cap the part count at
+                // MAX_ARRAY: splitting a cap-sized string on
+                // "" or a 1-char separator otherwise builds an
+                // over-cap array of strings in one call.
+                let limit = match args.get(1) {
+                    Some(value) if !matches!(value, Value::Undefined) => {
+                        value.to_number().max(0.0) as usize
+                    }
+                    _ => usize::MAX,
+                };
+                if limit == 0 {
+                    return Ok(Value::arr(Vec::new()));
                 }
+                let take = limit.min(MAX_ARRAY + 1);
+                let sep = arg(0).to_js_string();
+                let parts: Vec<Value> = if sep.is_empty() {
+                    s.chars()
+                        .take(take)
+                        .map(|c| Value::Str(c.to_string()))
+                        .collect()
+                } else {
+                    s.split(&sep)
+                        .take(take)
+                        .map(|part| Value::Str(part.to_string()))
+                        .collect()
+                };
+                if parts.len() > MAX_ARRAY {
+                    return Err(throw_error("RangeError", "array cap exceeded".into()));
+                }
+                Value::arr(parts)
             }
             "match" | "matchAll" | "search" => {
                 let re = match &arg(0) {
@@ -11256,8 +11346,23 @@ fn string_prop(s: String, name: &str) -> Value {
                 }
                 Value::Str(out)
             }
-            "toUpperCase" => Value::Str(s.to_uppercase()),
-            "toLowerCase" => Value::Str(s.to_lowercase()),
+            // Case mapping can expand (e.g. ß -> SS), so
+            // chaining it amplifies; cap the result like the
+            // other string producers.
+            "toUpperCase" => {
+                let out = s.to_uppercase();
+                if out.len() > MAX_STRING {
+                    return Err(string_cap_error());
+                }
+                Value::Str(out)
+            }
+            "toLowerCase" => {
+                let out = s.to_lowercase();
+                if out.len() > MAX_STRING {
+                    return Err(string_cap_error());
+                }
+                Value::Str(out)
+            }
             "trim" => Value::Str(s.trim().to_string()),
             "trimStart" => Value::Str(s.trim_start().to_string()),
             "trimEnd" => Value::Str(s.trim_end().to_string()),
@@ -16901,11 +17006,17 @@ impl<'d> Interp<'d> {
                 vec![(
                     "fromCharCode".into(),
                     Value::native("fromCharCode", |_i, _t, args| {
-                        Ok(Value::Str(
-                            args.iter()
-                                .filter_map(|a| char::from_u32(a.to_number() as u32))
-                                .collect(),
-                        ))
+                        // Spread of a cap-sized array otherwise
+                        // builds a multi-MiB string past
+                        // MAX_STRING in one call.
+                        let out: String = args
+                            .iter()
+                            .filter_map(|a| char::from_u32(a.to_number() as u32))
+                            .collect();
+                        if out.len() > MAX_STRING {
+                            return Err(string_cap_error());
+                        }
+                        Ok(Value::Str(out))
                     }),
                 )],
             ),
@@ -17324,7 +17435,18 @@ impl<'d> Interp<'d> {
             "encodeURIComponent",
             Value::native("encodeURIComponent", |_i, _t, args| {
                 let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
-                Ok(Value::Str(percent_encode(&text)))
+                // Percent-encoding expands up to 3x and never
+                // shrinks, so chaining it amplifies unboundedly
+                // without a cap; the input-length pre-check
+                // also bounds the transient allocation.
+                if text.len() > MAX_STRING {
+                    return Err(string_cap_error());
+                }
+                let out = percent_encode(&text);
+                if out.len() > MAX_STRING {
+                    return Err(string_cap_error());
+                }
+                Ok(Value::Str(out))
             }),
         );
         set(
@@ -17353,7 +17475,9 @@ impl<'d> Interp<'d> {
             "queueMicrotask",
             Value::native("queueMicrotask", |interp, _t, args| match args.first() {
                 Some(callback) if is_callable(callback) => {
-                    interp.microtasks.push_back(Microtask::Job(callback.clone()));
+                    interp
+                        .microtasks
+                        .push_back(Microtask::Job(callback.clone()));
                     Ok(Value::Undefined)
                 }
                 _ => Err(type_error(
@@ -18061,9 +18185,14 @@ impl<'d> Interp<'d> {
             "btoa",
             Value::native("btoa", |_i, _t, args| {
                 let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
-                crate::webapi::btoa(&text)
-                    .map(Value::Str)
-                    .map_err(|e| throw_dom("InvalidCharacterError", &e))
+                // Base64 expands 4/3x, so chaining btoa
+                // amplifies unboundedly without a result cap.
+                let out = crate::webapi::btoa(&text)
+                    .map_err(|e| throw_dom("InvalidCharacterError", &e))?;
+                if out.len() > MAX_STRING {
+                    return Err(string_cap_error());
+                }
+                Ok(Value::Str(out))
             }),
         );
         // Same transfer-aware implementation as the global
@@ -18086,7 +18215,17 @@ impl<'d> Interp<'d> {
                     "escape".into(),
                     Value::native("escape", |_i, _t, args| {
                         let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
-                        Ok(Value::Str(crate::engine::css_escape(&text)))
+                        // Escaping never shrinks the byte length
+                        // and expands punctuation 2x, so chaining
+                        // CSS.escape amplifies without a cap.
+                        if text.len() > MAX_STRING {
+                            return Err(string_cap_error());
+                        }
+                        let out = crate::engine::css_escape(&text);
+                        if out.len() > MAX_STRING {
+                            return Err(string_cap_error());
+                        }
+                        Ok(Value::Str(out))
                     }),
                 ),
                 (
@@ -19924,7 +20063,10 @@ fn construct_webapi(name: &str, args: &[Value], is_new: bool) -> JsResult<Value>
                 None | Some(Value::Undefined) => total - offset,
                 Some(v) => {
                     let len = to_length_arg(Some(v));
-                    if len < 0.0 || offset + len as usize > total {
+                    // Compare in f64 before casting: a huge len
+                    // saturates `as usize` and `offset + len`
+                    // then wraps past the bounds check.
+                    if len < 0.0 || len > (total - offset) as f64 {
                         return Err(throw_error(
                             "RangeError",
                             "byte length is outside the bounds of the buffer".into(),
@@ -20037,13 +20179,19 @@ fn construct_webapi(name: &str, args: &[Value], is_new: bool) -> JsResult<Value>
                     if len < 0.0 {
                         return Err(throw_error("RangeError", format!("invalid {name} length")));
                     }
-                    check_webapi_len(len as usize * step)?;
-                    make_typed(
-                        kind,
-                        make_array_buffer(vec![0u8; len as usize * step]),
-                        0,
-                        len as usize,
-                    )
+                    // Bound in f64 before casting/multiplying:
+                    // `len as usize * step` wraps for huge len
+                    // (e.g. 2^61 elements x 8 bytes == 0), which
+                    // slipped past check_webapi_len and stored
+                    // a gigantic length over an empty buffer.
+                    if len > (crate::webapi::MAX_WEBAPI_BYTES / step) as f64 {
+                        return Err(throw_error(
+                            "RangeError",
+                            "byte length exceeds the Crabby JS subset cap".into(),
+                        ));
+                    }
+                    let len = len as usize;
+                    make_typed(kind, make_array_buffer(vec![0u8; len * step]), 0, len)
                 }
                 _ if webapi_type(&arg0).as_deref() == Some("ArrayBuffer") => {
                     let total = view_bytes(&arg0).map(|b| b.len()).unwrap_or(0);
@@ -20073,7 +20221,10 @@ fn construct_webapi(name: &str, args: &[Value], is_new: bool) -> JsResult<Value>
                         }
                         Some(v) => {
                             let len = to_length_arg(Some(v));
-                            if len < 0.0 || offset + len as usize * step > total {
+                            // f64 compare before casting: the
+                            // usize multiply/add wrapped for huge
+                            // len and bypassed the bounds check.
+                            if len < 0.0 || len > ((total - offset) / step) as f64 {
                                 return Err(throw_error(
                                     "RangeError",
                                     "length is outside the bounds of the buffer".into(),
@@ -27221,6 +27372,89 @@ mod tests {
                  dagString=true | reFill=true | reOk=/ab+c/gi | objFill=true | mapFill=true | dagJson=RangeError | \
                  jsonOk={\"a\":[1,null,\"x\"],\"c\":null} | \
                  unshiftCap=RangeError | unshiftLen=1000000 | unshiftOk=4:1,2,3,4"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn array_and_encoding_amplification_is_capped() {
+        // Next sites after the string-producer caps: array
+        // growth (concat/flat/splice) enforces MAX_ARRAY,
+        // comparator sort is merge sort (stable, throw leaves
+        // the array untouched), typed-array/DataView length
+        // math cannot wrap past its bounds check, expanding
+        // encoders/case mapping/CSS.escape/fromCharCode cap
+        // at MAX_STRING, and string split honors its limit.
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const attempt = (label, fn) => {
+              try { out.push(label + "=" + fn()); }
+              catch (e) { out.push(label + "=" + e.name); }
+            };
+            const half = new Array(600000);
+            attempt("concatCap", () => half.concat(half).length);
+            const self = [1];
+            out.push("concatOk=" + [1, 2].concat([3], 4).join(",") + "/" + self.concat(self).join(","));
+            attempt("flatCap", () => [half, half].flat().length);
+            out.push("flatOk=" + [[1, 2], 3].flat().join(","));
+            const capped = new Array(1000000);
+            attempt("spliceCap", () => capped.splice(0, 0, 1).length);
+            out.push("spliceLen=" + capped.length);
+            const small = [1, 2, 3, 4];
+            out.push("spliceOk=" + small.splice(1, 2, 9, 8, 7).join(",") + ":" + small.join(","));
+            const rev = [];
+            for (let i = 20000; i >= 1; i--) { rev.push(i); }
+            rev.sort((a, b) => a - b);
+            let sorted = rev.length === 20000;
+            for (let i = 0; i < rev.length; i++) { if (rev[i] !== i + 1) { sorted = false; } }
+            out.push("sortCmp=" + sorted);
+            const pairs = [{ k: 1, i: 0 }, { k: 0, i: 1 }, { k: 1, i: 2 }, { k: 0, i: 3 }];
+            pairs.sort((a, b) => a.k - b.k);
+            out.push("sortStable=" + pairs.map(p => p.i).join(","));
+            const untouched = [3, 1, 2];
+            attempt("sortThrow", () => untouched.sort(() => { throw new Error("x"); }).join(","));
+            out.push("sortUntouched=" + untouched.join(","));
+            attempt("typedWrap", () => new Float64Array(Math.pow(2, 61)).length);
+            attempt("typedInf", () => new Float64Array(Infinity).length);
+            const buf = new ArrayBuffer(16);
+            attempt("viewWrap", () => new Float64Array(buf, 0, Math.pow(2, 61)).length);
+            attempt("dataViewWrap", () => new DataView(buf, 8, Math.pow(2, 63)).byteLength);
+            out.push("typedOk=" + new Uint8Array([1, 2]).length + "/" +
+              new Float64Array(buf, 0, 2).length + "/" + new DataView(buf, 8, 4).byteLength);
+            attempt("encodeCap", () => encodeURIComponent("%".repeat(400000)).length);
+            out.push("encodeOk=" + encodeURIComponent("a b&c"));
+            attempt("btoaCap", () => btoa("x".repeat(900000)).length);
+            out.push("btoaOk=" + btoa("hi"));
+            attempt("cssCap", () => CSS.escape("!".repeat(600000)).length);
+            out.push("cssOk=" + CSS.escape("a b").length);
+            attempt("upperCap", () => "\u00df".repeat(600000).toUpperCase().length);
+            out.push("caseOk=" + "aBc".toLowerCase() + "/" + "aBc".toUpperCase());
+            attempt("fromCharCap", () => String.fromCharCode(...new Array(600000).fill(233)).length);
+            out.push("fromCharOk=" + String.fromCharCode(72, 105));
+            out.push("splitLimit=" + "a,b,c,d".split(",", 2).join("/") + "/" + "abc".split("", 2).join("/"));
+            attempt("splitCap", () => "x".repeat(1000001).split("").length);
+            out.push("splitOk=" + "a,b,c".split(",").join("/"));
+            document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "concatCap=RangeError | concatOk=1,2,3,4/1,1 | \
+                 flatCap=RangeError | flatOk=1,2,3 | \
+                 spliceCap=RangeError | spliceLen=1000000 | \
+                 spliceOk=2,3:1,9,8,7,4 | sortCmp=true | \
+                 sortStable=1,3,0,2 | sortThrow=Error | sortUntouched=3,1,2 | \
+                 typedWrap=RangeError | typedInf=RangeError | \
+                 viewWrap=RangeError | dataViewWrap=RangeError | \
+                 typedOk=2/2/4 | encodeCap=RangeError | encodeOk=a%20b%26c | \
+                 btoaCap=RangeError | btoaOk=aGk= | cssCap=RangeError | cssOk=4 | \
+                 upperCap=RangeError | caseOk=abc/ABC | \
+                 fromCharCap=RangeError | fromCharOk=Hi | \
+                 splitLimit=a/b/a/b | splitCap=RangeError | splitOk=a/b/c"
             ),
             "{text}"
         );
