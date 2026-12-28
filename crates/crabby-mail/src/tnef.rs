@@ -1282,10 +1282,7 @@ mod tests {
 
     impl Rng {
         fn next(&mut self) -> u64 {
-            self.0 ^= self.0 >> 12;
-            self.0 ^= self.0 << 25;
-            self.0 ^= self.0 >> 27;
-            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+            foundation::checksum::xorshift64star_next(&mut self.0)
         }
         fn below(&mut self, n: usize) -> usize {
             (self.next() % n as u64) as usize

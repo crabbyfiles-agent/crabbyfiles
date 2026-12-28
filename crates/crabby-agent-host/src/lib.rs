@@ -92,20 +92,51 @@ fn is_display_forgery(c: char) -> bool {
 /// pass over text the host already holds (request fields are
 /// JSON-frame-capped before they reach here).
 pub fn sanitize_display_bounded(text: &str, max_chars: usize) -> (String, bool) {
-    let total_chars = text.chars().count();
-    let truncated = total_chars > max_chars;
-    let mut out = String::new();
-    for c in text.chars().take(max_chars) {
-        match c {
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{1b}' => out.push_str("\\e"),
-            c if is_display_forgery(c) => {
-                out.push_str(&format!("\\u{{{:x}}}", c as u32));
-            }
-            c => out.push(c),
+    // Byte length bounds char count, so when the whole text
+    // fits the budget by bytes it fits by chars and the
+    // exact-count pass (a full scan per field, per rendered
+    // row) is skipped; the count is only needed to label a
+    // truncation that actually happens.
+    let (total_chars, truncated) = if text.len() <= max_chars {
+        (text.len(), false)
+    } else {
+        let total = text.chars().count();
+        (total, total > max_chars)
+    };
+    let mut out = String::with_capacity(text.len().min(max_chars.saturating_add(64)));
+    // Bulk-copy clean runs between chars that need escapes.
+    let mut run_start = 0;
+    let mut seen = 0usize;
+    for (i, c) in text.char_indices() {
+        if seen == max_chars {
+            out.push_str(&text[run_start..i]);
+            run_start = i;
+            break;
         }
+        seen += 1;
+        let escape: Option<&str> = match c {
+            '\n' => Some("\\n"),
+            '\r' => Some("\\r"),
+            '\t' => Some("\\t"),
+            '\u{1b}' => Some("\\e"),
+            c if is_display_forgery(c) => None,
+            _ => continue,
+        };
+        out.push_str(&text[run_start..i]);
+        match escape {
+            Some(escape_text) => out.push_str(escape_text),
+            None => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+        }
+        run_start = i + c.len_utf8();
+    }
+    if !truncated {
+        // The loop consumed the whole text; flush the final
+        // clean run. (When truncated, the break above already
+        // flushed exactly the budgeted prefix.)
+        out.push_str(&text[run_start..]);
     }
     if truncated {
         out.push_str(&format!(
@@ -1343,7 +1374,11 @@ impl AuditViewState {
     /// Append one typed character to the search query, bounded so
     /// a stuck key or paste cannot grow it without limit.
     pub fn push_query_char(&mut self, c: char) {
-        if self.query.chars().count() < MAX_AUDIT_QUERY_CHARS && !is_display_forgery(c) {
+        // Byte length bounds char count: below the cap in
+        // bytes the exact count cannot be at the cap.
+        let under_cap = self.query.len() < MAX_AUDIT_QUERY_CHARS
+            || self.query.chars().count() < MAX_AUDIT_QUERY_CHARS;
+        if under_cap && !is_display_forgery(c) {
             self.query.push(c);
             self.selected = 0;
         }
@@ -1355,12 +1390,16 @@ impl AuditViewState {
     /// and export still cover the full filtered set.
     pub fn rows(&self, entries: &[AuditEntry]) -> Vec<AuditRow> {
         let filter = self.filter();
+        // Prepare the query needle once: `filter.matches`
+        // lowercases it per entry, and this runs per frame
+        // over the whole trail.
+        let needle = filter.prepared_query();
         // Bounded allocation: keep only the most recent
         // MAX_AUDIT_ROWS matches, never collect the whole trail.
         let mut matched: Vec<&AuditEntry> = entries
             .iter()
             .rev()
-            .filter(|e| filter.matches(e))
+            .filter(|e| filter.matches_prepared(e, &needle))
             .take(MAX_AUDIT_ROWS)
             .collect();
         matched.reverse();
@@ -1373,12 +1412,23 @@ impl AuditViewState {
 
     pub fn summary(&self, entries: &[AuditEntry]) -> AuditSummary {
         let filter = self.filter();
-        summarize(entries.iter().filter(|e| filter.matches(e)))
+        let needle = filter.prepared_query();
+        summarize(
+            entries
+                .iter()
+                .filter(|e| filter.matches_prepared(e, &needle)),
+        )
     }
 
     pub fn timeline(&self, entries: &[AuditEntry], max_buckets: usize) -> Vec<TimelineBucket> {
         let filter = self.filter();
-        timeline(entries.iter().filter(|e| filter.matches(e)), max_buckets)
+        let needle = filter.prepared_query();
+        timeline(
+            entries
+                .iter()
+                .filter(|e| filter.matches_prepared(e, &needle)),
+            max_buckets,
+        )
     }
 
     /// Keep selection inside the filtered row count.
@@ -2231,5 +2281,37 @@ mod proof164_tests {
             view.arguments = ok.into();
             assert!(view.approvable_at(1_000), "arguments {ok:?} blocked");
         }
+    }
+
+    #[test]
+    fn sanitize_bounded_run_copy_exact() {
+        assert_eq!(
+            sanitize_display_bounded("plain text", 100),
+            ("plain text".into(), false)
+        );
+        assert_eq!(sanitize_display_bounded("", 0), ("".into(), false));
+        assert_eq!(
+            sanitize_display_bounded("a\nb\u{202e}c", 100).0,
+            "a\\nb\\u{202e}c"
+        );
+        let (out, truncated) = sanitize_display_bounded("abcdef", 3);
+        assert!(truncated);
+        assert_eq!(
+            out,
+            "abc... [TRUNCATED: 6 chars total; deny if you cannot verify the rest]"
+        );
+        // Budget counts chars, not bytes; escapes inside the
+        // budget render, the cut lands on a char boundary.
+        let (out, truncated) = sanitize_display_bounded("\u{e9}\u{e9}\n\u{e9}", 3);
+        assert!(truncated);
+        assert!(
+            out.starts_with("\u{e9}\u{e9}\\n... [TRUNCATED: 4 chars"),
+            "{out}"
+        );
+        let (out, truncated) = sanitize_display_bounded("abc", 0);
+        assert!(truncated);
+        assert!(out.starts_with("... [TRUNCATED: 3 chars"), "{out}");
+        // Exact fit is not truncation.
+        assert_eq!(sanitize_display_bounded("abc", 3), ("abc".into(), false));
     }
 }

@@ -154,8 +154,18 @@ fn replace_plain(haystack: &str, find: &str, replace: &str, case_sensitive: bool
     while let Some(rel) = lower_hay[lower_cursor..].find(&lower_find) {
         let pos = lower_cursor + rel;
         let end = pos + lower_find.len();
-        let start_entry = map.iter().find(|e| e.0 == pos);
-        let end_entry = map.iter().find(|e| e.1 == end);
+        // `map` is sorted by both lower-range bounds (built in
+        // char order): binary-search instead of rescanning the
+        // whole name per match, which is quadratic on a long
+        // name with many matches.
+        let start_entry = map
+            .binary_search_by_key(&pos, |e| e.0)
+            .ok()
+            .map(|i| &map[i]);
+        let end_entry = map
+            .binary_search_by_key(&end, |e| e.1)
+            .ok()
+            .map(|i| &map[i]);
         match (start_entry, end_entry) {
             (Some(se), Some(ee)) if se.2 >= orig_cursor => {
                 out.push_str(&haystack[orig_cursor..se.2]);
@@ -778,6 +788,27 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(new_name_for(&a, &spec, 1), "My summary final.txt");
+    }
+
+    #[test]
+    fn replace_plain_many_matches_and_unicode_expansion() {
+        // Binary-search map lookup: many matches in one long
+        // name, case-insensitive, all replaced exactly once.
+        let haystack = "Ab ".repeat(500);
+        assert_eq!(
+            replace_plain(&haystack, "ab", "xy", false),
+            "xy ".repeat(500)
+        );
+        assert_eq!(replace_plain(&haystack, "AB", "xy", true), haystack);
+        // U+0130 lowercases to two chars (i + combining dot):
+        // a match aligned to the whole expansion replaces, a
+        // match starting inside the expansion does not.
+        assert_eq!(replace_plain("a\u{130}b", "i\u{307}", "x", false), "axb");
+        assert_eq!(
+            replace_plain("a\u{130}b", "\u{307}", "x", false),
+            "a\u{130}b"
+        );
+        assert_eq!(replace_plain("İstanbul", "i", "x", false), "İstanbul");
     }
 
     #[test]

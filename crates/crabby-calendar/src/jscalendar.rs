@@ -195,9 +195,7 @@ pub fn parse_json(input: &str) -> JsCalResult<JVal> {
     Ok(v)
 }
 fn skip_ws(b: &[u8], pos: &mut usize) {
-    while *pos < b.len() && matches!(b[*pos], b' ' | b'\t' | b'\n' | b'\r') {
-        *pos += 1;
-    }
+    *pos = foundation::text::skip_ws(b, *pos);
 }
 fn parse_val(b: &[u8], pos: &mut usize, depth: usize) -> JsCalResult<JVal> {
     if depth > 48 {
@@ -2205,5 +2203,19 @@ mod tests {
             "{:?}",
             r.losses
         );
+    }
+
+    #[test]
+    fn delegated_skip_ws_advances_past_json_whitespace_only() {
+        let b = b" \t\n\r x";
+        let mut pos = 0;
+        skip_ws(b, &mut pos);
+        assert_eq!(pos, 5);
+        let mut end = b.len();
+        skip_ws(b, &mut end);
+        assert_eq!(end, b.len());
+        let mut none = 5;
+        skip_ws(b, &mut none);
+        assert_eq!(none, 5);
     }
 }
