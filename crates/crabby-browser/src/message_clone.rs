@@ -117,57 +117,83 @@ impl CloneGraph {
         }
     }
 
-    /// Estimated encoded size in bytes, for the message
+    /// Estimated resident size in bytes, for the message
     /// bounds (`service_worker::MAX_MESSAGE_BYTES` and the
-    /// structured-clone cap). Counts string bytes plus a
-    /// fixed per-value overhead; it is a bound check, not a
-    /// wire format, so it only needs to be conservative.
+    /// structured-clone cap). It is a bound check, not a
+    /// wire format, so it only needs to be conservative:
+    /// every value counts its full enum slot
+    /// (`size_of::<CloneData>()`, sized by the largest
+    /// variant) and every Vec/String/byte buffer counts
+    /// its *capacity*, not its length -- a
+    /// `Vec::with_capacity(100_000_000)` holding one value,
+    /// or a string grown past its length, is resident at
+    /// capacity size, and counting lengths let a cap
+    /// enforced through this admit such graphs far past
+    /// the cap. Tuple slots for object/map/form entries
+    /// count at their full tuple size. Sums saturate.
     pub fn byte_size(&self) -> usize {
-        // Conservative: every value counts its full enum
-        // slot (`size_of::<CloneData>()`, sized by the
-        // largest variant) plus heap bytes, and sums
-        // saturate. Counting scalars as 16 undercounted
-        // resident size several-fold, so a cap enforced
-        // through this admitted graphs far past the cap.
         const SLOT: usize = std::mem::size_of::<CloneData>();
-        fn data_size(data: &CloneData) -> usize {
-            let heap = match data {
-                CloneData::Str(text) => text.len(),
-                CloneData::RegExp { source, flags } => source.len().saturating_add(flags.len()),
-                CloneData::ArrayBuffer(bytes) | CloneData::DataView(bytes) => bytes.len(),
-                CloneData::TypedArray { kind, bytes } => kind.len().saturating_add(bytes.len()),
-                CloneData::Blob { bytes, mime, file } => bytes
-                    .len()
-                    .saturating_add(mime.len())
-                    .saturating_add(file.as_ref().map_or(0, |(n, _)| n.len())),
-                CloneData::DomException { name, message } => {
-                    name.len().saturating_add(message.len())
+        // Heap bytes behind one value's slot, at capacity.
+        fn heap_size(data: &CloneData) -> usize {
+            match data {
+                CloneData::Str(text) => text.capacity(),
+                CloneData::RegExp { source, flags } => {
+                    source.capacity().saturating_add(flags.capacity())
                 }
-                CloneData::FormData(entries) => entries.iter().fold(0usize, |acc, (k, v)| {
-                    acc.saturating_add(k.len())
-                        .saturating_add(v.len())
-                        .saturating_add(2 * std::mem::size_of::<String>())
-                }),
+                CloneData::ArrayBuffer(bytes) | CloneData::DataView(bytes) => bytes.capacity(),
+                CloneData::TypedArray { kind, bytes } => {
+                    kind.capacity().saturating_add(bytes.capacity())
+                }
+                CloneData::Blob { bytes, mime, file } => bytes
+                    .capacity()
+                    .saturating_add(mime.capacity())
+                    .saturating_add(file.as_ref().map_or(0, |(n, _)| n.capacity())),
+                CloneData::DomException { name, message } => {
+                    name.capacity().saturating_add(message.capacity())
+                }
+                CloneData::FormData(entries) => entries
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(String, String)>())
+                    .saturating_add(entries.iter().fold(0usize, |acc, (k, v)| {
+                        acc.saturating_add(k.capacity())
+                            .saturating_add(v.capacity())
+                    })),
                 _ => 0,
-            };
-            SLOT.saturating_add(heap)
+            }
+        }
+        fn data_size(data: &CloneData) -> usize {
+            SLOT.saturating_add(heap_size(data))
         }
         let mut total = data_size(&self.root);
+        // Node table at capacity: spare slots are resident too.
+        total = total.saturating_add(
+            self.nodes
+                .capacity()
+                .saturating_mul(std::mem::size_of::<CloneNode>()),
+        );
         for node in &self.nodes {
-            total = total.saturating_add(std::mem::size_of::<CloneNode>());
             let node_bytes = match node {
-                CloneNode::Array(items) | CloneNode::Set(items) => items
-                    .iter()
-                    .fold(0usize, |acc, item| acc.saturating_add(data_size(item))),
-                CloneNode::Object(pairs) => pairs.iter().fold(0usize, |acc, (key, value)| {
-                    acc.saturating_add(key.len())
-                        .saturating_add(std::mem::size_of::<String>())
-                        .saturating_add(data_size(value))
-                }),
-                CloneNode::Map(entries) => entries.iter().fold(0usize, |acc, (key, value)| {
-                    acc.saturating_add(data_size(key))
-                        .saturating_add(data_size(value))
-                }),
+                CloneNode::Array(items) | CloneNode::Set(items) => {
+                    items.capacity().saturating_mul(SLOT).saturating_add(
+                        items
+                            .iter()
+                            .fold(0usize, |acc, item| acc.saturating_add(heap_size(item))),
+                    )
+                }
+                CloneNode::Object(pairs) => pairs
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(String, CloneData)>())
+                    .saturating_add(pairs.iter().fold(0usize, |acc, (key, value)| {
+                        acc.saturating_add(key.capacity())
+                            .saturating_add(heap_size(value))
+                    })),
+                CloneNode::Map(entries) => entries
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(CloneData, CloneData)>())
+                    .saturating_add(entries.iter().fold(0usize, |acc, (key, value)| {
+                        acc.saturating_add(heap_size(key))
+                            .saturating_add(heap_size(value))
+                    })),
             };
             total = total.saturating_add(node_bytes);
         }
@@ -255,5 +281,67 @@ mod tests {
             nodes: Vec::new(),
         };
         assert!(form.byte_size() >= 100 * 2 * std::mem::size_of::<String>());
+    }
+
+    #[test]
+    fn chief0711_byte_size_counts_capacity_not_length() {
+        // One element in a huge-capacity vec is resident at
+        // capacity size; counting lengths counted one slot.
+        let mut items = Vec::with_capacity(100_000);
+        items.push(CloneData::Undefined);
+        let graph = CloneGraph {
+            root: CloneData::Ref(0),
+            nodes: vec![CloneNode::Array(items)],
+        };
+        assert!(
+            graph.byte_size() >= 100_000 * std::mem::size_of::<CloneData>(),
+            "{}",
+            graph.byte_size()
+        );
+        // Spare node-table capacity counts too.
+        let mut nodes = Vec::with_capacity(10_000);
+        nodes.push(CloneNode::Set(Vec::new()));
+        let graph = CloneGraph {
+            root: CloneData::Ref(0),
+            nodes,
+        };
+        assert!(graph.byte_size() >= 10_000 * std::mem::size_of::<CloneNode>());
+        // String / byte-buffer capacity past length counts.
+        let mut text = String::with_capacity(50_000);
+        text.push('x');
+        let graph = CloneGraph {
+            root: CloneData::Str(text),
+            nodes: Vec::new(),
+        };
+        assert!(graph.byte_size() >= 50_000);
+        let mut bytes = Vec::with_capacity(50_000);
+        bytes.push(1u8);
+        let graph = CloneGraph {
+            root: CloneData::ArrayBuffer(bytes),
+            nodes: Vec::new(),
+        };
+        assert!(graph.byte_size() >= 50_000);
+        // Object/map/form tuple slots count at capacity.
+        let mut pairs: Vec<(String, CloneData)> = Vec::with_capacity(10_000);
+        pairs.push(("k".into(), CloneData::Null));
+        let graph = CloneGraph {
+            root: CloneData::Ref(0),
+            nodes: vec![CloneNode::Object(pairs)],
+        };
+        assert!(graph.byte_size() >= 10_000 * std::mem::size_of::<(String, CloneData)>());
+        let mut entries: Vec<(CloneData, CloneData)> = Vec::with_capacity(10_000);
+        entries.push((CloneData::Null, CloneData::Null));
+        let graph = CloneGraph {
+            root: CloneData::Ref(0),
+            nodes: vec![CloneNode::Map(entries)],
+        };
+        assert!(graph.byte_size() >= 10_000 * std::mem::size_of::<(CloneData, CloneData)>());
+        let mut form: Vec<(String, String)> = Vec::with_capacity(10_000);
+        form.push((String::new(), String::new()));
+        let graph = CloneGraph {
+            root: CloneData::FormData(form),
+            nodes: Vec::new(),
+        };
+        assert!(graph.byte_size() >= 10_000 * std::mem::size_of::<(String, String)>());
     }
 }

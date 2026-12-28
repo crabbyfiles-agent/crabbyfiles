@@ -444,10 +444,18 @@ pub fn normalize_keyframes(
     // alone allowed 512 x 128 = 65,536 distinct properties,
     // making every sample quadratic. Real effects animate
     // a handful; 512 distinct is far past legitimate use.
+    // Count *all* declarations, not just the first
+    // MAX_DECLS_PER_FRAME per frame: truncation to that cap
+    // happens below, so counting only the kept prefix let
+    // one frame carrying >512 distinct properties past the
+    // first 128 slip the stated bound. The set check exits
+    // as soon as the bound is exceeded, so counting all
+    // stays bounded by the first 513 distinct names plus
+    // duplicates already seen.
     {
         let mut distinct: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for frame in &raw {
-            for (name, _) in frame.declarations.iter().take(MAX_DECLS_PER_FRAME) {
+            for (name, _) in &frame.declarations {
                 distinct.insert(name.as_str());
                 if distinct.len() > MAX_DISTINCT_PROPERTIES {
                     return Err(format!(
@@ -738,14 +746,18 @@ impl KeyframeEffectModel {
                 let last = &points[points.len() - 1];
                 compose(&last.1, last.3)
             } else {
-                // Fallible: a non-finite offset/progress
-                // must degrade to the last point, never panic.
+                // Fallible: a non-finite/unsorted offset
+                // must degrade by holding the first point,
+                // never panic and never jump to the end
+                // value before the animation has started.
+                // (Progress before the first offset is
+                // already held above; this covers offsets
+                // no segment brackets.)
                 let Some(seg) = points
                     .windows(2)
                     .find(|w| progress >= w[0].0 && progress <= w[1].0)
                 else {
-                    let last = &points[points.len() - 1];
-                    out.push((property, compose(&last.1, last.3)));
+                    out.push((property, compose(&points[0].1, points[0].3)));
                     continue;
                 };
                 let span = seg[1].0 - seg[0].0;
@@ -1518,5 +1530,62 @@ mod tests {
         );
         assert_eq!(fx.properties(), vec!["width", "opacity", "height"]);
         assert_eq!(width_at(&fx, 50.0), Some(5.5));
+    }
+
+    #[test]
+    fn chief0711_pre_first_offset_holds_first_point() {
+        // Frames at 0.5/1.0, no base value (so no synthesized
+        // 0.0 point): sampling at progress 0 must hold the
+        // first point, not show the end value.
+        let fx = effect(
+            vec![
+                raw(Some(0.5), &[("opacity", "0.25")]),
+                raw(Some(1.0), &[("opacity", "1")]),
+            ],
+            timing(1000.0),
+        );
+        let sampled = fx.sample_at_progress(0.0, 0.0, &[]);
+        assert_eq!(sampled.len(), 1);
+        assert_eq!(sampled[0].0, "opacity");
+        assert_eq!(sampled[0].1, AnimValue::Number(0.25));
+        // Unbracketed segment (crafted non-finite offsets via
+        // the public frame list) also degrades to the first
+        // point, never the last.
+        let mut crafted = fx.clone();
+        crafted.frames[0].offset = f64::NAN;
+        crafted.frames[1].offset = f64::NAN;
+        let sampled = crafted.sample_at_progress(0.75, 0.0, &[]);
+        assert_eq!(sampled.len(), 1);
+        assert_eq!(sampled[0].1, AnimValue::Number(0.25));
+    }
+
+    #[test]
+    fn chief0711_single_frame_distinct_property_cap_counts_all() {
+        // One frame with >512 distinct properties: counting
+        // only the first MAX_DECLS_PER_FRAME (128)
+        // declarations let this past the 512 bound.
+        let decls: Vec<(String, String)> = (0..(MAX_DISTINCT_PROPERTIES + 1))
+            .map(|i| (format!("prop-{i}"), "1".to_string()))
+            .collect();
+        let frames = vec![RawKeyframe {
+            offset: Some(0.0),
+            easing: None,
+            composite: None,
+            declarations: decls,
+        }];
+        assert!(normalize_keyframes(frames).is_err());
+        // Exactly at the bound in one frame still normalizes
+        // (stored declarations truncate to the per-frame cap).
+        let decls: Vec<(String, String)> = (0..MAX_DISTINCT_PROPERTIES)
+            .map(|i| (format!("prop-{i}"), "1".to_string()))
+            .collect();
+        let (frames, _) = normalize_keyframes(vec![RawKeyframe {
+            offset: Some(0.0),
+            easing: None,
+            composite: None,
+            declarations: decls,
+        }])
+        .unwrap();
+        assert_eq!(frames[0].declarations.len(), MAX_DECLS_PER_FRAME);
     }
 }
