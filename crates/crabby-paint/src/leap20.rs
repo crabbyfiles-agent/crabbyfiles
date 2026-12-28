@@ -188,11 +188,7 @@ impl Rng {
         x.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
     fn below(&mut self, n: usize) -> usize {
-        if n == 0 {
-            0
-        } else {
-            (self.next_u64() % n as u64) as usize
-        }
+        foundation::checksum::below_with(n, || self.next_u64())
     }
     /// Uniform in [0, 1).
     fn unit(&mut self) -> f64 {
