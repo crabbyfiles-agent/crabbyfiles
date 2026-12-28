@@ -517,9 +517,7 @@ pub mod dbus_wire {
     const FIELD_SIGNATURE: u8 = 8;
 
     fn pad(buf: &mut Vec<u8>, align: usize) {
-        while buf.len() % align != 0 {
-            buf.push(0);
-        }
+        foundation::text::pad_align(buf, align);
     }
     fn put_u32(buf: &mut Vec<u8>, v: u32) {
         buf.extend_from_slice(&v.to_le_bytes());
