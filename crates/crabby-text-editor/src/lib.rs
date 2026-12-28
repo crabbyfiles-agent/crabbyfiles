@@ -2913,7 +2913,7 @@ pub fn bracket_match(text: &str, cursor: usize, lang: Language) -> Option<usize>
 }
 
 fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    foundation::text::is_word_char(c)
 }
 
 /// Stream every (possibly overlapping) start offset of

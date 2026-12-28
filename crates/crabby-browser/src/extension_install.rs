@@ -1679,9 +1679,12 @@ impl ExtensionInstallFlow {
         }
         flow.policy.allowlist = allowlist;
         flow.policy.validate()?;
-        if flow.next_seq < last_seq || flow.next_seq == u64::MAX {
+        if flow.next_seq == u64::MAX {
             // MAX is the reserved never-issued seq; state
             // carrying it cannot round-trip honestly.
+            return Err("next-seq is the reserved exhausted value".into());
+        }
+        if flow.next_seq < last_seq {
             return Err("next-seq is behind the audit log".into());
         }
         Ok(flow)
@@ -2614,5 +2617,25 @@ mod tests {
             &format!("next-seq\t{}", u64::MAX),
         );
         assert!(ExtensionInstallFlow::from_state(&bad).is_err());
+    }
+
+    #[test]
+    fn chief1011_audit_dropped_saturation_and_decode_wording() {
+        let mut flow = ExtensionInstallFlow::default();
+        flow.next_seq = u64::MAX - 1;
+        flow.audit_dropped = usize::MAX;
+        flow.record(1_000, AuditEvent::Proposed, None, "dropped");
+        assert_eq!(flow.audit_dropped(), usize::MAX);
+        assert!(flow.audit().is_empty());
+        // Saturated state still round-trips.
+        let restored = ExtensionInstallFlow::from_state(&flow.save_state()).unwrap();
+        assert_eq!(restored.audit_dropped(), usize::MAX);
+        // Reserved-MAX decode error names the actual fault.
+        let bad = flow.save_state().replace(
+            &format!("next-seq\t{}", u64::MAX - 1),
+            &format!("next-seq\t{}", u64::MAX),
+        );
+        let err = ExtensionInstallFlow::from_state(&bad).unwrap_err();
+        assert!(err.contains("reserved"), "{err}");
     }
 }

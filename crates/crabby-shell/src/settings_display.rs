@@ -1316,12 +1316,14 @@ impl DisplaySettings {
         if self.monitors.is_empty() {
             return Err(DisplayError::NoMonitors);
         }
-        let mut seen: Vec<&MonitorId> = Vec::new();
+        // Seen-set: monitors is a pub Vec, so a forged
+        // duplicate-heavy list made the Vec scan quadratic.
+        // First duplicate still errors, in order.
+        let mut seen: std::collections::HashSet<&MonitorId> = std::collections::HashSet::new();
         for m in &self.monitors {
-            if seen.contains(&&m.id) {
+            if !seen.insert(&m.id) {
                 return Err(DisplayError::DuplicateMonitor(m.id.clone()));
             }
-            seen.push(&m.id);
         }
         if !self.monitors.iter().any(|m| m.enabled) {
             return Err(DisplayError::AllMonitorsDisabled);

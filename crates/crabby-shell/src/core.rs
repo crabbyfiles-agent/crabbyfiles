@@ -3093,7 +3093,8 @@ impl LaunchHistory {
     /// how many were pruned. An empty installed list prunes
     /// nothing (discovery failure must not wipe history).
     pub fn prune(&mut self, installed_execs: &[&str]) -> usize {
-        if installed_execs.is_empty() {
+        if installed_execs.is_empty() || self.records.is_empty() {
+            // Nothing stored: do not walk the installed list.
             return 0;
         }
         // At most MAX_LAUNCH_HISTORY record execs can match,
@@ -4599,5 +4600,21 @@ mod chief0741_tests {
         let refs: Vec<&str> = installed.iter().map(|s| s.as_str()).collect();
         assert_eq!(h.prune(&refs), 2);
         assert_eq!(h.records()[0].exec, "files");
+    }
+}
+
+#[cfg(test)]
+mod chief1011_tests {
+    use super::*;
+
+    #[test]
+    fn chief1011_empty_history_prune() {
+        // Empty stored history prunes nothing, however large
+        // the installed list (early return, no walk).
+        let installed: Vec<String> = (0..20_000).map(|i| format!("app{i}")).collect();
+        let refs: Vec<&str> = installed.iter().map(|s| s.as_str()).collect();
+        let mut h = LaunchHistory::new();
+        assert_eq!(h.prune(&refs), 0);
+        assert_eq!(h.len(), 0);
     }
 }

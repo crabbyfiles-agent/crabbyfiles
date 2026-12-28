@@ -932,6 +932,13 @@ pub struct CompiledRuleIndex {
     rule_count: usize,
     always: Vec<u32>,
     domain_buckets: HashMap<String, Vec<u32>>,
+    /// Longest domain-bucket key, in bytes. A host suffix
+    /// longer than this cannot be a bucket key, so probing
+    /// skips it instead of hashing it: suffix probing was
+    /// O(host^2) hash bytes for a dotted host, bounded only
+    /// by the URL parser's 253-byte host cap, which a
+    /// hand-built request context does not go through.
+    max_domain_key_len: usize,
     domain_indexed: usize,
     literal_indexed: usize,
     automaton: Vec<AutomatonNode>,
@@ -957,6 +964,7 @@ impl CompiledRuleIndex {
             rule_count: rules.len(),
             always: Vec::new(),
             domain_buckets: HashMap::new(),
+            max_domain_key_len: 0,
             domain_indexed: 0,
             literal_indexed: 0,
             automaton: vec![AutomatonNode::default()],
@@ -995,6 +1003,12 @@ impl CompiledRuleIndex {
             }
             index.always.push(i);
         }
+        index.max_domain_key_len = index
+            .domain_buckets
+            .keys()
+            .map(|key| key.len())
+            .max()
+            .unwrap_or(0);
         index.build_failure_links();
         index
     }
@@ -1063,11 +1077,13 @@ impl CompiledRuleIndex {
         let Self {
             always,
             domain_buckets,
+            max_domain_key_len,
             automaton,
             seen,
             node_seen,
             ..
         } = self;
+        let max_domain_key_len = *max_domain_key_len;
         let total = seen.len();
         let mut out: Vec<u32> = Vec::new();
         push_candidates(seen, &mut out, generation, always.iter().copied());
@@ -1075,32 +1091,42 @@ impl CompiledRuleIndex {
         // suffix. A trailing dot is also tried trimmed,
         // because `domain_matches("example.com.", "example.com")`
         // accepts (the "." prefix ends with a dot).
-        if out.len() < total {
-            let host = request.url.host.to_ascii_lowercase();
+        if out.len() < total && max_domain_key_len > 0 {
+            // Probe the host and each dot-boundary suffix,
+            // but only spellings short enough to be a bucket
+            // key (plus one byte for a trailing dot, whose
+            // trimmed form is also tried, because
+            // `domain_matches("example.com.", "example.com")`
+            // accepts). Only probed suffixes are lowercased,
+            // so a hand-built context with a huge dotted host
+            // costs a linear dot scan, not O(host^2) hashing
+            // of ever-shorter suffixes.
+            let host = &request.url.host;
             let probe = |key: &str, seen: &mut [u32], out: &mut Vec<u32>| {
                 if let Some(bucket) = domain_buckets.get(key) {
                     push_candidates(seen, out, generation, bucket.iter().copied());
                 }
             };
-            probe(&host, seen, &mut out);
-            if let Some(trimmed) = host.strip_suffix('.') {
-                if !trimmed.is_empty() {
-                    probe(trimmed, seen, &mut out);
+            let probe_suffix = |suffix: &str, seen: &mut [u32], out: &mut Vec<u32>| {
+                if suffix.is_empty() || suffix.len() > max_domain_key_len + 1 {
+                    return;
                 }
-            }
+                let lowered = suffix.to_ascii_lowercase();
+                if lowered.len() <= max_domain_key_len {
+                    probe(&lowered, seen, out);
+                }
+                if let Some(trimmed) = lowered.strip_suffix('.') {
+                    if !trimmed.is_empty() && trimmed.len() <= max_domain_key_len {
+                        probe(trimmed, seen, out);
+                    }
+                }
+            };
+            probe_suffix(host, seen, &mut out);
             for (pos, _) in host.match_indices('.') {
                 if out.len() >= total {
                     break;
                 }
-                let suffix = &host[pos + 1..];
-                if !suffix.is_empty() {
-                    probe(suffix, seen, &mut out);
-                    if let Some(trimmed) = suffix.strip_suffix('.') {
-                        if !trimmed.is_empty() {
-                            probe(trimmed, seen, &mut out);
-                        }
-                    }
-                }
+                probe_suffix(&host[pos + 1..], seen, &mut out);
             }
         }
         // Literal automaton over the same truncated URL text
@@ -1137,20 +1163,26 @@ impl CompiledRuleIndex {
                 let mut node = Some(state);
                 while let Some(n) = node {
                     // Emit each node's outputs once per
-                    // request; revisiting the node at later
-                    // positions can only re-report rules
-                    // already stamped.
-                    if node_seen.get(n as usize) != Some(&generation) {
-                        if let Some(stamp) = node_seen.get_mut(n as usize) {
-                            *stamp = generation;
-                        }
-                        push_candidates(
-                            seen,
-                            &mut out,
-                            generation,
-                            automaton[n as usize].outputs.iter().copied(),
-                        );
+                    // request. Break at an already-stamped
+                    // node: the walk that first stamped it
+                    // necessarily stamped its whole out-link
+                    // chain, so continuing would only re-check
+                    // stamps. Without the break, nested-suffix
+                    // literals (`*a*`, `*aa*`, ...) made every
+                    // URL position walk the full chain of
+                    // already-stamped nodes.
+                    if node_seen.get(n as usize) == Some(&generation) {
+                        break;
                     }
+                    if let Some(stamp) = node_seen.get_mut(n as usize) {
+                        *stamp = generation;
+                    }
+                    push_candidates(
+                        seen,
+                        &mut out,
+                        generation,
+                        automaton[n as usize].outputs.iter().copied(),
+                    );
                     node = automaton[n as usize].out_link;
                 }
             }
@@ -1587,7 +1619,27 @@ pub(crate) fn resolve_redirect(
 }
 
 fn apply_substitution(template: &str, text: &str, m: &crate::regex::Match) -> Option<String> {
+    // The parse cap is not the only guard: a template that
+    // reached here by another path is refused whole rather
+    // than scanned/expanded past the cap.
+    if template
+        .chars()
+        .take(MAX_REGEX_SUBSTITUTION_CHARS + 1)
+        .count()
+        > MAX_REGEX_SUBSTITUTION_CHARS
+    {
+        return None;
+    }
     let chars: Vec<char> = text.chars().collect();
+    // A crafted match whose group ranges fall outside the
+    // text fails closed instead of panicking on slicing.
+    if m.groups
+        .iter()
+        .flatten()
+        .any(|(start, end)| start > end || *end > chars.len())
+    {
+        return None;
+    }
     // Precompute the output size with checked arithmetic
     // before allocating: each group reference can expand
     // to a whole capture group, so template length alone
@@ -3530,5 +3582,89 @@ mod tests {
         assert_eq!(candidates.last(), Some(&4_999));
         // Second request on the same index still reports all.
         assert_eq!(index.candidate_indices(&req).len(), 5_000);
+    }
+
+    #[test]
+    fn chief1011_candidate_out_link_break_and_host_suffix_bound() {
+        // Nested-suffix literals plus non-matching filler
+        // (so the all-candidates early stop never fires):
+        // candidates are exactly the nested rules, on both
+        // requests over one index.
+        let nested = 900usize;
+        let filler = 2_000usize;
+        let mut json = String::from("[");
+        for id in 1..=nested {
+            if id > 1 {
+                json.push(',');
+            }
+            json.push_str(&format!(
+                r#"{{"id":{id},"action":{{"type":"block"}},"condition":{{"urlFilter":"*{}*"}}}}"#,
+                "a".repeat(id + 2)
+            ));
+        }
+        for id in 1..=filler {
+            json.push_str(&format!(
+                r#",{{"id":{},"action":{{"type":"block"}},"condition":{{"urlFilter":"*qqq{id}*"}}}}"#,
+                nested + id
+            ));
+        }
+        json.push(']');
+        let set = ruleset(&json);
+        let mut index = set.compile_index();
+        let url = format!("https://e.example/{}", "a".repeat(8_000));
+        let req = request(&url, ResourceType::Script);
+        for _ in 0..2 {
+            let candidates = index.candidate_indices(&req);
+            assert_eq!(candidates.len(), nested);
+            assert_eq!(candidates.first(), Some(&0));
+            assert_eq!(candidates.last(), Some(&((nested - 1) as u32)));
+        }
+        // Hand-built huge dotted host: suffix probing still
+        // finds the domain bucket (and the trailing-dot
+        // spelling) without hashing every suffix.
+        let set = ruleset(
+            r#"[{"id":1,"action":{"type":"block"},"condition":{"requestDomains":["example.com"]}}]"#,
+        );
+        let mut index = set.compile_index();
+        let mut req = request("https://example.com/", ResourceType::Script);
+        req.url.host = format!("{}example.com", "a.".repeat(50_000));
+        assert_eq!(index.candidate_indices(&req), vec![0]);
+        req.url.host = format!("{}EXAMPLE.COM.", "a.".repeat(50_000));
+        assert_eq!(index.candidate_indices(&req), vec![0]);
+        req.url.host = format!("{}other.test", "a.".repeat(50_000));
+        assert!(index.candidate_indices(&req).is_empty());
+    }
+
+    #[test]
+    fn chief1011_substitution_template_boundary_and_guards() {
+        let rule = |template: &str| {
+            format!(
+                r#"[{{"id":1,"action":{{"type":"redirect","redirect":{{"regexSubstitution":"{template}"}}}},"condition":{{"regexFilter":"(.+)"}}}}]"#
+            )
+        };
+        assert!(parse_ruleset(&rule(&"x".repeat(MAX_REGEX_SUBSTITUTION_CHARS))).is_valid());
+        assert!(!parse_ruleset(&rule(&"x".repeat(MAX_REGEX_SUBSTITUTION_CHARS + 1))).is_valid());
+        // apply_substitution enforces the cap itself and
+        // refuses crafted out-of-range group ranges.
+        let m = crate::regex::Match {
+            start: 0,
+            end: 3,
+            groups: vec![Some((0, 3))],
+            named_groups: Vec::new(),
+        };
+        assert_eq!(
+            apply_substitution(&"x".repeat(MAX_REGEX_SUBSTITUTION_CHARS + 1), "abc", &m),
+            None
+        );
+        let crafted = crate::regex::Match {
+            groups: vec![Some((0, 999))],
+            ..m.clone()
+        };
+        assert_eq!(apply_substitution(r"\1", "abc", &crafted), None);
+        let reversed = crate::regex::Match {
+            groups: vec![Some((2, 1))],
+            ..m
+        };
+        assert_eq!(apply_substitution(r"\1", "abc", &reversed), None);
     }
 }

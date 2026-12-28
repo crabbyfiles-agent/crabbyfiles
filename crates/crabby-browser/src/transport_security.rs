@@ -1016,6 +1016,20 @@ impl PermissionsPolicy {
             slot.1 = allowlist;
         } else if self.features.len() < MAX_PERMISSIONS_FEATURES {
             self.features.push((name, allowlist));
+        } else if DEFAULT_SELF_FEATURES.contains(&name.as_str()) {
+            // Cap full of earlier (possibly junk) members: a
+            // sensitive feature's restriction must not be
+            // the one dropped, falling back to the self
+            // default the header tried to narrow. Evict the
+            // first non-sensitive member to make room.
+            if let Some(pos) = self
+                .features
+                .iter()
+                .position(|(f, _)| !DEFAULT_SELF_FEATURES.contains(&f.as_str()))
+            {
+                self.features.remove(pos);
+                self.features.push((name, allowlist));
+            }
         }
     }
 
@@ -1983,5 +1997,21 @@ mod tests {
             framing_block(doc, &no_csp, None, &["https://other.example/"]),
             None
         );
+    }
+
+    #[test]
+    fn chief1011_permissions_policy_cap_keeps_sensitive_restriction() {
+        // Junk members filling the feature cap must not push
+        // out a later sensitive restriction, which would
+        // fall back to the self default.
+        let mut header = String::new();
+        for i in 0..MAX_PERMISSIONS_FEATURES {
+            header.push_str(&format!("junk-{i}=*, "));
+        }
+        header.push_str("camera=()");
+        let policy = PermissionsPolicy::from_headers(&headers(&[("Permissions-Policy", &header)]));
+        let doc = "https://example.com/";
+        assert!(!policy.feature_allowed("camera", doc, doc));
+        assert!(policy.len() <= MAX_PERMISSIONS_FEATURES);
     }
 }

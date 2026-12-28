@@ -152,7 +152,7 @@ fn char_at(text: &str, at: usize) -> Option<char> {
 }
 
 fn is_word_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_'
+    foundation::text::is_word_char(ch)
 }
 
 /// Plan typing character `ch` at `caret` (byte offset), with

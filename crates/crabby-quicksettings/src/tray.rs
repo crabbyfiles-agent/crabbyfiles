@@ -2397,11 +2397,15 @@ mod chief0311_tests {
 
     #[test]
     fn chief0741_sigma_neighbor_sweep() {
-        // Pin stream-vs-whole-string equivalence over every
+        // Pin classification-vs-probe equivalence over every
         // char in/around the fast-path ranges (ASCII,
-        // combining + Greek, Greek Extended neighbours): the
-        // fast paths are exactly where the std probe's
-        // correctness cannot help (U+037A was the residual).
+        // combining + Greek, Greek Extended neighbours), and
+        // stream-vs-whole-string folding for the non-spoof,
+        // non-whitespace subset (spoof/whitespace neighbours
+        // are classification-only below, since the query side
+        // filters/trims them): the fast paths are exactly
+        // where the std probe's correctness cannot help
+        // (U+037A was the residual).
         let mut cache = std::collections::HashMap::new();
         let ranges = [0x00..=0x7fu32, 0x0250..=0x0450, 0x1e00..=0x2100];
         for range in ranges {

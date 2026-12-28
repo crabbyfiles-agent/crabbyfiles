@@ -111,7 +111,7 @@ fn clamp_boundary(text: &str, offset: usize) -> usize {
 }
 
 fn is_word_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_'
+    foundation::text::is_word_char(ch)
 }
 
 /// The byte range of the `kind`/`scope` text object at
