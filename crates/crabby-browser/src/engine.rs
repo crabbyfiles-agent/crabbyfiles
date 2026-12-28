@@ -2042,14 +2042,50 @@ pub fn pick_srcset(srcset: &str) -> Option<String> {
 /// non-ASCII haystack byte never folds, exactly as with
 /// `to_ascii_lowercase().contains(needle)`.
 fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
-    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
-    if n.is_empty() {
+    ascii_ci_contains(haystack.as_bytes(), needle.as_bytes())
+}
+
+/// Linear ASCII-case-insensitive substring search (KMP over
+/// folded bytes). The naive `windows(..).eq_ignore_ascii_case`
+/// scan is O(|haystack| * |needle|) on repetitive input —
+/// page/stylesheet-controlled for attribute selectors — where
+/// the lowercased `str::contains` it replaced was linear.
+/// Folding is bytewise ASCII only, so non-ASCII bytes must
+/// match exactly and a needle splitting a multi-byte
+/// character simply never matches, as before. The prefix
+/// table is O(|needle|); no haystack copy is made.
+fn ascii_ci_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
         return true;
     }
-    if h.len() < n.len() {
+    if haystack.len() < needle.len() {
         return false;
     }
-    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+    let fold = |b: u8| b.to_ascii_lowercase();
+    let mut pi = vec![0usize; needle.len()];
+    let mut k = 0usize;
+    for i in 1..needle.len() {
+        while k > 0 && fold(needle[i]) != fold(needle[k]) {
+            k = pi[k - 1];
+        }
+        if fold(needle[i]) == fold(needle[k]) {
+            k += 1;
+        }
+        pi[i] = k;
+    }
+    let mut k = 0usize;
+    for &b in haystack {
+        while k > 0 && fold(b) != fold(needle[k]) {
+            k = pi[k - 1];
+        }
+        if fold(b) == fold(needle[k]) {
+            k += 1;
+            if k == needle.len() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn starts_with_ascii_ci(text: &str, prefix: &str) -> bool {
@@ -2809,11 +2845,7 @@ impl AttrSelector {
         };
         let contains = |a: &str, b: &str| {
             if insensitive {
-                !b.is_empty()
-                    && a.len() >= b.len()
-                    && a.as_bytes()
-                        .windows(b.len())
-                        .any(|w| w.eq_ignore_ascii_case(b.as_bytes()))
+                !b.is_empty() && ascii_ci_contains(a.as_bytes(), b.as_bytes())
             } else {
                 a.contains(b)
             }
@@ -19230,6 +19262,18 @@ mod tests {
         assert!(contains_ascii_ci("stylesheetx", "stylesheet"));
         assert!(!contains_ascii_ci("style sheet", "stylesheet"));
         assert!(!contains_ascii_ci("", "@import"));
+        // Repetitive hostile input stays linear (KMP): a long
+        // `a` run against a long `a...b` needle must not match,
+        // and the same needle ending in `a` must.
+        let run = "a".repeat(100_000);
+        let miss = format!("{}B", "a".repeat(50_000));
+        let hit = "A".repeat(50_000);
+        assert!(!m(&run, AttrOp::Substring, &miss, true));
+        assert!(m(&run, AttrOp::Substring, &hit, true));
+        assert!(!contains_ascii_ci(&run, &miss.to_ascii_lowercase()));
+        // Overlap handling: partial matches restart correctly.
+        assert!(m("aAaB", AttrOp::Substring, "aaab", true));
+        assert!(!m("aAaC", AttrOp::Substring, "aaab", true));
     }
 
     #[test]

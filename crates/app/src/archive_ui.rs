@@ -896,20 +896,81 @@ pub(crate) fn extract_selected(
     extract_selected_progress(read, entries, dir, selected, dest, &mut |_, _| true)
 }
 
-/// True when `norm` is a selected row or lives under one
+/// Selected-row cover check, built once per extraction:
+/// true when `norm` is a selected row or lives under one
 /// (selected `docs` covers `docs/a.txt`, never `docs2/a.txt`;
-/// a trailing-slash selection covers only itself, exactly as
-/// the old per-entry scan over `selected` decided). Checking
-/// `norm` and each of its ancestor prefixes against the
-/// borrowed set is O(depth) hash lookups instead of a scan of
-/// every selection per archive entry.
-pub(crate) fn selected_covers(selected: &HashSet<&str>, norm: &str) -> bool {
-    if selected.contains(norm) {
-        return true;
+/// a trailing-slash selection covers only itself, and an
+/// empty selection covers slash-led names — exactly as the
+/// old per-entry scan over `selected` decided).
+///
+/// A component trie over the selected paths (empty components
+/// kept, so `""`, `slash/`, and `/a.txt` keep their answers)
+/// makes each check O(|norm|): hashing every ancestor prefix
+/// of a deep entry name (`a/a/a/...`) hashed O(|norm|^2)
+/// bytes before any extraction budget applied, a hostile-
+/// archive regression over the old linear scan. Nodes live
+/// in an arena so a pathologically deep selection neither
+/// recurses on build/check nor on drop.
+pub(crate) struct SelectedCover<'a> {
+    nodes: Vec<CoverNode<'a>>,
+}
+
+struct CoverNode<'a> {
+    children: HashMap<&'a str, usize>,
+    terminal: bool,
+}
+
+impl<'a> SelectedCover<'a> {
+    pub(crate) fn new(selected: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut cover = SelectedCover {
+            nodes: vec![CoverNode {
+                children: HashMap::new(),
+                terminal: false,
+            }],
+        };
+        for path in selected {
+            let mut node = 0usize;
+            for component in path.split('/') {
+                let next = match cover.nodes[node].children.get(component) {
+                    Some(&next) => next,
+                    None => {
+                        let next = cover.nodes.len();
+                        cover.nodes.push(CoverNode {
+                            children: HashMap::new(),
+                            terminal: false,
+                        });
+                        cover.nodes[node].children.insert(component, next);
+                        next
+                    }
+                };
+                node = next;
+            }
+            cover.nodes[node].terminal = true;
+        }
+        cover
     }
-    norm.bytes()
-        .enumerate()
-        .any(|(i, b)| b == b'/' && selected.contains(&norm[..i]))
+
+    pub(crate) fn covers(&self, norm: &str) -> bool {
+        let mut node = 0usize;
+        let mut components = norm.split('/').peekable();
+        while let Some(component) = components.next() {
+            let Some(&next) = self.nodes[node].children.get(component) else {
+                return false;
+            };
+            node = next;
+            // A selected ancestor covers everything under it;
+            // a selected row covers itself at the last
+            // component. (Trailing-slash and empty selections
+            // fall out of keeping empty components.)
+            if self.nodes[node].terminal {
+                return true;
+            }
+            if components.peek().is_none() {
+                return false;
+            }
+        }
+        false
+    }
 }
 
 /// [`extract_selected`] with progress and cooperative
@@ -936,7 +997,7 @@ pub(crate) fn extract_selected_progress(
     // not in the listing; core read_archive_entry enforces
     // ratio/caps for ZIP, and the total here bounds the rest.)
     let mut chosen: Vec<(usize, &ArchiveEntry, String)> = Vec::new();
-    let selected_refs: HashSet<&str> = selected.iter().map(String::as_str).collect();
+    let cover = SelectedCover::new(selected.iter().map(String::as_str));
     let mut budget = ExtractionBudget::default();
     for (index, entry) in entries.iter().enumerate() {
         let Some(norm) = normalize_entry_name(&entry.name) else {
@@ -945,7 +1006,7 @@ pub(crate) fn extract_selected_progress(
         let Some(rest) = norm.strip_prefix(&prefix) else {
             continue;
         };
-        let chosen_row = selected_covers(&selected_refs, &norm);
+        let chosen_row = cover.covers(&norm);
         if !chosen_row {
             continue;
         }
@@ -4465,27 +4526,41 @@ mod tests {
             .iter()
             .map(|r| r.name.clone())
             .collect();
-        assert_eq!(names, ["adir", "Bdir", "A.txt", "b.txt", "README.md", "Readme.md"]);
+        assert_eq!(
+            names,
+            ["adir", "Bdir", "A.txt", "b.txt", "README.md", "Readme.md"]
+        );
         assert!(rows_for(&[], "").is_empty());
 
-        let selected: HashSet<&str> = ["docs", "top.txt", "slash/"].into();
-        assert!(selected_covers(&selected, "docs"));
-        assert!(selected_covers(&selected, "docs/deep/a.txt"));
-        assert!(!selected_covers(&selected, "docs2/a.txt"));
-        assert!(!selected_covers(&selected, "doc"));
-        assert!(selected_covers(&selected, "top.txt"));
-        assert!(!selected_covers(&selected, "top.txt.bak"));
+        let cover = SelectedCover::new(["docs", "top.txt", "slash/"]);
+        assert!(cover.covers("docs"));
+        assert!(cover.covers("docs/deep/a.txt"));
+        assert!(!cover.covers("docs2/a.txt"));
+        assert!(!cover.covers("doc"));
+        assert!(cover.covers("top.txt"));
+        assert!(!cover.covers("top.txt.bak"));
         // Trailing-slash selection covers only itself, as the
         // old scan decided.
-        assert!(selected_covers(&selected, "slash/"));
-        assert!(!selected_covers(&selected, "slash/a.txt"));
-        assert!(!selected_covers(&HashSet::new(), "docs/a.txt"));
-        let empty_sel: HashSet<&str> = [""].into();
-        assert!(selected_covers(&empty_sel, ""));
+        assert!(cover.covers("slash/"));
+        assert!(!cover.covers("slash/a.txt"));
+        assert!(!SelectedCover::new([] as [&str; 0]).covers("docs/a.txt"));
+        let empty_sel = SelectedCover::new([""]);
+        assert!(empty_sel.covers(""));
         // Empty selection covers slash-led names only, exactly
         // as the old strip-prefix scan decided.
-        assert!(selected_covers(&empty_sel, "/a.txt"));
-        assert!(!selected_covers(&empty_sel, "a.txt"));
+        assert!(empty_sel.covers("/a.txt"));
+        assert!(!empty_sel.covers("a.txt"));
+        // Deep hostile names stay linear: thousands of
+        // components against a selection that shares the
+        // whole prefix but never terminates on it.
+        let deep = "a/".repeat(5_000) + "leaf.txt";
+        let deep_sel = "a/".repeat(4_999) + "b";
+        let deep_cover = SelectedCover::new([deep_sel.as_str(), "docs"]);
+        assert!(!deep_cover.covers(&deep));
+        assert!(deep_cover.covers("docs/x.txt"));
+        let deep_hit = SelectedCover::new([deep.as_str()]);
+        assert!(deep_hit.covers(&deep));
+        assert!(deep_hit.covers(&format!("{deep}/under.txt")));
     }
 
     #[test]
