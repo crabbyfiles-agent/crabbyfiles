@@ -44,7 +44,7 @@ pub const STATES: [&str; 6] = [
 pub const MAX_PRICE_CENTS: u64 = 100_000_000;
 
 pub fn money(cents: u64, currency: &str) -> String {
-    format!("{currency} {}.{:02}", cents / 100, cents % 100)
+    foundation::text::money(cents, currency)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
