@@ -538,15 +538,18 @@ impl DigestPolicy {
                         // no control/spoof chars, trimmed
                         // case-insensitive duplicates refuse.
                         let id = id.trim().to_string();
+                        // Fold once + insert-as-test (chief0211):
+                        // contains+insert folded the id twice.
+                        // The insert still runs only after every
+                        // earlier check passes (&& short-circuit).
                         if !id.is_empty()
                             && id.chars().count() <= MAX_SCHEDULE_ID_CHARS
                             && !id.chars().any(|c| {
                                 c.is_control() || crate::notification_center_model::is_spoof_char(c)
                             })
                             && matches!(*enabled, "0" | "1")
-                            && !seen_schedule_ids.contains(&id.to_ascii_lowercase())
+                            && seen_schedule_ids.insert(id.to_ascii_lowercase())
                         {
-                            seen_schedule_ids.insert(id.to_ascii_lowercase());
                             policy.schedules.push(DigestSchedule {
                                 id,
                                 minute_of_day: minute as u16,
@@ -569,9 +572,8 @@ impl DigestPolicy {
                             && !app
                                 .chars()
                                 .any(crate::notification_center_model::is_spoof_char)
-                            && !seen_rule_apps.contains(&app.to_ascii_lowercase())
+                            && seen_rule_apps.insert(app.to_ascii_lowercase())
                         {
-                            seen_rule_apps.insert(app.to_ascii_lowercase());
                             policy.app_rules.push(AppDigestRule { app, mode });
                         }
                     }
@@ -648,10 +650,11 @@ pub fn validate_digest_policy(policy: &DigestPolicy, clock: &DigestClock) -> Vec
             errors.push(format!(
                 "schedule id {id:?} contains control or spoof characters"
             ));
-        } else if seen_ids.contains(&id.to_ascii_lowercase()) {
+        } else if !seen_ids.insert(id.to_ascii_lowercase()) {
+            // Insert-as-test folds once (chief0211); a
+            // duplicate still reports and stays in the set,
+            // exactly as contains+insert behaved.
             errors.push(format!("duplicate schedule id {id:?}"));
-        } else {
-            seen_ids.insert(id.to_ascii_lowercase());
         }
         if s.minute_of_day >= 1_440 {
             errors.push(format!(
@@ -689,10 +692,8 @@ pub fn validate_digest_policy(policy: &DigestPolicy, clock: &DigestClock) -> Vec
             // by design (proof32) and stay legal; invisible
             // spoof chars never do (proof34).
             errors.push(format!("app rule {app:?} contains spoof characters"));
-        } else if seen_apps.contains(&app.to_ascii_lowercase()) {
+        } else if !seen_apps.insert(app.to_ascii_lowercase()) {
             errors.push(format!("duplicate app rule for {app:?}"));
-        } else {
-            seen_apps.insert(app.to_ascii_lowercase());
         }
     }
     if policy.max_items == 0 || policy.max_items > MAX_DIGEST_ITEMS {
@@ -1957,5 +1958,38 @@ mod chief2141_lane3_tests {
         assert_eq!(apps, ["Zed", "Alpha"]);
         assert_eq!(plan.sections[0].overflow, 2);
         assert_eq!(plan.sections[1].overflow, 1);
+    }
+
+    #[test]
+    fn chief0211_digest_duplicate_fold_semantics() {
+        // Case-variant duplicate schedule/rule rows: first
+        // wins, later rows refuse (parse) / report (validate).
+        let text = "crabby-notification-digest\t1\n\
+                    schedule\tMorning\t480\t31\t1\n\
+                    schedule\tMORNING\t540\t31\t1\n\
+                    rule\tMail\tdigest\n\
+                    rule\tMAIL\timmediate\n";
+        let p = DigestPolicy::from_text(text);
+        assert_eq!(p.schedules.len(), 1);
+        assert_eq!(p.schedules[0].id, "Morning");
+        assert_eq!(p.app_rules.len(), 1);
+        assert_eq!(p.app_rules[0].app, "Mail");
+        let mut forged = p.clone();
+        forged
+            .schedules
+            .push(DigestSchedule::new("morning", 9, 0, WEEKDAYS_MASK));
+        forged.app_rules.push(AppDigestRule {
+            app: "mail".into(),
+            mode: AppDigestMode::Immediate,
+        });
+        let errors = validate_digest_policy(&forged, &clock());
+        assert!(
+            errors.iter().any(|e| e.contains("duplicate schedule id")),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("duplicate app rule")),
+            "{errors:?}"
+        );
     }
 }

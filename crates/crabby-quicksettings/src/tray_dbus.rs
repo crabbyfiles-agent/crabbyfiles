@@ -900,13 +900,18 @@ pub fn parse_registered_reply(values: &[Value]) -> Option<Vec<(String, String)>>
         return None;
     }
     let mut seen: Vec<(String, String)> = Vec::new();
+    // Mirror set (chief0211): the Vec contains rescanned
+    // every kept pair per reply item from a hostile watcher.
+    // First-seen order in `seen` is unchanged.
+    let mut seen_set: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
     // Junk strings must not crowd valid items out of the raw
     // scan cap; the stored list stays capped below.
     for item in items.iter().take(MAX_REGISTERED * 16) {
         // A non-string item breaks the `as` shape outright.
         let entry = as_str(item)?;
         if let Some(pair) = parse_registered(entry) {
-            if !seen.contains(&pair) {
+            if seen_set.insert(pair.clone()) {
                 seen.push(pair);
             }
         }
@@ -1076,12 +1081,15 @@ impl SniTransport {
             self.fetch_item(service, path);
         }
         // Drop items the watcher no longer lists.
+        // Membership set (chief0211): seen.contains per
+        // registered item was O(registry * seen).
+        let seen_set: std::collections::HashSet<&(String, String)> = seen.iter().collect();
         let stale: Vec<(String, String)> = self
             .registry
             .ordered()
             .iter()
             .map(|i| (i.service.clone(), i.path.clone()))
-            .filter(|k| !seen.contains(k))
+            .filter(|k| !seen_set.contains(k))
             .collect();
         for (service, path) in stale {
             self.registry.unregister(&service, &path);
@@ -2932,5 +2940,32 @@ mod icon_decode_tests {
         );
         let item = item_from_props(":1.42", "/StatusNotifierItem", &prop_pairs(&dup));
         assert!(item.icon.is_none());
+    }
+
+    #[test]
+    fn chief0211_registered_reply_dedup_order_semantics() {
+        // First-seen order kept, duplicates dropped.
+        let reply = vec![Value::variant(Value::array(
+            "s",
+            vec![
+                Value::String("org.example.B/StatusNotifierItem".into()),
+                Value::String("org.example.A/StatusNotifierItem".into()),
+                Value::String("org.example.B/StatusNotifierItem".into()),
+            ],
+        ))
+        .unwrap()];
+        assert_eq!(
+            parse_registered_reply(&reply),
+            Some(vec![
+                (
+                    "org.example.B".to_string(),
+                    "/StatusNotifierItem".to_string()
+                ),
+                (
+                    "org.example.A".to_string(),
+                    "/StatusNotifierItem".to_string()
+                ),
+            ])
+        );
     }
 }

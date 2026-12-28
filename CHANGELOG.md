@@ -6,14 +6,52 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
-### Chief 0211 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- index next quadratic scans
+### Chief 0211 cycle 2026-12-28 lane 5: Shell/Settings/Search/Notifications -- index quadratic scans, fold once
 
 AI-assisted, Roshan-directed. Semantics-preserving
+(output order, first-match, duplicate handling, and
+error order unchanged); no new dependencies.
+- `crabby-notifications` store merge: cross-kind id
+  collisions resolve through per-id first-occurrence
+  queues built once instead of up to four linear finds
+  over items+history per colliding id.
+- `crabby-shell` core: taskbar overflow displacement
+  pops a displaceable-slot stack and partitions by
+  binary search; desktop layout `place` builds the
+  in-grid occupied set once (full grid refuses up front,
+  out-of-grid saved cells never block), `resolve_cells`
+  uses a taken set with a monotonic cursor instead of
+  rescanning the whole u16 x u16 grid per unplaced icon,
+  and `prune`/`fit_to_grid` membership are sets.
+- `crabby-shell` settings: optional-feature install
+  plans and install marking use a first-feature-per-id
+  index; uninstall dependent closure walks a
+  reverse-dependency index with a membership set.
+  Family/speech profile validation is a single
+  folded-name-set pass, and add/remove/lookup fold the
+  candidate name once instead of per profile. Email
+  account and speech profile serialization dedupe with
+  fold-once hash-set inserts. Notification digest
+  parse/validate duplicate checks fold once
+  (insert-as-test), and notifications config parsing
+  folds each key once instead of once per dynamic
+  prefix plus once on match.
+- `crabby-quicksettings`: tray-pin serialization and
+  registered-items reply dedupe/stale checks use
+  membership sets instead of Vec contains rescans.
+- 10 new `chief0211` pinning tests: many cross-kind
+  merge collisions, taskbar displacement order,
+  out-of-grid/full-grid layout placement, contested
+  cell resolution, install-plan/uninstall-closure
+  order, family/speech folded-name duplicates and
+  twin removal, email dedup, digest duplicate
+  parse/validate, dynamic config-key folding, and
+  tray pin/registered-reply dedup order.
+### Chief 0211 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- index next quadratic scans
 (output order, first-match, and duplicate handling
 unchanged); no new dependencies. No fresh Remy
 must-fix residuals on #2231 (approve) or #2243
 (no comments) needed folding in.
-
 - `crabby-mail`: CardDAV multiget resolves fetched
   cards through a first-card-per-href index instead
   of scanning the listing per fetched card; pending

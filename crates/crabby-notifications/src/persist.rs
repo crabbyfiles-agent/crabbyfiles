@@ -2134,22 +2134,49 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
         .map(|n| n.id)
         .filter(|id| history_id_set.contains(id))
         .collect();
+    // Index first occurrences once (chief0211): each cross
+    // id used to rescan items+history up to four times, so a
+    // hostile merged store with many cross-kind collisions
+    // cost O(cross * (items + history)). Queues per id keep
+    // the old find-first semantics exactly, including
+    // duplicate ids: the front entry is the one `find`
+    // would return, and it leaves the queue only when its
+    // id is reassigned (fresh ids never collide with an id
+    // still queued: `used` holds every id in play).
+    let mut item_queues: std::collections::HashMap<u64, std::collections::VecDeque<usize>> =
+        std::collections::HashMap::new();
+    for (i, n) in items.iter().enumerate() {
+        if history_id_set.contains(&n.id) {
+            item_queues.entry(n.id).or_default().push_back(i);
+        }
+    }
+    let mut history_queues: std::collections::HashMap<u64, std::collections::VecDeque<usize>> =
+        std::collections::HashMap::new();
+    for (i, h) in history.iter().enumerate() {
+        if item_queues.contains_key(&h.id) {
+            history_queues.entry(h.id).or_default().push_back(i);
+        }
+    }
     for id in cross_ids {
-        let item_is_disk = items
-            .iter()
-            .find(|n| n.id == id)
-            .is_some_and(|n| disk_items.get(&id).copied() == Some(n));
-        let history_is_disk = history
-            .iter()
-            .find(|h| h.id == id)
-            .is_some_and(|h| disk_history.get(&id).copied() == Some(h));
+        let item_idx = item_queues.get(&id).and_then(|q| q.front().copied());
+        let history_idx = history_queues.get(&id).and_then(|q| q.front().copied());
+        let item_is_disk =
+            item_idx.is_some_and(|i| disk_items.get(&id).copied() == Some(&items[i]));
+        let history_is_disk =
+            history_idx.is_some_and(|i| disk_history.get(&id).copied() == Some(&history[i]));
         if history_is_disk && !item_is_disk {
-            if let Some(n) = items.iter_mut().find(|n| n.id == id) {
+            if let Some(i) = item_idx {
+                if let Some(q) = item_queues.get_mut(&id) {
+                    q.pop_front();
+                }
                 reassigned_old_ids.push(id);
-                n.id = fresh_id();
+                items[i].id = fresh_id();
             }
-        } else if let Some(h) = history.iter_mut().find(|h| h.id == id) {
-            h.id = fresh_id();
+        } else if let Some(i) = history_idx {
+            if let Some(q) = history_queues.get_mut(&id) {
+                q.pop_front();
+            }
+            history[i].id = fresh_id();
         }
     }
     items.sort_by(|a, b| {
@@ -3618,5 +3645,48 @@ mod depth2_tests {
         }
         let c = deserialize(&text).unwrap();
         assert_eq!(c.items().len(), 1);
+    }
+
+    #[test]
+    fn chief0211_merge_many_cross_kind_collisions() {
+        // Every local live id collides with a disk history
+        // id: disk history keeps its published ids, local
+        // items are all reassigned to fresh unique ids, and
+        // the merged center round-trips.
+        let base = Center::default();
+        let mut local = base.clone();
+        let mut disk = base.clone();
+        for i in 0..40 {
+            local
+                .post(
+                    NewNotification::new("mail", "Mail", &format!("Local {i}"), "b"),
+                    NOW,
+                )
+                .unwrap();
+            let out = disk
+                .post(
+                    NewNotification::new("cal", "Cal", &format!("Disk {i}"), "b"),
+                    NOW,
+                )
+                .unwrap();
+            assert!(disk.dismiss(out.id.unwrap(), NOW + 1));
+        }
+        let merged = merge_centers(&base, &local, &disk);
+        assert_eq!(merged.items().len(), 40);
+        assert_eq!(merged.history().len(), 40);
+        let item_ids: std::collections::HashSet<u64> =
+            merged.items().iter().map(|n| n.id).collect();
+        let history_ids: std::collections::HashSet<u64> =
+            merged.history().iter().map(|h| h.id).collect();
+        assert_eq!(item_ids.len(), 40, "reassigned ids unique");
+        assert!(item_ids.is_disjoint(&history_ids), "no id carried twice");
+        assert_eq!(
+            history_ids,
+            (1..=40).collect::<std::collections::HashSet<u64>>(),
+            "disk history keeps published ids"
+        );
+        let back = deserialize(&serialize(&merged)).unwrap();
+        assert_eq!(back.items().len(), 40);
+        assert_eq!(back.history().len(), 40);
     }
 }
