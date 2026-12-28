@@ -193,6 +193,93 @@ pub fn merge_busy_periods(periods: &[BusyPeriod]) -> Vec<BusyPeriod> {
     out
 }
 
+/// Per-attendee busy index for candidate evaluation:
+/// scanning every busy period per candidate was
+/// candidates (20k) x attendees (64) x periods (10k).
+/// Periods sort by start; a segment tree over maximum
+/// end prunes ranges that cannot overlap the buffered
+/// span, so a candidate visits only overlapping periods
+/// (plus O(log n) nodes). Overlap sums are unchanged --
+/// overlapping periods still each contribute, exactly as
+/// the scan summed them. Hard-busy start/end sets answer
+/// the packing-bonus probe in O(1).
+struct BusyIndex {
+    periods: Vec<BusyPeriod>,
+    /// Segment tree of maximum `end`, size 2 * `base`.
+    max_end: Vec<DateTime>,
+    base: usize,
+    hard_starts: std::collections::HashSet<DateTime>,
+    hard_ends: std::collections::HashSet<DateTime>,
+}
+
+impl BusyIndex {
+    fn new(busy: &[BusyPeriod]) -> Self {
+        let mut periods: Vec<BusyPeriod> = busy.to_vec();
+        periods.sort_by_key(|p| (p.start, p.end));
+        let base = periods.len().next_power_of_two().max(1);
+        let epoch = DateTime::midnight(Date::new(i32::MIN, 1, 1).unwrap());
+        let mut max_end = vec![epoch; 2 * base];
+        for (i, period) in periods.iter().enumerate() {
+            max_end[base + i] = period.end;
+        }
+        for i in (1..base).rev() {
+            max_end[i] = max_end[2 * i].max(max_end[2 * i + 1]);
+        }
+        let mut hard_starts = std::collections::HashSet::new();
+        let mut hard_ends = std::collections::HashSet::new();
+        for period in busy {
+            if period.fbtype.is_hard_busy() {
+                hard_starts.insert(period.start);
+                hard_ends.insert(period.end);
+            }
+        }
+        Self {
+            periods,
+            max_end,
+            base,
+            hard_starts,
+            hard_ends,
+        }
+    }
+
+    /// `(hard, tentative)` overlap minutes with the
+    /// buffered span, summed per period as the scan did.
+    fn overlap_sums(&self, buffered_start: DateTime, buffered_end: DateTime) -> (i64, i64) {
+        let hi = self
+            .periods
+            .partition_point(|p| p.start < buffered_end);
+        let mut hard = 0i64;
+        let mut tentative = 0i64;
+        // Iterative segment-tree walk over [0, hi).
+        let mut stack = vec![(1usize, 0usize, self.base)];
+        while let Some((node, l, r)) = stack.pop() {
+            if l >= hi || self.max_end[node] <= buffered_start {
+                continue;
+            }
+            if r - l == 1 {
+                if l < self.periods.len() {
+                    let period = &self.periods[l];
+                    let overlap = period.overlap_minutes(buffered_start, buffered_end);
+                    match period.fbtype {
+                        FbType::Busy | FbType::BusyUnavailable => hard += overlap,
+                        FbType::BusyTentative => tentative += overlap,
+                        FbType::Free => {}
+                    }
+                }
+                continue;
+            }
+            let mid = (l + r) / 2;
+            stack.push((2 * node, l, mid));
+            stack.push((2 * node + 1, mid, r));
+        }
+        (hard, tentative)
+    }
+
+    fn packs_against(&self, buffered_start: DateTime, buffered_end: DateTime) -> bool {
+        self.hard_ends.contains(&buffered_start) || self.hard_starts.contains(&buffered_end)
+    }
+}
+
 // ----------------------------------------------------------------
 // Attendees and requests
 // ----------------------------------------------------------------
@@ -448,8 +535,6 @@ fn verdict_for(
     buffered_start: DateTime,
     buffered_end: DateTime,
 ) -> AttendeeVerdict {
-    let local_start = attendee.zone.utc_to_wall(start);
-    let local_end = attendee.zone.utc_to_wall(end);
     let mut hard_overlap = 0i64;
     let mut tentative_overlap = 0i64;
     for period in &attendee.busy {
@@ -463,6 +548,30 @@ fn verdict_for(
             FbType::Free => {}
         }
     }
+    verdict_with_overlaps(attendee, start, end, hard_overlap, tentative_overlap)
+}
+
+fn verdict_for_indexed(
+    attendee: &AttendeeAvailability,
+    index: &BusyIndex,
+    start: DateTime,
+    end: DateTime,
+    buffered_start: DateTime,
+    buffered_end: DateTime,
+) -> AttendeeVerdict {
+    let (hard_overlap, tentative_overlap) = index.overlap_sums(buffered_start, buffered_end);
+    verdict_with_overlaps(attendee, start, end, hard_overlap, tentative_overlap)
+}
+
+fn verdict_with_overlaps(
+    attendee: &AttendeeAvailability,
+    start: DateTime,
+    end: DateTime,
+    hard_overlap: i64,
+    tentative_overlap: i64,
+) -> AttendeeVerdict {
+    let local_start = attendee.zone.utc_to_wall(start);
+    let local_end = attendee.zone.utc_to_wall(end);
     let state = if hard_overlap > 0 {
         AttendeeState::BusyConflict
     } else if local_start.is_none() || local_end.is_none() {
@@ -502,6 +611,7 @@ fn verdict_for(
 /// commitments leaves bigger free blocks elsewhere).
 fn score_candidate(
     attendees: &[AttendeeAvailability],
+    busy_indexes: Option<&[BusyIndex]>,
     verdicts: &[AttendeeVerdict],
     start: DateTime,
     buffered_start: DateTime,
@@ -509,7 +619,7 @@ fn score_candidate(
     window_start: DateTime,
 ) -> i64 {
     let mut score: i64 = 1000;
-    for (attendee, verdict) in attendees.iter().zip(verdicts) {
+    for (i, (attendee, verdict)) in attendees.iter().zip(verdicts).enumerate() {
         match verdict.state {
             AttendeeState::Free => {}
             AttendeeState::TentativeConflict => {
@@ -539,9 +649,13 @@ fn score_candidate(
                 score -= 15;
             }
         }
-        if attendee.busy.iter().any(|p| {
-            p.fbtype.is_hard_busy() && (p.end == buffered_start || p.start == buffered_end)
-        }) {
+        let packs = match busy_indexes {
+            Some(indexes) => indexes[i].packs_against(buffered_start, buffered_end),
+            None => attendee.busy.iter().any(|p| {
+                p.fbtype.is_hard_busy() && (p.end == buffered_start || p.start == buffered_end)
+            }),
+        };
+        if packs {
             score += 20;
         }
     }
@@ -567,6 +681,7 @@ pub fn explain_slot(
         .collect();
     let score = score_candidate(
         attendees,
+        None,
         &verdicts,
         start,
         buffered_start,
@@ -621,6 +736,8 @@ pub fn find_meeting_slots(
         first_epoch
     };
     let duration = i64::from(request.duration_minutes);
+    let busy_indexes: Vec<BusyIndex> =
+        attendees.iter().map(|a| BusyIndex::new(&a.busy)).collect();
     let mut candidates: Vec<SlotCandidate> = Vec::new();
     let mut evaluated = 0usize;
     let mut start = DateTime::from_epoch_seconds_utc(first_epoch);
@@ -634,7 +751,10 @@ pub fn find_meeting_slots(
         let buffered_end = end.add_minutes(i64::from(request.buffer_after_minutes));
         let verdicts: Vec<AttendeeVerdict> = attendees
             .iter()
-            .map(|a| verdict_for(a, start, end, buffered_start, buffered_end))
+            .zip(&busy_indexes)
+            .map(|(a, index)| {
+                verdict_for_indexed(a, index, start, end, buffered_start, buffered_end)
+            })
             .collect();
         let viable = verdicts
             .iter()
@@ -642,6 +762,7 @@ pub fn find_meeting_slots(
         if viable || request.include_conflicting {
             let score = score_candidate(
                 attendees,
+                Some(&busy_indexes),
                 &verdicts,
                 start,
                 buffered_start,
@@ -1829,6 +1950,69 @@ mod tests {
     // 2026-12-21 is a Monday.
     fn monday_request() -> SchedulingRequest {
         SchedulingRequest::new(dt(2026, 12, 21, 0, 0), dt(2026, 12, 22, 0, 0), 60)
+    }
+
+    #[test]
+    fn chief0741_busy_index_matches_scan_verdicts_and_scores() {
+        // Indexed candidate evaluation (find_meeting_slots)
+        // must equal the linear scan (explain_slot) with
+        // thousands of past/future periods, overlapping
+        // hard+tentative+free periods, and packing edges.
+        let mut a = attendee("a@example.com", "UTC");
+        // 8,005 periods total: under the 10,000 cap
+        // `find_meeting_slots` enforces per attendee.
+        for i in 0..4_000i64 {
+            let start = dt(2026, 12, 21, 0, 0).add_minutes(-60 * (i + 2));
+            busy(&mut a, start, start.add_minutes(30));
+            let start = dt(2026, 12, 22, 0, 0).add_minutes(60 * i);
+            busy(&mut a, start, start.add_minutes(30));
+        }
+        // Overlapping the 10:00-11:00 candidate (buffered
+        // 09:45-11:15): hard 30 + unavailable 15 counted
+        // separately, tentative 60, free ignored; a hard
+        // period ending at 09:45 packs.
+        a.busy.push(
+            BusyPeriod::new(dt(2026, 12, 21, 10, 0), dt(2026, 12, 21, 10, 30), FbType::Busy)
+                .unwrap(),
+        );
+        a.busy.push(
+            BusyPeriod::new(
+                dt(2026, 12, 21, 10, 15),
+                dt(2026, 12, 21, 10, 30),
+                FbType::BusyUnavailable,
+            )
+            .unwrap(),
+        );
+        a.busy.push(
+            BusyPeriod::new(
+                dt(2026, 12, 21, 10, 0),
+                dt(2026, 12, 21, 11, 0),
+                FbType::BusyTentative,
+            )
+            .unwrap(),
+        );
+        a.busy.push(
+            BusyPeriod::new(dt(2026, 12, 21, 10, 0), dt(2026, 12, 21, 11, 0), FbType::Free)
+                .unwrap(),
+        );
+        busy(&mut a, dt(2026, 12, 21, 9, 0), dt(2026, 12, 21, 9, 45));
+        let attendees = vec![a];
+        let explained = explain_slot(&attendees, dt(2026, 12, 21, 10, 0), 60, 15, 15);
+        assert_eq!(explained.verdicts[0].overlap_minutes, 30 + 15 + 60);
+        let mut request = monday_request();
+        request.buffer_before_minutes = 15;
+        request.buffer_after_minutes = 15;
+        request.include_conflicting = true;
+        request.max_results = MAX_SLOTS_RETURNED;
+        let slots = find_meeting_slots(&attendees, &request).unwrap();
+        let found = slots
+            .iter()
+            .find(|c| c.start == dt(2026, 12, 21, 10, 0))
+            .expect("10:00 candidate evaluated");
+        assert_eq!(found.verdicts, explained.verdicts);
+        // Scores differ only by the lateness term
+        // (explain_slot anchors at the candidate start).
+        assert_eq!(found.score, explained.score - 10);
     }
 
     #[test]

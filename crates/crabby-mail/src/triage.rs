@@ -488,15 +488,20 @@ impl SenderList {
         let Some(e) = normalize_sender_entry(entry) else {
             return false;
         };
-        if list.contains(&e) {
-            return true;
+        // Lists stay sorted (insertion point, not a
+        // re-sort per add): verdict() binary-searches
+        // them per message, where a linear scan was
+        // messages x rules (1024).
+        match list.binary_search(&e) {
+            Ok(_) => true,
+            Err(pos) => {
+                if list.len() >= MAX_SENDER_RULES {
+                    return false;
+                }
+                list.insert(pos, e);
+                true
+            }
         }
-        if list.len() >= MAX_SENDER_RULES {
-            return false;
-        }
-        list.push(e);
-        list.sort();
-        true
     }
 
     pub fn remove(&mut self, entry: &str) -> bool {
@@ -512,16 +517,23 @@ impl SenderList {
     pub fn verdict(&self, email: &str) -> SenderVerdict {
         let email = email.trim().to_ascii_lowercase();
         let domain = email.rsplit('@').next().unwrap_or("");
-        let exact_allow = self.allow.iter().any(|e| *e == email);
-        let exact_block = self.block.iter().any(|e| *e == email);
+        // Sorted-list membership (see `add`).
+        let exact_allow = self.allow.binary_search(&email).is_ok();
+        let exact_block = self.block.binary_search(&email).is_ok();
         if exact_allow {
             return SenderVerdict::Allowed;
         }
         if exact_block {
             return SenderVerdict::Blocked;
         }
-        let dom_allow = self.allow.iter().any(|e| e == domain);
-        let dom_block = self.block.iter().any(|e| e == domain);
+        let dom_allow = self
+            .allow
+            .binary_search_by(|e| e.as_str().cmp(domain))
+            .is_ok();
+        let dom_block = self
+            .block
+            .binary_search_by(|e| e.as_str().cmp(domain))
+            .is_ok();
         if dom_allow {
             SenderVerdict::Allowed
         } else if dom_block {
@@ -762,6 +774,27 @@ mod tests {
         let back = FollowUpQueue::deserialize(&q2.serialize());
         assert_eq!(back.len(), 1);
         assert_eq!(back.pending()[0].subject, "Hi there");
+    }
+
+    #[test]
+    fn chief0741_sender_list_sorted_binary_search_at_cap() {
+        // Sorted insertion + binary-search verdict:
+        // precedence and cap behaviour at 1024 rules,
+        // inserted in reverse order.
+        let mut list = SenderList::new();
+        for i in (0..MAX_SENDER_RULES).rev() {
+            assert!(list.block(&format!("user{i}@spam{i}.example")));
+        }
+        assert!(!list.block("overflow@spam.example"));
+        assert!(list.block("user0@spam0.example"), "duplicate still true at cap");
+        assert_eq!(list.verdict("user512@spam512.example"), SenderVerdict::Blocked);
+        assert_eq!(list.verdict("other@spam512.example"), SenderVerdict::Neutral);
+        assert!(list.allow("spam512.example"));
+        assert_eq!(list.verdict("other@spam512.example"), SenderVerdict::Allowed);
+        // Exact block still beats the domain allow.
+        assert_eq!(list.verdict("user512@spam512.example"), SenderVerdict::Blocked);
+        let back = SenderList::deserialize(&list.serialize());
+        assert_eq!(back, list);
     }
 
     #[test]

@@ -565,6 +565,41 @@ fn unfold(text: &str) -> Vec<String> {
     lines
 }
 
+/// Merge one EXDATE/RDATE line's parsed dates into the
+/// target list. The target is sorted after every line
+/// (it starts empty in the parser), so membership is a
+/// binary search and the merge is linear: rebuilding a
+/// HashSet of the whole target and re-sorting it per
+/// line made a hostile document of duplicate-date lines
+/// quadratic in the cap (1024) per line. Pre-existing
+/// entries (even duplicates) are kept, each new date is
+/// added once, result sorted -- exactly as before. A
+/// line adding nothing leaves the target untouched.
+pub(crate) fn merge_recurrence_dates(target: &mut Vec<DateTime>, mut dates: Vec<DateTime>) {
+    dates.sort_unstable();
+    dates.dedup();
+    dates.retain(|d| target.binary_search(d).is_err());
+    if dates.is_empty() {
+        return;
+    }
+    if target.is_empty() {
+        *target = dates;
+        return;
+    }
+    let old = std::mem::take(target);
+    target.reserve(old.len() + dates.len());
+    let mut old = old.into_iter().peekable();
+    let mut new = dates.into_iter().peekable();
+    loop {
+        match (old.peek(), new.peek()) {
+            (Some(&o), Some(&n)) if n < o => target.push(new.next().unwrap()),
+            (Some(_), _) => target.push(old.next().unwrap()),
+            (None, Some(_)) => target.push(new.next().unwrap()),
+            (None, None) => break,
+        }
+    }
+}
+
 /// Parse every `VTODO` in a `VCALENDAR` document (or a bare
 /// `VTODO`). Bounded; malformed tasks without UID+SUMMARY are
 /// skipped, never half-imported. `calendar_id` is stamped on
@@ -701,19 +736,7 @@ pub fn parse_tasks(text: &str, calendar_id: &str) -> Vec<Task> {
                         } else {
                             &mut task.rdates
                         };
-                        // Set membership, not a rescan per
-                        // date; pre-existing entries (even
-                        // duplicates) are kept, first
-                        // occurrence of each new date wins,
-                        // then sorted as before.
-                        let mut seen: std::collections::HashSet<DateTime> =
-                            target.iter().copied().collect();
-                        for d in dates {
-                            if seen.insert(d) {
-                                target.push(d);
-                            }
-                        }
-                        target.sort();
+                        merge_recurrence_dates(target, dates);
                     }
                     _ => push_extra(task, &line),
                 }
@@ -1128,7 +1151,12 @@ pub fn task_dependency_cycles(tasks: &[Task]) -> Vec<Vec<String>> {
     // quadratic on a long dependency chain with many
     // back edges. Discovery order and the 64-cycle cap
     // are unchanged.
-    let mut seen_cycles: std::collections::HashSet<Vec<String>> = std::collections::HashSet::new();
+    // Dedupe key is the stack slice itself (borrowed uids):
+    // the reported cycle is that slice plus its first uid
+    // repeated, so slice identity is cycle identity.
+    // Materialising a Vec<String> per back edge cloned the
+    // whole path even for duplicates and after the cap.
+    let mut seen_cycles: std::collections::HashSet<Vec<&str>> = std::collections::HashSet::new();
     #[allow(clippy::too_many_arguments)]
     fn dfs<'a>(
         node: &'a str,
@@ -1137,7 +1165,7 @@ pub fn task_dependency_cycles(tasks: &[Task]) -> Vec<Vec<String>> {
         stack: &mut Vec<&'a str>,
         stack_pos: &mut std::collections::HashMap<&'a str, usize>,
         cycles: &mut Vec<Vec<String>>,
-        seen_cycles: &mut std::collections::HashSet<Vec<String>>,
+        seen_cycles: &mut std::collections::HashSet<Vec<&'a str>>,
     ) {
         marks.insert(node, Mark::Visiting);
         stack_pos.insert(node, stack.len());
@@ -1149,12 +1177,23 @@ pub fn task_dependency_cycles(tasks: &[Task]) -> Vec<Vec<String>> {
                 }
                 match marks.get(next) {
                     Some(Mark::Visiting) => {
-                        if let Some(&pos) = stack_pos.get(next) {
-                            let mut cycle: Vec<String> =
-                                stack[pos..].iter().map(|n| n.to_string()).collect();
-                            cycle.push(next.to_string());
-                            if cycles.len() < 64 && seen_cycles.insert(cycle.clone()) {
-                                cycles.push(cycle);
+                        // Cap first: past 64 nothing is
+                        // recorded, so a hostile graph with
+                        // many back edges over a long chain
+                        // must not pay path-length work per
+                        // edge. Under the cap, dedupe hashes
+                        // the borrowed stack slice; strings
+                        // are cloned only for an accepted
+                        // cycle. Discovery order unchanged.
+                        if cycles.len() < 64 {
+                            if let Some(&pos) = stack_pos.get(next) {
+                                if !seen_cycles.contains(&stack[pos..]) {
+                                    seen_cycles.insert(stack[pos..].to_vec());
+                                    let mut cycle: Vec<String> =
+                                        stack[pos..].iter().map(|n| n.to_string()).collect();
+                                    cycle.push(next.to_string());
+                                    cycles.push(cycle);
+                                }
                             }
                         }
                     }
@@ -1883,6 +1922,49 @@ mod tests {
             task_dependency_cycles(&[selfish]),
             vec![vec!["self".to_string(), "self".to_string()]]
         );
+    }
+
+    #[test]
+    fn chief0741_dependency_cycles_exact_order_and_duplicates() {
+        // Slice-keyed dedupe + cap-first: exact discovery
+        // order, duplicate back edges, and a second cycle
+        // sharing a node are pinned.
+        let rel = |uid: &str| TaskRelation {
+            reltype: TaskRelType::DependsOn,
+            uid: uid.into(),
+        };
+        let mut a = Task::new("a", "c", "A");
+        a.relations = vec![rel("b"), rel("b")];
+        let mut b = Task::new("b", "c", "B");
+        b.relations = vec![rel("a"), rel("a"), rel("c")];
+        let mut c = Task::new("c", "c", "C");
+        c.relations = vec![rel("b"), rel("c")];
+        assert_eq!(
+            task_dependency_cycles(&[a, b, c]),
+            vec![
+                vec!["a".to_string(), "b".to_string(), "a".to_string()],
+                vec!["b".to_string(), "c".to_string(), "b".to_string()],
+                vec!["c".to_string(), "c".to_string()],
+            ]
+        );
+    }
+
+    #[test]
+    fn chief0741_task_exdate_many_duplicate_lines() {
+        // Binary-search merge: thousands of duplicate
+        // EXDATE lines add nothing and stay sorted; a
+        // later new date merges in order.
+        let mut doc = String::from(
+            "BEGIN:VTODO\r\nUID:t1\r\nSUMMARY:T\r\nEXDATE:20261203T090000,20261201T090000\r\n",
+        );
+        for _ in 0..5_000 {
+            doc.push_str("EXDATE:20261201T090000,20261203T090000,20261201T090000\r\n");
+        }
+        doc.push_str("EXDATE:20261202T090000\r\nEND:VTODO\r\n");
+        let tasks = parse_tasks(&doc, "c");
+        assert_eq!(tasks[0].exdates.len(), 3);
+        assert!(tasks[0].exdates.windows(2).all(|w| w[0] < w[1]));
+        assert!(tasks[0].extra.is_empty(), "{:?}", tasks[0].extra);
     }
 
     #[test]

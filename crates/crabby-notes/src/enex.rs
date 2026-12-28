@@ -55,8 +55,8 @@ use crate::model::{
     civil_from_unix, normalize_tag, unix_from_civil, Attachment, Id, Note, Reminder, Store,
 };
 use crate::persist::{
-    has_multiple_links, import_into, open_regular, safe_attachment_rel, ImportedAttachment,
-    ImportedNote,
+    has_multiple_links, import_into_indexed, open_regular, safe_attachment_rel, ImportIndexes,
+    ImportedAttachment, ImportedNote,
 };
 
 /// Largest ENEX document accepted in one parse.
@@ -141,6 +141,42 @@ pub struct EnexImport {
     /// Non-fatal losses, named (e.g. a resource with an
     /// unsupported encoding was skipped, never silently).
     pub warnings: Vec<String>,
+}
+
+/// Most ENEX warnings kept verbatim. Each warning
+/// interpolates the note title (up to 4 KiB), and a hostile
+/// document within every other cap (10k notes x 256 bad
+/// resources) could mint millions of them -- tens of GB of
+/// formatted strings from a 128 MiB input. Past the cap,
+/// warnings are counted, not formatted, and one summary
+/// entry names the suppressed count; small inputs keep
+/// their exact warning text and order.
+const MAX_ENEX_WARNINGS: usize = 1_000;
+
+#[derive(Default)]
+struct WarningBudget {
+    kept: Vec<String>,
+    suppressed: usize,
+}
+
+impl WarningBudget {
+    fn push(&mut self, make: impl FnOnce() -> String) {
+        if self.kept.len() < MAX_ENEX_WARNINGS {
+            self.kept.push(make());
+        } else {
+            self.suppressed += 1;
+        }
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        if self.suppressed > 0 {
+            self.kept.push(format!(
+                "{} further ENEX warnings suppressed",
+                self.suppressed
+            ));
+        }
+        self.kept
+    }
 }
 
 // ---------- minimal bounded XML tokenizer ----------
@@ -1251,11 +1287,11 @@ fn render_table(table: &Node, resources: &ResourceIndex<'_>) -> Option<String> {
 fn enml_to_markdown(
     content: &str,
     resources: &[EnexResource],
-    warnings: &mut Vec<String>,
+    warnings: &mut WarningBudget,
     title: &str,
 ) -> String {
     if content.len() > MAX_ENML_BYTES {
-        warnings.push(format!(
+        warnings.push(|| format!(
             "note {title:?}: ENML over {MAX_ENML_BYTES} bytes, truncated"
         ));
     }
@@ -1278,7 +1314,7 @@ fn enml_to_markdown(
             out.trim().to_string()
         }
         Err(e) => {
-            warnings.push(format!(
+            warnings.push(|| format!(
                 "note {title:?}: ENML not parseable ({e}); kept as plain text"
             ));
             // Strip tags with the tokenizer, best effort.
@@ -1371,6 +1407,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
         )));
     }
     let mut import = EnexImport::default();
+    let mut warnings = WarningBudget::default();
     let mut total_resource_bytes: usize = 0;
     for note in note_nodes {
         let raw_title = note
@@ -1379,7 +1416,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| "Untitled note".to_string());
         if raw_title.len() > MAX_TITLE_BYTES {
-            import.warnings.push(format!(
+            warnings.push(|| format!(
                 "note title over {MAX_TITLE_BYTES} bytes, truncated"
             ));
         }
@@ -1392,7 +1429,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
         tags.sort();
         tags.dedup();
         if tags.len() > MAX_TAGS_PER_NOTE {
-            import.warnings.push(format!(
+            warnings.push(|| format!(
                 "note {title:?}: more than {MAX_TAGS_PER_NOTE} tags, extras dropped"
             ));
             tags.truncate(MAX_TAGS_PER_NOTE);
@@ -1401,9 +1438,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
             let node = note.first(name)?;
             let parsed = parse_enex_date(&node.text());
             if parsed.is_none() {
-                import
-                    .warnings
-                    .push(format!("note {title:?}: {name} date unparseable, dropped"));
+                warnings.push(|| format!("note {title:?}: {name} date unparseable, dropped"));
             }
             parsed
         };
@@ -1417,7 +1452,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
             .and_then(|u| {
                 let safe = safe_link_target(&u);
                 if safe.is_none() {
-                    import.warnings.push(format!(
+                    warnings.push(|| format!(
                         "note {title:?}: source-url dropped (not http/https/mailto)"
                     ));
                 }
@@ -1426,7 +1461,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
         let reminder = attrs.and_then(|a| {
             let node = a.first("reminder-time")?;
             let Some(at) = parse_enex_date(&node.text()) else {
-                import.warnings.push(format!(
+                warnings.push(|| format!(
                     "note {title:?}: reminder-time unparseable, dropped"
                 ));
                 return None;
@@ -1435,7 +1470,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
             if done {
                 None
             } else if !crate::model::valid_reminder_at(at) {
-                import.warnings.push(format!(
+                warnings.push(|| format!(
                     "note {title:?}: reminder-time out of range, dropped"
                 ));
                 None
@@ -1464,7 +1499,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
                     if valid_mime(&raw) {
                         raw
                     } else {
-                        import.warnings.push(format!(
+                        warnings.push(|| format!(
                             "note {title:?}: resource {} mime {raw:?} invalid,                              recorded as application/octet-stream",
                             idx + 1
                         ));
@@ -1474,7 +1509,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
                 None => "application/octet-stream".to_string(),
             };
             let Some(data) = res.first("data") else {
-                import.warnings.push(format!(
+                warnings.push(|| format!(
                     "note {title:?}: resource {} has no data, skipped",
                     idx + 1
                 ));
@@ -1482,7 +1517,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
             };
             let encoding = data.attr("encoding").unwrap_or("base64");
             if !encoding.eq_ignore_ascii_case("base64") {
-                import.warnings.push(format!(
+                warnings.push(|| format!(
                     "note {title:?}: resource {} encoding {encoding:?} unsupported, skipped",
                     idx + 1
                 ));
@@ -1515,7 +1550,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
         }
 
         let content = note.first("content").map(|n| n.text()).unwrap_or_default();
-        let mut body = enml_to_markdown(&content, &resources, &mut import.warnings, &title);
+        let mut body = enml_to_markdown(&content, &resources, &mut warnings, &title);
         if let Some(url) = &source_url {
             if !body.is_empty() {
                 body.push_str("\n\n");
@@ -1533,6 +1568,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
             resources,
         });
     }
+    import.warnings = warnings.finish();
     Ok(import)
 }
 
@@ -1677,15 +1713,10 @@ pub fn import_enex_to_dir(
         warnings: parsed.warnings,
         ..Default::default()
     };
-    // First note position per id, indexed once and extended
-    // as imports append (see persist's markdown import):
-    // scanning the store per imported note was quadratic.
+    // Batch import indexes, extended as imports append
+    // (see persist): per-note store scans were quadratic.
     // A pre-existing duplicate id still resolves first.
-    let mut first_pos_by_id: HashMap<crate::model::Id, usize> =
-        HashMap::with_capacity(store.notes.len());
-    for (i, existing) in store.notes.iter().enumerate() {
-        first_pos_by_id.entry(existing.id).or_insert(i);
-    }
+    let mut indexes = ImportIndexes::new(store);
     for note in parsed.notes {
         let mut imported_attachments: Vec<ImportedAttachment> = Vec::new();
         let mut hashes: Vec<(String, String, String)> = Vec::new(); // (rel path, sha, mime)
@@ -1714,7 +1745,7 @@ pub fn import_enex_to_dir(
             report.resource_bytes += res.bytes.len() as u64;
         }
         let body = rewrite_attachment_embeds(&note.body_markdown, &renames);
-        let id = import_into(
+        let id = import_into_indexed(
             store,
             ImportedNote {
                 title: note.title,
@@ -1729,10 +1760,13 @@ pub fn import_enex_to_dir(
                 reminder: note.reminder,
             },
             now,
+            &mut indexes,
         );
-        // import_into registers metadata; stamp the integrity
+        // import_into_indexed registers metadata; stamp the integrity
         // hash and true MIME from the bytes we just wrote.
-        let note_pos = *first_pos_by_id.entry(id).or_insert(store.notes.len() - 1);
+        let note_pos = indexes
+            .note_position(id)
+            .unwrap_or(store.notes.len() - 1);
         {
             let stored = &mut store.notes[note_pos];
             // First hash wins (as the linear find did), indexed
@@ -2025,7 +2059,7 @@ fn export_enex_capped(
     total_resource_cap: usize,
     read_attachment: &dyn Fn(&Attachment) -> Option<Vec<u8>>,
 ) -> (String, Vec<String>) {
-    let mut warnings = Vec::new();
+    let mut warnings = WarningBudget::default();
     let mut total_resource_bytes: usize = 0;
     let mut out = String::new();
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -2044,7 +2078,7 @@ fn export_enex_capped(
         let mut seen_hashes: HashSet<String> = HashSet::new();
         for att in &note.attachments {
             match read_attachment(att) {
-                Some(bytes) if bytes.len() > MAX_ENEX_RESOURCE_BYTES => warnings.push(format!(
+                Some(bytes) if bytes.len() > MAX_ENEX_RESOURCE_BYTES => warnings.push(|| format!(
                     "note {:?}: attachment {} over the {MAX_ENEX_RESOURCE_BYTES}-byte \
                      ENEX resource cap, exported without resource",
                     note.display_title(),
@@ -2058,7 +2092,7 @@ fn export_enex_capped(
                         media.push((att.relative_path.clone(), hash, att.mime.clone()));
                     } else if total_resource_bytes.saturating_add(bytes.len()) > total_resource_cap
                     {
-                        warnings.push(format!(
+                        warnings.push(|| format!(
                             "note {:?}: attachment {} over the {total_resource_cap}-byte \
                              aggregate ENEX resource cap, exported without resource",
                             note.display_title(),
@@ -2071,7 +2105,7 @@ fn export_enex_capped(
                         resources.push((att, bytes));
                     }
                 }
-                None => warnings.push(format!(
+                None => warnings.push(|| format!(
                     "note {:?}: attachment {} bytes unavailable, exported without resource",
                     note.display_title(),
                     att.file_name
@@ -2121,7 +2155,7 @@ fn export_enex_capped(
         out.push_str("</note>\n");
     }
     out.push_str("</en-export>\n");
-    (out, warnings)
+    (out, warnings.finish())
 }
 
 #[cfg(test)]
@@ -2374,6 +2408,38 @@ mod tests {
             back.body_markdown
         );
         assert_eq!(back.created_at, Some(note.created_at));
+    }
+
+    #[test]
+    fn chief0741_enex_warnings_budget_caps_amplification() {
+        // 20 notes x 256 resources, each invalid-mime and
+        // dataless (2 warnings each, title interpolated):
+        // kept warnings cap at MAX_ENEX_WARNINGS plus one
+        // exact suppressed-count summary.
+        let title = "t".repeat(4_000);
+        let mut doc = String::from("<en-export>");
+        for _ in 0..20 {
+            doc.push_str(&format!(
+                "<note><title>{title}</title><content><![CDATA[<en-note/>]]></content>"
+            ));
+            for _ in 0..256 {
+                doc.push_str("<resource><mime>!</mime></resource>");
+            }
+            doc.push_str("</note>");
+        }
+        doc.push_str("</en-export>");
+        let import = parse_enex(&doc).unwrap();
+        assert_eq!(import.notes.len(), 20);
+        assert_eq!(import.warnings.len(), MAX_ENEX_WARNINGS + 1);
+        assert_eq!(
+            import.warnings.last().map(String::as_str),
+            Some("9240 further ENEX warnings suppressed")
+        );
+        assert!(import.warnings[0].contains("resource 1 mime"));
+        // Small input: exact warnings, no summary.
+        let doc = "<en-export><note><title>t</title><content><![CDATA[<en-note/>]]></content>                   <resource><mime>!</mime></resource></note></en-export>";
+        let import = parse_enex(doc).unwrap();
+        assert_eq!(import.warnings.len(), 2, "{:?}", import.warnings);
     }
 
     #[test]
@@ -2705,8 +2771,9 @@ mod tests {
         assert!(content.len() > MAX_ENML_BYTES);
         assert!(!content.is_char_boundary(MAX_ENML_BYTES));
 
-        let mut warnings = Vec::new();
+        let mut warnings = WarningBudget::default();
         let body = enml_to_markdown(&content, &[], &mut warnings, "big");
+        let warnings = warnings.finish();
         // Truncation is named; the now-unclosed markup also
         // degrades to plain text with its own named warning.
         assert!(
