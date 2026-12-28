@@ -433,17 +433,14 @@ impl PivotTable {
         }
         head
     }
-    fn row_cells(&self, row: &PivotRow) -> Vec<String> {
+    fn row_cells(&self, row_index: usize, row: &PivotRow) -> Vec<String> {
         let mut cells = row.key.clone();
         for (i, cell) in row.cells.iter().enumerate() {
             cells.push(match cell {
-                Some(v) if self.percent_of_total => match self.percent_of_grand(
-                    self.rows
-                        .iter()
-                        .position(|r| std::ptr::eq(r, row))
-                        .unwrap_or(0),
-                    i,
-                ) {
+                // Callers pass the row index: recovering it
+                // with a pointer scan per cell was quadratic
+                // in rows x cells for percent-of-total tables.
+                Some(v) if self.percent_of_total => match self.percent_of_grand(row_index, i) {
                     Some(p) => format!("{:.1}%", p * 100.0),
                     None => format_number(*v),
                 },
@@ -513,8 +510,8 @@ impl PivotTable {
     pub fn render_text(&self) -> Result<String, String> {
         self.check_renderable()?;
         let mut table: Vec<Vec<String>> = vec![self.header_cells()];
-        for row in &self.rows {
-            table.push(self.row_cells(row));
+        for (index, row) in self.rows.iter().enumerate() {
+            table.push(self.row_cells(index, row));
         }
         if self.show_grand_total {
             let mut total = vec!["Grand Total".to_string()];
@@ -577,8 +574,8 @@ impl PivotTable {
             out.push('\n');
         };
         push(self.header_cells());
-        for row in &self.rows {
-            push(self.row_cells(row));
+        for (index, row) in self.rows.iter().enumerate() {
+            push(self.row_cells(index, row));
         }
         if self.show_grand_total {
             let mut total = vec!["Grand Total".to_string()];
@@ -2413,6 +2410,22 @@ mod tests {
         assert_eq!(table.rows[0].key, vec!["East"]);
         assert_eq!(table.percent_of_grand(0, 0), Some(0.6));
         assert!(table.render_text().unwrap().contains("60.0%"));
+    }
+
+    #[test]
+    fn chief0741_percent_rows_render_by_index() {
+        // Each row's percent comes from its own index, in
+        // both renderers, not a per-cell pointer scan.
+        let mut spec = PivotSpec::new(vec![0], 3, PivotAgg::Sum);
+        spec.sort = PivotSort::ValueDesc;
+        spec.percent_of_total = true;
+        let table = build_pivot(&headers(), &sample(), &spec).unwrap();
+        let text = table.render_text().unwrap();
+        assert!(text.contains("60.0%"), "{text}");
+        assert!(text.contains("40.0%"), "{text}");
+        let csv = table.to_csv().unwrap();
+        assert!(csv.contains("60.0%"), "{csv}");
+        assert!(csv.contains("40.0%"), "{csv}");
     }
 
     #[test]

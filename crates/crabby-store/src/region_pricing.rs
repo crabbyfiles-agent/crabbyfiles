@@ -111,9 +111,12 @@ impl RegionPrice {
         }
         Ok(())
     }
-    /// Converted estimate in base-currency cents.
+    /// Converted estimate in base-currency cents. Pub
+    /// fields may bypass `validate`'s bounds, so saturate
+    /// instead of wrapping a huge hand-built price/rate
+    /// back to a small estimate.
     pub fn converted_cents(&self) -> u64 {
-        (self.price_cents as u128 * self.rate_milli as u128 / 1000) as u64
+        u64::try_from(self.price_cents as u128 * self.rate_milli as u128 / 1000).unwrap_or(u64::MAX)
     }
     /// Spec: `app-id|region|currency|price-cents|tax(yes/no)|available(yes/no)|rate-milli`.
     pub fn parse_spec(spec: &str) -> Result<RegionPrice, String> {
@@ -376,7 +379,11 @@ impl RegionPricingBook {
             }
             let converted: Vec<u64> = mine.iter().map(|e| e.converted_cents()).collect();
             if let (Some(min), Some(max)) = (converted.iter().min(), converted.iter().max()) {
-                if *min > 0 && *max > min * 6 / 5 {
+                // `max > min * 6 / 5` in u128: the u64 form
+                // overflowed for hand-built huge estimates.
+                // Exact equivalence: max > floor(6*min/5)
+                // iff 5*max > 6*min for integers.
+                if *min > 0 && *max as u128 * 5 > *min as u128 * 6 {
                     lines.push(format!(
                         "variance: {app:?} converted estimates span {} to {} (over 20 percent)",
                         money(*min, &self.base_currency),
@@ -728,5 +735,47 @@ mod tests {
         other.region = "FR".into();
         book.entries.push(other);
         book.validate().unwrap();
+    }
+    #[test]
+    fn chief0741_converted_cents_saturates_and_variance_exact() {
+        let price = |cents: u64, rate_milli: u64| RegionPrice {
+            app_id: "com.example.app".into(),
+            region: "US".into(),
+            currency: "USD".into(),
+            price_cents: cents,
+            tax_inclusive: false,
+            available: true,
+            rate_milli,
+        };
+        assert_eq!(price(1999, 1080).converted_cents(), 2158);
+        assert_eq!(price(u64::MAX, u64::MAX).converted_cents(), u64::MAX);
+        // Variance boundary unchanged: exactly +20% is not
+        // over, one cent past it is, at huge magnitudes too.
+        let book = |max_cents: u64| RegionPricingBook {
+            entries: vec![
+                price(1_000_000_000_000, 1000),
+                RegionPrice {
+                    region: "DE".into(),
+                    ..price(max_cents, 1000)
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(
+            !book(1_200_000_000_000)
+                .findings()
+                .iter()
+                .any(|l| l.contains("variance")),
+            "{:?}",
+            book(1_200_000_000_000).findings()
+        );
+        assert!(
+            book(1_200_000_000_001)
+                .findings()
+                .iter()
+                .any(|l| l.contains("variance")),
+            "{:?}",
+            book(1_200_000_000_001).findings()
+        );
     }
 }

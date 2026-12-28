@@ -4395,12 +4395,49 @@ impl Sheet {
     /// cells are scanned unless a rule forbids blanks, in
     /// which case its whole range is scanned (bounded by the
     /// rule range cap).
+    /// Cells in a declared inclusive range; 0 for an
+    /// inverted range (which contains nothing, and whose
+    /// row loop alone could otherwise spin over the grid).
+    fn declared_range_cells(lo: CellAddr, hi: CellAddr) -> u64 {
+        if lo.col > hi.col || lo.row > hi.row {
+            return 0;
+        }
+        u64::from(hi.col - lo.col + 1) * u64::from(hi.row - lo.row + 1)
+    }
     pub fn dv_invalid_cells(&self, limit: usize) -> (Vec<CellAddr>, usize) {
         let mut out = Vec::new();
         let mut total = 0usize;
         let mut seen: HashSet<CellAddr> = HashSet::new();
         for rule in &self.dv_rules {
+            if Self::declared_range_cells(rule.lo, rule.hi) == 0 {
+                continue;
+            }
             if rule.allow_blank {
+                // Scan whichever domain is smaller: a tiny
+                // rule on a huge sheet must not walk every
+                // cell, and a huge declared range must not
+                // walk the grid. The range path still only
+                // judges present cells, exactly as the
+                // cell-key scan did.
+                let area = Self::declared_range_cells(rule.lo, rule.hi);
+                if area > 0 && area <= self.cells.len() as u64 {
+                    for row in rule.lo.row..=rule.hi.row {
+                        for col in rule.lo.col..=rule.hi.col {
+                            let addr = CellAddr::new(col, row);
+                            if !self.cells.contains_key(&addr) || seen.contains(&addr) {
+                                continue;
+                            }
+                            if self.dv_violation(addr, None).is_some() {
+                                seen.insert(addr);
+                                total += 1;
+                                if out.len() < limit {
+                                    out.push(addr);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 for addr in self.cells.keys() {
                     if !rule.contains(*addr) || seen.contains(addr) {
                         continue;
@@ -4434,16 +4471,39 @@ impl Sheet {
         out.sort_by_key(|a| (a.row, a.col));
         (out, total)
     }
+    /// True when scanning a CF rule's declared range is no
+    /// more work than scanning the whole value cache. Both
+    /// domains are needed: a rule pushed directly into the
+    /// pub `cf_rules` (bypassing the range cap at
+    /// `add_cf_rule`) must not force a whole-grid scan, and
+    /// a tiny rule on a huge sheet must not scan every
+    /// cached cell per evaluation.
+    fn cf_scan_range(&self, rule: &CfRule) -> bool {
+        let area = Self::declared_range_cells(rule.lo, rule.hi);
+        area > 0 && area <= self.cache.len() as u64
+    }
     /// Numeric values inside a rule range (finite only).
     fn cf_numbers(&self, rule: &CfRule) -> Vec<f64> {
-        // Iterate the value cache instead of the declared
-        // range: `value` reads only the cache, so empty
-        // range cells contribute nothing, and a rule pushed
-        // directly into the pub `cf_rules` (bypassing the
-        // range cap at `add_cf_rule`) cannot force a
-        // whole-grid scan per aggregate evaluation. Sorted
-        // back into the old row-major order so float sums
+        // `value` reads only the cache, so empty range cells
+        // contribute nothing on either path. Row-major order
+        // on both (the cache path sorts back), so float sums
         // and thresholds see identical input order.
+        if Self::declared_range_cells(rule.lo, rule.hi) == 0 {
+            return Vec::new();
+        }
+        if self.cf_scan_range(rule) {
+            let mut found = Vec::new();
+            for row in rule.lo.row..=rule.hi.row {
+                for col in rule.lo.col..=rule.hi.col {
+                    if let CellValue::Number(n) = self.value(CellAddr::new(col, row)) {
+                        if n.is_finite() {
+                            found.push(n);
+                        }
+                    }
+                }
+            }
+            return found;
+        }
         let mut found: Vec<(u32, u32, f64)> = self
             .cache
             .iter()
@@ -4523,15 +4583,29 @@ impl Sheet {
                     return false;
                 }
                 let key = cf_value_key(&value);
-                // Cache iteration, not the declared range
+                // Smaller of declared range / value cache
                 // (see `cf_numbers`); the empty key is
-                // distinct from every present value's key.
+                // distinct from every present value's key, so
+                // empty range cells never count.
                 let mut count = 0usize;
-                for (addr, cached) in &self.cache {
-                    if rule.contains(*addr) && cf_value_key(cached) == key {
-                        count += 1;
-                        if count > 1 {
-                            break; // both answers decided
+                if self.cf_scan_range(rule) {
+                    'range: for row in rule.lo.row..=rule.hi.row {
+                        for col in rule.lo.col..=rule.hi.col {
+                            if cf_value_key(&self.value(CellAddr::new(col, row))) == key {
+                                count += 1;
+                                if count > 1 {
+                                    break 'range; // both answers decided
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (addr, cached) in &self.cache {
+                        if rule.contains(*addr) && cf_value_key(cached) == key {
+                            count += 1;
+                            if count > 1 {
+                                break; // both answers decided
+                            }
                         }
                     }
                 }
@@ -4843,9 +4917,20 @@ impl Sheet {
             CfKind::Duplicate { unique } => {
                 let mut freq: std::collections::HashMap<String, usize> =
                     std::collections::HashMap::new();
-                for (addr, v) in &self.cache {
-                    if rule.contains(*addr) && !matches!(v, CellValue::Empty) {
-                        *freq.entry(cf_value_key(v)).or_default() += 1;
+                if self.cf_scan_range(rule) {
+                    for row in rule.lo.row..=rule.hi.row {
+                        for col in rule.lo.col..=rule.hi.col {
+                            let v = self.value(CellAddr::new(col, row));
+                            if !matches!(v, CellValue::Empty) {
+                                *freq.entry(cf_value_key(&v)).or_default() += 1;
+                            }
+                        }
+                    }
+                } else {
+                    for (addr, v) in &self.cache {
+                        if rule.contains(*addr) && !matches!(v, CellValue::Empty) {
+                            *freq.entry(cf_value_key(v)).or_default() += 1;
+                        }
                     }
                 }
                 return freq
@@ -4890,12 +4975,17 @@ impl Sheet {
         }
         // Every non-Formula kind matches only present
         // (cached) values -- empties match nothing -- so
-        // count over the cache instead of the declared
-        // range. A Formula rule can match empty cells
-        // address-by-address, so it keeps the range scan
-        // (bounded by the range cap for rules added through
-        // `add_cf_rule`).
-        if matches!(rule.kind, CfKind::Formula(_)) {
+        // count over whichever of the declared range and
+        // the cache is smaller. A Formula rule can match
+        // empty cells address-by-address, so it keeps the
+        // range scan (bounded by the range cap for rules
+        // added through `add_cf_rule` / `add_cf_rule_quiet`,
+        // the only push sites; a directly constructed
+        // over-cap Formula rule remains the caller's).
+        if Self::declared_range_cells(rule.lo, rule.hi) == 0 {
+            return 0;
+        }
+        if matches!(rule.kind, CfKind::Formula(_)) || self.cf_scan_range(rule) {
             let mut count = 0;
             for row in rule.lo.row..=rule.hi.row {
                 for col in rule.lo.col..=rule.hi.col {
@@ -22280,5 +22370,57 @@ mod lane3_pinning_tests {
             stop_if_true: false,
         };
         assert_eq!(s.cf_match_count(&formula), 3);
+    }
+
+    #[test]
+    fn chief0741_small_cf_and_dv_rules_on_large_sheet() {
+        // Many cached cells outside a tiny rule range: the
+        // range domain is scanned, results identical to the
+        // cache domain, empties inside the range match
+        // nothing for non-Formula kinds.
+        let mut s = Sheet::new("t");
+        let a = |t: &str| CellAddr::parse(t).unwrap();
+        s.set(a("A1"), "5");
+        s.set(a("A2"), "5");
+        s.set(a("B1"), "9");
+        for row in 0..200u32 {
+            s.set(CellAddr::new(10, row), "5");
+        }
+        let small = |kind: CfKind| CfRule {
+            lo: a("A1"),
+            hi: a("B2"),
+            kind,
+            style: CfStyle::default(),
+            stop_if_true: false,
+        };
+        assert_eq!(
+            s.cf_match_count(&small(CfKind::Duplicate { unique: false })),
+            2
+        );
+        assert_eq!(
+            s.cf_match_count(&small(CfKind::Duplicate { unique: true })),
+            1
+        );
+        assert_eq!(
+            s.cf_match_count(&small(CfKind::AboveAverage {
+                below: false,
+                equal: false
+            })),
+            1
+        );
+        assert!(s.cf_matches(&small(CfKind::Duplicate { unique: false }), a("A1")));
+        assert!(!s.cf_matches(&small(CfKind::Duplicate { unique: false }), a("B1")));
+        // CellIs over A1:B2 (B2 empty): only the 9 exceeds 6.
+        let cell_is = CfRule::parse(">6 fill:AAAAAA", a("A1"), a("B2")).unwrap();
+        assert_eq!(s.cf_match_count(&cell_is), 1);
+        // DV: tiny allow-blank rule, one invalid inside,
+        // invalid-looking values outside are not judged.
+        assert!(s.add_dv_rule(DvRule::parse("whole between 1 10", a("A1"), a("B2")).unwrap()));
+        let (invalid, total) = s.dv_invalid_cells(10);
+        assert_eq!(total, 0, "{invalid:?}");
+        s.set(a("B2"), "99");
+        let (invalid, total) = s.dv_invalid_cells(10);
+        assert_eq!(total, 1);
+        assert_eq!(invalid, vec![a("B2")]);
     }
 }

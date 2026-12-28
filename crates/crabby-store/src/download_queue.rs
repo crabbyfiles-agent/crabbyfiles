@@ -247,17 +247,26 @@ impl DownloadQueue {
         if self.entries.len() >= MAX_QUEUE_ENTRIES {
             // Terminal entries must not brick the queue forever:
             // drop the oldest finished records to make room.
-            while self.entries.len() >= MAX_QUEUE_ENTRIES {
-                match self.entries.iter().position(|e| e.state.is_terminal()) {
-                    Some(pos) => {
-                        self.entries.remove(pos);
-                    }
-                    None => {
-                        return Err(format!(
-                            "download queue is full ({MAX_QUEUE_ENTRIES} entries)"
-                        ));
-                    }
+            // One retain pass instead of position+remove per
+            // eviction (quadratic on a hand-built over-cap
+            // queue, whose pub entries bypass the decode
+            // cap). Exactly the oldest `excess` terminal
+            // records drop, including on the full-queue
+            // error path, as the remove loop did.
+            let excess = self.entries.len() - (MAX_QUEUE_ENTRIES - 1);
+            let mut dropped = 0usize;
+            self.entries.retain(|e| {
+                if dropped < excess && e.state.is_terminal() {
+                    dropped += 1;
+                    false
+                } else {
+                    true
                 }
+            });
+            if self.entries.len() >= MAX_QUEUE_ENTRIES {
+                return Err(format!(
+                    "download queue is full ({MAX_QUEUE_ENTRIES} entries)"
+                ));
             }
         }
         let entry = QueueEntry {
@@ -1070,5 +1079,54 @@ mod store3_tests {
             DownloadQueue::decode(&at).unwrap_err(),
             "download-queue file is too large"
         );
+    }
+    #[test]
+    fn chief0741_over_cap_eviction_drops_oldest_terminal_only() {
+        let entry = |id: String, state: QueueState| QueueEntry {
+            app_id: id,
+            version: "1.0.0".into(),
+            total_bytes: 100,
+            downloaded_bytes: 0,
+            state,
+            integrity: IntegrityState::Unknown,
+            attempts: 0,
+            max_attempts: 3,
+            priority: 0,
+            enqueued_at: 0,
+            last_error: String::new(),
+        };
+        // Hand-built over-cap queue: exactly the oldest
+        // terminal records drop to make room, queued stay.
+        let mut q = DownloadQueue::default();
+        for i in 0..100 {
+            q.entries
+                .push(entry(format!("com.example.done{i}"), QueueState::Ready));
+        }
+        for i in 0..100 {
+            q.entries
+                .push(entry(format!("com.example.wait{i}"), QueueState::Queued));
+        }
+        q.enqueue("com.example.new", "1.0.0", 100, 0, 3, 10)
+            .unwrap();
+        assert_eq!(q.entries.len(), MAX_QUEUE_ENTRIES);
+        assert_eq!(q.entries[0].app_id, "com.example.done73");
+        assert_eq!(q.entries[27].app_id, "com.example.wait0");
+        assert_eq!(q.entries.last().unwrap().app_id, "com.example.new");
+        // Full of non-terminal work: error, with the few
+        // terminal records already dropped as before.
+        let mut q = DownloadQueue::default();
+        for i in 0..10 {
+            q.entries
+                .push(entry(format!("com.example.done{i}"), QueueState::Cancelled));
+        }
+        for i in 0..190 {
+            q.entries
+                .push(entry(format!("com.example.wait{i}"), QueueState::Queued));
+        }
+        assert!(q
+            .enqueue("com.example.new", "1.0.0", 100, 0, 3, 10)
+            .is_err());
+        assert_eq!(q.entries.len(), 190);
+        assert!(q.entries.iter().all(|e| e.state == QueueState::Queued));
     }
 }

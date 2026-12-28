@@ -449,10 +449,14 @@ impl JobDepsBook {
             .nodes
             .iter()
             .map(|n| {
+                // Hash-set dedup preserving first-seen order:
+                // a `contains` scan per dependency was
+                // quadratic in a node's dependency count.
+                let mut seen: HashSet<String> = HashSet::new();
                 let mut deps: Vec<String> = Vec::new();
                 for dep in &n.depends_on {
                     let d = dep.to_ascii_lowercase();
-                    if !deps.contains(&d) {
+                    if seen.insert(d.clone()) {
                         deps.push(d);
                     }
                 }
@@ -516,6 +520,16 @@ impl JobDepsBook {
             let mut remaining_deps: Vec<usize> = dep_folded.iter().map(|deps| deps.len()).collect();
             let mut is_placed = vec![false; self.nodes.len()];
             let mut is_dead = vec![false; self.nodes.len()];
+            // `dependents` spans every entry, blocked ones
+            // included, so wave admission must gate on
+            // runnable: decrementing a blocked entry into
+            // `ready` scheduled disabled jobs and, by
+            // reaching the placed count early, silently
+            // omitted runnable ones.
+            let mut is_runnable = vec![false; self.nodes.len()];
+            for &i in &runnable {
+                is_runnable[i] = true;
+            }
             let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
             for &i in &runnable {
                 by_name.entry(folded[i].as_str()).or_default().push(i);
@@ -530,6 +544,16 @@ impl JobDepsBook {
                     return Err("dependency graph cannot be ordered; refusing".into());
                 }
                 wave += 1;
+                // An entry queued earlier in a satisfied-name
+                // sweep can be marked dead later in that same
+                // sweep (its folded-name twin placed in the
+                // batch); retract it before taking the batch
+                // so the refusal still fires instead of
+                // scheduling the twin late.
+                ready.retain(|&i| is_runnable[i] && !is_dead[i] && !is_placed[i]);
+                if ready.is_empty() {
+                    return Err("dependency graph cannot be ordered; refusing".into());
+                }
                 ready.sort_unstable();
                 let batch = std::mem::take(&mut ready);
                 let names: Vec<String> = batch
@@ -559,9 +583,12 @@ impl JobDepsBook {
                     is_placed[i] = true;
                     placed.push(self.nodes[i].name.clone());
                 }
+                // Hash-set dedup preserving batch order: a
+                // `contains` scan was quadratic in wave width.
+                let mut satisfied_seen: HashSet<&str> = HashSet::new();
                 let mut satisfied_names: Vec<&str> = Vec::new();
                 for &i in &batch {
-                    if !satisfied_names.contains(&folded[i].as_str()) {
+                    if satisfied_seen.insert(folded[i].as_str()) {
                         satisfied_names.push(folded[i].as_str());
                     }
                 }
@@ -575,7 +602,7 @@ impl JobDepsBook {
                     }
                     if let Some(entries) = dependents.get(name) {
                         for &entry in entries {
-                            if is_placed[entry] || is_dead[entry] {
+                            if !is_runnable[entry] || is_placed[entry] || is_dead[entry] {
                                 continue;
                             }
                             remaining_deps[entry] -= 1;
@@ -1080,5 +1107,45 @@ mod lane3_pinning_tests {
         };
         let err = book.validate_graph().unwrap_err();
         assert!(err.contains("X -> y -> x"), "{err}");
+    }
+
+    #[test]
+    fn chief0741_blocked_and_dead_entries_never_enter_waves() {
+        let node = |name: &str, deps: &[&str], enabled: bool| JobNode {
+            name: name.into(),
+            depends_on: deps.iter().map(|d| d.to_string()).collect(),
+            group: String::new(),
+            est_minutes: 5,
+            enabled,
+        };
+        // Disabled B depends on A alongside runnable C, D:
+        // B is blocked-listed only, and D is not silently
+        // omitted by an early placed count.
+        let book = JobDepsBook {
+            nodes: vec![
+                node("A", &[], true),
+                node("B", &["A"], false),
+                node("C", &["A"], true),
+                node("D", &["C"], true),
+            ],
+        };
+        let text = book.order_plan().unwrap().join("\n");
+        assert!(text.contains("wave 1: A"), "{text}");
+        assert!(text.contains("wave 2: C"), "{text}");
+        assert!(text.contains("wave 3: D"), "{text}");
+        assert!(!text.contains("wave 2: B"), "{text}");
+        assert!(text.contains("blocked: \"B\" is disabled"), "{text}");
+        // Dead duplicate twin queued before it is marked
+        // dead in the same satisfied-name sweep (X before Y
+        // in batch order): the plan refuses, as the old
+        // placed-name filter did, instead of scheduling y.
+        let book = JobDepsBook {
+            nodes: vec![
+                node("X", &[], true),
+                node("Y", &[], true),
+                node("y", &["X"], true),
+            ],
+        };
+        assert!(book.order_plan().is_err());
     }
 }

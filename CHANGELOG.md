@@ -6,6 +6,47 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0741 cycle 2026-12-28 lane 4: Backup/Office/Store -- wave-admission fix and quadratic/overflow bundle
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Seeds the Remy post-merge must-fixes on #2321 first;
+semantics preserved except the wave-admission bug below,
+where the old (pre-#2321) refusal/blocked behaviour is
+restored.
+
+- Backup job deps: blocked and dead entries no longer leak
+  into wave placement (a disabled job could be scheduled
+  while a runnable job was silently omitted, and a dead
+  duplicate-folded-name twin could be scheduled instead of
+  refusing); ready admission gates on runnable-and-not-dead
+  with a retain-filter before each batch. Dependency dedup
+  and satisfied-name dedup use order-preserving hash sets
+  instead of quadratic `contains` scans.
+- Backup shared store: the retire chunk index is built
+  only when retirement was requested.
+- Office sheet: conditional-formatting aggregates
+  (`cf_numbers`, duplicate match/frequency, match count)
+  and data-validation invalid-cell scans iterate whichever
+  domain is smaller -- declared range area vs value cache /
+  cell set -- so a tiny rule on a huge sheet no longer
+  scans every cached cell, while a directly constructed
+  whole-grid rule still cannot force a grid scan.
+  Row-major order (float sums) and empty-cell semantics
+  unchanged; inverted ranges count nothing.
+- Office defined names: same-sheet overlap audit sweeps
+  the axis with the smaller peak active set instead of
+  pairwise checks; overlap lines keep global entry order.
+- Office pivot: percent-of-total rendering passes the row
+  index instead of a per-cell pointer scan (quadratic in
+  rows x cells).
+- Store download queue: over-cap eviction drops the oldest
+  terminal records in one retain pass instead of
+  position+remove per eviction (quadratic on a hand-built
+  over-cap queue); the full-queue error and its dropped
+  terminal records are unchanged.
+- Store region pricing: converted estimates saturate
+  instead of wrapping for hand-built huge price/rate, and
+  the variance check compares in u128 (exact +20%
 ### Chief 0741 lane 3: Mail/Calendar/Notes -- #2315 residuals + next quadratic bundle
 
 AI-assisted (AI:X chief lane, Muse), Roshan-directed.
@@ -167,7 +208,6 @@ and order exact) except where noted.
   pins, core, settings registry, settings snapshot, sound,
   devices, search overlay, settings search, and installed
   apps, plus the extended final-sigma and batched-purge
-  pins.
 
 ### Chief 0741 lane 1: Browser -- #2317 fix-forward residuals
 
