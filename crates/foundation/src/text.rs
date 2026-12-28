@@ -690,6 +690,12 @@ pub fn money(cents: u64, currency: &str) -> String {
     format!("{currency} {}.{:02}", cents / 100, cents % 100)
 }
 
+/// True for a canonical unsigned integer spelling: non-empty,
+/// ASCII digits only, no leading zero unless the value is `0`.
+pub fn plain_uint(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s.len() == 1 || !s.starts_with('0'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -698,8 +704,8 @@ mod tests {
         escape_field, escape_field_replace_chain, escape_pipe_comma_field, escape_pipe_field,
         find_bytes, finite_clamp, fold_line, hex_encode, is_format_char, json_quote, money,
         one_of_field, parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
-        parse_trimmed_canonical_u64_field, parse_u64_field, skip_ws, unescape_field, unhex,
-        url_encode, utf8_len, valid_record_text, valid_record_text_short, valid_store_text,
+        parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, skip_ws, unescape_field,
+        unhex, url_encode, utf8_len, valid_record_text, valid_record_text_short, valid_store_text,
         valid_store_text_short, wide, write_json_string, yes_no_field,
     };
 
@@ -1204,5 +1210,15 @@ mod tests {
         assert_eq!(money(5, "USD"), "USD 0.05");
         assert_eq!(money(100, "EUR"), "EUR 1.00");
         assert_eq!(money(123_456, "USD"), "USD 1234.56");
+    }
+
+    #[test]
+    fn plain_uint_accepts_only_canonical_digits() {
+        for ok in ["0", "1", "9", "10", "123456"] {
+            assert!(plain_uint(ok), "{ok}");
+        }
+        for bad in ["", "00", "01", "-1", "+1", "1.0", " 1", "1 ", "1a", "é"] {
+            assert!(!plain_uint(bad), "{bad}");
+        }
     }
 }

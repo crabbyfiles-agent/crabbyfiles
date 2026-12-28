@@ -139,6 +139,36 @@ must-fix residuals on #2231 (approve) or #2243
   once). MULTISEARCH duplicate-mailbox refusal is
   covered by the existing collect test.
 
+### Chief 0211 cycle 2026-12-28 lane 4: Backup/Office/Store -- index quadratic scans
+
+AI-assisted, Roshan-directed. Semantics-preserving
+(output order, first-match, duplicate and tie handling
+unchanged); no new dependencies; 9 new pinning tests.
+
+- `crabby-backup` excludes: `diagnose` finds the next
+  identical matcher in one reverse hash pass keyed by
+  the matcher fields instead of O(n^2) segment
+  comparisons at the 1,024-pattern cap, and tracks
+  prior exclusions with a running flag; `check_paths`
+  derives each verdict from the trace's deciding step
+  instead of scanning every pattern twice per path.
+- `crabby-office` DV manager: findings order rules and
+  parse ranges once, with priority count/first indexes,
+  instead of re-sorting per rule/pair/supplied cell and
+  re-parsing ranges per pair and cell (hand-built
+  invalid-range panic reachability unchanged). Master document
+  findings order once with order-count/first-name
+  indexes. Subtotals group rows in one folded-key pass
+  (first spelling wins) shared by the subtotal and
+  visible-row plans. CF manager parses ranges once for
+  the pairwise audit and ranks preview values via a
+  first-rank map (ties share the first rank) with rules
+  ordered once. Figures/index audit uses membership
+  sets for missing caption numbers and see-also terms.
+- `crabby-store` app detail: declaration plan collects
+  the app's media/permissions/privacy in one pass per
+  list instead of seven rescans for counts and lines.
+
 ### Chief 0141 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- index/bound quadratic scans
 
 AI-assisted, Roshan-directed. Semantics-preserving

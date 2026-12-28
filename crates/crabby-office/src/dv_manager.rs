@@ -426,19 +426,35 @@ impl DvManagerBook {
         if self.entries.is_empty() {
             lines.push("empty: no data-validation rules recorded".into());
         }
-        for (i, e) in self.ordered().iter().enumerate() {
-            if self
-                .entries
-                .iter()
-                .filter(|x| x.priority == e.priority)
-                .count()
-                > 1
-                && i == self
-                    .ordered()
-                    .iter()
-                    .position(|x| x.priority == e.priority)
-                    .unwrap()
-            {
+        // Order and parse each range once. This used to
+        // re-sort via `ordered()` per rule, per pair, and
+        // per supplied cell, re-parse both ranges per pair
+        // and per cell, and rescan for the duplicate count
+        // and first position per rule -- cubic-ish in the
+        // rule count. Output order is unchanged: per rule
+        // in priority order, duplicate/prompt/alert lines
+        // then its overlap lines, then supplied cells.
+        // Ranges are kept as `Option`s and unwrapped only
+        // at the original pair/cell sites below, so panic
+        // reachability for a hand-built invalid range is
+        // exactly as before: a lone invalid entry with no
+        // supplied values never unwraps, while any pair
+        // or supplied cell still does. The pairwise
+        // overlap scan itself remains O(rules^2) cheap
+        // comparisons; parse-once is the saving.
+        let ordered = self.ordered();
+        let ranges: Vec<Option<((u64, u64), (u64, u64))>> =
+            ordered.iter().map(|e| parse_range(&e.range).ok()).collect();
+        let mut priority_counts: std::collections::HashMap<u64, usize> =
+            std::collections::HashMap::new();
+        let mut priority_first: std::collections::HashMap<u64, usize> =
+            std::collections::HashMap::new();
+        for (i, e) in ordered.iter().enumerate() {
+            *priority_counts.entry(e.priority).or_insert(0) += 1;
+            priority_first.entry(e.priority).or_insert(i);
+        }
+        for (i, e) in ordered.iter().enumerate() {
+            if priority_counts[&e.priority] > 1 && priority_first[&e.priority] == i {
                 lines.push(format!(
                     "duplicate-priority: priority {} is shared, manager order is ambiguous",
                     e.priority
@@ -462,9 +478,9 @@ impl DvManagerBook {
                     e.id, e.alert
                 ));
             }
-            for other in self.ordered().iter().skip(i + 1) {
-                let (alo, ahi) = parse_range(&e.range).unwrap();
-                let (blo, bhi) = parse_range(&other.range).unwrap();
+            for (j, other) in ordered.iter().enumerate().skip(i + 1) {
+                let (alo, ahi) = ranges[i].unwrap();
+                let (blo, bhi) = ranges[j].unwrap();
                 if alo.0 <= bhi.0 && blo.0 <= ahi.0 && alo.1 <= bhi.1 && blo.1 <= ahi.1 {
                     lines.push(format!(
                         "overlapping-ranges: rules {} ({}) and {} ({}) overlap",
@@ -477,8 +493,8 @@ impl DvManagerBook {
             for (addr, value) in &values {
                 let cell = parse_addr(addr).unwrap();
                 let mut covered = false;
-                for e in self.ordered() {
-                    let (lo, hi) = parse_range(&e.range).unwrap();
+                for (e, range) in ordered.iter().zip(&ranges) {
+                    let (lo, hi) = range.unwrap();
                     if cell.0 >= lo.0 && cell.0 <= hi.0 && cell.1 >= lo.1 && cell.1 <= hi.1 {
                         covered = true;
                         match value_passes(&e.kind, &e.operand, value) {
@@ -819,5 +835,71 @@ mod tests {
             book.sheet = bad.into();
             assert!(book.validate().is_err(), "{bad:?} must refuse");
         }
+    }
+
+    #[test]
+    fn findings_duplicate_priority_once_and_overlap_order_pin() {
+        let book = DvManagerBook::parse_spec(
+            "S",
+            "",
+            "a|A1:B9|whole|>=1|1|yes|stop|no;b|A5:C9|whole|>=1|1|yes|stop|no;c|A1:A9|whole|>=1|1|yes|stop|no",
+        )
+        .unwrap();
+        let f = book.findings();
+        assert_eq!(
+            f.iter()
+                .filter(|l| l.starts_with("duplicate-priority"))
+                .count(),
+            1,
+            "{f:?}"
+        );
+        let overlaps: Vec<&String> = f
+            .iter()
+            .filter(|l| l.starts_with("overlapping-ranges"))
+            .collect();
+        assert_eq!(overlaps.len(), 3, "{f:?}");
+        assert!(
+            overlaps[0].contains("rules a") && overlaps[0].contains("and b ("),
+            "{overlaps:?}"
+        );
+        assert!(
+            overlaps[1].contains("rules a") && overlaps[1].contains("and c ("),
+            "{overlaps:?}"
+        );
+        assert!(
+            overlaps[2].contains("rules b") && overlaps[2].contains("and c ("),
+            "{overlaps:?}"
+        );
+    }
+
+    #[test]
+    fn findings_single_hand_built_invalid_range_no_values_pin() {
+        // Remy residual on #2249: a lone hand-built entry
+        // whose range `parse_range` rejects, with no
+        // supplied values, has no overlap pair and no
+        // supplied cell, so findings must return its
+        // prompt/alert lines instead of panicking on an
+        // up-front unwrap (the pre-indexing behavior).
+        let book = DvManagerBook {
+            sheet: "S".into(),
+            values: String::new(),
+            entries: vec![DvManagerRule {
+                id: "bad".into(),
+                range: "Z9:A1".into(),
+                kind: "whole".into(),
+                operand: ">=1".into(),
+                priority: 1,
+                prompt: "no".into(),
+                alert: "none".into(),
+                blank: "no".into(),
+            }],
+        };
+        assert_eq!(
+            book.findings(),
+            vec![
+                "no-input-message: rule bad (Z9:A1) shows no prompt".to_string(),
+                "no-error-alert: rule bad (Z9:A1) accepts invalid entries silently".to_string(),
+            ]
+        );
     }
 }

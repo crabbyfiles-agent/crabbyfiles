@@ -406,24 +406,34 @@ impl SubtotalsBook {
         Ok(line)
     }
 
+    /// Groups in first-appearance order (display name is
+    /// the first spelling seen), each with its rows in
+    /// sheet order. One pass with a folded-key index:
+    /// rescanning every row per group (and every group
+    /// per row) was O(rows * groups) with a case-fold
+    /// compare per pair.
+    fn grouped_rows(&self) -> Vec<(String, Vec<&DataRow>)> {
+        let mut groups: Vec<(String, Vec<&DataRow>)> = Vec::new();
+        let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for row in &self.rows {
+            match index.get(&row.group.to_ascii_lowercase()) {
+                Some(&i) => groups[i].1.push(row),
+                None => {
+                    index.insert(row.group.to_ascii_lowercase(), groups.len());
+                    groups.push((row.group.clone(), vec![row]));
+                }
+            }
+        }
+        groups
+    }
+
     /// Group keys in first-appearance order with their
     /// subtotal under the book function.
     pub fn subtotals(&self) -> Vec<(String, usize, f64)> {
-        let mut order: Vec<String> = Vec::new();
-        for row in &self.rows {
-            if !order.iter().any(|g| g.eq_ignore_ascii_case(&row.group)) {
-                order.push(row.group.clone());
-            }
-        }
-        order
+        self.grouped_rows()
             .into_iter()
-            .map(|group| {
-                let values: Vec<f64> = self
-                    .rows
-                    .iter()
-                    .filter(|r| r.group.eq_ignore_ascii_case(&group))
-                    .map(|r| r.value)
-                    .collect();
+            .map(|(group, rows)| {
+                let values: Vec<f64> = rows.iter().map(|r| r.value).collect();
                 let total = self.function.apply(&values);
                 (group, values.len(), total)
             })
@@ -438,20 +448,22 @@ impl SubtotalsBook {
     /// Visible-row plan: detail rows of collapsed groups
     /// are hidden in the plan; subtotal rows always show.
     pub fn visible_plan(&self) -> Vec<String> {
+        // First outline entry per folded group, as the old
+        // per-group `find` returned.
+        let mut outline_by_group: std::collections::HashMap<String, &OutlineGroup> =
+            std::collections::HashMap::new();
+        for group in &self.outline {
+            outline_by_group
+                .entry(group.group.to_ascii_lowercase())
+                .or_insert(group);
+        }
         let mut lines = Vec::new();
-        for (group, count, total) in self.subtotals() {
-            let outline = self
-                .outline
-                .iter()
-                .find(|g| g.group.eq_ignore_ascii_case(&group));
+        for (group, rows) in self.grouped_rows() {
+            let outline = outline_by_group.get(&group.to_ascii_lowercase()).copied();
             let collapsed = outline.map(|g| g.collapsed).unwrap_or(false);
             let level = outline.map(|g| g.level).unwrap_or(1);
             if !collapsed {
-                for row in self
-                    .rows
-                    .iter()
-                    .filter(|r| r.group.eq_ignore_ascii_case(&group))
-                {
+                for row in &rows {
                     lines.push(format!(
                         "{}  {} = {}",
                         "  ".repeat(level as usize),
@@ -460,12 +472,14 @@ impl SubtotalsBook {
                     ));
                 }
             }
+            let values: Vec<f64> = rows.iter().map(|r| r.value).collect();
+            let total = self.function.apply(&values);
             lines.push(format!(
                 "{}{} {} ({} row(s){}) = {}",
                 "  ".repeat(level.saturating_sub(1) as usize),
                 group,
                 self.function.key(),
-                count,
+                rows.len(),
                 if collapsed { ", collapsed" } else { "" },
                 fmt_num(total)
             ));
@@ -885,5 +899,30 @@ mod tests {
             book.sheet = bad.into();
             assert!(book.validate().is_err(), "{bad:?} must refuse");
         }
+    }
+
+    #[test]
+    fn subtotals_case_variant_groups_first_spelling_pin() {
+        let book = SubtotalsBook::parse_spec(
+            "S",
+            "sum",
+            "r1:North:1;r2:NORTH:2;r3:south:4;r4:North:8",
+            "north:1:yes",
+        )
+        .unwrap();
+        assert_eq!(
+            book.subtotals(),
+            vec![
+                ("North".to_string(), 3, 11.0),
+                ("south".to_string(), 1, 4.0)
+            ]
+        );
+        let plan = book.visible_plan().join("\n");
+        assert!(
+            plan.contains("North sum (3 row(s), collapsed) = 11"),
+            "{plan}"
+        );
+        assert!(!plan.contains("r1"), "collapsed rows hidden: {plan}");
+        assert!(plan.contains("r3"), "{plan}");
     }
 }
