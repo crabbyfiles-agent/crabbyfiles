@@ -1341,7 +1341,12 @@ impl AccountsSettings {
             .cloned()
             .collect::<Vec<_>>()
             .join(",");
-        let mut seen_email: Vec<String> = Vec::new();
+        // Hash set + fold-once insert (chief0211): the Vec
+        // contains rescanned per account and folded the
+        // address twice. Insert still happens only for
+        // accounts passing every earlier check, in order,
+        // and take() below still stops the scan at the cap.
+        let mut seen_email: std::collections::HashSet<String> = std::collections::HashSet::new();
         let email = self
             .email_accounts
             .iter()
@@ -1350,11 +1355,7 @@ impl AccountsSettings {
                     && a.label == sanitize(&a.label, 64)
                     && !a.label.is_empty()
                     && !a.label.chars().any(|c| matches!(c, '|' | ';' | '='))
-                    && !seen_email.contains(&a.address.to_ascii_lowercase())
-                    && {
-                        seen_email.push(a.address.to_ascii_lowercase());
-                        true
-                    }
+                    && seen_email.insert(a.address.to_ascii_lowercase())
             })
             .take(MAX_EMAIL_ACCOUNTS)
             .map(|a| format!("{}|{}|{}", a.label, a.address, a.provider.label()))
@@ -3273,5 +3274,26 @@ mod proof36_tests {
             EmailAccount::new("\u{202e}", "alice@example.com", EmailProvider::Gmail).is_err(),
             "spoof-only email label accepted"
         );
+    }
+
+    #[test]
+    fn chief0211_email_dedup_fold_semantics() {
+        let mut s = AccountsSettings::default();
+        for (label, address) in [
+            ("Sam", "Sam@Example.com"),
+            ("Sam again", "sam@example.COM"),
+            ("Jo", "jo@example.com"),
+        ] {
+            s.email_accounts.push(EmailAccount {
+                label: label.into(),
+                address: address.into(),
+                provider: EmailProvider::Gmail,
+                connected: false,
+            });
+        }
+        let text = s.to_text();
+        assert_eq!(text.matches("Sam@Example.com").count(), 1, "{text}");
+        assert!(!text.contains("sam@example.COM"), "{text}");
+        assert!(text.contains("jo@example.com"), "{text}");
     }
 }
