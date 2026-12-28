@@ -9598,9 +9598,20 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
             // key-position follower judgement.
             out.push_str(token);
             key_next = true;
-            if joined_follower_rearm(token, false) {
-                generic_next = true;
-                status_next = true;
+            if joined_follower_rearm(token, false) || alphanumeric_mixed_chain_token(token) {
+                // Letter-first spelling (`y:a123
+                // user@example.com alice:bb`,
+                // `y:a123 [::1]:8080 alice:bb` stood
+                // whole): judged chain through the
+                // intermediate exactly like the
+                // digit-first spelling, without
+                // generic follower judgement for the
+                // direct spelling (`y:a1 alice:bb`
+                // stands).
+                if joined_follower_rearm(token, false) {
+                    generic_next = true;
+                    status_next = true;
+                }
                 credential_next = true;
                 // Judged re-arm token reading as a
                 // status assignment (`y:123a
@@ -10743,7 +10754,14 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
             // like a supplement-redacted value; a plain
             // status assignment (`sealed:unknown
             // alice:smith alice:bb`) arms nothing.
-            if joined_follower_rearm(token, false)
+            // Letter-first spelling (`y:a123
+            // alice:smith alice:bb` redacted the
+            // inner token while the follower stood):
+            // same judged chain through the
+            // intermediate, without generic follower
+            // judgement for the direct spelling
+            // (`y:a1 alice:bb` stands).
+            if (joined_follower_rearm(token, false) || alphanumeric_mixed_chain_token(token))
                 && assignment_label_core(token).is_none()
                 && joined_label_core(
                     token,
@@ -10753,8 +10771,10 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
                 )
                 .is_none()
             {
-                generic_next = true;
-                status_next = true;
+                if joined_follower_rearm(token, false) {
+                    generic_next = true;
+                    status_next = true;
+                }
                 credential_next = true;
                 judged_chain_next = true;
             }
@@ -10885,6 +10905,20 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
             // (`y:zz~w paris`).
             generic_next = true;
             status_next = true;
+            credential_next = true;
+            judged_chain_next = true;
+        } else if alphanumeric_mixed_chain_token(token) {
+            // Letter-first alphanumeric-mixed token
+            // standing in the supplement outside the
+            // status spelling (`y:a\u{967}\u{968}\u{969}
+            // alice:smith alice:bb`, `(y:a123)
+            // alice:smith alice:bb` redacted the
+            // inner token while the follower stood):
+            // judged chain through an ordinary
+            // intermediate exactly like the
+            // digit-first spelling, direct follower
+            // keeping its judgement (`y:a1
+            // alice:bb` stands: no generic arming).
             credential_next = true;
             judged_chain_next = true;
         } else if token_segments.iter().filter(|seg| !seg.is_empty()).count() == 1
@@ -12120,6 +12154,29 @@ fn joined_follower_rearm(token: &str, in_label_context: bool) -> bool {
 /// (`12:30 paris`, `12:30 alice:bb` stand: the
 /// tail carries no alphabetic material).
 fn colon_digit_mixed_assignment(token: &str) -> bool {
+    colon_mixed_assignment(token, true)
+}
+
+/// Colon assignment carrying an alphanumeric
+/// mixed tail in either order (`y:123a`,
+/// `y:a123`, `y:a1`, `1:a123`,
+/// `y:a\u{967}\u{968}\u{969}`): one value class
+/// judged by category, not a digit-first /
+/// letter-first spelling table. The digit-first
+/// spelling re-arms its direct follower above;
+/// the letter-first spelling keeps its direct
+/// judgement (`y:a1 alice:bb` stands) and arms
+/// the judged chain through an intermediate
+/// (`y:a123 alice:smith alice:bb` redacted the
+/// inner token while the follower stood, and
+/// `y:a123 user@example.com alice:bb` /
+/// `y:a123 [::1]:8080 alice:bb` stood whole,
+/// where the digit-first spelling judged both).
+fn colon_alphanumeric_mixed_assignment(token: &str) -> bool {
+    colon_mixed_assignment(token, false)
+}
+
+fn colon_mixed_assignment(token: &str, digit_first: bool) -> bool {
     if token.is_empty() || token.len() > 256 {
         return false;
     }
@@ -12161,11 +12218,42 @@ fn colon_digit_mixed_assignment(token: &str) -> bool {
             let tail = decoded[end..].trim_end_matches(|c: char| !c.is_alphanumeric());
             return !tail.is_empty()
                 && tail.chars().all(|c| c.is_alphanumeric())
-                && tail.chars().next().is_some_and(|c| c.is_numeric())
-                && tail.chars().any(|c| c.is_alphabetic());
+                && tail.chars().any(|c| c.is_numeric())
+                && tail.chars().any(|c| c.is_alphabetic())
+                && (!digit_first || tail.chars().next().is_some_and(|c| c.is_numeric()));
         }
     }
     false
+}
+
+/// Alphanumeric-mixed colon assignment the
+/// foundation itself already judges (`y:a123`,
+/// `y:a1`, `abc:ab12`, `1:a123`,
+/// `y:a\u{967}\u{968}\u{969}`): chain judgement
+/// follows that inner judgement through an
+/// ordinary intermediate exactly like the
+/// digit-first spelling (`y:123a alice:smith
+/// alice:bb`), whatever the intermediate shape
+/// (identity assignment, e-mail, bracket-IP,
+/// host, path, plain prose). Judging only the
+/// digit-first order was a spelling table: the
+/// letter-first inner token redacted behind an
+/// identity intermediate while its colon
+/// follower stood, and stood whole behind an
+/// e-mail / bracket intermediate. The direct
+/// follower keeps its pinned judgement
+/// (`y:a1 alice:bb`, `y:a123 alice:bb` stand:
+/// no intermediate, no chain), an ordinary
+/// follower stands (`y:a123 alice:smith
+/// paris`), the equals spelling keeps its
+/// config judgement (`y=a123 alice:smith
+/// alice:bb` stands: no colon class), and a
+/// pure alpha / pure digit tail is not this
+/// class (`y:abc`, `yyy:123` stand).
+fn alphanumeric_mixed_chain_token(token: &str) -> bool {
+    memo_bool(14, token, || {
+        colon_alphanumeric_mixed_assignment(token) && foundation_redactor().redact(token) != token
+    })
 }
 
 /// Digit-script spelling of a token the foundation
@@ -13077,13 +13165,18 @@ fn ordinary_identity_intermediate(token: &str) -> bool {
 /// never a label). The scan bound is a work
 /// bound, not a judgement bound: a tail still all
 /// intermediates at the window edge fails closed.
-fn judged_chain_follower_credential(tail: &str) -> bool {
+fn judged_chain_follower_credential(tail: &str, require_intermediate: bool) -> bool {
+    let mut saw_intermediate = false;
     for (idx, next) in tail.split_whitespace().enumerate() {
         if idx >= 17 {
             // Still intermediate material at the
             // window edge: judgement must not
-            // expire by intermediate count.
-            return true;
+            // expire by intermediate count. A
+            // letter-first chain token still needs
+            // its intermediate (`y:a1 alice:bb`
+            // stands with none, at any separator
+            // count).
+            return saw_intermediate || !require_intermediate;
         }
         // A colon-segmented credential token is
         // the follower judgement itself, never an
@@ -13093,24 +13186,28 @@ fn judged_chain_follower_credential(tail: &str) -> bool {
         // chain exactly like the e-mail
         // intermediate did).
         if colon_segmented_credential_value(next) {
-            return true;
+            return saw_intermediate || !require_intermediate;
         }
-        if separator_only_token(next).0
-            || ordinary_identity_intermediate(next)
+        if separator_only_token(next).0 {
+            continue;
+        }
+        if ordinary_identity_intermediate(next)
             || (!next.contains(['=', ':'])
                 && ordinary_value_shape(next)
                 && !generic_assignment_value(next)
                 && !credential_shaped_value(next)
                 && !bare_key_chains(next))
         {
+            saw_intermediate = true;
             continue;
         }
-        return colon_segmented_credential_value(next)
-            || segmented_value_token(next)
-            || credential_shaped_value(next)
-            || (!next.contains(['=', ':'])
-                && !status_value(next)
-                && generic_assignment_value(next));
+        return (saw_intermediate || !require_intermediate)
+            && (colon_segmented_credential_value(next)
+                || segmented_value_token(next)
+                || credential_shaped_value(next)
+                || (!next.contains(['=', ':'])
+                    && !status_value(next)
+                    && generic_assignment_value(next)));
     }
     false
 }
@@ -13561,7 +13658,19 @@ fn protect_plain_identities(text: &str, placeholder_base: &str) -> (String, Vec<
                 && (generic_assignment_value(&cleaned_token)
                     || colon_segmented_credential_value(&cleaned_token)
                     || segmented_value_token(&cleaned_token)));
+        // Letter-first alphanumeric-mixed value
+        // (`y:a123`): the same chain token as the
+        // digit-first spelling (`y:123a`) through
+        // an ordinary intermediate, whatever its
+        // shape; the direct follower keeps its
+        // pinned judgement (`y:a1 alice:bb`
+        // stands), so protection below refuses
+        // the placeholder only where an
+        // intermediate carries the chain to a
+        // credential follower.
+        let chain_token = alphanumeric_mixed_chain_token(&cleaned_token);
         let next_judged_chain = judged_token
+            || chain_token
             || (prev_judged_chain
                 && (ordinary_intermediate || separator_only_token(&cleaned_token).0));
         let colon_value_behind_label = prev_label.as_deref().is_some_and(|label| {
@@ -13655,7 +13764,14 @@ fn protect_plain_identities(text: &str, placeholder_base: &str) -> (String, Vec<
             // follower. An ordinary follower behind
             // the intermediate keeps protection
             // (`y:123a user@example.com paris`).
-            && !(judged_token && judged_chain_follower_credential(tail))
+            // Letter-first spelling (`y:a123
+            // user@example.com alice:bb`,
+            // `y:a123 [::1]:8080 alice:bb` stood
+            // whole): same chain through the
+            // intermediate, direct follower still
+            // protected (`y:a1 alice:bb` stands).
+            && !(judged_token && judged_chain_follower_credential(tail, false))
+            && !(chain_token && judged_chain_follower_credential(tail, true))
             && (placeholder_len(protected.len()) <= token.len()
                 || out.len() + placeholder_len(protected.len()) + tail.len() <= protect_budget)
         {
@@ -25030,6 +25146,171 @@ mod remy_mustfix_bundle_tests {
             assert!(
                 redact_before_cap(case, 300).ends_with(follower),
                 "cap ordinary follower changed {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remy_2391_letter_first_alphanumeric_chain() {
+        // Letter-first alphanumeric value class: the
+        // foundation judges the inner token, so the
+        // judged chain carries through an identity,
+        // e-mail, bracket or host intermediate to the
+        // credential follower, exactly like the
+        // digit-first spelling. The direct spelling
+        // and ordinary followers stand.
+        for (case, expected) in [
+            (
+                "y:a123 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "y:a1 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "y:ab12 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "y:a12 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "yy:a123 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "1:a123 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "12:a123 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "abc:a123 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "xyz:a123 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "colleague:a123 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "y:abc123 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "y:Z123 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "y:a\u{967}\u{968}\u{969} alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "y:a123 bob:jones alice:bb",
+                "[redacted] bob:jones [redacted]",
+            ),
+            (
+                "y:a123 alice:smith bob:cc",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "y:a123 user@example.com alice:bb",
+                "[redacted] user@example.com [redacted]",
+            ),
+            ("y:a123 a@b.co alice:bb", "[redacted] a@b.co [redacted]"),
+            (
+                "1:a123 user@example.com alice:bb",
+                "[redacted] user@example.com [redacted]",
+            ),
+            (
+                "y:a123 [::1]:8080 alice:bb",
+                "[redacted] [::1]:8080 [redacted]",
+            ),
+            (
+                "1:a123 [::1]:8080 alice:bb",
+                "[redacted] [::1]:8080 [redacted]",
+            ),
+            (
+                "y:a123 example.com:8080 alice:bb",
+                "[redacted] example.com:8080 [redacted]",
+            ),
+            (
+                "y:a123 host:8080 alice:bb",
+                "[redacted] host:8080 [redacted]",
+            ),
+            (
+                "y:a123 127.0.0.1:8080 alice:bb",
+                "[redacted] 127.0.0.1:8080 [redacted]",
+            ),
+            (
+                "y:a123 theme=dark alice:bb",
+                "[redacted] theme=dark [redacted]",
+            ),
+            (
+                "y:a123 alice:smith alice:smith alice:bb",
+                "[redacted] alice:smith alice:smith [redacted]",
+            ),
+            (
+                "y:a123 user@example.com user@example.com alice:bb",
+                "[redacted] user@example.com user@example.com [redacted]",
+            ),
+            (
+                "y::a123 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "y:=a123 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "(y:a123) alice:smith alice:bb",
+                "([redacted]) alice:smith [redacted]",
+            ),
+            (
+                "y:a123, alice:smith alice:bb",
+                "[redacted], alice:smith [redacted]",
+            ),
+            (
+                "y:a123 alice:smith hunterx",
+                "[redacted] alice:smith [redacted]",
+            ),
+        ] {
+            assert_eq!(redact_secret_tokens(case), expected, "display {case:?}");
+            assert!(contains_secret(case), "contains {case:?}");
+            assert_eq!(redact_before_cap(case, 300), expected, "capped {case:?}");
+        }
+        for innocent in [
+            "y:a1 alice:bb",
+            "y:a123 alice:bb",
+            "y:a\u{967}\u{968}\u{969} alice:bb",
+            "y:a123 alice:smith paris",
+            "y:a123 paris",
+            "y:abc alice:smith alice:bb",
+            "y=a123 alice:smith alice:bb",
+            "y: a123 alice:smith alice:bb",
+            "y:123a paris",
+            "12:30 alice:bb",
+            "alice:smith",
+            "user@example.com",
+            "example.com:8080",
+        ] {
+            assert_eq!(
+                redact_secret_tokens(innocent),
+                innocent,
+                "display {innocent:?}"
+            );
+            assert!(!contains_secret(innocent), "contains {innocent:?}");
+            assert_eq!(
+                redact_before_cap(innocent, 300),
+                innocent,
+                "capped {innocent:?}"
             );
         }
     }
