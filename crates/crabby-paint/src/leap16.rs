@@ -107,11 +107,7 @@ pub const MAX_POLYLINE_POINTS: usize = 65_536;
 pub const MAX_CURVE_COORD: f32 = 1.0e6;
 
 fn sane(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(lo, hi)
-    } else {
-        fallback
-    }
+    foundation::text::finite_clamp(v, lo, hi, fallback)
 }
 
 fn canvas_ok(canvas: &Canvas) -> bool {
