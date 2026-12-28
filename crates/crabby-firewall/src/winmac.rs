@@ -3563,6 +3563,58 @@ mod remy_mustfix_winmac_tests {
             format!("colleague: hunterx y=z alice:bb {s}"),
             format!("colleague: y:a123 y=z y=w alice:bb {s}"),
             format!("colleague: {}:a123 y=z alice:bb {s}", "y".repeat(300)),
+            // Numeric / mixed / exponent equals
+            // intermediate, and the colon status
+            // spelling: same judged chain.
+            format!("colleague: y:a123 1=2 alice:bb {s}"),
+            format!("colleague: y:a123 y=1 alice:bb {s}"),
+            format!("colleague: y:a123 a1=2 alice:bb {s}"),
+            format!("colleague: y:a123 1a=2 alice:bb {s}"),
+            format!("colleague: y:a123 00=00 alice:bb {s}"),
+            format!("colleague: y:a123 1e2=3 alice:bb {s}"),
+            format!("colleague: y:a123 y=1e2 alice:bb {s}"),
+            format!("colleague: hunterx 1=2 alice:bb {s}"),
+            format!("colleague: y:123a y=1 alice:bb {s}"),
+            format!("colleague: y:a123 111=222 alice:bb {s}"),
+            format!("colleague: y:a123 y=a1b2 alice:bb {s}"),
+            format!("colleague: y:a123 y=1e10 alice:bb {s}"),
+            format!("colleague: y:a123 y:1 alice:bb {s}"),
+            format!("colleague: y:a123 sealed:1 alice:bb {s}"),
+            // Non-ASCII mixed segment at any run
+            // length / count, and the
+            // nested-assignment judged head: same
+            // judged chain in every sink.
+            format!("colleague: y:a123 \u{fe}123456=2 alice:bb {s}"),
+            format!("colleague: y:a123 1111\u{fe}=2 alice:bb {s}"),
+            format!("colleague: y:a123 1234\u{fe}\u{fe}\u{fe}\u{fe}=2 alice:bb {s}"),
+            format!("colleague: hunterx y=\u{fe}1\u{fe}1\u{fe}1 alice:bb {s}"),
+            format!("colleague: y:123a y=\u{fe}1\u{fe}1\u{fe}1 alice:bb {s}"),
+            format!("colleague: y:a123 a123456=2 alice:bb {s}"),
+            format!("colleague: hunterx y=a1a1a1 alice:bb {s}"),
+            format!("colleague: y:1=2 y=1e2 alice:bb {s}"),
+            format!("colleague: y:1=2 user@example.com alice:bb {s}"),
+            format!("colleague: x=y:1=2 y=1e2 alice:bb {s}"),
+            format!("colleague: y:12=34 y=1e2 alice:bb {s}"),
+            format!("colleague: x=1=2 y=1e2 alice:bb {s}"),
+            format!("colleague: y:a=b y=1e2 alice:bb {s}"),
+            format!("colleague: y:\u{967}=\u{968} y=1e2 alice:bb {s}"),
+            format!("colleague: example.com:8080 y=1e2 alice:bb {s}"),
+            // Digit / bracket joined host behind an
+            // outer label, and nested assignment
+            // with a mixed final segment: same
+            // judged chain in every sink.
+            format!("colleague: 127.0.0.1:8080 y=1e2 alice:bb {s}"),
+            format!("colleague: 127.0.0.1:8080 user@example.com alice:bb {s}"),
+            format!("colleague: 1.2.3:8080 a@b.co alice:bb {s}"),
+            format!("colleague: [::1]:8080 y=1e2 alice:bb {s}"),
+            format!("colleague: [::1]:8080 ~ alice:bb {s}"),
+            format!("colleague: 127.0.0.1=8080 y=1e2 alice:bb {s}"),
+            format!("colleague: theme=dark=1a y=1e2 alice:bb {s}"),
+            format!("colleague: theme=dark=a1 y=1e2 alice:bb {s}"),
+            format!("colleague: a=b=2c y=1e2 alice:bb {s}"),
+            format!("colleague: a=b=c2 user@example.com alice:bb {s}"),
+            format!("colleague: x=theme=v2 y=1e2 alice:bb {s}"),
+            format!("colleague: theme=dark=123456a y=1e2 alice:bb {s}"),
         ] {
             assert!(has_secret_assignment(&case), "gate parity {case:?}");
             assert!(!sanitize_excerpt(&case, 300).contains(&s));
@@ -3771,6 +3823,21 @@ mod remy_mustfix_winmac_tests {
             "colleague: y:a123 y=z paris",
             "colleague: y:a123 ~ paris",
             "colleague: y:a123 = paris",
+            "colleague: y:a123 1=2 paris",
+            "colleague: y:a123 y=1e2 paris",
+            "colleague: y:a123 y:1 paris",
+            "colleague: y:a123 \u{fe}123456=2 paris",
+            "colleague: y:1=2 y=1e2 paris",
+            "colleague: y:1=2 user@example.com paris",
+            "colleague: theme=dark=blue y=1e2 alice:bb",
+            "colleague: y:dark=blue y=1e2 alice:bb",
+            "colleague: example.com:8080 y=1e2 paris",
+            "colleague: 127.0.0.1:8080 y=1e2 paris",
+            "colleague: [::1]:8080 ~ paris",
+            "127.0.0.1:8080 y=1e2 alice:bb",
+            "colleague: 12:30 y=1e2 alice:bb",
+            "colleague: theme=dark=1a y=1e2 paris",
+            "colleague: x=theme=v2 y=1e2 paris",
         ] {
             assert!(
                 !has_secret_assignment(innocent),

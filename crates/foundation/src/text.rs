@@ -680,6 +680,13 @@ pub fn finite_in(value: f64, lo: f64, hi: f64) -> bool {
     value.is_finite() && value >= lo && value <= hi
 }
 
+/// Pad `buf` with zero bytes until its length is a multiple of `align`.
+pub fn pad_align(buf: &mut Vec<u8>, align: usize) {
+    while buf.len() % align != 0 {
+        buf.push(0);
+    }
+}
+
 /// Clamp finite `v` into `[lo, hi]`; non-finite values yield `fallback`.
 pub fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
     if v.is_finite() {
@@ -790,7 +797,7 @@ mod tests {
         canonical_usize_option, clamp_boundary, clean_line, escape_field,
         escape_field_replace_chain, escape_pipe_comma_field, escape_pipe_field, find_bytes,
         finite_clamp, finite_in, fold_line, hex_encode, hex_val, is_format_char, is_word_char,
-        json_quote, money, one_of_field, parse_bool, parse_canonical_u64_field,
+        json_quote, money, one_of_field, pad_align, parse_bool, parse_canonical_u64_field,
         parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
         plain_uint, reject_duplicate, skip_ws, truncate_bytes, truncate_bytes_string,
         unescape_field, unhex, url_encode, utf8_len, valid_object_path, valid_record_text,
@@ -1384,6 +1391,23 @@ mod tests {
         for bad in [b'g', b'G', b'/', b':', b' ', 0, 255] {
             assert_eq!(hex_val(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn pad_align_pads_to_alignment_with_zeros() {
+        let mut buf = vec![1, 2, 3];
+        pad_align(&mut buf, 4);
+        assert_eq!(buf, vec![1, 2, 3, 0]);
+        pad_align(&mut buf, 4);
+        assert_eq!(buf, vec![1, 2, 3, 0]);
+        pad_align(&mut buf, 8);
+        assert_eq!(buf, vec![1, 2, 3, 0, 0, 0, 0, 0]);
+        let mut empty: Vec<u8> = Vec::new();
+        pad_align(&mut empty, 8);
+        assert!(empty.is_empty());
+        let mut one = vec![9];
+        pad_align(&mut one, 1);
+        assert_eq!(one, vec![9]);
     }
 
     #[test]

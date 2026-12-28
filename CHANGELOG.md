@@ -14,8 +14,8 @@ AI-assisted. No new dependencies; CI off.
   (no examined-token budget that could miss an unknown
   past it) and distinct-capped, over-cap subject/body
   are not scanned, and `summary()` scans placeholders
-  once with bounded display fields; OAuth `needs_refresh` saturates at
-  i64 extremes; RTF skipped destinations inside
+  once with bounded display fields; OAuth
+  `needs_refresh` saturates at i64 extremes; RTF skipped destinations inside
   depth-overflow groups restore the parent group's skip
   state when they close.
 - Calendar: PARTICIPANT write accounting includes the
@@ -31,6 +31,21 @@ AI-assisted. No new dependencies; CI off.
   import apply reports truncation and counts excess items
   as skipped.
 - Regression tests pin each hostile input above.
+
+### Fix-forward on #2412 review: folder-gap, RAR, quadratic, trash, PNG caps
+
+AI-assisted. CAB/7z extraction charges the unreferenced
+solid-folder gap against the extraction budget (and 7z
+evicts folders after last use); RAR unknown-size decoding
+caps output by the remaining extraction budget during
+decode; `RootSet` depth filtering counts only `.` segments
+and tracks depth incrementally, and collection root dedupe
+sorts instead of comparing all pairs; trash emptying gates
+deletion on its snapshot and rechecks pairing before orphan
+sweeps; PNG text reads run under a cumulative decoded-text
+budget with failed fields marked attempted, post-inflate
+Latin-1/lossy expansion counted against the cap, and empty
+values not suppressing a later non-empty value.
 
 ### Chief 1541 lane 5: Shell/Settings/Search/notifications/quicksettings
 
