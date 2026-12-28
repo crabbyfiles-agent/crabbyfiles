@@ -686,13 +686,18 @@ pub fn series_from_sheet(
     hi: crate::sheet::CellAddr,
 ) -> Result<(String, Vec<String>, Vec<f64>), String> {
     use crate::sheet::CellValue;
-    let cols = hi.col - lo.col + 1;
-    if cols > 2 {
+    // Widen first: a directly constructed full-width or
+    // inverted range overflowed/underflowed the u32 span.
+    let cols = u64::from(hi.col).saturating_sub(u64::from(lo.col)) + 1;
+    if hi.col < lo.col || cols > 2 {
         return Err(format!(
             "chart range has {cols} columns; use one numeric column or labels + values"
         ));
     }
-    let rows = hi.row - lo.row + 1;
+    let rows = u64::from(hi.row).saturating_sub(u64::from(lo.row)) + 1;
+    if hi.row < lo.row {
+        return Err("chart range is inverted".into());
+    }
     if rows as usize > MAX_CHART_POINTS + 1 {
         return Err(format!(
             "chart range has {rows} rows, over the {MAX_CHART_POINTS}-point bound"

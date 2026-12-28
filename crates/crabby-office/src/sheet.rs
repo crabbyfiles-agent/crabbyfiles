@@ -61,7 +61,9 @@ impl CellAddr {
         })
     }
     pub fn col_letters(col: u32) -> String {
-        let mut n = col + 1;
+        // u64: col u32::MAX (directly constructed) must
+        // not overflow the 1-based conversion.
+        let mut n = u64::from(col) + 1;
         let mut out = Vec::new();
         while n > 0 {
             let rem = (n - 1) % 26;
@@ -71,7 +73,11 @@ impl CellAddr {
         out.iter().rev().collect()
     }
     pub fn name(self) -> String {
-        format!("{}{}", Self::col_letters(self.col), self.row + 1)
+        format!(
+            "{}{}",
+            Self::col_letters(self.col),
+            u64::from(self.row) + 1
+        )
     }
 }
 
@@ -3165,7 +3171,11 @@ impl DvRule {
                     && items.iter().all(|i| !i.is_empty() && i.len() <= 255)
             }
             DvKind::ListRange { lo, hi } => {
-                u64::from(hi.col.abs_diff(lo.col) + 1) * u64::from(hi.row.abs_diff(lo.row) + 1)
+                // Widen before +1: a full-width list range
+                // (abs_diff u32::MAX) overflowed in u32 and
+                // wrapped to area 0, passing the cap.
+                (u64::from(hi.col.abs_diff(lo.col)) + 1)
+                    .saturating_mul(u64::from(hi.row.abs_diff(lo.row)) + 1)
                     <= MAX_CF_RANGE_CELLS
             }
             DvKind::Custom { formula } => !formula.is_empty() && formula.len() <= 4_096,
@@ -3952,7 +3962,7 @@ impl Sheet {
         );
         rule.lo = lo;
         rule.hi = hi;
-        let cells = u64::from(hi.col - lo.col + 1) * u64::from(hi.row - lo.row + 1);
+        let cells = Self::declared_range_cells(lo, hi);
         let operand_ok = match &rule.kind {
             CfKind::CellIs { value, value2, .. } => {
                 !value.is_empty()
@@ -3996,8 +4006,11 @@ impl Sheet {
     }
     /// Record a rule without undo (import / own-format load).
     pub(crate) fn add_cf_rule_quiet(&mut self, rule: CfRule) -> bool {
-        let cells =
-            u64::from(rule.hi.col - rule.lo.col + 1) * u64::from(rule.hi.row - rule.lo.row + 1);
+        // declared_range_cells widens first and counts an
+        // inverted range as 0; the u32 subtraction here
+        // panicked/wrapped on a directly constructed
+        // full-width or inverted rule, passing the cap.
+        let cells = Self::declared_range_cells(rule.lo, rule.hi);
         if self.cf_rules.len() >= MAX_CF_RULES || cells > MAX_CF_RANGE_CELLS {
             return false;
         }
@@ -4039,7 +4052,7 @@ impl Sheet {
         );
         rule.lo = lo;
         rule.hi = hi;
-        let cells = u64::from(hi.col - lo.col + 1) * u64::from(hi.row - lo.row + 1);
+        let cells = Self::declared_range_cells(lo, hi);
         if self.dv_rules.len() >= MAX_DV_RULES || cells > MAX_CF_RANGE_CELLS || !rule.shape_ok() {
             return false;
         }
@@ -4049,8 +4062,7 @@ impl Sheet {
     }
     /// Record a rule without undo (import / own-format load).
     pub(crate) fn add_dv_rule_quiet(&mut self, rule: DvRule) -> bool {
-        let cells = u64::from(rule.hi.col.abs_diff(rule.lo.col) + 1)
-            * u64::from(rule.hi.row.abs_diff(rule.lo.row) + 1);
+        let cells = Self::declared_range_cells(rule.lo, rule.hi);
         if self.dv_rules.len() >= MAX_DV_RULES || cells > MAX_CF_RANGE_CELLS || !rule.shape_ok() {
             return false;
         }
@@ -4234,13 +4246,28 @@ impl Sheet {
             }
             DvKind::ListRange { lo, hi } => {
                 let shown = value.display();
-                (lo.row..=hi.row).any(|row| {
-                    (lo.col..=hi.col).any(|col| {
-                        let cell = self.value(CellAddr::new(col, row));
-                        !matches!(cell, CellValue::Empty)
+                // Smaller domain: a directly constructed
+                // over-cap list range must not scan the
+                // grid per check; the cache holds every
+                // non-empty value either way.
+                if Self::declared_range_cells(*lo, *hi) > self.cache.len() as u64 {
+                    self.cache.iter().any(|(addr, cell)| {
+                        addr.col >= lo.col
+                            && addr.col <= hi.col
+                            && addr.row >= lo.row
+                            && addr.row <= hi.row
+                            && !matches!(cell, CellValue::Empty)
                             && cell.display().eq_ignore_ascii_case(&shown)
                     })
-                })
+                } else {
+                    (lo.row..=hi.row).any(|row| {
+                        (lo.col..=hi.col).any(|col| {
+                            let cell = self.value(CellAddr::new(col, row));
+                            !matches!(cell, CellValue::Empty)
+                                && cell.display().eq_ignore_ascii_case(&shown)
+                        })
+                    })
+                }
             }
             DvKind::Custom { formula } => {
                 let shifted = translate_formula(
@@ -4349,14 +4376,40 @@ impl Sheet {
                 }
             }
             DvKind::ListRange { lo, hi } => {
-                'rows: for row in lo.row..=hi.row {
-                    for col in lo.col..=hi.col {
+                // Smaller domain, row-major either way: an
+                // over-cap list range reads the value cache
+                // sorted back to row-major instead of
+                // walking the declared grid.
+                if Self::declared_range_cells(*lo, *hi) > self.cache.len() as u64 {
+                    let mut present: Vec<(u32, u32, String)> = self
+                        .cache
+                        .iter()
+                        .filter(|(addr, value)| {
+                            addr.col >= lo.col
+                                && addr.col <= hi.col
+                                && addr.row >= lo.row
+                                && addr.row <= hi.row
+                                && !matches!(value, CellValue::Empty)
+                        })
+                        .map(|(addr, value)| (addr.row, addr.col, value.display()))
+                        .collect();
+                    present.sort_by_key(|&(row, col, _)| (row, col));
+                    for (_, _, shown) in present {
                         if out.len() >= MAX_DV_LIST_ITEMS {
-                            break 'rows;
+                            break;
                         }
-                        let value = self.value(CellAddr::new(col, row));
-                        if !matches!(value, CellValue::Empty) {
-                            push(value.display(), &mut out, &mut seen);
+                        push(shown, &mut out, &mut seen);
+                    }
+                } else {
+                    'rows: for row in lo.row..=hi.row {
+                        for col in lo.col..=hi.col {
+                            if out.len() >= MAX_DV_LIST_ITEMS {
+                                break 'rows;
+                            }
+                            let value = self.value(CellAddr::new(col, row));
+                            if !matches!(value, CellValue::Empty) {
+                                push(value.display(), &mut out, &mut seen);
+                            }
                         }
                     }
                 }
@@ -4389,86 +4442,352 @@ impl Sheet {
         true
     }
 
-    /// Cells inside validation ranges whose current value
-    /// breaks a rule (Excel's Circle Invalid Data): at most
-    /// `limit` addresses plus the exact total. Only non-empty
-    /// cells are scanned unless a rule forbids blanks, in
-    /// which case its whole range is scanned (bounded by the
-    /// rule range cap).
     /// Cells in a declared inclusive range; 0 for an
     /// inverted range (which contains nothing, and whose
     /// row loop alone could otherwise spin over the grid).
+    /// Widen before subtracting/adding: a directly
+    /// constructed full-width range (`lo=(0,0)`,
+    /// `hi=(u32::MAX,0)`, bypassing the add-path cap via
+    /// the pub rule vecs) overflowed the u32 span before
+    /// the cast, panicking in debug and wrapping to area
+    /// 0 in release. Saturating product: the full
+    /// 2^32-by-2^32 grid is 2^64 cells, past u64.
     fn declared_range_cells(lo: CellAddr, hi: CellAddr) -> u64 {
         if lo.col > hi.col || lo.row > hi.row {
             return 0;
         }
-        u64::from(hi.col - lo.col + 1) * u64::from(hi.row - lo.row + 1)
+        (u64::from(hi.col) - u64::from(lo.col) + 1)
+            .saturating_mul(u64::from(hi.row) - u64::from(lo.row) + 1)
     }
+    /// Any non-empty cached value inside `lo..=hi`,
+    /// scanning whichever of the declared range and the
+    /// value cache is smaller (an over-cap directly
+    /// constructed range must not force a grid scan).
+    pub(crate) fn range_has_present_value(&self, lo: CellAddr, hi: CellAddr) -> bool {
+        if Self::declared_range_cells(lo, hi) > self.cache.len() as u64 {
+            self.cache.iter().any(|(addr, value)| {
+                addr.col >= lo.col
+                    && addr.col <= hi.col
+                    && addr.row >= lo.row
+                    && addr.row <= hi.row
+                    && !matches!(value, CellValue::Empty)
+            })
+        } else {
+            (lo.row..=hi.row).any(|row| {
+                (lo.col..=hi.col)
+                    .any(|col| !matches!(self.value(CellAddr::new(col, row)), CellValue::Empty))
+            })
+        }
+    }
+    /// Cells inside validation ranges whose current value
+    /// breaks a rule (Excel's Circle Invalid Data): the
+    /// first `limit` addresses in row-major order plus the
+    /// exact total (saturating at `usize::MAX` only for a
+    /// directly constructed rule union past that many
+    /// cells). Present cells are judged individually;
+    /// absent cells are invalid exactly when a
+    /// forbids-blanks rule covers them, and those are
+    /// counted by rectangle-union area and generated
+    /// only up to `limit` -- a forbids-blanks rule over a
+    /// huge declared range no longer scans its whole
+    /// range, on either the add-capped or the directly
+    /// constructed path. The returned subset is the
+    /// row-major first `limit` on every path (collect,
+    /// sort, then truncate), never a scan-order subset.
     pub fn dv_invalid_cells(&self, limit: usize) -> (Vec<CellAddr>, usize) {
-        let mut out = Vec::new();
-        let mut total = 0usize;
-        let mut seen: HashSet<CellAddr> = HashSet::new();
-        for rule in &self.dv_rules {
-            if Self::declared_range_cells(rule.lo, rule.hi) == 0 {
-                continue;
-            }
-            if rule.allow_blank {
-                // Scan whichever domain is smaller: a tiny
-                // rule on a huge sheet must not walk every
-                // cell, and a huge declared range must not
-                // walk the grid. The range path still only
-                // judges present cells, exactly as the
-                // cell-key scan did.
-                let area = Self::declared_range_cells(rule.lo, rule.hi);
-                if area > 0 && area <= self.cells.len() as u64 {
-                    for row in rule.lo.row..=rule.hi.row {
-                        for col in rule.lo.col..=rule.hi.col {
-                            let addr = CellAddr::new(col, row);
-                            if !self.cells.contains_key(&addr) || seen.contains(&addr) {
-                                continue;
-                            }
-                            if self.dv_violation(addr, None).is_some() {
-                                seen.insert(addr);
-                                total += 1;
-                                if out.len() < limit {
-                                    out.push(addr);
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-                for addr in self.cells.keys() {
-                    if !rule.contains(*addr) || seen.contains(addr) {
-                        continue;
-                    }
-                    if self.dv_violation(*addr, None).is_some() {
-                        seen.insert(*addr);
-                        total += 1;
-                        if out.len() < limit {
-                            out.push(*addr);
-                        }
-                    }
-                }
-            } else {
+        let rules: Vec<&DvRule> = self
+            .dv_rules
+            .iter()
+            .filter(|rule| Self::declared_range_cells(rule.lo, rule.hi) > 0)
+            .collect();
+        if rules.is_empty() {
+            return (Vec::new(), 0);
+        }
+        // Present-cell candidates, smaller domain first:
+        // walk the declared ranges when their total area
+        // is no more than the cell set, else walk the
+        // cell set. Either way every candidate is judged
+        // by dv_violation (all covering rules), as before.
+        let total_area: u128 = rules
+            .iter()
+            .map(|rule| u128::from(Self::declared_range_cells(rule.lo, rule.hi)))
+            .sum();
+        let mut present_invalid: Vec<CellAddr> = Vec::new();
+        if total_area <= self.cells.len() as u128 {
+            let mut seen: HashSet<CellAddr> = HashSet::new();
+            for rule in &rules {
                 for row in rule.lo.row..=rule.hi.row {
                     for col in rule.lo.col..=rule.hi.col {
                         let addr = CellAddr::new(col, row);
-                        if seen.contains(&addr) {
-                            continue;
+                        if self.cells.contains_key(&addr)
+                            && seen.insert(addr)
+                            && self.dv_violation(addr, None).is_some()
+                        {
+                            present_invalid.push(addr);
                         }
-                        if self.dv_violation(addr, None).is_some() {
-                            seen.insert(addr);
-                            total += 1;
-                            if out.len() < limit {
-                                out.push(addr);
+                    }
+                }
+            }
+        } else {
+            for addr in self.cells.keys() {
+                if rules.iter().any(|rule| rule.contains(*addr))
+                    && self.dv_violation(*addr, None).is_some()
+                {
+                    present_invalid.push(*addr);
+                }
+            }
+        }
+        // Cache-only addresses (spill ghosts) inside a
+        // forbids-blanks range were judged by the old
+        // whole-range scan, so they are present for this
+        // purpose too, not absent blanks.
+        for addr in self.cache.keys() {
+            if !self.cells.contains_key(addr)
+                && rules
+                    .iter()
+                    .any(|rule| !rule.allow_blank && rule.contains(*addr))
+                && self.dv_violation(*addr, None).is_some()
+            {
+                present_invalid.push(*addr);
+            }
+        }
+        present_invalid.sort_by_key(|a| (a.row, a.col));
+        let forbids: Vec<(CellAddr, CellAddr)> = rules
+            .iter()
+            .filter(|rule| !rule.allow_blank)
+            .map(|rule| (rule.lo, rule.hi))
+            .collect();
+        if forbids.is_empty() {
+            let total = present_invalid.len();
+            present_invalid.truncate(limit);
+            return (present_invalid, total);
+        }
+        // Absent invalid cells are the forbids-blanks
+        // rectangle union minus the present cells inside
+        // it. Union area by a row sweep over a segment
+        // tree of covered column width: O(n log n) in the
+        // rule count, independent of declared area.
+        let union_area = {
+            let mut coords: Vec<u64> = Vec::with_capacity(forbids.len() * 2);
+            for (lo, hi) in &forbids {
+                coords.push(u64::from(lo.col));
+                coords.push(u64::from(hi.col) + 1);
+            }
+            coords.sort_unstable();
+            coords.dedup();
+            // (row, delta, col segment lo, col segment hi)
+            let mut events: Vec<(u64, i64, usize, usize)> =
+                Vec::with_capacity(forbids.len() * 2);
+            for (lo, hi) in &forbids {
+                let ql = coords.binary_search(&u64::from(lo.col)).unwrap();
+                let qr = coords.binary_search(&(u64::from(hi.col) + 1)).unwrap();
+                events.push((u64::from(lo.row), 1, ql, qr));
+                events.push((u64::from(hi.row) + 1, -1, ql, qr));
+            }
+            events.sort_unstable();
+            fn seg_update(
+                count: &mut [i64],
+                covered: &mut [u64],
+                coords: &[u64],
+                node: usize,
+                l: usize,
+                r: usize,
+                ql: usize,
+                qr: usize,
+                delta: i64,
+            ) {
+                if ql >= r || qr <= l {
+                    return;
+                }
+                if ql <= l && r <= qr {
+                    count[node] += delta;
+                } else {
+                    let mid = (l + r) / 2;
+                    seg_update(count, covered, coords, node * 2, l, mid, ql, qr, delta);
+                    seg_update(count, covered, coords, node * 2 + 1, mid, r, ql, qr, delta);
+                }
+                covered[node] = if count[node] > 0 {
+                    coords[r] - coords[l]
+                } else if r - l == 1 {
+                    0
+                } else {
+                    covered[node * 2] + covered[node * 2 + 1]
+                };
+            }
+            let segments = coords.len() - 1;
+            let mut count = vec![0i64; segments * 4 + 4];
+            let mut covered = vec![0u64; segments * 4 + 4];
+            let mut area: u128 = 0;
+            let mut prev_row: Option<u64> = None;
+            let mut i = 0;
+            while i < events.len() {
+                let row = events[i].0;
+                if let Some(prev) = prev_row {
+                    area += u128::from(covered[1]) * u128::from(row - prev);
+                }
+                while i < events.len() && events[i].0 == row {
+                    let (_, delta, ql, qr) = events[i];
+                    seg_update(
+                        &mut count, &mut covered, &coords, 1, 0, segments, ql, qr, delta,
+                    );
+                    i += 1;
+                }
+                prev_row = Some(row);
+            }
+            area
+        };
+        // Present cells inside the forbids union (they are
+        // judged above; here they only leave the absent
+        // count), grouped by row for generation below.
+        let mut present_in_forbids = 0u128;
+        for addr in self
+            .cells
+            .keys()
+            .chain(self.cache.keys().filter(|a| !self.cells.contains_key(a)))
+        {
+            if forbids.iter().any(|(lo, hi)| {
+                addr.col >= lo.col && addr.col <= hi.col && addr.row >= lo.row && addr.row <= hi.row
+            }) {
+                present_in_forbids += 1;
+            }
+        }
+        let absent_total = union_area - present_in_forbids;
+        let total = usize::try_from(absent_total + present_invalid.len() as u128)
+            .unwrap_or(usize::MAX);
+        if limit == 0 || absent_total == 0 {
+            present_invalid.truncate(limit);
+            return (present_invalid, total);
+        }
+        // First `limit` absent invalid cells, row-major.
+        // When the declared forbids area is comparable to
+        // what must be returned, scanning it (deduped) is
+        // cheapest; otherwise sweep row segments between
+        // rule boundaries, where the covered column
+        // intervals are constant, emitting gaps around
+        // present cells and stopping at `limit` -- rows
+        // scanned are bounded by present-filled rows plus
+        // rows that emit, never by declared height.
+        let forbids_area: u128 = forbids
+            .iter()
+            .map(|(lo, hi)| u128::from(Self::declared_range_cells(*lo, *hi)))
+            .sum();
+        let mut absent_first: Vec<CellAddr> = Vec::new();
+        if forbids_area <= 4 * limit as u128 + 1_000_000 {
+            let mut seen: HashSet<CellAddr> = HashSet::new();
+            for (lo, hi) in &forbids {
+                for row in lo.row..=hi.row {
+                    for col in lo.col..=hi.col {
+                        let addr = CellAddr::new(col, row);
+                        if !self.cells.contains_key(&addr)
+                            && !self.cache.contains_key(&addr)
+                            && seen.insert(addr)
+                        {
+                            absent_first.push(addr);
+                        }
+                    }
+                }
+            }
+            absent_first.sort_by_key(|a| (a.row, a.col));
+            absent_first.truncate(limit);
+        } else {
+            let mut present_by_row: std::collections::HashMap<u32, Vec<u32>> =
+                std::collections::HashMap::new();
+            for addr in self
+                .cells
+                .keys()
+                .chain(self.cache.keys().filter(|a| !self.cells.contains_key(a)))
+            {
+                if forbids.iter().any(|(lo, hi)| {
+                    addr.col >= lo.col
+                        && addr.col <= hi.col
+                        && addr.row >= lo.row
+                        && addr.row <= hi.row
+                }) {
+                    present_by_row.entry(addr.row).or_default().push(addr.col);
+                }
+            }
+            for cols in present_by_row.values_mut() {
+                cols.sort_unstable();
+            }
+            let mut boundaries: Vec<u64> = Vec::with_capacity(forbids.len() * 2);
+            for (lo, hi) in &forbids {
+                boundaries.push(u64::from(lo.row));
+                boundaries.push(u64::from(hi.row) + 1);
+            }
+            boundaries.sort_unstable();
+            boundaries.dedup();
+            'segments: for pair in boundaries.windows(2) {
+                let (seg_lo, seg_hi) = (pair[0], pair[1]);
+                // Covered column intervals on this segment,
+                // merged, as [lo, hi) in u64.
+                let mut intervals: Vec<(u64, u64)> = forbids
+                    .iter()
+                    .filter(|(lo, hi)| {
+                        u64::from(lo.row) <= seg_lo && seg_lo <= u64::from(hi.row)
+                    })
+                    .map(|(lo, hi)| (u64::from(lo.col), u64::from(hi.col) + 1))
+                    .collect();
+                if intervals.is_empty() {
+                    continue;
+                }
+                intervals.sort_unstable();
+                let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+                for iv in intervals {
+                    match merged.last_mut() {
+                        Some(last) if iv.0 <= last.1 => last.1 = last.1.max(iv.1),
+                        _ => merged.push(iv),
+                    }
+                }
+                for row in seg_lo..seg_hi {
+                    let present_cols: &[u32] = present_by_row
+                        .get(&(row as u32))
+                        .map_or(&[], Vec::as_slice);
+                    for &(clo, chi) in &merged {
+                        let mut next = clo;
+                        let start = present_cols.partition_point(|&c| u64::from(c) < clo);
+                        for &col in &present_cols[start..] {
+                            let col = u64::from(col);
+                            if col >= chi {
+                                break;
                             }
+                            while next < col && absent_first.len() < limit {
+                                absent_first.push(CellAddr::new(next as u32, row as u32));
+                                next += 1;
+                            }
+                            if absent_first.len() >= limit {
+                                break 'segments;
+                            }
+                            next = next.max(col + 1);
+                        }
+                        while next < chi && absent_first.len() < limit {
+                            absent_first.push(CellAddr::new(next as u32, row as u32));
+                            next += 1;
+                        }
+                        if absent_first.len() >= limit {
+                            break 'segments;
                         }
                     }
                 }
             }
         }
-        out.sort_by_key(|a| (a.row, a.col));
+        // Merge the two row-major streams (disjoint:
+        // absent vs present), first `limit` overall.
+        let mut out = Vec::with_capacity(limit.min(present_invalid.len() + absent_first.len()));
+        let (mut a, mut b) = (0usize, 0usize);
+        while out.len() < limit && (a < present_invalid.len() || b < absent_first.len()) {
+            let take_present = match (present_invalid.get(a), absent_first.get(b)) {
+                (Some(p), Some(q)) => (p.row, p.col) < (q.row, q.col),
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if take_present {
+                out.push(present_invalid[a]);
+                a += 1;
+            } else {
+                out.push(absent_first[b]);
+                b += 1;
+            }
+        }
         (out, total)
     }
     /// True when scanning a CF rule's declared range is no
@@ -5382,11 +5701,15 @@ impl Sheet {
     pub fn copy_range(&self, a: CellAddr, b: CellAddr) -> Option<SheetClipboard> {
         let lo = CellAddr::new(a.col.min(b.col), a.row.min(b.row));
         let hi = CellAddr::new(a.col.max(b.col), a.row.max(b.row));
-        let width = hi.col - lo.col + 1;
-        let height = hi.row - lo.row + 1;
-        if u64::from(width) * u64::from(height) > MAX_CLIPBOARD_CELLS {
+        // Widen first: a full-width rectangle overflowed
+        // the u32 span and wrapped to width 0, passing
+        // the cap with a zero-width clipboard.
+        let width64 = u64::from(hi.col) - u64::from(lo.col) + 1;
+        let height64 = u64::from(hi.row) - u64::from(lo.row) + 1;
+        if width64.saturating_mul(height64) > MAX_CLIPBOARD_CELLS {
             return None;
         }
+        let (width, height) = (width64 as u32, height64 as u32);
         let cells = self
             .cells
             .iter()
@@ -5505,10 +5828,13 @@ impl Sheet {
     fn fill(&mut self, a: CellAddr, b: CellAddr, down: bool) -> bool {
         let lo = CellAddr::new(a.col.min(b.col), a.row.min(b.row));
         let hi = CellAddr::new(a.col.max(b.col), a.row.max(b.row));
-        let (width, height) = (hi.col - lo.col + 1, hi.row - lo.row + 1);
+        let (width, height) = (
+            u64::from(hi.col) - u64::from(lo.col) + 1,
+            u64::from(hi.row) - u64::from(lo.row) + 1,
+        );
         if (down && height < 2)
             || (!down && width < 2)
-            || u64::from(width) * u64::from(height) > MAX_CLIPBOARD_CELLS
+            || width.saturating_mul(height) > MAX_CLIPBOARD_CELLS
             || self.merges().iter().any(|(mlo, mhi)| {
                 mlo.col <= hi.col && mhi.col >= lo.col && mlo.row <= hi.row && mhi.row >= lo.row
             })
@@ -7824,13 +8150,17 @@ impl Sheet {
             Expr::Range(..) | Expr::Name(..) | Expr::SpillRef(..) => {
                 match self.resolve_range(e)? {
                     Some((sheet, lo, hi)) => {
-                        let (rows, cols) = (
-                            (hi.row - lo.row + 1) as usize,
-                            (hi.col - lo.col + 1) as usize,
+                        // Widen first: a named range spanning
+                        // the full coordinate width overflowed
+                        // the u32 span before the cast.
+                        let (rows64, cols64) = (
+                            u64::from(hi.row) - u64::from(lo.row) + 1,
+                            u64::from(hi.col) - u64::from(lo.col) + 1,
                         );
-                        if rows.saturating_mul(cols) > spill::MAX_SPILL_CELLS {
+                        if rows64.saturating_mul(cols64) > spill::MAX_SPILL_CELLS as u64 {
                             return Err("#VALUE!".into());
                         }
+                        let (rows, cols) = (rows64 as usize, cols64 as usize);
                         let mut out = Vec::with_capacity(rows);
                         for row in lo.row..=hi.row {
                             let mut line = Vec::with_capacity(cols);
@@ -9680,8 +10010,12 @@ impl Sheet {
                     ("COLUMN", Expr::Ref(_, a), _) => a.col as f64 + 1.0,
                     ("ROW", _, Some((_, lo, _))) => lo.row as f64 + 1.0,
                     ("COLUMN", _, Some((_, lo, _))) => lo.col as f64 + 1.0,
-                    ("ROWS", _, Some((_, lo, hi))) => (hi.row - lo.row + 1) as f64,
-                    ("COLUMNS", _, Some((_, lo, hi))) => (hi.col - lo.col + 1) as f64,
+                    ("ROWS", _, Some((_, lo, hi))) => {
+                        (u64::from(hi.row) - u64::from(lo.row) + 1) as f64
+                    }
+                    ("COLUMNS", _, Some((_, lo, hi))) => {
+                        (u64::from(hi.col) - u64::from(lo.col) + 1) as f64
+                    }
                     ("ROWS", Expr::Array(rows), _) => rows.len() as f64,
                     ("COLUMNS", Expr::Array(rows), _) => rows[0].len() as f64,
                     // Array-returning expression (spill call,
@@ -9779,8 +10113,10 @@ impl Sheet {
                 }
                 let (origin, rows, cols) = match self.resolve_range(&args[0])? {
                     Some((sheet, lo, hi)) => {
-                        let (rows, cols) =
-                            ((hi.row - lo.row + 1) as i64, (hi.col - lo.col + 1) as i64);
+                        let (rows, cols) = (
+                            (u64::from(hi.row) - u64::from(lo.row) + 1) as i64,
+                            (u64::from(hi.col) - u64::from(lo.col) + 1) as i64,
+                        );
                         if rows as u64 * cols as u64 > 100_000 {
                             return Err("#VALUE!".into());
                         }
@@ -10134,19 +10470,27 @@ impl Sheet {
                 if pairs > 127 {
                     return Err("#VALUE!".into());
                 }
-                let shape = |e: &Expr| -> Result<(u32, u32), String> {
+                let shape = |e: &Expr| -> Result<(u64, u64), String> {
                     if let Expr::Array(rows) = e {
-                        return Ok((rows[0].len() as u32, rows.len() as u32));
+                        return Ok((rows[0].len() as u64, rows.len() as u64));
                     }
                     Ok(match self.resolve_range(e)? {
-                        Some((_, lo, hi)) => (hi.col - lo.col + 1, hi.row - lo.row + 1),
+                        Some((_, lo, hi)) => (
+                            u64::from(hi.col) - u64::from(lo.col) + 1,
+                            u64::from(hi.row) - u64::from(lo.row) + 1,
+                        ),
                         None => (1, 1),
                     })
                 };
                 let want = shape(&args[0])?;
                 // Bound total expansion across pairs (each range
                 // is already capped by arg_values).
-                if want.0 as u64 * want.1 as u64 * pairs as u64 > 1_000_000 {
+                if want
+                    .0
+                    .saturating_mul(want.1)
+                    .saturating_mul(pairs as u64)
+                    > 1_000_000
+                {
                     return Err("#VALUE!".into());
                 }
                 let values = if count_only {
@@ -22384,7 +22728,10 @@ mod lane3_pinning_tests {
         s.set(a("A2"), "5");
         s.set(a("B1"), "9");
         for row in 0..200u32 {
-            s.set(CellAddr::new(10, row), "5");
+            // Actually invalid under the 1..10 DV rule
+            // below (Remy #2340 note): outside exclusion
+            // is only pinned if these would fail inside.
+            s.set(CellAddr::new(10, row), "99");
         }
         let small = |kind: CfKind| CfRule {
             lo: a("A1"),
@@ -22422,5 +22769,160 @@ mod lane3_pinning_tests {
         let (invalid, total) = s.dv_invalid_cells(10);
         assert_eq!(total, 1);
         assert_eq!(invalid, vec![a("B2")]);
+    }
+
+    #[test]
+    fn chief1011_full_width_rule_span_does_not_wrap_to_zero() {
+        // Remy #2340 must-fix 2: lo=(0,0), hi=(u32::MAX,0)
+        // constructed directly (pub rule vecs bypass the
+        // add cap). The u32 span overflowed before the u64
+        // cast, wrapping the area to 0 so CF/DV skipped
+        // the rule entirely.
+        let mut s = Sheet::new("t");
+        let a = |t: &str| CellAddr::parse(t).unwrap();
+        s.set(a("A1"), "99");
+        s.set(a("B1"), "5");
+        let lo = CellAddr::new(0, 0);
+        let hi = CellAddr::new(u32::MAX, 0);
+        let cf = CfRule {
+            lo,
+            hi,
+            kind: CfKind::CellIs {
+                op: CfOp::GreaterThan,
+                value: "6".into(),
+                value2: None,
+            },
+            style: CfStyle::default(),
+            stop_if_true: false,
+        };
+        assert_eq!(s.cf_match_count(&cf), 1);
+        // The add paths refuse the same span instead of
+        // wrapping it under the range cap.
+        assert!(!s.add_cf_rule(cf));
+        let mut dv = DvRule::parse("whole between 1 10", a("A1"), a("A1")).unwrap();
+        dv.lo = lo;
+        dv.hi = hi;
+        assert!(!s.add_dv_rule(dv.clone()));
+        s.dv_rules.push(dv);
+        let (invalid, total) = s.dv_invalid_cells(10);
+        assert_eq!(total, 1);
+        assert_eq!(invalid, vec![a("A1")]);
+        // Same-class span sites: clipboard/fill refuse a
+        // full-width rectangle instead of wrapping to 0.
+        assert!(s.copy_range(lo, hi).is_none());
+        assert!(!s.fill_down(lo, CellAddr::new(u32::MAX, 1)));
+        assert!(!s.fill_right(lo, hi));
+        // Formula geometry over a directly inserted
+        // full-width named range.
+        s.names.insert(
+            "WIDE".into(),
+            NamedRange {
+                name: "Wide".into(),
+                lo,
+                hi,
+            },
+        );
+        s.set(a("A3"), "=COLUMNS(Wide)");
+        assert_eq!(s.display(a("A3")), "4294967296");
+        s.set(a("A4"), "=ROWS(Wide)");
+        assert_eq!(s.display(a("A4")), "1");
+    }
+
+    #[test]
+    fn chief1011_dv_forbids_blanks_huge_range_counted_not_scanned() {
+        // Forbids-blanks over a huge declared range: total
+        // is rectangle-union area minus present cells,
+        // plus present violators; only the first `limit`
+        // row-major addresses are generated. Overlapping
+        // forbids rules count their union once.
+        let mut s = Sheet::new("t");
+        let a = |t: &str| CellAddr::parse(t).unwrap();
+        s.set(a("B2"), "5");
+        s.set(a("C2"), "99");
+        let mut rule = DvRule::parse("whole between 1 10 no-blank", a("A1"), a("A1")).unwrap();
+        rule.lo = CellAddr::new(0, 0);
+        rule.hi = CellAddr::new(999_999, 999);
+        s.dv_rules.push(rule.clone());
+        // Overlapping second rule, same union plus one
+        // extra column on row 1 only.
+        rule.hi = CellAddr::new(1_000_000, 0);
+        s.dv_rules.push(rule);
+        let (invalid, total) = s.dv_invalid_cells(4);
+        // Union: 1_000_000 x 1000 + 1 = 1_000_000_001
+        // cells; absent = union - 2 present; present
+        // violators = C2 only. Total = union - 1.
+        assert_eq!(total, 1_000_000_000);
+        assert_eq!(invalid, vec![a("A1"), a("B1"), a("C1"), a("D1")]);
+        // Limit 0 still counts exactly.
+        let (invalid, total) = s.dv_invalid_cells(0);
+        assert!(invalid.is_empty());
+        assert_eq!(total, 1_000_000_000);
+        // Present violator interleaves row-major with
+        // absent cells when the limit reaches row 2.
+        let (invalid, _) = s.dv_invalid_cells(1_000_004);
+        assert_eq!(invalid.len(), 1_000_004);
+        assert_eq!(invalid[1_000_000], CellAddr::new(1_000_000, 0));
+        assert_eq!(invalid[1_000_001], a("A2"));
+        assert_eq!(invalid[1_000_002], a("C2"));
+        assert_eq!(invalid[1_000_003], a("D2"));
+    }
+
+    #[test]
+    fn chief1011_dv_limit_subset_is_path_independent() {
+        // Remy #2340 note: the first-`limit` subset must
+        // not depend on whether the range domain or the
+        // cell-set domain was scanned (which unrelated
+        // outside-cell count decides). Same invalid set,
+        // both domains, same row-major first limit.
+        let build = |outside: u32| {
+            let mut s = Sheet::new("t");
+            let a = |t: &str| CellAddr::parse(t).unwrap();
+            for addr in ["C3", "A2", "B1", "A1", "C1"] {
+                s.set(a(addr), "99");
+            }
+            s.set(a("B2"), "5");
+            for row in 0..outside {
+                s.set(CellAddr::new(20, row), "5");
+            }
+            assert!(s.add_dv_rule(
+                DvRule::parse("whole between 1 10", a("A1"), a("C3")).unwrap()
+            ));
+            s
+        };
+        // Area 9 > 6 cells: cell-set domain. Area 9 <=
+        // 206 cells: range domain.
+        let (few, few_total) = build(0).dv_invalid_cells(3);
+        let (many, many_total) = build(200).dv_invalid_cells(3);
+        assert_eq!(few_total, 5);
+        assert_eq!(many_total, 5);
+        assert_eq!(few, many);
+        let a = |t: &str| CellAddr::parse(t).unwrap();
+        assert_eq!(few, vec![a("A1"), a("B1"), a("C1")]);
+    }
+
+    #[test]
+    fn chief1011_dv_list_range_huge_source_uses_cache() {
+        // Directly constructed over-cap ListRange source:
+        // membership and dropdown choices come from the
+        // present values, not a grid scan, row-major.
+        let mut s = Sheet::new("t");
+        let a = |t: &str| CellAddr::parse(t).unwrap();
+        s.set(a("B2"), "South");
+        s.set(a("A1"), "North");
+        s.set(a("C1"), "south");
+        let mut rule = DvRule::parse("list:$A$1:$A$1", a("E1"), a("E1")).unwrap();
+        rule.kind = DvKind::ListRange {
+            lo: CellAddr::new(0, 0),
+            hi: CellAddr::new(u32::MAX, 999_999),
+        };
+        s.dv_rules.push(rule);
+        assert!(s.dv_check_input(a("E1"), "North").is_none());
+        assert!(s.dv_check_input(a("E1"), "East").is_some());
+        assert_eq!(
+            s.dv_dropdown_choices(a("E1")).unwrap(),
+            vec!["North".to_string(), "south".to_string()]
+        );
+        assert!(s.range_has_present_value(CellAddr::new(0, 0), CellAddr::new(u32::MAX, 9)));
+        assert!(!s.range_has_present_value(CellAddr::new(0, 50), CellAddr::new(u32::MAX, 99)));
     }
 }

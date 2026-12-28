@@ -6,6 +6,70 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1011 cycle 2026-12-28 lane 4: Backup/Office/Store -- #2340 fix-forward
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Fix-forward for Remy's post-merge REQUEST CHANGES on
+#2340 (comment 8154234011); semantics preserved except
+where a hostile directly constructed input is now
+counted/refused correctly instead of wrapping, noted
+below.
+
+- Office defined names: the overlap audit no longer
+  scans the whole active set per step. It sweeps by
+  column with the active set indexed by row-lo in a
+  segment tree augmented with maximum row-hi, expiring
+  by column-hi from a min-heap -- O((n + reported
+  pairs) log n) on disjoint ranges, where the old
+  peak-axis sweep was quadratic on 2N single cells (N
+  across row 1 plus N down one far column) and
+  N^1.5 on a k-by-k grid. Both shapes pinned, plus
+  real overlaps buried in a grid. The peak-estimate
+  `hi + 1` is gone with the axis choice.
+- Office sheet: `declared_range_cells` widens before
+  subtracting/adding and saturates the product, so a
+  directly constructed full-width rule
+  (`lo=(0,0)`, `hi=(u32::MAX,0)`) no longer wraps to
+  area 0 and skips CF/DV. Same-class u32 span sites
+  widened: CF/DV add paths (quiet variants included),
+  DV list-range shape check, clipboard copy/fill,
+  chart series extraction, agent pivot/chart range
+  bounds, ODS range materialisation bound, and
+  formula ROWS/COLUMNS/INDEX/array/IFS geometry over
+  directly inserted named ranges, and `CellAddr::name`
+  at the coordinate extremes. Full-width spans
+  now refuse at the caps instead of wrapping under
+  them.
+- Office DV: `dv_invalid_cells` counts absent
+  forbids-blanks cells by rectangle-union area
+  (segment-tree sweep) minus present cells, and
+  generates only the first `limit` row-major
+  addresses, so a forbids-blanks rule over a huge
+  declared range no longer scans its whole range.
+  The returned subset is the row-major first `limit`
+  on every scan path (collect, sort, truncate), not a
+  scan-order subset. List-range membership, dropdown
+  choices, and the lint blank-source check read the
+  smaller of declared range and value cache. The
+  displaced `dv_invalid_cells` doc comment is
+  restored. Known remaining gap, unchanged: an
+  over-cap directly constructed Formula CF rule
+  still scans its declared range in `cf_match_count`
+  (add-path rules are capped).
+- Store/backup percents: download-queue `percent` and
+  target-health `used_percent` divide in u128 instead
+  of saturating the u64 product first (a hand-built
+  u64::MAX/u64::MAX entry read 1%, now 100%).
+- Pins strengthened per the review notes: DV
+  outside-exclusion now uses values actually invalid
+  under the rule; pivot row percents are asserted on
+  each row's own line in both renderers (swap-proof);
+  region-pricing variance boundary is pinned above
+  the old u64 overflow point. The chief 0741 lane-4
+  changelog sheet bullet is reworded to disclose its
+  Formula CF and forbids-blanks exceptions, and its
+  truncated region-pricing bullet is completed.
+
 ### Chief 0741 cycle 2026-12-28 lane 2: Explorer/catalog -- XMP/PDF quadratics, collections, trash prune
 
 AI-assisted, Roshan-directed. No new dependencies; CI off.
@@ -86,10 +150,17 @@ restored.
   and data-validation invalid-cell scans iterate whichever
   domain is smaller -- declared range area vs value cache /
   cell set -- so a tiny rule on a huge sheet no longer
-  scans every cached cell, while a directly constructed
-  whole-grid rule still cannot force a grid scan.
-  Row-major order (float sums) and empty-cell semantics
-  unchanged; inverted ranges count nothing.
+  scans every cached cell, and a directly constructed
+  whole-grid rule cannot force a grid scan for those
+  aggregates. Two disclosed exceptions at the time: an
+  over-cap directly constructed Formula CF rule still
+  scanned its declared range in `cf_match_count`, and a
+  forbids-blanks DV rule still scanned its whole declared
+  range (bounded only by the add-path cap); both are
+  addressed for DV in the chief 1011 lane-4 entry above,
+  the Formula CF gap remains. Row-major order (float
+  sums) and empty-cell semantics unchanged; inverted
+  ranges count nothing.
 - Office defined names: same-sheet overlap audit sweeps
   the axis with the smaller peak active set instead of
   pairwise checks; overlap lines keep global entry order.
@@ -104,6 +175,7 @@ restored.
 - Store region pricing: converted estimates saturate
   instead of wrapping for hand-built huge price/rate, and
   the variance check compares in u128 (exact +20%
+  boundary preserved at huge magnitudes).
 ### Chief 0741 lane 3: Mail/Calendar/Notes -- #2315 residuals + next quadratic bundle
 
 AI-assisted (AI:X chief lane, Muse), Roshan-directed.

@@ -856,14 +856,10 @@ pub fn lint_sheets(sheets: &[Sheet], policy: &LintPolicy) -> Result<LintReport, 
             }
             for rule in &sheet.dv_rules {
                 if let crate::sheet::DvKind::ListRange { lo, hi } = &rule.kind {
-                    let any = (lo.row..=hi.row).any(|row| {
-                        (lo.col..=hi.col).any(|col| {
-                            !matches!(
-                                sheet.value(crate::sheet::CellAddr::new(col, row)),
-                                CellValue::Empty
-                            )
-                        })
-                    });
+                    // Smaller domain: an over-cap directly
+                    // constructed list range must not scan
+                    // the grid for one present value.
+                    let any = sheet.range_has_present_value(*lo, *hi);
                     if !any {
                         finding(
                             &mut out,

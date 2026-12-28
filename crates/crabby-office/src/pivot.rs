@@ -2420,12 +2420,23 @@ mod tests {
         spec.sort = PivotSort::ValueDesc;
         spec.percent_of_total = true;
         let table = build_pivot(&headers(), &sample(), &spec).unwrap();
-        let text = table.render_text().unwrap();
-        assert!(text.contains("60.0%"), "{text}");
-        assert!(text.contains("40.0%"), "{text}");
-        let csv = table.to_csv().unwrap();
-        assert!(csv.contains("60.0%"), "{csv}");
-        assert!(csv.contains("40.0%"), "{csv}");
+        // Swap-proof (Remy #2340 note): each row's own
+        // line carries its own percent -- East 450/750,
+        // West 300/750 -- in both renderers, so swapped
+        // row percents cannot pass.
+        for rendered in [table.render_text().unwrap(), table.to_csv().unwrap()] {
+            let line = |key: &str| {
+                rendered
+                    .lines()
+                    .find(|l| l.contains(key))
+                    .unwrap_or_else(|| panic!("no {key} line in {rendered}"))
+                    .to_string()
+            };
+            let east = line("East");
+            assert!(east.contains("60.0%") && !east.contains("40.0%"), "{east}");
+            let west = line("West");
+            assert!(west.contains("40.0%") && !west.contains("60.0%"), "{west}");
+        }
     }
 
     #[test]
