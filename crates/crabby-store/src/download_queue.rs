@@ -119,7 +119,10 @@ impl QueueEntry {
         if self.total_bytes == 0 {
             return 100;
         }
-        self.downloaded_bytes.saturating_mul(100) / self.total_bytes
+        // u128: saturating the u64 product first made a
+        // hand-built u64::MAX/u64::MAX entry read 1%.
+        u64::try_from(self.downloaded_bytes as u128 * 100 / self.total_bytes as u128)
+            .unwrap_or(u64::MAX)
     }
     pub fn label(&self) -> String {
         format!(
@@ -1128,5 +1131,28 @@ mod store3_tests {
             .is_err());
         assert_eq!(q.entries.len(), 190);
         assert!(q.entries.iter().all(|e| e.state == QueueState::Queued));
+    }
+
+    #[test]
+    fn chief1011_percent_exact_at_u64_extremes() {
+        let mut entry = QueueEntry {
+            app_id: "com.example.app".into(),
+            version: "1.0.0".into(),
+            total_bytes: u64::MAX,
+            downloaded_bytes: u64::MAX,
+            state: QueueState::Active,
+            integrity: IntegrityState::Unknown,
+            attempts: 1,
+            max_attempts: 3,
+            priority: 0,
+            enqueued_at: 0,
+            last_error: String::new(),
+        };
+        assert_eq!(entry.percent(), 100);
+        entry.downloaded_bytes = u64::MAX / 2;
+        assert_eq!(entry.percent(), 49);
+        entry.total_bytes = 1;
+        entry.downloaded_bytes = u64::MAX;
+        assert_eq!(entry.percent(), u64::MAX);
     }
 }

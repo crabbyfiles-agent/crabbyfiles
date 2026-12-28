@@ -2652,7 +2652,9 @@ fn ods_error_xml(code: &str) -> (String, String) {
 const ODS_MATERIALISE_MAX_CELLS: u64 = 100_000;
 
 fn ods_range_cells(lo: CellAddr, hi: CellAddr) -> u64 {
-    u64::from(hi.col.abs_diff(lo.col) + 1) * u64::from(hi.row.abs_diff(lo.row) + 1)
+    // Widen before +1 (full-width abs_diff is u32::MAX).
+    (u64::from(hi.col.abs_diff(lo.col)) + 1)
+        .saturating_mul(u64::from(hi.row.abs_diff(lo.row)) + 1)
 }
 
 /// Sheet-qualified ODF address: `Data.A1`, `'My Sheet'.A1`.

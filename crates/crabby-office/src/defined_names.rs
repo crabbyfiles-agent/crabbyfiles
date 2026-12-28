@@ -21,7 +21,8 @@
 //! owner-only (0600); symlink / corrupt / oversized files
 //! are refused and bounds refuse rather than clamp.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -462,53 +463,99 @@ impl DefinedNamesBook {
         }
         let mut pairs: Vec<(usize, usize)> = Vec::new();
         for group in by_sheet.values() {
-            // Sweep instead of pairwise checks: disjoint
-            // ranges on one sheet (the common case) were
-            // quadratic. Sweep the axis whose peak active
-            // set is smaller (wide-but-row-disjoint ranges
-            // sweep by row, tall-but-column-disjoint by
-            // column); active entries overlap the current
-            // entry on the sweep axis by construction, so
-            // only the other axis is tested. Pairs are
-            // normalised to (i, j) and sorted below, keeping
-            // global order; a set pairwise-overlapping on
-            // both axes is output-bound either way.
-            let axis = |rect: (u64, u64, u64, u64), by_row: bool| {
-                if by_row {
-                    (rect.1, rect.3, rect.0, rect.2)
-                } else {
-                    (rect.0, rect.2, rect.1, rect.3)
-                }
+            // Sweep by column-lo with the active set indexed
+            // by row-lo in a segment tree augmented with the
+            // maximum row-hi per segment, expiring by
+            // column-hi from a min-heap. Choosing a sweep
+            // axis by peak active size and scanning the
+            // whole active set per step was still quadratic
+            // on disjoint ranges (2N single cells: N across
+            // row 1 plus N down one far column; a k-by-k
+            // grid was N^1.5): the active set accumulated
+            // one whole set while the other was processed.
+            // Here a query prunes segments whose row-lo is
+            // past the current row-hi or whose maximum
+            // row-hi is before the current row-lo, so it
+            // visits O(log n) boundary segments plus the
+            // leaves it reports; expiry touches each entry
+            // once. Total O((n + reported pairs) log n);
+            // a set pairwise-overlapping on both axes is
+            // output-bound either way. Pairs are normalised
+            // to (i, j) and sorted below, keeping global
+            // order.
+            let mut coords: Vec<u64> = group.iter().map(|&i| rects[i].1).collect();
+            coords.sort_unstable();
+            coords.dedup();
+            let size = coords.len().next_power_of_two().max(1);
+            // Segment tree of maximum active row-hi; 0 is
+            // "none" (parsed rows start at 1).
+            let mut seg = vec![0u64; size * 2];
+            // Active entries per row-lo coordinate, keyed
+            // by (row-hi, entry) so a leaf's maximum and
+            // the entries overlapping a query row range
+            // are both ordered lookups.
+            let mut buckets: Vec<BTreeMap<(u64, usize), ()>> =
+                vec![BTreeMap::new(); coords.len()];
+            let pos_of = |row_lo: u64| {
+                coords
+                    .binary_search(&row_lo)
+                    .expect("row-lo collected from the group")
             };
-            let peak = |by_row: bool| {
-                let mut events: Vec<(u64, i64)> = Vec::with_capacity(group.len() * 2);
-                for &i in group {
-                    let (lo, hi, _, _) = axis(rects[i], by_row);
-                    events.push((lo, 1));
-                    events.push((hi + 1, -1));
-                }
-                events.sort_unstable();
-                let (mut active, mut peak) = (0i64, 0i64);
-                for (_, delta) in events {
-                    active += delta;
-                    peak = peak.max(active);
-                }
-                peak
-            };
-            let by_row = peak(true) < peak(false);
             let mut order: Vec<usize> = group.clone();
-            order.sort_by_key(|&i| (axis(rects[i], by_row).0, i));
-            let mut active: Vec<usize> = Vec::new();
+            order.sort_by_key(|&i| (rects[i].0, i));
+            // (column-hi, entry) min-heap for expiry.
+            let mut expiry: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::new();
             for &j in &order {
-                let (lo, _, olo, ohi) = axis(rects[j], by_row);
-                active.retain(|&i| axis(rects[i], by_row).1 >= lo);
-                for &i in &active {
-                    let (_, _, aolo, aohi) = axis(rects[i], by_row);
-                    if aolo <= ohi && olo <= aohi {
-                        pairs.push((i.min(j), i.max(j)));
+                let (c1, r1, c2, r2) = rects[j];
+                while let Some(&Reverse((hi, i))) = expiry.peek() {
+                    if hi >= c1 {
+                        break;
+                    }
+                    expiry.pop();
+                    let p = pos_of(rects[i].1);
+                    buckets[p].remove(&(rects[i].3, i));
+                    let mut node = p + size;
+                    seg[node] = buckets[p].last_key_value().map_or(0, |(&(hi, _), _)| hi);
+                    node /= 2;
+                    while node >= 1 {
+                        seg[node] = seg[node * 2].max(seg[node * 2 + 1]);
+                        if node == 1 {
+                            break;
+                        }
+                        node /= 2;
                     }
                 }
-                active.push(j);
+                // Report active entries with row-lo <= r2
+                // and row-hi >= r1 (column overlap holds
+                // by the sweep order plus expiry).
+                let mut stack = vec![(1usize, 0usize, size)];
+                while let Some((node, lo, hi)) = stack.pop() {
+                    if lo >= coords.len() || coords[lo] > r2 || seg[node] < r1 {
+                        continue;
+                    }
+                    if hi - lo == 1 {
+                        for (&(_, i), _) in buckets[lo].range((r1, 0)..) {
+                            pairs.push((i.min(j), i.max(j)));
+                        }
+                        continue;
+                    }
+                    let mid = (lo + hi) / 2;
+                    stack.push((node * 2, lo, mid));
+                    stack.push((node * 2 + 1, mid, hi));
+                }
+                let p = pos_of(r1);
+                buckets[p].insert((r2, j), ());
+                let mut node = p + size;
+                seg[node] = seg[node].max(r2);
+                node /= 2;
+                while node >= 1 {
+                    seg[node] = seg[node * 2].max(seg[node * 2 + 1]);
+                    if node == 1 {
+                        break;
+                    }
+                    node /= 2;
+                }
+                expiry.push(Reverse((c2, j)));
             }
         }
         pairs.sort_unstable();
@@ -939,6 +986,80 @@ mod tests {
                 "overlap: TallA (A3:A40) overlaps HitTall (A10:B12) on Data".to_string(),
                 "overlap: WideB (A2:Z2) overlaps HitWide (M1:N2) on Data".to_string(),
                 "overlap: TallB (B3:B40) overlaps HitTall (A10:B12) on Data".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn chief1011_audit_disjoint_two_set_and_grid_shapes() {
+        // Remy #2340 must-fix 1 shapes, zero overlaps: 2N
+        // single cells (N across row 1 plus N down the far
+        // column XFD) and a k-by-k single-cell grid. The
+        // old peak-axis sweep scanned the accumulated
+        // active set per step on both; the indexed sweep
+        // reports nothing and stays clean. Directly
+        // constructed past MAX_ENTRIES, as pub entries
+        // allow.
+        let entry = |name: String, reference: String| NameEntry {
+            name,
+            sheet: "Data".into(),
+            reference,
+            scope: NameScope::Workbook,
+            uses: 1,
+            comment: String::new(),
+        };
+        let col_letters = |mut col: u64| {
+            // 1-based column to letters (A=1 .. XFD=16384).
+            let mut out = Vec::new();
+            while col > 0 {
+                let rem = (col - 1) % 26;
+                out.push((b'A' + rem as u8) as char);
+                col = (col - 1) / 26;
+            }
+            out.iter().rev().collect::<String>()
+        };
+        let n = 600u64;
+        let mut entries = Vec::new();
+        for i in 1..=n {
+            entries.push(entry(format!("Row{i}"), format!("{}1", col_letters(i))));
+        }
+        for i in 0..n {
+            entries.push(entry(format!("Far{i}"), format!("XFD{}", 10 + i)));
+        }
+        let book = DefinedNamesBook {
+            workbook: "wb".into(),
+            entries,
+        };
+        assert_eq!(
+            book.audit_lines(),
+            vec![
+                "Audit clean: every name is used, bounded and non-overlapping.".to_string()
+            ]
+        );
+        let k = 40u64;
+        let mut entries = Vec::new();
+        for row in 1..=k {
+            for col in 1..=k {
+                entries.push(entry(
+                    format!("G{row}_{col}"),
+                    format!("{}{row}", col_letters(col)),
+                ));
+            }
+        }
+        // Two real overlaps buried in the grid sea: a
+        // duplicate cell and a range crossing two cells.
+        entries.push(entry("Dup".into(), "B2".into()));
+        entries.push(entry("Cross".into(), "A1:B1".into()));
+        let book = DefinedNamesBook {
+            workbook: "wb".into(),
+            entries,
+        };
+        assert_eq!(
+            book.audit_lines(),
+            vec![
+                "overlap: G1_1 (A1) overlaps Cross (A1:B1) on Data".to_string(),
+                "overlap: G1_2 (B1) overlaps Cross (A1:B1) on Data".to_string(),
+                "overlap: G2_2 (B2) overlaps Dup (B2) on Data".to_string(),
             ]
         );
     }
