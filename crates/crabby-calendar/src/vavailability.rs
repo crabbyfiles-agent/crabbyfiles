@@ -616,25 +616,34 @@ pub fn parse_vavailability(text: &str) -> Vec<AvailabilityDoc> {
                     _ => push_extra(&mut p.extra, &line),
                 },
                 "EXDATE" | "RDATE" => {
-                    let parsed: Option<Vec<DateTime>> = value
-                        .split(',')
-                        .map(|v| {
-                            let start = v.trim().split('/').next().unwrap_or("");
-                            parse_ics_datetime(start)
-                        })
-                        .collect();
+                    // Count before parsing (see tasks.rs):
+                    // over-cap and unparseable lines both
+                    // stay verbatim in `extra`, without
+                    // materialising a hostile date list.
+                    let over_cap = p.exdates.len() + p.rdates.len() + value.split(',').count()
+                        > MAX_AVAILABILITY_DATES;
+                    let parsed: Option<Vec<DateTime>> = if over_cap {
+                        None
+                    } else {
+                        value
+                            .split(',')
+                            .map(|v| {
+                                let start = v.trim().split('/').next().unwrap_or("");
+                                parse_ics_datetime(start)
+                            })
+                            .collect()
+                    };
                     match parsed {
-                        Some(dates)
-                            if p.exdates.len() + p.rdates.len() + dates.len()
-                                <= MAX_AVAILABILITY_DATES =>
-                        {
+                        Some(dates) => {
                             let target = if name == "EXDATE" {
                                 &mut p.exdates
                             } else {
                                 &mut p.rdates
                             };
+                            let mut seen: std::collections::HashSet<DateTime> =
+                                target.iter().copied().collect();
                             for d in dates {
-                                if !target.contains(&d) {
+                                if seen.insert(d) {
                                     target.push(d);
                                 }
                             }
@@ -823,6 +832,34 @@ mod tests {
         SUMMARY:Weekdays\\, office\r\nDTSTART;TZID=America/New_York:20261207T090000\r\n\
         DURATION:PT8H\r\nRRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR\r\n\
         EXDATE:20261225T090000\r\nEND:AVAILABLE\r\nEND:VAVAILABILITY\r\nEND:VCALENDAR\r\n";
+
+    #[test]
+    fn chief0641_availability_exdate_dedupe_and_over_cap_extra() {
+        let doc = "BEGIN:VCALENDAR\r\nBEGIN:VAVAILABILITY\r\nUID:a1\r\n\
+            BEGIN:AVAILABLE\r\nUID:p1\r\nDTSTART:20261207T090000\r\n\
+            DURATION:PT8H\r\n\
+            EXDATE:20261203T090000,20261201T090000,20261203T090000\r\n\
+            END:AVAILABLE\r\nEND:VAVAILABILITY\r\nEND:VCALENDAR\r\n";
+        let docs = parse_vavailability(doc);
+        assert_eq!(docs[0].periods[0].exdates.len(), 2);
+        assert!(docs[0].periods[0].exdates[0] < docs[0].periods[0].exdates[1]);
+        let many = vec!["20261201T090000"; MAX_AVAILABILITY_DATES + 1].join(",");
+        let doc = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VAVAILABILITY\r\nUID:a1\r\n\
+             BEGIN:AVAILABLE\r\nUID:p1\r\nDTSTART:20261207T090000\r\n\
+             DURATION:PT8H\r\nEXDATE:{many}\r\n\
+             END:AVAILABLE\r\nEND:VAVAILABILITY\r\nEND:VCALENDAR\r\n"
+        );
+        let docs = parse_vavailability(&doc);
+        assert!(docs[0].periods[0].exdates.is_empty());
+        assert!(
+            docs[0].periods[0]
+                .extra
+                .iter()
+                .any(|l| l.starts_with("EXDATE:")),
+            "over-cap line verbatim in extra"
+        );
+    }
 
     #[test]
     fn parses_rfc7953_document() {

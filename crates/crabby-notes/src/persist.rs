@@ -1670,8 +1670,16 @@ pub fn import_into(store: &mut Store, imported: ImportedNote, now: i64) -> Id {
     // `create_note` appends, so the imported note is last:
     // address it by position below instead of rescanning
     // the library per tag and attachment (quadratic when
-    // importing into a large store).
-    let position = store.notes.len() - 1;
+    // importing into a large store). On an allocated-id
+    // collision (forged/stale `next_id`, or `u64::MAX`
+    // saturation) the old id-based mutations hit the FIRST
+    // note with that id; one position scan preserves that
+    // exactly instead of mutating the appended note.
+    let position = store
+        .notes
+        .iter()
+        .position(|n| n.id == id)
+        .unwrap_or(store.notes.len() - 1);
     for tag in &imported.tags {
         store.add_tag_at(position, tag, now);
     }
@@ -2664,6 +2672,71 @@ mod tests {
         assert_eq!(note.attachments[0].file_name, "chart.png");
         assert_eq!(note.attachments[0].mime, "image/png");
         assert_eq!((note.created_at, note.updated_at), (1_000, 2_000));
+    }
+
+    #[test]
+    fn chief0641_import_into_id_collision_mutates_first_note() {
+        // Remy #2300 must-fix, persist side: forged
+        // next_id collides with an existing note id; the
+        // old id-based import mutations hit the FIRST note
+        // with that id, leaving the appended note bare.
+        fn imported(title: &str, tag: &str) -> ImportedNote {
+            ImportedNote {
+                title: title.into(),
+                body: "hello".into(),
+                notebook_name: None,
+                tags: vec![tag.into()],
+                pinned: true,
+                archived: true,
+                created_at: Some(1_000),
+                updated_at: Some(2_000),
+                attachments: vec![ImportedAttachment {
+                    relative_path: "attachments/chart.png".into(),
+                    size_bytes: 9,
+                    mime: "image/png".into(),
+                }],
+                reminder: Some(crate::model::Reminder {
+                    at: 3_000,
+                    done: false,
+                    repeat: None,
+                }),
+            }
+        }
+        let mut store = Store::new();
+        store.create_note("Original", "orig", None, 100);
+        store.notes[0].id = 5;
+        store.next_id = 5;
+        let id = import_into(&mut store, imported("Imported", "alpha"), 9_999);
+        assert_eq!(id, 5);
+        assert_eq!(store.notes.len(), 2);
+        let first = &store.notes[0];
+        assert_eq!(first.title, "Original");
+        assert_eq!(first.tags, vec!["alpha".to_string()]);
+        assert!(first.pinned && first.archived);
+        assert_eq!(first.attachments.len(), 1);
+        assert_eq!(first.reminder.map(|r| r.at), Some(3_000));
+        assert_eq!((first.created_at, first.updated_at), (1_000, 2_000));
+        let appended = &store.notes[1];
+        assert_eq!(appended.title, "Imported");
+        assert!(appended.tags.is_empty() && !appended.pinned && !appended.archived);
+        assert!(appended.attachments.is_empty() && appended.reminder.is_none());
+        assert_eq!((appended.created_at, appended.updated_at), (9_999, 9_999));
+
+        // Saturation: repeated imports at u64::MAX all
+        // return MAX and keep mutating the first MAX note.
+        let mut store = Store::new();
+        store.create_note("Original", "orig", None, 100);
+        store.notes[0].id = u64::MAX;
+        store.next_id = u64::MAX;
+        assert_eq!(import_into(&mut store, imported("One", "a"), 500), u64::MAX);
+        assert_eq!(import_into(&mut store, imported("Two", "b"), 600), u64::MAX);
+        assert_eq!(store.notes.len(), 3);
+        assert!(store.notes.iter().all(|n| n.id == u64::MAX));
+        assert_eq!(store.notes[0].tags, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(store.notes[0].attachments.len(), 2);
+        for bare in &store.notes[1..] {
+            assert!(bare.tags.is_empty() && bare.attachments.is_empty());
+        }
     }
 
     #[test]
