@@ -1795,13 +1795,29 @@ impl DeferralQueue {
 
     /// Same-target entries pending as both kinds.
     pub fn conflicts(&self) -> Vec<QueueConflict> {
+        // Group pending sends by target once: rescanning
+        // (and reallocating) the pending list per snooze
+        // was quadratic in queue size. Output order is
+        // unchanged: snoozes in queue order, then their
+        // sends in queue order.
+        let pending = self.pending();
+        let mut sends_by_target: std::collections::HashMap<&str, Vec<&DeferralEntry>> =
+            std::collections::HashMap::new();
+        for send in &pending {
+            if send.kind == DeferKind::SendLater {
+                sends_by_target
+                    .entry(send.target_id.as_str())
+                    .or_default()
+                    .push(send);
+            }
+        }
         let mut out = Vec::new();
-        for snooze in self.pending() {
+        for snooze in &pending {
             if snooze.kind != DeferKind::Snooze {
                 continue;
             }
-            for send in self.pending() {
-                if send.kind == DeferKind::SendLater && send.target_id == snooze.target_id {
+            if let Some(sends) = sends_by_target.get(snooze.target_id.as_str()) {
+                for send in sends {
                     out.push(QueueConflict {
                         target_id: snooze.target_id.clone(),
                         snooze_entry_id: snooze.id.clone(),
@@ -2702,6 +2718,56 @@ mod tests {
         assert_eq!(q.cancel_target("m1", Some(DeferKind::Snooze)), 1);
         assert_eq!(q.cancel_target("m1", None), 1);
         assert!(q.conflicts().is_empty());
+    }
+
+    #[test]
+    fn chief0641_conflicts_grouped_order_preserved() {
+        // Grouped-by-target conflicts keep the old output
+        // order: snoozes in queue order, each with its
+        // sends in queue order; cancelled entries excluded.
+        let now = 1_797_595_200;
+        let mut q = DeferralQueue::new();
+        // Entries pushed directly: enqueue reschedules a
+        // same target+kind pair, but a loaded/merged queue
+        // can hold several, and conflicts() must report
+        // every pair in queue order.
+        for (seq, (id, target, kind)) in [
+            ("d1", "m2", DeferKind::SendLater),
+            ("s1", "m1", DeferKind::Snooze),
+            ("d2", "m1", DeferKind::SendLater),
+            ("s2", "m2", DeferKind::Snooze),
+            ("d3", "m1", DeferKind::SendLater),
+            ("s3", "m1", DeferKind::Snooze),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            q.entries.push(DeferralEntry {
+                id: id.into(),
+                target_id: target.into(),
+                kind,
+                due_unix: now + 3_600,
+                priority: DeferPriority::Normal,
+                created_unix: now,
+                seq: seq as u64,
+                state: DeferState::Pending,
+            });
+        }
+        let pairs: Vec<(String, String)> = q
+            .conflicts()
+            .iter()
+            .map(|c| (c.snooze_entry_id.clone(), c.send_entry_id.clone()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("s1".into(), "d2".into()),
+                ("s1".into(), "d3".into()),
+                ("s2".into(), "d1".into()),
+                ("s3".into(), "d2".into()),
+                ("s3".into(), "d3".into()),
+            ]
+        );
     }
 
     #[test]

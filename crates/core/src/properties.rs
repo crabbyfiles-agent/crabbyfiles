@@ -1945,7 +1945,11 @@ fn read_flac_tags(data: &[u8]) -> PropertiesResult<TagSet> {
         let (_, entries) = parse_vorbis_entries(&block.body)?;
         for (key, value) in entries {
             if let Some(field) = TagField::from_vorbis_key(&key) {
-                if !value.trim().is_empty() && !fields.iter().any(|(f, _)| *f == field) {
+                // Dedup before touching the value: a hostile
+                // comment block can repeat one key with a huge
+                // value thousands of times; only the first
+                // non-empty value is ever kept.
+                if !fields.iter().any(|(f, _)| *f == field) && !value.trim().is_empty() {
                     fields.push((field, value));
                 }
             }
@@ -2392,10 +2396,16 @@ fn ogg_fields_from_entries(entries: &[Vec<u8>]) -> Vec<(TagField, String)> {
     let mut fields: Vec<(TagField, String)> = Vec::new();
     for raw in entries {
         if let Some(field) = ogg_entry_field(raw) {
+            // Dedup before decoding: repeated keys with huge
+            // values must not each allocate a lossy String
+            // only to be discarded (first non-empty wins).
+            if fields.iter().any(|(f, _)| *f == field) {
+                continue;
+            }
             let eq = raw.iter().position(|&b| b == b'=').unwrap();
-            let value = String::from_utf8_lossy(&raw[eq + 1..]).into_owned();
-            if !value.trim().is_empty() && !fields.iter().any(|(f, _)| *f == field) {
-                fields.push((field, value));
+            let value = String::from_utf8_lossy(&raw[eq + 1..]);
+            if !value.trim().is_empty() {
+                fields.push((field, value.into_owned()));
             }
         }
     }
@@ -2562,6 +2572,16 @@ fn write_png(chunks: &[PngChunk]) -> Vec<u8> {
 }
 
 /// (keyword, value) of a text chunk, if it is one and decodes.
+/// Keyword of a PNG text chunk without decoding (or, for
+/// zTXt/iTXt, inflating) its value.
+fn png_text_keyword(chunk: &PngChunk) -> Option<String> {
+    if !matches!(&chunk.chunk_type, b"tEXt" | b"iTXt" | b"zTXt") {
+        return None;
+    }
+    let nul = chunk.body.iter().position(|&b| b == 0)?;
+    Some(String::from_utf8_lossy(&chunk.body[..nul]).into_owned())
+}
+
 fn png_text_entry(chunk: &PngChunk) -> Option<(String, String)> {
     if !matches!(&chunk.chunk_type, b"tEXt" | b"iTXt" | b"zTXt") {
         return None;
@@ -2636,11 +2656,22 @@ fn read_png_tags(data: &[u8]) -> PropertiesResult<TagSet> {
     let chunks = parse_png_chunks(data)?;
     let mut fields: Vec<(TagField, String)> = Vec::new();
     for chunk in &chunks {
-        if let Some((keyword, value)) = png_text_entry(chunk) {
-            if let Some(field) = TagField::from_png_keyword(&keyword) {
-                if !value.is_empty() && !fields.iter().any(|(f, _)| *f == field) {
-                    fields.push((field, value));
-                }
+        // Keyword first: a hostile PNG can repeat one text
+        // keyword in thousands of chunks, each zTXt/iTXt
+        // inflating a large value that dedup then discards.
+        // Only decode a chunk whose field is still missing.
+        let Some(keyword) = png_text_keyword(chunk) else {
+            continue;
+        };
+        let Some(field) = TagField::from_png_keyword(&keyword) else {
+            continue;
+        };
+        if fields.iter().any(|(f, _)| *f == field) {
+            continue;
+        }
+        if let Some((_, value)) = png_text_entry(chunk) {
+            if !value.is_empty() {
+                fields.push((field, value));
             }
         }
     }
@@ -9153,6 +9184,51 @@ mod tests {
             read_tags(&png).unwrap().get(TagField::Album),
             Some("Batch Album")
         );
+    }
+
+    #[test]
+    fn chief0641_repeated_tag_keys_first_nonempty_wins() {
+        // Ogg/Vorbis entries: empty first, then the keeper,
+        // then thousands of huge repeats that must not win.
+        let mut entries: Vec<Vec<u8>> = vec![b"TITLE=".to_vec(), b"TITLE=Keeper".to_vec()];
+        for _ in 0..2_000 {
+            let mut e = b"TITLE=".to_vec();
+            e.extend(std::iter::repeat_n(b'x', 4_096));
+            entries.push(e);
+        }
+        entries.push(b"ARTIST=Singer".to_vec());
+        let fields = ogg_fields_from_entries(&entries);
+        assert_eq!(
+            fields,
+            [
+                (TagField::Title, "Keeper".to_string()),
+                (TagField::Artist, "Singer".to_string())
+            ]
+        );
+        // PNG text chunks: same first-non-empty rule.
+        let chunk = |body: &[u8]| PngChunk {
+            chunk_type: *b"tEXt",
+            body: body.to_vec(),
+        };
+        let mut chunks = vec![
+            PngChunk {
+                chunk_type: *b"IHDR",
+                body: vec![0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0],
+            },
+            chunk(b"Title\0"),
+            chunk(b"Title\0PNG Keeper"),
+        ];
+        for _ in 0..2_000 {
+            let mut body = b"Title\0".to_vec();
+            body.extend(std::iter::repeat_n(b'y', 4_096));
+            chunks.push(chunk(&body));
+        }
+        chunks.push(PngChunk {
+            chunk_type: *b"IEND",
+            body: Vec::new(),
+        });
+        let tags = read_png_tags(&write_png(&chunks)).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("PNG Keeper"));
     }
 
     #[test]

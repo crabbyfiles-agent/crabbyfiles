@@ -623,9 +623,25 @@ pub mod xml {
         }
         let mut out = String::with_capacity(s.len());
         let mut rest = s;
+        // Cache the next ';' position (relative to `rest`):
+        // searching for it afresh per '&' is quadratic on
+        // text like "&&&&...;" (every search rescans to the
+        // one semicolon). `rest` only advances, so a cached
+        // semicolon stays valid until consumed/passed.
+        // Semantics are byte-identical to the rescan version,
+        // including unknown entities kept verbatim.
+        let mut next_semi: Option<Option<usize>> = None;
         while let Some(at) = rest.find('&') {
             out.push_str(&rest[..at]);
-            let Some(end) = rest[at..].find(';') else {
+            let semi = match next_semi {
+                // Cached semicolon at/after this '&': reuse.
+                // One before it (a stray ';' between entities)
+                // is stale; search afresh from here.
+                Some(Some(pos)) if pos >= at => Some(pos - at),
+                Some(None) => None,
+                _ => rest[at..].find(';'),
+            };
+            let Some(end) = semi else {
                 out.push_str(&rest[at..]);
                 return out;
             };
@@ -650,17 +666,37 @@ pub mod xml {
                     }
                 }
             }
-            rest = &rest[at + end + 1..];
+            let advance = at + end + 1;
+            next_semi = Some(rest[advance..].find(';').map(|pos| pos + advance));
+            // Rebase the cache onto the new `rest` below.
+            if let Some(Some(pos)) = next_semi {
+                next_semi = Some(Some(pos - advance));
+            }
+            rest = &rest[advance..];
         }
         out.push_str(rest);
         out
     }
 
     pub fn escape(s: &str) -> String {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
+        // One pass instead of four chained `replace` scans
+        // (each allocating a fresh string). Output identical:
+        // '&' is escaped in the same pass, so the '&' of an
+        // emitted "&lt;" is never re-escaped.
+        if !s.contains(['&', '<', '>', '"']) {
+            return s.to_string();
+        }
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                _ => out.push(c),
+            }
+        }
+        out
     }
 
     /// Parse one XML document. Comments, processing instructions,
@@ -1777,6 +1813,68 @@ mod tests {
         let search = library_to_saved_search(&lib);
         assert_eq!(search.scopes, [PathBuf::from(r"D:\Work\Docs")]);
         assert_eq!(search.unsupported.len(), 1);
+    }
+
+    #[test]
+    fn chief0641_decode_entities_matches_reference_on_hostile_ampersands() {
+        fn reference(s: &str) -> String {
+            // The old rescan-per-'&' algorithm, verbatim shape.
+            let mut out = String::new();
+            let mut rest = s;
+            while let Some(at) = rest.find('&') {
+                out.push_str(&rest[..at]);
+                let Some(end) = rest[at..].find(';') else {
+                    out.push_str(&rest[at..]);
+                    return out;
+                };
+                let entity = &rest[at + 1..at + end];
+                match entity {
+                    "amp" => out.push('&'),
+                    "lt" => out.push('<'),
+                    "gt" => out.push('>'),
+                    "quot" => out.push('"'),
+                    "apos" => out.push('\''),
+                    _ => {
+                        let decoded = entity
+                            .strip_prefix("#x")
+                            .and_then(|h| u32::from_str_radix(h, 16).ok())
+                            .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
+                            .and_then(char::from_u32);
+                        match decoded {
+                            Some(c) => out.push(c),
+                            None => out.push_str(&rest[at..=at + end]),
+                        }
+                    }
+                }
+                rest = &rest[at + end + 1..];
+            }
+            out.push_str(rest);
+            out
+        }
+        let mut cases: Vec<String> = [
+            "",
+            "plain",
+            "&amp;",
+            "&amp;; &lt;",
+            "; &amp;",
+            "&x &amp;;",
+            "&unknown; &amp; &#65; &#x42; &#xZZ;",
+            "a & b; c &amp d",
+            "&&&&;",
+            "&amp",
+            "trailing &",
+            "&; &amp;",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        cases.push("&".repeat(50_000) + ";");
+        cases.push("&amp;;".repeat(5_000));
+        for case in &cases {
+            assert_eq!(xml::decode_entities(case), reference(case), "{case:.40}");
+        }
+        assert_eq!(xml::escape("a<&>\"b"), "a&lt;&amp;&gt;&quot;b");
+        assert_eq!(xml::escape("plain"), "plain");
     }
 
     #[test]

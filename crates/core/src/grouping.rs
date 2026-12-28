@@ -1322,12 +1322,22 @@ pub fn tzif_utc_offset_minutes(bytes: &[u8], unix: i64) -> Option<i32> {
         if bytes.get(start..start + 4)? != b"TZif" {
             return None;
         }
-        let isutcnt = be32(bytes, start + 20)? as usize;
-        let isstdcnt = be32(bytes, start + 24)? as usize;
-        let leapcnt = be32(bytes, start + 28)? as usize;
-        let timecnt = be32(bytes, start + 32)? as usize;
-        let typecnt = be32(bytes, start + 36)? as usize;
-        let charcnt = be32(bytes, start + 40)? as usize;
+        // Counts are signed on disk: a negative count cast to
+        // usize is astronomically large, and the unchecked
+        // block-length arithmetic below could then overflow
+        // (panic in debug, wrap past the length check in
+        // release). Reject negatives and bound every count by
+        // the bytes actually present before allocating.
+        let count = |at: usize| -> Option<usize> {
+            let n = be32(bytes, at)?;
+            (n >= 0 && (n as usize) <= bytes.len()).then_some(n as usize)
+        };
+        let isutcnt = count(start + 20)?;
+        let isstdcnt = count(start + 24)?;
+        let leapcnt = count(start + 28)?;
+        let timecnt = count(start + 32)?;
+        let typecnt = count(start + 36)?;
+        let charcnt = count(start + 40)?;
         if typecnt == 0 || typecnt > 256 || timecnt > 100_000 {
             return None;
         }
@@ -1357,8 +1367,10 @@ pub fn tzif_utc_offset_minutes(bytes: &[u8], unix: i64) -> Option<i32> {
             }
             offsets.push((gmtoff / 60) as i32);
         }
-        at += typecnt * 6 + charcnt;
-        at += leapcnt * (trans_size + 4) + isstdcnt + isutcnt;
+        at = at
+            .checked_add(typecnt * 6 + charcnt)?
+            .checked_add(leapcnt.checked_mul(trans_size + 4)?)?
+            .checked_add(isstdcnt + isutcnt)?;
         if at > bytes.len() {
             return None;
         }
@@ -4439,5 +4451,40 @@ mod tests {
         assert_eq!(posix_tz_utc_offset_minutes(":Europe/Berlin"), None);
         assert_eq!(posix_tz_utc_offset_minutes("UTC0"), Some(0));
         assert_eq!(posix_tz_utc_offset_minutes(""), None);
+    }
+
+    #[test]
+    fn chief0641_tzif_hostile_counts_rejected_without_overflow() {
+        // Negative / oversized counts in any header slot must
+        // refuse, never overflow the block-length arithmetic.
+        let base = {
+            let mut tz = Vec::new();
+            tz.extend_from_slice(b"TZif");
+            tz.push(0);
+            tz.extend_from_slice(&[0u8; 15]);
+            for n in [0i32, 0, 0, 1, 2, 8] {
+                tz.extend_from_slice(&n.to_be_bytes());
+            }
+            tz.extend_from_slice(&1_000_000i32.to_be_bytes());
+            tz.push(1);
+            tz.extend_from_slice(&(-5 * 3600i32).to_be_bytes());
+            tz.extend_from_slice(&[0, 0]);
+            tz.extend_from_slice(&(-4 * 3600i32).to_be_bytes());
+            tz.extend_from_slice(&[1, 4]);
+            tz.extend_from_slice(b"EST\0EDT\0");
+            tz
+        };
+        assert_eq!(tzif_utc_offset_minutes(&base, 0), Some(-300));
+        for slot in 0..6 {
+            for hostile in [-1i32, i32::MIN, i32::MAX] {
+                let mut tz = base.clone();
+                tz[20 + slot * 4..24 + slot * 4].copy_from_slice(&hostile.to_be_bytes());
+                assert_eq!(
+                    tzif_utc_offset_minutes(&tz, 0),
+                    None,
+                    "slot {slot} value {hostile}"
+                );
+            }
+        }
     }
 }
