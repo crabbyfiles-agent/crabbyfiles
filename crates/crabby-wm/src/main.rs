@@ -3423,14 +3423,39 @@ fn main() {
             _ => {}
         }
         if dirty {
-            let scale = window.scale_factor();
-            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+            let (pw, ph, scale) = framebuffer_geometry(w, h, window.scale_factor());
+            let mut fb = Framebuffer::new(pw, ph);
             draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
             dirty = false;
         }
     }
+}
+
+/// Physical framebuffer geometry for a logical window
+/// size and platform scale factor (chief1141, mirroring
+/// crabby-lock): a non-finite/non-positive scale falls
+/// back to 1.0, and the effective scale is capped so
+/// each physical dimension is at most 16384 and the
+/// total at most 64M pixels, whatever the window/scale
+/// claim — the raw cast allocated an unbounded
+/// framebuffer (or a 0-sized one for NaN scale).
+fn framebuffer_geometry(w: u32, h: u32, scale: f32) -> (u32, u32, f32) {
+    const MAX_DIM: f64 = 16384.0;
+    const MAX_PIXELS: f64 = 64.0 * 1024.0 * 1024.0;
+    let scale = if scale.is_finite() && scale > 0.0 {
+        f64::from(scale)
+    } else {
+        1.0
+    };
+    let (lw, lh) = (f64::from(w.max(1)), f64::from(h.max(1)));
+    let cap = (MAX_DIM / lw)
+        .min(MAX_DIM / lh)
+        .min((MAX_PIXELS / (lw * lh)).sqrt());
+    let scale = scale.min(cap);
+    let pw = ((lw * scale) as u32).clamp(1, MAX_DIM as u32);
+    let ph = ((lh * scale) as u32).clamp(1, MAX_DIM as u32);
+    (pw, ph, scale as f32)
 }
 
 #[cfg(test)]
@@ -3439,6 +3464,34 @@ mod cli_tests {
 
     fn parse(argv: &[&str]) -> Result<Args, String> {
         parse_args_from(argv.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn chief1141_framebuffer_geometry_validates_scale_and_clamps() {
+        assert_eq!(framebuffer_geometry(1280, 820, 2.0), (2560, 1640, 2.0));
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -2.0] {
+            assert_eq!(
+                framebuffer_geometry(1280, 820, bad),
+                (1280, 820, 1.0),
+                "scale {bad}"
+            );
+        }
+        for (w, h, scale) in [
+            (1280, 820, 1.0e30),
+            (u32::MAX, u32::MAX, 1.0),
+            (100_000, 100_000, 4.0),
+            (0, 0, 2.0),
+            (1, u32::MAX, 8.0),
+        ] {
+            let (pw, ph, eff) = framebuffer_geometry(w, h, scale);
+            assert!((1..=16384).contains(&pw), "{w}x{h}@{scale} -> {pw}x{ph}");
+            assert!((1..=16384).contains(&ph), "{w}x{h}@{scale} -> {pw}x{ph}");
+            assert!(
+                u64::from(pw) * u64::from(ph) <= 64 * 1024 * 1024,
+                "{w}x{h}@{scale} -> {pw}x{ph}"
+            );
+            assert!(eff.is_finite() && eff > 0.0, "{w}x{h}@{scale} eff {eff}");
+        }
     }
 
     #[test]
