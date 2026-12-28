@@ -494,9 +494,7 @@ pub fn dbus_encode_signal(
         return Err("signal refused: body/signature oversize".into());
     }
     fn pad(buf: &mut Vec<u8>, align: usize) {
-        while buf.len() % align != 0 {
-            buf.push(0);
-        }
+        foundation::text::pad_align(buf, align)
     }
     fn put_string(buf: &mut Vec<u8>, s: &str) {
         buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
@@ -664,9 +662,7 @@ pub fn dbus_parse_nested_variant_body(body: &[u8]) -> Option<(usize, usize, usiz
 
 fn dbus_fixture_nested_body() -> Vec<u8> {
     fn pad(buf: &mut Vec<u8>, align: usize) {
-        while buf.len() % align != 0 {
-            buf.push(0);
-        }
+        foundation::text::pad_align(buf, align)
     }
     fn put_string(buf: &mut Vec<u8>, s: &str) {
         pad(buf, 4);
