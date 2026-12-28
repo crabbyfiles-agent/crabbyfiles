@@ -6,6 +6,32 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 2341 cycle 2026-12-27 lane 3: Mail/Calendar/Notes -- quadratic sync/contact scans indexed
+
+Semantics-preserving throughout (same outputs, order, and
+first-match wins); each site has a pinning test.
+
+- `crabby-mail` contacts: `duplicate_candidates` no longer
+  scans all ~200M contact pairs at the 20,000-contact cap
+  (re-cloning labels and re-normalizing e-mails per pair,
+  on GUI render paths). Candidate pairs are generated from
+  shared normalized-e-mail / ASCII-folded-label indexes and
+  judged in the original order with the original rules.
+- `crabby-mail` CardDAV planning: base state is indexed by
+  UID and href (first entry wins), deletion markers and
+  state-only UIDs are sets -- planning a 20,000-resource
+  listing no longer rescans state/UID/marker lists per item.
+- `crabby-calendar` CalDAV sync: component-listing merge by
+  href, multiget download membership, listing-ETag fallback,
+  and applied-href tracking use sets/maps instead of linear
+  scans per resource (hostile-server-controlled sizes).
+- `crabby-calendar` contact birthdays: duplicate detection
+  uses a once-built id set + folded-title list (updated as
+  events are created) instead of rescanning and
+  re-lowercasing every event title per contact.
+- `crabby-notes` sync manifest build and folder publish:
+  notebook names are indexed once (first duplicate id wins)
+  instead of rescanning all notebooks per note.
 ### Chief 2341 cycle 2026-12-27: Explorer/catalog linear-time bundle
 
 - Quadratic scans removed, semantics preserved: HTTP autoindex
