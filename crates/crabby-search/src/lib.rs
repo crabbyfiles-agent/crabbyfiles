@@ -168,10 +168,7 @@ pub(crate) fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
 
 /// Wall-clock Unix seconds.
 pub fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    foundation::time::now_unix()
 }
 
 /// Seeded history for demo/render mode so Recents/Frequents
@@ -419,5 +416,18 @@ mod chief1441_tests {
             let want = !needle.is_empty() && hay.to_ascii_lowercase().contains(needle);
             assert_eq!(contains_ascii_ci(hay, needle), want, "{hay:?} {needle:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5b_tests {
+    use super::*;
+
+    #[test]
+    fn chief1541_now_unix_delegates_to_foundation() {
+        let a = now_unix();
+        let b = foundation::time::now_unix();
+        assert!(a > 1_700_000_000, "{a}");
+        assert!((a - b).abs() <= 1, "{a} vs {b}");
     }
 }

@@ -1084,23 +1084,11 @@ fn valid_history_id(id: &str) -> bool {
 }
 
 pub(crate) fn canonical_i64(s: &str) -> Option<i64> {
-    let digits = s.strip_prefix('-').unwrap_or(s);
-    if digits.is_empty()
-        || !digits.bytes().all(|b| b.is_ascii_digit())
-        || (digits.len() > 1 && digits.starts_with('0'))
-        || s == "-0"
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_i64_option(s)
 }
 
 pub(crate) fn canonical_u64(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_u64_option(s)
 }
 
 impl History {
@@ -3330,6 +3318,43 @@ mod chief1341_lane2_tests {
                 score_fields_prepared(&tokens, Category::Clipboard, &mut lazy),
                 "query {query:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5b_tests {
+    use super::*;
+
+    #[test]
+    fn chief1541_canonical_numbers_delegate_to_foundation() {
+        for s in [
+            "0",
+            "7",
+            "-7",
+            "9223372036854775807",
+            "-9223372036854775808",
+        ] {
+            assert_eq!(
+                canonical_i64(s),
+                foundation::text::canonical_i64_option(s),
+                "{s}"
+            );
+            assert!(canonical_i64(s).is_some(), "{s}");
+        }
+        for s in ["", "-0", "07", "+7", " 7", "7 ", "9223372036854775808"] {
+            assert_eq!(canonical_i64(s), None, "{s:?}");
+        }
+        for s in ["0", "7", "18446744073709551615"] {
+            assert_eq!(
+                canonical_u64(s),
+                foundation::text::canonical_u64_option(s),
+                "{s}"
+            );
+            assert!(canonical_u64(s).is_some(), "{s}");
+        }
+        for s in ["", "-1", "07", "+7", "18446744073709551616"] {
+            assert_eq!(canonical_u64(s), None, "{s:?}");
         }
     }
 }
