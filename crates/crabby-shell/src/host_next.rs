@@ -59,15 +59,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::host_deep::dbus_wire;
-use crate::host_exec::{ensure_dir, hash_hex, journal, scoped_dir};
-use crate::settings_applet_backends::write_atomic_0600;
-
-fn write_scoped(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        ensure_dir(parent)?;
-    }
-    write_atomic_0600(path, text)
-}
+use crate::host_exec::{ensure_dir, hash_hex, journal, scoped_dir, write_scoped};
 
 // ------------------------------------------------------------ leg 1: indexer watch
 
