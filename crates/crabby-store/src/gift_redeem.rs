@@ -350,6 +350,13 @@ impl GiftPlans {
             return Err("gift plans file has an unknown header".into());
         }
         let mut plans = GiftPlans::default();
+        // Duplicate/planned membership sets: rescanning the
+        // entries per record was quadratic at the plan cap.
+        // The id refusal still precedes the planned-repeat
+        // one, as before.
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut planned_masked: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for line in lines {
             let rest = line
                 .strip_prefix("plan: ")
@@ -391,19 +398,18 @@ impl GiftPlans {
             if plan.id != format!("{}#{}", plan.masked.replace('*', "x"), plan.at_unix) {
                 return Err(format!("gift plan record {line:?} has a spoofed id"));
             }
-            if plans.entries.iter().any(|p| p.id == plan.id) {
+            if seen_ids.contains(&plan.id) {
                 return Err(format!("gift plans file duplicates {:?}", plan.id));
             }
-            if plan.state == RedeemState::Planned
-                && plans
-                    .entries
-                    .iter()
-                    .any(|p| p.masked == plan.masked && p.state == RedeemState::Planned)
-            {
+            if plan.state == RedeemState::Planned && planned_masked.contains(&plan.masked) {
                 return Err(format!(
                     "gift plans file repeats a planned redeem for {}",
                     plan.masked
                 ));
+            }
+            seen_ids.insert(plan.id.clone());
+            if plan.state == RedeemState::Planned {
+                planned_masked.insert(plan.masked.clone());
             }
             plans.entries.push(plan);
         }
@@ -564,6 +570,25 @@ mod tests {
         let bad_time = "crabby-store-gift-plans v1\n\
                         plan: CRAB-xxxx-xxxx-AB12#1|CRAB-****-****-AB12|10 USD|planned|+001\n";
         assert!(GiftPlans::decode(bad_time).is_err());
+    }
+
+    #[test]
+    fn chief0541_decode_non_planned_does_not_block_planned() {
+        // Membership-set decode: cancelled/redeemed records
+        // for a masked code do not block a later planned
+        // record, and a duplicate id refuses by name even
+        // when the repeat would also repeat the planned
+        // masked code (id refusal first).
+        let ok = "crabby-store-gift-plans v1\n\
+                  plan: CRAB-xxxx-xxxx-AB12#1|CRAB-****-****-AB12|10 USD|cancelled|1\n\
+                  plan: CRAB-xxxx-xxxx-AB12#2|CRAB-****-****-AB12|10 USD|redeemed-elsewhere|2\n\
+                  plan: CRAB-xxxx-xxxx-AB12#3|CRAB-****-****-AB12|10 USD|planned|3\n";
+        assert_eq!(GiftPlans::decode(ok).unwrap().entries.len(), 3);
+        let dup_id = "crabby-store-gift-plans v1\n\
+                      plan: CRAB-xxxx-xxxx-AB12#1|CRAB-****-****-AB12|10 USD|planned|1\n\
+                      plan: CRAB-xxxx-xxxx-AB12#1|CRAB-****-****-AB12|10 USD|planned|1\n";
+        let err = GiftPlans::decode(dup_id).unwrap_err();
+        assert!(err.contains("duplicates"), "{err}");
     }
 
     #[test]

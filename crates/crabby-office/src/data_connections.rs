@@ -335,6 +335,22 @@ impl DataConnectionsBook {
         if self.entries.is_empty() {
             lines.push("empty: no external data connections recorded".into());
         }
+        // Duplicate-source indexes built once: counting and
+        // first-position scans per entry were three linear
+        // rescans per entry (quadratic at the entry cap).
+        // First index per source/name preserves exactly
+        // which entry carries the duplicate-source line.
+        let mut source_count: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        let mut first_source: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        let mut first_name: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        for (i, e) in self.entries.iter().enumerate() {
+            *source_count.entry(e.source.as_str()).or_insert(0) += 1;
+            first_source.entry(e.source.as_str()).or_insert(i);
+            first_name.entry(e.name.as_str()).or_insert(i);
+        }
         for e in &self.entries {
             if e.state == "broken" {
                 lines.push(format!(
@@ -354,9 +370,8 @@ impl DataConnectionsBook {
                     ));
                 }
             }
-            if self.entries.iter().filter(|x| x.source == e.source).count() > 1
-                && self.entries.iter().position(|x| x.source == e.source)
-                    == self.entries.iter().position(|x| x.name == e.name)
+            if source_count[e.source.as_str()] > 1
+                && first_source[e.source.as_str()] == first_name[e.name.as_str()]
             {
                 lines.push(format!(
                     "duplicate-source: source {} is recorded more than once",
@@ -576,6 +591,31 @@ mod tests {
             "duplicate"
         );
     }
+    #[test]
+    fn chief0541_duplicate_source_line_once_on_first_entry() {
+        // Indexed duplicate-source audit: three entries on
+        // one source produce exactly one line, and a second
+        // duplicated source its own, in entry order.
+        let book = DataConnectionsBook::parse_spec(
+            "S",
+            "10",
+            "a|csv|same.csv|daily|ok|1;b|csv|same.csv|daily|ok|1;c|csv|same.csv|daily|ok|1;d|csv|other.csv|daily|ok|1;e|csv|other.csv|daily|ok|1;f|csv|unique.csv|daily|ok|1",
+        )
+        .unwrap();
+        let dup: Vec<String> = book
+            .findings()
+            .into_iter()
+            .filter(|l| l.starts_with("duplicate-source:"))
+            .collect();
+        assert_eq!(
+            dup,
+            vec![
+                "duplicate-source: source same.csv is recorded more than once".to_string(),
+                "duplicate-source: source other.csv is recorded more than once".to_string(),
+            ]
+        );
+    }
+
     #[test]
     fn credential_and_kind_refusals() {
         assert!(DataConnectionsBook::parse_spec(

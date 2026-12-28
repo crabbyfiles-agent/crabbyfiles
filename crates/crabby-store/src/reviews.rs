@@ -378,6 +378,14 @@ impl Reviews {
             return Err("reviews file has an unknown header".into());
         }
         let mut reviews = Reviews::default();
+        // Duplicate/active membership sets: rescanning the
+        // entries per record was quadratic at the review
+        // cap. ASCII folding matches the old
+        // `eq_ignore_ascii_case` pair test exactly, and the
+        // id refusal still precedes the active-repeat one.
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut active_authors: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         for line in lines {
             let rest = line
                 .strip_prefix("review: ")
@@ -430,22 +438,24 @@ impl Reviews {
             {
                 return Err(format!("review record {line:?} has a spoofed id"));
             }
-            if reviews.entries.iter().any(|r| r.id == review.id) {
+            if seen_ids.contains(&review.id) {
                 return Err(format!("reviews file duplicates {:?}", review.id));
             }
             // One active review per author per app, as submit
             // enforces; decode must not smuggle a second.
-            if review.state != ReviewState::Rejected
-                && reviews.entries.iter().any(|r| {
-                    r.app_id.eq_ignore_ascii_case(&review.app_id)
-                        && r.author.eq_ignore_ascii_case(&review.author)
-                        && r.state != ReviewState::Rejected
-                })
-            {
+            let active_key = (
+                review.app_id.to_ascii_lowercase(),
+                review.author.to_ascii_lowercase(),
+            );
+            if review.state != ReviewState::Rejected && active_authors.contains(&active_key) {
                 return Err(format!(
                     "reviews file repeats an active review by {:?} for {}",
                     review.author, review.app_id
                 ));
+            }
+            seen_ids.insert(review.id.clone());
+            if review.state != ReviewState::Rejected {
+                active_authors.insert(active_key);
             }
             reviews.entries.push(review);
         }
@@ -617,6 +627,24 @@ mod tests {
         // Format chars in author/title spoof identity/verdicts.
         let bidi = "crabby-store-reviews v1\nreview: com.example.app#ada#1|com.example.app|Ada\u{202e}|5|T|B|1|approved|0\n";
         assert!(Reviews::decode(bidi).is_err());
+    }
+
+    #[test]
+    fn chief0541_decode_rejected_author_does_not_block_active() {
+        // Membership-set decode: a rejected review neither
+        // blocks nor is blocked by the same author's active
+        // review (case-insensitively), but a duplicate id
+        // still refuses even when the repeat is rejected.
+        let ok = "crabby-store-reviews v1\n\
+                  review: com.example.app#ada#1|com.example.app|Ada|5|T|B|1|rejected|0\n\
+                  review: com.example.app#ada#2|com.example.app|ada|4|T|B|2|approved|0\n\
+                  review: com.example.app#ada#3|com.example.app|ADA|1|T|B|3|rejected|0\n";
+        assert_eq!(Reviews::decode(ok).unwrap().entries.len(), 3);
+        let dup_id = "crabby-store-reviews v1\n\
+                      review: com.example.app#ada#1|com.example.app|Ada|5|T|B|1|approved|0\n\
+                      review: com.example.app#ada#1|com.example.app|Ada|5|T|B|1|rejected|0\n";
+        let err = Reviews::decode(dup_id).unwrap_err();
+        assert!(err.contains("duplicates"), "{err}");
     }
 
     #[test]
