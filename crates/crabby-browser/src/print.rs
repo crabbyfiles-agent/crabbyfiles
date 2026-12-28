@@ -180,6 +180,10 @@ pub fn parse_page_range(text: &str, total: usize) -> Result<Vec<usize>, String> 
         return Ok((1..=total).collect());
     }
     let mut pages: Vec<usize> = Vec::new();
+    // Membership set: `pages.contains` per page made a
+    // range list repeating a wide range ("1-5000,1-5000,...")
+    // quadratic in the page count.
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
     for part in text.split(',') {
         let part = part.trim();
         if part.is_empty() {
@@ -217,7 +221,7 @@ pub fn parse_page_range(text: &str, total: usize) -> Result<Vec<usize>, String> 
             return Err(format!("Page {lo} is past the end ({total} pages)"));
         }
         for n in lo..=hi.min(total) {
-            if !pages.contains(&n) {
+            if seen.insert(n) {
                 pages.push(n);
             }
         }
@@ -290,8 +294,12 @@ pub fn paginate(settings: &PrintSettings, title: &str, paragraphs: &[String]) ->
     let width = settings.chars_per_line();
     let per_page = settings.lines_per_page();
     let mut all: Vec<PrintLine> = Vec::new();
-    if !title.trim().is_empty() {
-        for line in wrap_text(title.trim(), width.saturating_sub(8).max(16)) {
+    // Trimmed once: re-trimming (and re-comparing against)
+    // a long title for every paragraph is quadratic in
+    // paragraphs x title length.
+    let title_trimmed = title.trim();
+    if !title_trimmed.is_empty() {
+        for line in wrap_text(title_trimmed, width.saturating_sub(8).max(16)) {
             all.push(PrintLine {
                 text: line,
                 heading: true,
@@ -303,7 +311,7 @@ pub fn paginate(settings: &PrintSettings, title: &str, paragraphs: &[String]) ->
         });
     }
     for para in paragraphs {
-        if para.trim() == title.trim() {
+        if para.trim() == title_trimmed {
             continue;
         }
         for line in wrap_text(para, width) {
@@ -395,7 +403,14 @@ pub fn render_pdf(
 
     // Object layout: 1 catalog, 2 pages, 3/4 fonts, then per page
     // a page object + content object.
-    let chosen: Vec<&PrintPage> = selected.iter().filter_map(|n| pages.get(n - 1)).collect();
+    // Keep each page paired with its 1-based number: a
+    // selected 0 underflowed `n - 1` (panic in debug), and
+    // an out-of-range selection shifted every later footer
+    // onto the wrong page number.
+    let chosen: Vec<(usize, &PrintPage)> = selected
+        .iter()
+        .filter_map(|n| n.checked_sub(1).and_then(|i| pages.get(i)).map(|p| (*n, p)))
+        .collect();
     let total = pages.len();
     let mut objects: Vec<Vec<u8>> = Vec::new();
     let page_obj = |i: usize| 5 + i * 2;
@@ -420,7 +435,21 @@ pub fn render_pdf(
             .to_vec(),
     );
 
-    for (i, page) in chosen.iter().enumerate() {
+    // Header/footer escapes are page-invariant except the
+    // page number; escaping a long title/URL once instead
+    // of per page avoids pages x title work. The replaced
+    // count still accrues per page, as before.
+    let mut head_replaced = 0usize;
+    let mut url_replaced = 0usize;
+    let (head, foot_url) = if settings.headers_footers {
+        (
+            pdf_escape(title, &mut head_replaced),
+            pdf_escape(url, &mut url_replaced),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    for (i, (page_number, page)) in chosen.iter().enumerate() {
         let content_obj = page_obj(i) + 1;
         objects.push(
             format!(
@@ -433,15 +462,12 @@ pub fn render_pdf(
         let mut stream = String::new();
         let mut y = ph - margin;
         if settings.headers_footers {
-            let head = pdf_escape(title, &mut replaced);
+            replaced += head_replaced + url_replaced;
             stream.push_str(&format!(
                 "BT /F1 8 Tf 0.45 g {margin:.1} {:.1} Td ({head}) Tj ET\n",
                 ph - margin + 14.0
             ));
-            let foot = pdf_escape(
-                &format!("{url}   -   Page {} of {total}", selected[i]),
-                &mut replaced,
-            );
+            let foot = format!("{foot_url}   -   Page {page_number} of {total}");
             stream.push_str(&format!(
                 "BT /F1 8 Tf 0.45 g {margin:.1} {:.1} Td ({foot}) Tj ET\n",
                 margin - 18.0
@@ -595,5 +621,43 @@ mod tests {
                 "offset for object {i}"
             );
         }
+    }
+
+    #[test]
+    fn chief0641b_page_range_repeated_wide_ranges_and_pdf_selection() {
+        // Repeated wide ranges dedupe exactly (seen-set,
+        // not a contains rescan per page).
+        let text = vec!["1-2000"; 50].join(",");
+        let pages = parse_page_range(&text, 2000).unwrap();
+        assert_eq!(pages.len(), 2000);
+        assert_eq!(pages.first(), Some(&1));
+        assert_eq!(pages.last(), Some(&2000));
+        assert_eq!(parse_page_range("3,1,3,2-3", 5).unwrap(), vec![1, 2, 3]);
+
+        // Selected 0 / out-of-range must not panic or shift
+        // footer page numbers onto the wrong page.
+        let settings = PrintSettings::default();
+        let mk = |t: &str| PrintPage {
+            lines: vec![PrintLine {
+                text: t.into(),
+                heading: false,
+            }],
+        };
+        let doc = vec![mk("one"), mk("two"), mk("three")];
+        let out = render_pdf(
+            &settings,
+            "T\u{20ac}",
+            "https://e.com/\u{20ac}",
+            &doc,
+            &[0, 3, 99, 1],
+        );
+        assert_eq!(out.pages_written, 2);
+        let text = String::from_utf8_lossy(&out.bytes);
+        let p3 = text.find("Page 3 of 3").expect("footer for page 3");
+        let p1 = text.find("Page 1 of 3").expect("footer for page 1");
+        assert!(p3 < p1, "selection order preserved");
+        // Replaced-char count accrues per written page
+        // (title + URL euro signs, 2 pages).
+        assert_eq!(out.replaced_chars, 4);
     }
 }

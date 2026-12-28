@@ -133,6 +133,13 @@ fn source_rank(source: &FontSource) -> u8 {
 /// decoded SFNT size a WOFF may expand to.
 pub const MAX_WEBFONT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_WEBFONTS: usize = 16;
+/// Unicode ranges per face. Uncapped, a stylesheet could
+/// carry 100k singleton ranges and `matches()` scans them
+/// per codepoint (chars x ranges). Real faces declare a
+/// handful; past this the rule keeps the first ranges.
+pub const MAX_UNICODE_RANGES: usize = 1024;
+/// `src:` candidates per face (the loader tries each).
+pub const MAX_FONT_SOURCES: usize = 32;
 pub const MAX_SFNT_BYTES: usize = 8 * 1024 * 1024;
 
 /// A fetched, decoded webfont ready for layout/paint. Document
@@ -463,6 +470,9 @@ fn parse_weight_range(value: &str) -> (u16, u16) {
 fn parse_unicode_ranges(value: &str) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
     for part in value.split(',') {
+        if out.len() >= MAX_UNICODE_RANGES {
+            break;
+        }
         let part = part.trim().to_ascii_uppercase();
         let Some(hex) = part.strip_prefix("U+") else {
             continue;
@@ -522,6 +532,7 @@ pub fn parse_src(value: &str) -> Vec<FontSource> {
                 None
             }
         })
+        .take(MAX_FONT_SOURCES)
         .collect()
 }
 
@@ -737,5 +748,23 @@ mod tests {
         let mut bad = TEST_WOFF.to_vec();
         bad[12..14].copy_from_slice(&0xFFFFu16.to_be_bytes());
         assert!(decode_to_sfnt(&bad).is_err());
+    }
+
+    #[test]
+    fn chief0641b_unicode_ranges_and_sources_capped() {
+        let ranges = (0..5000)
+            .map(|i| format!("U+{:X}", 0x100 + i))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(parse_unicode_ranges(&ranges).len(), MAX_UNICODE_RANGES);
+        assert_eq!(
+            parse_unicode_ranges("U+0-FF, U+4??"),
+            vec![(0, 0xff), (0x400, 0x4ff)]
+        );
+        let src = (0..200)
+            .map(|i| format!("url(f{i}.woff)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(parse_src(&src).len(), MAX_FONT_SOURCES);
     }
 }

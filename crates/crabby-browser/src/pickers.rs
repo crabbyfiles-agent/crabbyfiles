@@ -61,13 +61,19 @@ pub fn next_enabled(disabled: &[bool], current: usize, delta: isize) -> Option<u
     if n == 0 || disabled.iter().all(|d| *d) {
         return None;
     }
+    // Bounded walk: delta 0, or a delta sharing a factor
+    // with n, can cycle through disabled options forever
+    // even though an enabled one exists. At most n steps;
+    // if the stepped cycle finds none, fall back to the
+    // first enabled option (existence checked above).
     let mut i = current.min(n - 1) as isize;
-    loop {
+    for _ in 0..n {
         i = (i + delta).rem_euclid(n as isize);
         if !disabled[i as usize] {
             return Some(i as usize);
         }
     }
+    first_enabled(disabled)
 }
 
 /// First enabled option, if any.
@@ -85,7 +91,9 @@ pub fn dropdown_scroll(highlight: usize, scroll: usize, visible: usize, total: u
     if highlight < s {
         s = highlight;
     } else if highlight >= s + visible {
-        s = highlight + 1 - visible;
+        // saturating: a hostile/stale highlight of
+        // usize::MAX overflowed here in debug builds.
+        s = highlight.saturating_add(1).saturating_sub(visible);
     }
     s.min(total - visible)
 }
@@ -107,16 +115,43 @@ pub struct FileEntry {
 /// `video/*`, `text/*`). Unknown MIME tokens match nothing
 /// rather than everything, so the filter never lies.
 pub fn accept_matches(accept: &str, name: &str) -> bool {
-    let accept = accept.trim();
-    if accept.is_empty() {
-        return true;
+    AcceptFilter::parse(accept).matches(name)
+}
+
+/// An `accept` list parsed once. `list_dir` used to
+/// re-split and re-lowercase every token for every file
+/// (files x tokens allocations, with `accept` coming from
+/// the page); the filter parses once and matches by
+/// extension only.
+struct AcceptFilter {
+    /// `None` = empty accept, matches everything.
+    tokens: Option<Vec<String>>,
+}
+
+impl AcceptFilter {
+    fn parse(accept: &str) -> AcceptFilter {
+        let accept = accept.trim();
+        AcceptFilter {
+            tokens: if accept.is_empty() {
+                None
+            } else {
+                Some(
+                    accept
+                        .split(',')
+                        .map(|t| t.trim().to_ascii_lowercase())
+                        .collect(),
+                )
+            },
+        }
     }
-    let lower = name.to_ascii_lowercase();
-    let ext = lower.rsplit('.').next().unwrap_or("");
-    accept
-        .split(',')
-        .map(|t| t.trim().to_ascii_lowercase())
-        .any(|tok| {
+
+    fn matches(&self, name: &str) -> bool {
+        let Some(tokens) = &self.tokens else {
+            return true;
+        };
+        let lower = name.to_ascii_lowercase();
+        let ext = lower.rsplit('.').next().unwrap_or("");
+        tokens.iter().any(|tok| {
             if let Some(want_ext) = tok.strip_prefix('.') {
                 ext == want_ext
             } else if tok == "*/*" {
@@ -127,6 +162,7 @@ pub fn accept_matches(accept: &str, name: &str) -> bool {
                 mime_for_ext(ext) == Some(tok.as_str())
             }
         })
+    }
 }
 
 fn mime_kind(ext: &str) -> Option<&'static str> {
@@ -172,6 +208,7 @@ pub fn mime_for_ext(ext: &str) -> Option<&'static str> {
 /// Unreadable entries are skipped, never faked.
 pub fn list_dir(dir: &Path, accept: &str) -> Vec<FileEntry> {
     let mut out = Vec::new();
+    let filter = AcceptFilter::parse(accept);
     let Ok(read) = std::fs::read_dir(dir) else {
         return out;
     };
@@ -184,7 +221,7 @@ pub fn list_dir(dir: &Path, accept: &str) -> Vec<FileEntry> {
             continue;
         };
         let is_dir = meta.is_dir();
-        if !is_dir && !accept_matches(accept, &name) {
+        if !is_dir && !filter.matches(&name) {
             continue;
         }
         out.push(FileEntry {
@@ -278,5 +315,24 @@ mod tests {
         assert_eq!(names, ["alpha", "Zeta", "a.png"]);
         assert_eq!(imgs[2].size, 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief0641b_next_enabled_terminates_and_scroll_saturates() {
+        // delta 0 on a disabled current, and delta sharing
+        // a factor with n, used to loop forever.
+        assert_eq!(next_enabled(&[true, false], 0, 0), Some(1));
+        assert_eq!(next_enabled(&[true, false, true, true], 0, 2), Some(1));
+        // Ordinary +-1 navigation unchanged.
+        assert_eq!(next_enabled(&[false, true, false], 0, 1), Some(2));
+        assert_eq!(next_enabled(&[false, true, false], 0, -1), Some(2));
+        assert_eq!(next_enabled(&[true, true], 0, 1), None);
+        // Hostile highlight must not overflow.
+        assert_eq!(dropdown_scroll(usize::MAX, 0, 5, 100), 95);
+        assert_eq!(dropdown_scroll(50, 0, 5, 100), 46);
+        // Parsed-once filter keeps accept semantics.
+        let filter = AcceptFilter::parse(".png, image/*");
+        assert!(filter.matches("a.PNG"));
+        assert!(filter.matches("a.webp"));
+        assert!(!filter.matches("a.mp3"));
     }
 }
