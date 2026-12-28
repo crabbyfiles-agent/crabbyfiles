@@ -6,6 +6,64 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 1741 cycle 2026-12-27: Agent API perf/hardening bundle -- single-build catalog, amortized audit ring, allocation-free audit search/redaction scans
+
+Semantics-preserving throughout: deny-by-default grants,
+confirmation tokens, audit/undo, and every redaction verdict
+are unchanged; each touched behavior has a pinning test.
+
+- `crabby-agent` bus: `Registry::descriptors()` builds the
+  app catalog once and derives duplicate-id denial from the
+  same snapshot, instead of rebuilding every app's
+  descriptors (schemas included) four times per listing
+  (duplicate scan, listing, one full rescan per `bus.*`
+  grant check). The in-memory audit ring drops its oldest
+  entry by head-offset bump with amortized compaction
+  instead of a `drain(..1)` memmove of the whole 4096-entry
+  ring per record once full; the live slice is entry-for-
+  entry what the old ring held. Residual, by design: the
+  single-call grant path still rescans the catalog for
+  duplicate ids (linear in registered verbs) because
+  descriptors are app-supplied and may change with app
+  state -- caching across calls could grant an id that
+  became ambiguous.
+- `crabby-agent` audit export: query filtering prepares
+  the lowercased needle once per scan (`prepared_query` /
+  `matches_prepared`) and answers the common short-ASCII
+  needle per field with no haystack allocation (space-
+  bearing, non-ASCII, and long needles keep the exact
+  joined-haystack Unicode search). Bulk export checks
+  sensitive-action detail against a prebuilt set instead
+  of scanning hundreds of sensitive verbs per entry
+  (quadratic in entries x verbs). The redaction chain is
+  `Cow`-based with trigger fast paths and first-byte bulk
+  copy, so a clean field allocates once instead of once
+  per pass; `summarize` no longer clones the actor/app key
+  per entry; `timeline` collects points once instead of
+  re-running the caller's filter over the trail; CSV rows
+  and pretty-JSON indent/keys write directly without
+  per-row/per-node intermediate Strings.
+- `crabby-agent` JSON: object serialization/Debug walk
+  the `BTreeMap` reversed directly instead of collecting
+  every pair into a Vec; string escaping bulk-copies clean
+  runs. Frame/depth/node caps unchanged.
+- `crabby-agent-types` redactor: the secret-key verdict is
+  judged once per token (was up to three full scans),
+  secret-key segment matching no longer collects a split
+  Vec per secret key per token, tokens are emitted from
+  the char slice instead of materializing token +
+  token-chars + lowercased-key Strings per word,
+  percent-hex probes and scheme/two-word compares are
+  allocation-free/bounded, and home-path redaction builds
+  each pass linearly instead of `replace_range`-memmoving
+  the tail per occurrence (quadratic on path-dense text
+  at the 64 KiB scan cap; pass order and verdicts pinned
+  by tests, including nested `/Users/home/...`).
+- `crabby-agent-host`: audit rows/summary/timeline prepare
+  the query needle once per frame instead of lowercasing
+  it per entry; display sanitizing skips the exact char
+  count when the text fits the budget by bytes and
+  bulk-copies clean runs between escapes.
 ### Chief lane B 2026-12-27: shared UI/text engine -- row-slice atlas, single-pass bidi/segmentation, indexed a11y/focus/layout
 
 - Render scene atlas blits, glyph dedup and the 1px image
