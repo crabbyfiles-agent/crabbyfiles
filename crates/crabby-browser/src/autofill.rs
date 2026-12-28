@@ -362,12 +362,20 @@ impl AutofillProfile {
     }
 
     pub fn deserialize(text: &str) -> AutofillProfile {
+        // chief1111: bound scan + per-value length; a hostile
+        // profile section must not materialize unbounded
+        // values that then ride into every fill plan.
+        let mut end = text.len().min(64 * 1024);
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let text = &text[..end];
         let mut p = AutofillProfile::default();
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
-            let value = unescape(value);
+            let value: String = unescape(value).chars().take(4096).collect();
             match key.trim() {
                 "given_name" => p.given_name = value,
                 "family_name" => p.family_name = value,
@@ -464,11 +472,16 @@ pub fn origin_allows_autofill(url: &str) -> bool {
         return true;
     }
     if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
-        let host = url[7..]
-            .split(['/', ':', '?', '#'])
-            .next()
-            .unwrap_or("")
-            .trim_matches(|c| c == '[' || c == ']');
+        let rest = &url[7..];
+        // chief1111: bracketed IPv6 host contains ':'; the old
+        // split judged "[::1]" as empty and refused loopback.
+        let host = if let Some(end) = rest.strip_prefix('[').and_then(|r| r.find(']')) {
+            &rest[1..1 + end]
+        } else {
+            rest.split(['/', ':', '?', '#']).next().unwrap_or("")
+        };
+        // Strip any userinfo: the host follows the last '@'.
+        let host = host.rsplit('@').next().unwrap_or(host);
         return host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "::1");
     }
     false
@@ -520,6 +533,18 @@ pub fn plan_fill(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_deserialize_caps_and_ipv6_loopback() {
+        let text = format!("email={}\nusername=u", "x".repeat(100_000));
+        let p = AutofillProfile::deserialize(&text);
+        assert!(p.email.chars().count() <= 4096);
+        assert!(origin_allows_autofill("http://[::1]:8080/form"));
+        assert!(!origin_allows_autofill(
+            "http://localhost@evil.example/form"
+        ));
+        assert!(!origin_allows_autofill("http://[::2]/form"));
+    }
 
     #[test]
     fn classify_and_origin_fold_case_without_changing_kind() {

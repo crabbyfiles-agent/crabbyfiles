@@ -868,8 +868,8 @@ impl Bookmarks {
             existing.folder = folder;
             return false;
         }
-        if self.items.len() >= MAX_BOOKMARKS {
-            return false;
+        if self.items.len() >= MAX_BOOKMARKS || self.next_id == u64::MAX {
+            return false; // chief1111: exhausted id sentinel
         }
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
@@ -1918,6 +1918,9 @@ impl Downloads {
     }
 
     pub fn start(&mut self, url: &str, total_bytes: Option<u64>, now: u64) -> u64 {
+        if self.next_id == u64::MAX {
+            return 0; // chief1111: exhausted id sentinel
+        }
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         // Cap the list: prune oldest finished first, then oldest.
@@ -2429,6 +2432,18 @@ impl Downloads {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_max_next_id_refused_not_reused() {
+        let mut b = Bookmarks::new();
+        b.next_id = u64::MAX;
+        assert!(!b.add("t", "https://e.com/", "", 1));
+        assert!(b.items.is_empty());
+        let mut d = Downloads::new();
+        d.next_id = u64::MAX;
+        assert_eq!(d.start("https://e.com/f", None, 1), 0);
+        assert!(d.items.is_empty());
+    }
 
     #[test]
     fn history_dedupes_counts_and_skips_internal() {

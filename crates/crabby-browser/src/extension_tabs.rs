@@ -1066,9 +1066,20 @@ impl ExtensionTabs {
         }
         next.focused_window_id = focused.first().copied();
         next.last_focused_window_id = next.focused_window_id;
-        next.next_window_id = next.windows.keys().max().map(|id| id + 1).unwrap_or(1);
-        next.next_tab_id = next.tabs.keys().max().map(|id| id + 1).unwrap_or(1);
-        next.next_group_id = next.groups.keys().max().map(|id| id + 1).unwrap_or(1);
+        // chief1111: a seed id at i64::MAX has no successor;
+        // `id + 1` panicked (debug) / wrapped to a reused
+        // negative id (release). Refuse such seeds whole.
+        let successor = |max: Option<&i64>| -> Result<i64, String> {
+            match max {
+                None => Ok(1),
+                Some(id) => id
+                    .checked_add(1)
+                    .ok_or_else(|| "seed id space exhausted".to_string()),
+            }
+        };
+        next.next_window_id = successor(next.windows.keys().max())?;
+        next.next_tab_id = successor(next.tabs.keys().max())?;
+        next.next_group_id = successor(next.groups.keys().max())?;
         *self = next;
         Ok(())
     }
@@ -1110,6 +1121,15 @@ impl ExtensionTabs {
         };
         if self.tabs.len() + new_tab_count > MAX_INVENTORY_TABS {
             return Err(format!("tab cap exceeded ({MAX_INVENTORY_TABS})"));
+        }
+        // chief1111: preflight id space before any mutation:
+        // crafted decode state may carry next ids at
+        // i64::MAX, where `+= 1` panicked/wrapped and reused
+        // ids. Refuse whole, leaving state untouched.
+        if self.next_window_id.checked_add(1).is_none()
+            || self.next_tab_id.checked_add(new_tab_count as i64).is_none()
+        {
+            return Err("tab/window id space exhausted".into());
         }
         let window_id = self.next_window_id;
         self.next_window_id += 1;
@@ -1363,6 +1383,9 @@ impl ExtensionTabs {
         } else {
             wanted.clamp(pinned_count, existing.len() as i64)
         };
+        if self.next_tab_id.checked_add(1).is_none() {
+            return Err("tab id space exhausted".into());
+        }
         // Shift tabs at/after the insertion point.
         for tab in self.tabs.values_mut().filter(|t| t.window_id == window_id) {
             if tab.index >= index {
@@ -1747,6 +1770,9 @@ impl ExtensionTabs {
         if self.tabs.len() >= MAX_INVENTORY_TABS {
             return Err(format!("tab cap exceeded ({MAX_INVENTORY_TABS})"));
         }
+        if self.next_tab_id.checked_add(1).is_none() {
+            return Err("tab id space exhausted".into());
+        }
         for tab in self
             .tabs
             .values_mut()
@@ -1793,7 +1819,7 @@ impl ExtensionTabs {
     ) -> Result<TabsMutation<ExtTab>, String> {
         self.require_tab(tab_id)?;
         let tab = self.tabs.get_mut(&tab_id).expect("checked");
-        tab.reload_count += 1;
+        tab.reload_count = tab.reload_count.saturating_add(1); // chief1111
         tab.discarded = false;
         tab.pending_url = Some(tab.url.clone());
         tab.status = TabStatus::Loading;
@@ -2028,6 +2054,9 @@ impl ExtensionTabs {
                     if tab.window_id != window_id {
                         return Err("tabs.group tabs must share the createProperties window".into());
                     }
+                }
+                if self.next_group_id.checked_add(1).is_none() {
+                    return Err("tab group id space exhausted".into());
                 }
                 let id = self.next_group_id;
                 self.next_group_id += 1;
@@ -2344,7 +2373,8 @@ impl ExtensionTabs {
         added_tab_id: i64,
     ) -> Result<Vec<TabWindowEvent>, String> {
         self.require_tab(removed_tab_id)?;
-        if added_tab_id <= 0 {
+        if added_tab_id <= 0 || added_tab_id == i64::MAX {
+            // chief1111: MAX has no successor for next_tab_id.
             return Err("replacement tab id must be positive".into());
         }
         if self.tabs.contains_key(&added_tab_id) {
@@ -2779,6 +2809,29 @@ impl<'a> StateReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_id_space_exhaustion_refused_without_mutation() {
+        let mut store = seeded();
+        store.next_window_id = i64::MAX;
+        assert!(store
+            .create_window(&CreateWindowProps::default(), 1)
+            .is_err());
+        assert_eq!(store.window_count(), 2);
+        store.next_window_id = 50;
+        store.next_tab_id = i64::MAX;
+        assert!(store
+            .create_window(&CreateWindowProps::default(), 1)
+            .is_err());
+        assert_eq!(store.window_count(), 2);
+        assert!(store.duplicate_tab(101, 1).is_err());
+        assert!(store.replace_tab(101, i64::MAX).is_err());
+        store.next_group_id = i64::MAX;
+        assert!(store.group_tabs(&[101], None, None).is_err());
+        // Boundary just below MAX still allocates.
+        store.next_tab_id = i64::MAX - 1;
+        assert_eq!(store.duplicate_tab(101, 1).unwrap().value.id, i64::MAX - 1);
+    }
 
     #[test]
     fn glob_match_many_stars_stays_fast_and_exact() {

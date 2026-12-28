@@ -331,6 +331,10 @@ impl ClientHandshake {
             Some(p) => format!("{host}:{p}"),
             None => host,
         };
+        // chief1111: key/origin/cookie are interpolated into
+        // header lines; CR/LF/control in any of them (pub
+        // fields, upstream bugs) must not smuggle headers.
+        let clean = |v: &str| -> String { v.chars().filter(|c| !c.is_control()).collect() };
         let mut head = format!(
             "GET {target} HTTP/1.1\r\n\
              Host: {host}\r\n\
@@ -338,10 +342,10 @@ impl ClientHandshake {
              Connection: Upgrade\r\n\
              Sec-WebSocket-Key: {}\r\n\
              Sec-WebSocket-Version: 13\r\n",
-            self.key
+            clean(&self.key)
         );
         if let Some(origin) = origin {
-            head.push_str(&format!("Origin: {origin}\r\n"));
+            head.push_str(&format!("Origin: {}\r\n", clean(origin)));
         }
         if !self.subprotocols.is_empty() {
             head.push_str(&format!(
@@ -351,7 +355,7 @@ impl ClientHandshake {
         }
         if let Some(cookie) = cookie {
             if !cookie.is_empty() {
-                head.push_str(&format!("Cookie: {cookie}\r\n"));
+                head.push_str(&format!("Cookie: {}\r\n", clean(cookie)));
             }
         }
         head.push_str("\r\n");
@@ -1271,6 +1275,20 @@ impl WsConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_request_head_no_header_injection() {
+        let hs =
+            ClientHandshake::with_key("wss://e.com/chat", &[], None, "x\r\nInjected: 1".into())
+                .unwrap();
+        let head = String::from_utf8(hs.request_head(
+            Some("https://e.com\r\nInjected: 2"),
+            Some("a=b\r\nInjected: 3"),
+        ))
+        .unwrap();
+        assert!(!head.contains("\r\nInjected"), "{head}");
+        assert_eq!(head.matches("\r\n").count(), 9, "{head}");
+    }
 
     fn server_frame(fin: bool, opcode: Opcode, payload: &[u8]) -> Vec<u8> {
         encode_frame(Role::Server, fin, opcode, payload, None).unwrap()
