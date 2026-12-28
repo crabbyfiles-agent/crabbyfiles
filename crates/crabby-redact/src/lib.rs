@@ -3223,13 +3223,33 @@ fn match_key_value(norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize, usize, 
         quoted_key = true;
         pos += 1;
     }
-    // Collect up to 16 words separated by space/_/-/. runs
+    // Collect words separated by space/_/-/. runs
     // (spaced keys, `api_key`, `x-api-key`, `pass.word`).
     // Stack buffers only: this runs at every word boundary
-    // and must not allocate per boundary.
-    let mut words = [(0usize, 0usize); 16];
+    // and must not allocate per boundary. The word cap is
+    // the extra-key admission bound itself: every word is
+    // at least one normalised character, so a phrase past
+    // MAX_EXTRA_KEY_CHARS words can never be an admitted
+    // key, and every admitted key (however many words its
+    // spelling splits into) can actually match.
+    // Without extra keys the built-in phrase shapes need
+    // only the historical caps, keeping the per-boundary
+    // scan cheap on hostile text; extra keys widen both
+    // caps to the admission bounds they were judged by.
+    let word_cap = if ctx.extra_keys.is_empty() {
+        16
+    } else {
+        MAX_EXTRA_KEY_CHARS
+    };
+    let sep_cap = if ctx.extra_keys.is_empty() {
+        64
+    } else {
+        MAX_EXTRA_KEY_RAW_CHARS
+    };
+    let mut words = [(0usize, 0usize); MAX_EXTRA_KEY_CHARS];
     let mut word_count = 0usize;
-    while word_count < 16 {
+    let mut phrase_chars = 0usize;
+    while word_count < word_cap {
         let start = pos;
         while pos < norm.len() && norm[pos].ch.is_alphanumeric() {
             pos += 1;
@@ -3241,15 +3261,20 @@ fn match_key_value(norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize, usize, 
         // never be (part of) an admitted key; stop the
         // phrase there. The bound is in characters, the
         // same unit admission judges.
-        let long_word = pos - start > MAX_EXTRA_KEY_CHARS;
+        phrase_chars += pos - start;
+        let long_word = phrase_chars > MAX_EXTRA_KEY_CHARS;
         words[word_count] = (start, pos);
         word_count += 1;
         if long_word {
             break;
         }
+        // Separator runs are bounded by the same raw bound
+        // admission judges, so a key spelling with a long
+        // run (within that bound) matches its own spelling
+        // in text; the scan stays finite per boundary.
         let sep_start = pos;
         while pos < norm.len()
-            && pos - sep_start < 64
+            && pos - sep_start < sep_cap
             && matches!(norm[pos].ch, ' ' | '\n' | '_' | '-' | '.')
         {
             pos += 1;
@@ -3270,8 +3295,8 @@ fn match_key_value(norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize, usize, 
     // characters, not bytes.
     let mut buf = [0u8; MAX_EXTRA_KEY_CHARS * 4];
     let mut buf_len = 0usize;
-    let mut cumulative = [0usize; 16];
-    let mut cumulative_chars = [0usize; 16];
+    let mut cumulative = [0usize; MAX_EXTRA_KEY_CHARS];
+    let mut cumulative_chars = [0usize; MAX_EXTRA_KEY_CHARS];
     let mut chars_so_far = 0usize;
     for (idx, &(start, end)) in words[..word_count].iter().enumerate() {
         for n in &norm[start..end.min(start + MAX_EXTRA_KEY_CHARS)] {
@@ -5108,6 +5133,38 @@ mod tests {
                     "key len {} sep {sep:?} leaked: {out}",
                     key.len()
                 );
+            }
+        }
+        // Phrase shape is not protection either: an
+        // admitted key split into more than 16 words, or
+        // spelled with a separator run over 64, must match
+        // its own spelling in text end to end.
+        let many_words = vec!["a"; 17].join("-");
+        let r = Redactor::with_extra_keys(&[&many_words]);
+        assert_eq!(r.extra_keys.len(), 1);
+        for sep in [": ", " ", "="] {
+            let text = format!("{many_words}{sep}hunter2secret");
+            assert!(r.contains_secret(&text), "17-word sep {sep:?}");
+            assert!(
+                !r.redact(&text).contains("hunter2secret"),
+                "17-word sep {sep:?} leaked"
+            );
+        }
+        let r = Redactor::with_extra_keys(&["vault ref"]);
+        assert_eq!(r.extra_keys.len(), 1);
+        for run in [65usize, 100] {
+            for filler in ["-", " "] {
+                for sep in [": ", " "] {
+                    let text = format!("vault{}ref{sep}hunter2secret", filler.repeat(run));
+                    assert!(
+                        r.contains_secret(&text),
+                        "run {run} filler {filler:?} sep {sep:?}"
+                    );
+                    assert!(
+                        !r.redact(&text).contains("hunter2secret"),
+                        "run {run} filler {filler:?} sep {sep:?} leaked"
+                    );
+                }
             }
         }
     }
