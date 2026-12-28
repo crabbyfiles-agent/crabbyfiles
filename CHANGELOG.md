@@ -6,6 +6,27 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 2211 cycle 2026-12-27 lane C: Browser -- JS string amplification capped
+
+- Hostile-page string amplification in the own JS engine
+  (`crates/crabby-browser/src/js.rs`) now hits the existing
+  1 MiB `MAX_STRING` subset cap with a catchable
+  `RangeError` instead of allocating unboundedly:
+  `padStart`/`padEnd` (previously `"x".padStart(1e9)` or
+  `Infinity` allocated gigabytes), `String.prototype.concat`,
+  `replace`/`replaceAll` (checked while growing, both the
+  string-search and RegExp paths), `Array.prototype.join`
+  and typed-array `join`/`toString`, and `JSON.stringify`
+  (rewritten append-into-one-buffer; shared nesting such
+  as `a=[s,s]; a=[a,a]; ...` previously built exponentially
+  many bytes before any length check). `String(value)`
+  conversion (`to_js_string`) truncates at the same cap via
+  a shared byte budget, closing the same shared-nesting
+  blowup there. `Array.prototype.unshift` now enforces the
+  `MAX_ARRAY` cap like `push` and merges in O(n) instead
+  of an insert-per-argument shift loop. Normal sizes are
+  byte-identical; covered by
+  `string_amplification_is_capped_not_allocated`.
 ### Chief 1741 cycle 2026-12-27: Agent API perf/hardening bundle -- single-build catalog, amortized audit ring, allocation-free audit search/redaction scans
 
 Semantics-preserving throughout: deny-by-default grants,

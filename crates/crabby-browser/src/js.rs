@@ -516,59 +516,90 @@ impl Value {
         }
     }
     pub fn to_js_string(&self) -> String {
-        self.to_js_string_depth(0)
+        let mut budget = MAX_STRING;
+        self.to_js_string_depth(0, &mut budget)
     }
-    fn to_js_string_depth(&self, depth: usize) -> String {
+    fn to_js_string_depth(&self, depth: usize, budget: &mut usize) -> String {
         // Cyclic arrays (`a=[];a.push(a);String(a)`) recurse
         // forever in a naive join; browsers throw RangeError.
         // This infallible helper truncates past the cap
         // (empty, like null in a join) instead of aborting
-        // the process on a hostile page.
-        if depth > 64 {
+        // the process on a hostile page. Depth alone is not
+        // enough: shared (acyclic) nesting doubles per level
+        // (`a=[s,s]; a=[a,a]; ...`), so a byte budget shared
+        // across the whole conversion caps the total output
+        // at MAX_STRING, like every other string producer.
+        if depth > 64 || *budget == 0 {
             return String::new();
         }
+        let take = |text: String, budget: &mut usize| -> String {
+            if text.len() <= *budget {
+                *budget -= text.len();
+                text
+            } else {
+                let mut cut = *budget;
+                while cut > 0 && !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                *budget = 0;
+                text[..cut].to_string()
+            }
+        };
         match self {
-            Value::Undefined => "undefined".into(),
-            Value::Null => "null".into(),
-            Value::Bool(b) => b.to_string(),
-            Value::Num(n) => format_js_number(*n),
-            Value::Str(s) => s.clone(),
-            Value::Array(items) => items
-                .borrow()
-                .iter()
-                .map(|v| match v {
-                    Value::Undefined | Value::Null => String::new(),
-                    other => other.to_js_string_depth(depth + 1),
-                })
-                .collect::<Vec<_>>()
-                .join(","),
+            Value::Undefined => take("undefined".into(), budget),
+            Value::Null => take("null".into(), budget),
+            Value::Bool(b) => take(b.to_string(), budget),
+            Value::Num(n) => take(format_js_number(*n), budget),
+            Value::Str(s) => take(s.clone(), budget),
+            Value::Array(items) => {
+                let mut out = String::new();
+                for (i, v) in items.borrow().iter().enumerate() {
+                    if *budget == 0 {
+                        break;
+                    }
+                    if i > 0 {
+                        out.push_str(&take(",".into(), budget));
+                    }
+                    if !matches!(v, Value::Undefined | Value::Null) {
+                        out.push_str(&v.to_js_string_depth(depth + 1, budget));
+                    }
+                }
+                out
+            }
             Value::Object(_) => match webapi_type(self).as_deref() {
                 Some(name) if crate::webapi::TypedKind::from_name(name).is_some() => {
-                    typed_values(self)
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|v| format_js_number(*v))
-                        .collect::<Vec<_>>()
-                        .join(",")
+                    let mut out = String::new();
+                    for (i, v) in typed_values(self).unwrap_or_default().iter().enumerate() {
+                        if *budget == 0 {
+                            break;
+                        }
+                        if i > 0 {
+                            out.push_str(&take(",".into(), budget));
+                        }
+                        out.push_str(&take(format_js_number(*v), budget));
+                    }
+                    out
                 }
                 Some("DOMException") => {
                     let name = object_get_own(self, "name")
-                        .map(|v| v.to_js_string_depth(depth + 1))
+                        .map(|v| v.to_js_string_depth(depth + 1, budget))
                         .unwrap_or_default();
                     let message = object_get_own(self, "message")
-                        .map(|v| v.to_js_string_depth(depth + 1))
+                        .map(|v| v.to_js_string_depth(depth + 1, budget))
                         .unwrap_or_default();
                     if message.is_empty() {
                         name
                     } else {
+                        // name/message already charged to budget.
                         format!("{name}: {message}")
                     }
                 }
                 Some(name) => format!("[object {name}]"),
                 None => match entry_list_type(self).as_deref() {
-                    Some("URLSearchParams") => {
-                        encode_entry_list(&entry_list_entries(self).unwrap_or_default())
-                    }
+                    Some("URLSearchParams") => take(
+                        encode_entry_list(&entry_list_entries(self).unwrap_or_default()),
+                        budget,
+                    ),
                     Some(name @ ("FormData" | "Headers")) => format!("[object {name}]"),
                     _ => "[object Object]".into(),
                 },
@@ -1083,6 +1114,17 @@ fn throw_error(name: &str, message: String) -> Flow {
         ("name".into(), Value::Str(name.into())),
         ("message".into(), Value::Str(message)),
     ]))
+}
+
+/// The one string-cap error every producer throws, so a
+/// hostile page amplifying a string (`padStart`, `concat`,
+/// `replaceAll`, `join`, ...) gets a catchable RangeError
+/// instead of an unbounded allocation.
+fn string_cap_error() -> Flow {
+    throw_error(
+        "RangeError",
+        "string exceeds the Crabby JS subset cap".into(),
+    )
 }
 
 fn type_error(message: String) -> Flow {
@@ -10609,9 +10651,17 @@ fn array_prop(items: Rc<RefCell<Vec<Value>>>, name: &str) -> Value {
             }
             "unshift" => {
                 let mut items = items.borrow_mut();
-                for (i, arg) in args.iter().enumerate() {
-                    items.insert(i, arg.clone());
+                // Same cap as push (unshift previously grew
+                // past MAX_ARRAY without limit), and one
+                // O(n) merge instead of an insert-per-arg
+                // O(n * args) shift loop.
+                if items.len() + args.len() > MAX_ARRAY {
+                    return Err(throw_error("RangeError", "array cap exceeded".into()));
                 }
+                let mut merged = Vec::with_capacity(items.len() + args.len());
+                merged.extend(args.iter().cloned());
+                merged.append(&mut items);
+                *items = merged;
                 Ok(Value::Num(items.len() as f64))
             }
             "join" => {
@@ -10620,17 +10670,23 @@ fn array_prop(items: Rc<RefCell<Vec<Value>>>, name: &str) -> Value {
                 } else {
                     arg0.to_js_string()
                 };
-                Ok(Value::Str(
-                    items
-                        .borrow()
-                        .iter()
-                        .map(|v| match v {
-                            Value::Undefined | Value::Null => String::new(),
-                            other => other.to_js_string(),
-                        })
-                        .collect::<Vec<_>>()
-                        .join(&sep),
-                ))
+                // Build incrementally under the string cap:
+                // MAX_ARRAY elements x a cap-sized element or
+                // separator must error, not allocate gigabytes.
+                let borrowed = items.borrow();
+                let mut out = String::new();
+                for (i, v) in borrowed.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(&sep);
+                    }
+                    if !matches!(v, Value::Undefined | Value::Null) {
+                        out.push_str(&v.to_js_string());
+                    }
+                    if out.len() > MAX_STRING {
+                        return Err(string_cap_error());
+                    }
+                }
+                Ok(Value::Str(out))
             }
             "indexOf" | "includes" => {
                 let borrowed = items.borrow();
@@ -11090,6 +11146,12 @@ fn string_prop(s: String, name: &str) -> Value {
                     for found in &matches {
                         out.push_str(&char_slice(&s, last, found.start));
                         out.push_str(&apply_replacement(interp, found)?);
+                        // Check as we grow, not only at the end:
+                        // many matches x a cap-sized replacement
+                        // must error before allocating gigabytes.
+                        if out.len() > MAX_STRING {
+                            return Err(string_cap_error());
+                        }
                         last = found.end;
                     }
                     out.push_str(&char_slice(&s, last, chars.len()));
@@ -11120,6 +11182,13 @@ fn string_prop(s: String, name: &str) -> Value {
                     };
                     out.push_str(&rest[..byte_at]);
                     out.push_str(&apply_replacement(interp, &found)?);
+                    // Same growth check as the RegExp path:
+                    // `"a".repeat(n).replaceAll("a", big)` must
+                    // error at the cap, not after allocating
+                    // n x big bytes.
+                    if out.len() > MAX_STRING {
+                        return Err(string_cap_error());
+                    }
                     // Empty needle: copy and advance one
                     // character, not one byte (&rest[1..]
                     // panics inside a multibyte first
@@ -11149,6 +11218,9 @@ fn string_prop(s: String, name: &str) -> Value {
                     if advance == 0 {
                         break;
                     }
+                }
+                if out.len() > MAX_STRING {
+                    return Err(string_cap_error());
                 }
                 Value::Str(out)
             }
@@ -11181,21 +11253,43 @@ fn string_prop(s: String, name: &str) -> Value {
                 if current >= target {
                     Value::Str(s.clone())
                 } else {
+                    // Each fill char is at least one byte, so a
+                    // fill past the cap is certainly over it;
+                    // refuse before allocating (`"x".padStart(1e9)`
+                    // / Infinity must not allocate gigabytes).
+                    // The byte check after building catches
+                    // multibyte pads, with allocation bounded by
+                    // MAX_STRING chars.
+                    if target - current > MAX_STRING {
+                        return Err(string_cap_error());
+                    }
                     let fill: String = pad.chars().cycle().take(target - current).collect();
-                    Value::Str(if method == "padStart" {
+                    let out = if method == "padStart" {
                         format!("{fill}{s}")
                     } else {
                         format!("{s}{fill}")
-                    })
+                    };
+                    if out.len() > MAX_STRING {
+                        return Err(string_cap_error());
+                    }
+                    Value::Str(out)
                 }
             }
-            "concat" => Value::Str(format!(
-                "{s}{}",
-                args.iter()
-                    .map(|a| a.to_js_string())
-                    .collect::<Vec<_>>()
-                    .join("")
-            )),
+            "concat" => {
+                let parts: Vec<String> = args.iter().map(|a| a.to_js_string()).collect();
+                let total = parts
+                    .iter()
+                    .fold(s.len(), |acc, part| acc.saturating_add(part.len()));
+                if total > MAX_STRING {
+                    return Err(string_cap_error());
+                }
+                let mut out = String::with_capacity(total);
+                out.push_str(&s);
+                for part in &parts {
+                    out.push_str(part);
+                }
+                Value::Str(out)
+            }
             "toString" | "valueOf" => Value::Str(s.clone()),
             _ => Value::Undefined,
         })
@@ -11210,12 +11304,43 @@ fn string_prop(s: String, name: &str) -> Value {
 /// because only the ancestor chain is tracked. The depth
 /// cap remains as the subset's stack guard and also
 /// surfaces as a thrown RangeError, not silent data loss.
+/// Output appends into one buffer under MAX_STRING: shared
+/// (acyclic) nesting doubles per level (`a=[s,s]; a=[a,a]`),
+/// so building per-node strings first would allocate
+/// exponentially before any final length check could run.
 fn json_stringify(value: &Value) -> Result<Option<String>, Flow> {
+    /// Whether `inner` appends anything for this value
+    /// (object properties with no JSON form are omitted, so
+    /// the key must not be written before knowing).
+    fn serializable(value: &Value) -> bool {
+        matches!(
+            value,
+            Value::Null
+                | Value::Bool(_)
+                | Value::Num(_)
+                | Value::Str(_)
+                | Value::Array(_)
+                | Value::Object(_)
+                | Value::Map(_)
+                | Value::Set(_)
+                | Value::Iterator(_)
+        )
+    }
+    fn push(out: &mut String, text: &str) -> Result<(), Flow> {
+        out.push_str(text);
+        if out.len() > MAX_STRING {
+            return Err(string_cap_error());
+        }
+        Ok(())
+    }
+    /// Append `value`'s JSON form; Ok(false) appended nothing
+    /// (undefined/function/no-JSON-form values).
     fn inner(
         value: &Value,
         depth: usize,
         ancestors: &mut Vec<usize>,
-    ) -> Result<Option<String>, Flow> {
+        out: &mut String,
+    ) -> Result<bool, Flow> {
         if depth > 128 {
             return Err(throw_error(
                 "RangeError",
@@ -11237,85 +11362,115 @@ fn json_stringify(value: &Value) -> Result<Option<String>, Flow> {
             }
             ancestors.push(id);
         }
-        let out = (|| -> Result<Option<String>, Flow> {
-            Ok(Some(match value {
-                Value::Undefined | Value::Func(_) | Value::Native(_) => return Ok(None),
-                Value::Null => "null".into(),
-                Value::Bool(b) => b.to_string(),
-                Value::Num(n) => {
-                    if n.is_finite() {
-                        format_js_number(*n)
-                    } else {
-                        "null".into()
-                    }
+        let result = (|| -> Result<bool, Flow> {
+            match value {
+                Value::Undefined | Value::Func(_) | Value::Native(_) => Ok(false),
+                Value::Null => {
+                    push(out, "null")?;
+                    Ok(true)
                 }
-                Value::Str(s) => json_escape(s),
-                Value::Array(items) => {
-                    let mut parts = Vec::new();
-                    for v in items.borrow().iter() {
-                        parts
-                            .push(inner(v, depth + 1, ancestors)?.unwrap_or_else(|| "null".into()));
+                Value::Bool(b) => {
+                    push(out, &b.to_string())?;
+                    Ok(true)
+                }
+                Value::Num(n) => {
+                    // Float values can hold NaN/Infinity:
+                    // JSON encodes non-finite numbers as null.
+                    if n.is_finite() {
+                        push(out, &format_js_number(*n))?;
+                    } else {
+                        push(out, "null")?;
                     }
-                    format!("[{}]", parts.join(","))
+                    Ok(true)
+                }
+                Value::Str(s) => {
+                    push(out, &json_escape(s))?;
+                    Ok(true)
+                }
+                Value::Array(items) => {
+                    push(out, "[")?;
+                    for (i, v) in items.borrow().iter().enumerate() {
+                        if i > 0 {
+                            push(out, ",")?;
+                        }
+                        if !inner(v, depth + 1, ancestors, out)? {
+                            push(out, "null")?;
+                        }
+                    }
+                    push(out, "]")?;
+                    Ok(true)
                 }
                 Value::Object(pairs) => {
                     // Typed arrays stringify by index, like arrays
                     // with numeric keys: {"0":7,"1":8}.
                     if let Some(values) = typed_values(value) {
-                        let parts: Vec<String> = values
-                            .iter()
-                            .enumerate()
-                            .map(|(i, v)| {
-                                format!(
-                                    "{}:{}",
-                                    json_escape(&i.to_string()),
-                                    // Float typed arrays can hold
-                                    // NaN/Infinity: JSON encodes
-                                    // non-finite numbers as null.
-                                    if v.is_finite() {
-                                        format_js_number(*v)
-                                    } else {
-                                        "null".into()
-                                    }
-                                )
-                            })
-                            .collect();
-                        return Ok(Some(format!("{{{}}}", parts.join(","))));
+                        push(out, "{")?;
+                        for (i, v) in values.iter().enumerate() {
+                            if i > 0 {
+                                push(out, ",")?;
+                            }
+                            push(out, &json_escape(&i.to_string()))?;
+                            push(out, ":")?;
+                            if v.is_finite() {
+                                push(out, &format_js_number(*v))?;
+                            } else {
+                                push(out, "null")?;
+                            }
+                        }
+                        push(out, "}")?;
+                        return Ok(true);
                     }
-                    let mut parts = Vec::new();
+                    push(out, "{")?;
+                    let mut first = true;
                     for (k, v) in pairs.borrow().iter() {
-                        if k.starts_with("__crabby") {
+                        if k.starts_with("__crabby") || !serializable(v) {
                             continue;
                         }
-                        if let Some(encoded) = inner(v, depth + 1, ancestors)? {
-                            parts.push(format!("{}:{encoded}", json_escape(k)));
+                        if !first {
+                            push(out, ",")?;
                         }
+                        first = false;
+                        push(out, &json_escape(k))?;
+                        push(out, ":")?;
+                        inner(v, depth + 1, ancestors, out)?;
                     }
-                    format!("{{{}}}", parts.join(","))
+                    push(out, "}")?;
+                    Ok(true)
                 }
                 // Map/Set/Iterator stringify as their own properties
                 // (usually {}); entries are not properties.
                 Value::Map(_) | Value::Set(_) | Value::Iterator(_) => {
-                    let mut parts = Vec::new();
+                    push(out, "{")?;
+                    let mut first = true;
                     for (k, v) in collection_props(value).unwrap_or_default().iter() {
-                        if k.starts_with("__crabby") {
+                        if k.starts_with("__crabby") || !serializable(v) {
                             continue;
                         }
-                        if let Some(encoded) = inner(v, depth + 1, ancestors)? {
-                            parts.push(format!("{}:{encoded}", json_escape(k)));
+                        if !first {
+                            push(out, ",")?;
                         }
+                        first = false;
+                        push(out, &json_escape(k))?;
+                        push(out, ":")?;
+                        inner(v, depth + 1, ancestors, out)?;
                     }
-                    format!("{{{}}}", parts.join(","))
+                    push(out, "}")?;
+                    Ok(true)
                 }
-                _ => return Ok(None),
-            }))
+                _ => Ok(false),
+            }
         })();
         if identity.is_some() {
             ancestors.pop();
         }
-        out
+        result
     }
-    inner(value, 0, &mut Vec::new())
+    let mut out = String::new();
+    if inner(value, 0, &mut Vec::new(), &mut out)? {
+        Ok(Some(out))
+    } else {
+        Ok(None)
+    }
 }
 
 fn json_escape(s: &str) -> String {
@@ -20713,22 +20868,33 @@ fn typed_method(kind: TypedKind, this: Value, name: &str) -> Option<JsResult<Val
                 None | Some(Value::Undefined) => ",".to_string(),
                 Some(v) => v.to_js_string(),
             };
-            Ok(Value::Str(
-                values(&this)
-                    .iter()
-                    .map(|v| format_js_number(*v))
-                    .collect::<Vec<_>>()
-                    .join(&sep),
-            ))
+            // Incremental under the string cap, like Array
+            // join: a cap-sized separator x many elements
+            // must error instead of allocating gigabytes.
+            let mut out = String::new();
+            for (i, v) in values(&this).iter().enumerate() {
+                if i > 0 {
+                    out.push_str(&sep);
+                }
+                out.push_str(&format_js_number(*v));
+                if out.len() > MAX_STRING {
+                    return Err(string_cap_error());
+                }
+            }
+            Ok(Value::Str(out))
         }),
         "toString" | "toLocaleString" => Value::native(name, move |_i, _t, _a| {
-            Ok(Value::Str(
-                values(&this)
-                    .iter()
-                    .map(|v| format_js_number(*v))
-                    .collect::<Vec<_>>()
-                    .join(","),
-            ))
+            let mut out = String::new();
+            for (i, v) in values(&this).iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format_js_number(*v));
+                if out.len() > MAX_STRING {
+                    return Err(string_cap_error());
+                }
+            }
+            Ok(Value::Str(out))
         }),
         "at" => Value::native("at", move |_i, _t, args| {
             let vals = values(&this);
@@ -26955,6 +27121,68 @@ mod tests {
         let text = doc.plain_text();
         assert!(
             text.contains("HierarchyRequestError | HierarchyRequestError | HierarchyRequestError | HierarchyRequestError | true"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    #[test]
+    fn string_amplification_is_capped_not_allocated() {
+        // Every producer that can amplify a cap-sized string
+        // must throw the subset RangeError (or truncate, for
+        // the infallible String() conversion) instead of
+        // allocating unboundedly on a hostile page. Normal
+        // sizes keep working exactly.
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const attempt = (label, fn) => {
+              try { out.push(label + "=" + fn()); }
+              catch (e) { out.push(label + "=" + e.name); }
+            };
+            const big = "x".repeat(100000);
+            attempt("pad", () => "x".padStart(1000000000).length);
+            attempt("padInf", () => "x".padEnd(Infinity).length);
+            attempt("padOk", () => "7".padStart(3, "0") + "/" + "7".padEnd(3, "."));
+            attempt("concat", () => big.concat(big, big, big, big, big, big, big, big, big, big).length);
+            attempt("concatOk", () => "ab".concat("cd", "ef"));
+            attempt("replaceStr", () => "a".repeat(10000).replaceAll("a", big).length);
+            attempt("replaceRe", () => "a".repeat(10000).replace(/a/g, big).length);
+            attempt("replaceOk", () => "aaa".replaceAll("a", "bb"));
+            attempt("join", () => new Array(1000).fill(big).join("").length);
+            attempt("joinSep", () => [1, 2, 3].join(big.repeat(6)).length);
+            attempt("joinOk", () => [1, null, undefined, 2].join("-"));
+            attempt("typedJoin", () => new Uint8Array(1000).join(big.repeat(4)).length);
+            attempt("typedJoinOk", () => new Uint8Array([1, 2]).join("-"));
+            // Shared nesting doubles per level: String() must
+            // truncate at the cap, JSON.stringify must throw,
+            // neither may try to build 2^25 copies.
+            let dag = ["y".repeat(1000)];
+            for (let i = 0; i < 25; i++) { dag = [dag, dag]; }
+            attempt("dagString", () => String(dag).length <= 1048576);
+            attempt("dagJson", () => JSON.stringify(dag).length);
+            attempt("jsonOk", () => JSON.stringify({ a: [1, undefined, "x"], b: undefined, c: null }));
+            const capped = new Array(1000000);
+            attempt("unshiftCap", () => capped.unshift(1));
+            out.push("unshiftLen=" + capped.length);
+            const small = [3, 4];
+            out.push("unshiftOk=" + small.unshift(1, 2) + ":" + small.join(","));
+            document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "pad=RangeError | padInf=RangeError | padOk=007/7.. | \
+                 concat=RangeError | concatOk=abcdef | \
+                 replaceStr=RangeError | replaceRe=RangeError | replaceOk=bbbbbb | \
+                 join=RangeError | joinSep=RangeError | joinOk=1---2 | \
+                 typedJoin=RangeError | typedJoinOk=1-2 | \
+                 dagString=true | dagJson=RangeError | \
+                 jsonOk={\"a\":[1,null,\"x\"],\"c\":null} | \
+                 unshiftCap=RangeError | unshiftLen=1000000 | unshiftOk=4:1,2,3,4"
+            ),
             "{text}"
         );
     }
