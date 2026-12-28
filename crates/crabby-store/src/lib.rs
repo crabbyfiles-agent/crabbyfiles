@@ -3201,6 +3201,15 @@ pub fn merge_remote_catalog(base: &Catalog, manifest: &Manifest, source_label: &
     // note list that grows with every merged version.
     let mut note_versions: std::collections::HashMap<usize, std::collections::HashSet<String>> =
         std::collections::HashMap::new();
+    // Notes merged into an existing app, in merge order,
+    // applied as one prepend per app after the loop:
+    // inserting each at index 0 memmoved the whole note
+    // list per merged version (quadratic when one app
+    // merges many versions). Final order is the old one:
+    // latest merged note first, then earlier merged
+    // notes, then the notes the app already carried.
+    let mut pending_notes: std::collections::HashMap<usize, Vec<ReleaseNote>> =
+        std::collections::HashMap::new();
     for entry in &manifest.entries {
         // Never present a yanked build as the catalog version
         // or flip a planned app to available on its strength.
@@ -3247,7 +3256,7 @@ pub fn merge_remote_catalog(base: &Catalog, manifest: &Manifest, source_label: &
                     });
                     if !seen.contains(&note.version) {
                         seen.insert(note.version.clone());
-                        apps[i].release_notes.insert(0, note);
+                        pending_notes.entry(i).or_default().push(note);
                     }
                 }
             }
@@ -3281,6 +3290,11 @@ pub fn merge_remote_catalog(base: &Catalog, manifest: &Manifest, source_label: &
             });
             index.insert(key, Some(apps.len() - 1));
         }
+    }
+    for (i, mut notes) in pending_notes {
+        notes.reverse();
+        notes.extend(std::mem::take(&mut apps[i].release_notes));
+        apps[i].release_notes = notes;
     }
     Catalog {
         apps,
@@ -5311,6 +5325,57 @@ mod tests {
         assert!(merged.apps[5_000..]
             .iter()
             .all(|a| a.version == Some(v("1.0.0"))));
+    }
+
+    #[test]
+    fn merge_remote_catalog_note_order_latest_first_over_existing() {
+        // Pinning for the deferred note prepend: several
+        // versions merging into one app land latest-first
+        // ahead of the notes it already carried, a repeated
+        // version keeps its first note, and a pushed app
+        // merged again orders the same way.
+        let mut alpha = scan_app("com.example.alpha", "Alpha", "a", Category::System);
+        alpha.release_notes = vec![ReleaseNote {
+            version: "1.0.0".into(),
+            date: "2026-01-01".into(),
+            highlights: vec!["alpha one".into()],
+        }];
+        let base = Catalog {
+            apps: vec![alpha],
+            source_label: "base".into(),
+        };
+        let mut m = demo_manifest();
+        let entry = |id: &str, version: &str, note: &str| {
+            let mut e = scan_manifest_entry(id, version);
+            e.release_notes = note.into();
+            e
+        };
+        m.entries = vec![
+            entry("com.example.alpha", "2.0.0", "alpha two"),
+            entry("com.example.new", "1.0.0", "new one"),
+            entry("com.example.alpha", "3.0.0", "alpha three"),
+            entry("com.example.alpha", "3.0.0", "alpha three rewritten"),
+            entry("com.example.new", "2.0.0", "new two"),
+            entry("com.example.new", "3.0.0", "new three"),
+        ];
+        let merged = merge_remote_catalog(&base, &m, "Remote");
+        let notes = |id: &str| {
+            merged
+                .get(id)
+                .unwrap()
+                .release_notes
+                .iter()
+                .map(|n| n.highlights[0].as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            notes("com.example.alpha"),
+            ["alpha three", "alpha two", "alpha one"]
+        );
+        assert_eq!(
+            notes("com.example.new"),
+            ["new three", "new two", "new one"]
+        );
     }
 
     #[test]
