@@ -440,11 +440,7 @@ impl ExplorerSettings {
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
-    match s {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
+    foundation::text::parse_bool(s)
 }
 
 fn esc(s: &str) -> String {
