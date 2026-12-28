@@ -344,6 +344,37 @@ mod tests {
     }
 
     #[test]
+    fn entry_cap_pinned_on_load_and_set_paths() {
+        let dir = std::env::temp_dir().join(format!("storage-entry-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut text = String::new();
+        for i in 0..MAX_STORAGE_ENTRIES_TOTAL {
+            text.push_str(&format!("https://cap.example\tk{i}\t\n"));
+        }
+        // One past the cap on load: dropped.
+        text.push_str("https://cap.example\tover\tv\n");
+        std::fs::write(dir.join(STORAGE_FILE), text).unwrap();
+        open_web_storage(&dir).unwrap();
+        assert_eq!(storage_counts().1, MAX_STORAGE_ENTRIES_TOTAL);
+        assert_eq!(storage_get("https://cap.example", "over"), None);
+        // New key at cap refused; replacing existing allowed.
+        assert!(storage_set("https://cap.example", "new", "v").is_err());
+        assert!(storage_set("https://other.example", "new", "v").is_err());
+        storage_set("https://cap.example", "k0", "v").unwrap();
+        // Removing frees exactly one slot.
+        storage_remove("https://cap.example", "k0");
+        storage_set("https://cap.example", "new", "v").unwrap();
+        assert_eq!(storage_counts().1, MAX_STORAGE_ENTRIES_TOTAL);
+        // Clearing the origin frees all its slots.
+        storage_clear_origin("https://cap.example");
+        assert_eq!(storage_counts().1, 0);
+        storage_set("https://cap.example", "a", "1").unwrap();
+        storage_clear_origin("https://cap.example");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn origins_partition_by_scheme_host_port() {
         assert_eq!(
             origin_for_url("https://example.com/a?b=1").as_deref(),
