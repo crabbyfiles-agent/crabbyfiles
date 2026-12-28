@@ -2464,6 +2464,28 @@ mod tests {
     }
 
     #[test]
+    fn export_html_first_seen_folder_order_and_case() {
+        let mut b = Bookmarks::new();
+        b.add("Z1", "https://z1.example/", "Zeta", 1);
+        b.add("A1", "https://a1.example/", "Alpha", 2);
+        b.add("Z2", "https://z2.example/", "Zeta", 3);
+        b.add("Loose", "https://loose.example/", "", 4);
+        b.add("z1", "https://zl.example/", "zeta", 5);
+        let html = b.export_html();
+        let pos = |needle: &str| {
+            html.find(needle)
+                .unwrap_or_else(|| panic!("{needle} in {html}"))
+        };
+        // Loose bookmarks first, then folders in first-seen
+        // (not alphabetical) order, case-sensitively distinct,
+        // items in-folder in insertion order.
+        assert!(pos("Loose") < pos("<H3>Zeta</H3>"));
+        assert!(pos("<H3>Zeta</H3>") < pos("<H3>Alpha</H3>"));
+        assert!(pos("<H3>Alpha</H3>") < pos("<H3>zeta</H3>"));
+        assert!(pos("Z1") < pos("Z2") && pos("Z2") < pos("<H3>Alpha</H3>"));
+    }
+
+    #[test]
     fn bookmark_export_import_roundtrip() {
         let mut b = Bookmarks::new();
         b.add("A & B", "https://example.com/?a=1&b=2", "", 100);
