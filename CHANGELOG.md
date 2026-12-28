@@ -63,6 +63,208 @@ refused by an explicit bound, noted below.
   trim scan/retention (entries are already decoded); Ogg
   dedup is before lossy decoding but after raw-entry
   materialisation.
+### Chief 0741 cycle 2026-12-28 lane 4: Backup/Office/Store -- wave-admission fix and quadratic/overflow bundle
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Seeds the Remy post-merge must-fixes on #2321 first;
+semantics preserved except the wave-admission bug below,
+where the old (pre-#2321) refusal/blocked behaviour is
+restored.
+
+- Backup job deps: blocked and dead entries no longer leak
+  into wave placement (a disabled job could be scheduled
+  while a runnable job was silently omitted, and a dead
+  duplicate-folded-name twin could be scheduled instead of
+  refusing); ready admission gates on runnable-and-not-dead
+  with a retain-filter before each batch. Dependency dedup
+  and satisfied-name dedup use order-preserving hash sets
+  instead of quadratic `contains` scans.
+- Backup shared store: the retire chunk index is built
+  only when retirement was requested.
+- Office sheet: conditional-formatting aggregates
+  (`cf_numbers`, duplicate match/frequency, match count)
+  and data-validation invalid-cell scans iterate whichever
+  domain is smaller -- declared range area vs value cache /
+  cell set -- so a tiny rule on a huge sheet no longer
+  scans every cached cell, while a directly constructed
+  whole-grid rule still cannot force a grid scan.
+  Row-major order (float sums) and empty-cell semantics
+  unchanged; inverted ranges count nothing.
+- Office defined names: same-sheet overlap audit sweeps
+  the axis with the smaller peak active set instead of
+  pairwise checks; overlap lines keep global entry order.
+- Office pivot: percent-of-total rendering passes the row
+  index instead of a per-cell pointer scan (quadratic in
+  rows x cells).
+- Store download queue: over-cap eviction drops the oldest
+  terminal records in one retain pass instead of
+  position+remove per eviction (quadratic on a hand-built
+  over-cap queue); the full-queue error and its dropped
+  terminal records are unchanged.
+- Store region pricing: converted estimates saturate
+  instead of wrapping for hand-built huge price/rate, and
+  the variance check compares in u128 (exact +20%
+### Chief 0741 lane 3: Mail/Calendar/Notes -- #2315 residuals + next quadratic bundle
+
+AI-assisted (AI:X chief lane, Muse), Roshan-directed.
+No new dependencies; CI off. Closes Remy's post-merge
+APPROVE-WITH-NOTES residuals on #2315; semantics
+preserved except the explicit ENEX warning bound
+below.
+
+- `crabby-calendar`: dependency-cycle DFS checks the
+  64-cycle cap before any path work and dedupes by
+  hashing the borrowed stack slice, cloning strings
+  only for an accepted cycle (discovery order and cap
+  unchanged). EXDATE/RDATE lines merge into the sorted
+  target by binary search + linear merge instead of
+  rebuilding a hash set and re-sorting per line (task
+  and availability). Monthly BYDAY candidate days are
+  computed arithmetically over unique entries instead
+  of scanning the month per (possibly repeated) entry.
+  Meeting-slot search indexes each attendee's busy
+  periods once (segment tree over maximum end, hard
+  start/end sets for the packing bonus) instead of
+  scanning every period per candidate; overlap sums
+  and scores match the scan.
+- `crabby-mail`: the MODIFIED binary-search partition
+  debug-asserts its sorted-input invariant. Sender
+  allow/block lists stay sorted by insertion point and
+  `verdict()` binary-searches them instead of scanning
+  up to 1024 rules per message (precedence and cap
+  unchanged). Reply-template unknown-placeholder
+  dedupe is a seen-set, first-occurrence order kept.
+- `crabby-notes`: conflict-copy prefix cache is
+  single-entry (no unbounded per-prefix retention) and
+  still cleared by every `record`; `record` probes
+  with borrowed keys instead of cloning the sync id
+  into existing entries; conflict-copy dedupe hashes
+  without cloning the candidate note and skips
+  candidates failing cheap necessary conditions.
+  Batch import (markdown, markdown+attachments, ENEX)
+  shares notebook/first-note-position indexes instead
+  of rescanning the store per imported note, keeping
+  first-match and allocated-id-collision behaviour.
+  Notebook names resolve through a first-wins index in
+  batch export, search-index build, and metadata
+  search. Note-health detail strings format lazily
+  and broken-link title resolution is indexed, both
+  stopping at the existing row cap. ENEX import/export
+  warnings cap at 1000 kept verbatim plus one
+  suppressed-count summary (previously unbounded:
+  title-interpolating warnings were an amplification
+  vector); small inputs keep exact text and order.
+- 12 new `chief0741_*` pinning tests (cycle order/
+  duplicates, duplicate EXDATE lines, BYDAY extremes,
+  busy-index vs scan verdicts/scores, sender-list cap,
+  template placeholder order, ENEX warning budget,
+  health cap/first title, batch-import notebook/
+  collision, search duplicate notebook id, single-
+  entry prefix cache).
+
+### Chief 0841 lane 1: Browser -- #2332 fix-forward + hostile-input audit
+
+AI-assisted (AI:X chief lane, Muse), Roshan-directed.
+No new dependencies; CI off. Fix-forward for Remy's
+post-merge REQUEST CHANGES on #2332 (comment
+8151611575), plus a same-class audit bundle in
+`crates/crabby-browser/**`.
+
+- Extension background: `u64::MAX` generation is reserved,
+  never issued. Wake from `MAX - 1` now refuses
+  (`GenerationExhausted`) instead of issuing a generation
+  `encode_state` wrote but `decode_state` rejected whole,
+  losing every tracked extension on restore. The refused
+  state and the last issuable generation (`MAX - 1`)
+  both round-trip, pinned by test.
+- Counter exhaustion coherence, same class: install-flow
+  audit seq, menu sequence/auto-id, bookmark ids, and
+  extension-download ids reserve their max value.
+  Crafted state at the boundary no longer panics
+  (debug) / wraps to a duplicate (release) / overwrites
+  a live bookmark node; exhaustion refuses fail-closed
+  (install audit entries drop, accounted in
+  `audit_dropped`) and issued state always round-trips.
+- Declarative net: `regexSubstitution` templates cap at
+  2,048 chars at parse, and substituted output caps at
+  16,384 chars with checked precomputation -- repeated
+  whole-URL capture references fail closed (empty
+  target) instead of amplifying to gigabytes or
+  truncating a redirect. Candidate-index hits dedup by
+  generation stamp as they arrive and each automaton
+  node's outputs emit once per request, so 30k rules
+  sharing one literal over an 8k URL no longer build a
+  ~245M-entry raw hit list.
+- Find-in-page: whole-word checks use the match's actual
+  end offset (case folding changes byte length; Kelvin
+  sign queries panicked slicing by query length).
+  Case-insensitive search is KMP-linear instead of
+  quadratic on repetitive text/query pairs, and retained
+  matches cap at 100,000.
+- Webfonts: `font-weight` range parsing examines at most
+  4,096 tokens and stops after two numbers instead of
+  collecting/lowercasing every token in a hostile value.
+
+### Chief 0741 cycle 2026-12-28 lane 5: Shell/Settings/Search -- tray U+037A sigma fold, next quadratic bundle
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Semantics preserved (first/last-wins, order, error wording
+and order exact) except where noted.
+
+- Quick settings tray search (Remy REQUEST CHANGES on
+  #2319): U+037A GREEK YPOGEGRAMMENI is case-ignorable for
+  the Final_Sigma rule despite its Lowercase property, but
+  the Greek fast path classified it as plain cased, so
+  `ΑΣ\u{037a}` missed query `ας` and `\u{037a}Σ` false-matched
+  `ς`. It is now classified case-ignorable explicitly (the
+  only char in the fast-path ranges the std probe disagrees
+  with), all three shapes are pinned, and a sweep pins
+  stream-vs-`str::to_lowercase` equivalence over every char
+  in/around the ASCII, combining+Greek, and Greek Extended
+  fast-path ranges. The sigma probe cache is a hash map
+  instead of a linear-scan Vec.
+- Notifications: batched digest purge now pins the
+  paren-containing app-id case (and a suffix look-alike that
+  must not purge); the inbox draw revalidates the indexed
+  notification id so a stale per-frame index misses instead
+  of drawing the wrong card if the center is ever mutated
+  mid-draw.
+- Shell prunes: pin-store, jump-list, and launch-history
+  prune scan the installed list once against the small
+  stored-id set instead of allocating a cleaned String per
+  installed id and rescanning it per stored entry
+  (padded-entry matching and removed order unchanged;
+  empty installed list still prunes all pins/jump lists and
+  no launch history).
+- Settings registry: text overlay indexes the first line
+  per key once (extended on append) instead of two linear
+  split-scans per uncapped settings-file override, and
+  override replay indexes rows by id; first-line
+  replacement, unknown-key append order, and
+  bool/percent/slug translation unchanged.
+- Settings snapshot parsers: CUPS printers, mimeapps
+  defaults, and game controllers dedupe through a seen-set
+  instead of a per-line scan of the output (file-size caps
+  did not bound unique-entry counts); first occurrence
+  wins, order/case-sensitivity unchanged.
+- Sound/devices settings: duplicate-key detection in the
+  sound state parser and validator (canonicalised indexed
+  keys, per-repeat duplicate errors) and the devices
+  parser (prefixed/bare alias, first value wins) uses
+  seen-sets instead of Vec scans; sound validation indexes
+  devices by id instead of a find per per-app entry.
+- Search: history parse maintains folded forms in a set
+  instead of refolding every entry per candidate line
+  (duplicate-heavy planted file); history/permission
+  retention prune cutoffs saturate instead of overflowing
+  on a backdated clock; desktop-entry OnlyShowIn/NotShowIn
+  checks membership in an environment set instead of a
+  list-by-environment nested scan (matches past any count
+  still apply).
+- Pinning tests: new `chief0741` tests in tray, taskbar
+  pins, core, settings registry, settings snapshot, sound,
+  devices, search overlay, settings search, and installed
+  apps, plus the extended final-sigma and batched-purge
 
 ### Chief 0741 lane 1: Browser -- #2317 fix-forward residuals
 
@@ -289,6 +491,7 @@ missing-id card now consuming its measured height.
   batched digest purge, issued same-id variants, bundle
   tombstone dedupe/sort, and power/gaming/input
   many-unknown-key first-wins parsing.
+
 ### Chief 0641 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- #2300 must-fix + next quadratic bundle
 
 AI-assisted, Roshan-directed. Semantics-preserving
@@ -328,6 +531,7 @@ error order unchanged); no new dependencies.
 - New `chief0641_*` pinning tests per site, including
   Remy's exact collision repro, `u64::MAX` repeated
   inserts/imports, and batch duplicate/order cases.
+
 ### Chief 0641 cycle 2026-12-28 lane 2: Explorer/catalog -- hostile-amplification bundle
 
 AI-assisted (Muse chief lane), Roshan-directed.

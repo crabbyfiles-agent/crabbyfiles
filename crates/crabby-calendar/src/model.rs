@@ -3481,38 +3481,43 @@ fn month_candidate_dates(rule: &RecurrenceRule, dtstart: Date, year: i32, month:
             days.insert(d);
         }
     }
-    for wr in &rule.by_weekday {
-        match wr.ordinal {
-            None => {
-                for d in 1..=dim {
-                    if Date::new(year, month, d).unwrap().weekday() == wr.weekday {
-                        days.insert(d);
+    // Unique BYDAY entries only, resolved arithmetically:
+    // a hostile rule can repeat entries unboundedly, and
+    // scanning every day of the month per entry (with a
+    // Date construction per day) made candidate generation
+    // entries x 31 per period. The day set is identical:
+    // plain entries step by 7 from the first such weekday,
+    // ordinal entries land on first/last plus whole weeks
+    // (ordinal 0 and out-of-month ordinals insert nothing,
+    // as the scan did; i32 math keeps ordinal -128 safe).
+    let first_weekday = Date::new(year, month, 1).map(|d| d.weekday().index());
+    let last_weekday = Date::new(year, month, dim).map(|d| d.weekday().index());
+    if let (Some(first_wd), Some(last_wd)) = (first_weekday, last_weekday) {
+        let unique: BTreeSet<WeekdayRule> = rule.by_weekday.iter().copied().collect();
+        for wr in unique {
+            let first = 1 + (wr.weekday.index() - first_wd).rem_euclid(7);
+            match wr.ordinal {
+                None => {
+                    let mut d = first;
+                    while d <= dim as i64 {
+                        days.insert(d as u32);
+                        d += 7;
                     }
                 }
-            }
-            Some(o) if o > 0 => {
-                let mut seen = 0;
-                for d in 1..=dim {
-                    if Date::new(year, month, d).unwrap().weekday() == wr.weekday {
-                        seen += 1;
-                        if seen == o {
-                            days.insert(d);
-                            break;
-                        }
+                Some(o) if o > 0 => {
+                    let d = first + i64::from(o - 1) * 7;
+                    if d <= dim as i64 {
+                        days.insert(d as u32);
                     }
                 }
-            }
-            Some(o) => {
-                let mut seen = 0;
-                for d in (1..=dim).rev() {
-                    if Date::new(year, month, d).unwrap().weekday() == wr.weekday {
-                        seen += 1;
-                        if seen == -o {
-                            days.insert(d);
-                            break;
-                        }
+                Some(o) if o < 0 => {
+                    let last = dim as i64 - (last_wd - wr.weekday.index()).rem_euclid(7);
+                    let d = last + i64::from(o + 1) * 7;
+                    if d >= 1 {
+                        days.insert(d as u32);
                     }
                 }
+                Some(_) => {}
             }
         }
     }
@@ -3529,9 +3534,10 @@ fn month_candidate_dates(rule: &RecurrenceRule, dtstart: Date, year: i32, month:
             r.by_weekday.clear();
             month_candidate_dates(&r, dtstart, year, month)
         };
+        let bymonthday_set: BTreeSet<Date> = bymonthday_only.into_iter().collect();
         return byday_only
             .into_iter()
-            .filter(|d| bymonthday_only.contains(d))
+            .filter(|d| bymonthday_set.contains(d))
             .collect();
     }
     days.into_iter()
@@ -4228,6 +4234,48 @@ mod tests {
             .iter()
             .map(|o| o.start.iso())
             .collect()
+    }
+
+    #[test]
+    fn chief0741_month_byday_arithmetic_duplicates_and_extremes() {
+        // Dec 2026: Tuesdays 1,8,15,22,29; last Friday 25;
+        // 5th Monday 28? (Mondays 7,14,21,28: no 5th);
+        // ordinal 0 / -128 / 127 insert nothing. Repeated
+        // entries (hostile rule) change nothing.
+        let mut rule = RecurrenceRule::every(Frequency::Monthly, 1);
+        let entries = [
+            WeekdayRule::every(Weekday::Tue),
+            WeekdayRule::nth(-1, Weekday::Fri),
+            WeekdayRule::nth(5, Weekday::Mon),
+            WeekdayRule::nth(0, Weekday::Wed),
+            WeekdayRule::nth(-128, Weekday::Thu),
+            WeekdayRule::nth(127, Weekday::Sat),
+            WeekdayRule::nth(2, Weekday::Sun),
+        ];
+        rule.by_weekday = entries.repeat(1_000);
+        assert_eq!(
+            month_candidate_dates(&rule, d(2026, 12, 1), 2026, 12),
+            vec![
+                d(2026, 12, 1),
+                d(2026, 12, 8),
+                d(2026, 12, 13),
+                d(2026, 12, 15),
+                d(2026, 12, 22),
+                d(2026, 12, 25),
+                d(2026, 12, 29),
+            ]
+        );
+        // Feb 2027 (28 days, starts Monday): last Monday 22,
+        // 4th Sunday 28, no 5th anything.
+        rule.by_weekday = vec![
+            WeekdayRule::nth(-1, Weekday::Mon),
+            WeekdayRule::nth(4, Weekday::Sun),
+            WeekdayRule::nth(5, Weekday::Mon),
+        ];
+        assert_eq!(
+            month_candidate_dates(&rule, d(2027, 2, 1), 2027, 2),
+            vec![d(2027, 2, 22), d(2027, 2, 28)]
+        );
     }
 
     #[test]

@@ -475,13 +475,24 @@ pub fn font_face_from_declarations(decls: &[(String, String)]) -> Option<FontFac
 }
 
 fn parse_weight_range(value: &str) -> (u16, u16) {
+    // Only the first two numbers are ever used; collecting
+    // every token (lowercasing each) made a hostile
+    // font-weight value allocate proportional to its full
+    // length. Examine at most the shared parts cap and
+    // stop after two numbers.
     let numbers: Vec<u16> = value
         .split_whitespace()
-        .filter_map(|token| match token.to_ascii_lowercase().as_str() {
-            "normal" => Some(400),
-            "bold" => Some(700),
-            other => other.parse::<u16>().ok(),
+        .take(MAX_FONT_VALUE_PARTS_EXAMINED)
+        .filter_map(|token| {
+            if token.eq_ignore_ascii_case("normal") {
+                Some(400)
+            } else if token.eq_ignore_ascii_case("bold") {
+                Some(700)
+            } else {
+                token.parse::<u16>().ok()
+            }
         })
+        .take(2)
         .collect();
     match numbers.as_slice() {
         [single] => (*single, *single),
@@ -862,5 +873,19 @@ mod tests {
         assert!(!face.matches("X", 400, false, 'A'));
         assert_eq!(face.sources_by_preference().len(), MAX_FONT_SOURCES);
         assert!(face.preferred_source().is_some());
+    }
+
+    #[test]
+    fn chief0841_weight_range_bounded_scan() {
+        assert_eq!(parse_weight_range("100 900"), (100, 900));
+        assert_eq!(parse_weight_range("bold"), (700, 700));
+        assert_eq!(parse_weight_range("BOLD normal"), (400, 700));
+        // Numbers past the examined-parts cap are not
+        // scanned for; the value degrades to the default.
+        let hostile = format!("{}100 900", "junk ".repeat(MAX_FONT_VALUE_PARTS_EXAMINED));
+        assert_eq!(parse_weight_range(&hostile), (400, 400));
+        // Extra numbers after the first two change nothing.
+        let many = format!("100 900 {}", "400 ".repeat(100_000));
+        assert_eq!(parse_weight_range(&many), (100, 900));
     }
 }

@@ -462,14 +462,53 @@ impl DefinedNamesBook {
         }
         let mut pairs: Vec<(usize, usize)> = Vec::new();
         for group in by_sheet.values() {
-            for (a, &i) in group.iter().enumerate() {
-                for &j in &group[a + 1..] {
-                    let (ac1, ar1, ac2, ar2) = rects[i];
-                    let (bc1, br1, bc2, br2) = rects[j];
-                    if ac1 <= bc2 && bc1 <= ac2 && ar1 <= br2 && br1 <= ar2 {
-                        pairs.push((i, j));
+            // Sweep instead of pairwise checks: disjoint
+            // ranges on one sheet (the common case) were
+            // quadratic. Sweep the axis whose peak active
+            // set is smaller (wide-but-row-disjoint ranges
+            // sweep by row, tall-but-column-disjoint by
+            // column); active entries overlap the current
+            // entry on the sweep axis by construction, so
+            // only the other axis is tested. Pairs are
+            // normalised to (i, j) and sorted below, keeping
+            // global order; a set pairwise-overlapping on
+            // both axes is output-bound either way.
+            let axis = |rect: (u64, u64, u64, u64), by_row: bool| {
+                if by_row {
+                    (rect.1, rect.3, rect.0, rect.2)
+                } else {
+                    (rect.0, rect.2, rect.1, rect.3)
+                }
+            };
+            let peak = |by_row: bool| {
+                let mut events: Vec<(u64, i64)> = Vec::with_capacity(group.len() * 2);
+                for &i in group {
+                    let (lo, hi, _, _) = axis(rects[i], by_row);
+                    events.push((lo, 1));
+                    events.push((hi + 1, -1));
+                }
+                events.sort_unstable();
+                let (mut active, mut peak) = (0i64, 0i64);
+                for (_, delta) in events {
+                    active += delta;
+                    peak = peak.max(active);
+                }
+                peak
+            };
+            let by_row = peak(true) < peak(false);
+            let mut order: Vec<usize> = group.clone();
+            order.sort_by_key(|&i| (axis(rects[i], by_row).0, i));
+            let mut active: Vec<usize> = Vec::new();
+            for &j in &order {
+                let (lo, _, olo, ohi) = axis(rects[j], by_row);
+                active.retain(|&i| axis(rects[i], by_row).1 >= lo);
+                for &i in &active {
+                    let (_, _, aolo, aohi) = axis(rects[i], by_row);
+                    if aolo <= ohi && olo <= aohi {
+                        pairs.push((i.min(j), i.max(j)));
                     }
                 }
+                active.push(j);
             }
         }
         pairs.sort_unstable();
@@ -858,6 +897,48 @@ mod tests {
             vec![
                 "overlap: Alpha (A1:B2) overlaps Gamma (B2:C3) on Data".to_string(),
                 "overlap: Beta (A1:B2) overlaps Delta (B1) on Other".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn chief0741_audit_sweep_disjoint_and_overlapping_same_sheet() {
+        // Wide row-disjoint ranges, tall column-disjoint
+        // ranges, and two real overlaps interleaved: only
+        // the overlaps report, in global entry order.
+        let entry = |name: &str, reference: &str| NameEntry {
+            name: name.into(),
+            sheet: "Data".into(),
+            reference: reference.into(),
+            scope: NameScope::Workbook,
+            uses: 1,
+            comment: String::new(),
+        };
+        let mut entries = vec![
+            entry("WideA", "A1:Z1"),
+            entry("TallA", "A3:A40"),
+            entry("WideB", "A2:Z2"),
+            entry("TallB", "B3:B40"),
+            entry("HitWide", "M1:N2"),
+            entry("HitTall", "A10:B12"),
+        ];
+        for i in 0..100u64 {
+            entries.push(entry(
+                &format!("Row{i}"),
+                &format!("A{}:Z{}", 100 + i * 2, 100 + i * 2),
+            ));
+        }
+        let book = DefinedNamesBook {
+            workbook: "wb".into(),
+            entries,
+        };
+        assert_eq!(
+            book.audit_lines(),
+            vec![
+                "overlap: WideA (A1:Z1) overlaps HitWide (M1:N2) on Data".to_string(),
+                "overlap: TallA (A3:A40) overlaps HitTall (A10:B12) on Data".to_string(),
+                "overlap: WideB (A2:Z2) overlaps HitWide (M1:N2) on Data".to_string(),
+                "overlap: TallB (B3:B40) overlaps HitTall (A10:B12) on Data".to_string(),
             ]
         );
     }

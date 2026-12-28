@@ -105,19 +105,29 @@ pub fn note_health(store: &Store, now: i64) -> NoteHealth {
         duplicate_title_groups: dup_groups.len(),
         ..Default::default()
     };
-    let push =
-        |health: &mut NoteHealth, id: Id, title: &str, verdict: &'static str, detail: String| {
-            if health.rows.len() < MAX_HEALTH_ROWS {
-                health.rows.push(HealthRow {
-                    note_id: id,
-                    title: clean(title, 160),
-                    verdict,
-                    detail,
-                });
-            }
-        };
+    // Detail is formatted lazily: past the row cap the
+    // counts above still accumulate, but formatting a
+    // detail string (and, below, resolving titles) for
+    // rows that will be discarded made a hostile vault
+    // pay per-issue work for a 500-row report.
+    fn push(
+        health: &mut NoteHealth,
+        id: Id,
+        title: &str,
+        verdict: &'static str,
+        detail: impl FnOnce() -> String,
+    ) {
+        if health.rows.len() < MAX_HEALTH_ROWS {
+            health.rows.push(HealthRow {
+                note_id: id,
+                title: clean(title, 160),
+                verdict,
+                detail: detail(),
+            });
+        }
+    }
     for note in &live {
-        let age_days = (now - note.updated_at).max(0) / 86_400;
+        let age_days = now.saturating_sub(note.updated_at).max(0) / 86_400;
         if age_days >= STALE_DAYS && !note.archived {
             health.stale_notes += 1;
             push(
@@ -125,7 +135,7 @@ pub fn note_health(store: &Store, now: i64) -> NoteHealth {
                 note.id,
                 &note.title,
                 "stale",
-                format!("not edited in {age_days} day(s)"),
+                || format!("not edited in {age_days} day(s)"),
             );
         }
         if note.tags.is_empty() {
@@ -138,7 +148,7 @@ pub fn note_health(store: &Store, now: i64) -> NoteHealth {
                 note.id,
                 &note.title,
                 "empty",
-                "no body text".into(),
+                || "no body text".into(),
             );
         }
         if note.notebook_id.is_none() {
@@ -150,40 +160,60 @@ pub fn note_health(store: &Store, now: i64) -> NoteHealth {
                 note.id,
                 &note.title,
                 "orphan",
-                "no inbound or outbound wiki links".into(),
+                || "no inbound or outbound wiki links".into(),
             );
         }
     }
-    for (title, ids) in dup_groups {
+    // No counts accumulate in these two loops, so stop
+    // once the row cap is full instead of walking (and
+    // title-resolving) every remaining issue.
+    'dup: for (title, ids) in dup_groups {
         for id in ids {
+            if health.rows.len() >= MAX_HEALTH_ROWS {
+                break 'dup;
+            }
             push(
                 &mut health,
                 *id,
                 title,
                 "duplicate-title",
-                format!(
-                    "{} notes share this title; wiki links to it are ambiguous",
-                    ids.len()
-                ),
+                || {
+                    format!(
+                        "{} notes share this title; wiki links to it are ambiguous",
+                        ids.len()
+                    )
+                },
             );
         }
     }
-    for (target, _resolution, sources) in &broken {
-        if let Some(first) = sources.first() {
-            let title = store
-                .note(*first)
-                .map(|n| n.title.clone())
-                .unwrap_or_default();
-            push(
-                &mut health,
-                *first,
-                &title,
-                "broken-link",
-                format!(
-                    "[[{target}]] resolves to no note ({} source(s))",
-                    sources.len()
-                ),
-            );
+    if health.rows.len() < MAX_HEALTH_ROWS && !broken.is_empty() {
+        // First title per note id, indexed once:
+        // `store.note()` per broken target rescanned the
+        // vault (targets x notes). First match wins, as
+        // the scan did.
+        let mut title_by_id: HashMap<Id, &str> = HashMap::with_capacity(store.notes.len());
+        for note in &store.notes {
+            title_by_id.entry(note.id).or_insert(note.title.as_str());
+        }
+        for (target, _resolution, sources) in &broken {
+            if health.rows.len() >= MAX_HEALTH_ROWS {
+                break;
+            }
+            if let Some(first) = sources.first() {
+                let title = title_by_id.get(first).copied().unwrap_or_default();
+                push(
+                    &mut health,
+                    *first,
+                    title,
+                    "broken-link",
+                    || {
+                        format!(
+                            "[[{target}]] resolves to no note ({} source(s))",
+                            sources.len()
+                        )
+                    },
+                );
+            }
         }
     }
     health
@@ -694,5 +724,40 @@ mod tests {
         assert_eq!(health.live_notes, n);
         assert_eq!(health.orphan_notes, n);
         assert_eq!(health.rows.len(), MAX_HEALTH_ROWS);
+    }
+
+    #[test]
+    fn chief0741_note_health_broken_links_cap_and_first_title() {
+        // Broken-link rows resolve titles through a
+        // first-match index and stop at the row cap;
+        // counts still cover every target. A duplicate
+        // note id yields the first note's title.
+        let mut store = Store::new();
+        let first = store.create_note("First Title", "[[missing-0]]", None, 0);
+        store.create_note("Second Title", "x", None, 0);
+        store.notes[1].id = first;
+        let mut body = String::new();
+        for i in 0..2_000 {
+            body.push_str(&format!("[[missing-{i}]] "));
+        }
+        let source = store.create_note("Source", &body, None, 0);
+        for note in &mut store.notes {
+            note.tags = vec!["t".into()];
+            note.updated_at = 0;
+        }
+        let health = note_health(&store, 0);
+        assert_eq!(health.broken_link_targets, 2_000);
+        assert_eq!(health.rows.len(), MAX_HEALTH_ROWS);
+        let broken: Vec<_> = health
+            .rows
+            .iter()
+            .filter(|r| r.verdict == "broken-link")
+            .collect();
+        assert!(!broken.is_empty());
+        assert!(broken.iter().all(|r| r.note_id == source || r.note_id == first));
+        // The missing-0 row sources from the first note.
+        assert!(broken
+            .iter()
+            .any(|r| r.note_id == first && r.title == "First Title"));
     }
 }

@@ -1258,13 +1258,17 @@ pub fn execute_shared_store_migration(
     // Per-job chunk lists keep union (hash) order, exactly
     // the order the old per-job union scan retired in;
     // snapshot dirs keep first-match semantics.
+    // Gated on `retire`: without it the index is never read,
+    // and building it allocated O(donor refs) for nothing.
     let mut chunks_by_job: BTreeMap<&str, Vec<(&String, &u32)>> = BTreeMap::new();
-    for (hash, (len, donors)) in &union {
-        for donor in donors {
-            chunks_by_job
-                .entry(donor.as_str())
-                .or_default()
-                .push((hash, len));
+    if retire {
+        for (hash, (len, donors)) in &union {
+            for donor in donors {
+                chunks_by_job
+                    .entry(donor.as_str())
+                    .or_default()
+                    .push((hash, len));
+            }
         }
     }
     let mut snapshots_by_job: BTreeMap<&str, &Vec<PathBuf>> = BTreeMap::new();
@@ -2062,6 +2066,32 @@ mod tests {
         .unwrap();
         for (row, &held) in report.jobs.iter().zip(&before) {
             assert_eq!(row.retired_chunks, held, "job {}", row.job_id);
+        }
+    }
+
+    #[test]
+    fn chief0741_no_retire_report_unchanged_without_retire_index() {
+        let tmp = TempDir::new("no-retire-index");
+        let (alpha, beta) = two_jobs(&tmp.0);
+        let shared = tmp.0.join("shared-chunks");
+        let jobs = vec![alpha, beta];
+        let plan =
+            plan_shared_store_for_jobs(&jobs, &shared, &SharedStorePolicy::default()).unwrap();
+        let report = execute_shared_store_migration(
+            &jobs,
+            &shared,
+            &SharedStorePolicy::default(),
+            &plan.fingerprint,
+            false,
+        )
+        .unwrap();
+        assert_eq!(report.jobs.len(), 2);
+        for row in &report.jobs {
+            assert!(row.repointed, "job {}", row.job_id);
+            assert!(row.snapshots >= 1, "job {}", row.job_id);
+            assert_eq!(row.retired_chunks, 0);
+            assert_eq!(row.retired_bytes, 0);
+            assert_eq!(row.kept_reason.as_deref(), Some("retire not requested"));
         }
     }
 

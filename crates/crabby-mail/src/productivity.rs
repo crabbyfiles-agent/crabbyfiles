@@ -476,6 +476,11 @@ impl ReplyTemplate {
     pub fn render(&self, sender: &str, subject: &str, my_name: &str) -> RenderedTemplate {
         let mut out = String::with_capacity(self.body.len());
         let mut unknown = Vec::new();
+        // Seen-set for unknown placeholders: a template
+        // with many distinct placeholders made the dedupe
+        // scan quadratic; order is first occurrence, as
+        // before.
+        let mut unknown_seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut rest = self.body.as_str();
         while let Some(open) = rest.find('{') {
             out.push_str(&rest[..open]);
@@ -491,7 +496,7 @@ impl ReplyTemplate {
                 "my_name" => out.push_str(my_name),
                 other => {
                     out.push_str(&rest[open..=open + close_rel]);
-                    if !unknown.iter().any(|u: &String| u == other) {
+                    if unknown_seen.insert(other) {
                         unknown.push(other.to_string());
                     }
                 }
@@ -679,6 +684,20 @@ mod tests {
                 .unknown_placeholders
                 .is_empty());
         }
+    }
+
+    #[test]
+    fn chief0741_template_many_unknown_placeholders_first_order() {
+        let mut body = String::new();
+        for i in 0..5_000 {
+            body.push_str(&format!("{{p{i}}} "));
+        }
+        body.push_str("{p0} {sender} {p4999}");
+        let r = ReplyTemplate::new("T", &body).render("Maya", "S", "Ada");
+        assert_eq!(r.unknown_placeholders.len(), 5_000);
+        assert_eq!(r.unknown_placeholders[0], "p0");
+        assert_eq!(r.unknown_placeholders[4_999], "p4999");
+        assert!(r.text.ends_with("{p0} Maya {p4999}"));
     }
 
     #[test]

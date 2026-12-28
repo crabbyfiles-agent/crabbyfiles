@@ -526,6 +526,11 @@ impl MenuRegistry {
                 id.clone()
             }
             None => loop {
+                // Reserve u64::MAX: crafted state at MAX
+                // made `+= 1` panic/wrap and reissue ids.
+                if self.next_auto_id >= u64::MAX - 1 {
+                    return Err("menu auto-id counter exhausted".into());
+                }
                 self.next_auto_id += 1;
                 let candidate = format!("crabby-menu-{}", self.next_auto_id);
                 if !existing.iter().any(|item| item.id == candidate) {
@@ -534,6 +539,12 @@ impl MenuRegistry {
             },
         };
         Self::check_parent(existing, None, create.parent_id.as_deref())?;
+        // Reserve u64::MAX as never-issued sequence (see
+        // auto-id): a crafted stored sequence at MAX made
+        // the next create panic/wrap to a duplicate.
+        if self.next_sequence >= u64::MAX - 1 {
+            return Err("menu sequence counter exhausted".into());
+        }
         self.versions
             .insert(extension_id.to_string(), manifest_version);
         self.next_sequence += 1;
@@ -1881,6 +1892,9 @@ impl ExtensionMenus {
                     .field()?
                     .parse()
                     .map_err(|_| "invalid menu sequence in menu state".to_string())?;
+                if sequence == u64::MAX {
+                    return Err("menu sequence exhausted in menu state".into());
+                }
                 menus.menus.create(
                     &extension_id,
                     manifest_version,
@@ -2636,5 +2650,28 @@ mod tests {
                 assert_eq!(loaded.save_state(), saved, "step {step}");
             }
         }
+    }
+
+    #[test]
+    fn chief0841_menu_counters_exhaust_fail_closed() {
+        // Sequence: MAX-1 is the last issuable; the next
+        // create refuses instead of panicking/wrapping.
+        let mut menus = MenuRegistry::new();
+        menus.next_sequence = u64::MAX - 2;
+        menus.create(EXT_A, 3, &create("a", "A")).unwrap();
+        assert!(menus.create(EXT_A, 3, &create("b", "B")).is_err());
+        // Auto-id at the reserve refuses auto allocation.
+        let mut menus = MenuRegistry::new();
+        menus.next_auto_id = u64::MAX - 1;
+        let auto = MenuCreate {
+            title: Some("Auto".into()),
+            ..MenuCreate::default()
+        };
+        assert!(menus.create(EXT_A, 3, &auto).is_err());
+        // Crafted state carrying sequence MAX refuses.
+        let mut menus = ExtensionMenus::new(ShortcutPlatform::Linux);
+        menus.menus.create(EXT_A, 3, &create("a", "A")).unwrap();
+        menus.menus.items.get_mut(EXT_A).unwrap()[0].sequence = u64::MAX;
+        assert!(ExtensionMenus::from_state(&menus.save_state()).is_err());
     }
 }
