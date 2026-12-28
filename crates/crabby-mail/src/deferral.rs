@@ -189,15 +189,7 @@ fn check_offset(offset_secs: i64) -> DeferResult<()> {
 /// Days since 1970-01-01 for a proleptic Gregorian date
 /// (Howard Hinnant's algorithm; exact for all inputs here).
 pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    // Preserve this wrapper's legacy out-of-range month mapping
-    // (`mp = (month + 9) % 12`, with the year shifted only for
-    // `month <= 2`) while delegating the arithmetic: pick the
-    // canonical month with the same `mp`, and offset the year so
-    // foundation's own Jan/Feb shift lands on the same base year.
-    let mp = month.wrapping_add(9) % 12;
-    let canonical_month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let canonical_year = year + i64::from(canonical_month <= 2) - i64::from(month <= 2);
-    foundation::time::days_from_civil(canonical_year, canonical_month, day)
+    foundation::time::days_from_civil_any_month(year, month, day)
 }
 
 /// Inverse of [`days_from_civil`]: `(year, month, day)`.
