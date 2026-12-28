@@ -145,12 +145,7 @@ fn pack_rgb(r: f64, g: f64, b: f64) -> u32 {
 }
 
 fn channels(color: u32) -> (u8, u8, u8, u8) {
-    (
-        (color >> 24) as u8,
-        (color >> 16) as u8,
-        (color >> 8) as u8,
-        color as u8,
-    )
+    foundation::text::argb_channels(color)
 }
 
 fn luma(color: u32) -> f64 {
