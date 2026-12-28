@@ -2487,7 +2487,7 @@ impl XorShift64 {
     }
     /// Uniform in [0, 1).
     fn next_f64(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+        foundation::checksum::unit_f64(self.next_u64())
     }
     fn below(&mut self, n: usize) -> usize {
         foundation::checksum::below_with(n, || self.next_u64())
