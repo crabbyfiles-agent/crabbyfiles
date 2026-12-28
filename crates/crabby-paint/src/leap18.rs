@@ -111,12 +111,7 @@ fn valid_canvas(canvas: &Canvas) -> Option<(usize, usize)> {
 }
 
 fn channels(color: u32) -> (u8, u8, u8, u8) {
-    (
-        (color >> 24) as u8,
-        (color >> 16) as u8,
-        (color >> 8) as u8,
-        color as u8,
-    )
+    foundation::text::argb_channels(color)
 }
 
 fn argb(a: u8, r: f64, g: f64, b: f64) -> u32 {
