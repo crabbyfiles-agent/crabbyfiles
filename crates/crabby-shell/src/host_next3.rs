@@ -62,17 +62,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::host_deep::dbus_wire;
-use crate::host_exec::{hash_hex, journal, scoped_dir};
+use crate::host_exec::{ensure_dir, hash_hex, journal, scoped_dir};
 use crate::host_next;
 use crate::host_next2::{self, InotifyEvent};
 use crate::settings_applet_backends::write_atomic_0600;
-
-fn ensure_dir(dir: &Path) -> Result<(), String> {
-    scoped_dir(dir)?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    scoped_dir(dir)?;
-    Ok(())
-}
 
 fn write_scoped(path: &Path, text: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
