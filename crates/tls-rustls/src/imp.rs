@@ -10,7 +10,7 @@ use rustls::{
     ClientConfig, RootCertStore, ServerConfig, StreamOwned, SupportedCipherSuite,
     SupportedProtocolVersion,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -507,7 +507,7 @@ pub fn roots_from_pem_bundle(pem: &[u8]) -> (RootCertStore, usize, usize) {
     let examine = &pem[..pem_examine_len(pem, 8192)];
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     let mut seen_der: HashSet<[u8; 32]> = HashSet::new();
-    let mut classified_spki: HashSet<[u8; 32]> = HashSet::new();
+    let mut classified_spki: HashMap<[u8; 32], bool> = HashMap::new();
     let mut total_anchor_bytes = 0usize;
     for der in pem_blocks(examine, "CERTIFICATE") {
         if added >= 512 {
@@ -622,6 +622,16 @@ enum RootAdd {
     Invalid,
 }
 
+/// Classify-once cache for SPKI validation, negative
+/// results included (see `add_root`).
+fn classify_spki_cached(
+    cache: &mut HashMap<[u8; 32], bool>,
+    spki_hash: [u8; 32],
+    classify: impl FnOnce() -> bool,
+) -> bool {
+    *cache.entry(spki_hash).or_insert_with(classify)
+}
+
 /// Add one anchor, enforcing the same shape caps
 /// [`validate_roots`] applies (so producers never emit a store
 /// `client_config` rejects), the supported-SPKI policy, and
@@ -633,7 +643,7 @@ fn add_root(
     roots: &mut RootCertStore,
     seen: &mut HashSet<Vec<u8>>,
     seen_der: &mut HashSet<[u8; 32]>,
-    classified_spki: &mut HashSet<[u8; 32]>,
+    classified_spki: &mut HashMap<[u8; 32], bool>,
     total_anchor_bytes: &mut usize,
     der: Vec<u8>,
 ) -> RootAdd {
@@ -652,13 +662,16 @@ fn add_root(
         Err(_) => return RootAdd::Invalid,
     };
     // Point validation is the expensive step and serial-varied
-    // duplicates share one SPKI: classify each SPKI once.
+    // duplicates share one SPKI: classify each SPKI once,
+    // failures included -- caching only successes let a
+    // bundle of serial-varied certs sharing one failing SPKI
+    // (small-order Ed25519, near-prime-factor RSA) re-pay
+    // full point validation per copy.
     let spki_hash = foundation::crypto::sha256(&parsed.spki_raw);
-    if !classified_spki.contains(&spki_hash) {
-        if classify_spki(&parsed).is_none() {
-            return RootAdd::Invalid;
-        }
-        classified_spki.insert(spki_hash);
+    if !classify_spki_cached(classified_spki, spki_hash, || {
+        classify_spki(&parsed).is_some()
+    }) {
+        return RootAdd::Invalid;
     }
     // A v3 non-CA cert (leaf) must not become an unconstrained
     // issuer anchor; anchor conversion drops basicConstraints.
@@ -885,6 +898,14 @@ fn name_constraints_der_ok(constraints: &[u8]) -> bool {
     any
 }
 
+/// EKU OID count cap: real EKUs name a handful of usages.
+/// Without it, a 64 KiB anchor cert carrying ~15k distinct
+/// 2-byte OID contents made the duplicate scan quadratic
+/// (~112M comparisons), repeatable per serial-varied copy
+/// in a bundle. Fail closed past the cap, in both EKU
+/// parsers.
+const MAX_EKU_OIDS: usize = 64;
+
 /// Extension gate for trust anchors (see add_root). Anchor
 /// conversion retains only subject/SPKI/name-constraints, so
 /// every other restriction must be preserved by refusal here:
@@ -896,12 +917,14 @@ fn name_constraints_der_ok(constraints: &[u8]) -> bool {
 /// elevation: a bundle anchor is a root, and refusing
 /// pathlen:0 would break legitimate roots (documented limit).
 fn anchor_extensions_ok(cert: &foundation::tls::Certificate) -> bool {
-    let mut seen_oids: Vec<&str> = Vec::new();
+    if cert.extensions.len() > 128 {
+        return false;
+    }
+    let mut seen_oids: HashSet<&str> = HashSet::new();
     for (oid, critical, value) in &cert.extensions {
-        if seen_oids.contains(&oid.as_str()) {
+        if !seen_oids.insert(oid.as_str()) {
             return false;
         }
-        seen_oids.push(oid.as_str());
         match oid.as_str() {
             "2.5.29.37" => {
                 // EKU: SEQUENCE OF OID, exact DER, must name
@@ -912,7 +935,7 @@ fn anchor_extensions_ok(cert: &foundation::tls::Certificate) -> bool {
                 let mut rest = content;
                 let mut permitted = false;
                 let mut any = false;
-                let mut seen_eku: Vec<&[u8]> = Vec::new();
+                let mut seen_eku: HashSet<&[u8]> = HashSet::new();
                 while !rest.is_empty() {
                     // Split one OID TLV off the front.
                     if rest.len() < 2 {
@@ -928,10 +951,9 @@ fn anchor_extensions_ok(cert: &foundation::tls::Certificate) -> bool {
                     let Some((0x06, oid_content)) = der_tlv_exact(&rest[..oid_len]) else {
                         return false;
                     };
-                    if seen_eku.contains(&oid_content) {
+                    if seen_eku.len() >= MAX_EKU_OIDS || !seen_eku.insert(oid_content) {
                         return false;
                     }
-                    seen_eku.push(oid_content);
                     any = true;
                     if oid_content == [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
                         || oid_content == [0x2a, 0x03, 0x04, 0x00]
@@ -1535,7 +1557,7 @@ fn roots_from_foundation_inner(store: &RootStore) -> (RootCertStore, usize, usiz
     let mut truncated = total > examined;
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     let mut seen_der: HashSet<[u8; 32]> = HashSet::new();
-    let mut classified_spki: HashSet<[u8; 32]> = HashSet::new();
+    let mut classified_spki: HashMap<[u8; 32], bool> = HashMap::new();
     let mut total_anchor_bytes = 0usize;
     for cert in store.certificates().iter().take(examined) {
         if cert.raw.len() > 64 * 1024 {
@@ -1673,15 +1695,14 @@ fn eku_permits_server_auth(value: &[u8]) -> bool {
     };
     let mut rest = content;
     let mut permitted = false;
-    let mut seen: Vec<&[u8]> = Vec::new();
+    let mut seen: HashSet<&[u8]> = HashSet::new();
     while !rest.is_empty() {
         let Some((0x06, oid, next)) = der_tlv_split(rest) else {
             return false;
         };
-        if seen.contains(&oid) {
+        if seen.len() >= MAX_EKU_OIDS || !seen.insert(oid) {
             return false;
         }
-        seen.push(oid);
         if oid == [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
             || oid == [0x2a, 0x03, 0x04, 0x00]
         {
@@ -1826,6 +1847,16 @@ pub fn server_config_from_pem(
         .into_iter()
         .map(CertificateDer::from)
         .collect();
+    // Shape caps before parsing, like every other path: a
+    // single ~768 KiB DER cert must not reach the parser
+    // only to be refused by the 64 KiB cap afterwards.
+    if certs.is_empty()
+        || certs.len() > 16
+        || certs.iter().any(|c| c.is_empty() || c.len() > 64 * 1024)
+        || pem_block_markers(cert_chain_pem) != certs.len()
+    {
+        return Err(Error::Invalid("cert chain size out of bounds".into()));
+    }
     // Parse every chain cert once: role and identity checks
     // below need the parsed form, and rustls does not parse
     // intermediates at config time (a junk extra cert would
@@ -1835,11 +1866,7 @@ pub fn server_config_from_pem(
         .map(|c| foundation::tls::parse_certificate(c.as_ref()))
         .collect::<std::result::Result<_, _>>()
         .map_err(|_| Error::Invalid("cert chain does not parse".into()))?;
-    if certs.is_empty()
-        || certs.len() > 16
-        || certs.iter().any(|c| c.len() > 64 * 1024)
-        || pem_block_markers(cert_chain_pem) != certs.len()
-        || parsed[0].is_ca == Some(true)
+    if parsed[0].is_ca == Some(true)
         // Intermediates must be CAs, not merely not-known-non-CA:
         // a cert without basicConstraints cannot issue, and
         // serving it as an intermediate only fails handshakes.
@@ -4353,6 +4380,84 @@ mod tests {
         let mut secret = vec![0xabu8; 64];
         wipe(&mut secret);
         assert!(secret.iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn chief1141_eku_oid_cap_and_spki_negative_cache() {
+        // EKU with serverAuth plus `extra` distinct 2-byte
+        // OIDs: at the 64-OID cap it permits, one past it
+        // refuses -- in both EKU parsers. Before the cap a
+        // ~60 KiB EKU value made the duplicate scan
+        // quadratic per cert.
+        let eku = |extra: usize| {
+            let mut content = vec![0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+            for i in 0..extra {
+                content.extend_from_slice(&[0x06, 0x02, 0x2a, i as u8]);
+            }
+            let mut value = vec![0x30];
+            if content.len() < 128 {
+                value.push(content.len() as u8);
+            } else {
+                value.extend_from_slice(&[0x82, (content.len() >> 8) as u8, content.len() as u8]);
+            }
+            value.extend_from_slice(&content);
+            value
+        };
+        assert!(eku_permits_server_auth(&eku(MAX_EKU_OIDS - 1)));
+        assert!(!eku_permits_server_auth(&eku(MAX_EKU_OIDS)));
+        assert!(!eku_permits_server_auth(&eku(15_000)));
+        let ca_pem = include_bytes!("../tests/fixtures/ca.pem");
+        let der = pem_blocks(ca_pem, "CERTIFICATE").remove(0);
+        let mut cert = foundation::tls::parse_certificate(&der).unwrap();
+        cert.extensions.retain(|(o, _, _)| o != "2.5.29.37");
+        cert.extensions
+            .push(("2.5.29.37".into(), false, eku(MAX_EKU_OIDS - 1)));
+        assert!(anchor_extensions_ok(&cert));
+        cert.extensions.pop();
+        cert.extensions
+            .push(("2.5.29.37".into(), false, eku(MAX_EKU_OIDS)));
+        assert!(!anchor_extensions_ok(&cert));
+        // Extension-count cap boundary.
+        let mut many = foundation::tls::parse_certificate(&der).unwrap();
+        many.extensions.clear();
+        for i in 0..128 {
+            many.extensions
+                .push((format!("1.2.3.{i}"), false, vec![0x05, 0x00]));
+        }
+        assert!(anchor_extensions_ok(&many));
+        many.extensions
+            .push(("1.2.3.128".into(), false, vec![0x05, 0x00]));
+        assert!(!anchor_extensions_ok(&many));
+        // Failed SPKI classification is cached: serial-varied
+        // copies sharing one failing SPKI classify once.
+        let mut cache: HashMap<[u8; 32], bool> = HashMap::new();
+        let mut calls = 0;
+        for _ in 0..100 {
+            assert!(!classify_spki_cached(&mut cache, [7u8; 32], || {
+                calls += 1;
+                false
+            }));
+        }
+        assert_eq!(calls, 1);
+        assert!(classify_spki_cached(&mut cache, [8u8; 32], || true));
+        assert!(classify_spki_cached(&mut cache, [8u8; 32], || false));
+    }
+
+    #[test]
+    fn chief1141_server_chain_oversized_cert_refused() {
+        // One cert block decoding past the 64 KiB per-cert
+        // cap refuses (and now refuses before parsing).
+        let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+        for _ in 0..1400 {
+            pem.push_str(&"A".repeat(64));
+            pem.push('\n');
+        }
+        pem.push_str("-----END CERTIFICATE-----\n");
+        let key = include_bytes!("../tests/fixtures/ecdsa-key.pem");
+        assert!(server_config_from_pem(pem.as_bytes(), key, &[&rustls::version::TLS13]).is_err());
+        // The genuine fixture chain still configures.
+        let leaf = include_bytes!("../tests/fixtures/ecdsa-leaf.pem");
+        assert!(server_config_from_pem(leaf, key, &[&rustls::version::TLS13]).is_ok());
     }
 
     #[test]

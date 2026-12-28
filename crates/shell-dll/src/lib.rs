@@ -1307,7 +1307,18 @@ fn periodic_transform_flood(stream: &[u8], from: usize) -> bool {
     false
 }
 
-fn vp8l_prefix(stream: &[u8], headerless: bool) -> Vp8lPrefix {
+/// Aggregate bytes `periodic_transform_flood` may scan
+/// across every VP8L/ALPH chunk in one file. The scan is
+/// ~19 word-ops per scanned byte (149 periods), and its
+/// 16 KiB window resets per chunk, so a 32 MiB RIFF of
+/// ~2,000 minimum transform-bearing VP8L chunks forced
+/// ~625M iterations in the sniff phase while every
+/// memory charge stayed under the ceiling. Exhaustion
+/// refuses (subtract_repeat) rather than skipping the
+/// scan, which would reopen the flood bypass.
+const MAX_PERIODIC_SCAN_BYTES: u64 = 2 * 1024 * 1024;
+
+fn vp8l_prefix(stream: &[u8], headerless: bool, scan_budget: &std::cell::Cell<u64>) -> Vp8lPrefix {
     let none = Vp8lPrefix {
         subtract_repeat: false,
         charge_units: 0,
@@ -1343,8 +1354,14 @@ fn vp8l_prefix(stream: &[u8], headerless: bool) -> Vp8lPrefix {
                 Some(kind) => {
                     // Unparseable subimage follows; scan the
                     // rest of the stream for a hidden
-                    // subtract-green flood behind it.
-                    if subtract_green_run(stream, bit_pos / 8)
+                    // subtract-green flood behind it. Charge
+                    // the periodic scan's window against the
+                    // per-file aggregate budget first.
+                    let scanned = (stream.len() - bit_pos / 8).min(16 * 1024) as u64;
+                    let total = scan_budget.get().saturating_add(scanned);
+                    scan_budget.set(total);
+                    if total > MAX_PERIODIC_SCAN_BYTES
+                        || subtract_green_run(stream, bit_pos / 8)
                         || periodic_transform_flood(stream, bit_pos / 8)
                     {
                         return Vp8lPrefix {
@@ -1454,10 +1471,10 @@ struct AlphInfo {
     over_budget: bool,
 }
 
-fn alph_info(payload: &[u8]) -> Option<AlphInfo> {
+fn alph_info(payload: &[u8], scan_budget: &std::cell::Cell<u64>) -> Option<AlphInfo> {
     let header = *payload.first()?;
     if header & 0x03 == 1 {
-        let prefix = vp8l_prefix(&payload[1..], true);
+        let prefix = vp8l_prefix(&payload[1..], true, scan_budget);
         Some(AlphInfo {
             header,
             charge_units: prefix.charge_units,
@@ -1528,6 +1545,7 @@ fn webp_image_peak_bytes(
     kind: &[u8],
     payload: &[u8],
     alph: Option<AlphInfo>,
+    scan_budget: &std::cell::Cell<u64>,
 ) -> Option<(u64, u64)> {
     let (w, h) = webp_inner_dimensions(kind, payload)?;
     let pixels = w.checked_mul(h)?;
@@ -1549,7 +1567,7 @@ fn webp_image_peak_bytes(
             .and_then(|px| px.checked_mul(4))
     };
     if kind == b"VP8L" {
-        let prefix = vp8l_prefix(payload, false);
+        let prefix = vp8l_prefix(payload, false, scan_budget);
         if prefix.subtract_repeat {
             return Some((u64::MAX, raster));
         }
@@ -1616,6 +1634,7 @@ fn webp_peak(data: &[u8], canvas: Option<(u64, u64)>) -> Option<u64> {
     let mut composite_peak: u64 = 0;
     let mut animated = false;
     let chunk_count = std::cell::Cell::new(0u64);
+    let scan_budget = std::cell::Cell::new(0u64);
     let over = webp_walk_chunks(data, 12, data.len(), &chunk_count, &mut |kind, payload| {
         match kind {
             b"VP8X" => {
@@ -1633,7 +1652,7 @@ fn webp_peak(data: &[u8], canvas: Option<(u64, u64)>) -> Option<u64> {
                 // later benign chunk must not erase an
                 // earlier over-budget one from the charge.
                 if still_alph.is_none() {
-                    still_alph = alph_info(payload);
+                    still_alph = alph_info(payload, &scan_budget);
                 }
                 false
             }
@@ -1641,7 +1660,9 @@ fn webp_peak(data: &[u8], canvas: Option<(u64, u64)>) -> Option<u64> {
                 if webp_inner_dimensions(kind, payload).is_some_and(|(w, h)| dims_over_cap(w, h)) {
                     return true;
                 }
-                if let Some((peak, _)) = webp_image_peak_bytes(kind, payload, still_alph) {
+                if let Some((peak, _)) =
+                    webp_image_peak_bytes(kind, payload, still_alph, &scan_budget)
+                {
                     still_peak = still_peak.max(peak);
                     if still_peak > MAX_PEAK_BYTES {
                         return true;
@@ -1673,7 +1694,7 @@ fn webp_peak(data: &[u8], canvas: Option<(u64, u64)>) -> Option<u64> {
                         match k {
                             b"ALPH" => {
                                 if frame_alph.is_none() {
-                                    frame_alph = alph_info(p);
+                                    frame_alph = alph_info(p, &scan_budget);
                                 }
                                 false
                             }
@@ -1684,7 +1705,7 @@ fn webp_peak(data: &[u8], canvas: Option<(u64, u64)>) -> Option<u64> {
                                     return true;
                                 }
                                 if let Some((peak, raster)) =
-                                    webp_image_peak_bytes(k, p, frame_alph)
+                                    webp_image_peak_bytes(k, p, frame_alph, &scan_budget)
                                 {
                                     frame_peak = frame_peak.max(peak);
                                     frame_raster = frame_raster.max(raster);
@@ -3755,7 +3776,8 @@ mod shelldll6_tests {
             cache_bits: Some(0),
             over_budget: false,
         };
-        let (peak, raster) = webp_image_peak_bytes(b"VP8 ", &payload, Some(alph)).unwrap();
+        let (peak, raster) =
+            webp_image_peak_bytes(b"VP8 ", &payload, Some(alph), &std::cell::Cell::new(0)).unwrap();
         let pixels = 16383u64;
         assert_eq!(raster, pixels * 4);
         // raster + VP8 planes/macroblocks + ALPH 8 B/px +
@@ -4289,6 +4311,37 @@ mod shelldll8_tests {
     }
 
     #[test]
+    fn chief1141_vp8l_periodic_scan_aggregate_budget() {
+        // Each chunk: 1x1 VP8L, predictor transform present,
+        // zero entropy. The periodic scan runs its full
+        // 16 KiB window per chunk and never early-exits on
+        // constant data, so without an aggregate budget
+        // ~2,000 such chunks in one RIFF forced ~625M
+        // scan iterations while memory charges stayed
+        // under the ceiling.
+        let build = |chunks: usize| {
+            let mut payload = vec![0u8; 16_390];
+            payload[0] = 0x2f;
+            payload[5] = 0x01;
+            let mut riff = Vec::new();
+            riff.extend_from_slice(b"RIFF");
+            riff.extend_from_slice(&0u32.to_le_bytes());
+            riff.extend_from_slice(b"WEBP");
+            for _ in 0..chunks {
+                riff.extend_from_slice(b"VP8L");
+                riff.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                riff.extend_from_slice(&payload);
+            }
+            riff
+        };
+        // One chunk and exactly-at-budget (128 x 16 KiB =
+        // 2 MiB) still sniff; one more chunk refuses.
+        assert!(sniff_peak(&build(1)).is_some());
+        assert!(sniff_peak(&build(128)).is_some());
+        assert!(sniff_peak(&build(129)).is_none());
+    }
+
+    #[test]
     fn class_object_s_ok_null_factory_is_failure() {
         // S_OK with a null factory is false-ready: it must
         // normalize to E_FAIL, like S_FALSE/null. Genuine
@@ -4325,16 +4378,19 @@ mod shelldll8_tests {
             payload.extend_from_slice(&[prefix, 0]);
             payload
         };
-        let (peak, _) = webp_image_peak_bytes(b"VP8L", &payload(0x76), None).unwrap();
+        let (peak, _) =
+            webp_image_peak_bytes(b"VP8L", &payload(0x76), None, &std::cell::Cell::new(0)).unwrap();
         assert_eq!(peak, 256 * 8 + 64 + 432 * 1024 * 1024);
         assert!(peak > HEAVY_DECODE_BYTES);
         // No color cache: exact cache_bits 0 charge is
         // 176 MiB (136 MiB of symbols alone).
-        let (peak, _) = webp_image_peak_bytes(b"VP8L", &payload(0x04), None).unwrap();
+        let (peak, _) =
+            webp_image_peak_bytes(b"VP8L", &payload(0x04), None, &std::cell::Cell::new(0)).unwrap();
         assert_eq!(peak, 256 * 8 + 64 + 176 * 1024 * 1024);
         // Meta hidden behind a predictor transform: cache
         // size unknown, so the maximum charge applies.
-        let (peak, _) = webp_image_peak_bytes(b"VP8L", &payload(0x01), None).unwrap();
+        let (peak, _) =
+            webp_image_peak_bytes(b"VP8L", &payload(0x01), None, &std::cell::Cell::new(0)).unwrap();
         assert_eq!(peak, 256 * 8 + 128 + 432 * 1024 * 1024);
         assert!(peak > HEAVY_DECODE_BYTES);
         assert_eq!(meta_huffman_group_charge(None), 432 * 1024 * 1024);
