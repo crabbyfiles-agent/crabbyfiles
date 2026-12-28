@@ -1735,6 +1735,44 @@ mod tests {
     }
 
     #[test]
+    fn plan_base_by_href_first_duplicate_wins() {
+        // Pin for base_by_href first-wins (#2217
+        // cross-review): two base entries share one href
+        // under different UIDs; a remote card at that href
+        // with no vCard UID resolves to the FIRST entry's
+        // UID, as the old linear entry_by_href find did --
+        // not the duplicate's UID, which would plan as a
+        // separate state-only contact.
+        let book = book_with(vec![contact("u1", "Ada", "ada@example.com")]);
+        let mut state = synced_state(&book);
+        let shared_href = state.entries[0].href.clone();
+        state.entries.push(SyncEntry {
+            uid: "evil".into(),
+            href: shared_href.clone(),
+            etag: "\"etag-evil\"".into(),
+            base_hash: "bogus".into(),
+        });
+        let remote = vec![RemoteCard {
+            href: shared_href,
+            etag: "\"etag-u1\"".into(),
+            status: Some(200),
+            // No UID line: identity must come from base href.
+            vcard: Some(
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada\r\nEMAIL:ada@example.com\r\nEND:VCARD\r\n"
+                    .into(),
+            ),
+            deleted: false,
+        }];
+        let plan = plan_carddav_sync(&book, &state, &remote, Default::default());
+        // u1 unchanged via the first entry; "evil" is still a
+        // state-only UID planned once (unchanged), and no
+        // download/conflict is invented for the shared href.
+        assert_eq!(plan.count(CardDavActionKind::Unchanged), 2, "{plan:?}");
+        assert_eq!(plan.actions.len(), 2, "{plan:?}");
+        assert!(plan.actions.iter().any(|a| a.uid == "u1"));
+    }
+
+    #[test]
     fn plan_conflicts_never_auto_resolve() {
         let book = book_with(vec![contact("u1", "Ada", "ada@example.com")]);
         let state = synced_state(&book);

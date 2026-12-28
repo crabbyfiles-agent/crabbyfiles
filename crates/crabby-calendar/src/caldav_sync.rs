@@ -1049,19 +1049,18 @@ fn full_listing(
         // each component type explicitly and merge by href.
         // A refused component query is named, never silently
         // treated as "no tasks on the server".
+        // Merge by href through one set built once: rescanning
+        // (or rebuilding a set from) the accumulated listing
+        // per component query was quadratic in listing size
+        // (a hostile server controls both listings). First
+        // occurrence still wins, order kept.
+        let mut seen_hrefs: HashSet<String> = resources.iter().map(|r| r.href.clone()).collect();
         for kind in ["VTODO", "VJOURNAL"] {
             let request = calendar_component_query_request(calendar_url.to_string(), kind)
                 .map_err(|e| e.to_string())?;
             match send_checked(transport, base, request, auth, "CalDAV component query") {
                 Ok(resp) => {
                     let parsed = parse_multistatus(&resp.body).map_err(|e| e.to_string())?;
-                    // Merge by href through a set: rescanning
-                    // the accumulated listing per component
-                    // resource was quadratic in listing size
-                    // (a hostile server controls both listings).
-                    // First occurrence still wins, order kept.
-                    let mut seen_hrefs: HashSet<String> =
-                        resources.iter().map(|r| r.href.clone()).collect();
                     for resource in resolve_resources(base, calendar_url, parsed.resources) {
                         if seen_hrefs.insert(resource.href.clone()) {
                             resources.push(resource);
@@ -1756,13 +1755,16 @@ fn sync_round(
     let (_component_resources, remote_resources): (Vec<RemoteResource>, Vec<RemoteResource>) =
         match &components {
             Some((_, comp_state)) => {
-                let known: Vec<String> =
-                    comp_state.entries.iter().map(|e| e.href.clone()).collect();
+                // Set membership: a linear scan of known
+                // component hrefs per listed resource was
+                // quadratic in server-controlled listing size.
+                let known: HashSet<&str> =
+                    comp_state.entries.iter().map(|e| e.href.as_str()).collect();
                 listing
                     .resources
                     .iter()
                     .cloned()
-                    .partition(|r| known.contains(&r.href))
+                    .partition(|r| known.contains(r.href.as_str()))
             }
             None => (Vec::new(), listing.resources.clone()),
         };
@@ -1805,9 +1807,11 @@ fn sync_round(
             }
         }
     }
-    let local_ids: Vec<String> = groups.keys().cloned().collect();
+    // Set membership: scanning the local UID list per sync
+    // state (twice) was quadratic in calendar size.
+    let local_ids: HashSet<&str> = groups.keys().map(String::as_str).collect();
     for state in session.local.values_mut() {
-        if !local_ids.contains(&state.uid) && state.etag.is_some() {
+        if !local_ids.contains(state.uid.as_str()) && state.etag.is_some() {
             state.deleted = true;
             state.dirty = true;
         }
@@ -1815,7 +1819,7 @@ fn sync_round(
     // Never-uploaded tombstones simply vanish.
     session
         .local
-        .retain(|uid, state| local_ids.contains(uid) || state.etag.is_some());
+        .retain(|uid, state| local_ids.contains(uid.as_str()) || state.etag.is_some());
 
     if !listing.incremental {
         // ETag relearn: an event uploaded/downloaded in an earlier
@@ -2456,6 +2460,136 @@ mod tests {
             .iter()
             .any(|(k, v)| k == "If-Match" && v == "\"r1\""));
         assert!(requests[1].body.contains("Edited locally"));
+    }
+
+    #[test]
+    fn sync_etag_fallback_first_listing_entry_shadows_duplicate() {
+        // Pin for the indexed ETag fallback (#2217
+        // cross-review): the first listing entry for an href
+        // wins even when it has no ETag -- a later duplicate
+        // carrying one must not supply it, exactly as the old
+        // find().and_then() behaved. The duplicate href also
+        // plans two downloads; one applied multiget resource
+        // satisfies both (applied-href tracking), so the
+        // round is complete and no token-held warning fires.
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("personal", "Personal", "#F06423"));
+        let mut meta = meta();
+        let mut session = SyncSession::new();
+        let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:remote-1\r\nDTSTART:20261217T090000Z\r\nDTEND:20261217T100000Z\r\nSUMMARY:Remote event\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let listing = multistatus(
+            "<d:response><d:href>/cal/personal/remote-1.ics</d:href><d:propstat><d:prop/></d:propstat></d:response>\
+             <d:response><d:href>/cal/personal/remote-1.ics</d:href><d:propstat><d:prop><d:getetag>\"r1\"</d:getetag></d:prop></d:propstat></d:response>",
+        );
+        // Multiget reply carries no ETag either, so only the
+        // listing fallback could supply one.
+        let fetched = multistatus(&format!(
+            "<d:response><d:href>/cal/personal/remote-1.ics</d:href><d:propstat><d:prop><c:calendar-data>{ics}</c:calendar-data></d:prop></d:propstat></d:response>"
+        ));
+        let transport = MockTransport::new(vec![listing, fetched]);
+        let report = sync_once(&transport, &mut store, &mut meta, &mut session, "pw", NOW).unwrap();
+        assert_eq!(report.downloaded, 1, "warnings: {:?}", report.warnings);
+        assert_eq!(
+            session.local["remote-1"].etag, None,
+            "first (ETag-less) listing entry must shadow the duplicate"
+        );
+        assert!(session.needs_full_listing);
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|w| w.contains("sync token held")),
+            "applied href must satisfy both duplicate downloads: {:?}",
+            report.warnings
+        );
+
+        // Applied-href tracking, negative side: a listed
+        // resource the multiget omits leaves the round
+        // incomplete and the token held for retry.
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("personal", "Personal", "#F06423"));
+        meta = super::tests::meta();
+        let mut session = SyncSession::new();
+        let listing = multistatus(
+            "<d:response><d:href>/cal/personal/remote-1.ics</d:href><d:propstat><d:prop><d:getetag>\"r1\"</d:getetag></d:prop></d:propstat></d:response>\
+             <d:response><d:href>/cal/personal/remote-2.ics</d:href><d:propstat><d:prop><d:getetag>\"r2\"</d:getetag></d:prop></d:propstat></d:response>",
+        );
+        let fetched = multistatus(&format!(
+            "<d:response><d:href>/cal/personal/remote-1.ics</d:href><d:propstat><d:prop><d:getetag>\"r1\"</d:getetag><c:calendar-data>{ics}</c:calendar-data></d:prop></d:propstat></d:response>"
+        ));
+        let transport = MockTransport::new(vec![listing, fetched]);
+        let report = sync_once(&transport, &mut store, &mut meta, &mut session, "pw", NOW).unwrap();
+        assert_eq!(report.downloaded, 1, "warnings: {:?}", report.warnings);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("sync token held")),
+            "unapplied listed href must hold the token: {:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
+    fn full_listing_component_merge_dedups_by_href_first_wins() {
+        // Pin for the indexed full-listing merge (#2217
+        // cross-review): component-query resources whose href
+        // is already listed (from the main query or an
+        // earlier component query) are dropped, first
+        // occurrence wins, order is kept.
+        let entry = |href: &str, etag: &str| {
+            format!(
+                "<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:getetag>\"{etag}\"</d:getetag></d:prop></d:propstat></d:response>"
+            )
+        };
+        let transport = MockTransport::new(vec![
+            // Main calendar query.
+            multistatus(&format!(
+                "{}{}",
+                entry("/cal/personal/a.ics", "a1"),
+                entry("/cal/personal/b.ics", "b1")
+            )),
+            // VTODO query: b repeats (different ETag), c is new.
+            multistatus(&format!(
+                "{}{}",
+                entry("/cal/personal/b.ics", "b-dupe"),
+                entry("/cal/personal/c.ics", "c1")
+            )),
+            // VJOURNAL query: a and c repeat, d is new.
+            multistatus(&format!(
+                "{}{}{}",
+                entry("/cal/personal/a.ics", "a-dupe"),
+                entry("/cal/personal/c.ics", "c-dupe"),
+                entry("/cal/personal/d.ics", "d1")
+            )),
+        ]);
+        let base = ServerUrl::parse("https://dav.example.com/").unwrap();
+        let mut auth = AuthSession::new(DavCredential::password("ada@example.com", "pw"));
+        let listing = full_listing(
+            &transport,
+            &base,
+            "https://dav.example.com/cal/personal/",
+            false,
+            true,
+            &mut auth,
+            Vec::new(),
+        )
+        .unwrap();
+        let got: Vec<(&str, Option<&str>)> = listing
+            .resources
+            .iter()
+            .map(|r| (r.href.as_str(), r.etag.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("https://dav.example.com/cal/personal/a.ics", Some("\"a1\"")),
+                ("https://dav.example.com/cal/personal/b.ics", Some("\"b1\"")),
+                ("https://dav.example.com/cal/personal/c.ics", Some("\"c1\"")),
+                ("https://dav.example.com/cal/personal/d.ics", Some("\"d1\"")),
+            ]
+        );
+        assert!(listing.refused_component_kinds.is_empty());
     }
 
     #[test]
