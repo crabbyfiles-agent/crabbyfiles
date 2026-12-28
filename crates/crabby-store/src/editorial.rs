@@ -111,17 +111,17 @@ impl Collection {
                 self.app_ids.len()
             ));
         }
-        let mut seen: Vec<String> = Vec::new();
+        // Seen-set instead of a linear `contains` rescan
+        // per app; error order/message unchanged.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for app_id in &self.app_ids {
             valid_id(app_id, "app id")?;
-            let key = app_id.to_ascii_lowercase();
-            if seen.contains(&key) {
+            if !seen.insert(app_id.to_ascii_lowercase()) {
                 return Err(format!(
                     "collection {:?} repeats app {app_id:?}; refusing",
                     self.id
                 ));
             }
-            seen.push(key);
         }
         if self.state == CollectionState::Published {
             self.publish_ready()?;
@@ -628,6 +628,41 @@ mod tests {
         book.add_app("field-work", "com.example.photo-editor")
             .unwrap();
         assert!(Collection::parse_spec("x|T|C||com.example.a|yes|published").is_err());
+    }
+
+    #[test]
+    fn validate_duplicate_app_case_variant_and_error_order() {
+        let collection = |app_ids: Vec<String>| Collection {
+            id: "picks".into(),
+            title: "Picks".into(),
+            curator: "Curator".into(),
+            blurb: String::new(),
+            app_ids,
+            featured: false,
+            state: CollectionState::Draft,
+        };
+        // Case-variant repeat after many distinct apps.
+        let mut apps: Vec<String> = (0..50).map(|i| format!("com.example.app{i}")).collect();
+        apps.push("COM.EXAMPLE.APP0".into());
+        assert_eq!(
+            collection(apps).validate().unwrap_err(),
+            "collection \"picks\" repeats app \"COM.EXAMPLE.APP0\"; refusing"
+        );
+        // An invalid id before the repeat errors first.
+        let err = collection(vec![
+            "com.example.a".into(),
+            "bad id!".into(),
+            "COM.EXAMPLE.A".into(),
+        ])
+        .validate()
+        .unwrap_err();
+        assert!(err.contains("wants letters"), "{err}");
+        // Distinct case variants of different apps pass.
+        assert!(
+            collection(vec!["com.example.a".into(), "COM.EXAMPLE.B".into()])
+                .validate()
+                .is_ok()
+        );
     }
 
     #[test]
