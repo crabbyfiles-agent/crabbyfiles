@@ -2956,11 +2956,7 @@ pub(crate) fn for_each_kmp_match(text: &str, needle: &str, visit: &mut dyn FnMut
 }
 
 fn clamp_boundary(text: &str, offset: usize) -> usize {
-    let mut o = offset.min(text.len());
-    while o > 0 && !text.is_char_boundary(o) {
-        o -= 1;
-    }
-    o
+    foundation::text::clamp_boundary(text, offset)
 }
 
 fn prev_boundary(text: &str, offset: usize) -> usize {
