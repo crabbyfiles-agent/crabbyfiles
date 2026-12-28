@@ -21,6 +21,19 @@ pub fn escape_field(s: &str) -> String {
     out
 }
 
+/// Same field escape as [`escape_field`], spelled as the
+/// verbatim replace chain several stores already use, so
+/// migrating those copies preserves their performance
+/// characteristics exactly. Backslash is escaped first so
+/// the backslashes the later replacements introduce are not
+/// themselves re-escaped.
+pub fn escape_field_replace_chain(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
 /// Inverse of [`escape_field`]. Unknown escapes are refused
 /// with a `bad escape` error rather than silently kept, so a
 /// corrupted or hand-edited store fails closed.
@@ -608,8 +621,8 @@ mod tests {
     use super::{
         bounded_field, canonical_i32_option, canonical_i64_option, canonical_u32_option,
         canonical_u64_len20_option, canonical_u64_option, canonical_usize_option, clean_line,
-        escape_field, escape_pipe_comma_field, escape_pipe_field, fold_line, hex_encode,
-        is_format_char, one_of_field, parse_bool, parse_canonical_u64_field,
+        escape_field, escape_field_replace_chain, escape_pipe_comma_field, escape_pipe_field,
+        fold_line, hex_encode, is_format_char, one_of_field, parse_bool, parse_canonical_u64_field,
         parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
         skip_ws, unescape_field, unhex, utf8_len, valid_record_text, valid_record_text_short,
         valid_store_text, valid_store_text_short, yes_no_field,
@@ -621,6 +634,18 @@ mod tests {
             assert_eq!(unescape_field(&escape_field(raw)).unwrap(), raw);
         }
         assert_eq!(escape_field("a\tb\nc"), "a\\tb\\nc");
+    }
+
+    #[test]
+    fn escape_field_replace_chain_matches_escape_field() {
+        for raw in ["plain", "a\tb", "a\nb", "a\rb", "a\\b", "\\t\\n", ""] {
+            assert_eq!(escape_field_replace_chain(raw), escape_field(raw));
+            assert_eq!(
+                unescape_field(&escape_field_replace_chain(raw)).unwrap(),
+                raw
+            );
+        }
+        assert_eq!(escape_field_replace_chain("a\tb\nc"), "a\\tb\\nc");
     }
 
     #[test]
