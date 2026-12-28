@@ -507,6 +507,14 @@ impl ResourceBook {
             }
         }
         if let Some(JVal::Arr(rows)) = json.get("bookings") {
+            // Resource/booking id sets, indexed once (and
+            // extended as bookings land): a linear resource
+            // find plus a linear booking scan per imported
+            // row was quadratic in rows x book size.
+            let resource_ids: std::collections::HashSet<&str> =
+                self.resources.iter().map(|r| r.id.as_str()).collect();
+            let mut booking_ids: std::collections::HashSet<String> =
+                self.bookings.iter().map(|b| b.id.clone()).collect();
             for row in rows.iter().take(MAX_BOOKINGS) {
                 let get = |k: &str| match row.get(k) {
                     Some(JVal::Str(s)) => s.clone(),
@@ -531,9 +539,10 @@ impl ResourceBook {
                     },
                 };
                 if booking.end > booking.start
-                    && self.resource(&booking.resource_id).is_some()
-                    && !self.bookings.iter().any(|b| b.id == booking.id)
+                    && resource_ids.contains(booking.resource_id.as_str())
+                    && !booking_ids.contains(&booking.id)
                 {
+                    booking_ids.insert(booking.id.clone());
                     self.bookings.push(booking);
                 } else {
                     warnings.push(format!("skipped invalid booking {:?}", booking.id));
@@ -1117,6 +1126,30 @@ mod tests {
         let (added, warnings) = restored.import_json(&json).unwrap();
         assert_eq!(added, 3);
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn booking_import_skips_duplicate_and_unknown_resource() {
+        // Duplicate booking ids (against the book and
+        // within the file) and bookings for unknown
+        // resources are skipped with warnings; valid rows
+        // land in file order.
+        let mut book = ResourceBook::demo();
+        let json = r#"{"resources":[],"bookings":[
+            {"id":"b1","resource_id":"room-board","event_id":"e1","title":"One","start_unix":1000,"end_unix":2000,"status":"confirmed"},
+            {"id":"b1","resource_id":"room-board","event_id":"e2","title":"Dupe","start_unix":3000,"end_unix":4000,"status":"confirmed"},
+            {"id":"b2","resource_id":"nope","event_id":"e3","title":"Ghost","start_unix":1000,"end_unix":2000,"status":"confirmed"},
+            {"id":"b3","resource_id":"room-focus","event_id":"e4","title":"Two","start_unix":1000,"end_unix":2000,"status":"requested"}
+        ]}"#;
+        let (added, warnings) = book.import_json(json).unwrap();
+        assert_eq!(added, 0);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        let ids: Vec<&str> = book.bookings.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, vec!["b1", "b3"]);
+        // Re-importing the same file adds nothing new.
+        let (_, warnings) = book.import_json(json).unwrap();
+        assert_eq!(book.bookings.len(), 2);
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
     }
 
     #[test]

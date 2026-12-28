@@ -1667,17 +1667,24 @@ pub fn import_into(store: &mut Store, imported: ImportedNote, now: i64) -> Id {
             .unwrap_or_else(|| store.create_notebook(name, 0x64748b))
     });
     let id = store.create_note(&imported.title, &imported.body, notebook_id, now);
+    // `create_note` appends, so the imported note is last:
+    // address it by position below instead of rescanning
+    // the library per tag and attachment (quadratic when
+    // importing into a large store).
+    let position = store.notes.len() - 1;
     for tag in &imported.tags {
-        store.add_tag(id, tag, now);
+        store.add_tag_at(position, tag, now);
     }
     if let Some(r) = imported.reminder {
-        if let Some(note) = store.notes.iter_mut().find(|n| n.id == id) {
-            note.reminder = Some(r);
-        }
+        store.notes[position].reminder = Some(r);
     }
-    store.set_pinned(id, imported.pinned);
+    store.notes[position].pinned = imported.pinned;
     if imported.archived {
-        store.set_archived(id, true, now);
+        // `Store::set_archived(true)` field effects.
+        let note = &mut store.notes[position];
+        note.archived = true;
+        note.trashed = false;
+        note.updated_at = now;
     }
     // Register attachment metadata (files themselves are copied
     // by import_markdown_dir_with_attachments; hash is filled
@@ -1697,13 +1704,20 @@ pub fn import_into(store: &mut Store, imported: ImportedNote, now: i64) -> Id {
         if !valid_file_name(file_name) {
             continue;
         }
-        if let Some(att_id) =
-            store.add_attachment(id, file_name, att.size_bytes, None, &att.relative_path, now)
-        {
-            if let Some(note) = store.notes.iter_mut().find(|n| n.id == id) {
-                if let Some(rec) = note.attachments.iter_mut().find(|a| a.id == att_id) {
-                    rec.mime = att.mime.clone();
-                }
+        if let Some(att_id) = store.add_attachment_at(
+            position,
+            file_name,
+            att.size_bytes,
+            None,
+            &att.relative_path,
+            now,
+        ) {
+            if let Some(rec) = store.notes[position]
+                .attachments
+                .iter_mut()
+                .find(|a| a.id == att_id)
+            {
+                rec.mime = att.mime.clone();
             }
         }
     }
@@ -1714,10 +1728,9 @@ pub fn import_into(store: &mut Store, imported: ImportedNote, now: i64) -> Id {
     if imported.created_at.is_some() || imported.updated_at.is_some() {
         let created = imported.created_at.or(imported.updated_at).unwrap();
         let updated = imported.updated_at.unwrap_or(created).max(created);
-        if let Some(note) = store.notes.iter_mut().find(|n| n.id == id) {
-            note.created_at = created;
-            note.updated_at = updated;
-        }
+        let note = &mut store.notes[position];
+        note.created_at = created;
+        note.updated_at = updated;
     }
     id
 }
@@ -2596,6 +2609,61 @@ mod tests {
         let new_id = import_into(&mut fresh, skewed, 777);
         let note = fresh.note(new_id).unwrap();
         assert_eq!((note.created_at, note.updated_at), (500, 500));
+    }
+
+    #[test]
+    fn import_into_large_store_preserves_fields() {
+        // Position-addressed import: tags (normalised,
+        // deduped, sorted), pin/archive/reminder,
+        // attachment metadata with stamped mime, unsafe
+        // attachment skipped, notebook reused
+        // case-insensitively, timestamps restored.
+        let mut store = Store::new();
+        let work = store.create_notebook("Work", 0x123456);
+        for i in 0..50 {
+            store.create_note(&format!("Existing {i}"), "body", None, 100);
+        }
+        let imported = ImportedNote {
+            title: "Imported".into(),
+            body: "hello".into(),
+            notebook_name: Some("work".into()),
+            tags: vec!["Beta".into(), "alpha".into(), "beta".into()],
+            pinned: true,
+            archived: true,
+            created_at: Some(1_000),
+            updated_at: Some(2_000),
+            attachments: vec![
+                ImportedAttachment {
+                    relative_path: "attachments/chart.png".into(),
+                    size_bytes: 9,
+                    mime: "image/png".into(),
+                },
+                ImportedAttachment {
+                    relative_path: "../evil.txt".into(),
+                    size_bytes: 3,
+                    mime: "text/plain".into(),
+                },
+            ],
+            reminder: Some(crate::model::Reminder {
+                at: 3_000,
+                done: false,
+                repeat: None,
+            }),
+        };
+        let id = import_into(&mut store, imported, 9_999);
+        assert_eq!(store.notes.len(), 51);
+        assert_eq!(store.notebooks.len(), 1);
+        let note = store.note(id).unwrap();
+        assert_eq!(note.notebook_id, Some(work));
+        assert_eq!(note.tags, vec!["alpha".to_string(), "beta".to_string()]);
+        assert!(note.pinned);
+        assert!(note.archived);
+        assert!(!note.trashed);
+        assert_eq!(note.reminder.map(|r| r.at), Some(3_000));
+        assert_eq!(note.attachments.len(), 1);
+        assert_eq!(note.attachments[0].file_name, "chart.png");
+        assert_eq!(note.attachments[0].mime, "image/png");
+        assert_eq!((note.created_at, note.updated_at), (1_000, 2_000));
     }
 
     #[test]

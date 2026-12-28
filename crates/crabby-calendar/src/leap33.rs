@@ -1334,14 +1334,20 @@ impl EscalationBook {
             _ => return Err("expected {\"escalations\":[...]}".into()),
         };
         let mut added = 0;
+        // Existing keys indexed once (and extended as rows
+        // land): a linear scan per imported row was
+        // quadratic in rows x entries.
+        let mut known_keys: std::collections::HashSet<String> =
+            self.entries.iter().map(|e| e.key.clone()).collect();
         for row in rows.iter().take(MAX_ESCALATIONS) {
             let key = match row.get("key") {
                 Some(JVal::Str(s)) => s.clone(),
                 _ => continue,
             };
-            if key.is_empty() || self.entries.iter().any(|e| e.key == key) {
+            if key.is_empty() || known_keys.contains(&key) {
                 continue;
             }
+            known_keys.insert(key.clone());
             self.entries.push(EscalationEntry {
                 key,
                 dismissed: matches!(row.get("dismissed"), Some(JVal::Bool(true))),
@@ -1656,6 +1662,28 @@ mod tests {
             ..leg.clone()
         };
         assert!(!bad.validate().is_empty());
+    }
+
+    #[test]
+    fn escalation_import_skips_duplicate_keys() {
+        // Duplicate keys within the file and against the
+        // existing book are skipped; first row wins.
+        let mut book = EscalationBook::default();
+        let json = r#"{"escalations":[
+            {"key":"a|15","dismissed":true,"level":1},
+            {"key":"a|15","dismissed":false,"level":9},
+            {"key":"","level":1},
+            {"key":"b|30","level":2}
+        ]}"#;
+        let (added, warnings) = book.import_json(json).unwrap();
+        assert_eq!(added, 2);
+        assert!(warnings.is_empty());
+        assert_eq!(book.entries.len(), 2);
+        assert!(book.entries[0].dismissed);
+        assert_eq!(book.entries[0].level, 1);
+        let (added, _) = book.import_json(json).unwrap();
+        assert_eq!(added, 0);
+        assert_eq!(book.entries.len(), 2);
     }
 
     #[test]
