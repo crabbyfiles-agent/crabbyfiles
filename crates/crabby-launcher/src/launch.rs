@@ -98,7 +98,7 @@ pub(crate) fn quote(s: &str) -> String {
 /// cannot spoof extra log lines or flood an error surface.
 pub(crate) fn safe_label(s: &str) -> String {
     let mut capped: String = s.chars().take(80).collect();
-    if s.chars().count() > 80 {
+    if s.chars().take(81).count() > 80 {
         capped.push('\u{2026}');
     }
     if capped
@@ -833,9 +833,15 @@ fn path_shape_bad(path: &str, allow_drive: bool) -> bool {
 /// program, or `$TERMINAL`): same rules everywhere so no path
 /// into `Command::new` skips them.
 fn validate_program(program: &str) -> Result<(), String> {
-    if program.trim().is_empty()
+    // Byte-length guard first: more than 4 bytes per allowed
+    // char means the char cap is already exceeded, so a
+    // hostile megabyte program is refused without walking it
+    // (trim/count/any below only see bounded input). Every
+    // condition here is the same error, so order is free.
+    if program.len() > MAX_PROGRAM_CHARS * 4
+        || program.trim().is_empty()
         || program.trim() != program
-        || program.chars().count() > MAX_PROGRAM_CHARS
+        || program.chars().take(MAX_PROGRAM_CHARS + 1).count() > MAX_PROGRAM_CHARS
         || program.chars().any(|c| c.is_control() || format_char(c))
     {
         return Err("invalid program".into());
@@ -882,9 +888,10 @@ fn validate_program(program: &str) -> Result<(), String> {
 }
 
 fn validate_working_dir(dir: &str) -> Result<(), String> {
-    if dir.trim().is_empty()
+    if dir.len() > MAX_WORKING_DIR_CHARS * 4
+        || dir.trim().is_empty()
         || dir.trim() != dir
-        || dir.chars().count() > MAX_WORKING_DIR_CHARS
+        || dir.chars().take(MAX_WORKING_DIR_CHARS + 1).count() > MAX_WORKING_DIR_CHARS
         || dir.chars().any(|c| c.is_control() || format_char(c))
         || is_unc(dir)
         || has_scheme(dir)
@@ -904,8 +911,12 @@ fn validate_args(program: &str, args: &[String]) -> Result<(), String> {
     }
     let mut total = 0usize;
     for a in args {
-        let n = a.chars().count();
-        if a.contains('\0') || n > MAX_PLAN_ARG_CHARS {
+        // Bounded count first: an oversize hostile arg is
+        // refused after cap+1 chars, and the NUL scan only
+        // runs on args within the cap. `n` is exact whenever
+        // it is within the cap, so totals are unchanged.
+        let n = a.chars().take(MAX_PLAN_ARG_CHARS + 1).count();
+        if n > MAX_PLAN_ARG_CHARS || a.contains('\0') {
             return Err("invalid or oversize argument".into());
         }
         total = total.saturating_add(n);
@@ -960,8 +971,8 @@ pub fn plan_for(app: &AppEntry, extra_args: &[String]) -> Result<LaunchPlan, Str
     }
     let mut total = 0usize;
     for a in entry_args.iter().chain(extra_args.iter()) {
-        let n = a.chars().count();
-        if a.contains('\0') || n > MAX_PLAN_ARG_CHARS {
+        let n = a.chars().take(MAX_PLAN_ARG_CHARS + 1).count();
+        if n > MAX_PLAN_ARG_CHARS || a.contains('\0') {
             return Err(format!("{name}: invalid or oversize argument"));
         }
         total = total.saturating_add(n);
@@ -1823,5 +1834,36 @@ mod lane4_tests {
         assert!(!shown.contains("abc"), "{shown}");
         assert!(!shown.contains("pass"), "{shown}");
         assert!(shown.contains("plain"), "{shown}");
+    }
+
+    #[test]
+    fn bounded_validation_caps_pinned() {
+        // safe_label ellipsis boundary.
+        assert_eq!(safe_label(&"a".repeat(80)), "a".repeat(80));
+        assert!(safe_label(&"a".repeat(81)).ends_with('\u{2026}'));
+        assert!(safe_label(&"a".repeat(1_000_000)).chars().count() <= 81);
+        // Program/working-dir char caps: multibyte text at
+        // the cap is judged by chars, not bytes, and a
+        // hostile oversize string is the same error.
+        let at_cap = format!("/{}", "\u{e9}".repeat(MAX_PROGRAM_CHARS - 1));
+        assert_eq!(at_cap.chars().count(), MAX_PROGRAM_CHARS);
+        assert!(validate_program(&at_cap).is_ok());
+        assert!(validate_program(&format!("{at_cap}x")).is_err());
+        assert!(validate_program(&"a".repeat(1_000_000)).is_err());
+        assert!(
+            validate_program(" /bin/true").is_err(),
+            "padding still refused"
+        );
+        let dir_at_cap = format!("/{}", "a".repeat(MAX_WORKING_DIR_CHARS - 1));
+        assert!(validate_working_dir(&dir_at_cap).is_ok());
+        assert!(validate_working_dir(&format!("{dir_at_cap}x")).is_err());
+        assert!(validate_working_dir(&"a".repeat(1_000_000)).is_err());
+        // Arg caps: exact cap passes, one over and NUL refuse.
+        let ok = vec!["a".repeat(MAX_PLAN_ARG_CHARS)];
+        assert!(validate_args("/bin/true", &ok).is_ok());
+        let over = vec!["a".repeat(MAX_PLAN_ARG_CHARS + 1)];
+        assert!(validate_args("/bin/true", &over).is_err());
+        assert!(validate_args("/bin/true", &["a\0b".to_string()]).is_err());
+        assert!(validate_args("/bin/true", &["a".repeat(1_000_000)]).is_err());
     }
 }

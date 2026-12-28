@@ -116,11 +116,12 @@ fn cleaned_layout(layout: &StartLayout) -> StartLayout {
             || name.chars().any(|c| {
                 c.is_control() || (c.is_whitespace() && c != ' ') || crate::is_format_spoof(c)
             })
-            || seen_names.contains(&name.to_ascii_lowercase())
+            // Fold once: insert's return is the duplicate check
+            // (only reached for a bounded, valid name).
+            || !seen_names.insert(name.to_ascii_lowercase())
         {
             continue;
         }
-        seen_names.insert(name.to_ascii_lowercase());
         let mut app_ids = Vec::new();
         for id in group.app_ids.iter().take(MAX_PIN_SCAN) {
             if seen_ids.len() >= MAX_PINS {
@@ -399,10 +400,12 @@ impl LauncherPrefs {
                         }
                     }
                     group.app_ids = kept;
+                    // Fold once: insert's return is the
+                    // duplicate-name check, and short-circuit
+                    // keeps a full layout from claiming the name.
                     if prefs.layout.groups.len() < crate::start::MAX_PIN_GROUPS
-                        && !group_names.contains(&group.name.to_ascii_lowercase())
+                        && group_names.insert(group.name.to_ascii_lowercase())
                     {
-                        group_names.insert(group.name.to_ascii_lowercase());
                         group_ids.extend(group.app_ids.iter().cloned());
                         prefs.layout.groups.push(group);
                     }
@@ -1450,5 +1453,34 @@ mod depth_tests {
         assert!(save_prefs(&LauncherPrefs::default(), &base).is_err());
         assert!(load_prefs(Path::new("")).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn group_name_case_duplicates_first_wins_pinned() {
+        // cleaned_layout path (serialize): the first group
+        // with a given ASCII-folded name wins.
+        let mut prefs = LauncherPrefs::default();
+        prefs.layout.groups = vec![
+            crate::start::PinGroup {
+                name: "Work".into(),
+                app_ids: vec!["suite:files".into()],
+            },
+            crate::start::PinGroup {
+                name: "WORK".into(),
+                app_ids: vec!["suite:clock".into()],
+            },
+        ];
+        let text = prefs.serialize();
+        assert_eq!(text.matches("group\t").count(), 1, "{text}");
+        let back = LauncherPrefs::deserialize(&text).unwrap();
+        assert_eq!(back.layout.groups.len(), 1);
+        assert_eq!(back.layout.groups[0].name, "Work");
+        // Deserialize path: a second case-variant group line
+        // is dropped, the first is kept.
+        let store =
+            "crabby-launcher 1\nstyle linux\ngroup\tWork\tsuite:files\ngroup\twork\tsuite:clock\n";
+        let prefs = LauncherPrefs::deserialize(store).unwrap();
+        assert_eq!(prefs.layout.groups.len(), 1);
+        assert_eq!(prefs.layout.groups[0].app_ids, vec!["suite:files"]);
     }
 }

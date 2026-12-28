@@ -722,9 +722,12 @@ impl Registry {
                 || text_bad(&e.note, MAX_ENTRY_TEXT_CHARS)
                 || text_bad(&e.icon_name, MAX_ENTRY_ICON_CHARS)
                 || e.argv.len() > crate::launch::MAX_PLAN_ARGS + 1
-                || e.argv
-                    .iter()
-                    .any(|a| a.chars().count() > crate::launch::MAX_PLAN_ARG_CHARS)
+                || e.argv.iter().any(|a| {
+                    a.chars()
+                        .take(crate::launch::MAX_PLAN_ARG_CHARS + 1)
+                        .count()
+                        > crate::launch::MAX_PLAN_ARG_CHARS
+                })
             {
                 continue;
             }
@@ -1728,5 +1731,37 @@ mod lane4_tests {
             [(Category::System, 1), (Category::Other, 4)]
         );
         assert_eq!(slugify(&"word ".repeat(100)).chars().count(), 64);
+    }
+
+    #[test]
+    fn discovered_argv_char_cap_boundary_pinned() {
+        let mut reg = Registry::with_suite();
+        let mk = |id: &str, name: &str, arg: String| AppEntry {
+            id: id.into(),
+            name: name.into(),
+            description: String::new(),
+            category: Category::Other,
+            keywords: String::new(),
+            argv: vec!["x".into(), arg],
+            working_dir: None,
+            icon: IconGlyph::Generic,
+            icon_name: String::new(),
+            source: AppSource::DesktopFile,
+            terminal: false,
+            launchable: true,
+            note: String::new(),
+        };
+        let cap = crate::launch::MAX_PLAN_ARG_CHARS;
+        // At the cap (multibyte: chars, not bytes) is added;
+        // one over and a hostile megabyte arg are refused.
+        let added = reg.add_discovered(vec![
+            mk("desktop:atcap", "At Cap", "\u{e9}".repeat(cap)),
+            mk("desktop:over", "Over Cap", "a".repeat(cap + 1)),
+            mk("desktop:huge", "Huge", "a".repeat(1_000_000)),
+        ]);
+        assert_eq!(added, 1);
+        assert!(reg.get("desktop:atcap").is_some());
+        assert!(reg.get("desktop:over").is_none());
+        assert!(reg.get("desktop:huge").is_none());
     }
 }
