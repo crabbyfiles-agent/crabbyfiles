@@ -665,13 +665,22 @@ pub fn url_encode(s: &str) -> String {
     out
 }
 
+/// Clamp finite `v` into `[lo, hi]`; non-finite values yield `fallback`.
+pub fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        fallback
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         bounded_field, canonical_i32_option, canonical_i64_option, canonical_u32_option,
         canonical_u64_len20_option, canonical_u64_option, canonical_usize_option, clean_line,
         escape_field, escape_field_replace_chain, escape_pipe_comma_field, escape_pipe_field,
-        fold_line, hex_encode, is_format_char, json_quote, one_of_field, parse_bool,
+        finite_clamp, fold_line, hex_encode, is_format_char, json_quote, one_of_field, parse_bool,
         parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
         parse_trimmed_canonical_u64_field, parse_u64_field, skip_ws, unescape_field, unhex,
         url_encode, utf8_len, valid_record_text, valid_record_text_short, valid_store_text,
@@ -1138,5 +1147,15 @@ mod tests {
         assert_eq!(skip_ws(b"", 0), 0);
         // Other control bytes are not whitespace here.
         assert_eq!(skip_ws(b"\x0b\x0c x", 0), 0);
+    }
+
+    #[test]
+    fn finite_clamp_clamps_finite_and_falls_back_otherwise() {
+        assert_eq!(finite_clamp(0.5, 0.0, 1.0, 0.25), 0.5);
+        assert_eq!(finite_clamp(-1.0, 0.0, 1.0, 0.25), 0.0);
+        assert_eq!(finite_clamp(2.0, 0.0, 1.0, 0.25), 1.0);
+        assert_eq!(finite_clamp(f32::NAN, 0.0, 1.0, 0.25), 0.25);
+        assert_eq!(finite_clamp(f32::INFINITY, 0.0, 1.0, 0.25), 0.25);
+        assert_eq!(finite_clamp(f32::NEG_INFINITY, 0.0, 1.0, 0.25), 0.25);
     }
 }
