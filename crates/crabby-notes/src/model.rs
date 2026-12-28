@@ -810,6 +810,19 @@ impl Store {
         self.notebooks.iter().find(|n| n.id == id)
     }
 
+    /// First notebook name per id, for batch paths that
+    /// resolve a notebook name per note (export, search
+    /// index build, metadata search): `notebook()` per
+    /// note was notes x notebooks. First match wins, as
+    /// the linear find did.
+    pub(crate) fn notebook_name_index(&self) -> std::collections::HashMap<Id, &str> {
+        let mut index = std::collections::HashMap::with_capacity(self.notebooks.len());
+        for notebook in &self.notebooks {
+            index.entry(notebook.id).or_insert(notebook.name.as_str());
+        }
+        index
+    }
+
     pub fn rename_notebook(&mut self, id: Id, name: &str) -> bool {
         match self.notebooks.iter_mut().find(|n| n.id == id) {
             Some(nb) if !name.trim().is_empty() => {
@@ -854,8 +867,25 @@ impl Store {
         notebook_id: Option<Id>,
         now: i64,
     ) -> Id {
-        let id = self.alloc_id();
         let notebook_id = notebook_id.filter(|nb| self.notebook(*nb).is_some());
+        self.create_note_indexed(title, body, notebook_id, now)
+    }
+
+    /// [`Store::create_note`] for batch callers that already
+    /// resolved `notebook_id` against an index of existing
+    /// notebooks: re-scanning the notebook list per note
+    /// made batch import quadratic in notebook count. The
+    /// caller must pass only `None` or an id known to exist
+    /// (indexed or just created); appends the note last,
+    /// exactly as `create_note` does.
+    pub(crate) fn create_note_indexed(
+        &mut self,
+        title: &str,
+        body: &str,
+        notebook_id: Option<Id>,
+        now: i64,
+    ) -> Id {
+        let id = self.alloc_id();
         self.notes.push(Note {
             id,
             title: title.trim().to_string(),

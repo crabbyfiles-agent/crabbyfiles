@@ -40,6 +40,7 @@ use crate::availability::{merge_time_spans, TimeSpan};
 use crate::datetime::{Date, DateTime};
 use crate::ics::{escape_text, format_rrule, parse_ics_duration, parse_rrule, unescape_text};
 use crate::model::{Event, RecurrenceRule};
+use crate::tasks::merge_recurrence_dates;
 
 /// Bounds (Leap-2 discipline).
 pub const MAX_AVAILABILITY_DOCS: usize = 256;
@@ -640,14 +641,7 @@ pub fn parse_vavailability(text: &str) -> Vec<AvailabilityDoc> {
                             } else {
                                 &mut p.rdates
                             };
-                            let mut seen: std::collections::HashSet<DateTime> =
-                                target.iter().copied().collect();
-                            for d in dates {
-                                if seen.insert(d) {
-                                    target.push(d);
-                                }
-                            }
-                            target.sort();
+                            merge_recurrence_dates(target, dates);
                         }
                         _ => push_extra(&mut p.extra, &line),
                     }
@@ -859,6 +853,25 @@ mod tests {
                 .any(|l| l.starts_with("EXDATE:")),
             "over-cap line verbatim in extra"
         );
+    }
+
+    #[test]
+    fn chief0741_availability_exdate_many_duplicate_lines() {
+        let mut doc = String::from(
+            "BEGIN:VCALENDAR\r\nBEGIN:VAVAILABILITY\r\nUID:a1\r\n\
+             BEGIN:AVAILABLE\r\nUID:p1\r\nDTSTART:20261207T090000\r\n\
+             DURATION:PT8H\r\nEXDATE:20261203T090000,20261201T090000\r\n",
+        );
+        for _ in 0..5_000 {
+            doc.push_str("EXDATE:20261201T090000,20261203T090000\r\n");
+        }
+        doc.push_str("RDATE:20261202T090000,20261202T090000\r\nEND:AVAILABLE\r\nEND:VAVAILABILITY\r\nEND:VCALENDAR\r\n");
+        let docs = parse_vavailability(&doc);
+        let period = &docs[0].periods[0];
+        assert_eq!(period.exdates.len(), 2);
+        assert!(period.exdates[0] < period.exdates[1]);
+        assert_eq!(period.rdates.len(), 1);
+        assert!(period.extra.is_empty(), "{:?}", period.extra);
     }
 
     #[test]

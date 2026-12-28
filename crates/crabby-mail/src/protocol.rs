@@ -5372,6 +5372,10 @@ fn partition_conditional_fetch(
     Vec<(u64, Flags, Option<u64>)>,
     Vec<(u64, Flags, Option<u64>)>,
 ) {
+    // A future unsorted caller would fail open (conflicts
+    // misclassified as updated); pin the invariant in
+    // debug builds (Remy #2315 residual).
+    debug_assert!(modified.is_sorted(), "modified must be sorted for binary search");
     let mut updated = Vec::new();
     let mut conflict_state = Vec::new();
     for record in records {

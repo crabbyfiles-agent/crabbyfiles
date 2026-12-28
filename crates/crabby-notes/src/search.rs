@@ -583,15 +583,19 @@ pub fn tokenize(text: &str) -> Vec<String> {
 impl SearchIndex {
     pub fn build(store: &Store) -> Self {
         let mut index = Self::default();
+        // First notebook name per id, indexed once:
+        // `store.notebook()` per note was notes x notebooks.
+        let notebook_names = store.notebook_name_index();
         for note in &store.notes {
             index.upsert(note);
             // upsert alone cannot know the notebook's name;
             // build fills it so notebook:<name> filters work.
-            if let (Some(meta), Some(nb)) = (
+            if let (Some(meta), Some(name)) = (
                 index.meta.get_mut(&note.id),
-                note.notebook_id.and_then(|id| store.notebook(id)),
+                note.notebook_id
+                    .and_then(|id| notebook_names.get(&id).copied()),
             ) {
-                meta.notebook_name = Some(nb.name.clone());
+                meta.notebook_name = Some(name.to_string());
             }
         }
         index
@@ -1130,6 +1134,24 @@ mod tests {
         assert!(parse_query("before:2023-2-3").field_filters.is_empty());
         assert!(!parse_query("after:2024-02-29").field_filters.is_empty());
     }
+    #[test]
+    fn chief0741_search_build_duplicate_notebook_id_first_name() {
+        // Notebook-name index is first-wins on duplicate
+        // ids, exactly as the per-note linear find was.
+        let mut s = Store::new();
+        let nb = s.create_notebook("First Name", 1);
+        s.create_notebook("Second Name", 2);
+        s.notebooks[1].id = nb;
+        for i in 0..200 {
+            s.create_notebook(&format!("Filler {i}"), 3);
+        }
+        let a = s.create_note("Plan", "body", Some(nb), 1_700_000_000);
+        let idx = SearchIndex::build(&s);
+        let ids = |q: &str| idx.search(q).iter().map(|h| h.note_id).collect::<Vec<_>>();
+        assert_eq!(ids("notebook:first-name"), vec![a]);
+        assert!(ids("notebook:second-name").is_empty());
+    }
+
     #[test]
     fn leap2_field_filters() {
         let mut s = Store::new();

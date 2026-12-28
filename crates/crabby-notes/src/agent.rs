@@ -288,6 +288,18 @@ impl AgentApi {
         {
             return Ok(Vec::new());
         }
+        // Notebook names indexed once (first wins), and
+        // only when a field filter can consult them:
+        // `store.notebook()` per candidate was
+        // candidates x notebooks, paid even for plain
+        // term searches.
+        let notebook_names = if parsed.field_filters.is_empty()
+            && parsed.excluded_field_filters.is_empty()
+        {
+            std::collections::HashMap::new()
+        } else {
+            self.store.notebook_name_index()
+        };
         let hits: Vec<SearchHit> = self
             .store
             .list(&View::All)
@@ -303,8 +315,7 @@ impl AgentApi {
                     notebook_id: n.notebook_id,
                     notebook_name: n
                         .notebook_id
-                        .and_then(|id| self.store.notebook(id))
-                        .map(|nb| nb.name.as_str()),
+                        .and_then(|id| notebook_names.get(&id).copied()),
                     created_at: n.created_at,
                     updated_at: n.updated_at,
                     reminder_at: n.reminder.map(|r| r.at),
