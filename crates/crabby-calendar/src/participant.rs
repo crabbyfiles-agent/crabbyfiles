@@ -225,16 +225,31 @@ fn fold_line(line: &str) -> String {
     out
 }
 
-/// Unfold ICS text into logical lines.
-fn unfold(raw: &str) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for line in raw.replace("\r\n", "\n").split('\n') {
+/// Unfold ICS text into logical lines, checking length
+/// before copying: a logical line past the field cap is
+/// represented as `None` (its bytes are never cloned, and
+/// continuations of it are consumed without storing), so
+/// the caller can refuse it inside a component and skip it
+/// outside one. Physical segments are borrowed slices of
+/// the input; only in-cap logical lines are materialized.
+fn unfold(raw: &str) -> Vec<Option<String>> {
+    let mut lines: Vec<Option<String>> = Vec::new();
+    for line in raw.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
         if (line.starts_with(' ') || line.starts_with('\t')) && !lines.is_empty() {
-            let last = lines.last_mut().unwrap();
-            last.push_str(&line[1..]);
+            if let Some(last) = lines.last_mut().unwrap() {
+                if last.len() + (line.len() - 1) > MAX_PARTICIPANT_FIELD_BYTES {
+                    *lines.last_mut().unwrap() = None;
+                } else {
+                    last.push_str(&line[1..]);
+                }
+            }
         } else if !line.is_empty() {
-            lines.push(line.to_string());
+            if line.len() > MAX_PARTICIPANT_FIELD_BYTES {
+                lines.push(None);
+            } else {
+                lines.push(Some(line.to_string()));
+            }
         }
     }
     lines
@@ -257,8 +272,15 @@ pub fn parse_participants(raw: &str) -> ParticipantResult<Vec<Participant>> {
     let mut out: Vec<Participant> = Vec::new();
     let mut current: Option<Participant> = None;
     for line in unfold(raw) {
-        let upper = line.to_ascii_uppercase();
-        if upper == "BEGIN:PARTICIPANT" {
+        // Over-cap logical line: refused inside a component,
+        // skipped outside one; its bytes were never copied.
+        let Some(line) = line else {
+            if current.is_some() {
+                return Err(ParticipantError::FieldTooLarge);
+            }
+            continue;
+        };
+        if line.eq_ignore_ascii_case("BEGIN:PARTICIPANT") {
             if current.is_some() {
                 return Err(ParticipantError::UnterminatedComponent);
             }
@@ -268,7 +290,7 @@ pub fn parse_participants(raw: &str) -> ParticipantResult<Vec<Participant>> {
             current = Some(Participant::default());
             continue;
         }
-        if upper == "END:PARTICIPANT" {
+        if line.eq_ignore_ascii_case("END:PARTICIPANT") {
             let p = current
                 .take()
                 .ok_or(ParticipantError::UnterminatedComponent)?;
@@ -279,13 +301,9 @@ pub fn parse_participants(raw: &str) -> ParticipantResult<Vec<Participant>> {
             continue;
         }
         let Some(p) = current.as_mut() else { continue };
-        // Whole-line cap before splitting/uppercasing: the
-        // value cap alone let a megabyte property name be
-        // cloned into an uppercase String, and unknown
-        // lines were preserved at unbounded length.
-        if line.len() > MAX_PARTICIPANT_FIELD_BYTES {
-            return Err(ParticipantError::FieldTooLarge);
-        }
+        // The whole-line cap was enforced in unfold, before
+        // any copying or uppercasing (the property name
+        // below is bounded by it).
         // Split NAME;PARAMS:value — params are not modelled here,
         // except that the raw line is preserved for unknown names.
         let Some((name_params, value)) = line.split_once(':') else {
@@ -339,32 +357,42 @@ pub fn write_participant(p: &Participant) -> ParticipantResult<String> {
     if p.uid.trim().is_empty() {
         return Err(ParticipantError::MissingUid);
     }
-    // Mirror the parse caps on write: a hand-built
-    // participant must not emit unbounded fields/extras
-    // the parser would then refuse.
-    let fields = [
-        Some(p.uid.as_str()),
-        p.calendar_address.as_deref(),
-        p.email.as_deref(),
-        p.name.as_deref(),
-        p.summary.as_deref(),
-        p.description.as_deref(),
-        p.location.as_deref(),
-        p.geo.as_deref(),
-        p.color.as_deref(),
-        p.image.as_deref(),
-        p.contact.as_deref(),
-        p.url.as_deref(),
-        p.status.as_deref(),
-        p.created.as_deref(),
-        p.dtstamp.as_deref(),
-        p.last_modified.as_deref(),
+    // Mirror the parse caps on write, accounting for the
+    // emitted line as parse sees it: "NAME:" prefix plus
+    // escaping expansion. A field of exactly the cap, or
+    // one whose commas/semicolons double it, would emit a
+    // line parse then refuses, breaking round-trip.
+    fn escaped_len(value: &str) -> usize {
+        value
+            .chars()
+            .map(|c| match c {
+                '\\' | ';' | ',' | '\n' => 2,
+                '\r' => 0,
+                other => other.len_utf8(),
+            })
+            .sum()
+    }
+    let fields: [(&str, Option<&str>); 16] = [
+        ("UID", Some(p.uid.as_str())),
+        ("CALENDAR-ADDRESS", p.calendar_address.as_deref()),
+        ("EMAIL", p.email.as_deref()),
+        ("NAME", p.name.as_deref()),
+        ("SUMMARY", p.summary.as_deref()),
+        ("DESCRIPTION", p.description.as_deref()),
+        ("LOCATION", p.location.as_deref()),
+        ("GEO", p.geo.as_deref()),
+        ("COLOR", p.color.as_deref()),
+        ("IMAGE", p.image.as_deref()),
+        ("CONTACT", p.contact.as_deref()),
+        ("URL", p.url.as_deref()),
+        ("STATUS", p.status.as_deref()),
+        ("CREATED", p.created.as_deref()),
+        ("DTSTAMP", p.dtstamp.as_deref()),
+        ("LAST-MODIFIED", p.last_modified.as_deref()),
     ];
-    if fields
-        .into_iter()
-        .flatten()
-        .any(|f| f.len() > MAX_PARTICIPANT_FIELD_BYTES)
-        || p.extra.len() > 64
+    if fields.into_iter().any(|(name, value)| {
+        value.is_some_and(|v| name.len() + 1 + escaped_len(v) > MAX_PARTICIPANT_FIELD_BYTES)
+    }) || p.extra.len() > 64
         || p.extra
             .iter()
             .any(|e| e.len() > MAX_PARTICIPANT_FIELD_BYTES)
@@ -679,5 +707,60 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(write_participant(&p), Err(ParticipantError::FieldTooLarge));
+    }
+
+    #[test]
+    fn write_parse_round_trip_at_the_cap() {
+        // Exactly-cap field: "NAME:" + 8192 would emit a
+        // line parse refuses, so write refuses it too.
+        let p = Participant {
+            uid: "p-1".into(),
+            name: Some("n".repeat(MAX_PARTICIPANT_FIELD_BYTES)),
+            ..Default::default()
+        };
+        assert_eq!(write_participant(&p), Err(ParticipantError::FieldTooLarge));
+        // Escaping expansion counts: 5000 commas escape to
+        // 10000 bytes.
+        let p = Participant {
+            uid: "p-1".into(),
+            name: Some(",".repeat(5_000)),
+            ..Default::default()
+        };
+        assert_eq!(write_participant(&p), Err(ParticipantError::FieldTooLarge));
+        // Largest name that fits with prefix round-trips.
+        let name = "n".repeat(MAX_PARTICIPANT_FIELD_BYTES - "NAME:".len());
+        let p = Participant {
+            uid: "p-1".into(),
+            name: Some(name.clone()),
+            ..Default::default()
+        };
+        let written = write_participant(&p).unwrap();
+        let back = parse_participants(&written).unwrap();
+        assert_eq!(back[0].name.as_deref(), Some(name.as_str()));
+        // Escaped commas at the boundary round-trip too.
+        let name = ",".repeat((MAX_PARTICIPANT_FIELD_BYTES - "NAME:".len()) / 2);
+        let p = Participant {
+            uid: "p-1".into(),
+            name: Some(name.clone()),
+            ..Default::default()
+        };
+        let written = write_participant(&p).unwrap();
+        let back = parse_participants(&written).unwrap();
+        assert_eq!(back[0].name.as_deref(), Some(name.as_str()));
+        // An over-cap line outside a component is skipped,
+        // inside one refused (length checked before copy).
+        let raw = format!(
+            "DESCRIPTION:{}\nBEGIN:PARTICIPANT\nUID:p-1\nEND:PARTICIPANT\n",
+            "x".repeat(100_000)
+        );
+        assert_eq!(parse_participants(&raw).unwrap().len(), 1);
+        let raw = format!(
+            "BEGIN:PARTICIPANT\nUID:p-1\nNAME:{}\nEND:PARTICIPANT\n",
+            "x".repeat(100_000)
+        );
+        assert_eq!(
+            parse_participants(&raw),
+            Err(ParticipantError::FieldTooLarge)
+        );
     }
 }

@@ -286,13 +286,26 @@ pub fn parse_attendee_line(line: &str) -> Option<Attendee> {
             }
             "RSVP" => attendee.rsvp_requested = raw.eq_ignore_ascii_case("TRUE"),
             "DELEGATED-TO" => {
-                attendee.delegated_to =
-                    Some(normalize_address(raw).chars().take(MAX_TEXT).collect());
+                // An over-long delegate is refused, not
+                // truncated: a truncated address is a
+                // different person. (CN truncation above is
+                // display-only and stays.)
+                let delegate = normalize_address(raw);
+                if delegate.chars().take(MAX_TEXT + 1).count() <= MAX_TEXT {
+                    attendee.delegated_to = Some(delegate);
+                }
             }
             _ => {}
         }
     }
-    let addr: String = normalize_address(value).chars().take(MAX_TEXT).collect();
+    // Refuse an over-long address whole rather than store
+    // a truncated, different identity (distinct long
+    // addresses sharing a prefix would also dedupe into
+    // one person).
+    let addr = normalize_address(value);
+    if addr.chars().take(MAX_TEXT + 1).count() > MAX_TEXT {
+        return None;
+    }
     if addr.contains('@') {
         attendee.address = addr;
     } else if let Some(cn) = &attendee.display_name {
@@ -1234,10 +1247,25 @@ mod tests {
         // Over-long ATTENDEE line refused whole.
         let long = format!("ATTENDEE;CN={}:mailto:a@example.com", "x".repeat(9_000));
         assert!(parse_attendee_line(&long).is_none());
-        // Address storage is capped like CN already was.
-        let line = format!("ATTENDEE:mailto:{}@example.com", "a".repeat(2_000));
+        // An over-long address is refused whole, not
+        // truncated into a different identity; same for an
+        // over-long delegate (the attendee itself stays).
+        let line = format!(
+            "ATTENDEE:mailto:{}@example.com.evil.example",
+            "a".repeat(500)
+        );
+        assert!(parse_attendee_line(&line).is_none());
+        let line = format!(
+            "ATTENDEE;DELEGATED-TO=\"mailto:{}@example.com\":mailto:a@example.com",
+            "d".repeat(600)
+        );
         let attendee = parse_attendee_line(&line).unwrap();
-        assert!(attendee.address.chars().count() <= MAX_TEXT);
+        assert_eq!(attendee.address, "a@example.com");
+        assert!(attendee.delegated_to.is_none());
+        // Exactly at the cap is kept whole.
+        let exact = format!("{}@example.com", "a".repeat(MAX_TEXT - 12));
+        let line = format!("ATTENDEE:mailto:{exact}");
+        assert_eq!(parse_attendee_line(&line).unwrap().address, exact);
         // Share text: total/line/field caps, bounded errors.
         assert!(ShareList::from_text(&"x".repeat(MAX_SHARE_TEXT_BYTES + 1)).is_err());
         let bad_header = "x".repeat(5_000);

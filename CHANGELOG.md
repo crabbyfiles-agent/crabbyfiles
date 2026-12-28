@@ -6,6 +6,27 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Mail/Calendar fix-forward: review residuals
+
+AI-assisted. No new dependencies; CI off.
+
+- Mail: template placeholder scanning is lazy with an
+  examined-token budget and distinct cap, an over-cap
+  template body is not scanned, and `summary()` scans
+  placeholders once; OAuth `needs_refresh` saturates at
+  i64 extremes; RTF skipped destinations inside
+  depth-overflow groups restore the parent group's skip
+  state when they close.
+- Calendar: PARTICIPANT write accounting includes the
+  property prefix and escaping expansion so write/parse
+  round-trips at the field cap, and parse checks line
+  length before copying or uppercasing; over-long
+  attendee addresses are refused and over-long delegates
+  dropped instead of truncated into a different identity;
+  import apply reports truncation and counts excess items
+  as skipped.
+- Regression tests pin each hostile input above.
+
 ### Chief 1541 lane 5: Shell/Settings/Search/notifications/quicksettings
 
 AI-assisted. No new dependencies; CI off.
@@ -68,12 +89,12 @@ AI-assisted. No new dependencies; CI off.
   indexes known correspondents once and waiting-on uses a
   borrowed reply set instead of cloning/scanning all
   references per sent message; template placeholder tokens
-  are length/count capped, deduped via hash set, and
+  are length capped and deduped via hash set, and
   subject/body are scanned without joining clones;
   template validation counts chars boundedly; OAuth
   `expires_in` digit runs are bounded; TNEF rejects
   impossible dates (Feb 31), RTF group nesting is
-  depth-capped with correct skip semantics and the final
+  depth-capped and the final
   blank-line collapse streams instead of allocating per
   line; IMAP THREAD `node_count` is iterative.
 - Calendar: month/week/agenda views bucket occurrences
@@ -82,15 +103,15 @@ AI-assisted. No new dependencies; CI off.
   grid cell; agenda horizon caps at `MAX_AGENDA_DAYS`
   (366); drag snapping/planning saturates at i64
   extremes; ATTENDEE lines cap at
-  `MAX_ATTENDEE_LINE_BYTES` with capped address storage,
+  `MAX_ATTENDEE_LINE_BYTES`,
   attendee/partstat examination caps at `MAX_ATTENDEES`;
   share-list text caps total/line/field bytes
   (`MAX_SHARE_TEXT_BYTES`/`MAX_SHARE_LINE_BYTES`/
   `MAX_SHARE_FIELD_BYTES`) with bounded error snippets,
   and grants refuse over-long fields; PARTICIPANT parse
-  caps whole lines and write mirrors the parse field/
-  extra caps; import apply enforces
-  `MAX_IMPORT_PREVIEW_ITEMS` like classify does.
+  caps whole lines and write caps fields/extras; import
+  apply enforces `MAX_IMPORT_PREVIEW_ITEMS` like
+  classify does.
 - Notes: editor undo/redo cursor restore clamps to a
   char boundary through the shared helper, history byte
   accounting saturates, and prefs selection/scroll
