@@ -748,11 +748,8 @@ pub fn dbus_live_probe(socket: &Path, timeout_ms: u64) -> Result<DbusLiveOutcome
         fn getuid() -> u32;
     }
     let uid = unsafe { getuid() };
-    let uid_hex: String = uid
-        .to_string()
-        .bytes()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    // Shared foundation hex encoder (byte-identical).
+    let uid_hex = foundation::text::hex_encode(uid.to_string().as_bytes());
     stream
         .write_all(format!("\0AUTH EXTERNAL {uid_hex}\r\n").as_bytes())
         .map_err(|e| format!("dbus auth write refused: {e}"))?;

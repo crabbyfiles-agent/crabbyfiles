@@ -297,6 +297,13 @@ fn keep_history_off(center: &Center) -> std::collections::HashSet<String> {
         .collect()
 }
 
+/// `history_off.contains(&app_id.to_lowercase())` without
+/// allocating the folded id per row when no app has history
+/// off (the common case): an empty set contains nothing.
+fn history_off_contains(history_off: &std::collections::HashSet<String>, app_id: &str) -> bool {
+    !history_off.is_empty() && history_off.contains(&app_id.to_lowercase())
+}
+
 pub fn serialize(center: &Center) -> String {
     let mut out = String::new();
     out.push_str(HEADER);
@@ -356,7 +363,7 @@ pub fn serialize(center: &Center) -> String {
         .digest
         .entries()
         .iter()
-        .filter(|e| !history_off.contains(&e.app_id.to_lowercase()))
+        .filter(|e| !history_off_contains(&history_off, &e.app_id))
         .take(MAX_DIGEST_ENTRIES)
     {
         out.push_str(&format!(
@@ -493,7 +500,7 @@ pub fn serialize(center: &Center) -> String {
     for h in center
         .history()
         .iter()
-        .filter(|h| !history_off.contains(&h.app_id.to_lowercase()))
+        .filter(|h| !history_off_contains(&history_off, &h.app_id))
         .take(DEFAULT_MAX_HISTORY)
     {
         out.push_str(&format!(
@@ -1341,7 +1348,7 @@ fn exceeds_store_caps(center: &Center) -> bool {
         || center
             .history()
             .iter()
-            .filter(|h| !history_off.contains(&h.app_id.to_lowercase()))
+            .filter(|h| !history_off_contains(&history_off, &h.app_id))
             .count()
             > DEFAULT_MAX_HISTORY
         || center.permissions.len() > MAX_PERMISSIONS
@@ -1479,7 +1486,7 @@ fn validate_saveable(center: &Center) -> Result<(), String> {
         if h.id == 0 || h.id > MAX_NOTIFICATION_ID || !ids.insert(h.id) {
             return Err("center has invalid/duplicate history ids; refusing to save".into());
         }
-        if history_off.contains(&h.app_id.to_lowercase()) {
+        if history_off_contains(&history_off, &h.app_id) {
             continue; // serialize omits it; not persisted
         }
         if !exact(&h.app_id, 128, false)
@@ -1529,7 +1536,7 @@ fn validate_saveable(center: &Center) -> Result<(), String> {
         return Err("center digest exceeds store cap; refusing to save".into());
     }
     for entry in center.digest.entries() {
-        if history_off.contains(&entry.app_id.to_lowercase()) {
+        if history_off_contains(&history_off, &entry.app_id) {
             continue; // serialize omits it; not persisted
         }
         if entry.notification_id == 0
@@ -2462,6 +2469,16 @@ mod tests {
     use crate::model::{seed_demo, NewNotification, Urgency};
 
     const NOW: i64 = 1_797_372_330;
+
+    #[test]
+    fn chief0041_history_off_contains_semantics() {
+        let empty: std::collections::HashSet<String> = std::collections::HashSet::new();
+        assert!(!history_off_contains(&empty, "Mail"));
+        let off: std::collections::HashSet<String> = ["mail".to_string()].into_iter().collect();
+        assert!(history_off_contains(&off, "MAIL"));
+        assert!(history_off_contains(&off, "mail"));
+        assert!(!history_off_contains(&off, "chat"));
+    }
 
     #[test]
     fn roundtrip_demo_center() {

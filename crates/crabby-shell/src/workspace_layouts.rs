@@ -600,12 +600,8 @@ impl LayoutStore {
     /// All layouts, name-sorted (case-insensitive) for display.
     pub fn list(&self) -> Vec<&WorkspaceLayout> {
         let mut v: Vec<&WorkspaceLayout> = self.layouts.iter().collect();
-        v.sort_by(|a, b| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-                .then(a.id.cmp(&b.id))
-        });
+        // Cached key: fold each name once, not per comparison.
+        v.sort_by_cached_key(|l| (l.name.to_ascii_lowercase(), l.id));
         v
     }
     pub fn get(&self, id: u64) -> Option<&WorkspaceLayout> {
@@ -1920,15 +1916,52 @@ pub fn parse_layouts_text(text: &str) -> Result<Vec<WorkspaceLayout>, Vec<String
             errors.push(format!("layout {:?}: {e}", layout.name));
         }
     }
-    for i in 0..layouts.len() {
-        for j in (i + 1)..layouts.len() {
-            if layouts[i].name.eq_ignore_ascii_case(&layouts[j].name) {
+    // Duplicate detection via hash grouping: the pairwise
+    // scan was quadratic in layout count, and it ran even
+    // past MAX_LAYOUTS (the over-cap error above does not
+    // stop validation), so a hostile file with many unique
+    // layouts paid layouts^2 comparisons. Grouping finds
+    // the same duplicate pairs; events are replayed in the
+    // pairwise (i, j, name-before-hotkey) order so the
+    // error list is byte-identical.
+    {
+        let mut by_name: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut by_hotkey: std::collections::HashMap<&Hotkey, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (i, layout) in layouts.iter().enumerate() {
+            by_name
+                .entry(layout.name.to_ascii_lowercase())
+                .or_default()
+                .push(i);
+            if let Some(hotkey) = &layout.hotkey {
+                by_hotkey.entry(hotkey).or_default().push(i);
+            }
+        }
+        // (i, j, kind) with kind 0 = name, 1 = hotkey.
+        let mut events: Vec<(usize, usize, u8)> = Vec::new();
+        for group in by_name.values() {
+            for a in 0..group.len() {
+                for b in (a + 1)..group.len() {
+                    events.push((group[a], group[b], 0));
+                }
+            }
+        }
+        for group in by_hotkey.values() {
+            for a in 0..group.len() {
+                for b in (a + 1)..group.len() {
+                    events.push((group[a], group[b], 1));
+                }
+            }
+        }
+        events.sort_unstable();
+        for (i, j, kind) in events {
+            if kind == 0 {
                 errors.push(format!(
                     "duplicate layout name {:?} in file",
                     layouts[i].name
                 ));
-            }
-            if layouts[i].hotkey.is_some() && layouts[i].hotkey == layouts[j].hotkey {
+            } else {
                 errors.push(format!(
                     "hotkey {} bound to both {:?} and {:?} in file",
                     layouts[i].hotkey.as_ref().unwrap(),
@@ -2499,6 +2532,48 @@ mod tests {
             wm.window(a).unwrap().placement,
             WmPlacement::Snapped(SnapZone::LeftHalf)
         );
+    }
+
+    #[test]
+    fn chief0041_duplicate_layout_errors_keep_pairwise_order() {
+        let text = format!(
+            "{EXPORT_HEADER}\n\
+             layout\tWork\t\tCtrl+Alt+1\t100\t100\t-\t0\nend\n\
+             layout\twork\t\tCtrl+Alt+1\t100\t100\t-\t0\nend\n\
+             layout\tWORK\t\t-\t100\t100\t-\t0\nend\n\
+             layout\tOther\t\tCtrl+Alt+1\t100\t100\t-\t0\nend\n"
+        );
+        let errors = parse_layouts_text(&text).unwrap_err();
+        assert_eq!(
+            errors,
+            vec![
+                "duplicate layout name \"Work\" in file",
+                "hotkey Ctrl+Alt+1 bound to both \"Work\" and \"work\" in file",
+                "duplicate layout name \"Work\" in file",
+                "hotkey Ctrl+Alt+1 bound to both \"Work\" and \"Other\" in file",
+                "duplicate layout name \"work\" in file",
+                "hotkey Ctrl+Alt+1 bound to both \"work\" and \"Other\" in file",
+            ]
+        );
+        // list(): folded name, then id.
+        let mk = |id: u64, name: &str| WorkspaceLayout {
+            id,
+            name: name.into(),
+            description: String::new(),
+            placements: Vec::new(),
+            hotkey: None,
+            created_unix: 0,
+            modified_unix: 0,
+            last_restored_unix: None,
+            restore_count: 0,
+        };
+        let store = LayoutStore {
+            layouts: vec![mk(3, "beta"), mk(2, "Alpha"), mk(1, "alpha")],
+            next_id: 4,
+            active_id: None,
+        };
+        let ids: Vec<u64> = store.list().iter().map(|l| l.id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
     }
 
     #[test]

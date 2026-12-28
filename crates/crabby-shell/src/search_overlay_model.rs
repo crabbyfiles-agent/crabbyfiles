@@ -706,6 +706,17 @@ pub fn search(
         },
         now_unix,
     );
+    // Index plan ranks once: plan_rank ran inside the sort
+    // comparator, allocating a fed_id String and linearly
+    // scanning the plan on every comparison. First position
+    // per (source, id) wins, exactly like `position`.
+    let mut plan_ranks: std::collections::HashMap<
+        (crate::start_search_federation::Source, &str),
+        usize,
+    > = std::collections::HashMap::new();
+    for (i, p) in plan.flat.iter().enumerate() {
+        plan_ranks.entry((p.source, p.id.as_str())).or_insert(i);
+    }
     let plan_rank = |r: &SearchResult| -> usize {
         let source = match r.kind {
             ResultKind::App => crate::start_search_federation::Source::Apps,
@@ -714,15 +725,18 @@ pub fn search(
             ResultKind::Recent => crate::start_search_federation::Source::Recent,
         };
         // Overlay action ids are bare; federation prefixes them.
-        let fed_id = if r.kind == ResultKind::Action && !r.id.starts_with("panel:") {
-            format!("action:{}", r.id)
+        if r.kind == ResultKind::Action && !r.id.starts_with("panel:") {
+            let fed_id = format!("action:{}", r.id);
+            plan_ranks
+                .get(&(source, fed_id.as_str()))
+                .copied()
+                .unwrap_or(usize::MAX)
         } else {
-            r.id.clone()
-        };
-        plan.flat
-            .iter()
-            .position(|p| p.source == source && p.id == fed_id)
-            .unwrap_or(usize::MAX)
+            plan_ranks
+                .get(&(source, r.id.as_str()))
+                .copied()
+                .unwrap_or(usize::MAX)
+        }
     };
     // Cross-source dedup: a recent that is the same app as an
     // app result collapses into the app row (merged source),
@@ -1365,6 +1379,29 @@ mod tests {
             .iter()
             .flat_map(|g| &g.results)
             .any(|r| matches!(r.intent, Intent::SettingsJournal { undo: false })));
+    }
+
+    #[test]
+    fn chief0041_plan_rank_index_keeps_ordering() {
+        // Repeated searches are byte-identical and the app
+        // hit still leads its group (rank index, not scan).
+        let c = corpus();
+        let a = search(&c, "firefox", SearchFilter::All, 0);
+        let b = search(&c, "firefox", SearchFilter::All, 0);
+        let ids = |gs: &[ResultGroup]| {
+            gs.iter()
+                .flat_map(|g| g.results.iter().map(|r| r.id.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&a), ids(&b));
+        assert_eq!(ids(&a).first().map(String::as_str), Some("firefox"));
+        // Bare action ids still resolve through the
+        // federation "action:" prefix in the rank index.
+        let groups = search(&c, "undo settings", SearchFilter::All, 0);
+        assert!(groups
+            .iter()
+            .flat_map(|g| &g.results)
+            .all(|r| r.kind != ResultKind::Action || !r.id.starts_with("action:")));
     }
 
     #[test]

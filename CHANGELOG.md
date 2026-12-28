@@ -6,6 +6,47 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0041 cycle 2026-12-28 lane 5: Shell/Search/notifications -- next quadratic and hostile-amplification bundle
+
+Semantics-preserving throughout (AI-assisted,
+Roshan-directed); each site has a pinning test (the two
+hex delegations are pinned by foundation's own
+`hex_encode` tests).
+
+- Session restore: dependency resolution indexes
+  candidates by folded app id (was candidates x deps x
+  candidates), waves bucket by level once (was levels x
+  candidates), and the MRU scan stops once every restoring
+  app is listed instead of sanitizing a forged tail.
+- Settings config editor: `children`/`export` dedupe via
+  hash sets (was entries x children / keys^2, allocating
+  per duplicate); empty-query and zero-limit search no
+  longer fold the query or every entry.
+- Search overlay: federation plan ranks are hash-indexed
+  once instead of allocating an id and linearly scanning
+  the plan inside the sort comparator.
+- Desktop icon layout, Bluetooth pairing list, and
+  workspace layout list sort by cached keys (names folded
+  once, not eagerly per comparison; extreme
+  modified/size values pinned).
+- Workspace layout import: duplicate name/hotkey
+  detection hash-groups instead of a pairwise scan that
+  ran even past the layout cap on hostile files; the
+  error list keeps exact pairwise order and wording.
+- Search (`crabby-search`): `find` computes the first
+  copy's target meta once (was rebuilt and re-sorted per
+  duplicate) and picks the most-live copy by fold instead
+  of sorting; first-copy status ties pinned.
+- Notifications: digest `status` is one pass with a hash
+  set of apps (was a live Vec, Vec-contains dedup, and
+  repeated min/max/critical rescans); persist skips the
+  per-row folded app-id allocation when no app has
+  history off.
+- Dedup delegation to foundation helpers: network audit
+  `to_text` and search file-store `escape` use
+  `escape_field_replace_chain`; both D-Bus AUTH EXTERNAL
+  uid encodings use `hex_encode` (byte-identical).
+
 ### Chief 2341 cycle 2026-12-27 lane 5: Shell/Search/notifications -- quadratic and hostile-amplification bundle
 
 Semantics-preserving throughout (AI-assisted,

@@ -845,11 +845,8 @@ fn dbus_live_probe(socket: &Path) -> Result<Vec<String>, String> {
     stream.set_read_timeout(timeout).ok();
     stream.set_write_timeout(timeout).ok();
     // AUTH EXTERNAL with hex uid; no credential material.
-    let uid_hex: String = uid
-        .to_string()
-        .bytes()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    // Shared foundation hex encoder (byte-identical).
+    let uid_hex = foundation::text::hex_encode(uid.to_string().as_bytes());
     stream
         .write_all(format!("\0AUTH EXTERNAL {uid_hex}\r\n").as_bytes())
         .map_err(|e| format!("auth write failed: {e}"))?;
