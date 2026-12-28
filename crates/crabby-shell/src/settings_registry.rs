@@ -2149,6 +2149,19 @@ fn module_overrides(cfg: &Config, module: &str) -> Vec<(String, String)> {
 /// defaults (text-form modules: row ids are config keys).
 fn text_overlay(default_text: &str, overrides: &[(String, String)]) -> String {
     let mut lines: Vec<String> = default_text.lines().map(|l| l.to_string()).collect();
+    // First line index per trimmed key, built once and
+    // extended on append: overrides come from the settings
+    // file with no key-count cap, and each one used to scan
+    // (and split) every line twice, so unknown-key overrides
+    // made the overlay quadratic. First matching line is
+    // still the one translated against and replaced; later
+    // duplicate default lines stay untouched.
+    let mut first_line: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (i, line) in lines.iter().enumerate() {
+        if let Some((k, _)) = line.split_once('=') {
+            first_line.entry(k.trim().to_string()).or_insert(i);
+        }
+    }
     for (key, value) in overrides {
         // An override is one key=value line (proof19): a
         // newline/control in key or value would smuggle a
@@ -2165,10 +2178,9 @@ fn text_overlay(default_text: &str, overrides: &[(String, String)]) -> String {
         // model line they replace: boolean lines take true/false,
         // numeric lines take the bare number. Anything else is
         // passed through for the module parser to judge.
-        let value = match lines
-            .iter()
-            .find(|l| l.split_once('=').map(|(k, _)| k.trim()) == Some(key.as_str()))
-            .and_then(|l| l.split_once('=').map(|(_, v)| v.trim().to_string()))
+        let slot = first_line.get(key.as_str()).copied();
+        let value = match slot
+            .and_then(|i| lines[i].split_once('=').map(|(_, v)| v.trim().to_string()))
         {
             Some(default) if matches!(default.as_str(), "true" | "false") => match value.as_str() {
                 "on" => "true".to_string(),
@@ -2204,12 +2216,12 @@ fn text_overlay(default_text: &str, overrides: &[(String, String)]) -> String {
             _ => value.clone(),
         };
         let new_line = format!("{key}={value}");
-        match lines
-            .iter_mut()
-            .find(|l| l.split_once('=').map(|(k, _)| k.trim()) == Some(key.as_str()))
-        {
-            Some(slot) => *slot = new_line,
-            None => lines.push(new_line),
+        match slot {
+            Some(i) => lines[i] = new_line,
+            None => {
+                first_line.insert(key.clone(), lines.len());
+                lines.push(new_line);
+            }
         }
     }
     lines.join("\n")
@@ -2234,8 +2246,15 @@ fn replay_overrides<F>(rows: &[Row], overrides: &[(String, String)], mut apply: 
 where
     F: FnMut(&str, Action),
 {
+    // First row per id, indexed once: overrides are uncapped
+    // settings-file keys, so a linear row scan per override
+    // was overrides x rows. First match wins, as `find` did.
+    let mut row_by_id: std::collections::HashMap<&str, &Row> = std::collections::HashMap::new();
+    for row in rows {
+        row_by_id.entry(row.id.as_str()).or_insert(row);
+    }
     for (native, value) in overrides {
-        let Some(row) = rows.iter().find(|r| &r.id == native) else {
+        let Some(row) = row_by_id.get(native.as_str()).copied() else {
             continue;
         };
         match &row.kind {
@@ -5155,5 +5174,40 @@ mod proof19_tests {
         // through the per-search caches.
         assert!(!search("wifi", &all).is_empty());
         assert!(!search("pantalla", &all).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod chief0741_tests {
+    use super::*;
+
+    #[test]
+    fn chief0741_text_overlay_index_semantics() {
+        // Duplicate default lines: only the first is replaced
+        // and translated against. Unknown keys append in
+        // override order; a repeated unknown override then
+        // replaces its own appended line. Bool/percent/slug
+        // translation unchanged at scale.
+        let mut overrides: Vec<(String, String)> = (0..20_000)
+            .map(|i| (format!("unknown{i}"), "x".to_string()))
+            .collect();
+        overrides.push(("enabled".into(), "on".into()));
+        overrides.push(("level".into(), "50%".into()));
+        overrides.push(("dock_pos".into(), "Top left".into()));
+        overrides.push(("unknown0".into(), "y".into()));
+        overrides.push(("bad key".into(), "z".into()));
+        let out = text_overlay(
+            "enabled=false\nenabled=false\nlevel=10\ndock_pos=bottom_left",
+            &overrides,
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "enabled=true");
+        assert_eq!(lines[1], "enabled=false");
+        assert_eq!(lines[2], "level=50");
+        assert_eq!(lines[3], "dock_pos=top_left");
+        assert_eq!(lines[4], "unknown0=y");
+        assert_eq!(lines[5], "unknown1=x");
+        assert_eq!(lines.len(), 4 + 20_000);
+        assert!(!out.contains("bad key"));
     }
 }

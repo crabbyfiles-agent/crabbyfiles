@@ -47,7 +47,112 @@ restored.
 - Store region pricing: converted estimates saturate
   instead of wrapping for hand-built huge price/rate, and
   the variance check compares in u128 (exact +20%
-  boundary unchanged).
+=======
+### Chief 0841 lane 1: Browser -- #2332 fix-forward + hostile-input audit
+
+AI-assisted (AI:X chief lane, Muse), Roshan-directed.
+No new dependencies; CI off. Fix-forward for Remy's
+post-merge REQUEST CHANGES on #2332 (comment
+8151611575), plus a same-class audit bundle in
+`crates/crabby-browser/**`.
+
+- Extension background: `u64::MAX` generation is reserved,
+  never issued. Wake from `MAX - 1` now refuses
+  (`GenerationExhausted`) instead of issuing a generation
+  `encode_state` wrote but `decode_state` rejected whole,
+  losing every tracked extension on restore. The refused
+  state and the last issuable generation (`MAX - 1`)
+  both round-trip, pinned by test.
+- Counter exhaustion coherence, same class: install-flow
+  audit seq, menu sequence/auto-id, bookmark ids, and
+  extension-download ids reserve their max value.
+  Crafted state at the boundary no longer panics
+  (debug) / wraps to a duplicate (release) / overwrites
+  a live bookmark node; exhaustion refuses fail-closed
+  (install audit entries drop, accounted in
+  `audit_dropped`) and issued state always round-trips.
+- Declarative net: `regexSubstitution` templates cap at
+  2,048 chars at parse, and substituted output caps at
+  16,384 chars with checked precomputation -- repeated
+  whole-URL capture references fail closed (empty
+  target) instead of amplifying to gigabytes or
+  truncating a redirect. Candidate-index hits dedup by
+  generation stamp as they arrive and each automaton
+  node's outputs emit once per request, so 30k rules
+  sharing one literal over an 8k URL no longer build a
+  ~245M-entry raw hit list.
+- Find-in-page: whole-word checks use the match's actual
+  end offset (case folding changes byte length; Kelvin
+  sign queries panicked slicing by query length).
+  Case-insensitive search is KMP-linear instead of
+  quadratic on repetitive text/query pairs, and retained
+  matches cap at 100,000.
+- Webfonts: `font-weight` range parsing examines at most
+  4,096 tokens and stops after two numbers instead of
+  collecting/lowercasing every token in a hostile value.
+
+### Chief 0741 cycle 2026-12-28 lane 5: Shell/Settings/Search -- tray U+037A sigma fold, next quadratic bundle
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Semantics preserved (first/last-wins, order, error wording
+and order exact) except where noted.
+
+- Quick settings tray search (Remy REQUEST CHANGES on
+  #2319): U+037A GREEK YPOGEGRAMMENI is case-ignorable for
+  the Final_Sigma rule despite its Lowercase property, but
+  the Greek fast path classified it as plain cased, so
+  `ΑΣ\u{037a}` missed query `ας` and `\u{037a}Σ` false-matched
+  `ς`. It is now classified case-ignorable explicitly (the
+  only char in the fast-path ranges the std probe disagrees
+  with), all three shapes are pinned, and a sweep pins
+  stream-vs-`str::to_lowercase` equivalence over every char
+  in/around the ASCII, combining+Greek, and Greek Extended
+  fast-path ranges. The sigma probe cache is a hash map
+  instead of a linear-scan Vec.
+- Notifications: batched digest purge now pins the
+  paren-containing app-id case (and a suffix look-alike that
+  must not purge); the inbox draw revalidates the indexed
+  notification id so a stale per-frame index misses instead
+  of drawing the wrong card if the center is ever mutated
+  mid-draw.
+- Shell prunes: pin-store, jump-list, and launch-history
+  prune scan the installed list once against the small
+  stored-id set instead of allocating a cleaned String per
+  installed id and rescanning it per stored entry
+  (padded-entry matching and removed order unchanged;
+  empty installed list still prunes all pins/jump lists and
+  no launch history).
+- Settings registry: text overlay indexes the first line
+  per key once (extended on append) instead of two linear
+  split-scans per uncapped settings-file override, and
+  override replay indexes rows by id; first-line
+  replacement, unknown-key append order, and
+  bool/percent/slug translation unchanged.
+- Settings snapshot parsers: CUPS printers, mimeapps
+  defaults, and game controllers dedupe through a seen-set
+  instead of a per-line scan of the output (file-size caps
+  did not bound unique-entry counts); first occurrence
+  wins, order/case-sensitivity unchanged.
+- Sound/devices settings: duplicate-key detection in the
+  sound state parser and validator (canonicalised indexed
+  keys, per-repeat duplicate errors) and the devices
+  parser (prefixed/bare alias, first value wins) uses
+  seen-sets instead of Vec scans; sound validation indexes
+  devices by id instead of a find per per-app entry.
+- Search: history parse maintains folded forms in a set
+  instead of refolding every entry per candidate line
+  (duplicate-heavy planted file); history/permission
+  retention prune cutoffs saturate instead of overflowing
+  on a backdated clock; desktop-entry OnlyShowIn/NotShowIn
+  checks membership in an environment set instead of a
+  list-by-environment nested scan (matches past any count
+  still apply).
+- Pinning tests: new `chief0741` tests in tray, taskbar
+  pins, core, settings registry, settings snapshot, sound,
+  devices, search overlay, settings search, and installed
+  apps, plus the extended final-sigma and batched-purge
+
+>>>>>>> origin/main
 ### Chief 0741 lane 1: Browser -- #2317 fix-forward residuals
 
 AI-assisted (AI:X chief lane, Muse), Roshan-directed.
