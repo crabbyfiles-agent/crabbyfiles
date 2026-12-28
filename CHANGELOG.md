@@ -6,6 +6,64 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0741 lane 3: Mail/Calendar/Notes -- #2315 residuals + next quadratic bundle
+
+AI-assisted (AI:X chief lane, Muse), Roshan-directed.
+No new dependencies; CI off. Closes Remy's post-merge
+APPROVE-WITH-NOTES residuals on #2315; semantics
+preserved except the explicit ENEX warning bound
+below.
+
+- `crabby-calendar`: dependency-cycle DFS checks the
+  64-cycle cap before any path work and dedupes by
+  hashing the borrowed stack slice, cloning strings
+  only for an accepted cycle (discovery order and cap
+  unchanged). EXDATE/RDATE lines merge into the sorted
+  target by binary search + linear merge instead of
+  rebuilding a hash set and re-sorting per line (task
+  and availability). Monthly BYDAY candidate days are
+  computed arithmetically over unique entries instead
+  of scanning the month per (possibly repeated) entry.
+  Meeting-slot search indexes each attendee's busy
+  periods once (segment tree over maximum end, hard
+  start/end sets for the packing bonus) instead of
+  scanning every period per candidate; overlap sums
+  and scores match the scan.
+- `crabby-mail`: the MODIFIED binary-search partition
+  debug-asserts its sorted-input invariant. Sender
+  allow/block lists stay sorted by insertion point and
+  `verdict()` binary-searches them instead of scanning
+  up to 1024 rules per message (precedence and cap
+  unchanged). Reply-template unknown-placeholder
+  dedupe is a seen-set, first-occurrence order kept.
+- `crabby-notes`: conflict-copy prefix cache is
+  single-entry (no unbounded per-prefix retention) and
+  still cleared by every `record`; `record` probes
+  with borrowed keys instead of cloning the sync id
+  into existing entries; conflict-copy dedupe hashes
+  without cloning the candidate note and skips
+  candidates failing cheap necessary conditions.
+  Batch import (markdown, markdown+attachments, ENEX)
+  shares notebook/first-note-position indexes instead
+  of rescanning the store per imported note, keeping
+  first-match and allocated-id-collision behaviour.
+  Notebook names resolve through a first-wins index in
+  batch export, search-index build, and metadata
+  search. Note-health detail strings format lazily
+  and broken-link title resolution is indexed, both
+  stopping at the existing row cap. ENEX import/export
+  warnings cap at 1000 kept verbatim plus one
+  suppressed-count summary (previously unbounded:
+  title-interpolating warnings were an amplification
+  vector); small inputs keep exact text and order.
+- 12 new `chief0741_*` pinning tests (cycle order/
+  duplicates, duplicate EXDATE lines, BYDAY extremes,
+  busy-index vs scan verdicts/scores, sender-list cap,
+  template placeholder order, ENEX warning budget,
+  health cap/first title, batch-import notebook/
+  collision, search duplicate notebook id, single-
+  entry prefix cache).
+
 ### Chief 0841 lane 1: Browser -- #2332 fix-forward + hostile-input audit
 
 AI-assisted (AI:X chief lane, Muse), Roshan-directed.
@@ -336,6 +394,7 @@ missing-id card now consuming its measured height.
   batched digest purge, issued same-id variants, bundle
   tombstone dedupe/sort, and power/gaming/input
   many-unknown-key first-wins parsing.
+
 ### Chief 0641 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- #2300 must-fix + next quadratic bundle
 
 AI-assisted, Roshan-directed. Semantics-preserving
@@ -375,6 +434,7 @@ error order unchanged); no new dependencies.
 - New `chief0641_*` pinning tests per site, including
   Remy's exact collision repro, `u64::MAX` repeated
   inserts/imports, and batch duplicate/order cases.
+
 ### Chief 0641 cycle 2026-12-28 lane 2: Explorer/catalog -- hostile-amplification bundle
 
 AI-assisted (Muse chief lane), Roshan-directed.

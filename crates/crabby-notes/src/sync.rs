@@ -169,12 +169,21 @@ pub struct SyncManifest {
 /// on the phone should appear on the desktop — notebook is by
 /// *name* (ids are device-local), tags sorted (model guarantees).
 pub fn note_content_hash(note: &Note, notebook_name: Option<&str>) -> String {
+    note_content_hash_titled(note, &note.title, notebook_name)
+}
+
+/// [`note_content_hash`] with the title taken from
+/// `title` instead of the note: conflict-copy dedupe
+/// normalises the copy's title back to the remote title,
+/// and cloning the whole note (body up to 16 MiB) per
+/// candidate just to swap the title was the amplification.
+fn note_content_hash_titled(note: &Note, title: &str, notebook_name: Option<&str>) -> String {
     let mut buf = Vec::new();
     let mut field = |bytes: &[u8]| {
         buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
         buf.extend_from_slice(bytes);
     };
-    field(note.title.as_bytes());
+    field(title.as_bytes());
     field(note.body.as_bytes());
     field(notebook_name.unwrap_or("").as_bytes());
     field(note.tags.join("\u{1f}").as_bytes());
@@ -763,11 +772,14 @@ struct MergeIndexes {
     /// when the allocated id collides with an existing one
     /// (forged/stale `next_id`, or saturation at `u64::MAX`).
     sync_by_local: std::collections::HashMap<u64, String>,
-    /// Cached `ids_with_sync_prefix` answers, cleared by
+    /// Last `ids_with_sync_prefix` answer, cleared by
     /// every `record`: a plan with many Conflict actions
     /// for one sync id otherwise re-collects and re-sorts
-    /// the same prefix range per action.
-    prefix_cache: std::collections::HashMap<String, Vec<u64>>,
+    /// the same prefix range per action. Single-entry on
+    /// purpose: an unbounded per-prefix cache retained
+    /// O(prefixes x matched ids) across a plan of
+    /// non-recording Conflict lookups (Remy #2315).
+    prefix_cache: Option<(String, Vec<u64>)>,
     notebook_id_by_folded_name: std::collections::HashMap<String, u64>,
     notebook_name_by_id: std::collections::HashMap<u64, String>,
 }
@@ -809,7 +821,7 @@ impl MergeIndexes {
             local_by_sync,
             ids_by_sync,
             sync_by_local,
-            prefix_cache: std::collections::HashMap::new(),
+            prefix_cache: None,
             notebook_id_by_folded_name,
             notebook_name_by_id,
         }
@@ -830,33 +842,49 @@ impl MergeIndexes {
     /// no mapping and inserted a fresh note.
     fn record(&mut self, local_id: u64, sync_id: &str, position: usize) {
         self.note_position.entry(local_id).or_insert(position);
-        self.prefix_cache.clear();
+        self.prefix_cache = None;
         if let Some(previous) = self.sync_by_local.insert(local_id, sync_id.to_string()) {
+            // Smallest remaining local id for the evicted
+            // sync id, as the old ascending `known_ids`
+            // scan returned; `previous` is moved, not
+            // cloned, into `local_by_sync` below.
+            let mut evicted = None;
             if let Some(ids) = self.ids_by_sync.get_mut(&previous) {
                 ids.remove(&local_id);
-                // Smallest remaining local id, as the old
-                // ascending `known_ids` scan returned.
-                match ids.iter().next() {
-                    Some(&smallest) => {
-                        self.local_by_sync.insert(previous.clone(), smallest);
+                evicted = Some(ids.iter().next().copied());
+            }
+            if let Some(smallest) = evicted {
+                match smallest {
+                    Some(smallest) => {
+                        self.local_by_sync.insert(previous, smallest);
                     }
                     None => {
+                        self.ids_by_sync.remove(&previous);
                         self.local_by_sync.remove(&previous);
                     }
                 }
-                if ids.is_empty() {
-                    self.ids_by_sync.remove(&previous);
-                }
             }
         }
-        self.local_by_sync
-            .entry(sync_id.to_string())
-            .and_modify(|current| *current = (*current).min(local_id))
-            .or_insert(local_id);
-        self.ids_by_sync
-            .entry(sync_id.to_string())
-            .or_default()
-            .insert(local_id);
+        // Borrowed-key probes first: `entry(sync_id
+        // .to_string())` cloned the sync id even when the
+        // key already existed (Remy #2315 residual). A
+        // genuinely new sync id still allocates one key
+        // per map, as it must.
+        match self.local_by_sync.get_mut(sync_id) {
+            Some(current) => *current = (*current).min(local_id),
+            None => {
+                self.local_by_sync.insert(sync_id.to_string(), local_id);
+            }
+        }
+        match self.ids_by_sync.get_mut(sync_id) {
+            Some(ids) => {
+                ids.insert(local_id);
+            }
+            None => {
+                self.ids_by_sync
+                    .insert(sync_id.to_string(), std::iter::once(local_id).collect());
+            }
+        }
     }
 
     /// Notebook id for a remote notebook name, creating the
@@ -890,8 +918,10 @@ impl MergeIndexes {
     /// sync ids form the contiguous range up to the same
     /// prefix with that byte incremented.
     fn ids_with_sync_prefix(&mut self, prefix: &str) -> Vec<u64> {
-        if let Some(ids) = self.prefix_cache.get(prefix) {
-            return ids.clone();
+        if let Some((cached_prefix, ids)) = &self.prefix_cache {
+            if cached_prefix == prefix {
+                return ids.clone();
+            }
         }
         let mut upper = prefix.to_string();
         upper.pop();
@@ -905,7 +935,7 @@ impl MergeIndexes {
             .flat_map(|(_, local_ids)| local_ids.iter().copied())
             .collect();
         ids.sort_unstable();
-        self.prefix_cache.insert(prefix.to_string(), ids.clone());
+        self.prefix_cache = Some((prefix.to_string(), ids.clone()));
         ids
     }
 }
@@ -1205,13 +1235,26 @@ pub fn apply_merge_plan(
                                 if n.title != *conflict_copy_name {
                                     return false;
                                 }
-                                let mut normalised = n.clone();
-                                normalised.title = remote.title.clone();
-                                let notebook_name = normalised
+                                // Cheap necessary conditions
+                                // before hashing a candidate
+                                // body (up to 16 MiB) per
+                                // Conflict action: equal hashes
+                                // over length-prefixed fields
+                                // require these to match.
+                                if n.body.len() != remote.body.len()
+                                    || n.tags.len() != remote.tags.len()
+                                    || n.pinned != remote.pinned
+                                    || n.archived != remote.archived
+                                    || n.reminder != remote.reminder
+                                {
+                                    return false;
+                                }
+                                let notebook_name = n
                                     .notebook_id
                                     .and_then(|nb| indexes.notebook_name_by_id.get(&nb))
                                     .map(String::as_str);
-                                note_content_hash(&normalised, notebook_name) == remote_hash
+                                note_content_hash_titled(n, &remote.title, notebook_name)
+                                    == remote_hash
                             })
                     });
                 if let Some(existing_id) = existing {
@@ -2073,6 +2116,28 @@ mod tests {
         for bare in &store.notes[1..] {
             assert!(bare.tags.is_empty() && !bare.pinned && bare.attachments.is_empty());
         }
+    }
+
+    #[test]
+    fn chief0741_prefix_cache_single_entry_stays_coherent() {
+        // Single-entry cache: alternating prefixes and a
+        // record() between lookups must return exactly the
+        // uncached range answers, ascending.
+        let store = Store::new();
+        let known: BTreeMap<u64, String> = [
+            (3, "a-conflict-3".into()),
+            (1, "a-conflict-1".into()),
+            (2, "b-conflict-2".into()),
+            (4, "a-other".into()),
+        ]
+        .into();
+        let mut indexes = MergeIndexes::new(&store, &known);
+        assert_eq!(indexes.ids_with_sync_prefix("a-conflict-"), vec![1, 3]);
+        assert_eq!(indexes.ids_with_sync_prefix("b-conflict-"), vec![2]);
+        assert_eq!(indexes.ids_with_sync_prefix("a-conflict-"), vec![1, 3]);
+        indexes.record(5, "a-conflict-5", 0);
+        assert_eq!(indexes.ids_with_sync_prefix("a-conflict-"), vec![1, 3, 5]);
+        assert_eq!(indexes.ids_with_sync_prefix("b-conflict-"), vec![2]);
     }
 
     #[test]
