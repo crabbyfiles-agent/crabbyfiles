@@ -679,7 +679,7 @@ enum ClassChar {
 }
 
 fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    foundation::text::is_word_char(c)
 }
 
 fn class_item_matches(item: &ClassItem, c: char) -> bool {
