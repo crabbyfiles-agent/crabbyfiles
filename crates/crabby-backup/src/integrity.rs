@@ -1095,6 +1095,26 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_manifest_rel_path_first_wins() {
+        // Remy #2219 note pin: manifest text rejects duplicate
+        // file records (see manifest_rejects_duplicates...),
+        // but an in-memory manifest can still carry them, and
+        // every lookup -- `get` here, the repair index's
+        // `or_insert` -- must agree on first-match-wins.
+        let manifest = snap(
+            "s1",
+            100,
+            None,
+            vec![entry("0/a", 10, "aa"), entry("0/a", 99, "bb")],
+        )
+        .manifest;
+        let got = manifest.get("0/a").unwrap();
+        assert_eq!(got.size, 10);
+        assert_eq!(got.sha256_hex, "aa".repeat(32));
+        assert!(manifest.get("0/absent").is_none());
+    }
+
+    #[test]
     fn verify_flags_unlisted_files() {
         let (_tmp, job, _first, second) = two_snapshot_job();
         let dir = job.snapshots_dir().join(&second);

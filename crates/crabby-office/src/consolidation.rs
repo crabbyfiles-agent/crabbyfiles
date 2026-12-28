@@ -708,6 +708,21 @@ mod tests {
     }
 
     #[test]
+    fn consolidated_non_ascii_variants_stay_separate() {
+        // Remy #2219 note pin: grouping folds ASCII case only,
+        // so labels differing in a non-ASCII letter's case
+        // (É vs é) stay separate groups, while their ASCII
+        // letters still fold (CAFÉ groups with cafÉ).
+        let book =
+            ConsolidationBook::parse_spec("T", "sum", "North|CAFÉ|10;south|cafÉ|20;East|café|5")
+                .unwrap();
+        assert_eq!(
+            book.consolidated(),
+            vec![("CAFÉ".to_string(), 2, 30.0), ("café".to_string(), 1, 5.0),]
+        );
+    }
+
+    #[test]
     fn duplicates_and_bad_values_refuse() {
         let mut book = ConsolidationBook::demo();
         assert!(book.apply_record("North|Revenue|5").is_err());

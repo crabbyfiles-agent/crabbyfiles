@@ -11801,6 +11801,45 @@ mod tests {
     }
 
     #[test]
+    fn excluded_ancestor_chain_three_deep_kept_by_descendant() {
+        // Remy #2219 note pin: a kept empty directory three
+        // levels down keeps every excluded ancestor above it
+        // (build, build/a, build/a/b), not just its parent --
+        // the deepest-first kept-ancestor propagation must
+        // chain, and no junk file under them is kept.
+        let tmp = TempDir::new("excludes-deep-chain");
+        let src = tmp.path().join("documents");
+        write(&src.join("keep.txt"), "keep");
+        write(&src.join("build/junk.bin"), "junk");
+        write(&src.join("build/a/junk.bin"), "junk");
+        write(&src.join("build/a/b/junk.bin"), "junk");
+        fs::create_dir_all(src.join("build/a/b/inner")).unwrap();
+        let mut job = BackupJob::new("Documents", vec![src], tmp.path().join("backups"));
+        job.excludes = vec![
+            "build/".into(),
+            "build/a/".into(),
+            "build/a/b/".into(),
+            "!build/a/b/inner/".into(),
+        ];
+        let scan = scan_sources(&job).unwrap();
+        let dirs: Vec<&str> = scan.dirs.iter().map(|d| d.rel_path.as_str()).collect();
+        for want in [
+            "0-documents/build",
+            "0-documents/build/a",
+            "0-documents/build/a/b",
+            "0-documents/build/a/b/inner",
+        ] {
+            assert!(dirs.contains(&want), "{want} missing from {dirs:?}");
+        }
+        let files: Vec<&str> = scan
+            .files
+            .iter()
+            .map(|(f, _)| f.rel_path.as_str())
+            .collect();
+        assert_eq!(files, vec!["0-documents/keep.txt"]);
+    }
+
+    #[test]
     fn source_root_is_never_excluded_and_bad_patterns_fail_validation() {
         let tmp = TempDir::new("excludes-root");
         // A source root literally named like an exclude pattern

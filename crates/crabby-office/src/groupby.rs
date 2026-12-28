@@ -242,13 +242,37 @@ pub fn aggregate(agg: Agg, vals: &[CellValue], percent_base: &[CellValue]) -> Ce
         }
         Agg::ModeSngl => {
             // Most frequent; ties keep the first encountered,
-            // as Excel's MODE.SNGL does.
+            // as Excel's MODE.SNGL does. One counting pass:
+            // recounting the whole column per value was
+            // quadratic on large ranges. Keys are the float
+            // bits with -0.0 folded onto 0.0 (they compare
+            // equal); NaN never equals anything, not even
+            // itself, so it is skipped and can never be the
+            // mode, exactly as the recount behaved. First
+            // spelling and first-appearance order are kept,
+            // so a -0.0-first mode still returns -0.0.
+            let mut counts: std::collections::HashMap<u64, usize> =
+                std::collections::HashMap::new();
+            let mut order: Vec<f64> = Vec::new();
+            for n in &ns {
+                if n.is_nan() {
+                    continue;
+                }
+                let key = if *n == 0.0 { 0 } else { n.to_bits() };
+                match counts.get_mut(&key) {
+                    Some(count) => *count += 1,
+                    None => {
+                        counts.insert(key, 1);
+                        order.push(*n);
+                    }
+                }
+            }
             let mut best: Option<(f64, usize)> = None;
-            for (i, n) in ns.iter().enumerate() {
-                let count = ns.iter().filter(|m| *m == n).count();
+            for n in order {
+                let key = if n == 0.0 { 0 } else { n.to_bits() };
+                let count = counts[&key];
                 if count > 1 && best.is_none_or(|(_, c)| count > c) {
-                    let _ = i;
-                    best = Some((*n, count));
+                    best = Some((n, count));
                 }
             }
             match best {
@@ -1295,6 +1319,37 @@ mod tests {
         assert_eq!(aggregate(Agg::CountA, &with_err, &[]), n(2.0));
         assert_eq!(percent_of(&[n(1.0)], &[n(4.0)]), n(0.25));
         assert_eq!(percent_of(&[n(1.0)], &[n(0.0)]), err("#DIV/0!"));
+    }
+
+    #[test]
+    fn mode_sngl_counting_keeps_ties_zero_sign_and_nan() {
+        // Pinning for the one-pass count: ties keep the first
+        // encountered value, -0.0 and 0.0 are one value (first
+        // spelling returned), and NaN never counts.
+        assert_eq!(
+            aggregate(Agg::ModeSngl, &[n(2.0), n(1.0), n(1.0), n(2.0)], &[]),
+            n(2.0),
+            "tie keeps first encountered"
+        );
+        match aggregate(Agg::ModeSngl, &[n(-0.0), n(0.0), n(1.0)], &[]) {
+            CellValue::Number(v) => {
+                assert_eq!(v, 0.0);
+                assert!(v.is_sign_negative(), "first spelling -0.0 kept");
+            }
+            other => panic!("expected number, got {other:?}"),
+        }
+        assert_eq!(
+            aggregate(
+                Agg::ModeSngl,
+                &[n(f64::NAN), n(f64::NAN), n(5.0), n(5.0)],
+                &[]
+            ),
+            n(5.0)
+        );
+        assert_eq!(
+            aggregate(Agg::ModeSngl, &[n(f64::NAN), n(f64::NAN)], &[]),
+            err("#N/A")
+        );
     }
 
     #[test]

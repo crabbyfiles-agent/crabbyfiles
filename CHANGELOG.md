@@ -6,6 +6,38 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0041 cycle 2026-12-28 lane 4: Backup+Office+Store -- quadratic scans indexed, Remy #2219 pins
+
+Semantics-preserving throughout (AI-assisted,
+Roshan-directed); each site has a pinning test.
+
+- Remy #2219 cross-review pins: XLSX export sweep with
+  side-by-side multi-row merges, a gap column, and covered
+  values asserted absent from the package; duplicate
+  manifest `rel_path` first-wins; a three-deep
+  excluded-ancestor chain kept by a descendant directory;
+  non-ASCII consolidation labels staying separate under
+  ASCII-only folding.
+- `crabby-backup` drill history is indexed by point id in
+  one pass (latest decisive + latest overall, last record
+  winning timestamp ties) instead of rescanning every
+  record twice per snapshot point.
+- `crabby-office` XLSX/ODS style tables (fonts, fills,
+  xfs, dxfs, cell/column/CF styles) intern through hash
+  indexes mirroring first-insertion order instead of a
+  linear `position` scan per formatted cell; GROUPBY
+  `MODE.SNGL` counts in one pass (first-encountered ties,
+  -0.0/0.0 one value, NaN never counts) instead of
+  recounting the column per value.
+- `crabby-store` offline-bundle verification aggregates
+  per-volume counts/checked sums in one pass and reports
+  duplicated planned ids through a set, instead of
+  filtering all items per volume and scanning the
+  duplicates list per repeat; storage-usage recording
+  counts categories once instead of recounting the
+  caller-sized sizes list per entry, with bound-vs-
+  duplicate error precedence preserved.
+
 ### Chief 2341 cycle 2026-12-27 lane 5: Shell/Search/notifications -- quadratic and hostile-amplification bundle
 
 Semantics-preserving throughout (AI-assisted,

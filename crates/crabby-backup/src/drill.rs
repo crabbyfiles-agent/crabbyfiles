@@ -1338,12 +1338,34 @@ pub fn load_drill_history(job_dir: &std::path::Path) -> Vec<DrillRecord> {
 /// select a deleted snapshot; cadence from a deleted point's
 /// pass is honestly lost with the point.
 pub fn apply_drill_history(points: &mut [DrillPoint], records: &[DrillRecord]) {
+    // Index once: points are every snapshot of the job and
+    // records run to MAX_DRILL_HISTORY_ENTRIES, so rescanning
+    // all records (twice) per point was quadratic. Per point
+    // keep (latest decisive, latest overall); `>=` on
+    // replacement reproduces `max_by_key`, which returns the
+    // last of equally-maximal records.
+    let mut best: std::collections::HashMap<&str, (Option<&DrillRecord>, Option<&DrillRecord>)> =
+        std::collections::HashMap::new();
+    for record in records {
+        let slot = best.entry(record.point_id.as_str()).or_default();
+        if record.verdict != DrillOutcomeVerdict::Inconclusive
+            && slot
+                .0
+                .is_none_or(|cur| record.finished_unix >= cur.finished_unix)
+        {
+            slot.0 = Some(record);
+        }
+        if slot
+            .1
+            .is_none_or(|cur| record.finished_unix >= cur.finished_unix)
+        {
+            slot.1 = Some(record);
+        }
+    }
     for point in points.iter_mut() {
-        let mine = || records.iter().filter(|r| r.point_id == point.id);
-        let latest = mine()
-            .filter(|r| r.verdict != DrillOutcomeVerdict::Inconclusive)
-            .max_by_key(|r| r.finished_unix)
-            .or_else(|| mine().max_by_key(|r| r.finished_unix));
+        let latest = best
+            .get(point.id.as_str())
+            .and_then(|(decisive, overall)| decisive.or(*overall));
         if let Some(record) = latest {
             point.last_drill_unix = Some(record.finished_unix);
             point.last_drill_ok = match record.verdict {
@@ -1788,6 +1810,42 @@ mod tests {
         assert_eq!(points[0].last_drill_ok, Some(false));
         let plan = plan_drill(&points, &DrillPolicy::default(), NOW).unwrap();
         assert!(matches!(plan.due, DrillDue::RetryAfterFailure { .. }));
+    }
+
+    #[test]
+    fn apply_drill_history_index_keeps_ties_and_decisive_precedence() {
+        // Pinning for the one-pass index: equal timestamps keep
+        // the last record (max_by_key semantics), a decisive
+        // record outranks a later inconclusive one, an
+        // inconclusive-only point still shows its attempt,
+        // records for unknown points are dropped, and every
+        // point sharing an id is updated.
+        let mut points = vec![
+            point("a", 3),
+            point("a", 3),
+            point("b", 3),
+            point("c", 3),
+            point("d", 3),
+        ];
+        apply_drill_history(
+            &mut points,
+            &[
+                record("a", NOW - DAY, DrillOutcomeVerdict::Passed),
+                record("a", NOW - DAY, DrillOutcomeVerdict::Failed),
+                record("b", NOW - 2 * DAY, DrillOutcomeVerdict::Passed),
+                record("b", NOW - DAY, DrillOutcomeVerdict::Inconclusive),
+                record("c", NOW - DAY, DrillOutcomeVerdict::Inconclusive),
+                record("c", NOW - DAY, DrillOutcomeVerdict::Inconclusive),
+                record("ghost", NOW, DrillOutcomeVerdict::Passed),
+            ],
+        );
+        assert_eq!(points[0].last_drill_ok, Some(false), "last tie wins");
+        assert_eq!(points[1].last_drill_ok, Some(false), "duplicate id too");
+        assert_eq!(points[2].last_drill_unix, Some(NOW - 2 * DAY));
+        assert_eq!(points[2].last_drill_ok, Some(true));
+        assert_eq!(points[3].last_drill_unix, Some(NOW - DAY));
+        assert_eq!(points[3].last_drill_ok, None);
+        assert_eq!(points[4].last_drill_unix, None);
     }
 
     #[cfg(unix)]

@@ -626,26 +626,67 @@ fn num_fmt_id(fmt: NumFmt) -> u32 {
     }
 }
 
-/// Deduplicated style tables for `xl/styles.xml`.
+/// Intern `key` in a deduplicated style table: first
+/// insertion order (hence every emitted style id) is exactly
+/// what the old linear `position` scan produced, but lookup
+/// is hashed instead of rescanning the table per cell --
+/// with many distinct colours/formats that scan was
+/// quadratic in the formatted-cell count.
+fn intern_style<K: Eq + std::hash::Hash + Clone>(
+    table: &mut Vec<K>,
+    index: &mut HashMap<K, usize>,
+    key: K,
+) -> usize {
+    match index.get(&key) {
+        Some(&i) => i,
+        None => {
+            let i = table.len();
+            index.insert(key.clone(), i);
+            table.push(key);
+            i
+        }
+    }
+}
+
+/// Hashable spelling of a `CfStyle` (the model type carries
+/// no `Hash` derive): every field, in order.
+type CfStyleKey = (Option<u32>, Option<u32>, Option<bool>, Option<bool>);
+
+fn cf_style_key(style: &CfStyle) -> CfStyleKey {
+    (style.fill, style.ink, style.bold, style.italic)
+}
+
+/// Deduplicated style tables for `xl/styles.xml`, each with
+/// a hash index mirroring the table (see `intern_style`).
 #[derive(Default)]
 struct XlsxStyles {
     fonts: Vec<(bool, bool, Option<u32>)>,
+    font_index: HashMap<(bool, bool, Option<u32>), usize>,
     fills: Vec<Option<u32>>,
+    fill_index: HashMap<u32, usize>,
     xfs: Vec<(u32, usize, usize, bool)>, // numFmtId, fontId, fillId, align_right
+    xf_index: HashMap<(u32, usize, usize, bool), usize>,
     /// Differential formats: colour filters (Leap-18, with a
     /// sentinel preserving explicit no-fill/automatic) and
     /// conditional formatting (Leap-20, sentinel `None`).
     dxfs: Vec<(CfStyle, Option<(Option<u32>, bool)>)>,
+    dxf_index: HashMap<(CfStyleKey, Option<(Option<u32>, bool)>), usize>,
 }
 
 impl XlsxStyles {
     fn new() -> Self {
-        // Fills 0 and 1 are reserved (none / gray125).
+        // Fills 0 and 1 are reserved (none / gray125); they
+        // hold no colour, so the fill index starts empty and
+        // the first real fill still lands at id 2.
         Self {
             fonts: vec![(false, false, None)],
+            font_index: HashMap::from([((false, false, None), 0)]),
             fills: vec![None, None],
+            fill_index: HashMap::new(),
             xfs: vec![(0, 0, 0, false)],
+            xf_index: HashMap::from([((0, 0, 0, false), 0)]),
             dxfs: Vec::new(),
+            dxf_index: HashMap::new(),
         }
     }
 
@@ -675,32 +716,30 @@ impl XlsxStyles {
     }
 
     fn dxf_entry(&mut self, style: CfStyle, sentinel: Option<(Option<u32>, bool)>) -> usize {
-        let entry = (style, sentinel);
-        match self.dxfs.iter().position(|d| *d == entry) {
-            Some(i) => i,
+        let key = (cf_style_key(&style), sentinel);
+        match self.dxf_index.get(&key) {
+            Some(&i) => i,
             None => {
-                self.dxfs.push(entry);
-                self.dxfs.len() - 1
+                let i = self.dxfs.len();
+                self.dxf_index.insert(key, i);
+                self.dxfs.push((style, sentinel));
+                i
             }
         }
     }
 
     fn xf_index(&mut self, format: &CellFormat) -> usize {
         let font = (format.bold, format.italic, format.ink);
-        let font_id = match self.fonts.iter().position(|f| *f == font) {
-            Some(i) => i,
-            None => {
-                self.fonts.push(font);
-                self.fonts.len() - 1
-            }
-        };
+        let font_id = intern_style(&mut self.fonts, &mut self.font_index, font);
         let fill_id = match format.fill {
             None => 0,
-            Some(color) => match self.fills.iter().position(|f| *f == Some(color)) {
-                Some(i) => i,
+            Some(color) => match self.fill_index.get(&color) {
+                Some(&i) => i,
                 None => {
+                    let i = self.fills.len();
+                    self.fill_index.insert(color, i);
                     self.fills.push(Some(color));
-                    self.fills.len() - 1
+                    i
                 }
             },
         };
@@ -710,13 +749,7 @@ impl XlsxStyles {
             fill_id,
             format.align_right,
         );
-        match self.xfs.iter().position(|x| *x == xf) {
-            Some(i) => i,
-            None => {
-                self.xfs.push(xf);
-                self.xfs.len() - 1
-            }
-        }
+        intern_style(&mut self.xfs, &mut self.xf_index, xf)
     }
 
     fn xml(&self) -> String {
@@ -2345,8 +2378,25 @@ type OdsStyleMap = (String, String, String);
 #[derive(Default)]
 struct OdsStyles {
     cells: Vec<(CellFormat, Vec<OdsStyleMap>)>,
+    // Hash index over every CellFormat field (num_fmt by its
+    // distinct ECMA id) plus the style:map list; mirrors
+    // `cells` in first-insertion order (see `intern_style`).
+    cell_index: HashMap<
+        (
+            bool,
+            bool,
+            Option<u32>,
+            Option<u32>,
+            bool,
+            u32,
+            Vec<OdsStyleMap>,
+        ),
+        usize,
+    >,
     columns: Vec<String>,
+    column_index: HashMap<String, usize>,
     cf_styles: Vec<CfStyle>,
+    cf_index: HashMap<CfStyleKey, usize>,
 }
 
 impl OdsStyles {
@@ -2354,12 +2404,22 @@ impl OdsStyles {
         if *format == CellFormat::default() && maps.is_empty() {
             return None;
         }
-        let key = (*format, maps);
-        let idx = match self.cells.iter().position(|c| *c == key) {
-            Some(i) => i,
+        let key = (
+            format.bold,
+            format.italic,
+            format.fill,
+            format.ink,
+            format.align_right,
+            num_fmt_id(format.num_fmt),
+            maps.clone(),
+        );
+        let idx = match self.cell_index.get(&key) {
+            Some(&i) => i,
             None => {
-                self.cells.push(key);
-                self.cells.len() - 1
+                let i = self.cells.len();
+                self.cell_index.insert(key, i);
+                self.cells.push((*format, maps));
+                i
             }
         };
         Some(format!("ce{}", idx + 1))
@@ -2367,11 +2427,14 @@ impl OdsStyles {
 
     /// Applied style for a CF rule (`cfN`), deduplicated.
     fn cf_style(&mut self, style: &CfStyle) -> String {
-        let idx = match self.cf_styles.iter().position(|c| c == style) {
-            Some(i) => i,
+        let key = cf_style_key(style);
+        let idx = match self.cf_index.get(&key) {
+            Some(&i) => i,
             None => {
+                let i = self.cf_styles.len();
+                self.cf_index.insert(key, i);
                 self.cf_styles.push(*style);
-                self.cf_styles.len() - 1
+                i
             }
         };
         format!("cf{}", idx + 1)
@@ -2380,13 +2443,7 @@ impl OdsStyles {
     fn column_style(&mut self, px: f32) -> String {
         // Model widths are px at 96 dpi; ODF wants a length.
         let cm = format!("{:.3}cm", (px.clamp(16.0, 800.0) as f64) * 2.54 / 96.0);
-        let idx = match self.columns.iter().position(|w| *w == cm) {
-            Some(i) => i,
-            None => {
-                self.columns.push(cm);
-                self.columns.len() - 1
-            }
-        };
+        let idx = intern_style(&mut self.columns, &mut self.column_index, cm);
         format!("co{}", idx + 1)
     }
 
@@ -6646,6 +6703,117 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn xlsx_multirow_merges_gap_cell_and_covered_values_absent() {
+        // Remy #2219 note pin: side-by-side multi-row merges
+        // with a one-column gap. Covered values must be absent
+        // from the package entirely (not just unreferenced),
+        // the gap column and the row below the merges must
+        // survive (predecessor + expiry paths of the sweep).
+        let mut sheet = Sheet::new("Gapped");
+        sheet.set(CellAddr::new(0, 0), "left-anchor");
+        sheet.set(CellAddr::new(1, 0), "covered-b1");
+        sheet.set(CellAddr::new(0, 1), "covered-a2");
+        sheet.set(CellAddr::new(1, 1), "covered-b2");
+        sheet.set(CellAddr::new(2, 0), "gap-c1");
+        sheet.set(CellAddr::new(2, 1), "gap-c2");
+        sheet.set(CellAddr::new(3, 0), "right-anchor");
+        sheet.set(CellAddr::new(4, 0), "covered-e1");
+        sheet.set(CellAddr::new(3, 1), "covered-d2");
+        sheet.set(CellAddr::new(4, 1), "covered-e2");
+        sheet.set(CellAddr::new(0, 2), "below-left");
+        sheet.set(CellAddr::new(3, 2), "below-right");
+        assert!(sheet.merge_cells(CellAddr::new(0, 0), CellAddr::new(1, 1)));
+        assert!(sheet.merge_cells(CellAddr::new(3, 0), CellAddr::new(4, 1)));
+        let bytes = export_xlsx(&[sheet], 0);
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        assert!(
+            xml.contains(
+                "<mergeCells count=\"2\"><mergeCell ref=\"A1:B2\"/>\
+                 <mergeCell ref=\"D1:E2\"/></mergeCells>"
+            ),
+            "{xml}"
+        );
+        let shared = part(&bytes, "xl/sharedStrings.xml");
+        for kept in [
+            "left-anchor",
+            "right-anchor",
+            "gap-c1",
+            "gap-c2",
+            "below-left",
+            "below-right",
+        ] {
+            assert!(shared.contains(kept), "{kept} missing: {shared}");
+        }
+        for covered in [
+            "covered-b1",
+            "covered-a2",
+            "covered-b2",
+            "covered-e1",
+            "covered-d2",
+            "covered-e2",
+        ] {
+            assert!(
+                !shared.contains(covered) && !xml.contains(covered),
+                "{covered} leaked into the package"
+            );
+        }
+    }
+
+    #[test]
+    fn xlsx_and_ods_style_interning_keeps_first_insertion_ids() {
+        // Pinning for the hash-indexed style tables: many
+        // distinct fills intern once each in first-use order,
+        // a repeat reuses its id, and the reserved fills keep
+        // the first real fill at id 2.
+        let mut sheet = Sheet::new("Styled");
+        for i in 0..64u32 {
+            sheet.set(CellAddr::new(0, i), "x");
+            sheet.set_format(
+                CellAddr::new(0, i),
+                CellFormat {
+                    fill: Some(i),
+                    ..Default::default()
+                },
+            );
+        }
+        // Repeat of the first and last fills.
+        sheet.set(CellAddr::new(1, 0), "x");
+        sheet.set_format(
+            CellAddr::new(1, 0),
+            CellFormat {
+                fill: Some(0),
+                ..Default::default()
+            },
+        );
+        sheet.set(CellAddr::new(1, 1), "x");
+        sheet.set_format(
+            CellAddr::new(1, 1),
+            CellFormat {
+                fill: Some(63),
+                ..Default::default()
+            },
+        );
+        let bytes = export_xlsx(std::slice::from_ref(&sheet), 0);
+        let styles = part(&bytes, "xl/styles.xml");
+        assert!(styles.contains("<fills count=\"66\">"), "{styles}");
+        assert!(styles.contains("<cellXfs count=\"65\">"), "{styles}");
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        // Row-major interning: A1 (fill 0) is style 1 and B1
+        // repeats it; B2 (fill 63) is style 3 and A64, far
+        // below, repeats that same id.
+        assert!(xml.contains("<c r=\"A1\" s=\"1\""), "{xml}");
+        assert!(xml.contains("<c r=\"B1\" s=\"1\""), "{xml}");
+        assert!(xml.contains("<c r=\"B2\" s=\"3\""), "{xml}");
+        assert!(xml.contains("<c r=\"A64\" s=\"3\""), "{xml}");
+        // ODS cell styles intern the same way: 64 ceN styles,
+        // B1 reuses A1's ce1.
+        let ods = export_ods(&[sheet], 0);
+        let content = part(&ods, "content.xml");
+        assert!(content.contains("style:name=\"ce64\""), "{content}");
+        assert!(!content.contains("style:name=\"ce65\""), "{content}");
     }
 
     #[test]
