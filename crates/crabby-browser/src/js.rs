@@ -1885,7 +1885,8 @@ fn lex_depth(source: &str, template_depth: usize) -> Result<Vec<Tok>, String> {
 }
 
 /// Read one escape after a backslash. `None` for a line
-/// continuation (`\<newline>`), which produces no character
+/// continuation (backslash + LineTerminator: LF, CR, CRLF,
+/// U+2028, or U+2029), which produces no character
 /// (the old code recursed once per continuation -- a string
 /// of repeated continuations recursed ~256k deep in a
 /// 512 KiB script and overflowed the stack -- and wrongly
@@ -1895,7 +1896,14 @@ fn read_escape(chars: &[char], i: &mut usize) -> Result<Option<char>, String> {
         return Err("unterminated escape".into());
     };
     *i += 1;
-    if ch == '\n' {
+    if ch == '\n' || ch == '\u{2028}' || ch == '\u{2029}' {
+        return Ok(None);
+    }
+    if ch == '\r' {
+        // CRLF is one LineTerminator.
+        if chars.get(*i) == Some(&'\n') {
+            *i += 1;
+        }
         return Ok(None);
     }
     Ok(Some(match ch {
@@ -12652,6 +12660,14 @@ fn entries_append(
                 return combine_header_value(&mut slot.1, &value);
             }
         }
+        // Entry count capped like arrays: a hostile server
+        // sending unbounded distinct/Set-Cookie headers must
+        // not grow this list (or its linear combine scan)
+        // without bound. Callers building from the network
+        // ignore the refusal and keep what fit.
+        if entries.len() >= MAX_ARRAY {
+            return Err(throw_error("RangeError", "array cap exceeded".into()));
+        }
         entries.push((name, value));
         return Ok(());
     }
@@ -12680,6 +12696,9 @@ fn entries_append_headers_indexed(
             return combine_header_value(&mut entries[pos].1, &value);
         }
         index.insert(name.clone(), entries.len());
+    }
+    if entries.len() >= MAX_ARRAY {
+        return Err(throw_error("RangeError", "array cap exceeded".into()));
     }
     entries.push((name, value));
     Ok(())
@@ -24289,6 +24308,10 @@ mod tests {
         let source = format!("\"a{}b\"", "\\\n".repeat(100_000));
         let toks = lex(&source).unwrap();
         assert_eq!(toks[0], Tok::Str("ab".to_string()));
+        // Every LineTerminator form continues: CRLF (one
+        // terminator), CR, U+2028, U+2029.
+        let toks = lex("\"a\\\r\nb\\\rc\\\u{2028}d\\\u{2029}e\"").unwrap();
+        assert_eq!(toks[0], Tok::Str("abcde".to_string()));
     }
 
     #[test]

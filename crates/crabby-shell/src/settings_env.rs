@@ -533,15 +533,7 @@ pub struct ParsedEnv {
 }
 
 fn utf8_len(first: u8) -> usize {
-    if first < 0x80 {
-        1
-    } else if first >> 5 == 0b110 {
-        2
-    } else if first >> 4 == 0b1110 {
-        3
-    } else {
-        4
-    }
+    foundation::text::utf8_len(first)
 }
 
 fn esc(s: &str) -> String {
@@ -1288,5 +1280,28 @@ mod chief0311_tests {
         assert_eq!(parsed.set.get_in(Scope::System, "A"), Some("sys"));
         assert_eq!(parsed.set.get_in(Scope::User, "B"), Some("good"));
         assert_eq!(parsed.skipped, 2);
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5b_tests {
+    use super::*;
+
+    #[test]
+    fn chief1541_utf8_len_delegates_to_foundation() {
+        for (first, want) in [
+            (0x00u8, 1usize),
+            (0x7f, 1),
+            (0x80, 4),
+            (0xc2, 2),
+            (0xdf, 2),
+            (0xe0, 3),
+            (0xef, 3),
+            (0xf0, 4),
+            (0xff, 4),
+        ] {
+            assert_eq!(utf8_len(first), want, "{first:#x}");
+            assert_eq!(utf8_len(first), foundation::text::utf8_len(first));
+        }
     }
 }

@@ -279,6 +279,13 @@ pub fn parse_participants(raw: &str) -> ParticipantResult<Vec<Participant>> {
             continue;
         }
         let Some(p) = current.as_mut() else { continue };
+        // Whole-line cap before splitting/uppercasing: the
+        // value cap alone let a megabyte property name be
+        // cloned into an uppercase String, and unknown
+        // lines were preserved at unbounded length.
+        if line.len() > MAX_PARTICIPANT_FIELD_BYTES {
+            return Err(ParticipantError::FieldTooLarge);
+        }
         // Split NAME;PARAMS:value — params are not modelled here,
         // except that the raw line is preserved for unknown names.
         let Some((name_params, value)) = line.split_once(':') else {
@@ -331,6 +338,38 @@ pub fn parse_participants(raw: &str) -> ParticipantResult<Vec<Participant>> {
 pub fn write_participant(p: &Participant) -> ParticipantResult<String> {
     if p.uid.trim().is_empty() {
         return Err(ParticipantError::MissingUid);
+    }
+    // Mirror the parse caps on write: a hand-built
+    // participant must not emit unbounded fields/extras
+    // the parser would then refuse.
+    let fields = [
+        Some(p.uid.as_str()),
+        p.calendar_address.as_deref(),
+        p.email.as_deref(),
+        p.name.as_deref(),
+        p.summary.as_deref(),
+        p.description.as_deref(),
+        p.location.as_deref(),
+        p.geo.as_deref(),
+        p.color.as_deref(),
+        p.image.as_deref(),
+        p.contact.as_deref(),
+        p.url.as_deref(),
+        p.status.as_deref(),
+        p.created.as_deref(),
+        p.dtstamp.as_deref(),
+        p.last_modified.as_deref(),
+    ];
+    if fields
+        .into_iter()
+        .flatten()
+        .any(|f| f.len() > MAX_PARTICIPANT_FIELD_BYTES)
+        || p.extra.len() > 64
+        || p.extra
+            .iter()
+            .any(|e| e.len() > MAX_PARTICIPANT_FIELD_BYTES)
+    {
+        return Err(ParticipantError::FieldTooLarge);
     }
     let mut lines: Vec<String> = vec!["BEGIN:PARTICIPANT".to_string()];
     fn push(lines: &mut Vec<String>, name: &str, value: &str) {
@@ -613,5 +652,32 @@ mod tests {
         assert!(physical[1].starts_with(" \u{e9}"));
         assert!(physical.iter().all(|l| l.len() <= 75));
         assert!(!folded.ends_with("\r\n"));
+    }
+
+    #[test]
+    fn overlong_lines_and_write_fields_refused() {
+        // A megabyte property name is refused by the line
+        // cap, not cloned into an uppercase String.
+        let raw = format!(
+            "BEGIN:PARTICIPANT\nUID:p-1\n{}:x\nEND:PARTICIPANT\n",
+            "X".repeat(MAX_PARTICIPANT_FIELD_BYTES + 1)
+        );
+        assert_eq!(
+            parse_participants(&raw),
+            Err(ParticipantError::FieldTooLarge)
+        );
+        // Write mirrors the parse caps.
+        let p = Participant {
+            uid: "p-1".into(),
+            name: Some("n".repeat(MAX_PARTICIPANT_FIELD_BYTES + 1)),
+            ..Default::default()
+        };
+        assert_eq!(write_participant(&p), Err(ParticipantError::FieldTooLarge));
+        let p = Participant {
+            uid: "p-1".into(),
+            extra: vec!["X-A:1".into(); 65],
+            ..Default::default()
+        };
+        assert_eq!(write_participant(&p), Err(ParticipantError::FieldTooLarge));
     }
 }
