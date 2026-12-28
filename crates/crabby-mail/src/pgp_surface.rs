@@ -1053,11 +1053,9 @@ pub struct TrustRecord {
 pub const MAX_TRUST_RECORDS: usize = 4_096;
 
 fn escape_record_field(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('\t', "\\t")
-        .replace('\r', "\\r")
-        .replace('\n', "\\n")
+    // Same four escapes as foundation's replace chain; the
+    // tab/CR/LF replacements are independent of each other.
+    foundation::text::escape_field_replace_chain(value)
 }
 
 fn unescape_record_field(value: &str) -> String {
@@ -3683,5 +3681,12 @@ mod tests {
         });
         let warnings = recipient_trust_warnings(&ring, &["peer@example.com".into()], &records, NOW);
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn delegated_record_escape_pins_all_four_escapes() {
+        assert_eq!(escape_record_field("a\tb\nc\rd\\e"), "a\\tb\\nc\\rd\\\\e");
+        assert_eq!(escape_record_field("plain"), "plain");
+        assert_ne!(escape_record_field("\\t"), escape_record_field("\t"));
     }
 }

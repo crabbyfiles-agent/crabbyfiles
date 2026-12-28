@@ -64,6 +64,26 @@ are unchanged; each touched behavior has a pinning test.
   it per entry; display sanitizing skips the exact char
   count when the text fits the budget by bytes and
   bulk-copies clean runs between escapes.
+### Chief lane B 2026-12-27: shared UI/text engine -- row-slice atlas, single-pass bidi/segmentation, indexed a11y/focus/layout
+
+- Render scene atlas blits, glyph dedup and the 1px image
+  edge pad now copy/compare whole row slices (`copy_within`
+  for the pad) instead of per-pixel access and a heap
+  allocation per edge pixel. Bidi classifies once and slices
+  per paragraph (no per-paragraph `String`/re-classify);
+  grapheme segmentation is one streaming pass with carried
+  GB9c/GB11 lookback state; word boundaries cache the
+  previous classification; ligature lookup borrows a
+  contiguous glyph-id slice instead of allocating per
+  candidate length.
+- A11y surface sync and AT-SPI diff, focus tab-order/repair
+  and layout measure/arrange replace quadratic rescans with
+  hash indexes / a single retained measured tree; AT-SPI
+  flattening is iterative and depth-capped at 128 instead
+  of recursive. Exactness tests cover atlas rows/pad,
+  multi-paragraph bidi levels/order, deep-tree AT-SPI diff,
+  400-group tab order/repair, and deep/wide layout rects.
+
 ### Chief 1611 cycle 2026-12-27 lane 3: Backup+Office -- quadratic duplicate scans indexed, fold-once search
 
 - Every `entries[..i].iter().any(...)` prefix duplicate

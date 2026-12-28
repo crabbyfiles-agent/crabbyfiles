@@ -573,11 +573,8 @@ mod tests {
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
         for _ in 0..2_000 {
             // xorshift64*: deterministic, no new dependency.
-            state ^= state >> 12;
-            state ^= state << 25;
-            state ^= state >> 27;
-            let name =
-                POOL[(state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 59) as usize % POOL.len()];
+            let drawn = foundation::checksum::xorshift64star_next(&mut state);
+            let name = POOL[(drawn >> 59) as usize % POOL.len()];
             let expected = dedupe_file_name(name, &taken);
             taken.insert(expected.clone());
             assert_eq!(deduper.allocate(name), expected, "allocating {name:?}");

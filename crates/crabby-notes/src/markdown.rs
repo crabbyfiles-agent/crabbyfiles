@@ -2083,12 +2083,7 @@ mod tests {
             "|pipe| ",
         ];
         let mut state: u64 = 0x8490_2026_1221;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
+        let mut next = move || foundation::checksum::xorshift64_next(&mut state);
         for case in 0..64 {
             let mut src = String::new();
             if case % 4 == 0 {
