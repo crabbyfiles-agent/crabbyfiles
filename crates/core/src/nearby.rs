@@ -1445,14 +1445,7 @@ pub const CLASS_IN: u16 = 1;
 /// Truncate to at most `max` bytes on a char boundary (never
 /// split UTF-8 into a lossy label/value).
 fn truncate_bytes(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
-    }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    foundation::text::truncate_bytes(s, max)
 }
 
 fn encode_name(out: &mut Vec<u8>, name: &str) {
