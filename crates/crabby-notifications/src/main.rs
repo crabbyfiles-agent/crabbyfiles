@@ -570,13 +570,17 @@ impl App {
                 self.dialog = Dialog::None;
             }
         }
-        let apps: std::collections::HashSet<&str> = self
-            .center
-            .items()
-            .iter()
-            .map(|n| n.app_id.as_str())
-            .collect();
-        self.collapsed_groups.retain(|a| apps.contains(a.as_str()));
+        // Skip building the app-id set when nothing is
+        // collapsed (retain on an empty set is a no-op).
+        if !self.collapsed_groups.is_empty() {
+            let apps: std::collections::HashSet<&str> = self
+                .center
+                .items()
+                .iter()
+                .map(|n| n.app_id.as_str())
+                .collect();
+            self.collapsed_groups.retain(|a| apps.contains(a.as_str()));
+        }
     }
 
     /// Per-tick housekeeping: shared-store merge, expiry and

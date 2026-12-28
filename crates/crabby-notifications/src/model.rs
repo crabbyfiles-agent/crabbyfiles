@@ -2240,6 +2240,12 @@ impl Center {
     }
 
     pub(crate) fn prune_digest_to_live_at(&mut self, now_unix: Option<i64>) {
+        // Empty queue: the rebuild below would build an
+        // items-by-id map and permission flags (512 folds)
+        // on every tick to produce the same empty queue.
+        if self.digest.is_empty() {
+            return;
+        }
         // Rebuild each entry from its live item: a crafted
         // store row must not banner a forged title/app/urgency
         // for an item that was read, transient, or opted out.
@@ -2732,6 +2738,14 @@ impl Center {
     /// Like [`Center::expire_due`] but returns the expired ids,
     /// so the D-Bus server can emit `NotificationClosed` per id.
     pub fn expire_due_ids(&mut self, now_unix: i64) -> Vec<u64> {
+        // No-expiry tick (the common case, every event-loop
+        // iteration): do not move the whole inbox through a
+        // fresh Vec. History truncation to cap is preserved
+        // exactly as the empty-closed path performed it.
+        if !self.items.iter().any(|n| n.is_expired(now_unix)) {
+            self.history.truncate(self.history_cap());
+            return Vec::new();
+        }
         // Partition in one pass: remove(i) per expired item
         // plus a digest rescan per id were both quadratic at
         // the item cap. Survivor and closed order are the
@@ -4681,5 +4695,41 @@ mod lane4_tests {
         assert!(c.search(&format!("{}c", "a".repeat(60))).is_empty());
         assert_eq!(c.search("NEAR MATCH").len(), 1);
         assert!(c.search("near  match").is_empty());
+    }
+
+    #[test]
+    fn chief2341_tick_noops_preserve_state() {
+        let mut c = Center::default();
+        c.post(
+            NewNotification::new("mail", "Mail", "Hi", ""),
+            1_800_000_000,
+        )
+        .unwrap();
+        // Nothing expired: items untouched, ids empty.
+        assert!(c.expire_due_ids(1_800_000_100).is_empty());
+        assert_eq!(c.items().len(), 1);
+        assert_eq!(c.items()[0].title, "Hi");
+        // Empty digest delivers Empty without side effects.
+        assert!(matches!(
+            c.deliver_due_digest(1_800_000_100, false),
+            DigestOutcome::Empty
+        ));
+        assert_eq!(c.items().len(), 1);
+        // History over a lowered cap still truncates on a
+        // no-expiry tick, as the old empty-closed path did.
+        let id = c.items()[0].id;
+        c.dismiss(id, 1_800_000_200);
+        assert_eq!(c.history().len(), 1);
+        c.max_history = 1;
+        c.post(
+            NewNotification::new("mail", "Mail", "Two", ""),
+            1_800_000_300,
+        )
+        .unwrap();
+        let id2 = c.items()[0].id;
+        c.dismiss(id2, 1_800_000_400);
+        assert!(c.history().len() <= 1, "{:?}", c.history().len());
+        assert!(c.expire_due_ids(1_800_000_500).is_empty());
+        assert!(c.history().len() <= 1);
     }
 }
