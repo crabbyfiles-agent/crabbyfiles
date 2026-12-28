@@ -6,11 +6,91 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0211 cycle 2026-12-28 lane 5: Shell/Settings/Search/Notifications -- index quadratic scans, fold once
+
+AI-assisted, Roshan-directed. Semantics-preserving
+(output order, first-match, duplicate handling, and
+error order unchanged); no new dependencies.
+- `crabby-notifications` store merge: cross-kind id
+  collisions resolve through per-id first-occurrence
+  queues built once instead of up to four linear finds
+  over items+history per colliding id.
+- `crabby-shell` core: taskbar overflow displacement
+  pops a displaceable-slot stack and partitions by
+  binary search; desktop layout `place` builds the
+  in-grid occupied set once (full grid refuses up front,
+  out-of-grid saved cells never block), `resolve_cells`
+  uses a taken set with a monotonic cursor instead of
+  rescanning the whole u16 x u16 grid per unplaced icon,
+  and `prune`/`fit_to_grid` membership are sets.
+- `crabby-shell` settings: optional-feature install
+  plans and install marking use a first-feature-per-id
+  index; uninstall dependent closure walks a
+  reverse-dependency index with a membership set.
+  Family/speech profile validation is a single
+  folded-name-set pass, and add/remove/lookup fold the
+  candidate name once instead of per profile. Email
+  account and speech profile serialization dedupe with
+  fold-once hash-set inserts. Notification digest
+  parse/validate duplicate checks fold once
+  (insert-as-test), and notifications config parsing
+  folds each key once instead of once per dynamic
+  prefix plus once on match.
+- `crabby-quicksettings`: tray-pin serialization and
+  registered-items reply dedupe/stale checks use
+  membership sets instead of Vec contains rescans.
+- 10 new `chief0211` pinning tests: many cross-kind
+  merge collisions, taskbar displacement order,
+  out-of-grid/full-grid layout placement, contested
+  cell resolution, install-plan/uninstall-closure
+  order, family/speech folded-name duplicates and
+  twin removal, email dedup, digest duplicate
+  parse/validate, dynamic config-key folding, and
+  tray pin/registered-reply dedup order.
+### Chief 0211 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- index next quadratic scans
+(output order, first-match, and duplicate handling
+unchanged); no new dependencies. No fresh Remy
+must-fix residuals on #2231 (approve) or #2243
+(no comments) needed folding in.
+- `crabby-mail`: CardDAV multiget resolves fetched
+  cards through a first-card-per-href index instead
+  of scanning the listing per fetched card; pending
+  APPEND enqueue dedupes against a Message-ID set
+  (within-batch duplicates included, other accounts
+  unaffected); pending JMAP edit re-apply indexes
+  first message per (account, email id) instead of
+  scanning/re-parsing every message per edit (and
+  no longer clones the whole edit queue);
+  MULTISEARCH reply collection tracks folded mailbox
+  names in a set instead of re-folding every prior
+  mailbox per reply; snooze/follow-up assessment
+  indexes thread roots, subjects, and per-thread
+  reply candidates instead of rescanning messages
+  x thread nodes per follow-up.
+- `crabby-calendar`: reminder escalations resolve
+  state through a first-entry-per-key index instead
+  of scanning the escalation book per reminder.
+- `crabby-notes`: markdown-with-attachments and
+  ENEX imports resolve the imported note (and its
+  attachment records) through first-position
+  indexes extended as imports append, instead of
+  scanning the whole store per attachment/note.
+- New duplicate/edge pinning tests: duplicate
+  CardDAV listing/fetched hrefs (first card only),
+  within-batch vs cross-account APPEND dedupe,
+  duplicate JMAP identity (first message, destroy
+  skipped, queue order), duplicate message-id
+  subject (first wins), duplicate escalation key
+  (first entry wins), and duplicate recorded
+  attachment path (one record, stamped, copied
+  once). MULTISEARCH duplicate-mailbox refusal is
+  covered by the existing collect test.
+
 ### Chief 0211 cycle 2026-12-28 lane 4: Backup/Office/Store -- index quadratic scans
 
 AI-assisted, Roshan-directed. Semantics-preserving
 (output order, first-match, duplicate and tie handling
-unchanged); no new dependencies; 7 new pinning tests.
+unchanged); no new dependencies; 9 new pinning tests.
 
 - `crabby-backup` excludes: `diagnose` finds the next
   identical matcher in one reverse hash pass keyed by
@@ -22,7 +102,8 @@ unchanged); no new dependencies; 7 new pinning tests.
 - `crabby-office` DV manager: findings order rules and
   parse ranges once, with priority count/first indexes,
   instead of re-sorting per rule/pair/supplied cell and
-  re-parsing ranges per pair and cell. Master document
+  re-parsing ranges per pair and cell (hand-built
+  invalid-range panic reachability unchanged). Master document
   findings order once with order-count/first-name
   indexes. Subtotals group rows in one folded-key pass
   (first spelling wins) shared by the subtotal and
@@ -34,7 +115,6 @@ unchanged); no new dependencies; 7 new pinning tests.
 - `crabby-store` app detail: declaration plan collects
   the app's media/permissions/privacy in one pass per
   list instead of seven rescans for counts and lines.
-
 
 ### Chief 0141 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- index/bound quadratic scans
 

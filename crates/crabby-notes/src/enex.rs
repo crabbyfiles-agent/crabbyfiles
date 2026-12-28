@@ -1677,6 +1677,15 @@ pub fn import_enex_to_dir(
         warnings: parsed.warnings,
         ..Default::default()
     };
+    // First note position per id, indexed once and extended
+    // as imports append (see persist's markdown import):
+    // scanning the store per imported note was quadratic.
+    // A pre-existing duplicate id still resolves first.
+    let mut first_pos_by_id: HashMap<crate::model::Id, usize> =
+        HashMap::with_capacity(store.notes.len());
+    for (i, existing) in store.notes.iter().enumerate() {
+        first_pos_by_id.entry(existing.id).or_insert(i);
+    }
     for note in parsed.notes {
         let mut imported_attachments: Vec<ImportedAttachment> = Vec::new();
         let mut hashes: Vec<(String, String, String)> = Vec::new(); // (rel path, sha, mime)
@@ -1723,7 +1732,9 @@ pub fn import_enex_to_dir(
         );
         // import_into registers metadata; stamp the integrity
         // hash and true MIME from the bytes we just wrote.
-        if let Some(stored) = store.notes.iter_mut().find(|n| n.id == id) {
+        let note_pos = *first_pos_by_id.entry(id).or_insert(store.notes.len() - 1);
+        {
+            let stored = &mut store.notes[note_pos];
             // First hash wins (as the linear find did), indexed
             // so attachments x hashes is not quadratic.
             let mut hash_by_rel: HashMap<&str, (&str, &str)> = HashMap::new();

@@ -434,13 +434,17 @@ impl DvManagerBook {
         // rule count. Output order is unchanged: per rule
         // in priority order, duplicate/prompt/alert lines
         // then its overlap lines, then supplied cells.
-        // `parse_range(..).unwrap()` panics on a hand-built
-        // invalid range exactly as before.
+        // Ranges are kept as `Option`s and unwrapped only
+        // at the original pair/cell sites below, so panic
+        // reachability for a hand-built invalid range is
+        // exactly as before: a lone invalid entry with no
+        // supplied values never unwraps, while any pair
+        // or supplied cell still does. The pairwise
+        // overlap scan itself remains O(rules^2) cheap
+        // comparisons; parse-once is the saving.
         let ordered = self.ordered();
-        let ranges: Vec<((u64, u64), (u64, u64))> = ordered
-            .iter()
-            .map(|e| parse_range(&e.range).unwrap())
-            .collect();
+        let ranges: Vec<Option<((u64, u64), (u64, u64))>> =
+            ordered.iter().map(|e| parse_range(&e.range).ok()).collect();
         let mut priority_counts: std::collections::HashMap<u64, usize> =
             std::collections::HashMap::new();
         let mut priority_first: std::collections::HashMap<u64, usize> =
@@ -474,9 +478,9 @@ impl DvManagerBook {
                     e.id, e.alert
                 ));
             }
-            let (alo, ahi) = ranges[i];
             for (j, other) in ordered.iter().enumerate().skip(i + 1) {
-                let (blo, bhi) = ranges[j];
+                let (alo, ahi) = ranges[i].unwrap();
+                let (blo, bhi) = ranges[j].unwrap();
                 if alo.0 <= bhi.0 && blo.0 <= ahi.0 && alo.1 <= bhi.1 && blo.1 <= ahi.1 {
                     lines.push(format!(
                         "overlapping-ranges: rules {} ({}) and {} ({}) overlap",
@@ -489,7 +493,8 @@ impl DvManagerBook {
             for (addr, value) in &values {
                 let cell = parse_addr(addr).unwrap();
                 let mut covered = false;
-                for (e, (lo, hi)) in ordered.iter().zip(&ranges) {
+                for (e, range) in ordered.iter().zip(&ranges) {
+                    let (lo, hi) = range.unwrap();
                     if cell.0 >= lo.0 && cell.0 <= hi.0 && cell.1 >= lo.1 && cell.1 <= hi.1 {
                         covered = true;
                         match value_passes(&e.kind, &e.operand, value) {
@@ -864,6 +869,37 @@ mod tests {
         assert!(
             overlaps[2].contains("rules b") && overlaps[2].contains("and c ("),
             "{overlaps:?}"
+        );
+    }
+
+    #[test]
+    fn findings_single_hand_built_invalid_range_no_values_pin() {
+        // Remy residual on #2249: a lone hand-built entry
+        // whose range `parse_range` rejects, with no
+        // supplied values, has no overlap pair and no
+        // supplied cell, so findings must return its
+        // prompt/alert lines instead of panicking on an
+        // up-front unwrap (the pre-indexing behavior).
+        let book = DvManagerBook {
+            sheet: "S".into(),
+            values: String::new(),
+            entries: vec![DvManagerRule {
+                id: "bad".into(),
+                range: "Z9:A1".into(),
+                kind: "whole".into(),
+                operand: ">=1".into(),
+                priority: 1,
+                prompt: "no".into(),
+                alert: "none".into(),
+                blank: "no".into(),
+            }],
+        };
+        assert_eq!(
+            book.findings(),
+            vec![
+                "no-input-message: rule bad (Z9:A1) shows no prompt".to_string(),
+                "no-error-alert: rule bad (Z9:A1) accepts invalid entries silently".to_string(),
+            ]
         );
     }
 }

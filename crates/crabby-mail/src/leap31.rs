@@ -1739,25 +1739,56 @@ pub fn assess_reminders(
 ) -> ReminderAssessment {
     let refs: Vec<&Message> = messages.iter().collect();
     let plan = plan_threads_from_messages(&refs, &ThreadingConfig::default());
-    let mut root_of: Vec<(String, String, usize)> = Vec::new();
+    // Indexes built once: thread/subject lookups were linear
+    // scans per snooze/follow-up, and the thread-reply check
+    // rescanned every message x every thread node per
+    // follow-up. First node/message per id wins for
+    // thread_info/subject (as the finds did); a message id
+    // appearing under several roots still counts for each
+    // of them in the reply check (as the `any` did), with
+    // candidates kept in original message order.
+    let mut root_by_id: std::collections::HashMap<&str, (&str, usize)> =
+        std::collections::HashMap::new();
+    let mut roots_by_id: std::collections::HashMap<
+        &str,
+        std::collections::HashSet<&str>,
+    > = std::collections::HashMap::new();
     for thread in &plan.threads {
         let size = thread.nodes.iter().filter(|n| !n.placeholder).count();
         for node in &thread.nodes {
-            root_of.push((node.id.clone(), thread.root_id.clone(), size));
+            root_by_id
+                .entry(node.id.as_str())
+                .or_insert((thread.root_id.as_str(), size));
+            roots_by_id
+                .entry(node.id.as_str())
+                .or_default()
+                .insert(thread.root_id.as_str());
+        }
+    }
+    let mut subject_by_id: std::collections::HashMap<&str, &str> =
+        std::collections::HashMap::with_capacity(messages.len());
+    let mut messages_by_root: std::collections::HashMap<&str, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (i, m) in messages.iter().enumerate() {
+        subject_by_id
+            .entry(m.id.as_str())
+            .or_insert(m.subject.as_str());
+        if let Some(roots) = roots_by_id.get(m.id.as_str()) {
+            for root in roots {
+                messages_by_root.entry(root).or_default().push(i);
+            }
         }
     }
     let thread_info = |id: &str| -> (Option<String>, usize) {
-        root_of
-            .iter()
-            .find(|(mid, _, _)| mid == id)
-            .map(|(_, root, size)| (Some(root.clone()), *size))
+        root_by_id
+            .get(id)
+            .map(|(root, size)| (Some((*root).to_string()), *size))
             .unwrap_or((None, 1))
     };
     let subject_of = |id: &str| -> String {
-        messages
-            .iter()
-            .find(|m| m.id == id)
-            .map(|m| m.subject.clone())
+        subject_by_id
+            .get(id)
+            .map(|s| (*s).to_string())
             .unwrap_or_else(|| "(message not in store)".into())
     };
     let state_for = |due: i64, resurfaced: bool| -> ReminderState {
@@ -1789,7 +1820,7 @@ pub fn assess_reminders(
             },
         });
     }
-    let mine: Vec<String> = my_addresses
+    let mine: std::collections::HashSet<String> = my_addresses
         .iter()
         .map(|a| a.trim().to_ascii_lowercase())
         .collect();
@@ -1798,12 +1829,16 @@ pub fn assess_reminders(
         let header_reply = reply_for(follow, messages, my_addresses);
         let thread_reply = if header_reply.is_none() {
             root.as_ref().and_then(|root| {
-                messages.iter().find(|m| {
-                    m.id != follow.message_id
-                        && m.date_unix >= follow.sent_at_unix
-                        && !mine.contains(&m.from.email.trim().to_ascii_lowercase())
-                        && root_of.iter().any(|(mid, r, _)| mid == &m.id && r == root)
-                })
+                messages_by_root
+                    .get(root.as_str())
+                    .into_iter()
+                    .flatten()
+                    .map(|&i| &messages[i])
+                    .find(|m| {
+                        m.id != follow.message_id
+                            && m.date_unix >= follow.sent_at_unix
+                            && !mine.contains(&m.from.email.trim().to_ascii_lowercase())
+                    })
             })
         } else {
             None
@@ -2304,6 +2339,37 @@ mod tests {
         assert_eq!(id, "m3");
         assert!(until > NOW);
         assert!(label.contains("resurfaces with a badge"));
+    }
+
+    #[test]
+    fn reminders_duplicate_message_id_subject_first_wins() {
+        let first = msg(
+            "dup",
+            "sam@example.com",
+            "First subject",
+            NOW - 9000,
+            "h1@x",
+            None,
+        );
+        let second = msg(
+            "dup",
+            "sam@example.com",
+            "Second subject",
+            NOW - 8000,
+            "h2@x",
+            None,
+        );
+        let mut snoozed = SnoozeQueue::new();
+        snoozed.snooze("dup", NOW + 3600);
+        let a = assess_reminders(
+            &[first, second],
+            &snoozed,
+            &FollowUpQueue::new(),
+            &["ada@example.com"],
+            NOW,
+        );
+        assert_eq!(a.rows.len(), 1);
+        assert_eq!(a.rows[0].subject, "First subject");
     }
 
     #[test]

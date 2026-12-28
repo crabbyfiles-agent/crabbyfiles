@@ -116,10 +116,20 @@ pub fn unit_f64(value: u64) -> f64 {
     (value >> 11) as f64 / (1u64 << 53) as f64
 }
 
+/// Union-find root of `x` with path halving, matching the
+/// local `find` copies this replaces.
+pub fn union_find(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        adler32, adler32_chunked, below_max1, below_with, crc32, png_chunk, unit_f64,
+        adler32, adler32_chunked, below_max1, below_with, crc32, png_chunk, union_find, unit_f64,
         xorshift64_below, xorshift64_next, xorshift64star_next,
     };
 
@@ -213,6 +223,15 @@ mod tests {
         assert_eq!(unit_f64((1 << 11) - 1), 0.0);
         assert_eq!(unit_f64(1 << 63), 0.5);
         assert_eq!(unit_f64(u64::MAX), 1.0 - 1.0 / (1u64 << 53) as f64);
+    }
+
+    #[test]
+    fn union_find_pins_root_and_path_halving() {
+        let mut parent = vec![0, 0, 1, 2, 4];
+        assert_eq!(union_find(&mut parent, 3), 0);
+        assert_eq!(parent, vec![0, 0, 1, 1, 4]);
+        assert_eq!(union_find(&mut parent, 4), 4);
+        assert_eq!(union_find(&mut parent, 0), 0);
     }
 
     #[test]

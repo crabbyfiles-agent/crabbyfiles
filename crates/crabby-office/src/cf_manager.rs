@@ -428,8 +428,10 @@ impl CfManagerBook {
         // Parse each range once and order rule indices
         // (stable priority sort, exactly `ordered()`'s
         // order): the pairwise audit used to re-parse
-        // both ranges per pair. The pair lines themselves
-        // are output-sized and unchanged.
+        // both ranges per pair. The pairwise scan remains
+        // O(rules^2) cheap comparisons; parse-once is the
+        // saving, and the pair lines themselves are
+        // output-sized and unchanged.
         let parsed: Vec<Option<(u64, u64, u64, u64)>> = self
             .rules
             .iter()
@@ -849,5 +851,39 @@ mod tests {
         assert!(preview[2].contains("no rule matches"), "{preview:?}");
         let f = book.findings().join("\n");
         assert!(f.contains("invalid-ref: rule \"Broken\""), "{f}");
+    }
+
+    #[test]
+    fn findings_tied_priority_pair_order_pin() {
+        // Remy note on #2249: findings replicates
+        // `ordered()` as a stable priority sort over
+        // indices, so tied priorities must keep insertion
+        // order in every duplicate/overlap pair line.
+        // Insertion Zed(2), Alpha(1), Mid(1), Beta(2)
+        // orders as Alpha, Mid, Zed, Beta.
+        let book = CfManagerBook::parse_spec(
+            "W",
+            "Sheet1|",
+            "Zed|A1:B9|greater|5|0|2|no|grey;Alpha|A1:B9|greater|5|0|1|no|gold;Mid|A1:B9|greater|5|0|1|no|blue;Beta|A1:B9|greater|5|0|2|no|red",
+        )
+        .unwrap();
+        let overlap = |a: &str, b: &str| {
+            format!(
+                "overlap: rules {a:?} (A1:B9) and {b:?} (A1:B9) cover shared cells; priority order decides"
+            )
+        };
+        assert_eq!(
+            book.findings(),
+            vec![
+                "duplicate-priority: rules \"Alpha\" and \"Mid\" share priority 1".to_string(),
+                overlap("Alpha", "Mid"),
+                overlap("Alpha", "Zed"),
+                overlap("Alpha", "Beta"),
+                overlap("Mid", "Zed"),
+                overlap("Mid", "Beta"),
+                "duplicate-priority: rules \"Zed\" and \"Beta\" share priority 2".to_string(),
+                overlap("Zed", "Beta"),
+            ]
+        );
     }
 }
