@@ -1211,6 +1211,37 @@ fn refresh_timeouts(
     Ok(())
 }
 
+/// Write all of `buf`, refreshing the socket timeout to
+/// the remaining deadline before each single `write`.
+/// `TcpStream::write_all` loops on partial writes with the
+/// timeout value in force at each internal write's start,
+/// so a slow-reading peer accepting part of a record just
+/// before the deadline could stall the next internal write
+/// for the whole refreshed-at-start value past it — the
+/// write-side twin of drip-then-stall reads.
+fn write_all_deadline(
+    tcp: &TcpStream,
+    timeout: Option<Duration>,
+    deadline: Option<Instant>,
+    mut buf: &[u8],
+) -> Result<()> {
+    while !buf.is_empty() {
+        refresh_timeouts(tcp, timeout, deadline)?;
+        match (&*tcp).write(buf) {
+            Ok(0) => {
+                return Err(TlsClientError::Io(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole tls record",
+                )))
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(TlsClientError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
 /// Read one record. `Ok(None)` is a clean TCP EOF at a record boundary.
 fn read_record(
     tcp: &mut TcpStream,
@@ -1221,7 +1252,14 @@ fn read_record(
     let mut read = 0;
     while read < 5 {
         refresh_timeouts(tcp, timeout, deadline)?;
-        match tcp.read(&mut header[read..])? {
+        let n = match tcp.read(&mut header[read..]) {
+            Ok(n) => n,
+            // read_exact retried Interrupted internally;
+            // the manual loop must too.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(TlsClientError::Io(e)),
+        };
+        match n {
             0 => {
                 if read == 0 {
                     return Ok(None);
@@ -1250,7 +1288,12 @@ fn read_record(
     let mut filled = 0;
     while filled < len {
         refresh_timeouts(tcp, timeout, deadline)?;
-        match tcp.read(&mut fragment[filled..])? {
+        let n = match tcp.read(&mut fragment[filled..]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(TlsClientError::Io(e)),
+        };
+        match n {
             0 => {
                 return Err(TlsClientError::Io(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -1415,13 +1458,11 @@ impl TlsStream {
         if self.tx.sequence().saturating_add(1) >= self.suite.confidentiality_limit() {
             let update = encode_handshake(handshake_type::KEY_UPDATE, &[0]);
             let record = self.tx.encrypt(content_type::HANDSHAKE, &update)?;
-            refresh_timeouts(&self.tcp, self.op_timeout, self.deadline)?;
-            self.tcp.write_all(&record)?;
+            write_all_deadline(&self.tcp, self.op_timeout, self.deadline, &record)?;
             self.rotate_tx();
         }
         let record = self.tx.encrypt(inner_type, plaintext)?;
-        refresh_timeouts(&self.tcp, self.op_timeout, self.deadline)?;
-        self.tcp.write_all(&record)?;
+        write_all_deadline(&self.tcp, self.op_timeout, self.deadline, &record)?;
         Ok(())
     }
 
@@ -1787,8 +1828,12 @@ fn handshake(
         Some(server_name.to_string())
     };
     let mut client = TlsClient::with_options(sni, config.alpn.clone(), config.options.clone())?;
-    refresh_timeouts(&tcp, config.timeout, config.deadline)?;
-    tcp.write_all(&client.client_hello_record()?)?;
+    write_all_deadline(
+        &tcp,
+        config.timeout,
+        config.deadline,
+        &client.client_hello_record()?,
+    )?;
     tcp.flush()?;
 
     // --- ServerHello (plaintext handshake records; CCS may precede it)
@@ -1834,8 +1879,7 @@ fn handshake(
                         // middlebox-compat CCS may precede the real
                         // ServerHello; the loop skips it) and keep
                         // reading.
-                        refresh_timeouts(&tcp, config.timeout, config.deadline)?;
-                        tcp.write_all(&record)?;
+                        write_all_deadline(&tcp, config.timeout, config.deadline, &record)?;
                         tcp.flush()?;
                     }
                 }
@@ -1868,7 +1912,11 @@ fn handshake(
         ($alert:expr, $err:expr) => {{
             let record = tx.encrypt(content_type::ALERT, &[2, $alert]);
             if let Ok(record) = record {
-                let _ = tcp.write_all(&record);
+                // Best-effort, but deadline-bounded: past
+                // the deadline the helper errors before
+                // writing instead of blocking on the
+                // last-refreshed timeout.
+                let _ = write_all_deadline(&tcp, config.timeout, config.deadline, &record);
                 let _ = tcp.flush();
             }
             return Err($err);
@@ -2053,8 +2101,7 @@ fn handshake(
 
     // Middlebox-compat CCS, then our Finished under handshake keys.
     let ccs = encode_record(content_type::CHANGE_CIPHER_SPEC, &[1])?;
-    refresh_timeouts(&tcp, config.timeout, config.deadline)?;
-    tcp.write_all(&ccs)?;
+    write_all_deadline(&tcp, config.timeout, config.deadline, &ccs)?;
     let verify_data = finished_verify_data(
         suite,
         &schedule.client_handshake_traffic_secret,
@@ -2062,8 +2109,7 @@ fn handshake(
     );
     let finished = encode_handshake(handshake_type::FINISHED, &verify_data);
     let record = tx.encrypt(content_type::HANDSHAKE, &finished)?;
-    refresh_timeouts(&tcp, config.timeout, config.deadline)?;
-    tcp.write_all(&record)?;
+    write_all_deadline(&tcp, config.timeout, config.deadline, &record)?;
     tcp.flush()?;
 
     Ok(TlsStream {
