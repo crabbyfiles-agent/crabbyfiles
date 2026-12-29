@@ -3813,11 +3813,7 @@ pub fn is_system_plan_id(id: &str) -> bool {
 }
 
 fn on_off(b: bool) -> &'static str {
-    if b {
-        "on"
-    } else {
-        "off"
-    }
+    foundation::text::on_off(b)
 }
 
 /// Bluetooth radio effectively on: stored preference and not

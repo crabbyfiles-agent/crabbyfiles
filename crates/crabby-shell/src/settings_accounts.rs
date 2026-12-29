@@ -2056,11 +2056,7 @@ pub fn apply(settings: &mut AccountsSettings, id: &str) -> String {
 }
 
 fn on_off(b: bool) -> &'static str {
-    if b {
-        "on"
-    } else {
-        "off"
-    }
+    foundation::text::on_off(b)
 }
 
 // ---------------------------------------------------------------------
