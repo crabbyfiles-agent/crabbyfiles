@@ -97,12 +97,7 @@ fn finite_in16(value: f64, lo: f64, hi: f64) -> bool {
 }
 
 fn norm360_16(deg: f64) -> f64 {
-    let d = deg % 360.0;
-    if d < 0.0 {
-        d + 360.0
-    } else {
-        d
-    }
+    foundation::checksum::norm360(deg)
 }
 
 /// Signed smallest angular difference `a - b`, degrees in
