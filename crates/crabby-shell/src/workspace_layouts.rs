@@ -1595,10 +1595,7 @@ pub fn apply_plan_to_wm(plan: &RestorePlan, wm: &mut Wm) -> (usize, usize, usize
 // ---------------------------------------------------------------- import / export
 
 fn esc(s: &str) -> String {
-    s.replace('%', "%25")
-        .replace('\t', "%09")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_percent_field(s)
 }
 
 fn unesc(s: &str) -> String {
