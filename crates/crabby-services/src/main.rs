@@ -1031,6 +1031,10 @@ fn contains_secret(text: &str) -> bool {
             "turkey",
             "hockey",
             "jockey",
+            "lowkey",
+            "highkey",
+            "turnkey",
+            "hotkey",
         ] {
             if lower.contains(benign) {
                 lower = lower.replace(benign, "");
@@ -6573,6 +6577,13 @@ mod remy_1910_main_tests {
             "credentialdata:hunter2secret",
             "de_config_passe:hunter2secret",
             "magic_config_link:hunter2secret",
+            // Two-letter generative tails judge in the
+            // persist gate too.
+            "magicxy:hunter2secret",
+            "signedxy:hunter2secret",
+            "loginxy:hunter2secret",
+            "resetxy:hunter2secret",
+            "app.magicxy:hunter2secret",
         ] {
             assert!(contains_secret(input), "contains {input:?}");
         }
@@ -6614,6 +6625,20 @@ mod remy_1910_main_tests {
         ] {
             assert!(!contains_secret(&input), "benign contains {input:?}");
         }
+        // `demo` stands; padded benign *key words stand
+        // in the persist gate, middle-padded too.
+        assert!(!contains_secret("demo:banana"));
+        for word in [
+            "monkey", "donkey", "turkey", "hockey", "jockey", "lowkey", "highkey", "turnkey",
+            "hotkey",
+        ] {
+            for input in [
+                format!("{word}{}:banana", "x".repeat(60)),
+                format!("{}{word}{}:banana", "x".repeat(40), "x".repeat(40)),
+            ] {
+                assert!(!contains_secret(&input), "benign contains {input:?}");
+            }
+        }
         for input in [
             "https://api.example.com/v1",
             "api.example.com/v1",
@@ -6651,6 +6676,12 @@ mod remy_1910_main_tests {
             "depasse hunter2secret",
             "de_config_passe hunter2secret",
             "magic_config_link hunter2secret",
+            // Two-letter generative tails redact spaced.
+            "magicxy hunter2secret",
+            "signedxy hunter2secret",
+            "loginxy hunter2secret",
+            "resetxy hunter2secret",
+            "app.magicxy hunter2secret",
         ] {
             let out = redact_secrets(input);
             assert!(!out.contains("hunter2secret"), "{input} -> {out}");
@@ -6692,6 +6723,21 @@ mod remy_1910_main_tests {
         }
         let out = redact_secrets("monkey banana");
         assert!(out.contains("banana"), "{out}");
+        // `demo` and padded benign *key words stand spaced.
+        let out = redact_secrets("demo banana");
+        assert!(out.contains("banana"), "{out}");
+        for word in [
+            "monkey", "donkey", "turkey", "hockey", "jockey", "lowkey", "highkey", "turnkey",
+            "hotkey",
+        ] {
+            for input in [
+                format!("{word}{} banana", "x".repeat(60)),
+                format!("{}{word}{} banana", "x".repeat(40), "x".repeat(40)),
+            ] {
+                let out = redact_secrets(&input);
+                assert!(out.contains("banana"), "{input} -> {out}");
+            }
+        }
         for input in ["api.example.com banana"] {
             let out = redact_secrets(input);
             assert!(out.contains("banana"), "{input} -> {out}");

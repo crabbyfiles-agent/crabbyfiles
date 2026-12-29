@@ -1097,12 +1097,29 @@ pub fn separated_credential_key(k: &str) -> bool {
                         .filter(|h| h.as_bytes()[0] == first)
                         .any(|h| text.strip_prefix(h).is_some_and(|rest| rest.len() >= 2))
             };
+            // Benign-word occurrences cover their inner
+            // offsets: the `key` inside padded `monkey`
+            // must not arm the scan, while a credential
+            // word after the benign word
+            // (`secretarypassword`) starts outside the
+            // covered range and still judges.
+            let mut benign_covered = vec![false; seg.len()];
+            for h in BENIGN_HEADS {
+                for (start, _) in seg.match_indices(h) {
+                    benign_covered[start..start + h.len()].fill(true);
+                }
+            }
+            let covered = |start: usize| benign_covered.get(start).copied().unwrap_or(false);
             if let Some(head) = BENIGN_HEADS.iter().find(|h| seg.starts_with(**h)) {
                 let rest = &seg[head.len()..];
                 if VALUE_TAILS.iter().any(|t| rest.starts_with(t)) {
                     return 2;
                 }
-            } else if head_at(seg) || HEAD_WORDS.iter().any(|h| seg.ends_with(h)) {
+            } else if head_at(seg)
+                || HEAD_WORDS
+                    .iter()
+                    .any(|h| seg.ends_with(h) && !covered(seg.len() - h.len()))
+            {
                 // Head+tail at the start, or a credential
                 // word ending the mega-label
                 // (filler + `password`).
@@ -1113,11 +1130,9 @@ pub fn separated_credential_key(k: &str) -> bool {
             // either. Head-word table lookup per offset
             // is linear in the label (bounded head
             // length, no per-offset segment judgement);
-            // benign heads starting at an offset
-            // (`secretary`, `keyboard`, `author`,
-            // `tokenize` padded) stand via `head_at`.
+            // offsets inside a benign word stand.
             for start in 0..seg.len().saturating_sub(2) {
-                if seg.is_char_boundary(start) && head_at(&seg[start..]) {
+                if !covered(start) && seg.is_char_boundary(start) && head_at(&seg[start..]) {
                     return 2;
                 }
             }
@@ -1187,11 +1202,12 @@ pub fn separated_credential_key(k: &str) -> bool {
             // host label. The whole segment being a
             // unit word itself (`password` = pass+word)
             // is the exception above.
-            // A two-letter tail is not a value word
-            // (`demo` = de+mo stands; `depasse`,
-            // `magicdata` judge).
+            // Narrow demo exception only (`demo` =
+            // de+mo stands); other two-letter tails
+            // (`magicxy`, `signedxy`) still judge.
             if !whole_is_unit
-                && right.len() >= 3
+                && right.len() >= 2
+                && !(left == "de" && right == "mo")
                 && right.chars().all(|c| c.is_ascii_alphabetic())
                 && !segment_credential_key(&right)
             {
@@ -7500,6 +7516,13 @@ mod remy_1910_unitfiles_tests {
             "/bin/app de_config_passe:hunter2secret",
             "/bin/app magic_config_link:hunter2secret",
             "/bin/app magicdata/hunter2secret",
+            // Two-letter generative tails judge; only
+            // `demo` itself is exempt.
+            "/bin/app magicxy:hunter2secret",
+            "/bin/app signedxy:hunter2secret",
+            "/bin/app loginxy:hunter2secret",
+            "/bin/app resetxy:hunter2secret",
+            "/bin/app app.magicxy:hunter2secret",
         ] {
             let out = redact_exec(exec);
             assert!(!out.contains("hunter2secret"), "{exec} -> {out}");
@@ -7525,6 +7548,22 @@ mod remy_1910_unitfiles_tests {
         ] {
             let out = redact_exec(exec);
             assert!(out.contains(keep), "{exec} -> {out}");
+        }
+        // `demo` stands; padded benign *key words stand
+        // (inner `key` covered), middle-padded too.
+        let out = redact_exec("/bin/app demo:banana");
+        assert!(out.contains("banana"), "{out}");
+        for word in [
+            "monkey", "donkey", "turkey", "hockey", "jockey", "lowkey", "highkey", "turnkey",
+            "hotkey",
+        ] {
+            for exec in [
+                format!("/bin/app {word}{}:banana", "x".repeat(60)),
+                format!("/bin/app {}{word}{}:banana", "x".repeat(40), "x".repeat(40)),
+            ] {
+                let out = redact_exec(&exec);
+                assert!(out.contains("banana"), "{exec} -> {out}");
+            }
         }
         // Full foundation exact table pinned against the
         // fusion repair: every key the foundation judges
