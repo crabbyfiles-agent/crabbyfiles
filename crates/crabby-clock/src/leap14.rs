@@ -114,14 +114,8 @@ fn pow2_scale14(max_abs: f64) -> f64 {
 /// cancellation would have exposed it — `(1e17 + 1) -
 /// 1e17` summed to 0, not 1 — while the compensated pair
 /// keeps the unit term in the compensation.
-fn compensated_add14((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
-    let total = sum + x;
-    let error = if sum.abs() >= x.abs() {
-        (sum - total) + x
-    } else {
-        (x - total) + sum
-    };
-    (total, compensation + error)
+fn compensated_add14(state: (f64, f64), x: f64) -> (f64, f64) {
+    foundation::checksum::compensated_add(state, x)
 }
 
 /// Mean that stays accurate at both ends of the range:
