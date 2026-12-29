@@ -1,4 +1,4 @@
-//! Live-site compatibility probes (Roshan 2026-12-25): try modern
+//! Live-site compatibility probes: try modern
 //! JS-heavy sites — YouTube first — through our own fetch + parse
 //! path and report honestly what loads, what breaks, and which
 //! video/MSE/codec gaps block playback. No fake success: a probe
@@ -15,6 +15,11 @@ pub struct LiveSite {
 }
 
 pub const LIVE_SITES: &[LiveSite] = &[
+    LiveSite {
+        name: "example",
+        url: "https://example.com/",
+        expect_text: "documentation examples",
+    },
     LiveSite {
         name: "youtube",
         url: "https://www.youtube.com/",

@@ -134,7 +134,7 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::transport_security::{
     embedding_block, nosniff_block, referrer_header, Coep, Coop, EmbedMode, NosniffKind,
@@ -597,6 +597,15 @@ pub struct Document {
     /// `X-Frame-Options` from the document response, when
     /// a valid value arrived.
     pub x_frame_options: Option<XFrameOptions>,
+    /// Total wall-clock budget for this navigation's
+    /// subresource loads (external CSS/@import, webfonts,
+    /// external scripts, images). Serial per-resource fetches
+    /// on a modern page (dozens of TLS handshakes) otherwise
+    /// stall first paint for minutes; past the deadline,
+    /// remaining subresources fail by name and the page
+    /// renders with what arrived. `None` = no budget
+    /// (headless/test callers); the shell sets it per load.
+    pub subresource_deadline: Option<Instant>,
 }
 
 impl Document {
@@ -615,6 +624,12 @@ impl Document {
         if dppx.is_finite() && dppx > 0.0 {
             self.media_env.resolution_dppx = dppx;
         }
+    }
+
+    /// True when the navigation subresource budget is spent.
+    pub fn subresource_budget_exceeded(&self) -> bool {
+        self.subresource_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     /// Attach `Content-Security-Policy` response headers and
@@ -919,6 +934,7 @@ impl Document {
             sheets: &mut Vec<StyleSheet>,
             loaded: &mut usize,
             failed: &mut usize,
+            deadline: Option<Instant>,
         ) {
             let imports = std::mem::take(&mut sheet.imports);
             let mut imported_sheets: Vec<StyleSheet> = Vec::new();
@@ -955,6 +971,10 @@ impl Document {
                             continue;
                         }
                     };
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        *failed += 1;
+                        continue;
+                    }
                     match fetch_subresource_with_referrer(&url, source_url, referrer_policy) {
                         Ok(fetched)
                             if fetched.body.len() <= 512 * 1024
@@ -985,6 +1005,7 @@ impl Document {
                                 &mut sub_sheets,
                                 loaded,
                                 failed,
+                                deadline,
                             );
                             // The import's media condition and
                             // layer wrap the whole imported sheet,
@@ -1084,9 +1105,14 @@ impl Document {
                         &mut sheets,
                         &mut loaded,
                         &mut failed,
+                        self.subresource_deadline,
                     );
                 }
                 SheetSource::External(url, media, nonce, integrity, element_policy) => {
+                    if self.subresource_budget_exceeded() {
+                        failed += 1;
+                        continue;
+                    }
                     if loaded + failed >= 16 {
                         failed += 1;
                         continue;
@@ -1144,6 +1170,7 @@ impl Document {
                                 &mut sheets,
                                 &mut loaded,
                                 &mut failed,
+                                self.subresource_deadline,
                             );
                         }
                         _ => failed += 1,
@@ -1179,6 +1206,12 @@ impl Document {
         for (url, element_policy) in urls {
             if self.images.contains_key(&url) {
                 loaded += 1;
+                continue;
+            }
+            if self.subresource_budget_exceeded() {
+                self.image_errors
+                    .insert(url, "subresource time budget exceeded".into());
+                failed += 1;
                 continue;
             }
             if loaded + failed >= 32 {
@@ -1306,6 +1339,14 @@ impl Document {
                 self.webfont_errors.push((
                     face.family.clone(),
                     format!("webfont cap ({MAX_WEBFONTS}) reached"),
+                ));
+                failed += 1;
+                continue;
+            }
+            if self.subresource_budget_exceeded() {
+                self.webfont_errors.push((
+                    face.family.clone(),
+                    "subresource time budget exceeded".into(),
                 ));
                 failed += 1;
                 continue;
@@ -1897,6 +1938,7 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         coep: Coep::default(),
         permissions_policy: PermissionsPolicy::default(),
         x_frame_options: None,
+        subresource_deadline: None,
     }
 }
 
@@ -22106,6 +22148,26 @@ mod tests {
             fetched.body
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn subresource_budget_expired_skips_fetches() {
+        // Expired budget: external CSS and images fail by name
+        // without any network fetch (unroutable hosts would
+        // otherwise stall the load for the fetch timeout).
+        let mut doc = parse_html(
+            "<link rel=stylesheet href='https://invalid.example/x.css'>\
+             <img src='https://invalid.example/x.png' alt='x'><p>hi</p>",
+            "https://example.com/",
+        );
+        doc.subresource_deadline = Some(Instant::now() - Duration::from_millis(1));
+        assert!(doc.subresource_budget_exceeded());
+        assert_eq!(doc.load_external_stylesheets(), (0, 1));
+        assert_eq!(doc.load_images(), (0, 1));
+        assert!(doc
+            .image_errors
+            .values()
+            .any(|e| e.contains("subresource time budget")));
     }
 
     #[test]

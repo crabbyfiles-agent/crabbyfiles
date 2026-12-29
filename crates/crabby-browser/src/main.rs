@@ -71,6 +71,18 @@ fn chrome_h() -> f32 {
     tab_bar_h() + toolbar_h() + bookmarks_h()
 }
 
+fn subresource_deadline() -> Option<std::time::Instant> {
+    let ms: u64 = std::env::var("CRABBY_BROWSER_SUBRESOURCE_BUDGET_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(25_000);
+    if ms == 0 {
+        None
+    } else {
+        Some(std::time::Instant::now() + Duration::from_millis(ms))
+    }
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1761,6 +1773,15 @@ impl App {
                     // header policies intersect with them.
                     doc.referrer = std::mem::take(&mut self.pending_document_referrer);
                     doc.apply_response_security_headers(&fetched.headers);
+                    // Total subresource budget: serial CSS/font/
+                    // script/image fetches on modern pages can
+                    // otherwise stall first paint for minutes
+                    // (GitHub repo page measured >110s). Past the
+                    // budget the page renders with what arrived
+                    // and failures are named in page notes.
+                    // CRABBY_BROWSER_SUBRESOURCE_BUDGET_MS overrides
+                    // (0 = unlimited, for slow networks).
+                    doc.subresource_deadline = subresource_deadline();
                     // External CSS first (document order), then
                     // webfonts, scripts, then images.
                     doc.load_external_stylesheets();

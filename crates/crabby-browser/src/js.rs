@@ -20937,6 +20937,17 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
                     report.skipped += 1;
                     continue;
                 }
+                // Past the navigation budget, remaining scripts
+                // (inline execution included) are skipped by
+                // name; script CPU on modern pages otherwise
+                // stalls first paint as surely as fetches do.
+                if interp.doc.subresource_budget_exceeded() {
+                    report.skipped += 1;
+                    report.errors.push(
+                        "script skipped: subresource time budget exceeded".into(),
+                    );
+                    continue;
+                }
                 match script.type_attr.as_str() {
                     ""
                     | "text/javascript"
@@ -21038,6 +21049,13 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
                                 continue;
                             }
                         };
+                        if interp.doc.subresource_budget_exceeded() {
+                            report.skipped += 1;
+                            report
+                                .errors
+                                .push(format!("script {url}: subresource time budget exceeded"));
+                            continue;
+                        }
                         let policy = script.referrer_policy.unwrap_or(interp.doc.referrer_policy);
                         match fetch_subresource_with_referrer(
                             &url,

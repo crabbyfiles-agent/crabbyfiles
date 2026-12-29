@@ -6,6 +6,22 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Browser: modern-site matrix + subresource time budget
+
+AI-assisted. No new dependencies.
+
+- Live modern-site matrix measured and documented in
+  `docs/BROWSER_MODERN_SITES.md` (example.com, Wikipedia,
+  Hacker News readable; GitHub slow with broken layout;
+  YouTube skeleton only). `live_sites` probes now include
+  example.com.
+- Per-navigation total subresource budget (25 s default,
+  `CRABBY_BROWSER_SUBRESOURCE_BUDGET_MS`, 0 = unlimited):
+  external CSS/@import, webfonts, external scripts and
+  images fail by name past the budget instead of stalling
+  first paint for minutes on serial fetches.
+
+
 ### Browser: snapshot form-secret filter and header bounds
 
 AI-assisted. No new dependencies.
