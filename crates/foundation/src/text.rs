@@ -94,6 +94,18 @@ pub fn escape_colon_equals_field(s: &str) -> String {
         .replace('\n', "%0A")
 }
 
+/// Escape a field for a tab-separated line format: `%`, tab,
+/// newline, and carriage return become `%25`, `%09`, `%0A`,
+/// and `%0D`; every other character passes through. Percent
+/// is escaped first so an existing `%09` in the raw field
+/// cannot be mistaken for an escaped tab.
+pub fn escape_percent_field(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('\t', "%09")
+        .replace('\n', "%0A")
+        .replace('\r', "%0D")
+}
+
 /// Lowercase hex encoding, two digits per byte.
 pub fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -848,10 +860,10 @@ mod tests {
         argb_channels, bounded_field, bounded_join, canonical_i32_option, canonical_i64_option,
         canonical_u32_option, canonical_u64_len20_option, canonical_u64_option,
         canonical_usize_option, clamp_boundary, clean_line, escape_colon_equals_field,
-        escape_field, escape_field_replace_chain, escape_pipe_comma_field, escape_pipe_field,
-        find_bytes, finite_clamp, finite_in, fold_line, hex_encode, hex_val, is_format_char,
-        is_word_char, json_quote, money, nonnegative, on_off, one_of_field, pad_align, parse_bool,
-        parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
+        escape_field, escape_field_replace_chain, escape_percent_field, escape_pipe_comma_field,
+        escape_pipe_field, find_bytes, finite_clamp, finite_in, fold_line, hex_encode, hex_val,
+        is_format_char, is_word_char, json_quote, money, nonnegative, on_off, one_of_field,
+        pad_align, parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
         parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, positive, reject_duplicate,
         skip_ws, truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode,
         utf8_len, valid_object_path, valid_record_text, valid_record_text_short, valid_store_text,
@@ -1499,6 +1511,16 @@ mod tests {
         assert_eq!(escape_colon_equals_field("%3A"), "%253A");
         assert_eq!(escape_colon_equals_field("a\nb"), "a%0Ab");
         assert_eq!(escape_colon_equals_field("a\tb\rc"), "a\tb\rc");
+    }
+
+    #[test]
+    fn escape_percent_field_pins_percent_first() {
+        assert_eq!(escape_percent_field(""), "");
+        assert_eq!(escape_percent_field("plain"), "plain");
+        assert_eq!(escape_percent_field("a\tb\nc\rd"), "a%09b%0Ac%0Dd");
+        assert_eq!(escape_percent_field("100%"), "100%25");
+        assert_eq!(escape_percent_field("%09"), "%2509");
+        assert_eq!(escape_percent_field("a:b=c|d,e"), "a:b=c|d,e");
     }
 
     #[test]
