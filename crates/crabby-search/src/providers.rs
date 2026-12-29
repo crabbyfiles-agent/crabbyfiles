@@ -729,6 +729,12 @@ pub const MAX_CLIPBOARD_SNAPSHOT: usize = 1_000;
 /// cap times the entry cap would otherwise clone ~250 MiB
 /// of clipboard text into memory.
 pub const MAX_CLIPBOARD_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
+/// Bytes examined (sensitive/oversized included) per
+/// snapshot build: the accepted-bytes cap alone let a
+/// store of max-size sensitive entries multiply the
+/// multi-pass detector scan far past it, because
+/// rejected entries never advanced any budget.
+pub const MAX_CLIPBOARD_EXAMINED_BYTES: usize = 32 * 1024 * 1024;
 /// Body-match scan cap per entry (chars): title/keyword
 /// fuzzy still applies past it.
 const CLIPBOARD_BODY_SCAN_CHARS: usize = 65_536;
@@ -773,6 +779,7 @@ impl ClipboardProvider {
         let mut oversized = 0;
         let mut entries = Vec::new();
         let mut total_bytes = 0usize;
+        let mut examined_bytes = 0usize;
         // Scan past the snapshot cap like the store path:
         // sensitive/oversized strings must not crowd out
         // valid entries behind them.
@@ -782,6 +789,11 @@ impl ClipboardProvider {
             .enumerate()
         {
             if entries.len() >= MAX_CLIPBOARD_SNAPSHOT {
+                break;
+            }
+            examined_bytes = examined_bytes.saturating_add(text.len());
+            if examined_bytes > MAX_CLIPBOARD_EXAMINED_BYTES {
+                oversized += 1;
                 break;
             }
             if total_bytes.saturating_add(text.len()) > MAX_CLIPBOARD_SNAPSHOT_BYTES {
@@ -894,10 +906,16 @@ impl ClipboardProvider {
         let mut hidden = sensitive_dropped;
         let mut oversized = 0usize;
         let mut total_bytes = 0usize;
+        let mut examined_bytes = 0usize;
         // Bounded scan as well as bounded snapshot: entries
         // past the scan cap are neither shown nor counted.
         for entry in history.entries.iter().take(MAX_CLIPBOARD_SNAPSHOT_SCAN) {
             if entries.len() >= MAX_CLIPBOARD_SNAPSHOT {
+                break;
+            }
+            examined_bytes = examined_bytes.saturating_add(entry.text.len());
+            if examined_bytes > MAX_CLIPBOARD_EXAMINED_BYTES {
+                oversized += 1;
                 break;
             }
             if entry.text.len() > MAX_CLIPBOARD_ENTRY_BYTES
@@ -1487,9 +1505,31 @@ pub fn looks_sensitive(text: &str) -> bool {
     // below is an ASCII needle searched case-insensitively
     // in place (this runs per result item and per
     // clipboard entry, over text that can be large).
-    let is_format = |c: char| matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}');
-    let owned: std::borrow::Cow<'_, str> = if text.chars().any(is_format) {
-        std::borrow::Cow::Owned(text.chars().filter(|c| !is_format(*c)).collect())
+    // Canonicalise at least as aggressively as every
+    // surface that could reveal the text: display
+    // sanitisation strips the full `is_format_char` set
+    // and matching additionally drops combining marks
+    // and folds fullwidth/typographic spellings, so a
+    // credential disguised with any of those must be
+    // judged on the revealed form, not the disguised
+    // one. Case is preserved (AKIA/AIza heads are
+    // case-significant below).
+    fn canonical_char(c: char) -> Option<char> {
+        match c {
+            c if crate::model::is_format_char(c) => None,
+            '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}' | '\u{20d0}'..='\u{20ff}' => None,
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0),
+            '\u{2018}' | '\u{2019}' | '\u{02bc}' => Some('\''),
+            '\u{201c}' | '\u{201d}' => Some('"'),
+            '\u{2013}' | '\u{2014}' | '\u{2212}' => Some('-'),
+            '\u{00a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => {
+                Some(' ')
+            }
+            c => Some(c),
+        }
+    }
+    let owned: std::borrow::Cow<'_, str> = if text.chars().any(|c| canonical_char(c) != Some(c)) {
+        std::borrow::Cow::Owned(text.chars().filter_map(canonical_char).collect())
     } else {
         std::borrow::Cow::Borrowed(text)
     };
@@ -1567,10 +1607,19 @@ pub fn looks_sensitive(text: &str) -> bool {
     // `Bearer <long token>` / `Authorization: Basic <base64>`
     // headers. Every occurrence: a benign first "bearer x"
     // must not shield a real token later in the same text.
-    for scheme in ["bearer ", "basic "] {
+    for scheme in ["bearer", "basic"] {
         let mut from = 0;
         while let Some(pos) = find_ascii_case_insensitive(t.as_bytes(), scheme.as_bytes(), from) {
-            let token = t[pos + scheme.len()..].trim_start();
+            // Scheme and token may be separated by any
+            // whitespace run (tab/newline in a pasted
+            // header), not only a literal space; without
+            // a separator this is a different word.
+            let after = &t[pos + scheme.len()..];
+            if !after.starts_with(|c: char| c.is_whitespace()) {
+                from = pos + scheme.len();
+                continue;
+            }
+            let token = after.trim_start();
             let token = token
                 .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
                 .next()
@@ -1578,13 +1627,13 @@ pub fn looks_sensitive(text: &str) -> bool {
             let before = t[..pos].trim_end();
             let auth_context = ends_with_ascii_case_insensitive(before, "authorization:")
                 || ends_with_ascii_case_insensitive(before, "authorization")
-                || scheme == "bearer ";
+                || scheme == "bearer";
             if auth_context
                 && token.len() >= 12
                 && token.chars().all(|c| {
                     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '=')
                 })
-                && (scheme == "basic "
+                && (scheme == "basic"
                     || token.len() >= 16
                     || token.chars().any(|c| c.is_ascii_digit()))
             {
@@ -1599,7 +1648,23 @@ pub fn looks_sensitive(text: &str) -> bool {
         c.is_whitespace()
             || matches!(
                 c,
-                '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '<' | '>'
+                '"' | '\''
+                    | ','
+                    | ';'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '<'
+                    | '>'
+                    | '='
+                    | '&'
+                    | '?'
+                    | '|'
+                    | '\\'
+                    | '{'
+                    | '}'
+                    | '`'
             )
     }) {
         let token = token.trim_matches(|c| matches!(c, '.' | ':' | '='));
@@ -1666,6 +1731,49 @@ pub fn looks_sensitive(text: &str) -> bool {
                 return true;
             }
             from = pos + keyword.len();
+        }
+    }
+    // Assignment spellings generatively: keyword words
+    // joined by any of `-`/`_`/space (api-key, api key,
+    // x-api-key, access-token) or bare credential nouns
+    // (token/session), followed by `=`/`:` and a value.
+    // Judging only enumerated spellings let the same
+    // assignment evade by respelling its separator.
+    const ASSIGNMENT_KEYWORDS: &[&[&str]] = &[
+        &["api", "key"],
+        &["access", "token"],
+        &["auth", "token"],
+        &["password"],
+        &["secret"],
+        &["token"],
+        &["session"],
+    ];
+    for words in ASSIGNMENT_KEYWORDS {
+        let mut from = 0;
+        while let Some(pos) = find_ascii_case_insensitive(t.as_bytes(), words[0].as_bytes(), from) {
+            let mut rest = &t[pos + words[0].len()..];
+            let mut matched = true;
+            for word in &words[1..] {
+                rest = rest.trim_start_matches(['-', '_', ' ', '\t']);
+                if rest.len() >= word.len()
+                    && rest.as_bytes()[..word.len()].eq_ignore_ascii_case(word.as_bytes())
+                {
+                    rest = &rest[word.len()..];
+                } else {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                let rest = rest.trim_start_matches([' ', '\t', '"', '\'']);
+                if let Some(value) = rest.strip_prefix(['=', ':']) {
+                    let value = value.trim_start_matches([' ', '\t', '"', '\'']);
+                    if value.chars().next().is_some_and(|c| !c.is_whitespace()) {
+                        return true;
+                    }
+                }
+            }
+            from = pos + words[0].len();
         }
     }
     false
@@ -2120,6 +2228,28 @@ mod tests {
     use crate::model::Engine;
 
     const NOW: i64 = 1_797_372_330;
+
+    #[test]
+    fn looks_sensitive_respelling_pins() {
+        // Separator respellings of assignment keywords.
+        for t in [
+            "api-key=abc123",
+            "api key: abc123",
+            "x-api-key=abc123",
+            "access-token=abc123",
+            "token=abc123",
+            "session: abc123",
+        ] {
+            assert!(looks_sensitive(t), "{t}");
+        }
+        // Whitespace-run scheme separator; glued word is not a scheme.
+        assert!(looks_sensitive("Bearer\tabcdef0123456789"));
+        assert!(!looks_sensitive("bearerx abcdef0123456789"));
+        // Fullwidth + combining-mark disguise judged on revealed form.
+        assert!(looks_sensitive("\u{ff41}pi-key=abc123"));
+        assert!(looks_sensitive("pass\u{0301}word=abc123"));
+        assert!(!looks_sensitive("the token economy grew"));
+    }
 
     #[test]
     fn ranking_across_providers() {

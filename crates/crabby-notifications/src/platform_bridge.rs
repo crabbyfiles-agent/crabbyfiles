@@ -835,7 +835,7 @@ pub struct MacPayload {
 impl std::fmt::Debug for MacPayload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MacPayload")
-            .field("identifier", &self.identifier)
+            .field("identifier_len", &self.identifier.len())
             .field("title_len", &self.title.len())
             .field("body_len", &self.body.len())
             .field("category_identifier_len", &self.category_identifier.len())

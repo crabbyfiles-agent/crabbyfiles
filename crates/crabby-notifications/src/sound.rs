@@ -51,7 +51,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::model::{SoundDecision, Urgency};
+use crate::model::{sanitize_text, SoundDecision, Urgency};
 
 /// Chime sample rate (mono, signed 16-bit little-endian).
 pub const SAMPLE_RATE: u32 = 22_050;
@@ -137,10 +137,22 @@ pub fn valid_output_device(name: &str) -> bool {
 /// User volume / output-device selection for notification
 /// sound. Default is 100% on the player's default output,
 /// which reproduces the pre-settings playback plans exactly.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SoundSettings {
     pub volume_percent: u8,
     pub output_device: Option<String>,
+}
+
+/// Redacted: the output-device name can be private
+/// (a named headset/room) and must not ride into logs
+/// via a derived `Debug`.
+impl std::fmt::Debug for SoundSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SoundSettings")
+            .field("volume_percent", &self.volume_percent)
+            .field("output_device_set", &self.output_device.is_some())
+            .finish()
+    }
 }
 
 impl Default for SoundSettings {
@@ -241,7 +253,10 @@ impl SoundSettings {
         }
         if let Some(device) = &self.output_device {
             if device_applied {
-                parts.push(format!("on {device}"));
+                // Never name the device in a label that
+                // reaches logs/status: it can be private.
+                let _ = device;
+                parts.push("on the selected output".into());
             } else {
                 parts.push("default output (device selection unsupported here)".into());
             }
@@ -456,7 +471,7 @@ pub fn find_theme_sound(name: &str, roots: &[PathBuf]) -> Option<PathBuf> {
 /// on stdin, optional extra environment, optional private
 /// temp file the runner must create from `temp_bytes` first
 /// and delete afterwards. `via` is the honest human label.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PlayPlan {
     pub program: String,
     pub args: Vec<String>,
@@ -464,6 +479,21 @@ pub struct PlayPlan {
     pub env: Vec<(String, String)>,
     pub temp_file: Option<(PathBuf, Vec<u8>)>,
     pub via: String,
+}
+
+/// Redacted: argv/env/temp path and PCM/WAV bytes are
+/// payload, not log material.
+impl std::fmt::Debug for PlayPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlayPlan")
+            .field("program", &sanitize_text(&self.program, 64, false))
+            .field("args", &self.args.len())
+            .field("stdin_pcm_bytes", &self.stdin_pcm.as_ref().map(Vec::len))
+            .field("env", &self.env.len())
+            .field("temp_bytes", &self.temp_file.as_ref().map(|(_, b)| b.len()))
+            .field("via", &sanitize_text(&self.via, 128, false))
+            .finish()
+    }
 }
 
 fn is_wav(path: &Path) -> bool {
@@ -1041,11 +1071,22 @@ impl SoundRunner for OsRunner {
                 return Err(e);
             }
         };
-        std::thread::spawn(move || {
+        // Builder::spawn, not thread::spawn: thread
+        // creation failure must not panic in the
+        // notification path or leak the in-flight count
+        // (wedging the player cap) and the child/temp
+        // file. On failure, finish (kill/wait/clean) on
+        // this thread and report honestly.
+        match std::thread::Builder::new().spawn(move || {
             let _ = finish_plan(child, plan);
             IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
-        });
-        Ok(via)
+        }) {
+            Ok(_) => Ok(via),
+            Err(e) => {
+                IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+                Err(format!("could not start sound reaper thread: {e}"))
+            }
+        }
     }
 
     fn run_blocking(&mut self, plan: PlayPlan) -> Result<String, String> {
@@ -1059,7 +1100,7 @@ impl SoundRunner for OsRunner {
 /// What the engine did with one decision. Labels are honest:
 /// `Played` names the player that was started, everything
 /// else says why nothing was heard.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SoundOutcome {
     Played { via: String },
     Coalesced,
@@ -1069,15 +1110,50 @@ pub enum SoundOutcome {
     Failed(String),
 }
 
+/// Redacted: via/why/error text can carry device
+/// names, paths, or sender-influenced strings.
+impl std::fmt::Debug for SoundOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SoundOutcome::Played { via } => f
+                .debug_struct("Played")
+                .field("via_chars", &via.chars().take(10_000).count())
+                .finish(),
+            SoundOutcome::Coalesced => f.write_str("Coalesced"),
+            SoundOutcome::Silent(why) => f
+                .debug_tuple("Silent")
+                .field(&why.chars().take(10_000).count())
+                .finish(),
+            SoundOutcome::Disabled => f.write_str("Disabled"),
+            SoundOutcome::NoPlayer => f.write_str("NoPlayer"),
+            SoundOutcome::Failed(e) => f
+                .debug_tuple("Failed")
+                .field(&e.chars().take(10_000).count())
+                .finish(),
+        }
+    }
+}
+
 impl SoundOutcome {
     pub fn label(&self) -> String {
+        // Sanitise/cap inside the label itself, like
+        // sibling labels: producers are not the only
+        // source (hand-built/restored decisions, runner
+        // errors), and raw interpolation let control/
+        // bidi text forge log/status lines unboundedly.
         match self {
-            SoundOutcome::Played { via } => format!("sound started ({via})"),
+            SoundOutcome::Played { via } => {
+                format!("sound started ({})", sanitize_text(via, 160, false))
+            }
             SoundOutcome::Coalesced => "sound coalesced with the previous notification".into(),
-            SoundOutcome::Silent(why) => format!("no sound ({why})"),
+            SoundOutcome::Silent(why) => {
+                format!("no sound ({})", sanitize_text(why, 160, false))
+            }
             SoundOutcome::Disabled => "sound disabled (--no-sound or environment)".into(),
             SoundOutcome::NoPlayer => "sound allowed but no allowlisted player on this host".into(),
-            SoundOutcome::Failed(e) => format!("sound failed: {e}"),
+            SoundOutcome::Failed(e) => {
+                format!("sound failed: {}", sanitize_text(e, 160, false))
+            }
         }
     }
 }

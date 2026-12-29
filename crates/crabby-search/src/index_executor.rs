@@ -448,6 +448,13 @@ fn scan_root_with_pending_cap(
         root_dir.identity(),
         PreparedExclusionLabel::default(),
     )];
+    // Examined-children budget: skipped children
+    // (symlinks, excluded, errors) never advanced the
+    // accepted-entry cap, so many directories of
+    // skipped names multiplied listing/lstat work far
+    // past every cap.
+    let mut examined_children = 0usize;
+    const MAX_EXAMINED_CHILDREN: usize = 1_000_000;
     while let Some((dir_path, rel, depth, identity, rel_label)) = stack.pop() {
         // Breadth bound: millions of empty dirs must not keep
         // the walk (and stack) growing past the entry cap.
@@ -485,6 +492,11 @@ fn scan_root_with_pending_cap(
         // Deterministic order regardless of FS enumeration.
         children.sort_by(|a, b| a.0.cmp(&b.0));
         for (name_os, _file_type) in children {
+            examined_children += 1;
+            if examined_children > MAX_EXAMINED_CHILDREN {
+                report.truncated = true;
+                return report;
+            }
             if report.entries.len() >= MAX_SCAN_ENTRIES {
                 report.truncated = true;
                 return report;
@@ -1753,6 +1765,10 @@ fn root_signature_excluding(
     };
     let prefixes = root_context_prefixes(label, root, exclusions);
     let mut out: Vec<(String, i64)> = Vec::new();
+    // Examined-children budget: per-directory listing
+    // caps multiplied by the directory cap let one poll
+    // stat millions of skipped children.
+    let mut examined_children = 0usize;
     // Pending stack is capped like the scan's: signature
     // polling runs on a timer and must not allocate for a
     // hostile tree. Past the cap the signature is partial
@@ -1802,6 +1818,10 @@ fn root_signature_excluding(
         let mut children = listing.entries;
         children.sort_by(|a, b| a.0.cmp(&b.0));
         for (name_os, _) in children {
+            examined_children += 1;
+            if examined_children > 262_144 {
+                break;
+            }
             let Ok(meta) = dir.child_metadata(&name_os) else {
                 continue;
             };
@@ -1896,6 +1916,7 @@ fn collect_watch_dirs_labeled(
     };
     let mut out: Vec<PathBuf> = Vec::new();
     let mut truncated = false;
+    let mut examined_children = 0usize;
     // (display path, open path under the resolved root,
     // relative path, depth, identity at listing). Pending
     // entries are capped by the budget itself: more
@@ -1951,6 +1972,11 @@ fn collect_watch_dirs_labeled(
         let mut children = listing.entries;
         children.sort_by(|a, b| a.0.cmp(&b.0));
         for (name_os, _) in children {
+            examined_children += 1;
+            if examined_children > 262_144 {
+                truncated = true;
+                break;
+            }
             let Ok(meta) = dir.child_metadata(&name_os) else {
                 truncated = true;
                 continue;
