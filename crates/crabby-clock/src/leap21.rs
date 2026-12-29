@@ -88,14 +88,8 @@ fn ok21(value: f64) -> Option<f64> {
 /// each addition, so thousands of terms below half the
 /// running total's spacing are kept instead of vanishing
 /// (proof 35).
-fn compensated_add21((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
-    let total = sum + x;
-    let error = if sum.abs() >= x.abs() {
-        (sum - total) + x
-    } else {
-        (x - total) + sum
-    };
-    (total, compensation + error)
+fn compensated_add21(state: (f64, f64), x: f64) -> (f64, f64) {
+    foundation::checksum::compensated_add(state, x)
 }
 
 /// Product of `numerators` over product of `denominators`,
