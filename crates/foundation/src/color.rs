@@ -549,6 +549,15 @@ impl Color {
     }
 }
 
+/// Convert one sRGB channel (`0.0..=1.0`) to linear light.
+pub fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 impl Default for Color {
     fn default() -> Self {
         Color::TRANSPARENT
@@ -804,5 +813,13 @@ mod tests {
             Color::from_css("rgb(2.55e2,0,0)"),
             Some(Color::rgb(255, 0, 0))
         );
+    }
+
+    #[test]
+    fn srgb_to_linear_pins() {
+        assert_eq!(srgb_to_linear(0.0), 0.0);
+        assert!((srgb_to_linear(0.04045) - 0.04045 / 12.92).abs() < 1e-9);
+        assert!((srgb_to_linear(0.5) - 0.214_041_14).abs() < 1e-7);
+        assert!((srgb_to_linear(1.0) - 1.0).abs() < 1e-7);
     }
 }
