@@ -817,7 +817,7 @@ fn le_u64(bytes: &[u8], at: usize) -> Option<u64> {
 }
 
 fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    foundation::checksum::le_u32(bytes, at)
 }
 
 fn utf16le_path(bytes: &[u8]) -> Option<String> {
