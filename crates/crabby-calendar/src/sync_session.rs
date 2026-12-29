@@ -313,15 +313,36 @@ impl SyncSession {
     }
 
     pub fn deserialize(text: &str) -> Result<SyncSession, String> {
+        // Bounds like the sibling state parsers: this text
+        // rides inside the store file, and a crafted store
+        // otherwise expands millions of tiny records into
+        // map entries (each UID stored twice) on load.
+        const MAX_SYNC_SESSION_BYTES: usize = 16 * 1024 * 1024;
+        const MAX_SYNC_SESSION_RECORDS: usize = 100_000;
+        if text.len() > MAX_SYNC_SESSION_BYTES {
+            return Err(format!(
+                "sync session exceeds the {MAX_SYNC_SESSION_BYTES}-byte cap"
+            ));
+        }
         let mut lines = text.lines();
         match lines.next() {
             Some("crabby-caldav-sync\tv1") => {}
-            other => return Err(format!("bad sync header {other:?}")),
+            other => {
+                let shown: String = other.unwrap_or_default().chars().take(64).collect();
+                return Err(format!("bad sync header {shown:?}"));
+            }
         }
         let mut session = SyncSession::new();
+        let mut records = 0usize;
         for (i, line) in lines.enumerate() {
             if line.is_empty() {
                 continue;
+            }
+            records += 1;
+            if records > MAX_SYNC_SESSION_RECORDS {
+                return Err(format!(
+                    "sync session has more than {MAX_SYNC_SESSION_RECORDS} records"
+                ));
             }
             let f: Vec<&str> = line.split('\t').collect();
             let at = |m: String| format!("sync line {}: {m}", i + 2);
@@ -371,7 +392,10 @@ impl SyncSession {
                         local_deleted: f[3] == "1",
                     });
                 }
-                other => return Err(at(format!("unknown record {other:?}"))),
+                other => {
+                    let shown: String = other.chars().take(64).collect();
+                    return Err(at(format!("unknown record {shown:?}")));
+                }
             }
         }
         Ok(session)
@@ -379,7 +403,6 @@ impl SyncSession {
 }
 
 use crate::reminders::{escape, unescape};
-
 
 #[cfg(test)]
 mod tests {
@@ -544,5 +567,27 @@ mod tests {
         let old = SyncSession::deserialize("crabby-caldav-sync\tv1\nfailures\t0\n").unwrap();
         assert!(!old.needs_full_listing);
         assert!(!old.sync_unsupported);
+    }
+
+    #[test]
+    fn deserialize_bounds_records_and_bytes() {
+        // Benign neighbour round-trips.
+        let text = seeded().serialize();
+        assert!(SyncSession::deserialize(&text).is_ok());
+        // Record flood: millions of tiny records in a
+        // crafted store must refuse, not expand into maps.
+        let mut flood = String::from("crabby-caldav-sync\tv1\n");
+        for i in 0..100_001 {
+            flood.push_str(&format!("hash\tu{i}\th\n"));
+        }
+        let err = SyncSession::deserialize(&flood).unwrap_err();
+        assert!(err.contains("records"), "{err}");
+        // Byte flood refuses before parsing.
+        let huge = format!("crabby-caldav-sync\tv1\n{}", "x".repeat(16 * 1024 * 1024));
+        assert!(SyncSession::deserialize(&huge).is_err());
+        // Error echoes are snippets, not whole hostile lines.
+        let bad = format!("{}\n", "y".repeat(10_000));
+        let err = SyncSession::deserialize(&bad).unwrap_err();
+        assert!(err.len() < 200, "{err}");
     }
 }
