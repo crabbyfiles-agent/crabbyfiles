@@ -154,6 +154,22 @@ pub const MAX_SCRIPTS: usize = 64;
 pub const MAX_SCRIPT_BYTES: usize = 512 * 1024;
 const MAX_STRING: usize = 1024 * 1024;
 const MAX_ARRAY: usize = 1_000_000;
+/// Realistic header bounds, applied on every path that
+/// builds a header list (Headers construction, Response /
+/// Request objects, fetch init, and the append/set
+/// methods): at most 10,000 entries and 4 MiB of name+value
+/// bytes in total. Real servers and clients stay far below
+/// both (typical limits are ~100 fields and tens of KiB);
+/// the bounds exist so a hostile response head or pair
+/// list cannot make construction scan, clone, or retain
+/// unbounded header state in one synchronous call. Past a
+/// bound the extra header is refused with a catchable
+/// `RangeError` (script construction/mutation) or dropped
+/// keeping what fit (network/init builders, which ignore
+/// the refusal as before). Labeled limit: this is stricter
+/// than the Fetch spec, which sets no header count cap.
+const MAX_HEADER_ENTRIES: usize = 10_000;
+const MAX_HEADER_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 /// Retained console output bounds. Console lines are kept
 /// for the shell/report, so an uncapped `console.log` loop
 /// over a cap-sized string retained gigabytes well inside
@@ -6730,8 +6746,15 @@ impl<'d> Interp<'d> {
             "Headers" => {
                 let mut entries: Vec<(String, String)> = Vec::new();
                 let mut index: HashMap<String, usize> = HashMap::new();
+                let mut total_bytes = 0usize;
                 for (name, value) in pairs_from_init(&arg0).map_err(type_error)? {
-                    entries_append_headers_indexed(&mut entries, &mut index, &name, &value)?;
+                    entries_append_headers_indexed(
+                        &mut entries,
+                        &mut index,
+                        &mut total_bytes,
+                        &name,
+                        &value,
+                    )?;
                 }
                 make_entry_list(EntryListKind::Headers, entries)
             }
@@ -12608,12 +12631,31 @@ fn entry_pair_valid(item: &Value) -> bool {
     matches!(item, Value::Array(pair) if pair.borrow().len() >= 2)
 }
 
-fn entry_list_store(this: &Value, entries: &[(String, String)]) {
+fn entry_list_store(this: &Value, entries: &[(String, String)], kind: EntryListKind) {
     if let Value::Object(pairs) = this {
         let value = Value::arr(
             entries
                 .iter()
-                .map(|(k, v)| Value::arr(vec![Value::Str(k.clone()), Value::Str(v.clone())]))
+                .enumerate()
+                .map(|(seq, (k, v))| {
+                    // Headers pairs carry a hidden sequence
+                    // number as a third element: the header
+                    // index maps name -> sequence, and the
+                    // pair array stays sorted by sequence
+                    // across append/set/delete, so a lookup
+                    // is a binary search instead of a scan.
+                    // It never reaches script (entry views
+                    // clone only name+value).
+                    if kind == EntryListKind::Headers {
+                        Value::arr(vec![
+                            Value::Str(k.clone()),
+                            Value::Str(v.clone()),
+                            Value::Num(seq as f64),
+                        ])
+                    } else {
+                        Value::arr(vec![Value::Str(k.clone()), Value::Str(v.clone())])
+                    }
+                })
                 .collect(),
         );
         let mut pairs = pairs.borrow_mut();
@@ -12639,69 +12681,706 @@ fn combine_header_value(stored: &mut String, value: &str) -> Result<(), Flow> {
     Ok(())
 }
 
-fn entries_append(
-    kind: EntryListKind,
-    entries: &mut Vec<(String, String)>,
-    name: &str,
-    value: &str,
-) -> Result<(), Flow> {
-    if kind == EntryListKind::Headers {
-        let (name, value) = validate_header(name, value).map_err(type_error)?;
-        // A single value past the cap (only reachable from
-        // network header building; script strings are
-        // already capped) is refused, Set-Cookie included.
-        if value.len() > MAX_STRING {
-            return Err(string_cap_error());
-        }
-        // Append combines with ", " -- except Set-Cookie, which
-        // stays as separate entries (see getSetCookie).
-        if name != "set-cookie" {
-            if let Some(slot) = entries.iter_mut().find(|(k, _)| *k == name) {
-                return combine_header_value(&mut slot.1, &value);
-            }
-        }
-        // Entry count capped like arrays: a hostile server
-        // sending unbounded distinct/Set-Cookie headers must
-        // not grow this list (or its linear combine scan)
-        // without bound. Callers building from the network
-        // ignore the refusal and keep what fit.
-        if entries.len() >= MAX_ARRAY {
-            return Err(throw_error("RangeError", "array cap exceeded".into()));
-        }
-        entries.push((name, value));
-        return Ok(());
-    }
-    entries.push((name.to_string(), value.to_string()));
-    Ok(())
+fn header_cap_error() -> Flow {
+    throw_error("RangeError", "header cap exceeded".into())
 }
 
-/// Headers construction from a pair list: same combine
-/// semantics as `entries_append`, but a name index instead
-/// of a linear find per pair (`new Headers(bigPairList)`
-/// was quadratic in one native call). `index` maps header
-/// name to its first (combined) entry position; Set-Cookie
-/// entries are never indexed.
+/// Name+value byte lengths of one stored entry pair,
+/// without cloning either string in the common case.
+fn entry_pair_lens(item: &Value) -> Option<(usize, usize)> {
+    let Value::Array(pair) = item else {
+        return None;
+    };
+    let pair = pair.borrow();
+    if pair.len() < 2 {
+        return None;
+    }
+    let len = |value: &Value| match value {
+        Value::Str(stored) => stored.len(),
+        other => other.to_js_string().len(),
+    };
+    Some((len(&pair[0]), len(&pair[1])))
+}
+
+/// Append one header to a bulk-built entry list (Headers
+/// construction, Response/Request objects, fetch init):
+/// same combine semantics as the `append()` method
+/// (", "-combine, except Set-Cookie which stays separate),
+/// but a name index instead of a linear find per pair, so
+/// building from a hostile response head or pair list is
+/// linear, not quadratic. `index` maps header name to its
+/// first (combined) entry position; Set-Cookie entries are
+/// never indexed.
+///
+/// Both caps are checked before any mutation: a refused
+/// append leaves `entries`, `index`, and `total_bytes`
+/// exactly as they were, so an ignore-error caller
+/// (`let _ =`, the network builders) can keep appending --
+/// including the same refused name again -- without a
+/// stale index entry pointing past the end of `entries`.
+/// `total_bytes` is the caller's running name+value byte
+/// total for `entries` (starting at 0 for an empty list),
+/// kept by the caller so each append stays O(1) instead
+/// of rescanning the list to re-derive it.
 fn entries_append_headers_indexed(
     entries: &mut Vec<(String, String)>,
     index: &mut HashMap<String, usize>,
+    total_bytes: &mut usize,
     name: &str,
     value: &str,
 ) -> Result<(), Flow> {
     let (name, value) = validate_header(name, value).map_err(type_error)?;
+    // A single value past the string cap (only reachable
+    // from network header building; script strings are
+    // already capped) is refused, Set-Cookie included.
     if value.len() > MAX_STRING {
         return Err(string_cap_error());
     }
     if name != "set-cookie" {
         if let Some(&pos) = index.get(&name) {
-            return combine_header_value(&mut entries[pos].1, &value);
+            if let Some(slot) = entries.get_mut(pos) {
+                // Combining grows the retained total by the
+                // separator plus the new value; refuse
+                // before mutating past either bound.
+                let projected = total_bytes.saturating_add(2).saturating_add(value.len());
+                if projected > MAX_HEADER_TOTAL_BYTES {
+                    return Err(header_cap_error());
+                }
+                combine_header_value(&mut slot.1, &value)?;
+                *total_bytes = projected;
+                return Ok(());
+            }
+            // A stale index entry (position past the end)
+            // is treated as absent and overwritten below,
+            // never dereferenced.
         }
+    }
+    // New entry: count and byte caps are checked before
+    // the index insert and the push, in that order, so a
+    // refusal cannot leave the index pointing at an entry
+    // that was never added.
+    if entries.len() >= MAX_HEADER_ENTRIES {
+        return Err(header_cap_error());
+    }
+    let projected = total_bytes
+        .saturating_add(name.len())
+        .saturating_add(value.len());
+    if projected > MAX_HEADER_TOTAL_BYTES {
+        return Err(header_cap_error());
+    }
+    if name != "set-cookie" {
         index.insert(name.clone(), entries.len());
     }
-    if entries.len() >= MAX_ARRAY {
-        return Err(throw_error("RangeError", "array cap exceeded".into()));
-    }
     entries.push((name, value));
+    *total_bytes = projected;
     Ok(())
+}
+
+/// Maintained Headers index/total state, stored in a
+/// hidden `__crabby_header_state` Map on the Headers
+/// object: header name -> sequence number of its (first,
+/// combined) entry, `set-cookie` -> array of sequence
+/// numbers, plus `\0total` (name+value bytes), `\0len`
+/// (entry count the state was built for), `\0nextseq`,
+/// and `\0dup` (1 when duplicate non-Set-Cookie names
+/// exist, which bulk construction never produces; the
+/// scan fallback then handles set/get/delete). Keeping
+/// the index and byte total in state makes append/set/
+/// get/has O(1)-ish and delete indexed (hash lookup +
+/// binary search; the removal itself shifts the entry
+/// vec, so delete is O(n) in list length -- bounded by
+/// the entry cap, not rescanned per name)
+/// by sequence) instead of rescanning the whole list per
+/// call -- building 10,000 headers via append() was
+/// quadratic (~10.5s debug) even though bulk construction
+/// was indexed. State is validated against the live list
+/// length on every use and rebuilt when it disagrees, and
+/// a lookup whose entry name does not match rebuilds and
+/// retries once, so a tampered hidden state cannot make
+/// a mutation land on the wrong entry.
+type HeaderState = Rc<RefCell<MapData>>;
+
+fn header_state_num(state: &HeaderState, key: &str) -> usize {
+    match map_get(state, &Value::Str(key.into())) {
+        Some(Value::Num(n)) if n >= 0.0 => n as usize,
+        _ => 0,
+    }
+}
+
+fn header_state_set_num(state: &HeaderState, key: &str, value: usize) {
+    let _ = map_set(state, Value::Str(key.into()), Value::Num(value as f64));
+}
+
+fn header_pair_seq(item: &Value) -> Option<u64> {
+    let Value::Array(pair) = item else {
+        return None;
+    };
+    match pair.borrow().get(2) {
+        Some(Value::Num(n)) if *n >= 0.0 => Some(*n as u64),
+        _ => None,
+    }
+}
+
+/// Position of the entry with sequence `seq` (the pair
+/// array is sequence-sorted), verified by name.
+fn header_find_pos(items: &[Value], seq: u64, name: &str) -> Option<usize> {
+    let pos = items.partition_point(|item| header_pair_seq(item).is_some_and(|s| s < seq));
+    match items.get(pos) {
+        Some(item) if header_pair_seq(item) == Some(seq) && entry_pair_name_eq(item, name) => {
+            Some(pos)
+        }
+        _ => None,
+    }
+}
+
+fn header_state_rebuild(this: &Value, items: &Rc<RefCell<Vec<Value>>>) -> HeaderState {
+    let state = match new_map() {
+        Value::Map(ref data) => data.clone(),
+        _ => unreachable!("new_map builds a Map"),
+    };
+    let mut total = 0usize;
+    let mut dup = false;
+    let mut cookie_seqs: Vec<Value> = Vec::new();
+    {
+        let items = items.borrow_mut();
+        for seq in 0..items.len() {
+            // (Re)assign sequence numbers in list order.
+            if let Value::Array(pair) = &items[seq] {
+                let mut pair = pair.borrow_mut();
+                if pair.len() >= 3 {
+                    pair[2] = Value::Num(seq as f64);
+                } else if pair.len() == 2 {
+                    pair.push(Value::Num(seq as f64));
+                }
+            }
+            let Some((name, _)) = entry_pair_strings(&items[seq]) else {
+                continue;
+            };
+            if let Some((name_len, value_len)) = entry_pair_lens(&items[seq]) {
+                total = total.saturating_add(name_len).saturating_add(value_len);
+            }
+            if name == "set-cookie" {
+                cookie_seqs.push(Value::Num(seq as f64));
+            } else if map_get(&state, &Value::Str(name.clone())).is_some() {
+                dup = true;
+            } else {
+                let _ = map_set(&state, Value::Str(name), Value::Num(seq as f64));
+            }
+        }
+        header_state_set_num(&state, "\0len", items.len());
+        header_state_set_num(&state, "\0nextseq", items.len());
+    }
+    header_state_set_num(&state, "\0total", total);
+    header_state_set_num(&state, "\0dup", usize::from(dup));
+    let _ = map_set(
+        &state,
+        Value::Str("set-cookie".into()),
+        Value::arr(cookie_seqs),
+    );
+    object_set_own(this, "__crabby_header_state", Value::Map(state.clone()));
+    state
+}
+
+fn header_state_ensure(this: &Value, items: &Rc<RefCell<Vec<Value>>>) -> HeaderState {
+    if let Some(Value::Map(ref state)) = object_get_own(this, "__crabby_header_state") {
+        if header_state_num(state, "\0len") == items.borrow().len() {
+            return state.clone();
+        }
+    }
+    header_state_rebuild(this, items)
+}
+
+fn header_index_seq(state: &HeaderState, name: &str) -> Option<u64> {
+    match map_get(state, &Value::Str(name.into())) {
+        Some(Value::Num(n)) if n >= 0.0 => Some(n as u64),
+        _ => None,
+    }
+}
+
+fn header_cookie_seqs(state: &HeaderState) -> Vec<u64> {
+    match map_get(state, &Value::Str("set-cookie".into())) {
+        Some(Value::Array(ref seqs)) => seqs
+            .borrow()
+            .iter()
+            .filter_map(|v| match v {
+                Value::Num(n) if *n >= 0.0 => Some(*n as u64),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn header_set_cookie_seqs(state: &HeaderState, seqs: &[u64]) {
+    let _ = map_set(
+        state,
+        Value::Str("set-cookie".into()),
+        Value::arr(seqs.iter().map(|s| Value::Num(*s as f64)).collect()),
+    );
+}
+
+/// Push a brand-new header entry (caps already checked by
+/// the caller against the maintained total) and index it.
+fn header_push_new(
+    state: &HeaderState,
+    items: &Rc<RefCell<Vec<Value>>>,
+    name: &str,
+    value: &str,
+    projected_total: usize,
+) {
+    let seq = header_state_num(state, "\0nextseq");
+    items.borrow_mut().push(Value::arr(vec![
+        Value::Str(name.into()),
+        Value::Str(value.into()),
+        Value::Num(seq as f64),
+    ]));
+    if name == "set-cookie" {
+        // Push into the stored sequence array in place:
+        // collecting and rebuilding it per append made
+        // building 10,000 Set-Cookie entries quadratic
+        // (~11.6s debug) on the one name that always
+        // pushes, even though distinct-name append was
+        // indexed.
+        match map_get(state, &Value::Str("set-cookie".into())) {
+            Some(Value::Array(ref seqs)) => {
+                seqs.borrow_mut().push(Value::Num(seq as f64));
+            }
+            _ => header_set_cookie_seqs(state, &[seq as u64]),
+        }
+    } else {
+        let _ = map_set(state, Value::Str(name.into()), Value::Num(seq as f64));
+    }
+    header_state_set_num(state, "\0nextseq", seq + 1);
+    header_state_set_num(state, "\0len", items.borrow().len());
+    header_state_set_num(state, "\0total", projected_total);
+}
+
+fn header_append(
+    this: &Value,
+    items: &Rc<RefCell<Vec<Value>>>,
+    name: &str,
+    value: &str,
+) -> JsResult<()> {
+    for attempt in 0..2 {
+        let state = header_state_ensure(this, items);
+        let total = header_state_num(&state, "\0total");
+        if name != "set-cookie" {
+            if let Some(seq) = header_index_seq(&state, name) {
+                let pos = header_find_pos(&items.borrow(), seq, name);
+                let Some(pos) = pos else {
+                    if attempt == 0 {
+                        header_state_rebuild(this, items);
+                        continue;
+                    }
+                    return Ok(());
+                };
+                // Combine into the existing entry; byte and
+                // combined-value caps checked before mutating.
+                let projected = total.saturating_add(2).saturating_add(value.len());
+                if projected > MAX_HEADER_TOTAL_BYTES {
+                    return Err(header_cap_error());
+                }
+                let items_ref = items.borrow();
+                if let Value::Array(pair) = &items_ref[pos] {
+                    let mut pair = pair.borrow_mut();
+                    let combined_len = match &pair[1] {
+                        Value::Str(stored) => stored.len(),
+                        other => other.to_js_string().len(),
+                    }
+                    .saturating_add(2)
+                    .saturating_add(value.len());
+                    if combined_len > MAX_STRING {
+                        return Err(string_cap_error());
+                    }
+                    match &mut pair[1] {
+                        Value::Str(stored) => {
+                            stored.push_str(", ");
+                            stored.push_str(value);
+                        }
+                        slot => {
+                            *slot = Value::Str(format!("{}, {value}", slot.to_js_string()));
+                        }
+                    }
+                }
+                drop(items_ref);
+                header_state_set_num(&state, "\0total", projected);
+                return Ok(());
+            }
+        }
+        // New entry (Set-Cookie always): count and byte
+        // caps against the maintained total, before pushing.
+        let projected = total.saturating_add(name.len()).saturating_add(value.len());
+        if items.borrow().len() >= MAX_HEADER_ENTRIES || projected > MAX_HEADER_TOTAL_BYTES {
+            return Err(header_cap_error());
+        }
+        header_push_new(&state, items, name, value, projected);
+        return Ok(());
+    }
+    Ok(())
+}
+
+fn header_set(
+    this: &Value,
+    items: &Rc<RefCell<Vec<Value>>>,
+    name: &str,
+    value: &str,
+) -> JsResult<()> {
+    for attempt in 0..2 {
+        let state = header_state_ensure(this, items);
+        let total = header_state_num(&state, "\0total");
+        let dup = header_state_num(&state, "\0dup") != 0;
+        if name == "set-cookie" && !dup {
+            let seqs = header_cookie_seqs(&state);
+            if seqs.len() == 1 {
+                let pos = header_find_pos(&items.borrow(), seqs[0], name);
+                let Some(pos) = pos else {
+                    if attempt == 0 {
+                        header_state_rebuild(this, items);
+                        continue;
+                    }
+                    return Ok(());
+                };
+                let old_len = entry_pair_lens(&items.borrow()[pos])
+                    .map(|(n, v)| n + v)
+                    .unwrap_or(0);
+                let projected = total
+                    .saturating_sub(old_len)
+                    .saturating_add(name.len())
+                    .saturating_add(value.len());
+                if projected > MAX_HEADER_TOTAL_BYTES {
+                    return Err(header_cap_error());
+                }
+                if let Value::Array(pair) = &items.borrow()[pos] {
+                    pair.borrow_mut()[1] = Value::Str(value.into());
+                }
+                header_state_set_num(&state, "\0total", projected);
+                return Ok(());
+            }
+            if seqs.len() > 1 {
+                // Replace the first, remove the rest. The
+                // projected total is judged from the indexed
+                // positions only, before anything mutates;
+                // afterwards the index is rebuilt once (the
+                // duplicates are consumed, so a repeat set
+                // takes the single-entry path above).
+                let positions: Vec<usize> = {
+                    let items_ref = items.borrow();
+                    seqs.iter()
+                        .filter_map(|seq| header_find_pos(&items_ref, *seq, name))
+                        .collect()
+                };
+                if positions.len() != seqs.len() && attempt == 0 {
+                    header_state_rebuild(this, items);
+                    continue;
+                }
+                let matched_bytes: usize = {
+                    let items_ref = items.borrow();
+                    positions
+                        .iter()
+                        .filter_map(|pos| entry_pair_lens(&items_ref[*pos]))
+                        .map(|(n, v)| n + v)
+                        .sum()
+                };
+                let projected = total
+                    .saturating_sub(matched_bytes)
+                    .saturating_add(name.len())
+                    .saturating_add(value.len());
+                if projected > MAX_HEADER_TOTAL_BYTES {
+                    return Err(header_cap_error());
+                }
+                let remove: std::collections::HashSet<usize> =
+                    positions.iter().skip(1).copied().collect();
+                let mut index = 0usize;
+                items.borrow_mut().retain(|_| {
+                    let keep = !remove.contains(&index);
+                    index += 1;
+                    keep
+                });
+                if let Some(pos) = header_find_pos(&items.borrow(), seqs[0], name) {
+                    if let Value::Array(pair) = &items.borrow()[pos] {
+                        pair.borrow_mut()[1] = Value::Str(value.into());
+                    }
+                }
+                header_state_rebuild(this, items);
+                return Ok(());
+            }
+            // No Set-Cookie yet: fall through to new entry.
+        } else if name != "set-cookie" && !dup {
+            if let Some(seq) = header_index_seq(&state, name) {
+                let pos = header_find_pos(&items.borrow(), seq, name);
+                let Some(pos) = pos else {
+                    if attempt == 0 {
+                        header_state_rebuild(this, items);
+                        continue;
+                    }
+                    return Ok(());
+                };
+                let old_len = entry_pair_lens(&items.borrow()[pos])
+                    .map(|(n, v)| n + v)
+                    .unwrap_or(0);
+                let projected = total
+                    .saturating_sub(old_len)
+                    .saturating_add(name.len())
+                    .saturating_add(value.len());
+                if projected > MAX_HEADER_TOTAL_BYTES {
+                    return Err(header_cap_error());
+                }
+                if let Value::Array(pair) = &items.borrow()[pos] {
+                    pair.borrow_mut()[1] = Value::Str(value.into());
+                }
+                header_state_set_num(&state, "\0total", projected);
+                return Ok(());
+            }
+        }
+        if dup {
+            // Duplicate non-Set-Cookie names (never produced
+            // by construction/append): the original scan
+            // semantics -- first match replaced, later
+            // matches removed, caps judged on the projection
+            // -- then rebuild the index.
+            let (matched, matched_bytes) = {
+                let items_ref = items.borrow();
+                let mut matched = false;
+                let mut bytes = 0usize;
+                for item in items_ref
+                    .iter()
+                    .filter(|item| entry_pair_name_eq(item, name))
+                {
+                    matched = true;
+                    if let Some((n, v)) = entry_pair_lens(item) {
+                        bytes = bytes.saturating_add(n).saturating_add(v);
+                    }
+                }
+                (matched, bytes)
+            };
+            let projected = total
+                .saturating_sub(matched_bytes)
+                .saturating_add(name.len())
+                .saturating_add(value.len());
+            if (!matched && items.borrow().len() >= MAX_HEADER_ENTRIES)
+                || projected > MAX_HEADER_TOTAL_BYTES
+            {
+                return Err(header_cap_error());
+            }
+            let mut replaced = false;
+            items.borrow_mut().retain(|item| {
+                if entry_pair_name_eq(item, name) {
+                    if replaced {
+                        return false;
+                    }
+                    replaced = true;
+                }
+                true
+            });
+            let existing = {
+                let items_ref = items.borrow();
+                items_ref
+                    .iter()
+                    .position(|item| entry_pair_name_eq(item, name))
+            };
+            match existing {
+                Some(pos) => {
+                    if let Value::Array(pair) = &items.borrow()[pos] {
+                        pair.borrow_mut()[1] = Value::Str(value.into());
+                    }
+                }
+                None => {
+                    items.borrow_mut().push(Value::arr(vec![
+                        Value::Str(name.into()),
+                        Value::Str(value.into()),
+                        Value::Num(header_state_num(&state, "\0nextseq") as f64),
+                    ]));
+                }
+            }
+            header_state_rebuild(this, items);
+            return Ok(());
+        }
+        // New entry.
+        let projected = total.saturating_add(name.len()).saturating_add(value.len());
+        if items.borrow().len() >= MAX_HEADER_ENTRIES || projected > MAX_HEADER_TOTAL_BYTES {
+            return Err(header_cap_error());
+        }
+        header_push_new(&state, items, name, value, projected);
+        return Ok(());
+    }
+    Ok(())
+}
+
+fn header_delete(this: &Value, items: &Rc<RefCell<Vec<Value>>>, name: &str) {
+    for attempt in 0..2 {
+        let state = header_state_ensure(this, items);
+        if header_state_num(&state, "\0dup") != 0 {
+            items
+                .borrow_mut()
+                .retain(|item| !entry_pair_name_eq(item, name));
+            header_state_rebuild(this, items);
+            return;
+        }
+        let seqs: Vec<u64> = if name == "set-cookie" {
+            header_cookie_seqs(&state)
+        } else {
+            header_index_seq(&state, name).into_iter().collect()
+        };
+        if seqs.is_empty() {
+            return;
+        }
+        let positions: Vec<usize> = {
+            let items_ref = items.borrow();
+            seqs.iter()
+                .filter_map(|seq| header_find_pos(&items_ref, *seq, name))
+                .collect()
+        };
+        if positions.len() != seqs.len() {
+            if attempt == 0 {
+                header_state_rebuild(this, items);
+                continue;
+            }
+            return;
+        }
+        let removed_bytes: usize = {
+            let items_ref = items.borrow();
+            positions
+                .iter()
+                .filter_map(|pos| entry_pair_lens(&items_ref[*pos]))
+                .map(|(n, v)| n + v)
+                .sum()
+        };
+        // Remove highest position first so earlier positions
+        // stay valid; sequence numbers of survivors are
+        // unchanged, so the index stays correct.
+        let mut positions = positions;
+        positions.sort_unstable_by(|a, b| b.cmp(a));
+        {
+            let mut items_mut = items.borrow_mut();
+            for pos in positions {
+                items_mut.remove(pos);
+            }
+        }
+        if name == "set-cookie" {
+            header_set_cookie_seqs(&state, &[]);
+        } else {
+            map_delete(&state, &Value::Str(name.into()));
+        }
+        let total = header_state_num(&state, "\0total");
+        header_state_set_num(&state, "\0total", total.saturating_sub(removed_bytes));
+        header_state_set_num(&state, "\0len", items.borrow().len());
+        return;
+    }
+}
+
+fn header_get(
+    this: &Value,
+    items: &Rc<RefCell<Vec<Value>>>,
+    name: &str,
+) -> JsResult<Option<String>> {
+    for attempt in 0..2 {
+        let state = header_state_ensure(this, items);
+        if header_state_num(&state, "\0dup") != 0 {
+            // Scan fallback: combine every match.
+            let mut combined: Option<String> = None;
+            for item in items
+                .borrow()
+                .iter()
+                .filter(|item| entry_pair_name_eq(item, name))
+            {
+                if let Some((_, value)) = entry_pair_strings(item) {
+                    match &mut combined {
+                        Some(out) => combine_header_value(out, &value)?,
+                        None => {
+                            if value.len() > MAX_STRING {
+                                return Err(string_cap_error());
+                            }
+                            combined = Some(value);
+                        }
+                    }
+                }
+            }
+            return Ok(combined);
+        }
+        if name == "set-cookie" {
+            let seqs = header_cookie_seqs(&state);
+            let mut combined: Option<String> = None;
+            let mut missing = false;
+            for seq in &seqs {
+                let pos = header_find_pos(&items.borrow(), *seq, name);
+                match pos.and_then(|pos| entry_pair_strings(&items.borrow()[pos])) {
+                    Some((_, value)) => match &mut combined {
+                        Some(out) => combine_header_value(out, &value)?,
+                        None => {
+                            if value.len() > MAX_STRING {
+                                return Err(string_cap_error());
+                            }
+                            combined = Some(value);
+                        }
+                    },
+                    None => missing = true,
+                }
+            }
+            if missing && attempt == 0 {
+                header_state_rebuild(this, items);
+                continue;
+            }
+            return Ok(combined);
+        }
+        match header_index_seq(&state, name) {
+            None => return Ok(None),
+            Some(seq) => {
+                let pos = header_find_pos(&items.borrow(), seq, name);
+                match pos.and_then(|pos| entry_pair_strings(&items.borrow()[pos])) {
+                    Some((_, value)) => {
+                        if value.len() > MAX_STRING {
+                            return Err(string_cap_error());
+                        }
+                        return Ok(Some(value));
+                    }
+                    None => {
+                        if attempt == 0 {
+                            header_state_rebuild(this, items);
+                            continue;
+                        }
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn header_has(this: &Value, items: &Rc<RefCell<Vec<Value>>>, name: &str) -> bool {
+    let state = header_state_ensure(this, items);
+    if name == "set-cookie" {
+        // Length check only; collecting every sequence
+        // number made has() linear in the cookie count.
+        matches!(
+            map_get(&state, &Value::Str("set-cookie".into())),
+            Some(Value::Array(ref seqs)) if !seqs.borrow().is_empty()
+        )
+    } else {
+        header_index_seq(&state, name).is_some()
+    }
+}
+
+fn header_set_cookie_values(this: &Value, items: &Rc<RefCell<Vec<Value>>>) -> Vec<String> {
+    for attempt in 0..2 {
+        let state = header_state_ensure(this, items);
+        let seqs = header_cookie_seqs(&state);
+        let mut out = Vec::with_capacity(seqs.len());
+        let mut missing = false;
+        for seq in &seqs {
+            let pos = header_find_pos(&items.borrow(), *seq, "set-cookie");
+            match pos.and_then(|pos| entry_pair_strings(&items.borrow()[pos])) {
+                Some((_, value)) => out.push(value),
+                None => missing = true,
+            }
+        }
+        if missing && attempt == 0 {
+            header_state_rebuild(this, items);
+            continue;
+        }
+        return out;
+    }
+    Vec::new()
 }
 
 fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value {
@@ -12761,51 +13440,17 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
         let items =
             entry_list_array(this).ok_or_else(|| type_error("illegal invocation".into()))?;
         if let Some((name, value)) = checked_pair(kind, this, args, "append")? {
-            // In place: Headers append combines into the
-            // existing pair (except Set-Cookie); other lists
-            // push one pair. Entry count is capped like
-            // arrays, and a combined header value is capped
-            // like strings (repeated appends otherwise grow
-            // it without bound). Set-Cookie entries are each
-            // a single capped script string and their count
-            // is bounded by the entry cap; `get()` caps the
-            // joined view. Known limit: finding the combine
-            // target linear-scans stored names, so appending
-            // many distinct header names is quadratic in
-            // entry count (construction is indexed; a
-            // maintained append index would need invalidation
-            // across set/delete/sort).
-            let mut items = items.borrow_mut();
-            if kind == EntryListKind::Headers && name != "set-cookie" {
-                if let Some(item) = items.iter().find(|item| entry_pair_name_eq(item, &name)) {
-                    if let Value::Array(pair) = item {
-                        let mut pair = pair.borrow_mut();
-                        let combined_len = match &pair[1] {
-                            Value::Str(stored) => stored.len(),
-                            other => other.to_js_string().len(),
-                        }
-                        .saturating_add(2)
-                        .saturating_add(value.len());
-                        if combined_len > MAX_STRING {
-                            return Err(string_cap_error());
-                        }
-                        match &mut pair[1] {
-                            Value::Str(stored) => {
-                                stored.push_str(", ");
-                                stored.push_str(&value);
-                            }
-                            slot => {
-                                *slot = Value::Str(format!("{}, {value}", slot.to_js_string()));
-                            }
-                        }
-                    }
-                    return Ok(Value::Undefined);
+            if kind == EntryListKind::Headers {
+                // Indexed combine/push against the maintained
+                // byte total; caps checked before mutating.
+                header_append(this, &items, &name, &value)?;
+            } else {
+                let mut items = items.borrow_mut();
+                if items.len() >= MAX_ARRAY {
+                    return Err(throw_error("RangeError", "array cap exceeded".into()));
                 }
+                items.push(Value::arr(vec![Value::Str(name), Value::Str(value)]));
             }
-            if items.len() >= MAX_ARRAY {
-                return Err(throw_error("RangeError", "array cap exceeded".into()));
-            }
-            items.push(Value::arr(vec![Value::Str(name), Value::Str(value)]));
         }
         Ok(Value::Undefined)
     }));
@@ -12813,26 +13458,33 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
         let items =
             entry_list_array(this).ok_or_else(|| type_error("illegal invocation".into()))?;
         if let Some((name, value)) = checked_pair(kind, this, args, "set")? {
-            let mut items = items.borrow_mut();
-            let mut replaced = false;
-            items.retain(|item| {
-                if entry_pair_name_eq(item, &name) {
-                    if replaced {
-                        return false;
-                    }
-                    replaced = true;
-                }
-                true
-            });
-            if let Some(item) = items.iter().find(|item| entry_pair_name_eq(item, &name)) {
-                if let Value::Array(pair) = item {
-                    pair.borrow_mut()[1] = Value::Str(value);
-                }
+            if kind == EntryListKind::Headers {
+                // Indexed replace/push; count/byte caps judged
+                // on the projected total before mutating, so a
+                // refused set leaves the list untouched.
+                header_set(this, &items, &name, &value)?;
             } else {
-                if items.len() >= MAX_ARRAY {
-                    return Err(throw_error("RangeError", "array cap exceeded".into()));
+                let mut items = items.borrow_mut();
+                let mut replaced = false;
+                items.retain(|item| {
+                    if entry_pair_name_eq(item, &name) {
+                        if replaced {
+                            return false;
+                        }
+                        replaced = true;
+                    }
+                    true
+                });
+                if let Some(item) = items.iter().find(|item| entry_pair_name_eq(item, &name)) {
+                    if let Value::Array(pair) = item {
+                        pair.borrow_mut()[1] = Value::Str(value);
+                    }
+                } else {
+                    if items.len() >= MAX_ARRAY {
+                        return Err(throw_error("RangeError", "array cap exceeded".into()));
+                    }
+                    items.push(Value::arr(vec![Value::Str(name), Value::Str(value)]));
                 }
-                items.push(Value::arr(vec![Value::Str(name), Value::Str(value)]));
             }
         }
         Ok(Value::Undefined)
@@ -12842,33 +13494,16 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
         let Some(items) = entry_list_array(this) else {
             return Ok(Value::Null);
         };
-        let items = items.borrow();
         if kind == EntryListKind::Headers {
-            // Combine every match with ", " (Set-Cookie entries
-            // included; getSetCookie is the uncombined view).
-            // The join is budgeted like every other string
-            // producer: many large Set-Cookie entries must
-            // not join into one unbounded string in a single
-            // call.
-            let mut combined: Option<String> = None;
-            for item in items.iter().filter(|item| entry_pair_name_eq(item, &name)) {
-                if let Some((_, value)) = entry_pair_strings(item) {
-                    match &mut combined {
-                        Some(out) => combine_header_value(out, &value)?,
-                        None => {
-                            if value.len() > MAX_STRING {
-                                return Err(string_cap_error());
-                            }
-                            combined = Some(value);
-                        }
-                    }
-                }
-            }
-            return Ok(match combined {
+            // Indexed lookup; Set-Cookie entries combine with
+            // ", " under the string budget (getSetCookie is
+            // the uncombined view).
+            return Ok(match header_get(this, &items, &name)? {
                 Some(value) => Value::Str(value),
                 None => Value::Null,
             });
         }
+        let items = items.borrow();
         Ok(items
             .iter()
             .find(|item| entry_pair_name_eq(item, &name))
@@ -12897,13 +13532,10 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
             let Some(items) = entry_list_array(this) else {
                 return Ok(Value::arr(Vec::new()));
             };
-            let items = items.borrow();
             Ok(Value::arr(
-                items
-                    .iter()
-                    .filter(|item| entry_pair_name_eq(item, "set-cookie"))
-                    .filter_map(entry_pair_strings)
-                    .map(|(_, value)| Value::Str(value))
+                header_set_cookie_values(this, &items)
+                    .into_iter()
+                    .map(Value::Str)
                     .collect(),
             ))
         }));
@@ -12920,6 +13552,9 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
         let Some(items) = entry_list_array(this) else {
             return Ok(Value::Bool(false));
         };
+        if kind == EntryListKind::Headers {
+            return Ok(Value::Bool(header_has(this, &items, &name)));
+        }
         let items = items.borrow();
         Ok(Value::Bool(items.iter().any(|item| {
             entry_pair_name_eq(item, &name)
@@ -12935,6 +13570,10 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
         if kind == EntryListKind::Headers
             && !header_guard_allows(&entry_list_guard(this), &name, None)
         {
+            return Ok(Value::Undefined);
+        }
+        if kind == EntryListKind::Headers {
+            header_delete(this, &items, &name);
             return Ok(Value::Undefined);
         }
         let value = if kind == EntryListKind::UrlSearchParams {
@@ -13063,7 +13702,12 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
         ));
     }
     let object = Value::obj(pairs);
-    entry_list_store(&object, &entries);
+    entry_list_store(&object, &entries, kind);
+    if kind == EntryListKind::Headers {
+        if let Some(items) = entry_list_array(&object) {
+            header_state_rebuild(&object, &items);
+        }
+    }
     object
 }
 
@@ -13342,13 +13986,29 @@ fn response_object(
             !name.eq_ignore_ascii_case("set-cookie") && !name.eq_ignore_ascii_case("set-cookie2")
         })
         .collect();
+    // Indexed bulk build: a hostile response head with
+    // many distinct headers is linear here, and the
+    // count/byte caps drop what does not fit (keeping what
+    // did) instead of scanning or retaining without bound.
     let mut header_entries: Vec<(String, String)> = Vec::new();
+    let mut header_index: HashMap<String, usize> = HashMap::new();
+    let mut header_total_bytes = 0usize;
     for (name, value) in &visible {
         // Invalid names/values from the network or init are
         // dropped here; script init validates (and throws)
         // before reaching this constructor path.
-        let _ = entries_append(EntryListKind::Headers, &mut header_entries, name, value);
+        let _ = entries_append_headers_indexed(
+            &mut header_entries,
+            &mut header_index,
+            &mut header_total_bytes,
+            name,
+            value,
+        );
     }
+    // Retain only the capped, combined view for blob type
+    // and clone(): the uncapped network list must not stay
+    // alive in the clone closure past the caps above.
+    let visible = header_entries.clone();
     let headers_value = make_entry_list(EntryListKind::Headers, header_entries);
     object_set_own(
         &headers_value,
@@ -15679,20 +16339,33 @@ fn request_object(
     } else {
         "request"
     };
+    // Indexed bulk build under the same count/byte caps
+    // as every other header path (see response_object).
     let mut header_entries: Vec<(String, String)> = Vec::new();
+    let mut header_index: HashMap<String, usize> = HashMap::new();
+    let mut header_total_bytes = 0usize;
     for (name, value) in &headers {
         if let Ok((name, value)) = validate_header(name, value) {
             if header_guard_allows(guard, &name, Some(&value)) {
-                let _ = entries_append(EntryListKind::Headers, &mut header_entries, &name, &value);
+                let _ = entries_append_headers_indexed(
+                    &mut header_entries,
+                    &mut header_index,
+                    &mut header_total_bytes,
+                    &name,
+                    &value,
+                );
             }
         }
     }
+    // Clone from the capped, guard-filtered view, not the
+    // uncapped init list (see response_object).
+    let capped_headers = header_entries.clone();
     let headers_value = make_entry_list(EntryListKind::Headers, header_entries);
     object_set_own(&headers_value, "__crabby_guard", Value::Str(guard.into()));
     let clone_parts = (
         url.to_string(),
         method.to_string(),
-        headers,
+        capped_headers,
         body.to_string(),
         fields.clone(),
     );
@@ -18692,6 +19365,8 @@ impl<'d> Interp<'d> {
                     Err(e) => return reject(format!("fetch: {e}")),
                 };
                 let mut headers: Vec<(String, String)> = Vec::new();
+                let mut header_index: HashMap<String, usize> = HashMap::new();
+                let mut header_total_bytes = 0usize;
                 if init_prop("headers").is_none() {
                     if let Some(req_headers) =
                         request_arg.and_then(|req| object_get_own(req, "headers"))
@@ -18700,9 +19375,10 @@ impl<'d> Interp<'d> {
                             for (name, value) in pairs {
                                 if let Ok((name, value)) = validate_header(&name, &value) {
                                     if !is_forbidden_request_header(&name) {
-                                        let _ = entries_append(
-                                            EntryListKind::Headers,
+                                        let _ = entries_append_headers_indexed(
                                             &mut headers,
+                                            &mut header_index,
+                                            &mut header_total_bytes,
                                             &name,
                                             &value,
                                         );
@@ -18724,9 +19400,10 @@ impl<'d> Interp<'d> {
                                     Err(e) => return reject(format!("fetch headers: {e}")),
                                 };
                                 if !is_forbidden_request_header(&name) {
-                                    let _ = entries_append(
-                                        EntryListKind::Headers,
+                                    let _ = entries_append_headers_indexed(
                                         &mut headers,
+                                        &mut header_index,
+                                        &mut header_total_bytes,
                                         &name,
                                         &value,
                                     );
@@ -25019,6 +25696,225 @@ mod tests {
         assert!(
             text.contains(
                 "ctor:RangeError record:RangeError 2 getJoin:RangeError one, two params:RangeError"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn header_bulk_append_caps_before_index_insert() {
+        // At the count cap a refused distinct name must
+        // leave no index entry behind: an ignore-error
+        // caller appending it again gets another refusal,
+        // never a panic on a stale position. Combining an
+        // existing name at the cap still works.
+        let mut entries: Vec<(String, String)> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut total = 0usize;
+        for i in 0..MAX_HEADER_ENTRIES {
+            assert!(entries_append_headers_indexed(
+                &mut entries,
+                &mut index,
+                &mut total,
+                &format!("x-h-{i}"),
+                "v",
+            )
+            .is_ok());
+        }
+        assert_eq!(entries.len(), MAX_HEADER_ENTRIES);
+        for _ in 0..2 {
+            assert!(entries_append_headers_indexed(
+                &mut entries,
+                &mut index,
+                &mut total,
+                "x-overflow",
+                "v",
+            )
+            .is_err());
+            assert_eq!(entries.len(), MAX_HEADER_ENTRIES);
+            assert!(!index.contains_key("x-overflow"));
+        }
+        // Set-Cookie never combines, so it is refused at
+        // the cap too, repeatedly and without mutation.
+        for _ in 0..2 {
+            assert!(entries_append_headers_indexed(
+                &mut entries,
+                &mut index,
+                &mut total,
+                "set-cookie",
+                "a=b",
+            )
+            .is_err());
+        }
+        assert_eq!(entries.len(), MAX_HEADER_ENTRIES);
+        assert!(
+            entries_append_headers_indexed(&mut entries, &mut index, &mut total, "x-h-0", "w")
+                .is_ok(),
+            "combine at cap"
+        );
+        assert_eq!(entries[0].1, "v, w");
+    }
+
+    #[test]
+    fn header_bulk_append_byte_cap_refuses_before_insert() {
+        // Total name+value bytes are bounded as well as
+        // count: the entry that would cross the byte cap
+        // is refused whole, index clean, and a smaller
+        // entry that fits is still accepted afterwards.
+        let mut entries: Vec<(String, String)> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut total = 0usize;
+        let big = "a".repeat(600_000);
+        let mut accepted = 0usize;
+        for i in 0..16 {
+            match entries_append_headers_indexed(
+                &mut entries,
+                &mut index,
+                &mut total,
+                &format!("x-big-{i}"),
+                &big,
+            ) {
+                Ok(()) => accepted += 1,
+                Err(_) => {
+                    assert!(!index.contains_key(&format!("x-big-{i}")));
+                    break;
+                }
+            }
+        }
+        assert!(accepted > 0 && accepted < 16, "accepted {accepted}");
+        assert!(total <= MAX_HEADER_TOTAL_BYTES, "total {total}");
+        assert_eq!(entries.len(), accepted);
+        assert!(
+            entries_append_headers_indexed(&mut entries, &mut index, &mut total, "x-small", "v")
+                .is_ok(),
+            "small entry still fits"
+        );
+    }
+
+    #[test]
+    fn header_caps_bound_construction_response_and_append() {
+        // Script construction past the entry cap throws;
+        // Response/Request bulk building keeps what fits;
+        // append() of a new name at the cap throws while
+        // combining an existing name still works.
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const pairs = [];
+            for (let i = 0; i < 10000; i++) pairs.push(["x-h-" + i, "v"]);
+            const full = new Headers(pairs);
+            out.push("ctorFull:" + full.get("x-h-9999"));
+            try {
+              new Headers(pairs.concat([["x-overflow", "v"]]));
+              out.push("ctorOver:no-throw");
+            } catch (e) { out.push("ctorOver:" + e.name); }
+            try {
+              full.append("x-overflow", "v");
+              out.push("appendNew:no-throw");
+            } catch (e) { out.push("appendNew:" + e.name); }
+            full.append("x-h-0", "w");
+            out.push("appendCombine:" + full.get("x-h-0"));
+            try {
+              full.set("x-overflow", "v");
+              out.push("setNew:no-throw");
+            } catch (e) { out.push("setNew:" + e.name); }
+            full.set("x-h-1", "z");
+            out.push("setExisting:" + full.get("x-h-1"));
+            const many = [];
+            for (let i = 0; i < 20000; i++) many.push(["x-r-" + i, "v"]);
+            const resp = new Response("ok", { headers: many });
+            out.push("respFirst:" + resp.headers.get("x-r-0"));
+            out.push("respLastKept:" + resp.headers.get("x-r-9999"));
+            out.push("respDropped:" + resp.headers.get("x-r-10000"));
+            const req = new Request("https://example.com/", { headers: many });
+            out.push("reqLastKept:" + req.headers.get("x-r-9999"));
+            out.push("reqDropped:" + req.headers.get("x-r-10000"));
+            document.getElementById("h").textContent = out.join(" ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "ctorFull:v ctorOver:RangeError appendNew:RangeError \
+                 appendCombine:v, w setNew:RangeError setExisting:z \
+                 respFirst:v respLastKept:v respDropped:null \
+                 reqLastKept:v reqDropped:null"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn header_append_set_built_matches_constructor_at_cap() {
+        // Append/set maintain the name index and byte total
+        // in state, so building to the cap by mutation is
+        // equivalent to bulk construction (and no longer
+        // quadratic: this loop was ~10.5s debug when each
+        // append rescanned the list and its byte total).
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const appended = new Headers();
+            for (let i = 0; i < 10000; i++) appended.append("x-h-" + i, "v" + i);
+            const setBuilt = new Headers();
+            for (let i = 0; i < 10000; i++) setBuilt.set("x-h-" + i, "v" + i);
+            const pairs = [];
+            for (let i = 0; i < 10000; i++) pairs.push(["x-h-" + i, "v" + i]);
+            const constructed = new Headers(pairs);
+            const view = (h) => [...h].length + ":" + h.get("x-h-0") + ":"
+              + h.get("x-h-9999") + ":" + h.has("x-h-5000") + ":" + h.has("x-nope");
+            out.push(view(appended));
+            out.push(view(setBuilt));
+            out.push(view(constructed));
+            try { appended.append("x-overflow", "v"); out.push("appendNew:no-throw"); }
+            catch (e) { out.push("appendNew:" + e.name); }
+            try { setBuilt.set("x-overflow", "v"); out.push("setNew:no-throw"); }
+            catch (e) { out.push("setNew:" + e.name); }
+            appended.append("x-h-0", "w");
+            out.push("combine:" + appended.get("x-h-0"));
+            appended.set("x-h-1", "z");
+            out.push("setExisting:" + appended.get("x-h-1"));
+            appended.delete("x-h-2");
+            out.push("deleted:" + appended.get("x-h-2") + ":" + appended.has("x-h-2"));
+            appended.append("x-after-delete", "v");
+            out.push("afterDelete:" + appended.get("x-after-delete")
+              + ":" + [...appended].length);
+            const cookies = new Headers();
+            cookies.append("set-cookie", "a=1");
+            cookies.append("set-cookie", "b=2");
+            cookies.append("x-a", "1");
+            out.push("cookies:" + cookies.getSetCookie().join("|")
+              + ":" + cookies.get("set-cookie"));
+            cookies.set("set-cookie", "c=3");
+            out.push("cookiesSet:" + cookies.getSetCookie().join("|")
+              + ":" + cookies.get("x-a"));
+            cookies.delete("set-cookie");
+            out.push("cookiesDeleted:" + cookies.getSetCookie().length
+              + ":" + cookies.get("set-cookie") + ":" + cookies.has("set-cookie"));
+            // Set-Cookie append-built at the cap: the one
+            // name that always pushes must stay linear
+            // (sequence array pushed in place, not rebuilt
+            // per append -- that was ~11.6s debug here).
+            const cookieCap = new Headers();
+            for (let i = 0; i < 10000; i++) cookieCap.append("set-cookie", "c" + i + "=v");
+            const cookieValues = cookieCap.getSetCookie();
+            out.push("cookieCap:" + cookieValues.length + ":" + cookieValues[0]
+              + ":" + cookieValues[9999] + ":" + cookieCap.has("set-cookie"));
+            try { cookieCap.append("set-cookie", "overflow=1"); out.push("cookieOverflow:no-throw"); }
+            catch (e) { out.push("cookieOverflow:" + e.name); }
+            cookieCap.delete("set-cookie");
+            out.push("cookieCapDeleted:" + cookieCap.getSetCookie().length
+              + ":" + cookieCap.has("set-cookie"));
+            out.push("END");
+            document.getElementById("h").textContent = out.join(" ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "10000:v0:v9999:true:false 10000:v0:v9999:true:false 10000:v0:v9999:true:false appendNew:RangeError setNew:RangeError combine:v0, w setExisting:z deleted:null:false afterDelete:v:10000 cookies:a=1|b=2:a=1, b=2 cookiesSet:c=3:1 cookiesDeleted:0:null:false cookieCap:10000:c0=v:c9999=v:true cookieOverflow:RangeError cookieCapDeleted:0:false END"
             ),
             "{text}"
         );

@@ -6,6 +6,79 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Browser: snapshot form-secret filter and header bounds
+
+AI-assisted. No new dependencies.
+
+- Session-snapshot form filtering now judges the
+  full-length name, label, and autocomplete in normalized
+  form (format/combining characters dropped, separators
+  and camelCase folded, joined forms matched) instead of
+  the capped stored prefix and raw autocomplete, so a
+  secret keyword past or split by the storage cap, or
+  spelled with separators, camelCase, or invisible
+  characters, no longer persists. Stored names/values and
+  display text are unchanged.
+- Header lists are bounded on every building path
+  (Headers construction, Response/Request objects, fetch
+  init, append/set) to 10,000 entries and 4 MiB of
+  name+value bytes -- far above real-world header counts,
+  stricter than the Fetch spec's lack of a count cap.
+  Bulk builders use the indexed append (linear, not
+  quadratic, on hostile response heads), caps are checked
+  before any mutation, and a refused header leaves no
+  stale index entry, so ignore-error network builders can
+  keep appending safely. Response/Request clone state
+  retains only the capped header view.
+- Form-secret judgement also skeleton-folds confusable
+  and compatibility spellings (Cyrillic/Greek lookalikes,
+  accented Latin, modifier-letter splits, circled,
+  math-bold, and small-cap letters) and matches secret
+  hints with confusable wildcards, leetspeak, and digit
+  splits, so a homoglyph "password" label drops while
+  benign non-ASCII labels (including wholly Cyrillic or
+  Greek ones) still persist. Judgement work is bounded
+  fail-closed: components over 4 KiB drop whole instead
+  of being judged by prefix, one judgement operation
+  judges at most 256 KiB of field metadata (copied
+  values charged too, charged before normalization or
+  classification, with a separate bounded allowance so
+  small fields still persist after a long-label flood),
+  and fields that can no longer be kept at the 50-field
+  cap are not judged. The confusable wildcard is
+  category-generative -- any non-ASCII letter can stand
+  in for one or two hint characters or split a hint --
+  so substitutions from any script block and
+  compatibility ligatures drop too, with the
+  at-least-half-exact guard keeping wholly non-Latin
+  labels persisting. Wildcard matching is a single-pass
+  DP per hint with an exact-frequency skip (hints the
+  joined form cannot half-match are never scanned, so
+  candidate floods of non-Latin labels stay cheap) and
+  a fail-closed aggregate DP work bound per judgement
+  operation for exact-rich floods, so fields each under
+  a per-field bound cannot multiply the work by the
+  field count, and one budget threaded through a whole
+  snapshot capture (all tabs), snapshot-file load (all
+  blocks), or restore plan (all tabs) cannot be
+  multiplied by the tab or block count either; later
+  fields needing DP work drop whole once it is
+  exhausted, fields needing none still persist.
+  Stored-field revalidation on load/plan also refuses
+  over-cap names/values before judgement and examines
+  at most the stored-field cap per tab, so thousands
+  of tampered form lines cannot each pay a judgement;
+  restore planning revalidates form state only for tabs
+  it accepts (selection/dedupe/cap skips are never
+  judged), and snapshot blocks past the store cap or
+  with a duplicate id drop without parsing.
+- Headers append/set/get/has/delete/getSetCookie now use
+  a maintained name index and byte total instead of
+  rescanning the entry list per call, so building to the
+  10,000-entry cap by mutation is linear like bulk
+  construction and equivalent to it, including
+  Set-Cookie appends (the sequence index is pushed in
+  place, not rebuilt per append).
 ### Fix-forward on #2449 review: early-field identity shields
 
 AI-assisted. Passwd duplicate-uid evidence is judged on the
