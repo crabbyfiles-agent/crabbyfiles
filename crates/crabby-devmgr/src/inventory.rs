@@ -1148,6 +1148,9 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                 continue;
             }
             let mut j = i + key.len();
+            // `password2fa/<value>`: slash itself assigns
+            // when no `=`/`:` follows the qualifier run.
+            let mut slash_value = false;
             // Key suffixes: `token_value`, `secret-key`,
             // `passwordHash`. Numbered/plural forms judge as
             // their base key (`password2`, `tokens`,
@@ -1192,21 +1195,24 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                         Some(b) if b.is_ascii_alphanumeric() => {
                             // Digit+qualifier tail (`2fa`,
                             // `2factor`, kin `2mfa`/`2otp`/
-                            // `2totp`) judges as the base,
-                            // whether the qualifier ends the
-                            // key or a `_`/`-`/digit/camel
-                            // qualifier run follows it
+                            // `2totp`/`2passkey`) judges as
+                            // the base, whether the qualifier
+                            // ends the key or a qualifier run
+                            // follows it on any separator
                             // (`password2fa_value`,
                             // `password2fa-code`,
-                            // `password2fa2`) -- matching the
-                            // services judgement, which
-                            // reaches the same base by segment
-                            // split. A longer lowercase word
+                            // `password2fa2`,
+                            // `password2fa.value`,
+                            // `password2fa/value`) --
+                            // matching the services
+                            // judgement, which reaches the
+                            // same base by segment split. A
+                            // longer lowercase word
                             // (`token2fast`) is a different
                             // word and stands.
                             let tail_end = run_end_of(&mut run_end, k);
                             let tail = field[k..tail_end].to_ascii_lowercase();
-                            let qualifier = ["factor", "totp", "mfa", "otp", "fa"]
+                            let qualifier = ["factor", "passkey", "totp", "mfa", "otp", "fa"]
                                 .iter()
                                 .find_map(|q| tail.strip_prefix(q).map(|rest| (*q, rest)));
                             let judges = saw_digit
@@ -1222,6 +1228,27 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                                 });
                             if judges {
                                 j = tail_end;
+                                // Separator qualifier runs
+                                // (`.value`, `/value`, chained)
+                                // belong to the key when an
+                                // assignment follows them;
+                                // otherwise a leading slash
+                                // assigns the value itself.
+                                let mut m = j;
+                                while matches!(bytes.get(m), Some(b'.' | b'/'))
+                                    && bytes.get(m + 1).is_some_and(|c| c.is_ascii_alphanumeric())
+                                {
+                                    m = run_end_of(&mut run_end, m + 1);
+                                }
+                                let mut n = m;
+                                while matches!(bytes.get(n), Some(b' ' | b'\t')) {
+                                    n += 1;
+                                }
+                                if m > j && matches!(bytes.get(n), Some(b'=' | b':')) {
+                                    j = m;
+                                } else if bytes.get(j) == Some(&b'/') {
+                                    slash_value = true;
+                                }
                             } else {
                                 continue;
                             }
@@ -1256,6 +1283,8 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                 } else if j == after_key {
                     continue;
                 }
+            } else if slash_value && bytes.get(j) == Some(&b'/') {
+                j += 1;
             } else {
                 if !matches!(bytes.get(j), Some(b'=' | b':')) {
                     continue;
@@ -2895,6 +2924,13 @@ mod devmgr0707_tests {
             "password2mfa=bar123secret",
             "token2otp=bar123secret",
             "pin2totp=bar123secret",
+            // Separator qualifier runs and passkey kin --
+            // matching services.
+            "password2fa.value=bar123secret",
+            "password2fa/value=bar123secret",
+            "password2fa/bar123secret",
+            "password2passkey=bar123secret",
+            "token2passkey=bar123secret",
         ] {
             let out = redact_secret_shapes(field);
             assert!(!out.contains("bar123secret"), "{field} -> {out}");

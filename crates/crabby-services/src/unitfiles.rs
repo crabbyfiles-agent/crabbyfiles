@@ -775,12 +775,15 @@ pub fn segment_credential_key(k: &str) -> bool {
 /// host/unit identity (`api.example.com/v1`,
 /// `code.service:8080`) and must stand. The guard only
 /// protects a single credential segment plus benign host
-/// labels: a dotted key that is a pair compound
-/// (`seed.phrase`, `magic.link`, `signed.url`) or whose
-/// every label is credential/qualifier (`code.verifier`,
-/// `credential.id`) is a config key, not a host, and
-/// judges -- literal and percent-encoded dot alike
-/// (`seed%2Ephrase` judged while `seed.phrase` stood).
+/// labels: a dotted key containing a pair compound
+/// (`seed.phrase`, `magic.link`, `signed.url`) at any
+/// label position -- namespaced (`app.seed.phrase`,
+/// `config.magic.link`) or trailed (`seed.phrase.config`)
+/// -- or whose every label is credential/qualifier
+/// (`code.verifier`, `credential.id`) is a config key,
+/// not a host, and judges -- literal and percent-encoded
+/// dot alike (`seed%2Ephrase` judged while `seed.phrase`
+/// stood).
 pub fn separated_credential_key(k: &str) -> bool {
     if !segment_credential_key(k) {
         return false;
@@ -795,8 +798,17 @@ pub fn separated_credential_key(k: &str) -> bool {
         return true;
     }
     // Pair compounds whose halves are benign alone, as in
-    // `segment_credential_key`, across the dot.
-    let pair = labels.windows(2).any(|pair| {
+    // `segment_credential_key`, across the dot -- at any
+    // label position: a benign namespace label before or
+    // after the pair (`app.seed.phrase`,
+    // `seed.phrase.config`) does not turn a config key
+    // back into a host. Segments split on every
+    // separator, so `app.seed_phrase` judges too.
+    let segments: Vec<&str> = dec
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let pair = segments.windows(2).any(|pair| {
         matches!(
             (pair[0], pair[1]),
             ("magic", "link" | "url")
@@ -820,25 +832,9 @@ pub fn separated_credential_key(k: &str) -> bool {
                 | ("trust", "store")
         )
     });
-    if pair && labels.len() == 2 {
+    if pair {
         return true;
     }
-    let pair_head = labels.len() > 2
-        && matches!(
-            (labels[0], labels[1]),
-            (
-                "magic" | "signed" | "presigned" | "login" | "signin" | "passwordless" | "reset",
-                "link" | "url"
-            ) | (
-                "seed" | "mnemonic" | "recovery" | "backup",
-                "phrase" | "key"
-            ) | ("database" | "redis", "url")
-                | ("connection", "string")
-                | ("security", "answer")
-                | ("authentication", "info")
-                | ("www" | "proxy", "authenticate")
-                | ("trust", "store")
-        );
     // All-credential/qualifier labels (`code.verifier`,
     // `credential.id`, `password.hash`): no benign host
     // label anywhere, so it is not a host. A qualifier
@@ -848,17 +844,13 @@ pub fn separated_credential_key(k: &str) -> bool {
         "id", "phrase", "link", "url", "info", "answer", "value", "string", "hash", "digest",
         "salt", "file", "path", "store", "ring", "pair", "material", "pem",
     ];
-    (pair_head
-        && labels[2..]
-            .iter()
-            .all(|label| segment_credential_key(label) || QUALIFIERS.contains(label)))
-        || labels.iter().all(|label| {
-            segment_credential_key(label)
-                || QUALIFIERS.contains(label)
-                || QUALIFIERS
-                    .iter()
-                    .any(|q| label.ends_with(&format!("_{q}")) || label.ends_with(&format!("-{q}")))
-        }) && labels.iter().any(|label| segment_credential_key(label))
+    labels.iter().all(|label| {
+        segment_credential_key(label)
+            || QUALIFIERS.contains(label)
+            || QUALIFIERS
+                .iter()
+                .any(|q| label.ends_with(&format!("_{q}")) || label.ends_with(&format!("-{q}")))
+    }) && labels.iter().any(|label| segment_credential_key(label))
 }
 
 /// Exact credential keys judged on slash / backslash /
@@ -6822,6 +6814,15 @@ mod remy_1910_unitfiles_tests {
             "/bin/app seed.phrase%3Ahunter2secret",
             "/bin/app credential.id/hunter2secret",
             "/bin/app password.hash:hunter2secret",
+            // Pair compound at any label position: a
+            // benign namespace/trailing label does not
+            // expire it.
+            "/bin/app app.seed.phrase:hunter2secret",
+            "/bin/app config.magic.link/hunter2secret",
+            "/bin/app seed.phrase.config:hunter2secret",
+            "/bin/app magic.link.config/hunter2secret",
+            "/bin/app app.seed_phrase:hunter2secret",
+            "/bin/app app%2Eseed%2Ephrase:hunter2secret",
         ] {
             let out = redact_exec(exec);
             assert!(!out.contains("hunter2secret"), "{exec} -> {out}");
@@ -6960,6 +6961,12 @@ mod remy_1910_unitfiles_tests {
             "/bin/app password2mfa=hunter2secret",
             "/bin/app token2otp=hunter2secret",
             "/bin/app pin2totp=hunter2secret",
+            // Separator qualifier runs and passkey kin --
+            // same shapes devmgr pins.
+            "/bin/app password2fa.value=hunter2secret",
+            "/bin/app password2fa/value=hunter2secret",
+            "/bin/app password2passkey=hunter2secret",
+            "/bin/app token2passkey=hunter2secret",
         ] {
             let out = redact_exec(exec);
             assert!(!out.contains("hunter2secret"), "{exec} -> {out}");

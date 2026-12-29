@@ -6424,6 +6424,12 @@ mod remy_1910_main_tests {
             "code.verifier/hunter2secret",
             "credential.id:hunter2secret",
             "seed%2Ephrase:hunter2secret",
+            // Namespaced/trailed pair compounds judge in
+            // the persist gate too.
+            "app.seed.phrase:hunter2secret",
+            "config.magic.link/hunter2secret",
+            "seed.phrase.config:hunter2secret",
+            "magic.link.config/hunter2secret",
         ] {
             assert!(contains_secret(input), "contains {input:?}");
         }
@@ -6436,6 +6442,18 @@ mod remy_1910_main_tests {
         ] {
             assert!(!contains_secret(input), "benign contains {input:?}");
         }
+        // Spaced-key sink: namespaced pair key redacts
+        // the following value, benign neighbours stand.
+        for input in [
+            "app.seed.phrase hunter2secret",
+            "seed.phrase.config hunter2secret",
+            "config.magic.link hunter2secret",
+        ] {
+            let out = redact_secrets(input);
+            assert!(!out.contains("hunter2secret"), "{input} -> {out}");
+        }
+        let out = redact_secrets("monkey banana");
+        assert!(out.contains("banana"), "{out}");
     }
 
     #[test]
