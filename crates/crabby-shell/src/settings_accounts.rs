@@ -201,6 +201,57 @@ pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
         }
         v.parse().ok()
     }
+    // Numeric denotation of a uid field, strtoul-style as
+    // the system passwd parsers read it: leading ASCII
+    // whitespace, an optional sign, decimal digits (leading
+    // zeros included), trailing ASCII whitespace, value
+    // taken modulo 2^32 (uid_t truncation, sign included).
+    // Identity evidence is judged by this denotation, so a
+    // second name for a kept uid cannot hide behind a
+    // non-canonical spelling (`01000`, `+1000`, ` 1000`,
+    // `1000 `, `4294968296`); canonical spelling above is
+    // still required for a row to be kept. No allocation,
+    // one linear scan of the already-materialised field.
+    fn denoted_id(v: &str) -> Option<u32> {
+        let bytes = v.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let negative = match bytes.get(i) {
+            Some(b'+') => {
+                i += 1;
+                false
+            }
+            Some(b'-') => {
+                i += 1;
+                true
+            }
+            _ => false,
+        };
+        let digits_start = i;
+        let mut value: u32 = 0;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            value = value
+                .wrapping_mul(10)
+                .wrapping_add(u32::from(bytes[i] - b'0'));
+            i += 1;
+        }
+        if i == digits_start {
+            return None;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i != bytes.len() {
+            return None;
+        }
+        Some(if negative {
+            value.wrapping_neg()
+        } else {
+            value
+        })
+    }
     // Indexed live set with tombstones: every line used to
     // scan `out` for its name and uid (and retain-scan on a
     // poison), so a hostile file cycling entries under the
@@ -253,7 +304,11 @@ pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
             continue;
         };
         let gid_s = fields.next();
-        let Some(uid) = canonical_id(uid_s) else {
+        // Evidence by denotation, keeping by canonical
+        // spelling (Remy #2449): a non-canonical spelling
+        // still claims the uid it denotes.
+        let canonical_uid = canonical_id(uid_s);
+        let Some(uid) = denoted_id(uid_s) else {
             continue;
         };
         if poisoned_uids.contains(&uid) {
@@ -295,6 +350,21 @@ pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
             // (fail closed, bounded retention).
             poisoned_uids.insert(uid);
             evidence.remove(&uid);
+            continue;
+        }
+        if canonical_uid.is_none() {
+            // Non-canonical uid spelling: the row denotes
+            // this uid as evidence (judged above) but can
+            // never itself be kept. Record bounded evidence
+            // so a later distinct-name canonical row for the
+            // same uid is poisoned instead of winning.
+            if !sealed {
+                if evidence.len() >= 4096 && !evidence.contains_key(&uid) {
+                    poisoned_uids.insert(uid);
+                } else {
+                    evidence.entry(uid).or_insert_with(|| name.to_string());
+                }
+            }
             continue;
         }
         let gid = gid_s.and_then(canonical_id);
@@ -3845,5 +3915,58 @@ mod remy2433_tests {
         assert!(members.contains("alice"), "{members:?}");
         let members = parse_admin_members("sudo:x:27:alice\nsudo\n");
         assert!(members.contains("alice"), "{members:?}");
+    }
+
+    #[test]
+    fn remy2449_passwd_uid_spelling_shield_duplicate_uid_poisons() {
+        let ros = "ros:x:1000:1000:Ros:/home/ros:/bin/bash\n";
+        // Non-canonical spellings denoting uid 1000 poison
+        // the kept row in both orders: leading zeros, plus
+        // sign, leading/trailing whitespace, combinations,
+        // and uid_t-truncating overflow / negative forms.
+        for spelling in [
+            "01000",
+            "+1000",
+            " 1000",
+            "\t+0001000",
+            "1000 ",
+            "1000\t",
+            "4294968296",
+            "-4294966296",
+        ] {
+            let claim = format!("mallory:x:{spelling}:1000:M:/home/m:/bin/bash\n");
+            assert!(
+                parse_passwd(&format!("{ros}{claim}")).is_empty(),
+                "claim after kept: {spelling:?}"
+            );
+            assert!(
+                parse_passwd(&format!("{claim}{ros}")).is_empty(),
+                "claim before kept: {spelling:?}"
+            );
+        }
+        // Same-name non-canonical control, both orders: the
+        // canonical row is kept, the spelling row is not a
+        // second identity and is never itself kept.
+        for text in [
+            format!("{ros}ros:x:01000:1000:Ros:/home/ros:/bin/bash\n"),
+            format!("ros:x:01000:1000:Ros:/home/ros:/bin/bash\n{ros}"),
+        ] {
+            let entries = parse_passwd(&text);
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            assert_eq!(entries[0].name, "ros");
+            assert_eq!(entries[0].uid, 1000);
+        }
+        // A non-canonical row alone is evidence only, never
+        // kept; an unrelated non-canonical claim does not
+        // poison a kept row for a different uid.
+        assert!(parse_passwd("mallory:x:01000:1000:M:/home/m:/bin/bash\n").is_empty());
+        let entries = parse_passwd(&format!("{ros}mallory:x:01001:1001:M:/home/m:/bin/bash\n"));
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].name, "ros");
+        // Non-numeric tail junk denotes nothing and poisons
+        // nothing (not a strtoul denotation of the field).
+        let entries = parse_passwd(&format!("{ros}mallory:x:1000x:1000:M:/home/m:/bin/bash\n"));
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].name, "ros");
     }
 }
