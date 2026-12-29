@@ -21,8 +21,13 @@ AI-assisted. No new dependencies.
   (classic/module imports/dynamic/Boa), JS fetch/XHR,
   worker scripts and images fail by name past the budget
   instead of stalling first paint for minutes on serial
-  fetches; in-flight socket timeouts are capped by the
-  remaining budget. The deadline starts after the main
+  fetches; in-flight socket timeouts refresh to the
+  remaining budget before every read/write (plain, TLS,
+  proxy CONNECT), bounding drip-then-stall peers to the
+  deadline. DNS is gated before resolving but the
+  resolver call cannot be capped, and post-load JS
+  fetches (timers/handlers) are outside this load-phase
+  budget. The deadline starts after the main
   document fetch+parse, and inline scripts past the budget
   are skipped too (script CPU stalls paint like fetches).
 

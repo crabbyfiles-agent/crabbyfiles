@@ -34,9 +34,18 @@ readable in the screenshot.
   past it, remaining CSS/fonts/scripts/images (including
   module imports, JS fetch, workers and dynamic scripts)
   fail by name, and in-flight fetches are capped by the
-  remaining budget. The deadline starts after the main
-  document fetch+parse, so navigation time before that is
-  uncounted. Honest limit: a GitHub re-render with the budget
+  remaining budget: socket timeouts refresh to the time
+  left before every read/write (plain, TLS handshake and
+  records, proxy CONNECT), so a drip-then-stall peer
+  blocks only until the deadline, not for the timeout
+  captured at connect. Two honest limits: DNS resolution
+  is gated before it starts but the resolver call itself
+  cannot be capped, so a slow resolver can overshoot;
+  and this is a load-phase budget -- post-load runtime
+  work (timers, event handlers) runs after the guard
+  drops, so later JS fetches are ungated. The deadline
+  starts after the main document fetch+parse, so
+  navigation time before that is uncounted. Honest limit: a GitHub re-render with the budget
   still exceeded 120 s — script/layout CPU on the huge DOM,
   not only fetches, is a remaining blocker.
 
