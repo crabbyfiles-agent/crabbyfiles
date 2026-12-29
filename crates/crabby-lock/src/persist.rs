@@ -490,6 +490,11 @@ mod fdio {
         ),
         target_os = "macos"
     ))]
+    // Darwin AT_SYMLINK_NOFOLLOW is 0x0020; Linux/Android
+    // 0x100. The Linux value on macOS is not no-follow.
+    #[cfg(target_os = "macos")]
+    const AT_SYMLINK_NOFOLLOW: i32 = 0x0020;
+    #[cfg(not(target_os = "macos"))]
     const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
 
     fn effective_uid() -> u32 {
@@ -760,8 +765,7 @@ mod fdio {
                     // parent fd first (no-follow: the entry
                     // we just created, never a swapped link).
                     let rc = unsafe {
-                        // AT_SYMLINK_NOFOLLOW is 0x100 on Linux/Android/macOS.
-                        fchmodat(cur.as_raw_fd(), cname.as_ptr(), 0o700, 0x100)
+                        fchmodat(cur.as_raw_fd(), cname.as_ptr(), 0o700, AT_SYMLINK_NOFOLLOW)
                     };
                     if rc != 0 {
                         return Err(io::Error::last_os_error());

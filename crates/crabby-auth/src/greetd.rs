@@ -972,6 +972,36 @@ fn utf8_len(lead: u8) -> usize {
     foundation::text::utf8_len(lead)
 }
 
+/// Fold common Cyrillic/Greek homoglyphs to ASCII so a
+/// peer cannot evade prompt classification with e.g.
+/// "P\u{430}ssword:" (Cyrillic a) collecting a password
+/// echoed, or a homoglyph "login:" dodging identity binding.
+fn fold_homoglyphs(lower: &str) -> String {
+    lower
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            '\u{430}' | '\u{3b1}' => 'a',
+            '\u{435}' | '\u{3b5}' => 'e',
+            '\u{43e}' | '\u{3bf}' => 'o',
+            '\u{440}' | '\u{3c1}' => 'p',
+            '\u{441}' => 'c',
+            '\u{445}' | '\u{3c7}' => 'x',
+            '\u{443}' => 'y',
+            '\u{456}' | '\u{3b9}' => 'i',
+            '\u{455}' => 's',
+            '\u{4bb}' => 'h',
+            '\u{43a}' | '\u{3ba}' => 'k',
+            '\u{43c}' => 'm',
+            '\u{43d}' => 'h',
+            '\u{442}' | '\u{3c4}' => 't',
+            '\u{432}' => 'b',
+            '\u{3bd}' => 'v',
+            _ => c,
+        })
+        .collect()
+}
+
 fn prompt_has_word(lower: &str, words: &[&str]) -> bool {
     lower
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -983,6 +1013,8 @@ fn prompt_has_word(lower: &str, words: &[&str]) -> bool {
 /// refuse the mismatch (fail closed) rather than trust the
 /// peer's kind byte over its own words.
 fn prompt_secret_terms(lower: &str) -> bool {
+    let folded = fold_homoglyphs(lower);
+    let lower = folded.as_str();
     prompt_has_word(
         lower,
         &[
@@ -997,6 +1029,11 @@ fn prompt_secret_terms(lower: &str) -> bool {
             "token",
             "2fa",
             "mfa",
+            "credential",
+            "credentials",
+            "passwort",
+            "kennwort",
+            "phrase",
         ],
     ) || lower.contains("one-time")
         || lower.contains("one time")
@@ -1012,7 +1049,9 @@ fn prompt_secret_terms(lower: &str) -> bool {
 /// with the username the session was created for (enforced
 /// by the conversation machine).
 fn prompt_username_terms(lower: &str) -> bool {
-    prompt_has_word(lower, &["username", "userid"])
+    let folded = fold_homoglyphs(lower);
+    let lower = folded.as_str();
+    prompt_has_word(lower, &["username", "userid", "login", "email"])
         || lower.contains("user name")
         || lower.contains("user id")
         || lower.contains("login name")
@@ -2360,7 +2399,7 @@ mod tests {
             );
         }
         assert!(conv
-            .check_answer(&AuthAnswer::Visible("roshan".into()))
+            .check_answer(&AuthAnswer::Visible("user".into()))
             .is_ok());
 
         // Individually-legal cmd/env entries whose total frame
@@ -2514,6 +2553,11 @@ mod auth_depth_tests {
             r#"{"type":"auth_message","auth_message_type":"visible","auth_message":"TOTP:"}"#,
             r#"{"type":"auth_message","auth_message_type":"secret","auth_message":"User ID:"}"#,
             r#"{"type":"auth_message","auth_message_type":"secret","auth_message":"Email address:"}"#,
+            r#"{"type":"auth_message","auth_message_type":"visible","auth_message":"Enter credential:"}"#,
+            r#"{"type":"auth_message","auth_message_type":"visible","auth_message":"Passwort:"}"#,
+            r#"{"type":"auth_message","auth_message_type":"visible","auth_message":"pass-phrase:"}"#,
+            "{\"type\":\"auth_message\",\"auth_message_type\":\"visible\",\"auth_message\":\"P\u{430}ssword:\"}",
+            r#"{"type":"auth_message","auth_message_type":"secret","auth_message":"login:"}"#,
         ] {
             assert!(decode_response(bad.as_bytes()).is_err(), "{bad}");
         }
