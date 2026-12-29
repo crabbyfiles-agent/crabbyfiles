@@ -210,6 +210,9 @@ pub struct UserRules {
 }
 
 impl UserRules {
+    // Test-only conveniences: each re-normalizes both
+    // lists per call. Hot callers must normalize once via
+    // `normalized()` and judge against that (merge does).
     fn blocked(&self, host: &str) -> bool {
         self.normalized().blocked_normalized(&normalize_host(host))
     }
@@ -251,31 +254,43 @@ struct NormalizedRules {
 
 impl NormalizedRules {
     fn blocked_normalized(&self, host: &str) -> bool {
-        self.blocked
-            .iter()
-            .any(|b| host_matches_normalized(host, b))
+        rules_match_host(&self.blocked, host)
     }
     fn boosted_normalized(&self, host: &str) -> bool {
-        self.boosted
-            .iter()
-            .any(|b| host_matches_normalized(host, b))
+        rules_match_host(&self.boosted, host)
     }
 }
 
-/// Exact host or a subdomain of it. Both sides are
+/// Exact host or a subdomain of it, against a sorted,
+/// deduped, normalized rule list. Both sides are
 /// normalized first (see [`normalize_host`]): a rule typed
 /// `BLOCKED.example.` must match the `blocked.example` the
 /// parser produces, and vice versa. An empty rule matches
 /// nothing -- the old byte-identical predicate let it match
 /// any host ending in `.`, which blocked by accident of
-/// spelling rather than by rule. Callers pass the rule
-/// already normalized; this predicate allocates nothing.
-fn host_matches_normalized(host: &str, rule: &str) -> bool {
-    !rule.is_empty()
-        && (host == rule
-            || (host.len() > rule.len()
-                && host.ends_with(rule)
-                && host.as_bytes()[host.len() - rule.len() - 1] == b'.'))
+/// spelling rather than by rule; empties are dropped when
+/// the list is normalized, so they never reach here.
+///
+/// A rule matches exactly when it is the host itself or
+/// the suffix after one of its dots, so membership is a
+/// binary search per host suffix: O(labels x log rules)
+/// instead of scanning every rule per result, which kept
+/// merging quadratic in rules x results (uncapped on both
+/// sides) even after normalization moved out of the loop.
+fn rules_match_host(rules: &[String], host: &str) -> bool {
+    let mut suffix = host;
+    loop {
+        if rules
+            .binary_search_by(|rule| rule.as_str().cmp(suffix))
+            .is_ok()
+        {
+            return true;
+        }
+        match suffix.find('.') {
+            Some(dot) => suffix = &suffix[dot + 1..],
+            None => return false,
+        }
+    }
 }
 
 /// Merge results from multiple engines: dedupe by normalized URL
@@ -577,19 +592,21 @@ mod tests {
     #[test]
     fn chief2211_rule_flood_merge_is_bounded() {
         // Rules x results must not re-normalize per
-        // comparison: 400 non-matching rules against 400
-        // results is a string compare each once rules and
-        // hosts are normalized once, not 160k host decodes.
+        // comparison, and membership must not linear-scan
+        // every rule per result either: 8,000 non-matching
+        // rules against 8,000 results is 64M comparisons
+        // under a scan (seconds), but a binary search per
+        // host suffix once the lists are sorted.
         let rules = UserRules {
-            blocked_hosts: (0..400).map(|i| format!("BLOCKED{i}.example.")).collect(),
-            boosted_hosts: (0..400).map(|i| format!("BOOSTED{i}.example.")).collect(),
+            blocked_hosts: (0..8000).map(|i| format!("BLOCKED{i}.example.")).collect(),
+            boosted_hosts: (0..8000).map(|i| format!("BOOSTED{i}.example.")).collect(),
         };
-        let results: Vec<SearchResult> = (0..400)
+        let results: Vec<SearchResult> = (0..8000)
             .map(|i| r(&format!("https://host{i}.example/x"), i, "Mojeek"))
             .collect();
         let started = std::time::Instant::now();
-        let merged = merge_results(&[results], &rules, 400);
-        assert_eq!(merged.len(), 400);
+        let merged = merge_results(&[results], &rules, 8000);
+        assert_eq!(merged.len(), 8000);
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "rules x results flood took {:?}",
