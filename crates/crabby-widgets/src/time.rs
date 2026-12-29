@@ -53,13 +53,27 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     // cannot overflow.
     let y = y.clamp(-1_000_000, 1_000_000);
     let m = m.clamp(1, 12);
-    let d = d.clamp(1, 31);
+    // Clamp to the month's real length, not 31: Feb 31
+    // silently rolled into March, so a forged date and
+    // its formatted form named different days.
+    let d = d.clamp(1, days_in_month(y, m));
     foundation::time::days_from_civil(y, m, d)
+}
+
+/// Day-count range whose civil years stay inside
+/// `days_from_civil`'s year clamp, so the two directions
+/// round-trip at the extremes instead of naming dates
+/// the inverse then clamps to a different day.
+fn clamp_days(z: i64) -> i64 {
+    z.clamp(
+        foundation::time::days_from_civil(-1_000_000, 1, 1),
+        foundation::time::days_from_civil(1_000_000, 12, 31),
+    )
 }
 
 /// Civil date for days since 1970-01-01 (Hinnant inverse).
 pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    foundation::time::civil_from_days(z.clamp(-365_000_000, 365_000_000))
+    foundation::time::civil_from_days(clamp_days(z))
 }
 
 pub fn weekday_from_days(days: i64) -> u32 {
@@ -71,7 +85,12 @@ pub fn weekday_from_days(days: i64) -> u32 {
 pub fn civil_from_unix(unix_secs: i64, offset_min: i32) -> Civil {
     let offset_min = offset_min.clamp(-12 * 60, 14 * 60);
     let local = unix_secs.saturating_add(offset_min as i64 * 60);
-    let days = local.div_euclid(86_400);
+    // Clamp to the civil range civil_from_days supports
+    // before deriving the weekday: at i64 extremes the
+    // date clamped but the weekday kept counting from
+    // the unclamped day, naming a weekday the returned
+    // date does not fall on.
+    let days = clamp_days(local.div_euclid(86_400));
     let secs = local.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
     Civil {
@@ -155,7 +174,7 @@ pub fn format_date_long(c: &Civil) -> String {
     format!(
         "{}, {} {} {}",
         WEEKDAYS[(c.weekday % 7) as usize],
-        c.day.clamp(1, 31),
+        c.day.clamp(1, days_in_month(c.year, c.month.clamp(1, 12))),
         MONTHS[(c.month.clamp(1, 12) - 1) as usize],
         c.year
     )
@@ -166,7 +185,7 @@ pub fn format_date_short(c: &Civil) -> String {
     format!(
         "{} {} {} {}",
         WEEKDAYS_SHORT[(c.weekday % 7) as usize],
-        c.day.clamp(1, 31),
+        c.day.clamp(1, days_in_month(c.year, c.month.clamp(1, 12))),
         &MONTHS[(c.month.clamp(1, 12) - 1) as usize][..3],
         c.year
     )
@@ -531,5 +550,36 @@ mod proof1711_tests {
         assert_eq!(parse_env_offset_secs(&"9".repeat(100_000)), None);
         assert_eq!(parse_env_offset_secs("-18000"), Some(-300));
         assert_eq!(parse_env_offset_secs("50400"), Some(840));
+    }
+}
+
+#[cfg(test)]
+mod hostile_time_tests {
+    use super::*;
+
+    #[test]
+    fn feb31_clamps_to_feb_and_weekday_matches_clamped_date() {
+        assert_eq!(days_from_civil(2026, 2, 31), days_from_civil(2026, 2, 28));
+        assert_eq!(days_from_civil(2024, 2, 31), days_from_civil(2024, 2, 29));
+        let bad = Civil {
+            year: 2026,
+            month: 2,
+            day: 31,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            weekday: 0,
+        };
+        assert!(format_date_long(&bad).contains("28 February 2026"));
+        // At the extremes the weekday names the returned
+        // (clamped) date, not the unclamped day count.
+        for unix in [i64::MAX, i64::MIN] {
+            let c = civil_from_unix(unix, 0);
+            assert_eq!(
+                c.weekday,
+                weekday_from_days(days_from_civil(c.year, c.month, c.day)),
+                "{c:?}"
+            );
+        }
     }
 }
