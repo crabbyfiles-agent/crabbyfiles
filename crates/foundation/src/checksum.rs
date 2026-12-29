@@ -138,11 +138,36 @@ pub fn lit_code(sym: u16) -> (u32, u32) {
     }
 }
 
+/// Append a DER length (short form below 128, general
+/// long form otherwise), matching the mail `leap31`
+/// `der_len` copy this replaces. Callers whose local copy
+/// capped the long form keep that cap as a call-site guard.
+pub fn der_len(out: &mut Vec<u8>, len: usize) {
+    if len < 0x80 {
+        out.push(len as u8);
+    } else {
+        let bytes = len.to_be_bytes();
+        let first = bytes.iter().position(|b| *b != 0).unwrap_or(7);
+        out.push(0x80 | (8 - first) as u8);
+        out.extend_from_slice(&bytes[first..]);
+    }
+}
+
+/// Wrap `content` as one DER TLV (`tag | der_len | content`),
+/// matching the local `der_wrap`/`der_tlv` copies this
+/// replaces.
+pub fn der_wrap(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    der_len(&mut out, content.len());
+    out.extend_from_slice(content);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        adler32, adler32_chunked, below_max1, below_with, crc32, lit_code, png_chunk, union_find,
-        unit_f64, xorshift64_below, xorshift64_next, xorshift64star_next,
+        adler32, adler32_chunked, below_max1, below_with, crc32, der_len, der_wrap, lit_code,
+        png_chunk, union_find, unit_f64, xorshift64_below, xorshift64_next, xorshift64star_next,
     };
 
     #[test]
@@ -271,5 +296,30 @@ mod tests {
         assert_eq!(&out[..4], &3u32.to_be_bytes());
         assert_eq!(&out[4..11], b"tEXtabc");
         assert_eq!(&out[11..], &crc32(b"tEXtabc").to_be_bytes());
+    }
+
+    #[test]
+    fn der_len_and_wrap_pin_short_and_general_long_form() {
+        for (len, want) in [
+            (0usize, vec![0x00]),
+            (0x7f, vec![0x7f]),
+            (0x80, vec![0x81, 0x80]),
+            (0xff, vec![0x81, 0xff]),
+            (0x100, vec![0x82, 0x01, 0x00]),
+            (0xffff, vec![0x82, 0xff, 0xff]),
+            // General long form past the two-byte cap some
+            // local copies had; those callers guard instead.
+            (0x1_0000, vec![0x83, 0x01, 0x00, 0x00]),
+        ] {
+            let mut out = Vec::new();
+            der_len(&mut out, len);
+            assert_eq!(out, want, "len {len:#x}");
+        }
+        assert_eq!(der_wrap(0x30, b""), vec![0x30, 0x00]);
+        assert_eq!(der_wrap(0x06, &[0x2b, 0x06]), vec![0x06, 0x02, 0x2b, 0x06]);
+        let big = vec![0xabu8; 0x100];
+        let wrapped = der_wrap(0x04, &big);
+        assert_eq!(&wrapped[..4], &[0x04, 0x82, 0x01, 0x00]);
+        assert_eq!(&wrapped[4..], &big[..]);
     }
 }
