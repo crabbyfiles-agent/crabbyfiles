@@ -6584,8 +6584,65 @@ mod remy_1910_main_tests {
             "loginxy:hunter2secret",
             "resetxy:hunter2secret",
             "app.magicxy:hunter2secret",
+            // One-letter generative tails judge too.
+            "magicx:hunter2secret",
+            "loginx:hunter2secret",
+            "resetx:hunter2secret",
+            "tokenx:hunter2secret",
+            "secretx:hunter2secret",
+            "authx:hunter2secret",
+            "seedx:hunter2secret",
+            "app.magicx:hunter2secret",
         ] {
             assert!(contains_secret(input), "contains {input:?}");
+        }
+        // Mega-label neighbours judge in the persist
+        // gate: one-letter tail at the end, benign word
+        // + value tail in the middle, credential word
+        // ending a benign-start label.
+        for input in [
+            format!("{}magicx:hunter2secret", "x".repeat(60)),
+            format!(
+                "{}secretarydata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "{}authordata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "{}tokenizedata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "{}keyboarddata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "{}pinboarddata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "{}passwordlessdata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "app.{}secretarydata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!("secretary{}token:hunter2secret", "x".repeat(60)),
+            format!("monkey{}magic:hunter2secret", "x".repeat(60)),
+            format!("author{}seed:hunter2secret", "x".repeat(60)),
+            format!("keyboard{}auth:hunter2secret", "x".repeat(60)),
+        ] {
+            assert!(contains_secret(&input), "contains {input:?}");
         }
         // Padded mega-labels judge in the persist gate.
         for input in [
@@ -6682,8 +6739,43 @@ mod remy_1910_main_tests {
             "loginxy hunter2secret",
             "resetxy hunter2secret",
             "app.magicxy hunter2secret",
+            // One-letter generative tails redact spaced.
+            "magicx hunter2secret",
+            "loginx hunter2secret",
+            "resetx hunter2secret",
+            "tokenx hunter2secret",
+            "secretx hunter2secret",
+            "authx hunter2secret",
+            "seedx hunter2secret",
+            "app.magicx hunter2secret",
         ] {
             let out = redact_secrets(input);
+            assert!(!out.contains("hunter2secret"), "{input} -> {out}");
+        }
+        // Mega-label neighbours redact spaced too.
+        for input in [
+            format!("{}magicx hunter2secret", "x".repeat(60)),
+            format!(
+                "{}secretarydata{} hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "{}authordata{} hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "{}keyboarddata{} hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!("secretary{}token hunter2secret", "x".repeat(60)),
+            format!("monkey{}magic hunter2secret", "x".repeat(60)),
+            format!("author{}seed hunter2secret", "x".repeat(60)),
+            format!("keyboard{}auth hunter2secret", "x".repeat(60)),
+        ] {
+            let out = redact_secrets(&input);
             assert!(!out.contains("hunter2secret"), "{input} -> {out}");
         }
         // Padded mega-labels redact the spaced value.

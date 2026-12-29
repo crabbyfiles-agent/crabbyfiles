@@ -1095,7 +1095,7 @@ pub fn separated_credential_key(k: &str) -> bool {
                     && HEAD_WORDS
                         .iter()
                         .filter(|h| h.as_bytes()[0] == first)
-                        .any(|h| text.strip_prefix(h).is_some_and(|rest| rest.len() >= 2))
+                        .any(|h| text.strip_prefix(h).is_some_and(|rest| !rest.is_empty()))
             };
             // Benign-word occurrences cover their inner
             // offsets: the `key` inside padded `monkey`
@@ -1110,19 +1110,36 @@ pub fn separated_credential_key(k: &str) -> bool {
                 }
             }
             let covered = |start: usize| benign_covered.get(start).copied().unwrap_or(false);
-            if let Some(head) = BENIGN_HEADS.iter().find(|h| seg.starts_with(**h)) {
-                let rest = &seg[head.len()..];
-                if VALUE_TAILS.iter().any(|t| rest.starts_with(t)) {
-                    return 2;
+            // A benign occurrence followed by a value /
+            // qualifier tail judges at any offset, not
+            // only at the start: covering the benign
+            // word's inner offsets must not shield
+            // middle-padded `secretarydata` /
+            // `authordata` / `keyboarddata`, whose bare
+            // and start-padded forms judge. A padded
+            // benign word alone (filler after it) stands.
+            for h in BENIGN_HEADS {
+                for (start, _) in seg.match_indices(h) {
+                    let rest = &seg[start + h.len()..];
+                    if VALUE_TAILS.iter().any(|t| rest.starts_with(t))
+                        || QUALIFIERS.iter().any(|t| rest.starts_with(t))
+                    {
+                        return 2;
+                    }
                 }
-            } else if head_at(seg)
+            }
+            if head_at(seg)
                 || HEAD_WORDS
                     .iter()
                     .any(|h| seg.ends_with(h) && !covered(seg.len() - h.len()))
             {
                 // Head+tail at the start, or a credential
                 // word ending the mega-label
-                // (filler + `password`).
+                // (filler + `password`), benign-start
+                // labels included (`secretary` + filler +
+                // `token`): the covered check keeps a
+                // benign word at the end (`monkey`,
+                // `author`) standing.
                 return 2;
             }
             // Any-offset scan: filler on both sides
@@ -1171,7 +1188,7 @@ pub fn separated_credential_key(k: &str) -> bool {
             return 0;
         }
         let whole_is_unit = segment_credential_key(seg) || is_pair_head(seg) || is_qualifier(seg);
-        for i in 2..seg.len().saturating_sub(1) {
+        for i in 2..seg.len() {
             if !seg.is_char_boundary(i) {
                 continue;
             }
@@ -1203,10 +1220,12 @@ pub fn separated_credential_key(k: &str) -> bool {
             // unit word itself (`password` = pass+word)
             // is the exception above.
             // Narrow demo exception only (`demo` =
-            // de+mo stands); other two-letter tails
-            // (`magicxy`, `signedxy`) still judge.
+            // de+mo stands); a generative tail of any
+            // length judges, one letter included
+            // (`magicx`, `loginx`, `app.magicx`), or the
+            // judgement expires at an arbitrary length.
             if !whole_is_unit
-                && right.len() >= 2
+                && !right.is_empty()
                 && !(left == "de" && right == "mo")
                 && right.chars().all(|c| c.is_ascii_alphabetic())
                 && !segment_credential_key(&right)
@@ -7523,9 +7542,85 @@ mod remy_1910_unitfiles_tests {
             "/bin/app loginxy:hunter2secret",
             "/bin/app resetxy:hunter2secret",
             "/bin/app app.magicxy:hunter2secret",
+            // One-letter generative tails judge too; the
+            // judgement does not expire at a tail length.
+            "/bin/app magicx:hunter2secret",
+            "/bin/app loginx:hunter2secret",
+            "/bin/app resetx:hunter2secret",
+            "/bin/app tokenx:hunter2secret",
+            "/bin/app secretx:hunter2secret",
+            "/bin/app authx:hunter2secret",
+            "/bin/app seedx:hunter2secret",
+            "/bin/app app.magicx:hunter2secret",
         ] {
             let out = redact_exec(exec);
             assert!(!out.contains("hunter2secret"), "{exec} -> {out}");
+        }
+        // Mega-label neighbours: one-letter tail at the
+        // end, benign word + value tail in the middle,
+        // and a credential word ending a benign-start
+        // label all judge.
+        for exec in [
+            format!("/bin/app {}magicx:hunter2secret", "x".repeat(60)),
+            format!(
+                "/bin/app {}secretarydata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}authordata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}tokenizedata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}keyboarddata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}pinboarddata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}passwordlessdata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app app.{}secretarydata{}:hunter2secret",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!("/bin/app secretary{}token:hunter2secret", "x".repeat(60)),
+            format!("/bin/app monkey{}magic:hunter2secret", "x".repeat(60)),
+            format!("/bin/app author{}seed:hunter2secret", "x".repeat(60)),
+            format!("/bin/app keyboard{}auth:hunter2secret", "x".repeat(60)),
+        ] {
+            let out = redact_exec(&exec);
+            assert!(!out.contains("hunter2secret"), "{exec} -> {out}");
+        }
+        // Padded benign words alone still stand.
+        for exec in [
+            format!(
+                "/bin/app {}secretary{}:banana",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!(
+                "/bin/app {}keyboard{}:banana",
+                "x".repeat(40),
+                "x".repeat(40)
+            ),
+            format!("/bin/app secretary{}:banana", "x".repeat(60)),
+        ] {
+            let out = redact_exec(&exec);
+            assert!(out.contains("banana"), "{exec} -> {out}");
         }
         // Dotted-host guard and benign neighbours stand.
         for (exec, keep) in [
