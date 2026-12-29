@@ -1717,9 +1717,10 @@ pub fn sanitize_filename(name: &str) -> String {
         .collect();
     let trimmed = cleaned.trim().trim_matches(['.', ' ']).trim();
     // Leading dashes read as flags to tools that open the
-    // file; strip the whole run (`--force` must not survive
-    // as `-force`).
-    let trimmed = trimmed.trim_start_matches('-').trim_start();
+    // file; strip the whole dash/space run together
+    // (`--force`, `- -force`, and `- --force` must not
+    // survive with a leading dash).
+    let trimmed = trimmed.trim_start_matches(['-', ' ']);
     if trimmed.is_empty() {
         return "download".to_string();
     }
@@ -2633,6 +2634,8 @@ mod tests {
         assert!(b2.is_empty());
         // Filename spoofing / reserved / flag names.
         assert_eq!(sanitize_filename("-rf.txt"), "rf.txt");
+        assert_eq!(sanitize_filename("- -force.txt"), "force.txt");
+        assert_eq!(sanitize_filename("- --force.txt"), "force.txt");
         assert_eq!(sanitize_filename("CONIN$.txt"), "_CONIN$.txt");
         assert_eq!(sanitize_filename("CLOCK$.txt"), "_CLOCK$.txt");
         assert_eq!(sanitize_filename("CON .txt"), "_CON .txt");

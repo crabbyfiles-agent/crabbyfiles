@@ -799,8 +799,16 @@ impl CookieJar {
     }
 
     fn enforce_caps(&mut self, now: i64) {
-        self.purge_expired(now);
-        if self.cookies.len() <= MAX_COOKIES_PER_DOMAIN {
+        Self::compact_cookies(&mut self.cookies, now);
+    }
+
+    /// Drop expired cookies and evict down to the caps:
+    /// the survivor set `enforce_caps` keeps, factored out
+    /// so profile loading can compact a prefix of the file
+    /// to its survivors (see `deserialize`).
+    fn compact_cookies(cookies: &mut Vec<Cookie>, now: i64) {
+        cookies.retain(|c| c.expires_at.map(|e| e > now).unwrap_or(true));
+        if cookies.len() <= MAX_COOKIES_PER_DOMAIN {
             return;
         }
         // One descending-seq pass decides every eviction:
@@ -810,13 +818,13 @@ impl CookieJar {
         // rebuilt per-domain counts and removed one cookie
         // per scan, which is quadratic on a crafted profile
         // file holding far more cookies than the caps.
-        let mut order: Vec<usize> = (0..self.cookies.len()).collect();
-        order.sort_unstable_by_key(|&i| std::cmp::Reverse(self.cookies[i].seq));
+        let mut order: Vec<usize> = (0..cookies.len()).collect();
+        order.sort_unstable_by_key(|&i| std::cmp::Reverse(cookies[i].seq));
         let mut per_domain: HashMap<&str, usize> = HashMap::new();
-        let mut keep = vec![false; self.cookies.len()];
+        let mut keep = vec![false; cookies.len()];
         let mut kept = 0usize;
         for i in order {
-            let domain = self.cookies[i].domain.as_str();
+            let domain = cookies[i].domain.as_str();
             let count = per_domain.entry(domain).or_default();
             if *count >= MAX_COOKIES_PER_DOMAIN || kept >= MAX_COOKIES {
                 continue;
@@ -826,7 +834,7 @@ impl CookieJar {
             keep[i] = true;
         }
         let mut index = 0usize;
-        self.cookies.retain(|_| {
+        cookies.retain(|_| {
             let survives = keep[index];
             index += 1;
             survives
@@ -961,15 +969,50 @@ impl CookieJar {
         out
     }
 
+    /// Duplicate identities: the later cookie replaces the
+    /// earlier, exactly as a wire re-set would, instead of
+    /// both being sent.
+    fn dedupe_cookies(cookies: Vec<Cookie>) -> Vec<Cookie> {
+        let mut seen: std::collections::HashSet<(String, String, String, Option<String>)> =
+            std::collections::HashSet::new();
+        let mut kept: Vec<Cookie> = cookies
+            .into_iter()
+            .rev()
+            .filter(|c| {
+                seen.insert((
+                    c.name.clone(),
+                    c.domain.clone(),
+                    c.path.clone(),
+                    c.partition_key.clone(),
+                ))
+            })
+            .collect();
+        kept.reverse();
+        kept
+    }
+
     pub fn deserialize(text: &str, now: i64) -> CookieJar {
         let mut jar = CookieJar::new();
-        // Keep only the newest MAX_COOKIES valid lines in a
-        // ring: anything older cannot survive the global
-        // cap (MAX_COOKIES newer cookies exist), so a
-        // crafted multi-megabyte profile file never
-        // materializes more than the cap in memory.
-        let mut ring: std::collections::VecDeque<Cookie> =
-            std::collections::VecDeque::with_capacity(MAX_COOKIES + 1);
+        // Bound memory on a crafted multi-megabyte profile
+        // file by periodically compacting the cookies read
+        // so far to their survivor set (duplicate-identity
+        // replacement plus both caps), never by keeping
+        // only the newest MAX_COOKIES raw lines: newer
+        // lines can collapse under the per-domain cap or
+        // duplicate replacement, so an older cookie a raw
+        // ring discarded may be exactly one every cap
+        // would have kept. A cookie evicted from a
+        // prefix's survivors can never re-enter -- later
+        // lines are only newer, duplicate replacement
+        // never shrinks the distinct-identity count, and
+        // the capped-survivor count never decreases -- so
+        // prefix compaction decides the same final set as
+        // selecting over the whole file. Compaction runs
+        // at most once per 512 lines past the cap, so the
+        // load stays linear-ish and pending stays within
+        // roughly MAX_COOKIES + 512 cookies.
+        let mut pending: Vec<Cookie> = Vec::with_capacity(MAX_COOKIES + 513);
+        let mut compact_at = MAX_COOKIES + 1;
         for line in text.lines() {
             if line.starts_with('#') || line.trim().is_empty() {
                 continue;
@@ -1005,8 +1048,8 @@ impl CookieJar {
                 // isolation.
                 match unesc(f[9]) {
                     Some(key)
-                        if (key.starts_with("http://") || key.starts_with("https://"))
-                            && key.len() > "https://".len()
+                        if ((key.starts_with("http://") && key.len() > "http://".len())
+                            || (key.starts_with("https://") && key.len() > "https://".len()))
                             && !key.chars().any(|c| c.is_control() || c.is_whitespace()) =>
                     {
                         Some(key)
@@ -1079,7 +1122,7 @@ impl CookieJar {
                 continue;
             }
             jar.next_seq += 1;
-            ring.push_back(Cookie {
+            pending.push(Cookie {
                 name,
                 value,
                 domain,
@@ -1107,29 +1150,13 @@ impl CookieJar {
                 },
                 same_site_explicit: f.len() != 12 || f[11] == "1",
             });
-            if ring.len() > MAX_COOKIES {
-                ring.pop_front();
+            if pending.len() >= compact_at {
+                pending = Self::dedupe_cookies(pending);
+                Self::compact_cookies(&mut pending, now);
+                compact_at = pending.len() + 512;
             }
         }
-        // Duplicate identities in the file: the later line
-        // replaces the earlier, exactly as a wire re-set
-        // would, instead of both being sent.
-        let mut seen: std::collections::HashSet<(String, String, String, Option<String>)> =
-            std::collections::HashSet::new();
-        let mut cookies: Vec<Cookie> = ring
-            .into_iter()
-            .rev()
-            .filter(|c| {
-                seen.insert((
-                    c.name.clone(),
-                    c.domain.clone(),
-                    c.path.clone(),
-                    c.partition_key.clone(),
-                ))
-            })
-            .collect();
-        cookies.reverse();
-        jar.cookies = cookies;
+        jar.cookies = Self::dedupe_cookies(pending);
         jar.enforce_caps(now);
         jar
     }
@@ -4475,6 +4502,68 @@ mod tests {
         let names: Vec<String> = jar.snapshot().into_iter().map(|c| c.name).collect();
         assert!(names.contains(&format!("c{}", MAX_COOKIES + 499)));
         assert!(!names.contains(&"c0".to_string()));
+    }
+
+    #[test]
+    fn remy_2535_cookie_compaction_keeps_survivors() {
+        // Newer lines collapsing under the per-domain cap
+        // must not discard older cookies every cap keeps:
+        // 100 older cookies on distinct domains, then
+        // MAX_COOKIES newest distinct cookies on one
+        // domain, selects the 100 older plus that domain's
+        // newest MAX_COOKIES_PER_DOMAIN.
+        let mut text = String::from("# crabby-cookies v3\n");
+        for i in 0..100 {
+            text.push_str(&format!(
+                "old{i}\tv\td{i}.example\t1\t/\t0\t0\tlax\t{}\t-\t{NOW}\t1\n",
+                NOW + 3600
+            ));
+        }
+        for i in 0..MAX_COOKIES {
+            text.push_str(&format!(
+                "c{i}\tv\tbulk.example\t1\t/\t0\t0\tlax\t{}\t-\t{NOW}\t1\n",
+                NOW + 3600
+            ));
+        }
+        let jar = CookieJar::deserialize(&text, NOW);
+        assert_eq!(jar.len(), 100 + MAX_COOKIES_PER_DOMAIN);
+        let names: Vec<String> = jar.snapshot().into_iter().map(|c| c.name).collect();
+        for i in 0..100 {
+            assert!(names.contains(&format!("old{i}")), "old{i} lost");
+        }
+        assert!(names.contains(&format!("c{}", MAX_COOKIES - 1)));
+        assert!(names.contains(&format!("c{}", MAX_COOKIES - MAX_COOKIES_PER_DOMAIN)));
+        assert!(!names.contains(&format!("c{}", MAX_COOKIES - MAX_COOKIES_PER_DOMAIN - 1)));
+        // Duplicate form: MAX_COOKIES copies of one
+        // identity collapse to the newest copy, so the
+        // 100 older distinct cookies all survive too.
+        let mut text = String::from("# crabby-cookies v3\n");
+        for i in 0..100 {
+            text.push_str(&format!(
+                "old{i}\tv\td{i}.example\t1\t/\t0\t0\tlax\t{}\t-\t{NOW}\t1\n",
+                NOW + 3600
+            ));
+        }
+        for i in 0..MAX_COOKIES {
+            text.push_str(&format!(
+                "dup\tv{i}\tbulk.example\t1\t/\t0\t0\tlax\t{}\t-\t{NOW}\t1\n",
+                NOW + 3600
+            ));
+        }
+        let jar = CookieJar::deserialize(&text, NOW);
+        assert_eq!(jar.len(), 101);
+        assert_eq!(
+            jar.cookie_header("https://bulk.example/", &ctx_nav(), NOW)
+                .as_deref(),
+            Some(format!("dup=v{}", MAX_COOKIES - 1).as_str())
+        );
+        // A single-label top level mints an 8-byte
+        // `http://a` partition key; it must survive load.
+        let text = format!(
+            "# crabby-cookies v3\npart\t1\texample.com\t1\t/\t1\t0\tlax\t{}\thttp://a\t{NOW}\t1\n",
+            NOW + 3600
+        );
+        assert_eq!(CookieJar::deserialize(&text, NOW).len(), 1);
     }
 
     #[test]

@@ -19230,7 +19230,17 @@ fn validate_trailer_section(rest: &[u8]) -> TrailerVerdict {
     let mut pos = 0;
     loop {
         let Some(line_end) = rest[pos..].windows(2).position(|w| w == b"\r\n") else {
-            if rest.len() - pos > MAX_FIELD_LINE_BYTES {
+            // A trailing CR may be half of the line's CRLF
+            // split across reads, so it does not count
+            // toward the cap: a line of exactly the cap
+            // buffers cap+1 bytes before the LF arrives,
+            // and deciding there would reject a line the
+            // complete-line check below accepts. Any other
+            // byte past the cap is line content (a bare CR
+            // inside the line is rejected just below).
+            let buffered = rest.len() - pos;
+            let content = buffered - usize::from(rest.ends_with(b"\r"));
+            if content > MAX_FIELD_LINE_BYTES {
                 return TrailerVerdict::Invalid("chunk trailer line too long");
             }
             // Partial line: truncated unless the bytes
@@ -19466,7 +19476,24 @@ impl ResponseProgress {
                 .position(|w| w == b"\r\n\r\n")
             else {
                 self.search_from = raw.len().saturating_sub(3).max(self.head_start);
-                if raw.len() - self.head_start > MAX_RESPONSE_HEAD_BYTES {
+                // A trailing prefix of the CRLFCRLF
+                // terminator split across reads does not
+                // count toward the cap: a head of exactly
+                // the cap buffers up to cap+3 bytes before
+                // the terminator completes, and deciding
+                // there would reject a head the
+                // complete-head check below accepts. Head
+                // content cannot end in a bare CR/LF (that
+                // is rejected as a bare line ending), so a
+                // trailing terminator prefix is unambiguous
+                // enough to discount; anything past the cap
+                // beyond it is head content.
+                let buffered = raw.len() - self.head_start;
+                let terminator_prefix = [b"\r\n\r".as_slice(), b"\r\n", b"\r"]
+                    .iter()
+                    .find(|prefix| raw.ends_with(prefix))
+                    .map_or(0, |prefix| prefix.len());
+                if buffered.saturating_sub(terminator_prefix) > MAX_RESPONSE_HEAD_BYTES {
                     return self.finish();
                 }
                 return false;
@@ -19639,7 +19666,16 @@ impl ResponseProgress {
                 .windows(2)
                 .position(|w| w == b"\r\n")
             else {
-                if raw.len() - self.chunk_pos > MAX_CHUNK_SIZE_LINE_BYTES {
+                // A trailing CR may be half of the line's
+                // CRLF split across reads, so it does not
+                // count toward the cap: a size line of
+                // exactly the cap buffers cap+1 bytes
+                // before the LF arrives, and deciding there
+                // would reject a line the complete-line
+                // check below accepts.
+                let buffered = raw.len() - self.chunk_pos;
+                let content = buffered - usize::from(raw.ends_with(b"\r"));
+                if content > MAX_CHUNK_SIZE_LINE_BYTES {
                     return self.finish();
                 }
                 self.chunk_search_from =
@@ -21081,6 +21117,90 @@ mod tests {
             format!("{};x\r\n0\r\n\r\n", "f".repeat(MAX_CHUNK_SIZE_LINE_BYTES)).as_bytes()
         )
         .is_err());
+    }
+
+    #[test]
+    fn remy_2535_framing_caps_prefix_equivalence() {
+        // Exact-cap head, terminator split across reads:
+        // incremental and one-shot verdicts wait until the
+        // CRLFCRLF completes, then accept.
+        let prefix = "HTTP/1.1 200 OK\r\nX-Big: ";
+        let suffix = "\r\nContent-Length: 0";
+        let pad = MAX_RESPONSE_HEAD_BYTES - prefix.len() - suffix.len();
+        let head = format!("{prefix}{}{suffix}", "x".repeat(pad));
+        assert_eq!(head.len(), MAX_RESPONSE_HEAD_BYTES);
+        let raw = format!("{head}\r\n\r\n");
+        let mut progress = ResponseProgress::new();
+        for end in [
+            MAX_RESPONSE_HEAD_BYTES + 1,
+            MAX_RESPONSE_HEAD_BYTES + 2,
+            MAX_RESPONSE_HEAD_BYTES + 3,
+        ] {
+            assert!(!progress.check(&raw.as_bytes()[..end]), "head prefix {end}");
+            assert!(!response_complete(&raw.as_bytes()[..end]));
+        }
+        assert!(progress.check(raw.as_bytes()));
+        assert!(parse_http_response(raw.as_bytes()).is_ok());
+        // Cap+1 head is decided once past cap+3 buffered
+        // bytes and rejected by the parser.
+        let head = format!("{prefix}{}{suffix}", "x".repeat(pad + 1));
+        let raw = format!("{head}\r\n\r\n");
+        assert!(response_complete(
+            &raw.as_bytes()[..MAX_RESPONSE_HEAD_BYTES + 1]
+        ));
+        assert!(response_complete(
+            &raw.as_bytes()[..MAX_RESPONSE_HEAD_BYTES + 4]
+        ));
+        assert!(parse_http_response(raw.as_bytes()).is_err());
+
+        let chunked_head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        // Exact-cap chunk-size line, CRLF split: waits on
+        // the CR, then completes and parses.
+        let line = format!("5;{}", "x".repeat(MAX_CHUNK_SIZE_LINE_BYTES - 2));
+        assert_eq!(line.len(), MAX_CHUNK_SIZE_LINE_BYTES);
+        let mut raw = chunked_head.to_vec();
+        raw.extend_from_slice(line.as_bytes());
+        raw.extend_from_slice(b"\r\nhello\r\n0\r\n\r\n");
+        let split = chunked_head.len() + MAX_CHUNK_SIZE_LINE_BYTES + 1;
+        let mut progress = ResponseProgress::new();
+        assert!(!progress.check(&raw[..split]));
+        assert!(!response_complete(&raw[..split]));
+        assert!(progress.check(&raw));
+        assert_eq!(parse_http_response(&raw).unwrap().body, b"hello");
+        // Cap+1 size line is decided and rejected.
+        let line = format!("5;{}", "x".repeat(MAX_CHUNK_SIZE_LINE_BYTES - 1));
+        let mut raw = chunked_head.to_vec();
+        raw.extend_from_slice(line.as_bytes());
+        raw.extend_from_slice(b"\r\nhello\r\n0\r\n\r\n");
+        let split = chunked_head.len() + MAX_CHUNK_SIZE_LINE_BYTES + 2;
+        assert!(response_complete(&raw[..split - 1]));
+        assert!(response_complete(&raw[..split]));
+        assert!(parse_http_response(&raw).is_err());
+
+        // Exact-cap trailer line, CRLF split: waits on the
+        // CR, then completes and parses.
+        let line = format!("X-T: {}", "x".repeat(MAX_FIELD_LINE_BYTES - 5));
+        assert_eq!(line.len(), MAX_FIELD_LINE_BYTES);
+        let mut raw = chunked_head.to_vec();
+        raw.extend_from_slice(b"0\r\n");
+        raw.extend_from_slice(line.as_bytes());
+        raw.extend_from_slice(b"\r\n\r\n");
+        let split = chunked_head.len() + 3 + MAX_FIELD_LINE_BYTES + 1;
+        let mut progress = ResponseProgress::new();
+        assert!(!progress.check(&raw[..split]));
+        assert!(!response_complete(&raw[..split]));
+        assert!(progress.check(&raw));
+        assert!(parse_http_response(&raw).is_ok());
+        // Cap+1 trailer line is decided and rejected.
+        let line = format!("X-T: {}", "x".repeat(MAX_FIELD_LINE_BYTES - 4));
+        let mut raw = chunked_head.to_vec();
+        raw.extend_from_slice(b"0\r\n");
+        raw.extend_from_slice(line.as_bytes());
+        raw.extend_from_slice(b"\r\n\r\n");
+        let split = chunked_head.len() + 3 + MAX_FIELD_LINE_BYTES + 2;
+        assert!(response_complete(&raw[..split - 1]));
+        assert!(response_complete(&raw[..split]));
+        assert!(parse_http_response(&raw).is_err());
     }
 
     #[test]
