@@ -171,6 +171,13 @@ fn normalize_host(host: &str) -> String {
 }
 
 pub fn host_of(url: &str) -> String {
+    // Judge the spelling the URL parser sees: it strips
+    // ASCII tab/LF/CR anywhere before parsing, so the
+    // fallback below must too, or `blocked.exam<TAB>ple`
+    // with a refused port keeps the control character in
+    // the judged host and slips a blocked rule.
+    let url = crate::url::preprocess_url_input(url);
+    let url = url.as_str();
     // chief1111: parsed host -- userinfo/port spellings must
     // not evade blocked/boosted host rules.
     if let Some(parsed) = crate::url::parse_absolute(url) {
@@ -204,16 +211,54 @@ pub struct UserRules {
 
 impl UserRules {
     fn blocked(&self, host: &str) -> bool {
-        let host = normalize_host(host);
-        self.blocked_hosts
-            .iter()
-            .any(|b| host_matches_normalized(&host, b))
+        self.normalized().blocked_normalized(&normalize_host(host))
     }
     fn boosted(&self, host: &str) -> bool {
-        let host = normalize_host(host);
-        self.boosted_hosts
+        self.normalized().boosted_normalized(&normalize_host(host))
+    }
+    /// Normalize each rule list once. Rule lists are
+    /// user-controlled with no cap here, and normalizing
+    /// per comparison made merging quadratic in
+    /// rules x results with a host decode (several
+    /// allocations) per pair.
+    fn normalized(&self) -> NormalizedRules {
+        fn once(rules: &[String]) -> Vec<String> {
+            // Sort + dedupe: duplicate spellings of one rule
+            // are judged once, without a quadratic scan.
+            let mut out: Vec<String> = rules
+                .iter()
+                .map(|rule| normalize_host(rule))
+                .filter(|rule| !rule.is_empty())
+                .collect();
+            out.sort_unstable();
+            out.dedup();
+            out
+        }
+        NormalizedRules {
+            blocked: once(&self.blocked_hosts),
+            boosted: once(&self.boosted_hosts),
+        }
+    }
+}
+
+/// Rule lists normalized once per merge; hosts judged
+/// against them are normalized once per result
+/// ([`host_of`] already returns the canonical spelling).
+struct NormalizedRules {
+    blocked: Vec<String>,
+    boosted: Vec<String>,
+}
+
+impl NormalizedRules {
+    fn blocked_normalized(&self, host: &str) -> bool {
+        self.blocked
             .iter()
-            .any(|b| host_matches_normalized(&host, b))
+            .any(|b| host_matches_normalized(host, b))
+    }
+    fn boosted_normalized(&self, host: &str) -> bool {
+        self.boosted
+            .iter()
+            .any(|b| host_matches_normalized(host, b))
     }
 }
 
@@ -223,13 +268,13 @@ impl UserRules {
 /// parser produces, and vice versa. An empty rule matches
 /// nothing -- the old byte-identical predicate let it match
 /// any host ending in `.`, which blocked by accident of
-/// spelling rather than by rule.
+/// spelling rather than by rule. Callers pass the rule
+/// already normalized; this predicate allocates nothing.
 fn host_matches_normalized(host: &str, rule: &str) -> bool {
-    let rule = normalize_host(rule);
     !rule.is_empty()
         && (host == rule
             || (host.len() > rule.len()
-                && host.ends_with(&rule)
+                && host.ends_with(rule)
                 && host.as_bytes()[host.len() - rule.len() - 1] == b'.'))
 }
 
@@ -243,6 +288,9 @@ pub fn merge_results(
     limit: usize,
 ) -> Vec<SearchResult> {
     use std::collections::BTreeMap;
+    // Rules normalized once for the whole merge; each
+    // result host is normalized once by host_of.
+    let rules = rules.normalized();
     let mut by_url: BTreeMap<String, (SearchResult, f64, Vec<String>, String)> = BTreeMap::new();
     for results in per_engine {
         for r in results {
@@ -251,7 +299,7 @@ pub fn merge_results(
                 continue;
             }
             let host = host_of(&norm);
-            if rules.blocked(&host) {
+            if rules.blocked_normalized(&host) {
                 continue;
             }
             let score = 1.0 / (60.0 + r.rank as f64);
@@ -288,7 +336,11 @@ pub fn merge_results(
             // Host computed once at insert (same normalized
             // URL, so the same host) instead of re-derived
             // and re-lowercased per merged result.
-            let boost = if rules.boosted(&host) { 0.01 } else { 0.0 };
+            let boost = if rules.boosted_normalized(&host) {
+                0.01
+            } else {
+                0.0
+            };
             (r, score + boost)
         })
         .collect();
@@ -501,15 +553,48 @@ mod tests {
         assert!(!rules.blocked("127.0.0.2"));
         assert!(rules.boosted("www.good.example."));
 
+        // Tab/LF/CR inside the host: the URL parser strips
+        // them anywhere, so the parser-refused fallback must
+        // judge the same host, not keep the control char.
+        for control in ['\t', '\n', '\r'] {
+            let url = format!("https://blocked.exam{control}ple:99999/x");
+            assert_eq!(host_of(&url), "blocked.example", "{url:?}");
+            assert!(rules.blocked(&host_of(&url)), "{url:?}");
+        }
+
         // End to end: evasive spellings are dropped by merge.
         let results = vec![
             r("https://blocked.example.:99999/x", 0, "Mojeek"),
             r("https://[::ffff:127.0.0.1]/x", 1, "Mojeek"),
-            r("https://good.example/a", 2, "Mojeek"),
+            r("https://blocked.exam\tple:99999/x", 2, "Mojeek"),
+            r("https://good.example/a", 3, "Mojeek"),
         ];
         let merged = merge_results(&[results], &rules, 10);
         assert_eq!(merged.len(), 1, "{merged:?}");
         assert_eq!(merged[0].url, "https://good.example/a");
+    }
+
+    #[test]
+    fn chief2211_rule_flood_merge_is_bounded() {
+        // Rules x results must not re-normalize per
+        // comparison: 400 non-matching rules against 400
+        // results is a string compare each once rules and
+        // hosts are normalized once, not 160k host decodes.
+        let rules = UserRules {
+            blocked_hosts: (0..400).map(|i| format!("BLOCKED{i}.example.")).collect(),
+            boosted_hosts: (0..400).map(|i| format!("BOOSTED{i}.example.")).collect(),
+        };
+        let results: Vec<SearchResult> = (0..400)
+            .map(|i| r(&format!("https://host{i}.example/x"), i, "Mojeek"))
+            .collect();
+        let started = std::time::Instant::now();
+        let merged = merge_results(&[results], &rules, 400);
+        assert_eq!(merged.len(), 400);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "rules x results flood took {:?}",
+            started.elapsed()
+        );
     }
 
     fn r(url: &str, rank: usize, engine: &str) -> SearchResult {
