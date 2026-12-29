@@ -565,7 +565,7 @@ impl TokenSet {
     /// Refresh a little early so a sync never starts with a
     /// token that dies mid-connect.
     pub fn needs_refresh(&self, now_unix: i64) -> bool {
-        now_unix + 120 >= self.expires_at_unix
+        now_unix.saturating_add(120) >= self.expires_at_unix
     }
     pub fn can_refresh(&self) -> bool {
         self.refresh_token
@@ -1185,6 +1185,13 @@ mod tests {
         assert_eq!(tokens.expires_at_unix, 4_599);
         assert!(!tokens.needs_refresh(1_000));
         assert!(tokens.needs_refresh(4_500));
+        // Saturated expiry / extreme now must not overflow.
+        let saturated = TokenSet {
+            expires_at_unix: i64::MAX,
+            ..parse_token_response(r#"{"access_token":"x","expires_in":3600}"#, 0, None).unwrap()
+        };
+        assert!(saturated.needs_refresh(i64::MAX));
+        assert!(!saturated.needs_refresh(0));
         assert!(tokens.can_refresh());
         assert!(!format!("{tokens:?}").contains("ya29.fake"));
         // Refresh response without a new refresh token keeps the old.

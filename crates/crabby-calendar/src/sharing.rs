@@ -185,10 +185,43 @@ impl Attendee {
     }
 
     /// Serialize as one (unfolded) `ATTENDEE` content line.
-    pub fn to_ics_line(&self) -> String {
+    /// `None` when the address is over-long: writing it
+    /// truncated would name a different person, so write
+    /// refuses whole like parse does. An over-long
+    /// `DELEGATED-TO` is dropped, also like parse.
+    pub fn to_ics_line(&self) -> Option<String> {
+        // An empty/whitespace-only CN carries no identity:
+        // emitting it would make parse recover an empty
+        // address and merge every such attendee. Treat it
+        // as absent everywhere.
+        let display_name = self
+            .display_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty());
+        // Name-only identity: parse recovers the person
+        // from CN (the display name when present, else the
+        // address), so anything write/parse would alter in
+        // that CN — truncation past the cap, filtered
+        // controls, a rewritten quote, trimmed edge
+        // whitespace, or an `@` that re-reads as a mail
+        // address — merges distinct people. Refuse whole.
+        // For an email attendee CN is display only and
+        // sanitisation stays.
+        let name_only_cn = if self.address.contains('@') {
+            if sanitize_addr(&self.address).is_none() {
+                return None;
+            }
+            None
+        } else {
+            let cn = display_name.unwrap_or(&self.address);
+            if !cn_identity_faithful(cn) {
+                return None;
+            }
+            Some(cn)
+        };
         let mut line = String::from("ATTENDEE");
-        if let Some(name) = &self.display_name {
-            line.push_str(&format!(";CN={}", param_value(name)));
+        if let Some(cn) = name_only_cn.or(display_name) {
+            line.push_str(&format!(";CN={}", param_value(cn)));
         }
         if self.cutype != CutType::Individual {
             line.push_str(&format!(";CUTYPE={}", self.cutype.ics_name()));
@@ -200,20 +233,19 @@ impl Attendee {
         if self.rsvp_requested {
             line.push_str(";RSVP=TRUE");
         }
-        if let Some(to) = &self.delegated_to {
-            line.push_str(&format!(";DELEGATED-TO=\"mailto:{}\"", sanitize_addr(to)));
+        if let Some(to) = self.delegated_to.as_deref().and_then(sanitize_addr) {
+            line.push_str(&format!(";DELEGATED-TO=\"mailto:{to}\""));
         }
         if self.address.contains('@') {
-            line.push_str(&format!(":mailto:{}", sanitize_addr(&self.address)));
+            // Checked above; `?` keeps the refusal total.
+            line.push_str(&format!(":mailto:{}", sanitize_addr(&self.address)?));
         } else {
-            // Name-only attendee: keep the name in CN, empty value,
-            // matching the existing writer's convention.
-            if self.display_name.is_none() {
-                line.push_str(&format!(";CN={}", param_value(&self.address)));
-            }
+            // Name-only attendee: the name is in CN (above),
+            // empty value, matching the existing writer's
+            // convention.
             line.push(':');
         }
-        line
+        Some(line)
     }
 }
 
@@ -225,12 +257,37 @@ fn normalize_address(addr: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn sanitize_addr(addr: &str) -> String {
-    normalize_address(addr)
+/// Sanitised address, or `None` when it exceeds the cap
+/// or carries a character sanitisation would filter:
+/// truncating or filtering an identity would silently
+/// name a different person (and merge distinct addresses
+/// sharing a prefix, or differing only in filtered
+/// characters), so such addresses are refused whole.
+/// Case, surrounding whitespace, and a `mailto:` prefix
+/// are canonicalised, as address comparison already
+/// treats them as the same person.
+fn sanitize_addr(addr: &str) -> Option<String> {
+    let clean = normalize_address(addr);
+    if clean
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, ' ' | '"' | ';' | ':' | ','))
-        .take(MAX_TEXT)
-        .collect()
+        .any(|c| c.is_control() || matches!(c, ' ' | '"' | ';' | ':' | ','))
+    {
+        return None;
+    }
+    (clean.chars().take(MAX_TEXT + 1).count() <= MAX_TEXT).then_some(clean)
+}
+
+/// Would a name-only CN survive write + parse unchanged?
+/// `param_value` filters controls, rewrites `"` and
+/// truncates at the cap; parse trims edge whitespace; an
+/// `@` re-reads as a mail address on the next write.
+/// Any of those alterations merges distinct identities,
+/// so the caller refuses whole instead.
+fn cn_identity_faithful(cn: &str) -> bool {
+    !cn.trim().is_empty()
+        && cn.trim() == cn
+        && cn.chars().take(MAX_TEXT + 1).count() <= MAX_TEXT
+        && !cn.chars().any(|c| c.is_control() || matches!(c, '"' | '@'))
 }
 
 /// Quote a parameter value when it contains `:` `;` `,` or `"`.
@@ -266,9 +323,12 @@ pub fn parse_attendee_line(line: &str) -> Option<Attendee> {
         let Some((key, raw)) = param.split_once('=') else {
             continue;
         };
-        let raw = raw.trim().trim_matches('"');
+        let raw = raw.trim().trim_matches('"').trim();
         match key.trim().to_ascii_uppercase().as_str() {
-            "CN" => attendee.display_name = Some(raw.chars().take(MAX_TEXT).collect()),
+            // An empty/whitespace-only CN is absent, not an
+            // identity: storing it would recover an empty
+            // address below and merge every such attendee.
+            "CN" if !raw.is_empty() => attendee.display_name = Some(raw.to_string()),
             "PARTSTAT" => {
                 if let Some(p) = PartStat::from_ics(raw) {
                     attendee.partstat = p;
@@ -286,18 +346,39 @@ pub fn parse_attendee_line(line: &str) -> Option<Attendee> {
             }
             "RSVP" => attendee.rsvp_requested = raw.eq_ignore_ascii_case("TRUE"),
             "DELEGATED-TO" => {
-                attendee.delegated_to =
-                    Some(normalize_address(raw).chars().take(MAX_TEXT).collect());
+                // An over-long or filter-altered delegate
+                // is dropped, not truncated/filtered into
+                // a different person. (CN truncation for
+                // an email attendee is display-only.)
+                attendee.delegated_to = sanitize_addr(raw);
             }
             _ => {}
         }
     }
-    let addr: String = normalize_address(value).chars().take(MAX_TEXT).collect();
+    // Refuse an over-long or filter-altered address whole
+    // rather than store a truncated/filtered, different
+    // identity (distinct long addresses sharing a prefix
+    // would also dedupe into one person). The same
+    // judgement write applies, so parse-then-write holds.
+    let addr = normalize_address(value);
     if addr.contains('@') {
-        attendee.address = addr;
+        attendee.address = sanitize_addr(&addr)?;
+        // Email CN is display only: truncate at the cap.
+        if let Some(cn) = &mut attendee.display_name {
+            *cn = cn.chars().take(MAX_TEXT).collect();
+        }
     } else if let Some(cn) = &attendee.display_name {
+        // Name-only: CN is the identity, so it must be
+        // faithful whole — an over-long/control/quote/`@`
+        // CN is refused, not truncated into a merge.
+        if !cn_identity_faithful(cn) {
+            return None;
+        }
         attendee.address = cn.clone();
     } else if !addr.is_empty() {
+        if !cn_identity_faithful(&addr) {
+            return None;
+        }
         attendee.address = addr;
     } else {
         return None;
@@ -520,13 +601,16 @@ pub fn build_rsvp_reply(
     push(format!("DTEND:{}", utc_stamp(event.end)));
     push(format!("SEQUENCE:{}", event.sequence));
     push(format!("SUMMARY:{}", escape_text(&event.title)));
-    if !event.organizer.is_empty() && event.organizer.contains('@') {
-        push(format!(
-            "ORGANIZER:mailto:{}",
-            sanitize_addr(&event.organizer)
-        ));
+    if let Some(organizer) =
+        sanitize_addr(&event.organizer).filter(|_| event.organizer.contains('@'))
+    {
+        push(format!("ORGANIZER:mailto:{organizer}"));
     }
-    push(attendee.to_ics_line());
+    // An over-long attendee address is omitted rather than
+    // written truncated as a different person.
+    if let Some(line) = attendee.to_ics_line() {
+        push(line);
+    }
     if let Some(comment) = comment.filter(|c| !c.trim().is_empty()) {
         push(format!(
             "COMMENT:{}",
@@ -902,8 +986,8 @@ pub fn write_freebusy(
     push(format!("DTSTAMP:{}", utc_stamp(dtstamp_utc)));
     push(format!("DTSTART:{}", utc_stamp(range_start)));
     push(format!("DTEND:{}", utc_stamp(range_end)));
-    if owner_address.contains('@') {
-        push(format!("ORGANIZER:mailto:{}", sanitize_addr(owner_address)));
+    if let Some(owner) = sanitize_addr(owner_address).filter(|_| owner_address.contains('@')) {
+        push(format!("ORGANIZER:mailto:{owner}"));
     }
     for (start, end) in store.free_busy(range_start, range_end) {
         push(format!(
@@ -1002,10 +1086,163 @@ mod tests {
         assert_eq!(attendee.role, AttendeeRole::Optional);
         assert_eq!(attendee.partstat, PartStat::Tentative);
         assert!(attendee.rsvp_requested);
-        let back = parse_attendee_line(&attendee.to_ics_line()).unwrap();
+        let back = parse_attendee_line(&attendee.to_ics_line().unwrap()).unwrap();
         assert_eq!(back, attendee);
         assert!(parse_attendee_line("ATTENDEE:").is_none());
         assert!(parse_attendee_line("ORGANIZER:mailto:a@b.example").is_none());
+    }
+
+    #[test]
+    fn attendee_write_refuses_overlong_identity() {
+        // 500-char local part + long domain: parse refuses
+        // this whole, so write must not truncate it into a
+        // different, parseable person.
+        let long = format!("{}@example.com.evil.example", "a".repeat(500));
+        assert!(Attendee::new(long).to_ics_line().is_none());
+        // Distinct long addresses sharing a prefix must not
+        // serialize to byte-identical lines.
+        let a = Attendee::new(format!("{}@example.com.aaa", "a".repeat(500)));
+        let b = Attendee::new(format!("{}@example.com.bbb", "a".repeat(500)));
+        assert!(a.to_ics_line().is_none() && b.to_ics_line().is_none());
+        // Exactly at the cap writes and round-trips whole.
+        let exact = format!(
+            "{}@example.com",
+            "a".repeat(MAX_TEXT - "@example.com".len())
+        );
+        let line = Attendee::new(exact.clone()).to_ics_line().unwrap();
+        assert_eq!(parse_attendee_line(&line).unwrap().address, exact);
+        // Name-only identity lives in CN: an over-long
+        // display name must refuse whole, not truncate
+        // into a merged identity, whether the bare
+        // addresses differ or match.
+        for address in ["alice", "bob"] {
+            let mut a = Attendee::new(address);
+            a.display_name = Some(format!("{}A", "x".repeat(600)));
+            let mut b = Attendee::new(address);
+            b.display_name = Some(format!("{}B", "x".repeat(600)));
+            assert!(a.to_ics_line().is_none() && b.to_ics_line().is_none());
+        }
+        // Exactly at the cap, a name-only CN writes and
+        // round-trips as the recovered identity; one past
+        // refuses. An email attendee's over-long CN is
+        // display-only and still writes (truncated).
+        let mut named = Attendee::new("alice");
+        named.display_name = Some("n".repeat(MAX_TEXT));
+        let line = named.to_ics_line().unwrap();
+        assert_eq!(
+            parse_attendee_line(&line).unwrap().address,
+            "n".repeat(MAX_TEXT)
+        );
+        named.display_name = Some("n".repeat(MAX_TEXT + 1));
+        assert!(named.to_ics_line().is_none());
+        let mut emailed = Attendee::new("alice@example.com");
+        emailed.display_name = Some("n".repeat(MAX_TEXT + 100));
+        let line = emailed.to_ics_line().unwrap();
+        assert_eq!(
+            parse_attendee_line(&line).unwrap().address,
+            "alice@example.com"
+        );
+        // Over-long delegate is dropped, attendee kept.
+        let mut attendee = Attendee::new("me@example.com");
+        attendee.delegated_to = Some(format!("{}@example.com", "d".repeat(600)));
+        let line = attendee.to_ics_line().unwrap();
+        assert!(!line.contains("DELEGATED-TO"), "{line}");
+        assert!(parse_attendee_line(&line).unwrap().delegated_to.is_none());
+        // Over-long organizer is omitted, not truncated, in
+        // both documents that emit one.
+        let mut event = Event::new(
+            "e1",
+            "cal",
+            "Planning",
+            dt(2026, 12, 20, 9, 0),
+            dt(2026, 12, 20, 10, 0),
+        );
+        event.organizer = format!("{}@example.com", "o".repeat(600));
+        let doc = build_rsvp_reply(
+            &event,
+            &Attendee::new("me@example.com"),
+            None,
+            dt(2026, 12, 18, 12, 0),
+        );
+        assert!(!doc.contains("ORGANIZER"), "{doc}");
+        let store = CalendarStore::default();
+        let doc = write_freebusy(
+            &store,
+            &event.organizer,
+            dt(2026, 12, 20, 0, 0),
+            dt(2026, 12, 21, 0, 0),
+            dt(2026, 12, 18, 12, 0),
+        );
+        assert!(!doc.contains("ORGANIZER"), "{doc}");
+    }
+
+    #[test]
+    fn attendee_name_only_cn_identity_not_altered() {
+        // Empty/whitespace CN is absent: write falls back
+        // to the address CN and parse recovers the person,
+        // instead of merging into the empty identity.
+        for empty in ["", " ", "\t"] {
+            let mut attendee = Attendee::new("alice");
+            attendee.display_name = Some(empty.to_string());
+            let line = attendee.to_ics_line().unwrap();
+            assert!(!line.contains("CN=;") && !line.contains("CN=:"), "{line}");
+            assert_eq!(parse_attendee_line(&line).unwrap().address, "alice");
+        }
+        // Parse likewise: empty CN falls back to the value,
+        // and with no value there is no attendee at all.
+        assert_eq!(
+            parse_attendee_line("ATTENDEE;CN=:alice").unwrap().address,
+            "alice"
+        );
+        assert_eq!(
+            parse_attendee_line("ATTENDEE;CN= :alice").unwrap().address,
+            "alice"
+        );
+        assert!(parse_attendee_line("ATTENDEE;CN=:").is_none());
+        assert!(parse_attendee_line("ATTENDEE;CN= :").is_none());
+        // CN sanitisation must not merge distinct
+        // name-only identities: control, quote, edge
+        // whitespace, and `@` shapes refuse whole on
+        // write, whether they arrive via display_name or
+        // a bare address.
+        for altered in ["a\u{1}b", "A\"B", " alice", "alice ", "\talice", "a@b"] {
+            let mut attendee = Attendee::new("alice");
+            attendee.display_name = Some(altered.to_string());
+            assert!(attendee.to_ics_line().is_none(), "{altered:?}");
+            // A bare `a@b` is an email attendee, not
+            // name-only, so it writes as one.
+            if altered != "a@b" {
+                assert!(
+                    Attendee::new(altered).to_ics_line().is_none(),
+                    "{altered:?}"
+                );
+            }
+        }
+        // The unaltered neighbours still round-trip,
+        // including quoted separators in the name.
+        for name in ["alice", "Alice Smith", "Doe; Jane", "a:b", "a,b"] {
+            let line = Attendee::new(name).to_ics_line().unwrap();
+            assert_eq!(parse_attendee_line(&line).unwrap().address, name);
+        }
+        // Parse refuses a name-only CN it would have to
+        // truncate or alter, instead of storing a merge.
+        let long_cn = format!("ATTENDEE;CN={}:", "x".repeat(MAX_TEXT + 1));
+        assert!(parse_attendee_line(&long_cn).is_none());
+        assert!(parse_attendee_line("ATTENDEE;CN=a\u{1}b:").is_none());
+        // Filtered-character addresses refuse/drop/omit
+        // rather than serialize as a different person:
+        // attendee whole, delegate dropped.
+        assert!(Attendee::new("a b@example.com").to_ics_line().is_none());
+        assert!(parse_attendee_line("ATTENDEE:mailto:a b@example.com").is_none());
+        let mut attendee = Attendee::new("me@example.com");
+        attendee.delegated_to = Some("a b@example.com".to_string());
+        let line = attendee.to_ics_line().unwrap();
+        assert!(!line.contains("DELEGATED-TO"), "{line}");
+        let parsed = parse_attendee_line(
+            "ATTENDEE;DELEGATED-TO=\"mailto:a b@example.com\":mailto:me@example.com",
+        )
+        .unwrap();
+        assert!(parsed.delegated_to.is_none());
     }
 
     #[test]
@@ -1234,10 +1471,25 @@ mod tests {
         // Over-long ATTENDEE line refused whole.
         let long = format!("ATTENDEE;CN={}:mailto:a@example.com", "x".repeat(9_000));
         assert!(parse_attendee_line(&long).is_none());
-        // Address storage is capped like CN already was.
-        let line = format!("ATTENDEE:mailto:{}@example.com", "a".repeat(2_000));
+        // An over-long address is refused whole, not
+        // truncated into a different identity; same for an
+        // over-long delegate (the attendee itself stays).
+        let line = format!(
+            "ATTENDEE:mailto:{}@example.com.evil.example",
+            "a".repeat(500)
+        );
+        assert!(parse_attendee_line(&line).is_none());
+        let line = format!(
+            "ATTENDEE;DELEGATED-TO=\"mailto:{}@example.com\":mailto:a@example.com",
+            "d".repeat(600)
+        );
         let attendee = parse_attendee_line(&line).unwrap();
-        assert!(attendee.address.chars().count() <= MAX_TEXT);
+        assert_eq!(attendee.address, "a@example.com");
+        assert!(attendee.delegated_to.is_none());
+        // Exactly at the cap is kept whole.
+        let exact = format!("{}@example.com", "a".repeat(MAX_TEXT - 12));
+        let line = format!("ATTENDEE:mailto:{exact}");
+        assert_eq!(parse_attendee_line(&line).unwrap().address, exact);
         // Share text: total/line/field caps, bounded errors.
         assert!(ShareList::from_text(&"x".repeat(MAX_SHARE_TEXT_BYTES + 1)).is_err());
         let bad_header = "x".repeat(5_000);

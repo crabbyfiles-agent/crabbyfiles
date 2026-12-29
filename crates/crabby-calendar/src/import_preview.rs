@@ -226,14 +226,23 @@ pub struct ImportApplyReport {
     pub replaced: usize,
     pub kept_both: usize,
     pub skipped: usize,
+    /// True when items past the preview cap (or a truncated
+    /// preview) were not applied; they are also counted in
+    /// `skipped`, never dropped silently.
+    pub truncated: bool,
 }
 
 impl ImportApplyReport {
     pub fn summary(&self) -> String {
-        format!(
+        let base = format!(
             "import applied: {} inserted, {} replaced, {} kept both, {} skipped",
             self.inserted, self.replaced, self.kept_both, self.skipped
-        )
+        );
+        if self.truncated {
+            format!("{base} (truncated at the import cap)")
+        } else {
+            base
+        }
     }
 }
 
@@ -270,6 +279,17 @@ pub fn apply_import(
     // Enforce the preview cap on apply too: a hand-built
     // preview/incoming pair must not insert unbounded
     // events past what classify_import would classify.
+    // Excess (including a truncated preview's unclassified
+    // tail) is counted as skipped and flagged, not dropped
+    // silently.
+    let paired = incoming.len().min(preview.items.len());
+    let applied = paired.min(MAX_IMPORT_PREVIEW_ITEMS);
+    let not_applied = incoming
+        .len()
+        .max(preview.items.len())
+        .saturating_sub(applied);
+    report.truncated = preview.truncated || not_applied > 0;
+    report.skipped += not_applied;
     for (event, item) in incoming
         .iter()
         .zip(&preview.items)
@@ -520,5 +540,25 @@ mod tests {
         };
         let report = apply_import(&mut store, &incoming, &preview, "personal");
         assert_eq!(report.inserted, MAX_IMPORT_PREVIEW_ITEMS);
+        // Excess is reported, not dropped silently.
+        assert!(report.truncated);
+        assert_eq!(report.skipped, 10);
+        assert!(
+            report.summary().contains("truncated"),
+            "{}",
+            report.summary()
+        );
+        // A truncated classify preview reports its tail too:
+        // 5010 incoming classify to 5000 items, apply inserts
+        // 5000 and counts the other 10 skipped.
+        let mut fresh_store = CalendarStore::new();
+        fresh_store.add_calendar(Calendar::new("personal", "Personal", "#F06423"));
+        let preview = classify_import(&fresh_store, &incoming);
+        assert!(preview.truncated);
+        assert_eq!(preview.items.len(), MAX_IMPORT_PREVIEW_ITEMS);
+        let report = apply_import(&mut fresh_store, &incoming, &preview, "personal");
+        assert_eq!(report.inserted, MAX_IMPORT_PREVIEW_ITEMS);
+        assert!(report.truncated);
+        assert_eq!(report.skipped, 10);
     }
 }

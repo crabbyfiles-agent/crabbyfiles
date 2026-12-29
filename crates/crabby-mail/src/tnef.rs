@@ -608,16 +608,20 @@ pub fn rtf_to_text(rtf: &str) -> String {
     let mut i = 0usize;
     // Stack of skip_this_group flags, depth-capped: a
     // hostile "{{{{..." body must not grow it without
-    // bound. Groups past the cap are counted, not pushed,
-    // and inherit the capped group's skip state, so brace
-    // matching (and skipped destinations) stays correct.
+    // bound. Groups past the cap are counted, not pushed.
+    // A skipped destination opened inside overflow groups
+    // records the overflow depth at which skipping began
+    // (outermost such group), so closing that group
+    // restores the capped parent's own skip state instead
+    // of leaving it set and swallowing following text.
     const MAX_RTF_GROUP_DEPTH: usize = 512;
     let mut stack: Vec<bool> = vec![false];
     let mut overflow_depth = 0usize;
+    let mut overflow_skip_depth: Option<usize> = None;
     let mut uc_skip = 1usize;
     let mut pending_skip_chars = 0usize;
     while i < bytes.len() && out.len() < MAX_RTF_BYTES {
-        let skipping = *stack.last().unwrap_or(&false);
+        let skipping = *stack.last().unwrap_or(&false) || overflow_skip_depth.is_some();
         match bytes[i] {
             b'{' => {
                 if stack.len() < MAX_RTF_GROUP_DEPTH {
@@ -629,6 +633,9 @@ pub fn rtf_to_text(rtf: &str) -> String {
             }
             b'}' => {
                 if overflow_depth > 0 {
+                    if overflow_skip_depth == Some(overflow_depth) {
+                        overflow_skip_depth = None;
+                    }
                     overflow_depth -= 1;
                 } else if stack.len() > 1 {
                     stack.pop();
@@ -665,7 +672,11 @@ pub fn rtf_to_text(rtf: &str) -> String {
                         // if it names a known destination, skip
                         // this group; unknown \* destinations are
                         // skipped too (that is what \* means).
-                        if let Some(top) = stack.last_mut() {
+                        if overflow_depth > 0 {
+                            if overflow_skip_depth.is_none() {
+                                overflow_skip_depth = Some(overflow_depth);
+                            }
+                        } else if let Some(top) = stack.last_mut() {
                             *top = true;
                         }
                         i += 1;
@@ -700,7 +711,11 @@ pub fn rtf_to_text(rtf: &str) -> String {
                             i += 1; // delimiter space consumed
                         }
                         if SKIP_DESTINATIONS.contains(&word) {
-                            if let Some(top) = stack.last_mut() {
+                            if overflow_depth > 0 {
+                                if overflow_skip_depth.is_none() {
+                                    overflow_skip_depth = Some(overflow_depth);
+                                }
+                            } else if let Some(top) = stack.last_mut() {
                                 *top = true;
                             }
                             continue;
@@ -1665,5 +1680,28 @@ mod tests {
         assert!(text.contains("hello"), "{text:?}");
         assert!(!text.contains("SECRET"), "{text:?}");
         assert!(text.contains("world"), "{text:?}");
+    }
+
+    #[test]
+    fn rtf_overflow_group_skip_restores_parent() {
+        // A skipped destination inside an overflow group
+        // must not leave the capped parent skipping: text
+        // after that group, still inside the deep nesting,
+        // stays visible.
+        let mut rtf = "{".repeat(511);
+        rtf.push_str("{\\fonttbl SECRET} VISIBLE");
+        rtf.push_str(&"}".repeat(511));
+        let text = rtf_to_text(&rtf);
+        assert!(!text.contains("SECRET"), "{text:?}");
+        assert!(text.contains("VISIBLE"), "{text:?}");
+        // Same via an ignorable (\\*) destination, nested
+        // two overflow groups deep.
+        let mut rtf = "{".repeat(511);
+        rtf.push_str("{{\\*\\generator SECRET} STILL} VISIBLE");
+        rtf.push_str(&"}".repeat(511));
+        let text = rtf_to_text(&rtf);
+        assert!(!text.contains("SECRET"), "{text:?}");
+        assert!(text.contains("STILL"), "{text:?}");
+        assert!(text.contains("VISIBLE"), "{text:?}");
     }
 }
