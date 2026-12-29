@@ -810,10 +810,32 @@ pub fn truncate_bytes_string(s: &str, cap: usize) -> String {
     s[..end].to_string()
 }
 
+/// Join lines without exceeding `max_bytes`; whole lines are
+/// dropped rather than cut mid-line, and joining stops at the
+/// first line that would exceed the bound.
+pub fn bounded_join(lines: Vec<String>, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for line in lines {
+        let extra = if out.is_empty() {
+            line.len()
+        } else {
+            line.len() + 1
+        };
+        if out.len() + extra > max_bytes {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&line);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        argb_channels, bounded_field, canonical_i32_option, canonical_i64_option,
+        argb_channels, bounded_field, bounded_join, canonical_i32_option, canonical_i64_option,
         canonical_u32_option, canonical_u64_len20_option, canonical_u64_option,
         canonical_usize_option, clamp_boundary, clean_line, escape_colon_equals_field,
         escape_field, escape_field_replace_chain, escape_pipe_comma_field, escape_pipe_field,
@@ -1446,6 +1468,17 @@ mod tests {
         assert_eq!(escape_colon_equals_field("%3A"), "%253A");
         assert_eq!(escape_colon_equals_field("a\nb"), "a%0Ab");
         assert_eq!(escape_colon_equals_field("a\tb\rc"), "a\tb\rc");
+    }
+
+    #[test]
+    fn bounded_join_drops_whole_lines_past_the_bound() {
+        let lines = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(bounded_join(lines(&[]), 8), "");
+        assert_eq!(bounded_join(lines(&["ab", "cd"]), 5), "ab\ncd");
+        assert_eq!(bounded_join(lines(&["ab", "cd"]), 4), "ab");
+        assert_eq!(bounded_join(lines(&["abcdef", "x"]), 5), "");
+        assert_eq!(bounded_join(lines(&["ab", "cdef", "x"]), 5), "ab");
+        assert_eq!(bounded_join(lines(&["", "ab"]), 2), "ab");
     }
 
     #[test]
