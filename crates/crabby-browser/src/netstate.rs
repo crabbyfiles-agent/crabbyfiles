@@ -371,10 +371,12 @@ fn default_path(request_path: &str) -> String {
 }
 
 fn is_trustworthy(parsed: &ParsedUrl) -> bool {
-    parsed.scheme == "https"
-        || parsed.host == "localhost"
-        || parsed.host == "127.0.0.1"
-        || parsed.host == "::1"
+    // The shared loopback judgement, not three spellings:
+    // sub.localhost, the whole 127.0.0.0/8 block and
+    // IPv4-mapped ::ffff:127.0.0.1 are potentially
+    // trustworthy for secure contexts and autofill, so
+    // Secure cookies set/sent there must agree.
+    parsed.scheme == "https" || crate::url::is_local_host(&parsed.host)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -797,48 +799,47 @@ impl CookieJar {
     }
 
     fn enforce_caps(&mut self, now: i64) {
-        self.purge_expired(now);
-        // Per-domain cap: evict oldest (lowest seq) first.
-        loop {
-            let mut counts: HashMap<&str, usize> = HashMap::new();
-            for c in &self.cookies {
-                *counts.entry(c.domain.as_str()).or_default() += 1;
-            }
-            let Some(over) = counts
-                .iter()
-                .find(|(_, &n)| n > MAX_COOKIES_PER_DOMAIN)
-                .map(|(d, _)| d.to_string())
-            else {
-                break;
-            };
-            if let Some(i) = self
-                .cookies
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.domain == over)
-                .min_by_key(|(_, c)| c.seq)
-                .map(|(i, _)| i)
-            {
-                self.cookies.remove(i);
-            } else {
-                break;
-            }
-        }
-        while self.cookies.len() > MAX_COOKIES {
-            if let Some(i) = self
-                .cookies
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, c)| c.seq)
-                .map(|(i, _)| i)
-            {
-                self.cookies.remove(i);
-            } else {
-                break;
-            }
-        }
+        Self::compact_cookies(&mut self.cookies, now);
     }
 
+    /// Drop expired cookies and evict down to the caps:
+    /// the survivor set `enforce_caps` keeps, factored out
+    /// so profile loading can compact a prefix of the file
+    /// to its survivors (see `deserialize`).
+    fn compact_cookies(cookies: &mut Vec<Cookie>, now: i64) {
+        cookies.retain(|c| c.expires_at.map(|e| e > now).unwrap_or(true));
+        if cookies.len() <= MAX_COOKIES_PER_DOMAIN {
+            return;
+        }
+        // One descending-seq pass decides every eviction:
+        // a cookie survives iff it is among its domain's
+        // newest MAX_COOKIES_PER_DOMAIN and among the
+        // newest MAX_COOKIES such survivors. The old loop
+        // rebuilt per-domain counts and removed one cookie
+        // per scan, which is quadratic on a crafted profile
+        // file holding far more cookies than the caps.
+        let mut order: Vec<usize> = (0..cookies.len()).collect();
+        order.sort_unstable_by_key(|&i| std::cmp::Reverse(cookies[i].seq));
+        let mut per_domain: HashMap<&str, usize> = HashMap::new();
+        let mut keep = vec![false; cookies.len()];
+        let mut kept = 0usize;
+        for i in order {
+            let domain = cookies[i].domain.as_str();
+            let count = per_domain.entry(domain).or_default();
+            if *count >= MAX_COOKIES_PER_DOMAIN || kept >= MAX_COOKIES {
+                continue;
+            }
+            *count += 1;
+            kept += 1;
+            keep[i] = true;
+        }
+        let mut index = 0usize;
+        cookies.retain(|_| {
+            let survives = keep[index];
+            index += 1;
+            survives
+        });
+    }
     fn matching<'a>(
         &'a self,
         parsed: &ParsedUrl,
@@ -968,8 +969,50 @@ impl CookieJar {
         out
     }
 
+    /// Duplicate identities: the later cookie replaces the
+    /// earlier, exactly as a wire re-set would, instead of
+    /// both being sent.
+    fn dedupe_cookies(cookies: Vec<Cookie>) -> Vec<Cookie> {
+        let mut seen: std::collections::HashSet<(String, String, String, Option<String>)> =
+            std::collections::HashSet::new();
+        let mut kept: Vec<Cookie> = cookies
+            .into_iter()
+            .rev()
+            .filter(|c| {
+                seen.insert((
+                    c.name.clone(),
+                    c.domain.clone(),
+                    c.path.clone(),
+                    c.partition_key.clone(),
+                ))
+            })
+            .collect();
+        kept.reverse();
+        kept
+    }
+
     pub fn deserialize(text: &str, now: i64) -> CookieJar {
         let mut jar = CookieJar::new();
+        // Bound memory on a crafted multi-megabyte profile
+        // file by periodically compacting the cookies read
+        // so far to their survivor set (duplicate-identity
+        // replacement plus both caps), never by keeping
+        // only the newest MAX_COOKIES raw lines: newer
+        // lines can collapse under the per-domain cap or
+        // duplicate replacement, so an older cookie a raw
+        // ring discarded may be exactly one every cap
+        // would have kept. A cookie evicted from a
+        // prefix's survivors can never re-enter -- later
+        // lines are only newer, duplicate replacement
+        // never shrinks the distinct-identity count, and
+        // the capped-survivor count never decreases -- so
+        // prefix compaction decides the same final set as
+        // selecting over the whole file. Compaction runs
+        // at most once per 512 lines past the cap, so the
+        // load stays linear-ish and pending stays within
+        // roughly MAX_COOKIES + 512 cookies.
+        let mut pending: Vec<Cookie> = Vec::with_capacity(MAX_COOKIES + 513);
+        let mut compact_at = MAX_COOKIES + 1;
         for line in text.lines() {
             if line.starts_with('#') || line.trim().is_empty() {
                 continue;
@@ -987,43 +1030,113 @@ impl CookieJar {
                 continue;
             };
             // A crafted/imported profile file gets the same
-            // invariants as the wire: no public-suffix domain
-            // cookies, no SameSite=None without Secure, bounded
-            // name+value, absolute path, no control bytes that
-            // could split a later `Cookie:` header.
+            // invariants as the wire: token cookie names,
+            // canonical lowercase domains, no public-suffix
+            // domain cookies, SameSite=None and Partitioned
+            // only with Secure, __Secure-/__Host- prefixes
+            // enforced, bounded name+value, absolute path
+            // without whitespace/control bytes that could
+            // split a later `Cookie:` header, and the same
+            // 400-day lifetime cap (a far-future expiry in
+            // the file is not an immortal cookie).
             let secure = f[5] == "1";
+            let host_only = f[3] == "1";
+            let lower_name = name.to_ascii_lowercase();
+            let partition_key = if f.len() >= 10 && f[9] != "-" {
+                // A malformed partition key must not silently
+                // become "unpartitioned" and escape CHIPS
+                // isolation.
+                match unesc(f[9]) {
+                    Some(key)
+                        if ((key.starts_with("http://") && key.len() > "http://".len())
+                            || (key.starts_with("https://") && key.len() > "https://".len()))
+                            && !key.chars().any(|c| c.is_control() || c.is_whitespace()) =>
+                    {
+                        Some(key)
+                    }
+                    _ => continue,
+                }
+            } else {
+                None
+            };
+            let domain_ok = !domain.is_empty()
+                && domain.len() <= 253
+                && domain == domain.to_lowercase()
+                && !domain.ends_with('.')
+                && if domain.contains(':') {
+                    domain.parse::<std::net::Ipv6Addr>().is_ok()
+                } else {
+                    domain.split('.').all(|label| {
+                        !label.is_empty()
+                            && label.len() <= 63
+                            && !label.starts_with('-')
+                            && !label.ends_with('-')
+                            && label
+                                .chars()
+                                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '+' | '=' | '$'))
+                    })
+                };
             if exp <= now
                 || name.is_empty()
-                || domain.is_empty()
+                || !domain_ok
                 || name.len() + value.len() > MAX_COOKIE_BYTES
                 || !path.starts_with('/')
-                || name.chars().any(|c| c.is_control() || c.is_whitespace())
+                || path.len() > 8192
+                || path.chars().any(|c| c.is_control() || c.is_whitespace())
+                || name.chars().any(|c| {
+                    c.is_control()
+                        || c.is_whitespace()
+                        || matches!(
+                            c,
+                            '(' | ')'
+                                | '<'
+                                | '>'
+                                | '@'
+                                | ','
+                                | ';'
+                                | ':'
+                                | '\\'
+                                | '"'
+                                | '/'
+                                | '['
+                                | ']'
+                                | '?'
+                                | '='
+                                | '{'
+                                | '}'
+                        )
+                })
                 || value.chars().any(|c| c.is_control() || c == ';')
-                || (f[3] != "1" && is_public_suffix(&domain))
+                || (!host_only && is_public_suffix(&domain))
                 || (f[7] == "none" && !secure)
+                || (partition_key.is_some() && !secure)
+                || (lower_name.starts_with("__secure-") && !secure)
+                || (lower_name.starts_with("__host-")
+                    && (!secure || !host_only || path != "/"))
+                || !matches!(f[3], "0" | "1")
+                || !matches!(f[5], "0" | "1")
+                || !matches!(f[6], "0" | "1")
+                || !matches!(f[7], "strict" | "lax" | "none")
+                || (f.len() == 12 && !matches!(f[11], "0" | "1"))
             {
                 continue;
             }
             jar.next_seq += 1;
-            jar.cookies.push(Cookie {
+            pending.push(Cookie {
                 name,
                 value,
                 domain,
-                host_only: f[3] == "1",
+                host_only,
                 path,
-                secure: f[5] == "1",
+                secure,
                 http_only: f[6] == "1",
                 same_site: match f[7] {
                     "strict" => SameSite::Strict,
                     "none" => SameSite::None,
                     _ => SameSite::Lax,
                 },
-                partition_key: if f.len() >= 10 && f[9] != "-" {
-                    unesc(f[9])
-                } else {
-                    None
-                },
-                expires_at: Some(exp),
+                partition_key,
+                expires_at: Some(exp.min(now.saturating_add(MAX_COOKIE_LIFETIME_SECS))),
                 seq: jar.next_seq,
                 // Pre-v3 lines recorded neither field: unknown
                 // set time + treated as explicit, so a restored
@@ -1037,7 +1150,13 @@ impl CookieJar {
                 },
                 same_site_explicit: f.len() != 12 || f[11] == "1",
             });
+            if pending.len() >= compact_at {
+                pending = Self::dedupe_cookies(pending);
+                Self::compact_cookies(&mut pending, now);
+                compact_at = pending.len() + 512;
+            }
         }
+        jar.cookies = Self::dedupe_cookies(pending);
         jar.enforce_caps(now);
         jar
     }
@@ -4338,6 +4457,133 @@ mod tests {
                 .as_deref(),
             Some("ok=1")
         );
+    }
+
+    #[test]
+    fn cookie_deserialize_prefix_partition_duplicate_and_lifetime() {
+        let far = NOW + 100 * 365 * 86400;
+        let text = format!(
+            "# crabby-cookies v3\n\
+             __Host-sid\t1\texample.com\t0\t/\t1\t0\tlax\t{far}\t-\t{NOW}\t1\n\
+             __Secure-sid\t1\texample.com\t1\t/\t0\t0\tlax\t{far}\t-\t{NOW}\t1\n\
+             bad=name\t1\texample.com\t1\t/\t0\t0\tlax\t{far}\t-\t{NOW}\t1\n\
+             part\t1\texample.com\t1\t/\t0\t0\tlax\t{far}\thttps://top.example\t{NOW}\t1\n\
+             broken\t1\texample.com\t1\t/\t1\t0\tlax\t{far}\t%zz\t{NOW}\t1\n\
+             upper\t1\tEXAMPLE.com\t1\t/\t0\t0\tlax\t{far}\t-\t{NOW}\t1\n\
+             dup\told\texample.com\t1\t/\t0\t0\tlax\t{far}\t-\t{NOW}\t1\n\
+             dup\tnew\texample.com\t1\t/\t0\t0\tlax\t{far}\t-\t{NOW}\t1\n"
+        );
+        let jar = CookieJar::deserialize(&text, NOW);
+        assert_eq!(jar.len(), 1, "{:?}", jar.snapshot());
+        assert_eq!(
+            jar.cookie_header("https://example.com/", &ctx_nav(), NOW)
+                .as_deref(),
+            Some("dup=new")
+        );
+        // The 400-day cap applies on load too.
+        let later = NOW + MAX_COOKIE_LIFETIME_SECS + 1;
+        assert_eq!(jar.cookie_header("https://example.com/", &ctx_nav(), later), None);
+    }
+
+    #[test]
+    fn cookie_deserialize_ring_keeps_newest_within_caps() {
+        // Far more valid lines than the caps: only the
+        // newest survive, per-domain cap included.
+        let mut text = String::from("# crabby-cookies v3\n");
+        for i in 0..(MAX_COOKIES + 500) {
+            text.push_str(&format!(
+                "c{i}\tv\td{}.example\t1\t/\t0\t0\tlax\t{}\t-\t{NOW}\t1\n",
+                i % 10,
+                NOW + 3600
+            ));
+        }
+        let jar = CookieJar::deserialize(&text, NOW);
+        assert!(jar.len() <= MAX_COOKIES);
+        let names: Vec<String> = jar.snapshot().into_iter().map(|c| c.name).collect();
+        assert!(names.contains(&format!("c{}", MAX_COOKIES + 499)));
+        assert!(!names.contains(&"c0".to_string()));
+    }
+
+    #[test]
+    fn remy_2535_cookie_compaction_keeps_survivors() {
+        // Newer lines collapsing under the per-domain cap
+        // must not discard older cookies every cap keeps:
+        // 100 older cookies on distinct domains, then
+        // MAX_COOKIES newest distinct cookies on one
+        // domain, selects the 100 older plus that domain's
+        // newest MAX_COOKIES_PER_DOMAIN.
+        let mut text = String::from("# crabby-cookies v3\n");
+        for i in 0..100 {
+            text.push_str(&format!(
+                "old{i}\tv\td{i}.example\t1\t/\t0\t0\tlax\t{}\t-\t{NOW}\t1\n",
+                NOW + 3600
+            ));
+        }
+        for i in 0..MAX_COOKIES {
+            text.push_str(&format!(
+                "c{i}\tv\tbulk.example\t1\t/\t0\t0\tlax\t{}\t-\t{NOW}\t1\n",
+                NOW + 3600
+            ));
+        }
+        let jar = CookieJar::deserialize(&text, NOW);
+        assert_eq!(jar.len(), 100 + MAX_COOKIES_PER_DOMAIN);
+        let names: Vec<String> = jar.snapshot().into_iter().map(|c| c.name).collect();
+        for i in 0..100 {
+            assert!(names.contains(&format!("old{i}")), "old{i} lost");
+        }
+        assert!(names.contains(&format!("c{}", MAX_COOKIES - 1)));
+        assert!(names.contains(&format!("c{}", MAX_COOKIES - MAX_COOKIES_PER_DOMAIN)));
+        assert!(!names.contains(&format!("c{}", MAX_COOKIES - MAX_COOKIES_PER_DOMAIN - 1)));
+        // Duplicate form: MAX_COOKIES copies of one
+        // identity collapse to the newest copy, so the
+        // 100 older distinct cookies all survive too.
+        let mut text = String::from("# crabby-cookies v3\n");
+        for i in 0..100 {
+            text.push_str(&format!(
+                "old{i}\tv\td{i}.example\t1\t/\t0\t0\tlax\t{}\t-\t{NOW}\t1\n",
+                NOW + 3600
+            ));
+        }
+        for i in 0..MAX_COOKIES {
+            text.push_str(&format!(
+                "dup\tv{i}\tbulk.example\t1\t/\t0\t0\tlax\t{}\t-\t{NOW}\t1\n",
+                NOW + 3600
+            ));
+        }
+        let jar = CookieJar::deserialize(&text, NOW);
+        assert_eq!(jar.len(), 101);
+        assert_eq!(
+            jar.cookie_header("https://bulk.example/", &ctx_nav(), NOW)
+                .as_deref(),
+            Some(format!("dup=v{}", MAX_COOKIES - 1).as_str())
+        );
+        // A single-label top level mints an 8-byte
+        // `http://a` partition key; it must survive load.
+        let text = format!(
+            "# crabby-cookies v3\npart\t1\texample.com\t1\t/\t1\t0\tlax\t{}\thttp://a\t{NOW}\t1\n",
+            NOW + 3600
+        );
+        assert_eq!(CookieJar::deserialize(&text, NOW).len(), 1);
+    }
+
+    #[test]
+    fn secure_cookie_loopback_spellings_are_trustworthy() {
+        for url in [
+            "http://sub.localhost/",
+            "http://127.0.0.2/",
+            "http://[::ffff:127.0.0.1]/",
+        ] {
+            let mut jar = CookieJar::new();
+            assert!(
+                jar.store_from_header(url, "sid=1; Secure; Path=/", &ctx_nav(), NOW),
+                "{url}"
+            );
+            assert_eq!(
+                jar.cookie_header(url, &ctx_nav(), NOW).as_deref(),
+                Some("sid=1"),
+                "{url}"
+            );
+        }
     }
 
     #[test]

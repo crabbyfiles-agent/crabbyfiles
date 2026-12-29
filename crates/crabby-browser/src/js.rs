@@ -4107,7 +4107,7 @@ pub struct PageRuntime {
     next_listener_id: u64,
     detached: Vec<Element>,
     modules: HashMap<String, Value>,
-    session_storage: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, String>>>,
+    session_storage: std::rc::Rc<std::cell::RefCell<SessionStorage>>,
     rng_state: u64,
     /// Script animations (Leap-22) and their JS facades,
     /// retained so the shell clock can adopt/sample them and
@@ -4292,7 +4292,7 @@ struct WorkerRuntime {
     next_listener_id: u64,
     detached: Vec<Element>,
     modules: HashMap<String, Value>,
-    session_storage: Rc<RefCell<std::collections::BTreeMap<String, String>>>,
+    session_storage: Rc<RefCell<SessionStorage>>,
     rng_state: u64,
     script_hash: u64,
 }
@@ -4544,7 +4544,7 @@ pub struct Interp<'d> {
     detached: Vec<Element>,
     listeners: Vec<Listener>,
     next_listener_id: u64,
-    session_storage: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, String>>>,
+    session_storage: std::rc::Rc<std::cell::RefCell<SessionStorage>>,
     timers: Vec<Value>,
     // VecDeque: draining a Vec with remove(0) made the
     // microtask checkpoint quadratic in queued jobs.
@@ -4752,7 +4752,7 @@ impl<'d> Interp<'d> {
             listeners: Vec::new(),
             next_listener_id: 1,
             session_storage: std::rc::Rc::new(std::cell::RefCell::new(
-                std::collections::BTreeMap::new(),
+                SessionStorage::default(),
             )),
             timers: Vec::new(),
             microtasks: std::collections::VecDeque::new(),
@@ -20643,42 +20643,67 @@ fn make_local_storage(origin: Option<String>) -> Value {
             )
         }
         None => {
-            let map: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, String>>> =
-                std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::new()));
+            let map: std::rc::Rc<std::cell::RefCell<SessionStorage>> =
+                std::rc::Rc::new(std::cell::RefCell::new(SessionStorage::default()));
             make_session_storage(map)
         }
     }
 }
 
+/// Per-load Web Storage map with a running byte total:
+/// rescanning every entry to check the quota on each
+/// `setItem` made filling sessionStorage quadratic, and
+/// byte quota alone admitted unbounded empty entries.
+#[derive(Default)]
+struct SessionStorage {
+    map: std::collections::BTreeMap<String, String>,
+    bytes: usize,
+}
+
+impl SessionStorage {
+    fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let replaced = self
+            .map
+            .get(key)
+            .map(|old| key.len() + old.len())
+            .unwrap_or(0);
+        let projected = self.bytes - replaced + key.len() + value.len();
+        if projected > crate::storage::MAX_STORAGE_BYTES_PER_ORIGIN {
+            return Err("sessionStorage quota exceeded (5 MiB)".into());
+        }
+        if replaced == 0
+            && !self.map.contains_key(key)
+            && self.map.len() >= crate::storage::MAX_STORAGE_ENTRIES_TOTAL
+        {
+            return Err("sessionStorage entry-count quota exceeded".into());
+        }
+        self.map.insert(key.to_string(), value.to_string());
+        self.bytes = projected;
+        Ok(())
+    }
+    fn remove(&mut self, key: &str) {
+        if let Some(old) = self.map.remove(key) {
+            self.bytes = self.bytes.saturating_sub(key.len() + old.len());
+        }
+    }
+    fn clear(&mut self) {
+        self.map.clear();
+        self.bytes = 0;
+    }
+}
+
 fn make_session_storage(
-    map: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, String>>>,
+    map: std::rc::Rc<std::cell::RefCell<SessionStorage>>,
 ) -> Value {
     let (m1, m2, m3, m4, m5) = (map.clone(), map.clone(), map.clone(), map.clone(), map);
     storage_object(
-        move |key| m1.borrow().get(key).cloned(),
-        move |key, value| {
-            let projected: usize = m2
-                .borrow()
-                .iter()
-                .filter(|(k, _)| *k != key)
-                .map(|(k, v)| k.len() + v.len())
-                .sum::<usize>()
-                + key.len()
-                + value.len();
-            if projected > crate::storage::MAX_STORAGE_BYTES_PER_ORIGIN {
-                return Err("sessionStorage quota exceeded (5 MiB)".into());
-            }
-            m2.borrow_mut().insert(key.to_string(), value.to_string());
-            Ok(())
-        },
-        move |key| {
-            m3.borrow_mut().remove(key);
-        },
+        move |key| m1.borrow().map.get(key).cloned(),
+        move |key, value| m2.borrow_mut().set(key, value),
+        move |key| m3.borrow_mut().remove(key),
         move || m4.borrow_mut().clear(),
-        move || m5.borrow().keys().cloned().collect(),
+        move || m5.borrow().map.keys().cloned().collect(),
     )
 }
-
 fn object_keys(value: Option<&Value>) -> Vec<String> {
     if let Some(values) = value.and_then(typed_values) {
         let mut keys: Vec<String> = (0..values.len()).map(|i| i.to_string()).collect();

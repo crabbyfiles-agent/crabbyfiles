@@ -353,10 +353,9 @@ fn parse_cookie_url(raw: &str, what: &str) -> Result<ParsedUrl, String> {
 }
 
 fn is_trustworthy(parsed: &ParsedUrl) -> bool {
-    parsed.scheme == "https"
-        || parsed.host == "localhost"
-        || parsed.host == "127.0.0.1"
-        || parsed.host == "::1"
+    // Same shared loopback judgement as the cookie jar
+    // (sub.localhost, 127.0.0.0/8, mapped forms included).
+    parsed.scheme == "https" || crate::url::is_local_host(&parsed.host)
 }
 
 fn domain_matches(host: &str, domain: &str) -> bool {
