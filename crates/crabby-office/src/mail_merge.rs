@@ -29,6 +29,28 @@ pub const MAX_FIELDS: usize = 64;
 pub const MAX_JOBS: usize = 128;
 pub const MAX_JOBS_BYTES: usize = 256 * 1024;
 pub const MAX_LABEL_CHARS: usize = 96;
+/// Most characters one rendered record may hold. Template,
+/// cell and record caps alone do not bound this: a 100k
+/// template repeating one placeholder 20,000 times renders
+/// 10M chars from a 500-char cell.
+pub const MAX_RENDERED_CHARS: usize = 1_000_000;
+/// Most characters a field-mapping spec may hold: the
+/// maximal legal spec is 64 mappings of a 64-char field, a
+/// space, `=`, a space (trimming accepts spaces around
+/// `=`), and a 64-char column, joined by 63 commas:
+/// 64 * (64 + 1 + 1 + 1 + 64) + 63 = 8_447. A smaller cap
+/// would refuse that legal spec.
+pub const MAX_MAPPING_SPEC_CHARS: usize = MAX_FIELDS * (64 + 1 + 1 + 1 + 64) + (MAX_FIELDS - 1);
+
+/// Bounded echo for error messages: a hostile field/column
+/// name must not be copied whole into the refusal.
+fn snippet(text: &str) -> String {
+    let mut out: String = text.chars().take(80).collect();
+    if text.chars().take(81).count() > 80 {
+        out.push_str("... [truncated]");
+    }
+    out
+}
 
 /// A parsed data source: unique column names + records,
 /// every record exactly `columns.len()` cells.
@@ -52,9 +74,28 @@ fn valid_name(name: &str) -> bool {
 /// Split one CSV record (RFC-4180-style quoting). Embedded
 /// newlines inside quotes are refused: records are lines,
 /// which keeps the source reviewable in a text editor.
-fn split_csv_line(line: &str) -> Result<Vec<String>, String> {
+fn split_csv_line(
+    line: &str,
+    max_cells: usize,
+    max_cell_chars: usize,
+) -> Result<Vec<String>, String> {
+    // Caps enforced while splitting, not after: a line of
+    // millions of commas otherwise materialises millions of
+    // cell strings before the column cap is consulted, and
+    // a megabyte cell is copied whole before its cap check.
     let mut cells = Vec::new();
     let mut cell = String::new();
+    let mut cell_chars = 0usize;
+    let push_char = |cell: &mut String, cell_chars: &mut usize, c: char| -> Result<(), String> {
+        *cell_chars += 1;
+        if *cell_chars > max_cell_chars {
+            return Err(format!(
+                "mail-merge cell over {max_cell_chars} chars; refusing, not truncating"
+            ));
+        }
+        cell.push(c);
+        Ok(())
+    };
     let mut chars = line.chars().peekable();
     let mut quoted = false;
     let mut started = false;
@@ -63,14 +104,14 @@ fn split_csv_line(line: &str) -> Result<Vec<String>, String> {
         if quoted {
             if c == '"' {
                 if chars.peek() == Some(&'"') {
-                    cell.push('"');
+                    push_char(&mut cell, &mut cell_chars, '"')?;
                     chars.next();
                 } else {
                     quoted = false;
                     after_quote = true;
                 }
             } else {
-                cell.push(c);
+                push_char(&mut cell, &mut cell_chars, c)?;
             }
         } else if after_quote && c != ',' {
             // Junk after a closing quote ("Ada"x) is not a
@@ -82,16 +123,27 @@ fn split_csv_line(line: &str) -> Result<Vec<String>, String> {
         } else if c == '"' {
             return Err("CSV line has a quote inside an unquoted field".into());
         } else if c == ',' {
+            if cells.len() >= max_cells {
+                return Err(format!(
+                    "mail-merge source has over {max_cells} columns; refusing"
+                ));
+            }
             cells.push(std::mem::take(&mut cell));
+            cell_chars = 0;
             started = false;
             after_quote = false;
         } else {
             started = true;
-            cell.push(c);
+            push_char(&mut cell, &mut cell_chars, c)?;
         }
     }
     if quoted {
         return Err("CSV line has an unterminated quoted field".into());
+    }
+    if cells.len() >= max_cells {
+        return Err(format!(
+            "mail-merge source has over {max_cells} columns; refusing"
+        ));
     }
     cells.push(cell);
     Ok(cells)
@@ -104,7 +156,7 @@ impl MergeSource {
         let header = lines
             .next()
             .ok_or("mail-merge source is empty; a header row is required")?;
-        let columns: Vec<String> = split_csv_line(header)?
+        let columns: Vec<String> = split_csv_line(header, MAX_COLUMNS, 128)?
             .into_iter()
             .map(|c| c.trim().to_string())
             .collect();
@@ -134,7 +186,7 @@ impl MergeSource {
                     "mail-merge source exceeds {MAX_RECORDS} records; refusing, not truncating"
                 ));
             }
-            let cells = split_csv_line(line)?;
+            let cells = split_csv_line(line, MAX_COLUMNS, MAX_CELL_CHARS)?;
             if cells.len() != columns.len() {
                 return Err(format!(
                     "mail-merge record {} has {} cells for {} columns",
@@ -164,12 +216,34 @@ impl MergeSource {
     /// Build a source from sheet-like rows (header first),
     /// the Writer modal's contacts-in-a-sheet path.
     pub fn from_rows(rows: Vec<Vec<String>>) -> Result<MergeSource, String> {
-        if rows
-            .iter()
-            .flatten()
-            .any(|c| c.contains('\n') || c.contains('\r'))
-        {
-            return Err("mail-merge cell holds a newline; records are lines, refusing".into());
+        // Shape caps before joining rows into CSV text: the
+        // join otherwise copies an unbounded hand-built grid
+        // whole before parse_csv's caps are consulted.
+        if rows.len() > MAX_RECORDS + 1 {
+            return Err(format!(
+                "mail-merge source exceeds {MAX_RECORDS} records; refusing, not truncating"
+            ));
+        }
+        for (i, row) in rows.iter().enumerate() {
+            if row.len() > MAX_COLUMNS {
+                return Err(format!(
+                    "mail-merge source has {} columns; 1..={MAX_COLUMNS} allowed, refusing",
+                    row.len()
+                ));
+            }
+            let max_cell = if i == 0 { 128 } else { MAX_CELL_CHARS };
+            for cell in row {
+                if cell.chars().take(max_cell + 1).count() > max_cell {
+                    return Err(format!(
+                        "mail-merge cell over {max_cell} chars; refusing, not truncating"
+                    ));
+                }
+                if cell.contains('\n') || cell.contains('\r') {
+                    return Err(
+                        "mail-merge cell holds a newline; records are lines, refusing".into(),
+                    );
+                }
+            }
         }
         let mut text = String::new();
         for row in &rows {
@@ -192,7 +266,7 @@ impl MergeSource {
 
 /// Extract `{{field}}` placeholders in first-seen order.
 pub fn template_fields(template: &str) -> Result<Vec<String>, String> {
-    if template.chars().count() > MAX_TEMPLATE_CHARS {
+    if template.chars().take(MAX_TEMPLATE_CHARS + 1).count() > MAX_TEMPLATE_CHARS {
         return Err(format!(
             "mail-merge template over {MAX_TEMPLATE_CHARS} chars; refusing"
         ));
@@ -215,14 +289,15 @@ pub fn template_fields(template: &str) -> Result<Vec<String>, String> {
             .ok_or("mail-merge template has an unclosed {{ placeholder")?;
         let name = after[..close].trim();
         if !valid_name(name) {
-            return Err(format!("invalid mail-merge field name {name:?}"));
+            return Err(format!("invalid mail-merge field name {:?}", snippet(name)));
         }
         if fields
             .iter()
             .any(|f| f != name && f.eq_ignore_ascii_case(name))
         {
             return Err(format!(
-                "mail-merge template field {name:?} duplicates an earlier field up to case"
+                "mail-merge template field {:?} duplicates an earlier field up to case",
+                snippet(name)
             ));
         }
         if !fields.iter().any(|f| f == name) {
@@ -257,20 +332,26 @@ impl FieldMapping {
         spec: &str,
     ) -> Result<FieldMapping, String> {
         let fields = template_fields(template)?;
+        if spec.chars().take(MAX_MAPPING_SPEC_CHARS + 1).count() > MAX_MAPPING_SPEC_CHARS {
+            return Err(format!(
+                "mail-merge mapping spec over {MAX_MAPPING_SPEC_CHARS} chars; refusing"
+            ));
+        }
         let mut explicit: Vec<(String, String)> = Vec::new();
         if !spec.trim().is_empty() {
             for part in spec.split(',') {
                 let (field, column) = part
                     .split_once('=')
-                    .ok_or_else(|| format!("mapping {part:?} is not field=column"))?;
+                    .ok_or_else(|| format!("mapping {:?} is not field=column", snippet(part)))?;
                 let (field, column) = (field.trim(), column.trim());
                 if !fields.iter().any(|f| f == field) {
                     return Err(format!(
-                        "mapping names field {field:?} which the template does not use"
+                        "mapping names field {:?} which the template does not use",
+                        snippet(field)
                     ));
                 }
                 if explicit.iter().any(|(f, _)| f == field) {
-                    return Err(format!("field {field:?} is mapped twice"));
+                    return Err(format!("field {:?} is mapped twice", snippet(field)));
                 }
                 explicit.push((field.to_string(), column.to_string()));
             }
@@ -284,8 +365,9 @@ impl FieldMapping {
                 .unwrap_or_else(|| field.clone());
             if !source.columns.iter().any(|c| c == &column) {
                 return Err(format!(
-                    "field {field:?} maps to column {column:?} which the source does not have (columns: {})",
-                    source.columns.join(", ")
+                    "field {:?} maps to column {:?} which the source does not have",
+                    snippet(field),
+                    snippet(&column)
                 ));
             }
             pairs.push((field.clone(), column));
@@ -309,6 +391,21 @@ enum Segment<'a> {
     Field { name: &'a str, column: usize },
 }
 
+/// A resolved template plus the template-invariant parts
+/// of the rendered-size calculation, computed once:
+/// literal character count and, per distinct source
+/// column, the total placeholder occurrences and the
+/// total `[missing: field]` marker characters they would
+/// render for an empty value. Per record only the
+/// distinct columns (at most MAX_COLUMNS) are consulted,
+/// never every segment again.
+struct ResolvedTemplate<'a> {
+    segments: Vec<Segment<'a>>,
+    literal_chars: usize,
+    /// (column, occurrences, missing-marker chars total)
+    column_occs: Vec<(usize, usize, usize)>,
+}
+
 /// Parse a template once, resolving each placeholder to its
 /// column index. Error order matches the old per-record
 /// scan exactly: stray/unclosed placeholder, unmapped
@@ -323,7 +420,25 @@ fn resolve_template<'a>(
     template: &'a str,
     source: &MergeSource,
     mapping: &FieldMapping,
-) -> Result<Vec<Segment<'a>>, String> {
+) -> Result<ResolvedTemplate<'a>, String> {
+    // Preview/plan reach here without template_fields, so
+    // the template cap binds here too.
+    if template.chars().take(MAX_TEMPLATE_CHARS + 1).count() > MAX_TEMPLATE_CHARS {
+        return Err(format!(
+            "mail-merge template over {MAX_TEMPLATE_CHARS} chars; refusing"
+        ));
+    }
+    if source.columns.len() > MAX_COLUMNS {
+        return Err(format!(
+            "mail-merge source has {} columns; 1..={MAX_COLUMNS} allowed, refusing",
+            source.columns.len()
+        ));
+    }
+    if mapping.pairs.len() > MAX_FIELDS {
+        return Err(format!(
+            "mail-merge mapping exceeds {MAX_FIELDS} fields; refusing"
+        ));
+    }
     let mut column_of_field: HashMap<&str, &str> = HashMap::new();
     for (field, column) in &mapping.pairs {
         column_of_field.entry(field.as_str()).or_insert(column);
@@ -357,15 +472,82 @@ fn resolve_template<'a>(
         let name = after[..close].trim();
         let column = column_of_field
             .get(name)
-            .ok_or_else(|| format!("mail-merge field {name:?} is not mapped"))?;
-        let idx = column_index
-            .get(column)
-            .copied()
-            .ok_or_else(|| format!("mail-merge column {column:?} is not in the source"))?;
+            .ok_or_else(|| format!("mail-merge field {:?} is not mapped", snippet(name)))?;
+        let idx = column_index.get(column).copied().ok_or_else(|| {
+            format!(
+                "mail-merge column {:?} is not in the source",
+                snippet(column)
+            )
+        })?;
         segments.push(Segment::Field { name, column: idx });
         rest = &after[close + 2..];
     }
-    Ok(segments)
+    let mut literal_chars = 0usize;
+    let mut column_occs: Vec<(usize, usize, usize)> = Vec::new();
+    for segment in &segments {
+        match segment {
+            Segment::Literal(text) => {
+                literal_chars = literal_chars.saturating_add(text.chars().count());
+            }
+            Segment::Field { name, column } => {
+                let marker_chars = "[missing: ]".chars().count() + name.chars().count();
+                match column_occs.iter_mut().find(|(c, _, _)| c == column) {
+                    Some((_, occ, markers)) => {
+                        *occ += 1;
+                        *markers = markers.saturating_add(marker_chars);
+                    }
+                    None => column_occs.push((*column, 1, marker_chars)),
+                }
+            }
+        }
+    }
+    Ok(ResolvedTemplate {
+        segments,
+        literal_chars,
+        column_occs,
+    })
+}
+
+/// Exact rendered character count for one record, from
+/// the precomputed literal/occurrence totals: only the
+/// distinct mapped columns are measured per record.
+/// Rendering to measure (the old plan_merge) copies the
+/// full output per record, so placeholder repetition
+/// amplifies a cap-legal template/cell/record set into
+/// gigabytes of discarded copying.
+fn rendered_chars(template: &ResolvedTemplate<'_>, row: &[String]) -> usize {
+    let mut total = template.literal_chars;
+    for (column, occ, marker_chars) in &template.column_occs {
+        let value = &row[*column];
+        let add = if value.trim().is_empty() {
+            *marker_chars
+        } else {
+            value.chars().count().saturating_mul(*occ)
+        };
+        total = total.saturating_add(add);
+    }
+    total
+}
+
+/// A hand-built source (public fields) must satisfy the same
+/// shape parse_csv guarantees, or rendering indexes past a
+/// ragged row. Checked before any row is indexed.
+fn check_row_shape(source: &MergeSource, row: &[String]) -> Result<(), String> {
+    if row.len() != source.columns.len() {
+        return Err(format!(
+            "mail-merge record has {} cells for {} columns; refusing",
+            row.len(),
+            source.columns.len()
+        ));
+    }
+    for cell in row {
+        if cell.chars().take(MAX_CELL_CHARS + 1).count() > MAX_CELL_CHARS {
+            return Err(format!(
+                "mail-merge cell over {MAX_CELL_CHARS} chars; refusing, not truncating"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn render_segments(segments: &[Segment<'_>], row: &[String], capacity: usize) -> String {
@@ -404,8 +586,19 @@ pub fn preview_record(
             source.records.len()
         )
     })?;
-    let segments = resolve_template(template, source, mapping)?;
-    Ok(render_segments(&segments, row, template.len()))
+    check_row_shape(source, row)?;
+    let resolved = resolve_template(template, source, mapping)?;
+    let rendered = rendered_chars(&resolved, row);
+    if rendered > MAX_RENDERED_CHARS {
+        return Err(format!(
+            "mail-merge rendered record is {rendered} chars, over the {MAX_RENDERED_CHARS} rendered cap; refusing"
+        ));
+    }
+    Ok(render_segments(
+        &resolved.segments,
+        row,
+        rendered.min(MAX_RENDERED_CHARS),
+    ))
 }
 
 /// Merge-to-documents plan: exact targets named, missing
@@ -468,35 +661,44 @@ pub fn plan_merge(
     // template/mapping error and error precedence per
     // record (preview, then missing, then name field) is
     // unchanged; each is computed once, not per record.
-    let mut segments: Option<Vec<Segment<'_>>> = None;
+    let mut segments: Option<ResolvedTemplate<'_>> = None;
     let mut pair_columns: Option<Vec<usize>> = None;
     let mut name_column: Option<Result<usize, String>> = None;
+    if source.records.len() > MAX_RECORDS {
+        return Err(format!(
+            "mail-merge source exceeds {MAX_RECORDS} records; refusing, not truncating"
+        ));
+    }
     for (i, row) in source.records.iter().enumerate() {
         if segments.is_none() {
             segments = Some(resolve_template(template, source, mapping)?);
         }
-        let rendered = render_segments(
-            segments.as_ref().expect("just resolved"),
-            row,
-            template.len(),
-        );
-        estimated_chars = estimated_chars.saturating_add(rendered.chars().count());
+        check_row_shape(source, row)?;
+        // Estimate arithmetically; never render a record
+        // just to measure it.
+        let rendered = rendered_chars(segments.as_ref().expect("just resolved"), row);
+        if rendered > MAX_RENDERED_CHARS {
+            return Err(format!(
+                "mail-merge rendered record {} is {rendered} chars, over the {MAX_RENDERED_CHARS} rendered cap; refusing",
+                i + 1
+            ));
+        }
+        estimated_chars = estimated_chars.saturating_add(rendered);
         if pair_columns.is_none() {
             let mut column_index: HashMap<&str, usize> = HashMap::new();
             for (idx, column) in source.columns.iter().enumerate() {
                 column_index.entry(column.as_str()).or_insert(idx);
             }
-            pair_columns = Some(
-                mapping
-                    .pairs
-                    .iter()
-                    .map(|(_, column)| {
-                        *column_index
-                            .get(column.as_str())
-                            .expect("mapping validated")
-                    })
-                    .collect(),
-            );
+            let mut resolved = Vec::with_capacity(mapping.pairs.len());
+            for (_, column) in &mapping.pairs {
+                resolved.push(*column_index.get(column.as_str()).ok_or_else(|| {
+                    format!(
+                        "mail-merge column {:?} is not in the source",
+                        snippet(column)
+                    )
+                })?);
+            }
+            pair_columns = Some(resolved);
         }
         for ((field, _), &idx) in mapping
             .pairs
@@ -517,12 +719,17 @@ pub fn plan_merge(
                             .find(|(f, _)| f == field)
                             .map(|(_, c)| c)
                             .ok_or_else(|| format!("name field {field:?} is not a template field"))
-                            .map(|column| {
+                            .and_then(|column| {
                                 source
                                     .columns
                                     .iter()
                                     .position(|c| c == column)
-                                    .expect("mapping validated")
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "mail-merge column {:?} is not in the source",
+                                            snippet(column)
+                                        )
+                                    })
                             }),
                     );
                 }
@@ -843,6 +1050,18 @@ pub fn load_merge_jobs(dir: &Path) -> Result<Option<MergeJobs>, String> {
 
 pub fn save_merge_jobs(dir: &Path, jobs: &MergeJobs) -> Result<PathBuf, String> {
     jobs.validate()?;
+    // Encode and size-check before touching disk: a
+    // cap-legal book can encode past the load cap
+    // (escape expansion / multibyte text), and saving it
+    // would brick the sidecar -- load would refuse the
+    // file save just wrote.
+    let encoded = jobs.encode();
+    if encoded.len() > MAX_JOBS_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_JOBS_BYTES}-byte file cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = merge_jobs_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -869,8 +1088,7 @@ pub fn save_merge_jobs(dir: &Path, jobs: &MergeJobs) -> Result<PathBuf, String> 
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(jobs.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -1126,5 +1344,89 @@ mod tests {
             records: Vec::new(),
         };
         assert!(plan_merge("{{nope}}", &empty, &mapping, Some("nope")).is_ok());
+    }
+
+    #[test]
+    fn chief2211_rendered_cap_csv_caps_and_ragged_source() {
+        // Placeholder repetition: cap-legal template/cell,
+        // 10M-char render refused by name; plan estimates
+        // arithmetically and refuses the same record.
+        let source = MergeSource {
+            columns: vec!["a".into()],
+            records: vec![vec!["x".repeat(500)]],
+        };
+        let mapping = FieldMapping {
+            pairs: vec![("a".into(), "a".into())],
+        };
+        let template = "{{a}}".repeat(20_000);
+        let err = preview_record(&template, &source, &mapping, 0).unwrap_err();
+        assert!(err.contains("rendered cap"), "{err}");
+        assert!(plan_merge(&template, &source, &mapping, None).is_err());
+        // CSV caps bind during the split.
+        assert!(MergeSource::parse_csv(&format!("{}\n1", ",".repeat(1_000_000))).is_err());
+        assert!(MergeSource::parse_csv(&format!("a\n{}", "x".repeat(100_000))).is_err());
+        // Ragged hand-built source refuses instead of panicking.
+        let ragged = MergeSource {
+            columns: vec!["a".into(), "b".into()],
+            records: vec![vec!["only".into()]],
+        };
+        let mapping2 = FieldMapping {
+            pairs: vec![("b".into(), "b".into())],
+        };
+        assert!(preview_record("{{b}}", &ragged, &mapping2, 0).is_err());
+        assert!(plan_merge("{{b}}", &ragged, &mapping2, None).is_err());
+    }
+
+    #[test]
+    fn remy_2532_maximal_mapping_spec_and_rendered_grouping() {
+        // Maximal legal spec: 64 fields of 64 chars, spaces
+        // around '=', one 64-char column, comma separators.
+        // It must fit the cap exactly; one more char refuses.
+        let fields: Vec<String> = (0..MAX_FIELDS)
+            .map(|i| format!("f{i:02}{}", "x".repeat(61)))
+            .collect();
+        assert!(fields.iter().all(|f| f.chars().count() == 64));
+        let column = format!("c{}", "y".repeat(63));
+        let template = fields
+            .iter()
+            .map(|f| format!("{{{{{f}}}}}"))
+            .collect::<Vec<_>>()
+            .join("");
+        let source = MergeSource {
+            columns: vec![column.clone()],
+            records: vec![vec!["v".into()]],
+        };
+        let spec = fields
+            .iter()
+            .map(|f| format!("{f} = {column}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(spec.chars().count(), MAX_MAPPING_SPEC_CHARS);
+        assert_eq!(MAX_MAPPING_SPEC_CHARS, 8_447);
+        let mapping = FieldMapping::resolve(&template, &source, &spec).unwrap();
+        assert_eq!(mapping.pairs.len(), MAX_FIELDS);
+        assert!(mapping.pairs.iter().all(|(_, c)| c == &column));
+        let err = FieldMapping::resolve(&template, &source, &format!("{spec} ")).unwrap_err();
+        assert!(err.contains("mapping spec over"), "{err}");
+
+        // Rendered size from precomputed literal/occurrence
+        // groups: two fields share one column, marker sizes
+        // differ by field-name length.
+        let source = MergeSource {
+            columns: vec!["a".into()],
+            records: vec![vec!["xy".into()], vec!["  ".into()]],
+        };
+        let mapping = FieldMapping {
+            pairs: vec![("a".into(), "a".into()), ("longer".into(), "a".into())],
+        };
+        let template = "L{{a}}{{longer}}{{a}}!";
+        assert_eq!(
+            preview_record(template, &source, &mapping, 0).unwrap(),
+            "Lxyxyxy!"
+        );
+        let missing = preview_record(template, &source, &mapping, 1).unwrap();
+        assert_eq!(missing, "L[missing: a][missing: longer][missing: a]!");
+        let plan = plan_merge(template, &source, &mapping, None).unwrap();
+        assert_eq!(plan.estimated_chars, 8 + missing.chars().count());
     }
 }

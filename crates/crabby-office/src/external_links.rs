@@ -617,6 +617,18 @@ pub fn load_external_links(dir: &Path) -> Result<Option<ExternalLinks>, String> 
 
 pub fn save_external_links(dir: &Path, links: &ExternalLinks) -> Result<PathBuf, String> {
     links.validate()?;
+    // Encode and size-check before touching disk: a
+    // cap-legal book can encode past the load cap
+    // (escape expansion / multibyte text), and saving it
+    // would brick the sidecar -- load would refuse the
+    // file save just wrote.
+    let encoded = links.encode();
+    if encoded.len() > MAX_EXTERNAL_LINKS_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_EXTERNAL_LINKS_BYTES}-byte file cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = external_links_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -643,8 +655,7 @@ pub fn save_external_links(dir: &Path, links: &ExternalLinks) -> Result<PathBuf,
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(links.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {

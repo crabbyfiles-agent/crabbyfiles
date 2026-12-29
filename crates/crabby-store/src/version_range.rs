@@ -574,6 +574,10 @@ impl VersionRange {
         if !text.is_ascii() {
             return None;
         }
+        // Cap on the borrowed slice before copying.
+        if text.trim().len() > MAX_RANGE_TEXT_LEN {
+            return None;
+        }
         let raw = text.trim().to_string();
         // Space/tab are the only separators inside the range:
         // control characters (CR/LF/VT/FF/NUL/DEL) must not

@@ -655,6 +655,18 @@ pub fn load_bibliography(dir: &Path) -> Result<Option<Bibliography>, String> {
 
 pub fn save_bibliography(dir: &Path, book: &Bibliography) -> Result<PathBuf, String> {
     book.validate()?;
+    // Encode and size-check before touching disk: a
+    // cap-legal book can encode past the load cap
+    // (escape expansion / multibyte text), and saving it
+    // would brick the sidecar -- load would refuse the
+    // file save just wrote.
+    let encoded = book.encode();
+    if encoded.len() > MAX_BIBLIOGRAPHY_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_BIBLIOGRAPHY_BYTES}-byte file cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = bibliography_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -681,8 +693,7 @@ pub fn save_bibliography(dir: &Path, book: &Bibliography) -> Result<PathBuf, Str
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {

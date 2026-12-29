@@ -106,7 +106,7 @@ pub use chart::{
 };
 pub use compare::{
     compare_documents, plan_merge, ChangeKind, CompareReport, CompareRow, MergePlan, MergePolicy,
-    MergeRow, MergeRowKind, WordSpan, MAX_COMPARE_BLOCKS, MAX_COMPARE_CHARS,
+    MergeRow, MergeRowKind, WordSpan, MAX_COMPARE_BLOCKS, MAX_COMPARE_CHARS, MAX_PAIR_WORD_OPS,
 };
 pub use export::{export_docx, export_odp, export_ods, export_odt, export_pptx, export_xlsx};
 pub use history::{

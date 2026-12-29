@@ -748,7 +748,13 @@ impl StoreState {
             self.skipped.remove(app_id);
         }
         let previous = self.installed.get(app_id).cloned();
-        if previous.as_ref() != Some(&version) {
+        // Raw spelling is directory identity elsewhere, so a
+        // semantic-equal re-record under a different spelling
+        // (1.2 -> 1.2.0) is a change and must journal, not
+        // silently swap the installed identity.
+        if previous.as_ref() != Some(&version)
+            || previous.as_ref().is_some_and(|p| p.raw != version.raw)
+        {
             self.push_journal(
                 now_unix,
                 if previous.is_some() {

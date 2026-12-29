@@ -434,6 +434,10 @@ pub const MAX_MANIFEST_RECORDS: usize = 16_000_000;
 /// is append-only and unbounded on disk; readers only ever show
 /// recent entries, so the read is bounded to the newest bytes.
 pub const MAX_HISTORY_READ_BYTES: u64 = 4 * 1024 * 1024;
+/// Most history entries [`load_history`] retains (newest).
+/// The byte tail alone still holds hundreds of thousands
+/// of minimal valid lines.
+pub const MAX_HISTORY_ENTRIES: usize = 10_000;
 
 /// Read a snapshot's manifest text with the size bound above.
 /// Every manifest consumer (list/verify/plan/compare/GC/restore
@@ -494,6 +498,18 @@ pub type Result<T> = std::result::Result<T, BackupError>;
 
 fn invalid<T>(msg: impl Into<String>) -> Result<T> {
     Err(BackupError::Invalid(msg.into()))
+}
+
+/// Bounded preview of an attacker-controlled value for an
+/// error message: echoes must never copy a whole hostile
+/// field (which can be hundreds of MiB inside the manifest
+/// byte cap) into logs/history/UI.
+pub(crate) fn preview(text: &str) -> String {
+    let mut out: String = text.chars().take(64).collect();
+    if text.len() > out.len() {
+        out.push_str(&format!("... [{} bytes total]", text.len()));
+    }
+    out
 }
 
 // ---------------------------------------------------------------- schedule
@@ -850,18 +866,27 @@ impl BackupJob {
         if self.name.chars().any(|c| c.is_control()) || has_invisible_format(&self.name) {
             return invalid("job name contains control or invisible format characters");
         }
-        for path in self
+        for (what, path) in self
             .sources
             .iter()
-            .chain(std::iter::once(&self.destination))
-            .chain(self.signing_key_file.iter())
+            .map(|p| ("source", p))
+            .chain(std::iter::once(("destination", &self.destination)))
+            .chain(self.signing_key_file.iter().map(|p| ("signing key file", p)))
         {
-            if let Some(text) = path.to_str() {
-                if text.chars().any(|c| c.is_control()) || has_invisible_format(text) {
-                    return invalid(format!(
-                        "job path {text:?} contains control or invisible format characters"
-                    ));
-                }
+            // Non-UTF8 paths cannot be recorded in the
+            // manifest/jobs file without lossy rewriting
+            // (display() substitutes U+FFFD, collapsing
+            // distinct sources to one recorded identity).
+            let Some(text) = path.to_str() else {
+                return invalid(format!(
+                    "job {what} path is not valid UTF-8; refusing to record it lossily"
+                ));
+            };
+            if text.chars().any(|c| c.is_control()) || has_invisible_format(text) {
+                return invalid(format!(
+                    "job {what} path {:?} contains control or invisible format characters",
+                    preview(text)
+                ));
             }
         }
         if self.name.chars().count() > MAX_JOB_NAME_CHARS {
@@ -884,7 +909,7 @@ impl BackupJob {
             return invalid(format!("retention keep_days exceeds {MAX_KEEP_DAYS}"));
         }
         if self.id.is_empty() || self.id != slugify(&self.id) {
-            return invalid(format!("job id {:?} is not a safe slug", self.id));
+            return invalid(format!("job id {:?} is not a safe slug", preview(&self.id)));
         }
         if self.sources.is_empty() {
             return invalid("job has no sources");
@@ -1256,10 +1281,15 @@ impl SnapshotManifest {
             escape(&self.job_name)
         ));
         s.push_str(&format!("created\t{}\n", self.created_unix));
-        s.push_str(&format!(
-            "parent\t{}\n",
-            escape(self.parent_id.as_deref().unwrap_or("-"))
-        ));
+        // "-" is the no-parent sentinel; a real parent id
+        // of "-" is escaped distinctly so it round-trips
+        // instead of silently becoming None.
+        let parent_field = match self.parent_id.as_deref() {
+            None => "-".to_string(),
+            Some("-") => "%2D".to_string(),
+            Some(id) => escape(id),
+        };
+        s.push_str(&format!("parent\t{parent_field}\n"));
         if let Some(digest) = &self.parent_manifest_sha256 {
             s.push_str(&format!("parent-manifest-sha256\t{digest}\n"));
         }
@@ -1341,6 +1371,7 @@ impl SnapshotManifest {
         // created/parent line means a hand-edited or spliced manifest,
         // and silently taking the last one would hide that.
         let mut seen_singletons: HashSet<&str> = HashSet::new();
+        let mut seen_sources: HashSet<String> = HashSet::new();
         // `chunk` records collected in file order, attached to
         // their file records after the parse; indices must run
         // 0,1,2,... per file exactly as the writer emits them.
@@ -1370,9 +1401,29 @@ impl SnapshotManifest {
             if line.is_empty() {
                 continue;
             }
-            let parts: Vec<&str> = line.split('\t').collect();
+            // Bounded split: the widest record has 5 fields.
+            // Collecting every field of a tab-filled line
+            // amplifies a cap-legal manifest into a slice
+            // vector many times its size before the field
+            // count is checked.
+            let parts: Vec<&str> = line.split('\t').take(6).collect();
             let bad =
                 |what: &str| BackupError::Invalid(format!("manifest line {}: {what}", lineno + 1));
+            // Unescape with the field cap judged first: the
+            // escaped form is at most 3x the value, so a raw
+            // field past 3x cap cannot unescape within cap
+            // and is refused without copying it.
+            let uncap = |raw: &str, cap: usize| -> Result<String> {
+                if raw.len() > cap.saturating_mul(3) {
+                    return Err(bad("field is over-long; refusing to parse it"));
+                }
+                let value =
+                    unescape(raw).ok_or_else(|| bad("non-canonical percent escape"))?;
+                if value.len() > cap {
+                    return Err(bad("field is over-long; refusing to parse it"));
+                }
+                Ok(value)
+            };
             if matches!(
                 parts[0],
                 "crabby-backup-manifest"
@@ -1404,17 +1455,14 @@ impl SnapshotManifest {
                     if parts.len() != 2 {
                         return Err(bad("snapshot needs exactly one id"));
                     }
-                    m.snapshot_id =
-                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?
+                    m.snapshot_id = uncap(parts[1], 256)?
                 }
                 "job" => {
                     if !(2..=3).contains(&parts.len()) {
                         return Err(bad("job needs id and optional name"));
                     }
-                    m.job_id =
-                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
-                    m.job_name = unescape(parts.get(2).copied().unwrap_or(""))
-                        .ok_or_else(|| bad("non-canonical percent escape"))?;
+                    m.job_id = uncap(parts[1], 256)?;
+                    m.job_name = uncap(parts.get(2).copied().unwrap_or(""), 1024)?;
                 }
                 "created" => {
                     if parts.len() != 2 {
@@ -1429,9 +1477,20 @@ impl SnapshotManifest {
                     if parts.len() != 2 {
                         return Err(bad("parent needs exactly one id"));
                     }
-                    let v =
-                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
-                    m.parent_id = if v == "-" { None } else { Some(v) };
+                    // Raw "-" is the sentinel; "%2D" is a
+                    // real parent id of "-" (the writer's
+                    // one special spelling, handled here
+                    // before uncap: unescape stays strict
+                    // and rejects "%2D" everywhere else).
+                    // A real id of "%2D" escapes to
+                    // "%252D", so the two stay distinct.
+                    m.parent_id = if parts[1] == "-" {
+                        None
+                    } else if parts[1] == "%2D" {
+                        Some("-".to_string())
+                    } else {
+                        Some(uncap(parts[1], 256)?)
+                    };
                 }
                 "parent-manifest-sha256" => {
                     if parts.len() != 2 {
@@ -1447,19 +1506,26 @@ impl SnapshotManifest {
                     if parts.len() != 2 {
                         return Err(bad("source needs exactly one path"));
                     }
-                    m.sources.push(
-                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?,
-                    )
+                    // Count cap during the parse, not after
+                    // retaining every source record.
+                    if m.sources.len() >= 1024 {
+                        return Err(bad("manifest has more than 1024 sources"));
+                    }
+                    let source = uncap(parts[1], 8192)?;
+                    if source.is_empty() || !seen_sources.insert(source.clone()) {
+                        return Err(bad("manifest sources are empty or duplicated"));
+                    }
+                    m.sources.push(source)
                 }
                 "empty-dir" => {
                     if parts.len() != 2 {
                         return Err(bad("empty-dir needs exactly one rel path"));
                     }
                     let rel_path =
-                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
+                        uncap(parts[1], 8192)?;
                     check_rel_path(&rel_path)?;
                     if !seen_empty_dirs.insert(rel_path.clone()) {
-                        return Err(bad(&format!("duplicate empty-dir record {rel_path:?}")));
+                        return Err(bad(&format!("duplicate empty-dir record {:?}", preview(&rel_path))));
                     }
                     m.empty_dirs.push(rel_path);
                 }
@@ -1468,7 +1534,7 @@ impl SnapshotManifest {
                         return Err(bad("symlink needs rel, kind, stored, target"));
                     }
                     let rel_path =
-                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
+                        uncap(parts[1], 8192)?;
                     check_rel_path(&rel_path)?;
                     let target_kind = LinkTargetKind::from_code(parts[2])
                         .ok_or_else(|| bad("symlink kind is not file/dir/unknown"))?;
@@ -1478,7 +1544,7 @@ impl SnapshotManifest {
                         _ => return Err(bad("symlink stored flag is not 0/1")),
                     };
                     let target =
-                        unescape(parts[4]).ok_or_else(|| bad("non-canonical percent escape"))?;
+                        uncap(parts[4], MAX_LINK_TARGET_LEN)?;
                     if target.is_empty()
                         || target.len() > MAX_LINK_TARGET_LEN
                         || target.contains('\0')
@@ -1486,7 +1552,7 @@ impl SnapshotManifest {
                         return Err(bad("symlink target is empty, over-long or NUL-bearing"));
                     }
                     if !seen_links.insert(rel_path.clone()) {
-                        return Err(bad(&format!("duplicate symlink record {rel_path:?}")));
+                        return Err(bad(&format!("duplicate symlink record {:?}", preview(&rel_path))));
                     }
                     m.symlinks.push(SymlinkEntry {
                         rel_path,
@@ -1500,7 +1566,7 @@ impl SnapshotManifest {
                         return Err(bad("dir needs rel, mtime, mode"));
                     }
                     let rel_path =
-                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
+                        uncap(parts[1], 8192)?;
                     check_rel_path(&rel_path)?;
                     let modified_unix: u64 =
                         parse_canonical_u64(parts[2]).ok_or_else(|| bad("bad dir mtime"))?;
@@ -1522,7 +1588,7 @@ impl SnapshotManifest {
                         Some(mode)
                     };
                     if !seen_dirs.insert(rel_path.clone()) {
-                        return Err(bad(&format!("duplicate dir record {rel_path:?}")));
+                        return Err(bad(&format!("duplicate dir record {:?}", preview(&rel_path))));
                     }
                     m.dirs.push(DirEntry {
                         rel_path,
@@ -1535,13 +1601,13 @@ impl SnapshotManifest {
                         return Err(bad("file needs rel, size, mtime, sha256"));
                     }
                     let rel_path =
-                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
+                        uncap(parts[1], 8192)?;
                     check_rel_path(&rel_path)?;
                     if !is_sha256_hex(parts[4]) {
                         return Err(bad("sha256 is not 64 hex digits"));
                     }
                     if !seen_files.insert(rel_path.clone()) {
-                        return Err(bad(&format!("duplicate file record {rel_path:?}")));
+                        return Err(bad(&format!("duplicate file record {:?}", preview(&rel_path))));
                     }
                     m.files.push(FileEntry {
                         rel_path,
@@ -1559,7 +1625,7 @@ impl SnapshotManifest {
                         return Err(bad("chunk needs rel, index, sha256, len"));
                     }
                     let rel_path =
-                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
+                        uncap(parts[1], 8192)?;
                     check_rel_path(&rel_path)?;
                     if !is_sha256_hex(parts[3]) {
                         return Err(bad("chunk sha256 is not 64 hex digits"));
@@ -1575,7 +1641,7 @@ impl SnapshotManifest {
                     }
                     if !seen_chunks.insert((rel_path.clone(), index)) {
                         return Err(bad(&format!(
-                            "duplicate chunk record {rel_path:?} #{index}"
+                            "duplicate chunk record {:?} #{index}", preview(&rel_path)
                         )));
                     }
                     chunk_records.push((
@@ -1592,7 +1658,7 @@ impl SnapshotManifest {
                         return Err(bad("mode needs rel and octal mode"));
                     }
                     let rel_path =
-                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
+                        uncap(parts[1], 8192)?;
                     check_rel_path(&rel_path)?;
                     // Strict octal, no sign/prefix, within the
                     // recorded range: anything else is splicing.
@@ -1606,7 +1672,7 @@ impl SnapshotManifest {
                         return Err(bad("mode exceeds 07777"));
                     }
                     if !seen_modes.insert(rel_path.clone()) {
-                        return Err(bad(&format!("duplicate mode record {rel_path:?}")));
+                        return Err(bad(&format!("duplicate mode record {:?}", preview(&rel_path))));
                     }
                     mode_records.push((rel_path, mode));
                 }
@@ -1615,17 +1681,17 @@ impl SnapshotManifest {
                         return Err(bad("hardlink needs rel and primary rel"));
                     }
                     let rel_path =
-                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
+                        uncap(parts[1], 8192)?;
                     check_rel_path(&rel_path)?;
                     let primary =
-                        unescape(parts[2]).ok_or_else(|| bad("non-canonical percent escape"))?;
+                        uncap(parts[2], 8192)?;
                     check_rel_path(&primary)?;
                     if !seen_hardlinks.insert(rel_path.clone()) {
-                        return Err(bad(&format!("duplicate hardlink record {rel_path:?}")));
+                        return Err(bad(&format!("duplicate hardlink record {:?}", preview(&rel_path))));
                     }
                     hardlink_records.push((rel_path, primary));
                 }
-                other => return Err(bad(&format!("unknown record {other:?}"))),
+                other => return Err(bad(&format!("unknown record {:?}", preview(other)))),
             }
         }
         if m.version == 0 || m.snapshot_id.is_empty() || m.job_id.is_empty() {
@@ -1879,7 +1945,7 @@ pub fn check_rel_path(rel: &str) -> Result<()> {
         || rel.contains('\\')
         || rel.contains(':')
     {
-        return invalid(format!("unsafe relative path {rel:?}"));
+        return invalid(format!("unsafe relative path {:?}", preview(rel)));
     }
     // Depth cap: ancestor/case-collision checks materialize
     // path prefixes, so a hostile manifest of ~8 KiB paths with
@@ -1890,7 +1956,7 @@ pub fn check_rel_path(rel: &str) -> Result<()> {
             .split('/')
             .any(|c| c.is_empty() || c == "." || c == ".." || c.len() > 1024)
     {
-        return invalid(format!("unsafe relative path {rel:?}"));
+        return invalid(format!("unsafe relative path {:?}", preview(rel)));
     }
     // Windows restore safety: a component ending in a dot or
     // space is silently stripped by Win32 (`file.` lands as
@@ -1902,7 +1968,7 @@ pub fn check_rel_path(rel: &str) -> Result<()> {
     for component in rel.split('/') {
         if component.ends_with('.') || component.ends_with(' ') {
             return invalid(format!(
-                "relative path {rel:?} has a component ending in a dot or space"
+                "relative path {:?} has a component ending in a dot or space", preview(rel)
             ));
         }
         let stem = component
@@ -1916,7 +1982,7 @@ pub fn check_rel_path(rel: &str) -> Result<()> {
                 && stem.as_bytes()[3].is_ascii_digit()
                 && stem.as_bytes()[3] != b'0');
         if reserved {
-            return invalid(format!("relative path {rel:?} uses a reserved device name"));
+            return invalid(format!("relative path {:?} uses a reserved device name", preview(rel)));
         }
     }
     Ok(())
@@ -1931,26 +1997,45 @@ pub fn check_rel_path(rel: &str) -> Result<()> {
 /// each component, which covers the common collision spellings;
 /// it is not a full NTFS/APFS case table (honest limit).
 pub fn check_case_collisions<'a>(paths: impl Iterator<Item = &'a str>) -> Result<()> {
-    let mut seen: HashMap<String, String> = HashMap::new();
+    // Trie keyed by folded component, original component
+    // stored once per node. Storing every full prefix (and
+    // its folded copy) amplified deep distinct-prefix paths
+    // ~128x: sum of prefix lengths per path, retained twice.
+    struct Node {
+        original: String,
+        children: HashMap<String, usize>,
+    }
+    let mut nodes: Vec<Node> = vec![Node {
+        original: String::new(),
+        children: HashMap::new(),
+    }];
     for path in paths {
-        let mut prefix = String::new();
+        let mut at = 0usize;
         for component in path.split('/') {
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(component);
-            let folded = prefix.to_lowercase();
-            match seen.get(&folded) {
-                Some(existing) if existing != &prefix => {
-                    return invalid(format!(
-                        "paths {existing:?} and {prefix:?} collide on a case-insensitive filesystem"
-                    ));
+            let folded = component.to_lowercase();
+            let next = match nodes[at].children.get(&folded) {
+                Some(&idx) => {
+                    if nodes[idx].original != component {
+                        return invalid(format!(
+                            "paths under {:?} collide on a case-insensitive filesystem (component {:?} vs {:?})",
+                            preview(path),
+                            preview(&nodes[idx].original),
+                            preview(component)
+                        ));
+                    }
+                    idx
                 }
-                Some(_) => {}
                 None => {
-                    seen.insert(folded, prefix.clone());
+                    let idx = nodes.len();
+                    nodes.push(Node {
+                        original: component.to_string(),
+                        children: HashMap::new(),
+                    });
+                    nodes[at].children.insert(folded, idx);
+                    idx
                 }
-            }
+            };
+            at = next;
         }
     }
     Ok(())
@@ -3181,8 +3266,10 @@ impl HistoryEntry {
         )
     }
     fn from_line(line: &str) -> Option<Self> {
-        let p: Vec<&str> = line.split('\t').collect();
-        if p.len() != 7 {
+        // Bounded split + field caps before unescaping.
+        let p: Vec<&str> = line.split('\t').take(8).collect();
+        if p.len() != 7 || p[1].len() > 256 * 3 || p[3].len() > 256 * 3 || p[6].len() > 16_384 * 3
+        {
             return None;
         }
         let entry = Self {
@@ -3301,7 +3388,16 @@ pub fn load_history(job_dir: &Path) -> Vec<HistoryEntry> {
     } else {
         &text
     };
-    text.lines().filter_map(HistoryEntry::from_line).collect()
+    // Retain only the newest entries while scanning.
+    let mut entries: std::collections::VecDeque<HistoryEntry> =
+        std::collections::VecDeque::new();
+    for entry in text.lines().filter_map(HistoryEntry::from_line) {
+        if entries.len() >= MAX_HISTORY_ENTRIES {
+            entries.pop_front();
+        }
+        entries.push_back(entry);
+    }
+    entries.into_iter().collect()
 }
 
 // ---------------------------------------------------------------- snapshots on disk
@@ -13792,6 +13888,39 @@ mod hardlink_tests {
             SnapshotManifest::from_text(&ok).unwrap().files[0].rel_path,
             "a%b.txt"
         );
+    }
+
+    #[test]
+    fn remy_2532_parent_dash_id_round_trips_distinctly() {
+        // "-" is the no-parent sentinel, so the writer spells a
+        // real parent id of "-" as "%2D" and the parser must
+        // accept exactly that spelling back; a real id of
+        // "%2D" escapes to "%252D" and stays distinct.
+        let base = "crabby-backup-manifest\t1\nsnapshot\ts1\njob\tj\tJ\ncreated\t1\nparent\t-\nsource\t/src\n";
+        let mut m = SnapshotManifest::from_text(base).unwrap();
+        assert_eq!(m.parent_id, None);
+        for (parent, raw) in [
+            (None, "parent\t-\n"),
+            (Some("-"), "parent\t%2D\n"),
+            (Some("%2D"), "parent\t%252D\n"),
+        ] {
+            m.parent_id = parent.map(str::to_string);
+            let text = m.to_text();
+            assert!(text.contains(raw), "{parent:?}: {text:?}");
+            assert_eq!(
+                SnapshotManifest::from_text(&text)
+                    .unwrap()
+                    .parent_id
+                    .as_deref(),
+                parent,
+                "{parent:?}"
+            );
+        }
+        // "%2D" is special only as the whole parent field: the
+        // writer never escapes a "-" inside a longer id, so an
+        // embedded spelling is still non-canonical.
+        let bad = base.replace("parent\t-", "parent\tx%2Dy");
+        assert!(SnapshotManifest::from_text(&bad).is_err());
     }
 
     #[test]

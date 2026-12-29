@@ -562,6 +562,52 @@ pub fn load_app_detail(home: &Path) -> Result<Option<AppDetail>, String> {
 }
 
 pub fn save_app_detail(home: &Path, detail: &AppDetail) -> Result<PathBuf, String> {
+    // No validate() on AppDetail: bound the encode input
+    // by declaration count and total field bytes first, so
+    // a hand-built detail cannot force an unbounded encode
+    // only to be refused by the byte cap below.
+    let field_bytes: usize = detail
+        .media
+        .iter()
+        .map(|m| m.app_id.len() + m.label.len() + m.alt_text.len())
+        .chain(
+            detail
+                .permissions
+                .iter()
+                .map(|p| p.app_id.len() + p.name.len() + p.purpose.len()),
+        )
+        .chain(
+            detail
+                .privacy
+                .iter()
+                .map(|p| p.app_id.len() + p.category.len() + p.purpose.len()),
+        )
+        .fold(0usize, usize::saturating_add);
+    if detail.media.len() + detail.permissions.len() + detail.privacy.len() > MAX_DECLARATIONS
+        || field_bytes > MAX_APP_DETAIL_BYTES
+    {
+        return Err("app detail is over its declaration/byte caps; refusing to save".into());
+    }
+    // Round-trip guard: validate() caps counts/fields, not
+    // encoded length, and spec-encoded fields containing
+    // '|' pass validate but fail decode. Never replace a
+    // good file with one the loader would refuse.
+    // Equality alone can be semantic (a version spelled
+    // 1.2 vs 1.2.0), so also require the byte fixed
+    // point, and write this checked `encoded` binding
+    // exactly rather than re-encoding at write time.
+    let encoded = detail.encode();
+    if encoded.len() > MAX_APP_DETAIL_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_APP_DETAIL_BYTES}-byte load cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
+    match AppDetail::decode(&encoded) {
+        Ok(round_trip) if round_trip == *detail && round_trip.encode() == encoded => {}
+        Ok(_) => return Err("book does not round-trip; refusing to save".into()),
+        Err(e) => return Err(format!("book is invalid; refusing to save: {e}")),
+    }
     fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let path = app_detail_path(home);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -588,8 +634,7 @@ pub fn save_app_detail(home: &Path, detail: &AppDetail) -> Result<PathBuf, Strin
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(detail.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {

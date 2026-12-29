@@ -134,14 +134,21 @@ pub const PLACEHOLDERS: [&str; 6] = ["title", "body", "image", "footer", "date",
 fn valid_colour(text: &str, what: &str) -> Result<(), String> {
     let hex = text.strip_prefix('#').unwrap_or("");
     if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        // No echo: the rejected text is unbounded here.
         return Err(format!(
-            "slide master {what} colour {text:?} wants #RRGGBB; refusing"
+            "slide master {what} colour wants #RRGGBB; refusing"
         ));
     }
     Ok(())
 }
 fn luminance(colour: &str) -> f64 {
     let h = colour.trim_start_matches('#');
+    // Byte-slice only a validated #RRGGBB shape: slicing a
+    // short or multibyte colour panicked instead of
+    // treating it as black.
+    if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return 0.0;
+    }
     let ch = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).unwrap_or(0) as f64 / 255.0;
     let lin = |v: f64| {
         if v <= 0.03928 {
@@ -173,6 +180,18 @@ impl MasterLayout {
                 "slide master layout kind {:?} wants one of {}; refusing",
                 self.kind,
                 LAYOUT_KINDS.join("|")
+            ));
+        }
+        // At most one of each known placeholder: cap before
+        // the clone+sort duplicate check below, which a
+        // hand-built layout with millions of repeats would
+        // otherwise force first.
+        if self.placeholders.len() > PLACEHOLDERS.len() {
+            return Err(format!(
+                "slide master layout {:?} has {} placeholders, over the {} known placeholders; refusing",
+                self.name,
+                self.placeholders.len(),
+                PLACEHOLDERS.len()
             ));
         }
         for p in &self.placeholders {
@@ -790,5 +809,19 @@ mod tests {
             book.deck = bad.into();
             assert!(book.validate().is_err(), "{bad:?} must refuse");
         }
+    }
+
+    #[test]
+    fn chief2211_placeholder_flood_and_colour_panics_refuse() {
+        let layout = MasterLayout {
+            name: "L".into(),
+            kind: "title-content".into(),
+            placeholders: vec!["title".to_string(); 100_000],
+            slides_using: 0,
+        };
+        assert!(layout.validate().is_err());
+        // Short/multibyte colours are black, never a panic.
+        assert_eq!(contrast_ratio("#\u{e9}\u{e9}", "#ffffff"), 21.0);
+        assert_eq!(contrast_ratio("", "#000000"), 1.0);
     }
 }

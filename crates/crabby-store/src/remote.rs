@@ -291,13 +291,19 @@ pub fn resolve_remote_config_with_mirrors(
         }
         require_secure_url(url)?;
         let mirrors = match env_mirrors.map(str::trim).filter(|m| !m.is_empty()) {
-            Some(list) => validate_mirrors(
-                url,
-                &list
-                    .split(',')
-                    .map(|m| m.trim().to_string())
-                    .collect::<Vec<_>>(),
-            )?,
+            Some(list) => {
+                // Count before collecting: cap is 4 mirrors.
+                if list.split(',').take(6).count() > 5 {
+                    return invalid("too many manifest mirrors");
+                }
+                validate_mirrors(
+                    url,
+                    &list
+                        .split(',')
+                        .map(|m| m.trim().to_string())
+                        .collect::<Vec<_>>(),
+                )?
+            }
             None => Vec::new(),
         };
         return Ok(Some(RemoteConfig {
@@ -343,8 +349,8 @@ pub fn remote_config_from_env() -> Result<Option<RemoteConfig>> {
 pub fn parse_pubkey_hex(hex: &str) -> Result<[u8; 32]> {
     // Exact hex only: padded key material is refused, not
     // trim-repaired (hex_decode itself trims, so guard here).
-    if hex.trim() != hex {
-        return invalid("public key is not hex");
+    if hex.trim() != hex || hex.len() != 64 {
+        return invalid("public key must be 32 bytes (64 hex chars)");
     }
     let bytes =
         hex_decode(hex).ok_or_else(|| RemoteError::Invalid("public key is not hex".into()))?;

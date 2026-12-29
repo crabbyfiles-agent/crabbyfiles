@@ -809,13 +809,17 @@ impl WhatIfModel {
             esc(&self.formula)
         ));
         for (var, value) in &self.variables {
-            out.push_str(&format!("var: {}|{}\n", esc(var), fmt_num(*value)));
+            // Round-trip precision, not the 6-decimal display
+            // formatter: fmt_num turned 1e-7 into "0" (then
+            // decode refused its own file) and silently
+            // changed every value past 6 decimals.
+            out.push_str(&format!("var: {}|{:?}\n", esc(var), value));
         }
         for scenario in &self.scenarios {
             let overrides = scenario
                 .overrides
                 .iter()
-                .map(|(k, v)| format!("{}={}", esc(k), fmt_num(*v)))
+                .map(|(k, v)| format!("{}={:?}", esc(k), v))
                 .collect::<Vec<_>>()
                 .join(",");
             out.push_str(&format!(
@@ -828,6 +832,11 @@ impl WhatIfModel {
     }
 
     pub fn decode(text: &str) -> Result<WhatIfModel, String> {
+        if text.len() > MAX_WHAT_IF_BYTES {
+            return Err(format!(
+                "what-if file over {MAX_WHAT_IF_BYTES} bytes; refusing"
+            ));
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-what-if v1") {
             return Err("what-if file has an unknown header".into());
@@ -1007,6 +1016,18 @@ pub fn load_what_if(dir: &Path) -> Result<Option<WhatIfModel>, String> {
 
 pub fn save_what_if(dir: &Path, model: &WhatIfModel) -> Result<PathBuf, String> {
     model.validate()?;
+    // Encode and size-check before touching disk: a
+    // cap-legal book can encode past the load cap
+    // (escape expansion / multibyte text), and saving it
+    // would brick the sidecar -- load would refuse the
+    // file save just wrote.
+    let encoded = model.encode();
+    if encoded.len() > MAX_WHAT_IF_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_WHAT_IF_BYTES}-byte file cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = what_if_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -1033,8 +1054,7 @@ pub fn save_what_if(dir: &Path, model: &WhatIfModel) -> Result<PathBuf, String> 
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(model.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -1181,5 +1201,17 @@ mod tests {
         assert!(save_what_if(&dir, &model).is_err());
         assert!(!what_if_path(&dir).exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief2211_encode_round_trips_full_precision() {
+        let mut vars = BTreeMap::new();
+        vars.insert("x".into(), 1e-7);
+        let mut model = WhatIfModel::new("Tiny", "1/x", vars).unwrap();
+        let mut overrides = BTreeMap::new();
+        overrides.insert("x".into(), 0.123456789);
+        model.add_scenario("Precise", overrides).unwrap();
+        let decoded = WhatIfModel::decode(&model.encode()).unwrap();
+        assert_eq!(decoded, model);
     }
 }

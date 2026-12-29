@@ -363,6 +363,11 @@ fn encode_recovery_key(key: &[u8; 32]) -> String {
 /// bits, an all-zero key, or a checksum mismatch (the usual
 /// transcription typo) all refuse before any key derivation.
 fn parse_recovery_key(text: &str) -> Result<[u8; 32]> {
+    // Length cap before normalizing/copying the whole input:
+    // 58 chars plus grouping dashes/spaces fits well under.
+    if text.len() > 256 {
+        return invalid("recovery key must be 58 base32 characters (groups of four)");
+    }
     let normalized: String = text
         .chars()
         .filter(|c| !matches!(c, '-' | ' '))

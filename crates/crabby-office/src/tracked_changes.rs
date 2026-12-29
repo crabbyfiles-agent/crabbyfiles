@@ -932,6 +932,18 @@ pub fn load_tracked(dir: &Path) -> Result<Option<TrackedChanges>, String> {
 
 pub fn save_tracked(dir: &Path, doc: &TrackedChanges) -> Result<PathBuf, String> {
     doc.validate()?;
+    // Encode and size-check before touching disk: a
+    // cap-legal book can encode past the load cap
+    // (escape expansion / multibyte text), and saving it
+    // would brick the sidecar -- load would refuse the
+    // file save just wrote.
+    let encoded = doc.encode();
+    if encoded.len() > MAX_TRACKED_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_TRACKED_BYTES}-byte file cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = tracked_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -958,8 +970,7 @@ pub fn save_tracked(dir: &Path, doc: &TrackedChanges) -> Result<PathBuf, String>
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(doc.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -1299,4 +1310,23 @@ mod lane3_pinning_tests {
         );
         assert_eq!(doc.authors(), vec!["Bo", "Ada", "Cy", "Dee"]);
     }
+
+    #[test]
+    fn chief2211_save_refuses_book_load_would_refuse() {
+        // 300 base blocks x 2,000 chars is cap-legal but
+        // encodes past the 512KiB load cap.
+        let mut doc = TrackedChanges::demo();
+        doc.base = (0..300).map(|_| "x".repeat(2_000)).collect();
+        doc.changes = Vec::new();
+        assert!(doc.validate().is_ok());
+        assert!(doc.encode().len() > MAX_TRACKED_BYTES);
+        let dir = std::env::temp_dir()
+            .join(format!("crabby-office-tracked-chief2211-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let err = save_tracked(&dir, &doc).unwrap_err();
+        assert!(err.contains("refusing to save"), "{err}");
+        assert!(!tracked_path(&dir).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }
