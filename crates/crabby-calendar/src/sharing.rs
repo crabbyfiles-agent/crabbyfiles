@@ -29,6 +29,23 @@ use crate::ics::escape_text;
 use crate::model::{CalendarStore, Event, EventStatus};
 
 pub const MAX_ATTENDEES: usize = 5_000;
+/// Examination budget for [`attendees_of`] /
+/// [`store_attendee_states`]: junk (over-long, duplicate)
+/// entries are filtered during the scan so they cannot
+/// evict valid attendees the way taking the first
+/// `MAX_ATTENDEES` entries before filtering did, but the
+/// scan is capped so a hand-built event with millions of
+/// entries is never walked whole. Tradeoff: valid entries
+/// past 10x the kept cap are not recovered.
+pub const MAX_ATTENDEES_EXAMINED: usize = 50_000;
+/// Per-address byte bound in [`attendees_of`] /
+/// [`store_attendee_states`], checked before any clone or
+/// lowercasing: a legitimate address is at most
+/// `MAX_TEXT` (512) chars, i.e. 2048 UTF-8 bytes, and
+/// anything longer is refused whole by the ICS writer
+/// anyway. Over-long entries are skipped, never truncated
+/// into a different person.
+pub const MAX_ATTENDEE_ADDRESS_BYTES: usize = 2_048;
 pub const MAX_SHARE_GRANTS: usize = 512;
 /// Longest ATTENDEE content line parsed; longer lines are
 /// refused whole rather than split into unbounded params.
@@ -428,32 +445,52 @@ pub fn attendees_of(event: &Event) -> Vec<Attendee> {
     // partstat list per attendee and rescanned the output
     // (re-normalising both addresses per comparison) for
     // dedupe -- quadratic at the 5,000-attendee cap.
-    let mut partstat_by_addr: std::collections::HashMap<String, &str> =
+    let mut partstat_by_addr: std::collections::HashMap<String, PartStat> =
         std::collections::HashMap::new();
-    // Examine at most the attendee cap on each side: a
-    // hand-built event with millions of duplicate entries
-    // must not be scanned (and lowercased) whole.
-    for (addr, partstat) in event.attendee_partstats.iter().take(MAX_ATTENDEES) {
+    // Filter during the scan within the examined budget:
+    // over-long addresses/partstats are skipped before any
+    // clone or lowercasing, duplicates do not consume the
+    // kept cap, and the scan stops once it fills.
+    // Unparseable partstats (and NEEDS-ACTION, which is
+    // absence of state) are filtered too, so a junk entry
+    // cannot evict the valid RSVP behind it, and both
+    // sides key by the same normalize_address identity
+    // (trim/mailto/case) the dedupe uses.
+    for (addr, partstat) in event.attendee_partstats.iter().take(MAX_ATTENDEES_EXAMINED) {
+        if partstat_by_addr.len() >= MAX_ATTENDEES {
+            break;
+        }
+        if addr.len() > MAX_ATTENDEE_ADDRESS_BYTES || partstat.len() > 64 {
+            continue;
+        }
+        let Some(parsed) = PartStat::from_ics(partstat) else {
+            continue;
+        };
+        if parsed == PartStat::NeedsAction {
+            continue;
+        }
         partstat_by_addr
-            .entry(addr.to_ascii_lowercase())
-            .or_insert(partstat.as_str());
+            .entry(normalize_address(addr))
+            .or_insert(parsed);
     }
     let mut out: Vec<Attendee> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for raw in event.attendees.iter().take(MAX_ATTENDEES) {
+    for raw in event.attendees.iter().take(MAX_ATTENDEES_EXAMINED) {
         if out.len() >= MAX_ATTENDEES {
             break;
         }
+        if raw.len() > MAX_ATTENDEE_ADDRESS_BYTES {
+            continue;
+        }
+        if !seen.insert(normalize_address(raw)) {
+            continue;
+        }
         let mut attendee = Attendee::new(raw.clone());
         // Leap-15: durable RSVP state stored on the event.
-        if let Some(partstat) = partstat_by_addr.get(&raw.to_ascii_lowercase()) {
-            if let Some(parsed) = PartStat::from_ics(partstat) {
-                attendee.partstat = parsed;
-            }
+        if let Some(partstat) = partstat_by_addr.get(&normalize_address(raw)) {
+            attendee.partstat = *partstat;
         }
-        if seen.insert(normalize_address(&attendee.address)) {
-            out.push(attendee);
-        }
+        out.push(attendee);
     }
     out
 }
@@ -462,17 +499,52 @@ pub fn attendees_of(event: &Event) -> Vec<Attendee> {
 /// durable storage (Leap-15). NEEDS-ACTION entries are
 /// dropped (absence means needs-action).
 pub fn store_attendee_states(event: &mut Event, attendees: &[Attendee]) {
-    event.attendees = attendees
-        .iter()
-        .take(MAX_ATTENDEES)
-        .map(|a| a.address.clone())
-        .collect();
-    event.attendee_partstats = attendees
-        .iter()
-        .take(MAX_ATTENDEES)
-        .filter(|a| a.partstat != PartStat::NeedsAction)
-        .map(|a| (a.address.clone(), a.partstat.ics_name().to_string()))
-        .collect();
+    // One filter-during-scan pass within the examined
+    // budget: over-long addresses are skipped before
+    // cloning (never truncated into a different person,
+    // matching the ICS writer's refusal) and do not evict
+    // valid attendees; duplicates by the same
+    // normalize_address identity attendees_of dedupes by
+    // are filtered during the scan too, so a duplicate
+    // flood cannot consume the kept cap. A later
+    // duplicate carrying a partstat still records it
+    // (first recorded state wins) against the kept
+    // address form. The partstat side is derived from
+    // the same kept set so the two lists cannot disagree
+    // about who was kept.
+    let mut kept_attendees: Vec<String> = Vec::new();
+    let mut kept_partstats: Vec<(String, String)> = Vec::new();
+    let mut kept_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut stated: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for attendee in attendees.iter().take(MAX_ATTENDEES_EXAMINED) {
+        if attendee.address.len() > MAX_ATTENDEE_ADDRESS_BYTES {
+            continue;
+        }
+        let identity = normalize_address(&attendee.address);
+        if let Some(&index) = kept_index.get(&identity) {
+            if attendee.partstat != PartStat::NeedsAction && stated.insert(identity) {
+                kept_partstats.push((
+                    kept_attendees[index].clone(),
+                    attendee.partstat.ics_name().to_string(),
+                ));
+            }
+            continue;
+        }
+        if kept_attendees.len() >= MAX_ATTENDEES {
+            break;
+        }
+        if attendee.partstat != PartStat::NeedsAction {
+            stated.insert(identity.clone());
+            kept_partstats.push((
+                attendee.address.clone(),
+                attendee.partstat.ics_name().to_string(),
+            ));
+        }
+        kept_index.insert(identity, kept_attendees.len());
+        kept_attendees.push(attendee.address.clone());
+    }
+    event.attendees = kept_attendees;
+    event.attendee_partstats = kept_partstats;
 }
 
 /// Response tally for the event detail surface.
@@ -1432,6 +1504,111 @@ mod tests {
         let attendees = attendees_of(&store.events[0]);
         assert_eq!(attendees.len(), 1);
         assert_eq!(attendees[0].partstat, PartStat::NeedsAction);
+    }
+
+    #[test]
+    fn attendees_junk_does_not_evict_valid_within_budget() {
+        let mut event = Event::new(
+            "e",
+            "cal",
+            "Big",
+            dt(2026, 12, 20, 9, 0),
+            dt(2026, 12, 20, 10, 0),
+        );
+        // More over-long + duplicate entries than the kept
+        // cap, then valid attendees (one with a partstat
+        // recorded after junk partstat entries).
+        event.attendees = vec!["x".repeat(MAX_ATTENDEE_ADDRESS_BYTES + 1); MAX_ATTENDEES + 10];
+        event
+            .attendees
+            .extend(vec!["dup@example.com".into(); MAX_ATTENDEES + 10]);
+        event.attendees.push("ok@example.com".into());
+        event.attendee_partstats = vec![
+            (
+                "y".repeat(MAX_ATTENDEE_ADDRESS_BYTES + 1),
+                "ACCEPTED".into()
+            );
+            MAX_ATTENDEES + 10
+        ];
+        event
+            .attendee_partstats
+            .push(("ok@example.com".into(), "ACCEPTED".into()));
+        let attendees = attendees_of(&event);
+        assert_eq!(attendees.len(), 2);
+        let ok = attendees
+            .iter()
+            .find(|a| a.address == "ok@example.com")
+            .unwrap();
+        assert_eq!(ok.partstat, PartStat::Accepted);
+        // Past the examined budget the scan stops
+        // (documented tradeoff).
+        event.attendees = vec!["dup@example.com".into(); MAX_ATTENDEES_EXAMINED];
+        event.attendees.push("ok@example.com".into());
+        event.attendee_partstats.clear();
+        let attendees = attendees_of(&event);
+        assert_eq!(attendees.len(), 1);
+        // store_attendee_states: over-long skipped, valid kept.
+        let mut rich: Vec<Attendee> = (0..MAX_ATTENDEES + 10)
+            .map(|_| Attendee::new("x".repeat(MAX_ATTENDEE_ADDRESS_BYTES + 1)))
+            .collect();
+        let mut ok = Attendee::new("ok@example.com");
+        ok.partstat = PartStat::Accepted;
+        rich.push(ok);
+        store_attendee_states(&mut event, &rich);
+        assert_eq!(event.attendees, vec!["ok@example.com".to_string()]);
+        assert_eq!(
+            event.attendee_partstats,
+            vec![("ok@example.com".to_string(), "ACCEPTED".to_string())]
+        );
+    }
+
+    #[test]
+    fn attendee_store_dedupes_and_partstat_identity_normalises() {
+        let mut event = Event::new(
+            "e",
+            "cal",
+            "Big",
+            dt(2026, 12, 20, 9, 0),
+            dt(2026, 12, 20, 10, 0),
+        );
+        // Duplicate flood past the kept cap, then a later
+        // duplicate carrying the partstat, then a valid
+        // attendee: neither the flood nor the duplicate may
+        // evict ok, and dup's RSVP must survive.
+        let mut rich: Vec<Attendee> = (0..MAX_ATTENDEES + 10)
+            .map(|_| Attendee::new("dup@example.com"))
+            .collect();
+        let mut dup_rsvp = Attendee::new(" mailto:DUP@example.com ");
+        dup_rsvp.partstat = PartStat::Accepted;
+        rich.push(dup_rsvp);
+        let mut ok = Attendee::new("ok@example.com");
+        ok.partstat = PartStat::Declined;
+        rich.push(ok);
+        store_attendee_states(&mut event, &rich);
+        assert_eq!(
+            event.attendees,
+            vec!["dup@example.com".to_string(), "ok@example.com".to_string()]
+        );
+        assert_eq!(
+            event.attendee_partstats,
+            vec![
+                ("dup@example.com".to_string(), "ACCEPTED".to_string()),
+                ("ok@example.com".to_string(), "DECLINED".to_string())
+            ]
+        );
+        // Junk partstat first must not block the valid RSVP,
+        // and mailto/whitespace/case variants are one
+        // identity on both sides.
+        event.attendees = vec!["ok@example.com".into(), " mailto:two@example.com ".into()];
+        event.attendee_partstats = vec![
+            ("ok@example.com".into(), "JUNK".into()),
+            (" mailto:OK@example.com ".into(), "ACCEPTED".into()),
+            ("two@example.com".into(), "DECLINED".into()),
+        ];
+        let attendees = attendees_of(&event);
+        assert_eq!(attendees.len(), 2);
+        assert_eq!(attendees[0].partstat, PartStat::Accepted);
+        assert_eq!(attendees[1].partstat, PartStat::Declined);
     }
 
     #[test]

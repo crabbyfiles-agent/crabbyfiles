@@ -892,10 +892,35 @@ impl ThreadAlgorithm {
 /// One node of a parsed THREAD tree. A `None` id is the
 /// dummy root RFC 5256 uses when a thread's parent message
 /// is missing from the mailbox.
+///
+/// Depth guard, honestly: the parser caps depth at
+/// [`MAX_IMAP_THREAD_DEPTH`] and nodes at
+/// [`MAX_THREAD_NODES`], and that cap is the real guard
+/// for the derived `Clone`/`Debug`/`PartialEq`, which
+/// still recurse. For a hand-built tree deeper than the
+/// parser would produce, `node_count`, `flatten`, and
+/// `Drop` are iterative and safe; cloning, formatting, or
+/// comparing such a tree can still overflow the stack.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadTreeNode {
     pub id: Option<u64>,
     pub children: Vec<ThreadTreeNode>,
+}
+
+impl Drop for ThreadTreeNode {
+    /// Iterative teardown: the derived recursive drop
+    /// overflowed the stack on a hand-built deep chain
+    /// (the parser's depth cap never let one exist, but
+    /// the fields are public). Children are drained into
+    /// a work list so every node drops with no children.
+    /// Note this makes `ThreadTreeNode` a `Drop` type:
+    /// fields can no longer be moved out by value.
+    fn drop(&mut self) {
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.append(&mut node.children);
+        }
+    }
 }
 
 impl ThreadTreeNode {
@@ -916,6 +941,10 @@ impl ThreadTreeNode {
     pub fn node_count(&self) -> usize {
         // Iterative: the parser caps depth, but a hand-built
         // tree must not overflow the stack by recursion.
+        // The work list holds the traversal frontier, so
+        // its size is proportional to the tree's breadth
+        // (bounded for parser trees by MAX_THREAD_NODES);
+        // it is heap, not call stack, either way.
         let mut count = 0usize;
         let mut stack = vec![self];
         while let Some(node) = stack.pop() {
@@ -1469,7 +1498,23 @@ mod tests {
         }
         assert_eq!(node.node_count(), 10_000);
         assert_eq!(node.flatten().len(), 10_000);
-        // Avoid recursive Drop of the deep chain in the test.
-        std::mem::forget(node);
+        // Drop is iterative now: the deep chain tears
+        // down without recursion (this used to need
+        // `mem::forget` to avoid overflowing the stack).
+        drop(node);
+        // Deeper than any test-thread stack would survive
+        // recursively, for count + drop together.
+        let mut node = ThreadTreeNode {
+            id: Some(1),
+            children: Vec::new(),
+        };
+        for id in 2..=100_000u64 {
+            node = ThreadTreeNode {
+                id: Some(id),
+                children: vec![node],
+            };
+        }
+        assert_eq!(node.node_count(), 100_000);
+        drop(node);
     }
 }
