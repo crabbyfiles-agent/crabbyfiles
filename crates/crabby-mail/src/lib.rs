@@ -4201,8 +4201,12 @@ pub fn html_to_safe_text(html: &str) -> String {
             // Search only the entity window: an unbounded
             // find(';') rescanned the whole remaining body
             // for every '&' with no ';' after it (quadratic
-            // on a body of bare ampersands).
-            let semi = rest[..rest.len().min(13)].find(';');
+            // on a body of bare ampersands). Search bytes,
+            // not a &str slice: byte 13 can fall inside a
+            // multibyte char (`&a` + six `é` + `;`), and
+            // slicing there panicked.
+            let window = &rest.as_bytes()[..rest.len().min(13)];
+            let semi = window.iter().position(|&b| b == b';');
             match semi {
                 Some(n) => {
                     let entity = &rest[1..n];
@@ -11654,6 +11658,46 @@ mod tests {
         assert!(split_multipart(&body, "x").is_empty());
         let body = "--x\r\nhello\r\n--x--\r\n";
         assert_eq!(split_multipart(body, "x"), vec!["hello"]);
+    }
+
+    #[test]
+    fn remy_2543_html_entity_multibyte_crossing_bare_flood_and_benign() {
+        // The entity window is 13 bytes; `&a` + six `é`
+        // (2 bytes each) + `;` puts byte 13 inside an `é`.
+        // Slicing the &str there panicked; the unknown
+        // entity must simply stand as written.
+        let crossing = format!("&a{};", "é".repeat(6));
+        assert_eq!(html_to_safe_text(&crossing), crossing);
+        // Every multibyte width crossing the window edge,
+        // at every repeat count, with a benign entity after.
+        for ch in ['é', '€', '😀'] {
+            for n in 1..=8usize {
+                let input = format!("&x{}; tail &amp; ok", ch.to_string().repeat(n));
+                assert_eq!(
+                    html_to_safe_text(&input),
+                    format!("&x{}; tail & ok", ch.to_string().repeat(n)),
+                    "crossing {ch:?} x{n}"
+                );
+            }
+        }
+        // Bare-ampersand floods stay linear and intact,
+        // including multibyte neighbours.
+        let flood = "&".repeat(100_000);
+        assert_eq!(html_to_safe_text(&flood).len(), 100_000);
+        let flood = "&é".repeat(20_000);
+        assert_eq!(html_to_safe_text(&flood), flood);
+        let flood = "&aé;".repeat(20_000);
+        assert_eq!(html_to_safe_text(&flood), flood);
+        // Benign entities still decode; unknown/bare forms
+        // stand.
+        assert_eq!(
+            html_to_safe_text("&amp; &lt; &gt; &quot; &apos; &hellip; &#65; &#x42;"),
+            "& < > \" ' ... A B"
+        );
+        assert_eq!(
+            html_to_safe_text("a &unknown; b &amp c &; d"),
+            "a &unknown; b &amp c &; d"
+        );
     }
 
     #[test]

@@ -642,27 +642,69 @@ pub fn graph_event_to_local(
         EventStatus::Confirmed
     };
     if let Some(attendees) = item.get("attendees").and_then(Json::as_arr) {
-        for attendee in attendees.iter().take(MAX_GRAPH_ATTENDEES) {
-            if let Some(address) = attendee
+        // Filter and de-duplicate before the cap counts
+        // anything: a flood of address-less or duplicate
+        // entries must not evict the valid attendees behind
+        // it. The cap counts retained (distinct, valid)
+        // attendees only, and distinct valid attendees past
+        // it are counted and warned about, never silently
+        // dropped.
+        let mut kept_index: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut dropped_valid = 0usize;
+        for attendee in attendees {
+            let Some(address) = attendee
                 .get("emailAddress")
                 .and_then(|e| e.get("address"))
                 .and_then(Json::as_str)
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+            else {
+                continue;
+            };
+            let partstat = match attendee
+                .get("status")
+                .and_then(|s| s.get("response"))
+                .and_then(Json::as_str)
             {
-                event.attendees.push(address.to_string());
-                let partstat = match attendee
-                    .get("status")
-                    .and_then(|s| s.get("response"))
-                    .and_then(Json::as_str)
+                Some("accepted") => "ACCEPTED",
+                Some("declined") => "DECLINED",
+                Some("tentativelyAccepted") => "TENTATIVE",
+                _ => "NEEDS-ACTION",
+            };
+            let identity = address.to_ascii_lowercase();
+            if let Some(&index) = kept_index.get(&identity) {
+                // A duplicate consumes no cap slot; a real
+                // response on it still replaces a kept
+                // NEEDS-ACTION (absence of state). Dropped
+                // identities are recorded as usize::MAX.
+                if index != usize::MAX
+                    && event.attendee_partstats[index].1 == "NEEDS-ACTION"
+                    && partstat != "NEEDS-ACTION"
                 {
-                    Some("accepted") => "ACCEPTED",
-                    Some("declined") => "DECLINED",
-                    Some("tentativelyAccepted") => "TENTATIVE",
-                    _ => "NEEDS-ACTION",
-                };
-                event
-                    .attendee_partstats
-                    .push((address.to_string(), partstat.to_string()));
+                    event.attendee_partstats[index].1 = partstat.to_string();
+                }
+                continue;
             }
+            if event.attendees.len() >= MAX_GRAPH_ATTENDEES {
+                // Remember dropped identities too, so the
+                // warning counts distinct people, not rows.
+                kept_index.insert(identity, usize::MAX);
+                dropped_valid += 1;
+                continue;
+            }
+            kept_index.insert(identity, event.attendees.len());
+            event.attendees.push(address.to_string());
+            event
+                .attendee_partstats
+                .push((address.to_string(), partstat.to_string()));
+        }
+        if dropped_valid > 0 {
+            warnings.push(format!(
+                "Graph event '{}' attendee list truncated at {MAX_GRAPH_ATTENDEES}; \
+                 {dropped_valid} valid attendee(s) dropped, import is partial",
+                event.title
+            ));
         }
     }
     if let Some(organizer) = item
@@ -674,11 +716,33 @@ pub fn graph_event_to_local(
         event.organizer = organizer.to_string();
     }
     if let Some(categories) = item.get("categories").and_then(Json::as_arr) {
-        event.categories = categories
-            .iter()
-            .take(MAX_GRAPH_CATEGORIES)
-            .filter_map(|c| c.as_str().map(str::to_string))
-            .collect();
+        // Same filter/de-dupe-before-cap rule as attendees:
+        // non-string, empty and duplicate entries must not
+        // evict valid categories behind them, and distinct
+        // valid categories past the cap are warned about.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut dropped_valid = 0usize;
+        for category in categories {
+            let Some(category) = category.as_str().filter(|c| !c.trim().is_empty()) else {
+                continue;
+            };
+            if !seen.insert(category) {
+                continue;
+            }
+            if event.categories.len() >= MAX_GRAPH_CATEGORIES {
+                dropped_valid += 1;
+                continue;
+            }
+            event.categories.push(category.to_string());
+        }
+        if dropped_valid > 0 {
+            warnings.push(format!(
+                "Graph event '{}' category list truncated at {MAX_GRAPH_CATEGORIES}; \
+                 {dropped_valid} valid categor{} dropped, import is partial",
+                event.title,
+                if dropped_valid == 1 { "y" } else { "ies" }
+            ));
+        }
     }
     if item
         .get("isReminderOn")
@@ -693,7 +757,7 @@ pub fn graph_event_to_local(
         }
     }
     if let Some(recurrence) = item.get("recurrence") {
-        match map_recurrence(recurrence) {
+        match map_recurrence(recurrence, event.start, &event.timezone) {
             Some(rule) => event.recurrence = Some(rule),
             None => warnings.push(format!(
                 "Graph event '{}' has a recurrence pattern Crabby does not map yet; \
@@ -705,115 +769,336 @@ pub fn graph_event_to_local(
     Some(event)
 }
 
-fn map_recurrence(recurrence: &Json) -> Option<RecurrenceRule> {
+/// Exact JSON integer: `1.5`, `"2"` and `true` are not
+/// integers, however `Json::as_i64` would truncate/coerce
+/// them. Recurrence fields are validated with this, never
+/// clamped or defaulted into a different series.
+fn exact_int(value: Option<&Json>) -> Option<i64> {
+    match value {
+        Some(Json::Num(n)) if n.is_finite() && n.fract() == 0.0 && n.abs() < 9.0e15 => {
+            Some(*n as i64)
+        }
+        _ => None,
+    }
+}
+
+/// An object carrying only `allowed` keys, each at most
+/// once. An unknown or duplicated recurrence field is a
+/// shape we do not understand; mapping around it would
+/// silently approximate the series.
+fn recurrence_object<'a>(value: &'a Json, allowed: &[&str]) -> Option<&'a [(String, Json)]> {
+    let Json::Obj(pairs) = value else {
+        return None;
+    };
+    let mut seen: Vec<&str> = Vec::new();
+    for (key, _) in pairs {
+        if !allowed.contains(&key.as_str()) || seen.contains(&key.as_str()) {
+            return None;
+        }
+        seen.push(key.as_str());
+    }
+    Some(pairs)
+}
+
+fn graph_weekday(name: &str) -> Option<Weekday> {
+    Some(match name {
+        "monday" => Weekday::Mon,
+        "tuesday" => Weekday::Tue,
+        "wednesday" => Weekday::Wed,
+        "thursday" => Weekday::Thu,
+        "friday" => Weekday::Fri,
+        "saturday" => Weekday::Sat,
+        "sunday" => Weekday::Sun,
+        _ => return None,
+    })
+}
+
+/// Strict `YYYY-MM-DD` (Graph range dates), a real
+/// calendar date. `2027-2-3`, `2027-02-30` and a datetime
+/// are all refused rather than repaired.
+fn parse_graph_date(text: &str) -> Option<Date> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    if !bytes
+        .iter()
+        .enumerate()
+        .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+    {
+        return None;
+    }
+    Date::new(
+        text[0..4].parse().ok()?,
+        text[5..7].parse().ok()?,
+        text[8..10].parse().ok()?,
+    )
+}
+
+/// True when `date` is the `ordinal`-th (or last, -1)
+/// occurrence of its weekday in its month.
+fn is_nth_weekday_of_month(date: Date, ordinal: i8) -> bool {
+    match ordinal {
+        -1 => date.day + 7 > crate::datetime::days_in_month(date.year, date.month),
+        1..=4 => (date.day - 1) / 7 + 1 == ordinal as u32,
+        _ => false,
+    }
+}
+
+/// Map a Graph recurrence to a local rule, or `None` when
+/// any part of the pattern/range cannot be carried
+/// exactly (the caller warns and imports the single
+/// occurrence). The whole shape is validated per pattern
+/// type: fields belonging to another type (a daily or
+/// weekly pattern acquiring a month/day, an absolute
+/// pattern acquiring weekdays, a relative pattern also
+/// carrying a day-of-month), non-integer numbers,
+/// non-array or over-long/duplicated `daysOfWeek`, a
+/// relative pattern without a valid index and days, a
+/// numbered range without a valid count, and an endDate
+/// range without a valid date are all refused, never
+/// approximated into a bare or unbounded rule. Graph's
+/// serialized defaults for fields a type does not use
+/// (`dayOfMonth`/`month` 0, empty `daysOfWeek`, `index`
+/// "first", `numberOfOccurrences` 0, `endDate`
+/// 0001-01-01) are the only tolerated stand-ins.
+fn map_recurrence(recurrence: &Json, start: DateTime, zone: &TimeZone) -> Option<RecurrenceRule> {
+    recurrence_object(recurrence, &["pattern", "range"])?;
     let pattern = recurrence.get("pattern")?;
-    let interval = pattern
-        .get("interval")
-        .and_then(Json::as_i64)
-        .unwrap_or(1)
-        .clamp(1, 999) as u32;
-    let frequency = match pattern.get("type").and_then(Json::as_str)? {
+    let range = recurrence.get("range")?;
+    recurrence_object(
+        pattern,
+        &[
+            "type",
+            "interval",
+            "daysOfWeek",
+            "dayOfMonth",
+            "month",
+            "index",
+            "firstDayOfWeek",
+        ],
+    )?;
+    recurrence_object(
+        range,
+        &[
+            "type",
+            "startDate",
+            "endDate",
+            "numberOfOccurrences",
+            "recurrenceTimeZone",
+        ],
+    )?;
+    let pattern_type = pattern.get("type").and_then(Json::as_str)?;
+    let frequency = match pattern_type {
         "daily" => Frequency::Daily,
         "weekly" => Frequency::Weekly,
         "absoluteMonthly" | "relativeMonthly" => Frequency::Monthly,
         "absoluteYearly" | "relativeYearly" => Frequency::Yearly,
         _ => return None,
     };
-    let mut rule = RecurrenceRule::every(frequency, interval);
-    // Pattern fields Graph actually sends: daysOfWeek
-    // (weekly, and relative monthly/yearly with `index`),
-    // dayOfMonth (absolute monthly/yearly), month
-    // (yearly). Ignoring them silently approximated the
-    // pattern (a Mon/Wed weekly imported as bare weekly).
-    let pattern_type = pattern.get("type").and_then(Json::as_str).unwrap_or("");
-    let ordinal = match pattern.get("index").and_then(Json::as_str) {
-        Some("first") => Some(1),
-        Some("second") => Some(2),
-        Some("third") => Some(3),
-        Some("fourth") => Some(4),
-        Some("last") => Some(-1),
-        _ => None,
+    let relative = matches!(pattern_type, "relativeMonthly" | "relativeYearly");
+    let absolute = matches!(pattern_type, "absoluteMonthly" | "absoluteYearly");
+    let yearly = matches!(pattern_type, "absoluteYearly" | "relativeYearly");
+    let interval = exact_int(pattern.get("interval"))?;
+    if !(1..=999).contains(&interval) {
+        return None;
+    }
+    let mut rule = RecurrenceRule::every(frequency, interval as u32);
+
+    // daysOfWeek: required and distinct for weekly and
+    // relative patterns, empty/absent for the rest.
+    let days: Vec<Weekday> = match pattern.get("daysOfWeek") {
+        None => Vec::new(),
+        Some(value) => {
+            let entries = value.as_arr()?;
+            if entries.len() > 7 {
+                return None;
+            }
+            let mut days = Vec::new();
+            for entry in entries {
+                let weekday = graph_weekday(entry.as_str()?)?;
+                if days.contains(&weekday) {
+                    return None;
+                }
+                days.push(weekday);
+            }
+            days
+        }
     };
-    if let Some(days) = pattern.get("daysOfWeek").and_then(Json::as_arr) {
-        for day in days.iter().take(7) {
-            let weekday = match day.as_str() {
-                Some("monday") => Weekday::Mon,
-                Some("tuesday") => Weekday::Tue,
-                Some("wednesday") => Weekday::Wed,
-                Some("thursday") => Weekday::Thu,
-                Some("friday") => Weekday::Fri,
-                Some("saturday") => Weekday::Sat,
-                Some("sunday") => Weekday::Sun,
+    let wants_days = pattern_type == "weekly" || relative;
+    if wants_days == days.is_empty() {
+        return None;
+    }
+
+    // index: required for relative patterns; "first" is
+    // Graph's serialized default on every other type, any
+    // other value there belongs to a different shape.
+    let ordinal = match pattern.get("index") {
+        None if !relative => None,
+        None => return None,
+        Some(value) => {
+            let ordinal = match value.as_str()? {
+                "first" => 1,
+                "second" => 2,
+                "third" => 3,
+                "fourth" => 4,
+                "last" => -1,
                 _ => return None,
             };
-            let entry = match (pattern_type, ordinal) {
-                ("relativeMonthly" | "relativeYearly", Some(n)) => WeekdayRule::nth(n, weekday),
-                ("relativeMonthly" | "relativeYearly", None) => return None,
-                _ => WeekdayRule::every(weekday),
-            };
-            if !rule.by_weekday.contains(&entry) {
-                rule.by_weekday.push(entry);
+            if relative {
+                Some(ordinal)
+            } else if ordinal == 1 {
+                None
+            } else {
+                return None;
             }
         }
-    }
-    if let Some(day) = pattern.get("dayOfMonth").and_then(Json::as_i64) {
-        if !(1..=31).contains(&day) {
+    };
+
+    // dayOfMonth / month: required in range for the types
+    // that use them, 0/absent for the types that do not.
+    // A present non-integer is refused even on a type that
+    // would not use the field.
+    let day_of_month = match pattern.get("dayOfMonth") {
+        None => 0,
+        Some(value) => exact_int(Some(value))?,
+    };
+    let month = match pattern.get("month") {
+        None => 0,
+        Some(value) => exact_int(Some(value))?,
+    };
+    if absolute {
+        if !(1..=31).contains(&day_of_month) {
             return None;
         }
-        rule.by_month_day = vec![day as i8];
+        rule.by_month_day = vec![day_of_month as i8];
+    } else if day_of_month != 0 {
+        return None;
     }
-    if let Some(first) = pattern.get("firstDayOfWeek").and_then(Json::as_str) {
-        rule.week_start = Some(match first {
-            "monday" => Weekday::Mon,
-            "tuesday" => Weekday::Tue,
-            "wednesday" => Weekday::Wed,
-            "thursday" => Weekday::Thu,
-            "friday" => Weekday::Fri,
-            "saturday" => Weekday::Sat,
-            "sunday" => Weekday::Sun,
-            _ => return None,
-        });
-    }
-    if let Some(month) = pattern.get("month").and_then(Json::as_i64) {
+    if yearly {
         if !(1..=12).contains(&month) {
             return None;
         }
         rule.by_month = vec![month as u8];
+    } else if month != 0 {
+        return None;
     }
-    if let Some(range) = recurrence.get("range") {
-        match range.get("type").and_then(Json::as_str) {
-            Some("numbered") => {
-                rule.count = range
-                    .get("numberOfOccurrences")
-                    .and_then(Json::as_i64)
-                    .map(|n| n.clamp(1, 10_000) as u32);
-            }
-            Some("endDate") => {
-                if let Some(end) = range.get("endDate").and_then(Json::as_str) {
-                    let mut d = end.split('-');
-                    if let (Some(y), Some(m), Some(day)) = (
-                        d.next().and_then(|v| v.parse().ok()),
-                        d.next().and_then(|v| v.parse().ok()),
-                        d.next().and_then(|v| v.parse().ok()),
-                    ) {
-                        if let Some(date) = Date::new(y, m, day) {
-                            rule.until = Some(DateTime::midnight(date));
-                        }
-                    }
-                }
-            }
-            _ => {}
+
+    // firstDayOfWeek anchors weekly interval grouping, so
+    // a weekly pattern must state it (assuming a default
+    // would regroup the series); on other types it is
+    // validated and preserved when present.
+    match pattern.get("firstDayOfWeek") {
+        None if pattern_type == "weekly" => return None,
+        None => {}
+        Some(value) => rule.week_start = Some(graph_weekday(value.as_str()?)?),
+    }
+
+    for weekday in &days {
+        rule.by_weekday.push(match ordinal {
+            Some(n) => WeekdayRule::nth(n, *weekday),
+            None => WeekdayRule::every(*weekday),
+        });
+    }
+
+    // The series anchor is the event start (DTSTART is
+    // always the first instance locally), so the pattern
+    // must actually match that date; an off-pattern start
+    // is a different series in Graph's model.
+    let start_date = start.date;
+    let matches_start = match pattern_type {
+        "daily" => true,
+        "weekly" => days.contains(&start_date.weekday()),
+        "absoluteMonthly" => start_date.day as i64 == day_of_month,
+        "relativeMonthly" => {
+            days.contains(&start_date.weekday())
+                && ordinal.is_some_and(|n| is_nth_weekday_of_month(start_date, n))
         }
+        "absoluteYearly" => {
+            start_date.month as i64 == month && start_date.day as i64 == day_of_month
+        }
+        "relativeYearly" => {
+            start_date.month as i64 == month
+                && days.contains(&start_date.weekday())
+                && ordinal.is_some_and(|n| is_nth_weekday_of_month(start_date, n))
+        }
+        _ => unreachable!(),
+    };
+    if !matches_start {
+        return None;
+    }
+
+    // Range: exactly one bound shape, validated whole.
+    if let Some(value) = range.get("startDate") {
+        // A range anchored on another date is a series
+        // whose phase/count this event does not carry.
+        if parse_graph_date(value.as_str()?)? != start_date {
+            return None;
+        }
+    }
+    if let Some(value) = range.get("recurrenceTimeZone") {
+        let name = value.as_str()?;
+        let named = if name.eq_ignore_ascii_case("UTC") {
+            TimeZone::utc()
+        } else {
+            TimeZone::named(name)
+        };
+        if !named.offset_is_known() || named.id != zone.id {
+            return None;
+        }
+    }
+    let count = match range.get("numberOfOccurrences") {
+        None => 0,
+        Some(value) => exact_int(Some(value))?,
+    };
+    let end_date = match range.get("endDate") {
+        None => None,
+        Some(value) => Some(parse_graph_date(value.as_str()?)?),
+    };
+    // Graph's serialized default end date on ranges that
+    // do not end by date.
+    let sentinel_end = end_date == Date::new(1, 1, 1);
+    match range.get("type").and_then(Json::as_str)? {
+        "noEnd" => {
+            if count != 0 || (end_date.is_some() && !sentinel_end) {
+                return None;
+            }
+        }
+        "numbered" => {
+            if !(1..=10_000).contains(&count) || (end_date.is_some() && !sentinel_end) {
+                return None;
+            }
+            rule.count = Some(count as u32);
+        }
+        "endDate" => {
+            let end = end_date.filter(|_| !sentinel_end)?;
+            if count != 0 || end < start_date {
+                return None;
+            }
+            // Graph's endDate is an inclusive calendar
+            // date; the local bound is an instant, so it
+            // lands at end of that day (the date-only
+            // UNTIL convention), not midnight before it.
+            rule.until = Some(DateTime::midnight(end).add_seconds(86_399));
+        }
+        _ => return None,
     }
     Some(rule)
 }
 
 /// Graph `recurrence` object for a local rule, when the
-/// shape is one Graph patterns can carry exactly (the
-/// inverse of `map_recurrence`). `None` for shapes Graph
-/// cannot express; those are omitted rather than
-/// approximated, and the create/update caller must not
-/// claim the series was written whole.
+/// shape is one Graph patterns can carry exactly: the
+/// exact inverse of `map_recurrence`. A weekly rule
+/// without days, an absolute rule missing its day (or
+/// month), a daily/weekly rule carrying a day/month, a
+/// relative rule also carrying a day, duplicated
+/// weekdays, out-of-range day/month/count/interval, a
+/// count and an until together, an until that is not
+/// end-of-day (Graph's endDate is an inclusive date), or
+/// a pattern the event start does not itself match are
+/// all omitted rather than approximated, and the
+/// create/update caller must not claim the series was
+/// written whole.
 fn graph_recurrence_json(event: &Event) -> Option<String> {
     let rule = event.recurrence.as_ref()?;
     if !rule.by_year_day.is_empty()
@@ -823,27 +1108,132 @@ fn graph_recurrence_json(event: &Event) -> Option<String> {
         || !rule.by_minute.is_empty()
         || !rule.by_second.is_empty()
         || rule.by_month_day.len() > 1
-        || rule.by_month_day.first().is_some_and(|d| *d < 1)
         || rule.by_month.len() > 1
+        || !(1..=999).contains(&rule.interval)
+        || (rule.count.is_some() && rule.until.is_some())
+        || rule.count.is_some_and(|c| !(1..=10_000).contains(&c))
     {
         return None;
+    }
+    let day_of_month = rule.by_month_day.first().copied();
+    if day_of_month.is_some_and(|d| !(1..=31).contains(&d)) {
+        return None;
+    }
+    let month = rule.by_month.first().copied();
+    if month.is_some_and(|m| !(1..=12).contains(&m)) {
+        return None;
+    }
+    // Weekdays: one shared ordinal (or none), distinct,
+    // at most the seven days there are.
+    if rule.by_weekday.len() > 7 {
+        return None;
+    }
+    let mut weekdays: Vec<Weekday> = Vec::new();
+    for entry in &rule.by_weekday {
+        if weekdays.contains(&entry.weekday) {
+            return None;
+        }
+        weekdays.push(entry.weekday);
     }
     let ordinals: Vec<Option<i8>> = rule.by_weekday.iter().map(|w| w.ordinal).collect();
     let relative = ordinals.first().copied().flatten();
     if ordinals.iter().any(|o| *o != relative) {
         return None;
     }
-    let pattern_type = match (rule.freq, relative) {
-        (Frequency::Daily, None) => "daily",
-        (Frequency::Weekly, None) => "weekly",
-        (Frequency::Monthly, None) => "absoluteMonthly",
-        (Frequency::Monthly, Some(_)) => "relativeMonthly",
-        (Frequency::Yearly, None) => "absoluteYearly",
-        (Frequency::Yearly, Some(_)) => "relativeYearly",
+    if relative.is_some_and(|n| !matches!(n, 1..=4 | -1)) {
+        return None;
+    }
+    // Per-frequency shape, mirroring the import gate.
+    let pattern_type = match rule.freq {
+        Frequency::Daily => {
+            if !weekdays.is_empty() || day_of_month.is_some() || month.is_some() {
+                return None;
+            }
+            "daily"
+        }
+        Frequency::Weekly => {
+            if weekdays.is_empty()
+                || relative.is_some()
+                || day_of_month.is_some()
+                || month.is_some()
+            {
+                return None;
+            }
+            "weekly"
+        }
+        Frequency::Monthly => {
+            if month.is_some() {
+                return None;
+            }
+            match relative {
+                Some(_) => {
+                    if weekdays.is_empty() || day_of_month.is_some() {
+                        return None;
+                    }
+                    "relativeMonthly"
+                }
+                None => {
+                    if !weekdays.is_empty() || day_of_month.is_none() {
+                        return None;
+                    }
+                    "absoluteMonthly"
+                }
+            }
+        }
+        Frequency::Yearly => {
+            if month.is_none() {
+                return None;
+            }
+            match relative {
+                Some(_) => {
+                    if weekdays.is_empty() || day_of_month.is_some() {
+                        return None;
+                    }
+                    "relativeYearly"
+                }
+                None => {
+                    if !weekdays.is_empty() || day_of_month.is_none() {
+                        return None;
+                    }
+                    "absoluteYearly"
+                }
+            }
+        }
         _ => return None,
     };
-    if relative.is_some() && rule.by_weekday.is_empty() {
+    // DTSTART is always the first local instance, so the
+    // pattern must match the event start date itself.
+    let start_date = event.start.date;
+    let matches_start = match pattern_type {
+        "daily" => true,
+        "weekly" => weekdays.contains(&start_date.weekday()),
+        "absoluteMonthly" => day_of_month == Some(start_date.day as i8),
+        "relativeMonthly" => {
+            weekdays.contains(&start_date.weekday())
+                && relative.is_some_and(|n| is_nth_weekday_of_month(start_date, n))
+        }
+        "absoluteYearly" => {
+            month == Some(start_date.month as u8) && day_of_month == Some(start_date.day as i8)
+        }
+        "relativeYearly" => {
+            month == Some(start_date.month as u8)
+                && weekdays.contains(&start_date.weekday())
+                && relative.is_some_and(|n| is_nth_weekday_of_month(start_date, n))
+        }
+        _ => unreachable!(),
+    };
+    if !matches_start {
         return None;
+    }
+    if let Some(until) = rule.until {
+        // Only an end-of-day bound is Graph's inclusive
+        // endDate; any other time of day would gain or
+        // lose that day's occurrence in translation.
+        if until.date < start_date
+            || (until.time.hour, until.time.minute, until.time.second) != (23, 59, 59)
+        {
+            return None;
+        }
     }
     let day_name = |d: Weekday| match d {
         Weekday::Mon => "monday",
@@ -856,13 +1246,12 @@ fn graph_recurrence_json(event: &Event) -> Option<String> {
     };
     let mut pattern = format!(
         "{{\"type\":\"{pattern_type}\",\"interval\":{}",
-        rule.interval.max(1)
+        rule.interval
     );
-    if !rule.by_weekday.is_empty() {
-        let days: Vec<String> = rule
-            .by_weekday
+    if !weekdays.is_empty() {
+        let days: Vec<String> = weekdays
             .iter()
-            .map(|w| format!("\"{}\"", day_name(w.weekday)))
+            .map(|d| format!("\"{}\"", day_name(*d)))
             .collect();
         pattern += &format!(",\"daysOfWeek\":[{}]", days.join(","));
     }
@@ -877,15 +1266,19 @@ fn graph_recurrence_json(event: &Event) -> Option<String> {
         };
         pattern += &format!(",\"index\":\"{index}\"");
     }
-    if let Some(day) = rule.by_month_day.first() {
+    if let Some(day) = day_of_month {
         pattern += &format!(",\"dayOfMonth\":{day}");
     }
-    if let Some(month) = rule.by_month.first() {
+    if let Some(month) = month {
         pattern += &format!(",\"month\":{month}");
     }
-    if let Some(first) = rule.week_start {
-        pattern += &format!(",\"firstDayOfWeek\":\"{}\"", day_name(first));
-    }
+    // Always stated: an omitted firstDayOfWeek would let
+    // Graph's Sunday default regroup a weekly series
+    // whose local week start is the RFC Monday default.
+    pattern += &format!(
+        ",\"firstDayOfWeek\":\"{}\"",
+        day_name(rule.week_start.unwrap_or(Weekday::Mon))
+    );
     pattern.push('}');
     let start_date = format!(
         "{:04}-{:02}-{:02}",
@@ -1050,6 +1443,12 @@ fn fetch_graph_pages(
 ) -> Result<GraphFetch, GraphPageError> {
     let mut url = first_url;
     let mut fetch = GraphFetch::default();
+    // Tombstone identities retained so far, and tombstones
+    // whose id could not be read at all (a deletion we
+    // cannot apply: the window is partial, however clean
+    // the rest of the page looks).
+    let mut seen_removed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut unreadable_tombstones = 0usize;
     loop {
         if fetch.pages >= MAX_GRAPH_PAGES {
             fetch
@@ -1076,15 +1475,33 @@ fn fetch_graph_pages(
         {
             for item in items {
                 if item.get("@removed").is_some() {
+                    // Filter and de-duplicate before the cap
+                    // counts anything: junk tombstones (no
+                    // usable id) and repeats of an id already
+                    // retained must not consume cap slots or
+                    // trip the cap ahead of the distinct
+                    // valid tombstones behind them. Only a
+                    // distinct valid id past the cap is a
+                    // dropped deletion, warned and partial.
+                    let Some(id) = item
+                        .get("id")
+                        .and_then(Json::as_str)
+                        .filter(|id| !id.is_empty())
+                    else {
+                        unreadable_tombstones += 1;
+                        continue;
+                    };
+                    if seen_removed.contains(id) {
+                        continue;
+                    }
                     if fetch.removed_graph_ids.len() >= MAX_GRAPH_REMOVED {
                         fetch
                             .warnings
                             .push("Graph tombstone cap reached; window import is partial".into());
                         return Ok(fetch);
                     }
-                    if let Some(id) = item.get("id").and_then(Json::as_str) {
-                        fetch.removed_graph_ids.push(id.to_string());
-                    }
+                    seen_removed.insert(id.to_string());
+                    fetch.removed_graph_ids.push(id.to_string());
                     continue;
                 }
                 match graph_event_to_local(item, local_calendar_id, &mut fetch.warnings) {
@@ -1124,7 +1541,13 @@ fn fetch_graph_pages(
             None => break,
         }
     }
-    fetch.complete = fetch.skipped_events == 0;
+    fetch.complete = fetch.skipped_events == 0 && unreadable_tombstones == 0;
+    if unreadable_tombstones > 0 {
+        fetch.warnings.push(format!(
+            "{unreadable_tombstones} Graph tombstone(s) carried no usable id; \
+             window may be partial"
+        ));
+    }
     if fetch.skipped_events > 0 {
         fetch.warnings.push(format!(
             "{} Graph event(s) could not be read; window may be partial",
@@ -2003,7 +2426,7 @@ mod tests {
       "organizer":{"emailAddress":{"address":"ada@outlook.com"}},
       "attendees":[{"emailAddress":{"address":"bob@example.com"},"status":{"response":"accepted"}}],
       "categories":["Work"],"isReminderOn":true,"reminderMinutesBeforeStart":15,
-      "recurrence":{"pattern":{"type":"weekly","interval":2},"range":{"type":"numbered","numberOfOccurrences":6}}}"#;
+      "recurrence":{"pattern":{"type":"weekly","interval":2,"daysOfWeek":["saturday"],"firstDayOfWeek":"sunday"},"range":{"type":"numbered","startDate":"2026-12-19","numberOfOccurrences":6}}}"#;
 
     #[test]
     fn json_parser_bounds_and_escapes() {
@@ -2458,5 +2881,524 @@ mod tests {
         let mut none = 5;
         skip_ws(b, &mut none);
         assert_eq!(none, 5);
+    }
+    // ---- Remy #2543 must-fixes 2 and 3 ----
+
+    fn remy_2543_import(start: &str, recurrence: &str) -> (Option<RecurrenceRule>, Vec<String>) {
+        let item = parse_json(&format!(
+            r#"{{"id":"r","subject":"s","start":{{"dateTime":"{start}T09:00:00","timeZone":"UTC"}},"end":{{"dateTime":"{start}T10:00:00","timeZone":"UTC"}},"recurrence":{recurrence}}}"#
+        ))
+        .unwrap();
+        let mut warnings = Vec::new();
+        let event = graph_event_to_local(&item, "personal", &mut warnings).unwrap();
+        (event.recurrence, warnings)
+    }
+
+    #[test]
+    fn remy_2543_graph_recurrence_import_shape_matrix() {
+        // (start, recurrence) shapes that must be refused
+        // whole, never approximated into a bare/unbounded
+        // rule. Starts match the pattern where the shape
+        // is otherwise coherent, so refusal is the shape.
+        let weekly = r#"{"pattern":{"type":"weekly","interval":1,"daysOfWeek":["monday","wednesday"],"firstDayOfWeek":"sunday"},"range":{"type":"noEnd"}}"#;
+        let refused: Vec<(&str, String)> = vec![
+            // daily/weekly acquiring month/day/weekdays/index
+            ("2026-12-21", r#"{"pattern":{"type":"daily","interval":1,"dayOfMonth":15},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-21", r#"{"pattern":{"type":"daily","interval":1,"month":3},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-21", r#"{"pattern":{"type":"daily","interval":1,"daysOfWeek":["monday"]},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-21", r#"{"pattern":{"type":"daily","interval":1,"index":"last"},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-21", r#"{"pattern":{"type":"weekly","interval":1,"daysOfWeek":["monday"],"dayOfMonth":21,"firstDayOfWeek":"sunday"},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-21", r#"{"pattern":{"type":"weekly","interval":1,"daysOfWeek":["monday"],"month":12,"firstDayOfWeek":"sunday"},"range":{"type":"noEnd"}}"#.into()),
+            // weekly without usable days / first day
+            ("2026-12-21", r#"{"pattern":{"type":"weekly","interval":1,"firstDayOfWeek":"sunday"},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-21", r#"{"pattern":{"type":"weekly","interval":1,"daysOfWeek":[],"firstDayOfWeek":"sunday"},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-21", r#"{"pattern":{"type":"weekly","interval":1,"daysOfWeek":"monday","firstDayOfWeek":"sunday"},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-21", r#"{"pattern":{"type":"weekly","interval":1,"daysOfWeek":["monday","tuesday","wednesday","thursday","friday","saturday","sunday","monday"],"firstDayOfWeek":"sunday"},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-21", r#"{"pattern":{"type":"weekly","interval":1,"daysOfWeek":["monday","monday"],"firstDayOfWeek":"sunday"},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-21", r#"{"pattern":{"type":"weekly","interval":1,"daysOfWeek":["funday"],"firstDayOfWeek":"sunday"},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-21", r#"{"pattern":{"type":"weekly","interval":1,"daysOfWeek":["monday"]},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-21", r#"{"pattern":{"type":"weekly","interval":1,"daysOfWeek":["monday"],"firstDayOfWeek":"funday"},"range":{"type":"noEnd"}}"#.into()),
+            // absolute acquiring weekdays / missing fields /
+            // non-integer or out-of-range day and month
+            ("2026-12-15", r#"{"pattern":{"type":"absoluteMonthly","interval":1,"dayOfMonth":15,"daysOfWeek":["tuesday"]},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-15", r#"{"pattern":{"type":"absoluteMonthly","interval":1},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-15", r#"{"pattern":{"type":"absoluteMonthly","interval":1,"dayOfMonth":15.5},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-15", r#"{"pattern":{"type":"absoluteMonthly","interval":1,"dayOfMonth":"15"},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-15", r#"{"pattern":{"type":"absoluteMonthly","interval":1,"dayOfMonth":32},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-15", r#"{"pattern":{"type":"absoluteMonthly","interval":1,"dayOfMonth":15,"month":12},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-03-15", r#"{"pattern":{"type":"absoluteYearly","interval":1,"dayOfMonth":15},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-03-15", r#"{"pattern":{"type":"absoluteYearly","interval":1,"month":3},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-03-15", r#"{"pattern":{"type":"absoluteYearly","interval":1,"month":2.5,"dayOfMonth":15},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-03-15", r#"{"pattern":{"type":"absoluteYearly","interval":1,"month":13,"dayOfMonth":15},"range":{"type":"noEnd"}}"#.into()),
+            // relative also carrying day/month, missing or
+            // invalid index, no days: never bare monthly
+            ("2026-12-25", r#"{"pattern":{"type":"relativeMonthly","interval":1,"index":"last","daysOfWeek":["friday"],"dayOfMonth":25},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-25", r#"{"pattern":{"type":"relativeMonthly","interval":1,"index":"last","daysOfWeek":["friday"],"month":12},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-25", r#"{"pattern":{"type":"relativeMonthly","interval":1,"daysOfWeek":["friday"]},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-25", r#"{"pattern":{"type":"relativeMonthly","interval":1,"index":"fifth","daysOfWeek":["friday"]},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-25", r#"{"pattern":{"type":"relativeMonthly","interval":1,"index":"last"},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-25", r#"{"pattern":{"type":"relativeMonthly","interval":1,"index":"last","daysOfWeek":[]},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-25", r#"{"pattern":{"type":"relativeYearly","interval":1,"index":"last","daysOfWeek":["friday"]},"range":{"type":"noEnd"}}"#.into()),
+            // interval / unknown / duplicated fields
+            ("2026-12-21", r#"{"pattern":{"type":"daily","interval":0},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-21", r#"{"pattern":{"type":"daily","interval":1.5},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-21", r#"{"pattern":{"type":"daily","interval":"2"},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-21", r#"{"pattern":{"type":"daily"},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-21", r#"{"pattern":{"type":"daily","interval":1000},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-21", r#"{"pattern":{"type":"daily","interval":1,"phase":2},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-21", r#"{"pattern":{"type":"daily","interval":1,"interval":2},"range":{"type":"noEnd"}}"#.into()),
+            ("2026-12-21", r#"{"pattern":{"type":"hourly","interval":1},"range":{"type":"noEnd"}}"#.into()),
+            // off-pattern start (weekly Wednesday from Monday)
+            ("2026-12-21", r#"{"pattern":{"type":"weekly","interval":1,"daysOfWeek":["wednesday"],"firstDayOfWeek":"sunday"},"range":{"type":"noEnd"}}"#.into()),
+            // range shapes: numbered/endDate bounds whole
+            ("2026-12-21", r#"{"pattern":{"type":"weekly","interval":1,"daysOfWeek":["monday"],"firstDayOfWeek":"sunday"}}"#.into()),
+            ("2026-12-21", weekly.replace(r#""type":"noEnd""#, r#""type":"forever""#)),
+            ("2026-12-21", weekly.replace(r#"{"type":"noEnd"}"#, r#"{"type":"numbered"}"#)),
+            ("2026-12-21", weekly.replace(r#"{"type":"noEnd"}"#, r#"{"type":"numbered","numberOfOccurrences":0}"#)),
+            ("2026-12-21", weekly.replace(r#"{"type":"noEnd"}"#, r#"{"type":"numbered","numberOfOccurrences":-3}"#)),
+            ("2026-12-21", weekly.replace(r#"{"type":"noEnd"}"#, r#"{"type":"numbered","numberOfOccurrences":2.5}"#)),
+            ("2026-12-21", weekly.replace(r#"{"type":"noEnd"}"#, r#"{"type":"numbered","numberOfOccurrences":"6"}"#)),
+            ("2026-12-21", weekly.replace(r#"{"type":"noEnd"}"#, r#"{"type":"numbered","numberOfOccurrences":10001}"#)),
+            ("2026-12-21", weekly.replace(r#"{"type":"noEnd"}"#, r#"{"type":"endDate"}"#)),
+            ("2026-12-21", weekly.replace(r#"{"type":"noEnd"}"#, r#"{"type":"endDate","endDate":"2027-02-30"}"#)),
+            ("2026-12-21", weekly.replace(r#"{"type":"noEnd"}"#, r#"{"type":"endDate","endDate":"2027-2-03"}"#)),
+            ("2026-12-21", weekly.replace(r#"{"type":"noEnd"}"#, r#"{"type":"endDate","endDate":"2026-12-20"}"#)),
+            ("2026-12-21", weekly.replace(r#"{"type":"noEnd"}"#, r#"{"type":"endDate","endDate":"2027-03-01","numberOfOccurrences":5}"#)),
+            ("2026-12-21", weekly.replace(r#"{"type":"noEnd"}"#, r#"{"type":"noEnd","numberOfOccurrences":5}"#)),
+            ("2026-12-21", weekly.replace(r#"{"type":"noEnd"}"#, r#"{"type":"noEnd","endDate":"2027-03-01"}"#)),
+            ("2026-12-21", weekly.replace(r#"{"type":"noEnd"}"#, r#"{"type":"numbered","numberOfOccurrences":5,"endDate":"2027-03-01"}"#)),
+            ("2026-12-21", weekly.replace(r#"{"type":"noEnd"}"#, r#"{"type":"noEnd","startDate":"2026-12-14"}"#)),
+            ("2026-12-21", weekly.replace(r#"{"type":"noEnd"}"#, r#"{"type":"noEnd","startDate":"soon"}"#)),
+            ("2026-12-21", weekly.replace(r#"{"type":"noEnd"}"#, r#"{"type":"noEnd","recurrenceTimeZone":"America/New_York"}"#)),
+            ("2026-12-21", weekly.replace(r#"{"type":"noEnd"}"#, r#"{"type":"noEnd","phase":2}"#)),
+        ];
+        for (start, recurrence) in &refused {
+            let (rule, warnings) = remy_2543_import(start, recurrence);
+            assert!(rule.is_none(), "must refuse {recurrence}");
+            assert!(
+                warnings.iter().any(|w| w.contains("does not map")),
+                "refusal must warn for {recurrence}: {warnings:?}"
+            );
+        }
+
+        // Benign shapes, including Graph's serialized
+        // defaults for fields a type does not use.
+        let (rule, warnings) = remy_2543_import(
+            "2026-12-21",
+            r#"{"pattern":{"type":"weekly","interval":1,"month":0,"dayOfMonth":0,"daysOfWeek":["monday","wednesday"],"firstDayOfWeek":"sunday","index":"first"},"range":{"type":"noEnd","startDate":"2026-12-21","endDate":"0001-01-01","numberOfOccurrences":0,"recurrenceTimeZone":"UTC"}}"#,
+        );
+        let rule = rule.expect("benign weekly Mon/Wed");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            rule.by_weekday,
+            vec![
+                WeekdayRule::every(Weekday::Mon),
+                WeekdayRule::every(Weekday::Wed)
+            ]
+        );
+        assert_eq!(rule.week_start, Some(Weekday::Sun));
+
+        let (rule, _) = remy_2543_import(
+            "2026-12-25",
+            r#"{"pattern":{"type":"relativeMonthly","interval":1,"index":"last","daysOfWeek":["friday"],"firstDayOfWeek":"sunday"},"range":{"type":"endDate","startDate":"2026-12-25","endDate":"2027-03-26"}}"#,
+        );
+        let rule = rule.expect("benign relative last-Friday");
+        assert_eq!(rule.by_weekday, vec![WeekdayRule::nth(-1, Weekday::Fri)]);
+        // Inclusive endDate lands at end of day.
+        let until = rule.until.expect("endDate bound");
+        assert_eq!(
+            (until.date.year, until.date.month, until.date.day),
+            (2027, 3, 26)
+        );
+        assert_eq!(
+            (until.time.hour, until.time.minute, until.time.second),
+            (23, 59, 59)
+        );
+
+        for (start, recurrence) in [
+            (
+                "2026-12-21",
+                r#"{"pattern":{"type":"daily","interval":3},"range":{"type":"numbered","numberOfOccurrences":10}}"#,
+            ),
+            (
+                "2026-12-15",
+                r#"{"pattern":{"type":"absoluteMonthly","interval":1,"dayOfMonth":15},"range":{"type":"noEnd"}}"#,
+            ),
+            (
+                "2026-03-15",
+                r#"{"pattern":{"type":"absoluteYearly","interval":1,"month":3,"dayOfMonth":15},"range":{"type":"noEnd"}}"#,
+            ),
+            (
+                "2026-12-25",
+                r#"{"pattern":{"type":"relativeYearly","interval":1,"month":12,"index":"last","daysOfWeek":["friday"]},"range":{"type":"noEnd"}}"#,
+            ),
+        ] {
+            let (rule, warnings) = remy_2543_import(start, recurrence);
+            assert!(rule.is_some(), "benign {recurrence}: {warnings:?}");
+        }
+    }
+
+    #[test]
+    fn remy_2543_graph_recurrence_export_shape_matrix_and_round_trips() {
+        fn event_on(date: Date, rule: RecurrenceRule) -> Event {
+            let start = DateTime::at(date, 9, 0);
+            let mut event = Event::new("x", "personal", "S", start, start);
+            event.recurrence = Some(rule);
+            event
+        }
+        let mon = Date::new(2026, 12, 21).unwrap();
+        let fri = Date::new(2026, 12, 25).unwrap();
+        let day15 = Date::new(2026, 12, 15).unwrap();
+
+        // Benign round-trips: import -> export -> import
+        // is the same rule, weekly Mon/Wed and relative
+        // last-Friday included.
+        for (start, recurrence) in [
+            (
+                "2026-12-21",
+                r#"{"pattern":{"type":"weekly","interval":1,"daysOfWeek":["monday","wednesday"],"firstDayOfWeek":"sunday"},"range":{"type":"noEnd","startDate":"2026-12-21"}}"#,
+            ),
+            (
+                "2026-12-25",
+                r#"{"pattern":{"type":"relativeMonthly","interval":1,"index":"last","daysOfWeek":["friday"],"firstDayOfWeek":"sunday"},"range":{"type":"endDate","startDate":"2026-12-25","endDate":"2027-03-26"}}"#,
+            ),
+        ] {
+            let (rule, _) = remy_2543_import(start, recurrence);
+            let rule = rule.unwrap();
+            let date = parse_graph_date(start).unwrap();
+            let body = local_event_to_graph_json(&event_on(date, rule.clone()));
+            assert!(body.contains("\"recurrence\""), "{body}");
+            // The create body carries no id yet; the
+            // re-imported copy is the server's echo of it.
+            let reparsed = parse_json(&body.replacen('{', "{\"id\":\"back\",", 1)).unwrap();
+            let mut warnings = Vec::new();
+            let back = graph_event_to_local(&reparsed, "personal", &mut warnings).unwrap();
+            assert_eq!(back.recurrence, Some(rule), "{body} {warnings:?}");
+        }
+
+        // Export omissions: the exact inverse gate.
+        let mut omitted: Vec<(Date, RecurrenceRule)> = Vec::new();
+        let mut push = |date: Date, rule: RecurrenceRule| omitted.push((date, rule));
+        push(mon, RecurrenceRule::new(Frequency::Weekly)); // weekly, no days
+        let mut r = RecurrenceRule::new(Frequency::Weekly);
+        r.by_weekday = vec![
+            WeekdayRule::every(Weekday::Mon),
+            WeekdayRule::every(Weekday::Mon),
+        ];
+        push(mon, r); // duplicated weekday
+        let mut r = RecurrenceRule::new(Frequency::Weekly);
+        r.by_weekday = vec![WeekdayRule::nth(1, Weekday::Mon)];
+        push(mon, r); // ordinal under weekly
+        let mut r = RecurrenceRule::new(Frequency::Weekly);
+        r.by_weekday = vec![WeekdayRule::every(Weekday::Wed)];
+        push(mon, r); // off-pattern start
+        for freq in [Frequency::Daily, Frequency::Weekly] {
+            let mut r = RecurrenceRule::new(freq);
+            if freq == Frequency::Weekly {
+                r.by_weekday = vec![WeekdayRule::every(Weekday::Mon)];
+            }
+            r.by_month_day = vec![21];
+            push(mon, r.clone()); // daily/weekly carrying day
+            r.by_month_day = Vec::new();
+            r.by_month = vec![12];
+            push(mon, r); // daily/weekly carrying month
+        }
+        let mut r = RecurrenceRule::new(Frequency::Daily);
+        r.by_weekday = vec![WeekdayRule::every(Weekday::Mon)];
+        push(mon, r); // daily carrying weekdays
+        push(day15, RecurrenceRule::new(Frequency::Monthly)); // absolute, no day
+        let mut r = RecurrenceRule::new(Frequency::Monthly);
+        r.by_weekday = vec![WeekdayRule::every(Weekday::Tue)];
+        push(day15, r); // plain weekday monthly
+        let mut r = RecurrenceRule::new(Frequency::Monthly);
+        r.by_month_day = vec![15];
+        r.by_month = vec![12];
+        push(day15, r); // absolute monthly carrying month
+        let mut r = RecurrenceRule::new(Frequency::Monthly);
+        r.by_weekday = vec![WeekdayRule::nth(-1, Weekday::Fri)];
+        r.by_month_day = vec![25];
+        push(fri, r); // relative also carrying day
+        for ordinal in [0, 5, -2] {
+            let mut r = RecurrenceRule::new(Frequency::Monthly);
+            r.by_weekday = vec![WeekdayRule::nth(ordinal, Weekday::Fri)];
+            push(fri, r); // index Graph cannot carry
+        }
+        let mut r = RecurrenceRule::new(Frequency::Yearly);
+        r.by_month_day = vec![15];
+        push(day15, r); // absolute yearly missing month
+        let mut r = RecurrenceRule::new(Frequency::Yearly);
+        r.by_month = vec![12];
+        push(day15, r); // absolute yearly missing day
+        let mut r = RecurrenceRule::new(Frequency::Yearly);
+        r.by_weekday = vec![WeekdayRule::nth(-1, Weekday::Fri)];
+        push(fri, r); // relative yearly missing month
+        let mut r = RecurrenceRule::new(Frequency::Yearly);
+        r.by_month = vec![12];
+        r.by_month_day = vec![15];
+        r.by_weekday = vec![WeekdayRule::every(Weekday::Tue)];
+        push(day15, r); // absolute yearly carrying weekdays
+        for day in [0, 32, -1] {
+            let mut r = RecurrenceRule::new(Frequency::Monthly);
+            r.by_month_day = vec![day];
+            push(day15, r); // out-of-range day
+        }
+        for month in [0, 13] {
+            let mut r = RecurrenceRule::new(Frequency::Yearly);
+            r.by_month = vec![month];
+            r.by_month_day = vec![15];
+            push(day15, r); // out-of-range month
+        }
+        for count in [0, 10_001] {
+            let mut r = RecurrenceRule::new(Frequency::Daily);
+            r.count = Some(count);
+            push(mon, r); // out-of-range count
+        }
+        for interval in [0, 1000] {
+            let mut r = RecurrenceRule::new(Frequency::Daily);
+            r.interval = interval;
+            push(mon, r); // out-of-range interval
+        }
+        let mut r = RecurrenceRule::new(Frequency::Daily);
+        r.count = Some(5);
+        r.until = Some(DateTime::midnight(Date::new(2027, 1, 1).unwrap()).add_seconds(86_399));
+        push(mon, r); // count and until together
+        for until in [
+            DateTime::midnight(Date::new(2027, 1, 1).unwrap()),
+            DateTime::at(Date::new(2027, 1, 1).unwrap(), 12, 0),
+            DateTime::midnight(Date::new(2026, 12, 20).unwrap()).add_seconds(86_399),
+        ] {
+            let mut r = RecurrenceRule::new(Frequency::Daily);
+            r.until = Some(until);
+            push(mon, r); // until not an inclusive endDate
+        }
+        push(mon, RecurrenceRule::new(Frequency::Hourly));
+        for (date, rule) in &omitted {
+            let body = local_event_to_graph_json(&event_on(*date, rule.clone()));
+            assert!(
+                !body.contains("\"recurrence\""),
+                "must omit {rule:?}: {body}"
+            );
+        }
+
+        // Benign exports for every pattern type.
+        let mut weekly = RecurrenceRule::new(Frequency::Weekly);
+        weekly.by_weekday = vec![
+            WeekdayRule::every(Weekday::Mon),
+            WeekdayRule::every(Weekday::Wed),
+        ];
+        weekly.week_start = Some(Weekday::Sun);
+        let mut relative = RecurrenceRule::new(Frequency::Monthly);
+        relative.by_weekday = vec![WeekdayRule::nth(-1, Weekday::Fri)];
+        let mut absolute_monthly = RecurrenceRule::new(Frequency::Monthly);
+        absolute_monthly.by_month_day = vec![15];
+        let mut absolute_yearly = RecurrenceRule::new(Frequency::Yearly);
+        absolute_yearly.by_month = vec![12];
+        absolute_yearly.by_month_day = vec![15];
+        let mut relative_yearly = RecurrenceRule::new(Frequency::Yearly);
+        relative_yearly.by_month = vec![12];
+        relative_yearly.by_weekday = vec![WeekdayRule::nth(-1, Weekday::Fri)];
+        for (date, rule, needle) in [
+            (
+                mon,
+                RecurrenceRule::new(Frequency::Daily),
+                "\"type\":\"daily\"",
+            ),
+            (mon, weekly, "\"daysOfWeek\":[\"monday\",\"wednesday\"]"),
+            (fri, relative, "\"index\":\"last\""),
+            (day15, absolute_monthly, "\"type\":\"absoluteMonthly\""),
+            (day15, absolute_yearly, "\"type\":\"absoluteYearly\""),
+            (fri, relative_yearly, "\"type\":\"relativeYearly\""),
+        ] {
+            let body = local_event_to_graph_json(&event_on(date, rule));
+            assert!(body.contains(needle), "{needle} in {body}");
+        }
+    }
+
+    #[test]
+    fn remy_2543_graph_list_caps_filter_before_counting() {
+        // Attendees: junk and duplicate floods first, the
+        // valid tail still lands, and nothing is reported
+        // truncated when only junk/duplicates were dropped.
+        let mut attendees: Vec<String> = Vec::new();
+        for i in 0..4_500 {
+            attendees.push(match i % 4 {
+                0 => "{}".into(),
+                1 => r#"{"emailAddress":{}}"#.into(),
+                2 => r#"{"emailAddress":{"address":""}}"#.into(),
+                _ => r#"{"emailAddress":{"address":42}}"#.into(),
+            });
+        }
+        for _ in 0..4_500 {
+            attendees.push(
+                r#"{"emailAddress":{"address":"dup@example.com"},"status":{"response":"none"}}"#
+                    .into(),
+            );
+        }
+        attendees.push(
+            r#"{"emailAddress":{"address":"DUP@example.com"},"status":{"response":"accepted"}}"#
+                .into(),
+        );
+        attendees.push(r#"{"emailAddress":{"address":"tail@example.com"}}"#.into());
+        let item = parse_json(&format!(
+            r#"{{"id":"a","subject":"s","start":{{"dateTime":"2026-12-21T09:00:00","timeZone":"UTC"}},"end":{{"dateTime":"2026-12-21T10:00:00","timeZone":"UTC"}},"attendees":[{}]}}"#,
+            attendees.join(",")
+        ))
+        .unwrap();
+        let mut warnings = Vec::new();
+        let event = graph_event_to_local(&item, "personal", &mut warnings).unwrap();
+        assert_eq!(
+            event.attendees,
+            vec![
+                "dup@example.com".to_string(),
+                "tail@example.com".to_string()
+            ]
+        );
+        assert_eq!(event.attendee_partstats[0].1, "ACCEPTED");
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // Distinct valid attendees past the cap: counted
+        // once each (a repeat of a dropped one included)
+        // and warned as a partial import.
+        let attendees: Vec<String> = (0..=MAX_GRAPH_ATTENDEES)
+            .map(|i| format!(r#"{{"emailAddress":{{"address":"u{i}@example.com"}}}}"#))
+            .chain(std::iter::once(format!(
+                r#"{{"emailAddress":{{"address":"u{}@example.com"}}}}"#,
+                MAX_GRAPH_ATTENDEES
+            )))
+            .collect();
+        let item = parse_json(&format!(
+            r#"{{"id":"a","subject":"s","start":{{"dateTime":"2026-12-21T09:00:00","timeZone":"UTC"}},"end":{{"dateTime":"2026-12-21T10:00:00","timeZone":"UTC"}},"attendees":[{}]}}"#,
+            attendees.join(",")
+        ))
+        .unwrap();
+        let mut warnings = Vec::new();
+        let event = graph_event_to_local(&item, "personal", &mut warnings).unwrap();
+        assert_eq!(event.attendees.len(), MAX_GRAPH_ATTENDEES);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("1 valid attendee(s) dropped")),
+            "{warnings:?}"
+        );
+
+        // Categories: non-string/empty/duplicate flood
+        // first, valid tail retained.
+        let mut categories: Vec<String> = Vec::new();
+        for i in 0..MAX_GRAPH_CATEGORIES {
+            categories.push(match i % 4 {
+                0 => "42".into(),
+                1 => "null".into(),
+                2 => "\"\"".into(),
+                _ => "\"Work\"".into(),
+            });
+        }
+        categories.push("\"Tail\"".into());
+        let item = parse_json(&format!(
+            r#"{{"id":"c","subject":"s","start":{{"dateTime":"2026-12-21T09:00:00","timeZone":"UTC"}},"end":{{"dateTime":"2026-12-21T10:00:00","timeZone":"UTC"}},"categories":[{}]}}"#,
+            categories.join(",")
+        ))
+        .unwrap();
+        let mut warnings = Vec::new();
+        let event = graph_event_to_local(&item, "personal", &mut warnings).unwrap();
+        assert_eq!(
+            event.categories,
+            vec!["Work".to_string(), "Tail".to_string()]
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let categories: Vec<String> = (0..=MAX_GRAPH_CATEGORIES)
+            .map(|i| format!("\"cat{i}\""))
+            .collect();
+        let item = parse_json(&format!(
+            r#"{{"id":"c","subject":"s","start":{{"dateTime":"2026-12-21T09:00:00","timeZone":"UTC"}},"end":{{"dateTime":"2026-12-21T10:00:00","timeZone":"UTC"}},"categories":[{}]}}"#,
+            categories.join(",")
+        ))
+        .unwrap();
+        let mut warnings = Vec::new();
+        let event = graph_event_to_local(&item, "personal", &mut warnings).unwrap();
+        assert_eq!(event.categories.len(), MAX_GRAPH_CATEGORIES);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("1 valid category dropped")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn remy_2543_graph_tombstone_cap_filters_before_counting() {
+        // 50,000 duplicate tombstones across five pages,
+        // then junk tombstones and a valid tail: the cap
+        // counts distinct retained ids only, so the tail
+        // lands; the unreadable junk marks the window
+        // partial instead of passing silently.
+        let dup_page = |page: usize| {
+            let items = vec![r#"{"id":"dup","@removed":{"reason":"deleted"}}"#; 10_000].join(",");
+            ok(&format!(
+                r#"{{"value":[{items}],"@odata.nextLink":"https://graph.microsoft.com/v1.0/me/calendars/c1/calendarView?$skiptoken=p{page}"}}"#
+            ))
+        };
+        let mut responses: Vec<GraphResponse> = (0..5).map(dup_page).collect();
+        responses.push(ok(
+            r#"{"value":[{"@removed":{}},{"id":42,"@removed":{}},{"id":"","@removed":{}},{"id":"tail","@removed":{"reason":"deleted"}}]}"#,
+        ));
+        let transport = ScriptedTransport::new(responses);
+        let fetch = match fetch_graph_pages(
+            &transport,
+            "tok",
+            "https://graph.microsoft.com/v1.0/me/calendars/c1/calendarView".into(),
+            "personal",
+        ) {
+            Ok(fetch) => fetch,
+            Err(e) => panic!("{}", e.message()),
+        };
+        assert_eq!(
+            fetch.removed_graph_ids,
+            vec!["dup".to_string(), "tail".to_string()]
+        );
+        assert!(!fetch.complete, "junk tombstones mark partial");
+        assert!(
+            fetch
+                .warnings
+                .iter()
+                .any(|w| w.contains("tombstone(s) carried no usable id")),
+            "{:?}",
+            fetch.warnings
+        );
+
+        // Distinct valid tombstones past the cap are the
+        // dropped deletions: warned, partial, tail absent.
+        let distinct_page = |page: usize| {
+            let items: Vec<String> = (0..10_000)
+                .map(|i| format!(r#"{{"id":"t{page}-{i}","@removed":{{}}}}"#))
+                .collect();
+            ok(&format!(
+                r#"{{"value":[{}],"@odata.nextLink":"https://graph.microsoft.com/v1.0/me/calendars/c1/calendarView?$skiptoken=p{page}"}}"#,
+                items.join(",")
+            ))
+        };
+        let mut responses: Vec<GraphResponse> = (0..5).map(distinct_page).collect();
+        responses.push(ok(r#"{"value":[{"id":"past-cap","@removed":{}}]}"#));
+        let transport = ScriptedTransport::new(responses);
+        let fetch = match fetch_graph_pages(
+            &transport,
+            "tok",
+            "https://graph.microsoft.com/v1.0/me/calendars/c1/calendarView".into(),
+            "personal",
+        ) {
+            Ok(fetch) => fetch,
+            Err(e) => panic!("{}", e.message()),
+        };
+        assert_eq!(fetch.removed_graph_ids.len(), MAX_GRAPH_REMOVED);
+        assert!(!fetch.removed_graph_ids.iter().any(|id| id == "past-cap"));
+        assert!(!fetch.complete);
+        assert!(
+            fetch
+                .warnings
+                .iter()
+                .any(|w| w.contains("tombstone cap reached")),
+            "{:?}",
+            fetch.warnings
+        );
     }
 }

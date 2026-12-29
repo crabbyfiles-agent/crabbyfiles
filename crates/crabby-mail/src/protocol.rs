@@ -336,16 +336,223 @@ pub(crate) fn scrub(text: &str, secret: Option<&Secret>) -> String {
     out.chars().take(300).collect()
 }
 
-/// Redact any base64 token in `text` whose decoding contains
+/// Redact any base64 in `text` whose decoding contains
 /// `secret` as a substring. SASL initial responses are
 /// composite (`base64("\\0user\\0password")`,
 /// `base64("user=..\\x01auth=Bearer <token>\\x01\\x01")`), so
 /// neither the raw secret nor `base64(secret)` appears in a
 /// server echo of one; decoding candidate tokens is the only
 /// way to catch the echo without knowing the username.
+///
+/// Two passes, because a hostile echo need not respect token
+/// boundaries: [`redact_base64_core`] finds the secret's
+/// encoding wherever it sits (glued to alphanumerics, wrapped
+/// in punctuation, split by whitespace/punctuation, or in
+/// the URL-safe alphabet), and [`redact_base64_tokens`]
+/// decodes whole tokens, which also covers secrets too
+/// short to have a distinctive encoding core.
 fn redact_base64_carrying(text: &str, secret: &[u8]) -> String {
+    redact_base64_tokens(&redact_base64_core(text, secret), secret)
+}
+
+/// The fully-determined interior of `base64(prefix ++ secret
+/// ++ suffix)` for each prefix length mod 3: the encoding
+/// characters whose six bits all come from secret bytes.
+/// Whatever the prefix/suffix actually are, and whether the
+/// alphabet is standard or URL-safe, an echo of a composite
+/// containing the secret contains one of these cores (with
+/// `+`/`/` possibly written `-`/`_`). Characters at the
+/// core's edges mix secret bits with neighbour bits, so they
+/// are not part of the pattern; redacting the core plus its
+/// contiguous run removes them along with the rest of the
+/// token in the glued/wrapped cases.
+fn base64_secret_cores(secret: &[u8]) -> Vec<Vec<u8>> {
+    // Below four characters a core is not distinctive enough
+    // to redact on sight; short secrets rely on the token
+    // pass. A 4-byte secret already yields cores of 4-5.
+    const MIN_CORE: usize = 4;
+    let mut cores: Vec<Vec<u8>> = Vec::new();
+    for phase in 0..3usize {
+        let mut plain = vec![0u8; phase];
+        plain.extend_from_slice(secret);
+        plain.extend_from_slice(&[0, 0]);
+        let encoded = base64_encode(&plain);
+        let mut core = Vec::new();
+        for (q, &ch) in encoded.as_bytes().iter().enumerate() {
+            let group = q / 4;
+            // Source byte positions for this character.
+            let sources: &[usize] = match q % 4 {
+                0 => &[3 * group],
+                1 => &[3 * group, 3 * group + 1],
+                2 => &[3 * group + 1, 3 * group + 2],
+                _ => &[3 * group + 2],
+            };
+            if sources
+                .iter()
+                .all(|&pos| pos >= phase && pos < phase + secret.len())
+            {
+                core.push(ch);
+            }
+        }
+        if core.len() >= MIN_CORE && !cores.contains(&core) {
+            cores.push(core);
+        }
+    }
+    cores
+}
+
+/// Find every occurrence of a secret core in `text` and
+/// redact the contiguous base64 run around it.
+///
+/// Matching is generative over boundaries and encodings, not
+/// a list of echo shapes: between consecutive core
+/// characters any run of non-alphanumeric separators may be
+/// skipped (whitespace/punctuation wrapping or splitting,
+/// including `-`/`_`/`+`/`/`/`=` used as separators), and a
+/// core `+`/`/` may be written `-`/`_` (URL-safe) — the
+/// ambiguous characters are tried both as encoding and as
+/// separator. Alphanumerics may never be skipped, so a match
+/// means the text's alphanumeric stream literally contains
+/// the secret's encoding core; benign base64-looking words,
+/// which do not, stand. Glued alphanumeric prefix/suffix
+/// needs no special case: the core is a substring, and the
+/// redaction span expands over the whole contiguous run.
+///
+/// The search is a memoised scan over (position, core index)
+/// states with a hard expansion budget; a hostile line that
+/// exhausts it loses the whole server text rather than
+/// risking the secret (this text is error display only).
+fn redact_base64_core(text: &str, secret: &[u8]) -> String {
+    fn is_candidate(b: u8) -> bool {
+        // Characters that can be encoding or an ambiguous
+        // separator; everything else is a pure separator
+        // that matching skips in bulk.
+        b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+    }
+    fn matches_byte(b: u8, core: u8) -> bool {
+        b == core || (core == b'+' && b == b'-') || (core == b'/' && b == b'_')
+    }
+    let cores = base64_secret_cores(secret);
+    if cores.is_empty() {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    // next_candidate[pos]: first candidate byte at or after
+    // pos (or len), so separator runs skip in O(1).
+    let mut next_candidate = vec![bytes.len(); bytes.len() + 1];
+    for pos in (0..bytes.len()).rev() {
+        next_candidate[pos] = if is_candidate(bytes[pos]) {
+            pos
+        } else {
+            next_candidate[pos + 1]
+        };
+    }
+    let mut budget: usize = 2_000_000;
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for core in &cores {
+        // States already proven unable to complete the core,
+        // shared across start positions for this core.
+        let mut dead: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+        let mut start = 0usize;
+        while start < bytes.len() {
+            if !matches_byte(bytes[start], core[0]) {
+                start += 1;
+                continue;
+            }
+            // Match core[1..] after consuming bytes[start].
+            // Iterative DFS over (pos, k) states; pos always
+            // advances, so the state graph is acyclic and a
+            // state explored once never needs re-exploring.
+            let mut found_end: Option<usize> = None;
+            let mut seen: std::collections::HashSet<(usize, usize)> =
+                std::collections::HashSet::new();
+            let mut stack: Vec<(usize, usize, bool)> = vec![(next_candidate[start + 1], 1, false)];
+            while let Some((pos, k, expanded)) = stack.pop() {
+                if dead.contains(&(pos, k)) {
+                    continue;
+                }
+                if expanded {
+                    dead.insert((pos, k));
+                    continue;
+                }
+                if !seen.insert((pos, k)) {
+                    continue;
+                }
+                if budget == 0 {
+                    return "<redacted>".to_string();
+                }
+                budget -= 1;
+                if pos >= bytes.len() {
+                    dead.insert((pos, k));
+                    continue;
+                }
+                stack.push((pos, k, true));
+                let b = bytes[pos];
+                // Skip option first on the stack so the
+                // consume option is explored first: an
+                // ambiguous character is encoding if it can
+                // be, separator only if that fails.
+                if matches!(b, b'+' | b'/' | b'=' | b'-' | b'_') {
+                    stack.push((next_candidate[pos + 1], k, false));
+                }
+                if matches_byte(b, core[k]) {
+                    if k + 1 == core.len() {
+                        found_end = Some(pos + 1);
+                        break;
+                    }
+                    stack.push((next_candidate[pos + 1], k + 1, false));
+                }
+            }
+            match found_end {
+                Some(end) => {
+                    spans.push((start, end));
+                    start = end;
+                }
+                None => start += 1,
+            }
+        }
+    }
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    // Expand each span over its contiguous base64 run (the
+    // glued/wrapped token, edge characters, padding), then
+    // merge overlaps and rebuild.
+    let mut expanded: Vec<(usize, usize)> = spans
+        .into_iter()
+        .map(|(mut start, mut end)| {
+            while start > 0 && is_candidate(bytes[start - 1]) {
+                start -= 1;
+            }
+            while end < bytes.len() && is_candidate(bytes[end]) {
+                end += 1;
+            }
+            (start, end)
+        })
+        .collect();
+    expanded.sort_unstable();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (start, end) in expanded {
+        if end <= cursor {
+            continue;
+        }
+        if start > cursor {
+            out.push_str(&text[cursor..start]);
+        }
+        out.push_str("<redacted>");
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Redact any whole base64 token in `text` whose decoding
+/// contains `secret`. The token alphabet includes the
+/// URL-safe `-`/`_`, normalised before decoding.
+fn redact_base64_tokens(text: &str, secret: &[u8]) -> String {
     fn is_b64(b: u8) -> bool {
-        b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
+        b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
     }
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -359,8 +566,15 @@ fn redact_base64_carrying(text: &str, secret: &[u8]) -> String {
             let token = &text[start..i];
             // Only tokens long enough to carry the secret
             // are worth decoding; the text is error-sized.
+            // URL-safe `-`/`_` normalise to `+`/`/` first.
+            let normalised: std::borrow::Cow<'_, str> =
+                if token.contains('-') || token.contains('_') {
+                    token.replace('-', "+").replace('_', "/").into()
+                } else {
+                    token.into()
+                };
             let carries = token.len() >= 8
-                && crate::base64_decode(token)
+                && crate::base64_decode(&normalised)
                     .is_some_and(|decoded| decoded.windows(secret.len()).any(|w| w == secret));
             out.push_str(if carries { "<redacted>" } else { token });
         } else {
@@ -11077,6 +11291,122 @@ mod tests {
         // Ordinary base64-looking words survive.
         let out = scrub("NO mailbox unavailable", Some(&secret));
         assert_eq!(out, "NO mailbox unavailable");
+    }
+
+    #[test]
+    fn remy_2543_sasl_redaction_generative_boundaries_and_encodings() {
+        // Runtime-constructed fixtures: every echo below is
+        // encoded here, then transformed, so the pins track
+        // the class (boundary/encoding changes), not one
+        // memorised string. Prefix lengths cycle the secret
+        // through every base64 phase.
+        let secret_text = format!("hunter{}-secret-{}", 2, 2543);
+        let secret = Secret::new(&secret_text);
+        let mut composites: Vec<String> = Vec::new();
+        for prefix in ["", "a", "ab", "abc", "abcd", "\0maya\0"] {
+            let mut plain = prefix.as_bytes().to_vec();
+            plain.extend_from_slice(secret_text.as_bytes());
+            plain.extend_from_slice(b"\x01\x01");
+            composites.push(crate::base64_encode(&plain));
+        }
+        let xoauth_plain = format!("user=maya\x01auth=Bearer {secret_text}\x01\x01");
+        composites.push(crate::base64_encode(xoauth_plain.as_bytes()));
+        // A composite whose encoding really uses `+`/`/`, so
+        // the URL-safe transform below is not vacuous.
+        let mut plain = vec![0xfbu8, 0xff, 0xfe];
+        plain.extend_from_slice(secret_text.as_bytes());
+        let plus_slash = crate::base64_encode(&plain);
+        assert!(
+            plus_slash.contains('+') || plus_slash.contains('/'),
+            "fixture must exercise +//: {plus_slash}"
+        );
+        composites.push(plus_slash);
+
+        for composite in &composites {
+            // Glued and wrapped: the whole run is redacted,
+            // neighbouring benign words stand.
+            for variant in [
+                composite.clone(),
+                format!("x{composite}"),
+                format!("prefix{composite}"),
+                format!("{composite}x"),
+                format!("{composite}suffix"),
+                format!("x{composite}y"),
+                format!("[{composite}]"),
+                format!("\"{composite}\""),
+                format!("({composite})"),
+                format!("== {composite} =="),
+                // URL-safe alphabet, padding stripped.
+                composite
+                    .replace('+', "-")
+                    .replace('/', "_")
+                    .trim_end_matches('=')
+                    .to_string(),
+            ] {
+                let out = scrub(
+                    &format!("NO AuthenticationFailed {variant} InvalidCredentials refused"),
+                    Some(&secret),
+                );
+                assert!(!out.contains(&secret_text), "leaked secret: {out}");
+                assert!(!out.contains(composite), "leaked echo: {out}");
+                assert!(out.contains("<redacted>"), "not redacted: {out}");
+                assert!(out.contains("AuthenticationFailed"), "benign eaten: {out}");
+                assert!(out.contains("InvalidCredentials"), "benign eaten: {out}");
+            }
+            // Split by whitespace/punctuation at several
+            // points, and chunked throughout. Separators
+            // include the ambiguous `-`/`_`/`+`/`/`/`=`,
+            // which must be read as separators here even
+            // though they are encoding characters elsewhere.
+            let mut split_variants: Vec<String> = Vec::new();
+            for at in [
+                1,
+                composite.len() / 3,
+                composite.len() / 2,
+                composite.len() - 1,
+            ] {
+                for sep in [
+                    " ", "\n", "\t", ".", "-", "_", ":", "|", "/", "+", "=", " - ", " . ",
+                ] {
+                    split_variants.push(format!("{}{sep}{}", &composite[..at], &composite[at..]));
+                }
+            }
+            for sep in [" ", "\n", ".", "-"] {
+                let chunked: Vec<&str> = composite
+                    .as_bytes()
+                    .chunks(4)
+                    .map(|c| std::str::from_utf8(c).unwrap())
+                    .collect();
+                split_variants.push(chunked.join(sep));
+            }
+            // URL-safe and split composed.
+            let urlsafe = composite.replace('+', "-").replace('/', "_");
+            let mid = urlsafe.len() / 2;
+            for sep in [" ", ".", "-"] {
+                split_variants.push(format!("{}{sep}{}", &urlsafe[..mid], &urlsafe[mid..]));
+            }
+            for variant in split_variants {
+                let out = scrub(
+                    &format!("NO AuthenticationFailed {variant} InvalidCredentials refused"),
+                    Some(&secret),
+                );
+                assert!(!out.contains(&secret_text), "leaked secret: {out}");
+                assert!(!out.contains(composite), "leaked echo: {out}");
+                assert!(out.contains("<redacted>"), "not redacted: {out}");
+                assert!(out.contains("AuthenticationFailed"), "benign eaten: {out}");
+                assert!(out.contains("InvalidCredentials"), "benign eaten: {out}");
+            }
+        }
+
+        // Benign base64-looking words and tokens stand: a
+        // real base64 token that does not carry the secret,
+        // hyphenated/underscored words, and plain prose.
+        let benign_token = crate::base64_encode(b"hello world, this is benign");
+        let benign = format!(
+            "NO AuthenticationFailed InvalidCredentials mailbox-unavailable \
+             try_again_later {benign_token} refused"
+        );
+        assert_eq!(scrub(&benign, Some(&secret)), benign);
     }
 
     #[test]
