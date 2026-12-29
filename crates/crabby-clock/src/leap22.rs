@@ -72,11 +72,11 @@ fn finite_in22(value: f64, lo: f64, hi: f64) -> bool {
 }
 
 fn positive22(value: f64, hi: f64) -> bool {
-    finite_in22(value, f64::MIN_POSITIVE, hi)
+    foundation::text::positive(value, hi)
 }
 
 fn nonnegative22(value: f64, hi: f64) -> bool {
-    finite_in22(value, 0.0, hi)
+    foundation::text::nonnegative(value, hi)
 }
 
 fn fraction22(value: f64) -> bool {
