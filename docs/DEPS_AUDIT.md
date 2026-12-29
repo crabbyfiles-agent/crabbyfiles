@@ -28,7 +28,7 @@ whether any of them is actually built for a shipped target must
 be confirmed with `cargo tree --target all` at enable time, not
 assumed here.
 
-## Transitive inventory added by these two features (135 packages)
+## Inventory added by these two features (135 packages: 2 direct + 133 transitive)
 
 | Crate | Version |
 |---|---|
@@ -167,3 +167,32 @@ assumed here.
 | `zerovec` | 0.11.9 |
 | `zerovec-derive` | 0.11.7 |
 | `zmij` | 1.0.23 |
+
+## Evaluation notes (consolidated 2026-12-29)
+
+These notes previously lived in `crates/crabby-browser/DEPS_AUDIT.md`,
+which is now a pointer to this file so the audit has one source of
+truth. Default build: zero external deps in `crabby-browser` itself
+(the workspace's shipped external tree is the crypto set in
+`docs/DEPENDENCY_AUDIT.md`).
+
+- Boa: `boa_engine =0.22.0`, `default-features = false`, fetched
+  from crates.io; scratch compile verified 2026-12-25 (eval 1+2=3).
+  License Unlicense OR MIT. No `cc`/cmake build scripts found in
+  the `boa_*` crates at evaluation time; the full transitive tree
+  still owes the enable-time verification above. Integrated
+  feature-gated as `boa-js` (off by default); page-script wiring
+  status is tracked with the Browser engine, not claimed here.
+- html5ever: `=0.40.1` integrated feature-gated
+  (`html5ever-parser`, off by default) with an own TreeSink into
+  the DOM arena. Direct tree at adoption: markup5ever, tendril,
+  web-atoms, memchr, log — all pure Rust, MIT/Apache-2.0, no
+  native build scripts in the crates checked at adoption; full
+  transitive verification still owed as above.
+- Candidates evaluated but **not** integrated: cssparser/selectors/
+  stylo (MPL-2.0, file-level copyleft — keep unmodified if ever
+  adopted), taffy (MIT), parley (MIT/Apache, not yet fetched/
+  audited). Own HTML/CSS/layout remain the default; adopt one at
+  a time behind features with corpus diffing.
+- Transitive-C traps to exclude: ring/aws-lc, dav1d,
+  flate2-zlib, SQLite, fontconfig, FFmpeg.

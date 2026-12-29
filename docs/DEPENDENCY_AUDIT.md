@@ -56,17 +56,23 @@ so there is no build that silently prefers hand-rolled crypto:
   CI allowlist (`.github/workflows/ci.yml`), with `cargo audit
   --deny warnings` in the same job — replacing the old
   zero-dependency check in the same commit, per ADR 0002.
-- No C/native build deps: no crate in the tree has a `links`
-  attribute; the six build scripts present (`cpufeatures`,
+- No C/native build deps **in the default shipped 62-crate tree**
+  (the 2026-12-16 inventory below): no crate in that tree has a
+  `links` attribute; the six build scripts present (`cpufeatures`,
   `curve25519-dalek`, `libc`, `num-traits`, `proc-macro2`,
   `quote`) are Rust cfg probes, none invoking `cc` or linking a
   native library. `libc` appears in `Cargo.lock` only as a
   target-specific transitive dep of `cpufeatures` (aarch64/
   loongarch64 CPU-feature detection) — pure-Rust FFI declarations,
-  no C compiled. Licenses are MIT/Apache-2.0/BSD-3-Clause class
-  (plus BSD-1-Clause as a `fiat-crypto` option and Unicode-3.0
-  for `unicode-ident`). Full verified inventory: see
-  "Verified inventory (2026-12-16, issue #11)" below.
+  no C compiled. Licenses in that shipped tree are
+  MIT/Apache-2.0/BSD-3-Clause class (plus BSD-1-Clause as a
+  `fiat-crypto` option and Unicode-3.0 for `unicode-ident`).
+  These claims do **not** cover the 135 optional off-by-default
+  Boa/html5ever packages now also resolved in `Cargo.lock`;
+  their per-crate license/`links`/native verification is owed
+  before either feature becomes default — see
+  `docs/DEPS_AUDIT.md`. Full verified inventory of the shipped
+  tree: see "Verified inventory (2026-12-16, issue #11)" below.
 - Deliberately **not** migrated yet: P-256 ECDSA verify and RSA
   verify (still ours, public-key-only operations; `rsa` adoption
   or the step-2 rustls switch removes them), the CMAC/CCM
@@ -129,6 +135,14 @@ Full evaluation: `docs/RUSTLS_PROTOTYPE.md`. Summary:
 
 ## Verified inventory (2026-12-16, issue #11)
 
+Scope: this section is the 2026-12-16 re-audit of the **default
+shipped 62-crate tree** only. The 135 optional off-by-default
+Boa/html5ever packages since resolved into `Cargo.lock` (197
+external total) are inventoried in `docs/DEPS_AUDIT.md`, where
+their enable-time per-crate verification is recorded as owed;
+the license, `links`, build-script, and table evidence below
+does not extend to them.
+
 Full re-audit of the shipped workspace at `main` 2f157b9 against
 `Cargo.lock`, every workspace manifest, the CI allowlist, and the
 downloaded crate sources. Method: lockfile/manifest parsing,
@@ -152,15 +166,16 @@ Findings:
   `password-hash`/`phc` are lockfile-only optional-feature
   metadata of `argon2`, never built (confirmed in the
   `--target all` tree).
-- **14 direct dependencies**, all exact-pinned (`=x.y.z`): 12 with
-  `default-features = false` in the shipped tree — 11 in `crates/foundation`
-  (sha2, sha1, hmac, hkdf, aes-gcm, chacha20poly1305,
-  x25519-dalek, ed25519-dalek, curve25519-dalek, aes, p256) and
+- **15 direct dependencies**, all exact-pinned (`=x.y.z`): 13 with
+  `default-features = false` in the shipped tree — 12 in `crates/foundation`
+  (sha2, sha1, blake2, hmac, hkdf, aes-gcm, chacha20poly1305,
+  x25519-dalek, ed25519-dalek, curve25519-dalek, aes, p256;
+  `blake2` promoted to direct 2026-12-22, see Step 1 table) and
   `argon2` in `crates/crabby-security` — plus the optional
   `boa_engine`/`html5ever` in `crates/crabby-browser`
   (off by default, `docs/DEPS_AUDIT.md`). No dev- or
   build-dependency anywhere in the shipped workspace depends
-  on an external crate. The other 183 are transitive; 50 of
+  on an external crate. The other 182 are transitive; 49 of
   them are the shipped tree's
   transitive RustCrypto/dalek trait/backend crates, proc-macro
   support (syn/quote/proc-macro2/unicode-ident via
@@ -171,7 +186,10 @@ Findings:
   either optional feature becomes default. (The quarantined
   tls-rustls lockfile also carries two `getrandom` and two
   `syn` versions; it is not shipped, see Step 2 status.)
-- **No C linkage**: no crate declares `links`, and no crate
+- **No C linkage (default shipped 62-crate tree only; the 135
+  optional Boa/html5ever packages in `docs/DEPS_AUDIT.md` are
+  not covered by this bullet)**: no crate in the shipped tree
+  declares `links`, and no crate in it
   ships `.c`/`.h`/`.cpp`/assembly/object files. Six crates have
   build scripts — cpufeatures, curve25519-dalek, libc,
   num-traits, proc-macro2, quote — all Rust cfg/feature probes;
@@ -185,7 +203,8 @@ Findings:
   their parent, which is the honest limit of this audit — they
   were checked for license/linkage/native code, not individually
   code-reviewed.
-- **Licenses**: 56 crates MIT/Apache-2.0 (either order or
+- **Licenses (default shipped 62-crate tree only; optional-tree
+  licenses are unverified, see `docs/DEPS_AUDIT.md`)**: 56 crates MIT/Apache-2.0 (either order or
   slash form), 4 BSD-3-Clause (curve25519-dalek, ed25519-dalek,
   x25519-dalek, subtle), `fiat-crypto`
   MIT/Apache-2.0/BSD-1-Clause, and `unicode-ident`
@@ -206,6 +225,12 @@ Findings:
   SHAs could not be verified from the audit VM, and inventing
   them would be worse than the tags).
 
+The table below is the 62-crate default shipped tree as audited
+2026-12-16 (with `blake2`'s kind updated for its 2026-12-22
+promotion to a direct `foundation` dep); it is not an inventory
+of the full 197-crate lockfile. The other 135 packages are
+listed in `docs/DEPS_AUDIT.md`.
+
 | Crate | Version | License | Kind | Via (lockfile parents) |
 |---|---|---|---|---|
 | `aead` | 0.6.1 | MIT/Apache-2.0 | transitive, built | aes-gcm, chacha20poly1305 |
@@ -215,7 +240,7 @@ Findings:
 | `autocfg` | 1.5.2 | Apache-2.0/MIT | transitive, built | num-traits |
 | `base16ct` | 1.0.0 | Apache-2.0/MIT | transitive, built | elliptic-curve, sec1 |
 | `base64ct` | 1.8.3 | Apache-2.0/MIT | transitive, built | argon2, phc |
-| `blake2` | 0.11.0 | MIT/Apache-2.0 | transitive, built | argon2 |
+| `blake2` | 0.11.0 | MIT/Apache-2.0 | direct, built | argon2, foundation |
 | `block-buffer` | 0.12.2 | MIT/Apache-2.0 | transitive, built | cipher, digest |
 | `cfg-if` | 1.0.5 | MIT/Apache-2.0 | transitive, built | chacha20, curve25519-dalek, sha1, sha2 |
 | `chacha20` | 0.10.2 | MIT/Apache-2.0 | transitive, built | chacha20poly1305 |
