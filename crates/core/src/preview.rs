@@ -1966,7 +1966,7 @@ fn is_font_magic(data: &[u8]) -> bool {
 }
 
 fn be_u16(data: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?))
+    foundation::checksum::be_u16(data, at)
 }
 fn be_u32(data: &[u8], at: usize) -> Option<u32> {
     foundation::checksum::be_u32(data, at)
@@ -2738,7 +2738,7 @@ fn le_u32(data: &[u8], at: usize) -> Option<u32> {
     foundation::checksum::le_u32(data, at)
 }
 fn le_u64(data: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?))
+    foundation::checksum::le_u64(data, at)
 }
 
 impl<'a> Cfb<'a> {
