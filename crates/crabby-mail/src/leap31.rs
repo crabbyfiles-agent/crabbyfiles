@@ -221,22 +221,8 @@ fn oid_string(content: &[u8]) -> Result<String, String> {
         .join("."))
 }
 
-fn der_len(out: &mut Vec<u8>, len: usize) {
-    if len < 0x80 {
-        out.push(len as u8);
-    } else {
-        let bytes = len.to_be_bytes();
-        let first = bytes.iter().position(|b| *b != 0).unwrap_or(7);
-        out.push(0x80 | (8 - first) as u8);
-        out.extend_from_slice(&bytes[first..]);
-    }
-}
-
 fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut out = vec![tag];
-    der_len(&mut out, content.len());
-    out.extend_from_slice(content);
-    out
+    foundation::checksum::der_wrap(tag, content)
 }
 
 fn der_seq(parts: &[&[u8]]) -> Vec<u8> {
