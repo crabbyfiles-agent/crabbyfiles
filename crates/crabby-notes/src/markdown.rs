@@ -596,8 +596,21 @@ fn parse_inline_depth(src: &str, depth: usize, refs: &ReferenceDefs) -> Vec<Span
                     end += 1;
                 }
                 if end - i > MAX_LINK_DEST_CHARS {
-                    buf.push(c);
-                    i += 1;
+                    // Emit the whole over-cap token as plain
+                    // text in one pass. Resuming one char in
+                    // would let every nested word-boundary
+                    // start inside the same token (e.g. a
+                    // repeated `(https://`) rescan up to the
+                    // cap, which is quadratic in token length.
+                    while end < chars.len()
+                        && !chars[end].is_whitespace()
+                        && chars[end] != '<'
+                        && chars[end] != '>'
+                    {
+                        end += 1;
+                    }
+                    buf.push_str(&slice(i, end));
+                    i = end;
                     continue;
                 }
                 // Trailing sentence punctuation is not part of the URL.
@@ -2314,5 +2327,41 @@ mod tests {
         // Benign table still parses.
         let blocks = parse_markdown("| a | b |\n| - | - |\n| 1 | 2 |\n");
         assert!(blocks.iter().any(|b| matches!(b, Block::Table { .. })));
+    }
+
+    #[test]
+    fn over_cap_bare_url_token_stays_plain_without_nested_rescan() {
+        // Repeated nested starts inside one over-cap token:
+        // each `(https://` is a fresh word-boundary start, so
+        // resuming inside the token rescans the cap per start.
+        // The whole token stays plain text, preserved verbatim.
+        let src = "(https://".repeat(40_000);
+        let blocks = parse_markdown(&src);
+        let mut text = String::new();
+        for block in &blocks {
+            if let Block::Paragraph { spans } = block {
+                for span in spans {
+                    assert!(span.link.is_none(), "{span:?}");
+                    text.push_str(&span.text);
+                }
+            }
+        }
+        assert_eq!(text, src);
+        // Benign neighbour: a normal bare URL still links,
+        // including after an over-cap token.
+        let blocks = parse_markdown(&format!(
+            "https://example.com/{} https://example.com/ok",
+            "a".repeat(MAX_LINK_DEST_CHARS + 1)
+        ));
+        let links: Vec<&str> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Paragraph { spans } => Some(spans),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|s| s.link.as_deref())
+            .collect();
+        assert_eq!(links, ["https://example.com/ok"]);
     }
 }

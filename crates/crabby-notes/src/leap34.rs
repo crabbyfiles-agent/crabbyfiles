@@ -231,19 +231,50 @@ impl TagMergeSuggestion {
     }
 }
 
-fn levenshtein(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    for i in 1..=a.len() {
-        let mut cur = vec![i];
-        for j in 1..=b.len() {
-            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
-            cur.push((prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost));
+/// True exactly when the edit distance is 1, judged in
+/// O(n) with no allocation: equal lengths need exactly one
+/// substitution, lengths differing by one need a single
+/// skip in the longer string, anything else cannot be
+/// distance 1. The full DP this replaced made the
+/// candidate-pair budget meaningless as a work budget:
+/// 100k pairs of 128-char tags each paid a 128x128 DP.
+fn edit_distance_is_one(a: &str, b: &str) -> bool {
+    let a_len = a.chars().count();
+    let b_len = b.chars().count();
+    if a_len == b_len {
+        let mut mismatches = 0usize;
+        for (x, y) in a.chars().zip(b.chars()) {
+            if x != y {
+                mismatches += 1;
+                if mismatches > 1 {
+                    return false;
+                }
+            }
         }
-        prev = cur;
+        return mismatches == 1;
     }
-    prev[b.len()]
+    if a_len.abs_diff(b_len) != 1 {
+        return false;
+    }
+    let (short, long) = if a_len < b_len { (a, b) } else { (b, a) };
+    let mut short_chars = short.chars().peekable();
+    let mut skipped = false;
+    for y in long.chars() {
+        match short_chars.peek() {
+            Some(&x) if x == y => {
+                short_chars.next();
+            }
+            _ => {
+                if skipped {
+                    return false;
+                }
+                skipped = true;
+            }
+        }
+    }
+    // The length difference guarantees exactly one skip was
+    // needed and every short char was consumed.
+    skipped && short_chars.next().is_none()
 }
 
 pub fn tag_counts(store: &Store) -> BTreeMap<String, usize> {
@@ -342,7 +373,7 @@ pub fn tag_merge_suggestions(store: &Store) -> Vec<TagMergeSuggestion> {
             && b.len() >= 4
             && a.chars().take(MAX_TAG_EDIT_CHARS + 1).count() <= MAX_TAG_EDIT_CHARS
             && b.chars().take(MAX_TAG_EDIT_CHARS + 1).count() <= MAX_TAG_EDIT_CHARS
-            && levenshtein(a, b) == 1
+            && edit_distance_is_one(a, b)
         {
             Some("edit distance 1 (likely typo)".to_string())
         } else {
@@ -659,10 +690,19 @@ mod tests {
     }
 
     #[test]
-    fn levenshtein_basics() {
-        assert_eq!(levenshtein("project", "projct"), 1);
-        assert_eq!(levenshtein("abc", "abc"), 0);
-        assert!(levenshtein("abc", "xyz") >= 3);
+    fn edit_distance_is_one_basics() {
+        assert!(edit_distance_is_one("project", "projct"));
+        assert!(edit_distance_is_one("project", "projects"));
+        assert!(edit_distance_is_one("project", "projett"));
+        assert!(!edit_distance_is_one("abc", "abc"));
+        assert!(!edit_distance_is_one("abc", "xyz"));
+        assert!(!edit_distance_is_one("ab", "ba"));
+        assert!(!edit_distance_is_one("abc", "abcde"));
+        assert!(!edit_distance_is_one("kitten", "sitting"));
+        assert!(edit_distance_is_one("aa", "ba"));
+        assert!(edit_distance_is_one("abc", "ac"));
+        assert!(edit_distance_is_one("", "a"));
+        assert!(!edit_distance_is_one("", ""));
     }
 
     #[test]
@@ -811,5 +851,30 @@ mod tests {
         assert!(tag_merge_suggestions(&store)
             .iter()
             .any(|s| s.reason.contains("edit distance")));
+    }
+
+    #[test]
+    fn tag_merge_suggestions_long_tags_at_pair_cap() {
+        // 450 distinct 128-char tags differing only in the
+        // last char: ~101k candidate pairs at the pair cap,
+        // each judged for edit distance 1. Judging must be
+        // linear per pair, not a full DP per pair.
+        let mut store = demo_store(1_800_000_000);
+        let template = store.notes[0].clone();
+        store.notes.clear();
+        for i in 0..450usize {
+            let mut note = template.clone();
+            note.id = 600_000 + i as u64;
+            note.trashed = false;
+            let mut tag = "a".repeat(127);
+            tag.push(char::from_u32(0x100 + i as u32).unwrap());
+            note.tags = vec![tag];
+            store.notes.push(note);
+        }
+        let suggestions = tag_merge_suggestions(&store);
+        assert_eq!(suggestions.len(), 100_000);
+        assert!(suggestions
+            .iter()
+            .all(|s| s.reason.contains("edit distance")));
     }
 }

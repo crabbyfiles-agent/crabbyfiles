@@ -192,26 +192,55 @@ pub struct JmapHttpRequest {
     pub body: Vec<u8>,
 }
 
-/// True when a header name denotes credential material by
-/// category (auth, cookie, token, secret, key, password,
-/// session), whatever the exact spelling a server or a
-/// future caller chooses.
-fn header_name_is_credential(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
+/// True only for the small set of header names whose
+/// values are safe to show in diagnostics. Fail-closed:
+/// a credential-category name list can never enumerate
+/// every spelling a server or future caller chooses
+/// (`X-Private-Key`, `Passphrase`, `X-JWT`, ...), so
+/// every non-allowlisted value is redacted.
+fn header_value_is_benign(name: &str) -> bool {
     [
-        "auth",
-        "cookie",
-        "token",
-        "secret",
-        "password",
-        "passwd",
-        "session",
-        "api-key",
-        "apikey",
-        "credential",
+        "content-type",
+        "content-length",
+        "accept",
+        "accept-encoding",
+        "accept-language",
     ]
     .iter()
-    .any(|marker| lower.contains(marker))
+    .any(|benign| name.eq_ignore_ascii_case(benign))
+}
+
+/// Scheme, host, and path only: userinfo, query, and
+/// fragment can all carry credentials and never reach a
+/// log line via `{:?}`. Anything that is not a
+/// `scheme://authority` URL is redacted whole.
+fn redacted_url_for_debug(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "<redacted>".to_string();
+    };
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return "<redacted>".to_string();
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    let path = if rest[authority_end..].starts_with('/') {
+        let path_end = rest[authority_end..]
+            .find(['?', '#'])
+            .map(|at| authority_end + at)
+            .unwrap_or(rest.len());
+        &rest[authority_end..path_end]
+    } else {
+        ""
+    };
+    format!("{scheme}://{host}{path}")
 }
 
 impl std::fmt::Debug for JmapHttpRequest {
@@ -219,25 +248,26 @@ impl std::fmt::Debug for JmapHttpRequest {
         // The Authorization header carries a bearer token or
         // base64 basic credentials, and the body can carry
         // message content: neither may reach a log line via
-        // `{:?}`. Header names and non-credential values stay
-        // visible for diagnostics.
+        // `{:?}`. Header names stay visible; values are
+        // shown only for the benign allowlist, and the URL
+        // is reduced to scheme, host, and path.
         let headers: Vec<(&str, &str)> = self
             .headers
             .iter()
             .map(|(name, value)| {
                 (
                     name.as_str(),
-                    if header_name_is_credential(name) {
-                        "<redacted>"
-                    } else {
+                    if header_value_is_benign(name) {
                         value.as_str()
+                    } else {
+                        "<redacted>"
                     },
                 )
             })
             .collect();
         f.debug_struct("JmapHttpRequest")
             .field("method", &self.method)
-            .field("url", &self.url)
+            .field("url", &redacted_url_for_debug(&self.url))
             .field("headers", &headers)
             .field("body_len", &self.body.len())
             .finish()
@@ -4357,5 +4387,41 @@ mod tests {
         assert!(!shown.contains("message content"), "{shown}");
         assert!(shown.contains("application/json"), "{shown}");
         assert!(shown.contains("body_len"), "{shown}");
+        // Fail-closed: credential-category names outside any
+        // fixed vocabulary, and credentials in the URL
+        // userinfo/query/fragment, must not leak either.
+        let request = JmapHttpRequest {
+            method: "GET".into(),
+            url: "https://user:hunter2@jmap.example.com/api?access_token=query-secret#frag-secret"
+                .into(),
+            headers: vec![
+                ("X-Private-Key".into(), "private-key-material".into()),
+                ("X-Signing-Key".into(), "signing-key-material".into()),
+                ("Access-Key".into(), "access-key-material".into()),
+                ("Passphrase".into(), "passphrase-material".into()),
+                ("Bearer".into(), "bearer-material".into()),
+                ("X-JWT".into(), "jwt-material".into()),
+                ("X-Cred".into(), "cred-material".into()),
+                ("Accept".into(), "application/json".into()),
+            ],
+            body: Vec::new(),
+        };
+        let shown = format!("{request:?}");
+        for leaked in [
+            "hunter2",
+            "query-secret",
+            "frag-secret",
+            "private-key-material",
+            "signing-key-material",
+            "access-key-material",
+            "passphrase-material",
+            "bearer-material",
+            "jwt-material",
+            "cred-material",
+        ] {
+            assert!(!shown.contains(leaked), "{leaked} in {shown}");
+        }
+        assert!(shown.contains("https://jmap.example.com/api"), "{shown}");
+        assert!(shown.contains("application/json"), "{shown}");
     }
 }

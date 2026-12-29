@@ -344,14 +344,19 @@ impl SyncSession {
                     "sync session has more than {MAX_SYNC_SESSION_RECORDS} records"
                 ));
             }
-            let f: Vec<&str> = line.split('\t').collect();
+            // Records have at most 6 fields; stop at a
+            // sentinel past that instead of materialising
+            // every field of a tab flood before the shape
+            // check below.
+            let f: Vec<&str> = line.split('\t').take(7).collect();
             let at = |m: String| format!("sync line {}: {m}", i + 2);
             match f[0] {
                 "token" if f.len() == 2 => session.sync_token = Some(unescape(f[1]).map_err(at)?),
                 "failures" if f.len() == 2 => {
-                    session.failure_streak = f[1]
-                        .parse()
-                        .map_err(|_| at(format!("bad failures {:?}", f[1])))?;
+                    session.failure_streak = f[1].parse().map_err(|_| {
+                        let shown: String = f[1].chars().take(64).collect();
+                        at(format!("bad failures {shown:?}"))
+                    })?;
                 }
                 // Additive v1 records; older files simply lack them.
                 "full-listing" if f.len() == 2 => session.needs_full_listing = f[1] == "1",
@@ -589,5 +594,20 @@ mod tests {
         let bad = format!("{}\n", "y".repeat(10_000));
         let err = SyncSession::deserialize(&bad).unwrap_err();
         assert!(err.len() < 200, "{err}");
+        // Tab flood: fields are collected only to a sentinel
+        // past the widest record, then refused by shape.
+        let tabs = format!("crabby-caldav-sync\tv1\nlocal{}\n", "\t".repeat(1_000_000));
+        let err = SyncSession::deserialize(&tabs).unwrap_err();
+        assert!(err.len() < 200, "{err}");
+        // The failures echo is a snippet like the others.
+        let failures = format!(
+            "crabby-caldav-sync\tv1\nfailures\t{}\n",
+            "9".repeat(100_000)
+        );
+        let err = SyncSession::deserialize(&failures).unwrap_err();
+        assert!(err.len() < 200, "{}", err.len());
+        // Benign neighbour: a real failures record parses.
+        let ok = SyncSession::deserialize("crabby-caldav-sync\tv1\nfailures\t3\n").unwrap();
+        assert_eq!(ok.failure_streak, 3);
     }
 }
