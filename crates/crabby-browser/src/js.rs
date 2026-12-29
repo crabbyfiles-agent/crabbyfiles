@@ -297,7 +297,9 @@ impl Value {
                     // too: dropping them in place would recurse
                     // into whatever deep value they hold.
                     match &mut data.source {
-                        IterSource::Snapshot(values, _) => work.append(values),
+                        IterSource::Typed(owner, _) => {
+                            work.push(std::mem::replace(owner, Value::Undefined))
+                        }
                         IterSource::Map(map, _) => work.push(Value::Map(map.clone())),
                         IterSource::Set(set, _) => work.push(Value::Set(set.clone())),
                         IterSource::Array(items, _) => work.push(Value::Array(items.clone())),
@@ -678,8 +680,12 @@ pub enum IterSource {
     Map(Rc<RefCell<MapData>>, IterKind),
     Set(Rc<RefCell<SetData>>, IterKind),
     Array(Rc<RefCell<Vec<Value>>>, IterKind),
-    /// Snapshot values (typed-array keys/values/entries).
-    Snapshot(Vec<Value>, IterKind),
+    /// Lazy typed-array view (keys/values/entries and the
+    /// default iterator): one element read per `next()`, so
+    /// early exit (`values().next()`, `for..of` break,
+    /// destructuring) never copies the whole cap-sized view.
+    /// Keys read no values at all.
+    Typed(Value, IterKind),
     /// Snapshot pairs (Headers iteration: the spec's
     /// sort-and-combine result is fixed when the iterator is
     /// created).
@@ -1317,16 +1323,22 @@ fn iterator_next(data: &Rc<RefCell<IteratorData>>) -> Value {
                     }
                 }
             }
-            IterSource::Snapshot(values, kind) => {
-                if index >= values.len() {
+            IterSource::Typed(owner, kind) => {
+                // Live view, read elementwise: length from the
+                // validated parts, value only for the index
+                // being produced. A forged/shrunk view ends
+                // iteration instead of panicking.
+                let length = typed_parts(owner).map(|p| p.3).unwrap_or(0);
+                if index >= length {
                     Step::Done
                 } else {
                     Step::Value(match kind {
                         IterKind::Keys => Value::Num(index as f64),
-                        IterKind::Values => values[index].clone(),
-                        IterKind::Entries => {
-                            Value::arr(vec![Value::Num(index as f64), values[index].clone()])
-                        }
+                        IterKind::Values => Value::Num(typed_element(owner, index).unwrap_or(0.0)),
+                        IterKind::Entries => Value::arr(vec![
+                            Value::Num(index as f64),
+                            Value::Num(typed_element(owner, index).unwrap_or(0.0)),
+                        ]),
                     })
                 }
             }
@@ -1377,14 +1389,7 @@ fn default_iterator(value: &Value) -> Option<Value> {
         )),
         Value::Iterator(_) => Some(value.clone()),
         Value::Object(_) if typed_parts(value).is_some() => Some(make_iterator(
-            IterSource::Snapshot(
-                typed_values(value)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(Value::Num)
-                    .collect(),
-                IterKind::Values,
-            ),
+            IterSource::Typed(value.clone(), IterKind::Values),
             "Array Iterator",
         )),
         Value::Object(_) if entry_list_type(value).is_some() => {
@@ -1417,6 +1422,18 @@ fn default_iterator(value: &Value) -> Option<Value> {
 /// Drain an iterable into a Vec (spread, constructors,
 /// combinators, destructuring). Bounded by the array cap.
 fn iterable_items(value: &Value) -> JsResult<Vec<Value>> {
+    // A typed view longer than the array cap can never drain
+    // successfully: refuse from its length instead of
+    // materializing MAX_ARRAY values first (`[...big]`,
+    // `Array.from(big)` in a loop).
+    if let Some((_, _, _, length)) = typed_parts(value) {
+        if length > MAX_ARRAY {
+            return Err(throw_error(
+                "RangeError",
+                "iterable exceeds the Crabby JS subset cap".into(),
+            ));
+        }
+    }
     let Some(iterator) = default_iterator(value) else {
         return Err(type_error(format!(
             "{} is not iterable",
@@ -12181,16 +12198,21 @@ fn json_stringify(value: &Value) -> Result<Option<String>, Flow> {
                 Value::Object(pairs) => {
                     // Typed arrays stringify by index, like arrays
                     // with numeric keys: {"0":7,"1":8}.
-                    if let Some(values) = typed_values(value) {
+                    if let Some((_, _, _, length)) = typed_parts(value) {
+                        // Elementwise under the push cap:
+                        // materializing every value first copied
+                        // a cap-sized view to produce a string
+                        // that errors at MAX_STRING.
                         push(out, "{")?;
-                        for (i, v) in values.iter().enumerate() {
+                        for i in 0..length {
+                            let v = typed_element(value, i).unwrap_or(0.0);
                             if i > 0 {
                                 push(out, ",")?;
                             }
                             push(out, &json_escape(&i.to_string()))?;
                             push(out, ":")?;
                             if v.is_finite() {
-                                push(out, &format_js_number(*v))?;
+                                push(out, &format_js_number(v))?;
                             } else {
                                 push(out, "null")?;
                             }
@@ -18202,6 +18224,15 @@ impl<'d> Interp<'d> {
                     Some(value @ Value::Object(_)) if entry_list_type(value).is_some() => {
                         Ok(Value::arr(iterable_items(value)?))
                     }
+                    // Typed arrays destructure by index off the
+                    // live view: materializing the whole view
+                    // (capped at MAX_ARRAY reads) for
+                    // `const [x] = big` copied a cap-sized view
+                    // per destructure. Index reads are
+                    // elementwise; rest is handled below.
+                    Some(value @ Value::Object(_)) if typed_parts(value).is_some() => {
+                        Ok(value.clone())
+                    }
                     Some(value @ Value::Object(_)) => {
                         // Array-like objects destructure by index.
                         let length = interp.get_prop(value, "length")?.to_number();
@@ -18231,6 +18262,20 @@ impl<'d> Interp<'d> {
                     Some(Value::Array(items)) => {
                         let items = items.borrow();
                         Ok(Value::arr(items.iter().skip(from).cloned().collect()))
+                    }
+                    Some(value) if typed_parts(value).is_some() => {
+                        let length = typed_parts(value).map(|p| p.3).unwrap_or(0);
+                        if length.saturating_sub(from) > MAX_ARRAY {
+                            return Err(throw_error(
+                                "RangeError",
+                                "iterable exceeds the Crabby JS subset cap".into(),
+                            ));
+                        }
+                        Ok(Value::arr(
+                            (from..length)
+                                .map(|i| Value::Num(typed_element(value, i).unwrap_or(0.0)))
+                                .collect(),
+                        ))
                     }
                     _ => Ok(Value::arr(Vec::new())),
                 }
@@ -18655,6 +18700,13 @@ impl<'d> Interp<'d> {
                             }
                             let items = match iterable_items(&source) {
                                 Ok(items) => items,
+                                // A typed source that refused
+                                // (over the array cap) must not
+                                // fall through to the array-like
+                                // path and read MAX_ARRAY indices.
+                                Err(error) if typed_parts(&source).is_some() => {
+                                    return Err(error);
+                                }
                                 Err(_) => {
                                     // Array-like fallback: length
                                     // plus indexed properties.
@@ -21534,6 +21586,23 @@ fn view_bytes(value: &Value) -> Option<Vec<u8>> {
     }
 }
 
+/// Only `from..to` of an ArrayBuffer/Blob/File's hidden
+/// storage. Small slices/transfers of a cap-sized buffer must
+/// range against the length first and copy just the requested
+/// bytes, not the whole buffer via [`view_bytes`].
+fn stored_bytes_range(value: &Value, from: usize, to: usize) -> Vec<u8> {
+    let Some(storage) = shared_bytes(value) else {
+        return Vec::new();
+    };
+    let storage = storage.borrow();
+    let from = from.min(storage.len());
+    let to = to.min(storage.len()).max(from);
+    storage[from..to]
+        .iter()
+        .map(|v| crate::webapi::clamp_u8(v.to_number()))
+        .collect()
+}
+
 fn make_blob(bytes: Vec<u8>, blob_type: String, file: Option<(String, f64)>) -> Value {
     let mut pairs = vec![
         (
@@ -22264,21 +22333,21 @@ fn webapi_prop(_interp: &mut Interp, object: &Value, name: &str) -> Option<JsRes
         ("ArrayBuffer", "resizable") => Value::Bool(false),
         ("ArrayBuffer", "maxByteLength") => return num(buffer_byte_len(object).unwrap_or(0) as f64),
         ("ArrayBuffer", "slice") => Value::native("slice", move |_i, _t, args| {
-            let bytes = view_bytes(&this).unwrap_or_default();
+            let total = buffer_byte_len(&this).unwrap_or(0);
             let (from, to) = crate::webapi::slice_range(
-                bytes.len(),
+                total,
                 args.first().map(|v| v.to_number()),
                 args.get(1).map(|v| v.to_number()),
             );
-            Ok(make_array_buffer(bytes[from..to].to_vec()))
+            Ok(make_array_buffer(stored_bytes_range(&this, from, to)))
         }),
         ("ArrayBuffer", "transfer") => Value::native("transfer", move |_i, _t, args| {
             // No detach in this slice: transfer copies (and
             // resizes to the requested length); the source
             // stays usable, labeled in docs.
-            let bytes = view_bytes(&this).unwrap_or_default();
+            let total = buffer_byte_len(&this).unwrap_or(0);
             let len = match args.first() {
-                None | Some(Value::Undefined) => bytes.len(),
+                None | Some(Value::Undefined) => total,
                 Some(v) => {
                     let n = to_length_arg(Some(v));
                     if n < 0.0 {
@@ -22291,9 +22360,12 @@ fn webapi_prop(_interp: &mut Interp, object: &Value, name: &str) -> Option<JsRes
                     n as usize
                 }
             };
+            // Copy only the bytes that survive the resize:
+            // `transfer(1)` on a cap-sized buffer must not
+            // copy the whole buffer first.
             let mut out = vec![0u8; len];
-            let copy = len.min(bytes.len());
-            out[..copy].copy_from_slice(&bytes[..copy]);
+            let copy = len.min(total);
+            out[..copy].copy_from_slice(&stored_bytes_range(&this, 0, copy));
             Ok(make_array_buffer(out))
         }),
         ("DataView", "buffer") => object_get_own(object, "__crabby_buffer")?,
@@ -22303,15 +22375,15 @@ fn webapi_prop(_interp: &mut Interp, object: &Value, name: &str) -> Option<JsRes
         ("Blob" | "File", "size") => return num(buffer_byte_len(object).unwrap_or(0) as f64),
         ("Blob" | "File", "type") => object_get_own(object, "__crabby_blob_type")?,
         ("Blob" | "File", "slice") => Value::native("slice", move |_i, _t, args| {
-            let bytes = view_bytes(&this).unwrap_or_default();
+            let total = buffer_byte_len(&this).unwrap_or(0);
             let (from, to) = crate::webapi::slice_range(
-                bytes.len(),
+                total,
                 args.first().map(|v| v.to_number()),
                 args.get(1).map(|v| v.to_number()),
             );
             let raw_type = args.get(2).map(|v| v.to_js_string()).unwrap_or_default();
             Ok(make_blob(
-                bytes[from..to].to_vec(),
+                stored_bytes_range(&this, from, to),
                 crate::webapi::normalize_blob_type(&raw_type),
                 None,
             ))
@@ -22367,7 +22439,10 @@ fn webapi_prop(_interp: &mut Interp, object: &Value, name: &str) -> Option<JsRes
             let Some(storage) = shared_bytes(&buffer) else {
                 return Err(type_error("encodeInto: destination has no buffer".into()));
             };
-            let mut window = vec![0u8; length];
+            // Only the bytes the text can produce: a tiny
+            // encodeInto a cap-sized destination must not
+            // allocate a destination-sized window.
+            let mut window = vec![0u8; length.min(text.len())];
             let (read, written) = crate::webapi::encode_into(&text, &mut window);
             {
                 let mut storage = storage.borrow_mut();
@@ -22827,13 +22902,19 @@ fn typed_method(kind: TypedKind, this: Value, name: &str) -> Option<JsResult<Val
             ))
         }),
         "slice" => Value::native("slice", move |_i, _t, args| {
-            let vals = values(&this);
+            // Range from the length first, read only the
+            // requested elements: `big.slice(0, 1)` must not
+            // materialize the whole view.
+            let length = typed_parts(&this).map(|p| p.3).unwrap_or(0);
             let (from, to) = crate::webapi::slice_range(
-                vals.len(),
+                length,
                 args.first().map(|v| v.to_number()),
                 args.get(1).map(|v| v.to_number()),
             );
-            Ok(rebuild(&vals[from..to]))
+            let vals: Vec<f64> = (from..to)
+                .map(|i| typed_element(&this, i).unwrap_or(0.0))
+                .collect();
+            Ok(rebuild(&vals))
         }),
         "fill" => Value::native("fill", move |_i, _t, args| {
             let value = args.first().map(|v| v.to_number()).unwrap_or(0.0);
@@ -22995,8 +23076,7 @@ fn typed_method(kind: TypedKind, this: Value, name: &str) -> Option<JsResult<Val
             })
         }
         "copyWithin" => Value::native("copyWithin", move |_i, _t, args| {
-            let vals = values(&this);
-            let len = vals.len();
+            let len = typed_parts(&this).map(|p| p.3).unwrap_or(0);
             let rel = |v: Option<&Value>, default: usize| match v {
                 None | Some(Value::Undefined) => default,
                 Some(v) => {
@@ -23012,8 +23092,14 @@ fn typed_method(kind: TypedKind, this: Value, name: &str) -> Option<JsResult<Val
             let start = rel(args.get(1), 0);
             let end = rel(args.get(2), len);
             let count = end.saturating_sub(start).min(len.saturating_sub(target));
-            for i in 0..count {
-                typed_write(&this, target + i, vals[start + i]);
+            // Snapshot only the copied range (preserving
+            // overlap semantics): `copyWithin(0, 0, 1)` on a
+            // cap-sized view copies one element, not the view.
+            let snapshot: Vec<f64> = (0..count)
+                .map(|i| typed_element(&this, start + i).unwrap_or(0.0))
+                .collect();
+            for (i, value) in snapshot.into_iter().enumerate() {
+                typed_write(&this, target + i, value);
             }
             Ok(this.clone())
         }),
@@ -23034,9 +23120,8 @@ fn typed_method(kind: TypedKind, this: Value, name: &str) -> Option<JsResult<Val
                 _ => IterKind::Values,
             };
             Value::native(name, move |_i, _t, _a| {
-                let vals: Vec<Value> = values(&this).into_iter().map(Value::Num).collect();
                 Ok(make_iterator(
-                    IterSource::Snapshot(vals, iter_kind),
+                    IterSource::Typed(this.clone(), iter_kind),
                     "Array Iterator",
                 ))
             })
@@ -28717,6 +28802,74 @@ mod tests {
             text.contains(
                 "from=RangeError map=RangeError/0 over=RangeError ctor=RangeError \
                  like=7,8,9 mapped=10,20 sum=58000 idx=0 last=1048575 oob=undefined"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn remy_2614_small_result_reads_do_not_copy_the_view() {
+        // Small/early-exit sinks over a cap-sized view must
+        // range first and read only what they return: typed
+        // slice/copyWithin, keys/values/entries and the
+        // default iterator, ArrayBuffer/Blob slice and
+        // transfer, JSON.stringify under its string cap, and
+        // destructuring. The loop is the bounded-work pin:
+        // with whole-view copies each iteration copied 1M
+        // elements several times over, so 1,000 iterations
+        // were billions of element copies from a few thousand
+        // script steps.
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const big = new Uint8Array(1048576);
+            big[0] = 7;
+            big[1] = 8;
+            big[1048575] = 9;
+            const blob = new Blob([big]);
+            let sum = 0;
+            for (let i = 0; i < 1000; i++) {
+              sum += big.slice(0, 1)[0] + big.values().next().value
+                   + big.keys().next().value
+                   + big.buffer.slice(0, 1).byteLength;
+              const [x] = big;
+              sum += x;
+              for (const v of big) { sum += v; break; }
+              sum += blob.slice(0, 1).size + big.buffer.transfer(1).byteLength;
+            }
+            out.push("sum=" + sum);
+            big.copyWithin(0, 0, 1);
+            out.push("cw0=" + big[0]);
+            const small = new Uint8Array([1, 2, 3, 4]);
+            small.copyWithin(1, 0, 3);
+            out.push("cw=" + small.join(","));
+            const back = new Uint8Array([1, 2, 3, 4]);
+            back.copyWithin(0, 2);
+            out.push("cw2=" + back.join(","));
+            out.push("slice=" + big.slice(-2).join(","),
+                     "entries=" + big.entries().next().value.join(":"),
+                     "json=" + JSON.stringify(new Uint8Array([7, 8])));
+            try { JSON.stringify(big); out.push("jsonbig=no-throw"); }
+            catch (e) { out.push("jsonbig=" + e.name); }
+            try { Array.from(big); out.push("from=no-throw"); }
+            catch (e) { out.push("from=" + e.name); }
+            const [first, ...rest] = new Uint8Array([5, 6, 7]);
+            out.push("rest=" + first + "/" + rest.join(","));
+            const live = new Uint8Array([1, 2, 3]);
+            const it = live.values();
+            it.next();
+            live[1] = 99;
+            out.push("live=" + it.next().value);
+            document.getElementById("h").textContent = out.join(" ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "sum=31000 cw0=7 cw=1,1,2,3 cw2=3,4,3,4 slice=0,9 \
+                 entries=0:7 json={\"0\":7,\"1\":8} jsonbig=RangeError \
+                 from=RangeError rest=5/6,7 live=99"
             ),
             "{text}"
         );
