@@ -106,6 +106,18 @@ pub fn escape_percent_field(s: &str) -> String {
         .replace('\r', "%0D")
 }
 
+/// Last line of command output for an error message, trimmed;
+/// `"no output"` when the text is empty or whitespace only,
+/// exactly as the local copies behaved.
+pub fn last_line_or_no_output(text: &str) -> String {
+    text.trim()
+        .lines()
+        .last()
+        .unwrap_or("no output")
+        .trim()
+        .to_string()
+}
+
 /// Lowercase hex encoding, two digits per byte.
 pub fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -862,12 +874,13 @@ mod tests {
         canonical_usize_option, clamp_boundary, clean_line, escape_colon_equals_field,
         escape_field, escape_field_replace_chain, escape_percent_field, escape_pipe_comma_field,
         escape_pipe_field, find_bytes, finite_clamp, finite_in, fold_line, hex_encode, hex_val,
-        is_format_char, is_word_char, json_quote, money, nonnegative, on_off, one_of_field,
-        pad_align, parse_bool, parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
-        parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, positive, reject_duplicate,
-        skip_ws, truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode,
-        utf8_len, valid_object_path, valid_record_text, valid_record_text_short, valid_store_text,
-        valid_store_text_short, wide, write_json_string, yes_no_field,
+        is_format_char, is_word_char, json_quote, last_line_or_no_output, money, nonnegative,
+        on_off, one_of_field, pad_align, parse_bool, parse_canonical_u64_field,
+        parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
+        plain_uint, positive, reject_duplicate, skip_ws, truncate_bytes, truncate_bytes_string,
+        unescape_field, unhex, url_encode, utf8_len, valid_object_path, valid_record_text,
+        valid_record_text_short, valid_store_text, valid_store_text_short, wide, write_json_string,
+        yes_no_field,
     };
 
     #[test]
@@ -1521,6 +1534,19 @@ mod tests {
         assert_eq!(escape_percent_field("100%"), "100%25");
         assert_eq!(escape_percent_field("%09"), "%2509");
         assert_eq!(escape_percent_field("a:b=c|d,e"), "a:b=c|d,e");
+    }
+
+    #[test]
+    fn last_line_or_no_output_pins_trim_and_fallback() {
+        assert_eq!(last_line_or_no_output(""), "no output");
+        assert_eq!(last_line_or_no_output("  \n\t \n"), "no output");
+        assert_eq!(last_line_or_no_output("only"), "only");
+        assert_eq!(last_line_or_no_output("first\n  last  \n"), "last");
+        assert_eq!(last_line_or_no_output("first\r\nsecond\r\n"), "second");
+        assert_eq!(
+            last_line_or_no_output("\n\n  spaced line \n\n"),
+            "spaced line"
+        );
     }
 
     #[test]
