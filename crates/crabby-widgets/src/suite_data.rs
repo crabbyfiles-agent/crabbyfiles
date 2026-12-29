@@ -1237,16 +1237,18 @@ pub fn parse_calendar_ics(
                 end_seen = true;
                 if duration_seen {
                     // DTEND and DURATION together are
-                    // conflicting evidence (proof17).
+                    // conflicting evidence (proof17), in
+                    // either order.
                     cancelled = true;
+                    ambiguous = true;
                 }
                 end = parse_dtstart(params, value, offset_min);
                 if end.is_none() {
                     // Present but unparseable end is
                     // incoherent evidence: drop the event.
-                    // `ambiguous` too, so a later
-                    // STATUS:CONFIRMED cannot resurrect it
-                    // by clearing `cancelled`.
+                    // `cancelled` is sticky (STATUS only
+                    // ever adds to it), so a later
+                    // STATUS:CONFIRMED cannot resurrect it.
                     cancelled = true;
                     ambiguous = true;
                 }
@@ -1310,8 +1312,15 @@ pub fn parse_calendar_ics(
                 // First status wins (both sides): a forged
                 // STATUS:CONFIRMED cannot un-cancel, nor a
                 // forged CANCELLED hide a confirmed event.
+                // STATUS may only add a cancellation, never
+                // clear one: conflicting evidence seen
+                // before it (over-long/duplicate UID,
+                // duplicate or unparseable DTEND/DURATION,
+                // DTEND+DURATION) already dropped the
+                // event, and drops are order-independent
+                // (remy_2610).
                 status_seen = true;
-                cancelled = value.trim().eq_ignore_ascii_case("CANCELLED");
+                cancelled |= value.trim().eq_ignore_ascii_case("CANCELLED");
             }
             // Duplicate STATUS is conflicting evidence: a
             // later CANCELLED must not be hidden by
@@ -2188,6 +2197,70 @@ mod hostile_suite_data_tests {
             "x".repeat(100_000)
         );
         let s = parse_calendar_ics(&text, NOW, OFFSET).unwrap();
+        assert_eq!(s.total_events, 0);
+        assert!(s.upcoming.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod remy_2610_tests {
+    use super::*;
+    const NOW: i64 = 1_797_372_330;
+    const OFFSET: i32 = -300;
+
+    fn event(body: &str) -> CalendarSummary {
+        let text = format!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Meet\n\
+             DTSTART:20261220T120000Z\n{body}END:VEVENT\nEND:VCALENDAR\n"
+        );
+        parse_calendar_ics(&text, NOW, OFFSET).expect("calendar")
+    }
+
+    #[test]
+    fn remy_2610_conflicting_evidence_drop_is_order_independent() {
+        // An over-long UID drops the event whether or not
+        // STATUS follows it: STATUS:CONFIRMED must not
+        // clear a cancellation set by conflicting
+        // evidence and resurrect the event in the total.
+        let overlong_uid = format!("UID:{}\n", "u".repeat(5000));
+        for body in [
+            overlong_uid.clone(),
+            format!("{overlong_uid}STATUS:CONFIRMED\n"),
+            format!("STATUS:CONFIRMED\n{overlong_uid}"),
+        ] {
+            let s = event(&body);
+            assert_eq!(s.total_events, 0, "over-long UID counted: {body:.40}");
+            assert!(s.upcoming.is_empty());
+        }
+        // Same class, every other conflicting-evidence
+        // drop, in both orders against STATUS:CONFIRMED.
+        for fragment in [
+            "UID:first\nUID:second\n",
+            "DTEND:20261220T130000Z\nDTEND:20261220T140000Z\n",
+            "DTEND:garbage\n",
+            "DURATION:PT1H\nDURATION:PT2H\n",
+            "DURATION:banana\n",
+            "DTEND:20261220T130000Z\nDURATION:PT1H\n",
+            "DURATION:PT1H\nDTEND:20261220T130000Z\n",
+        ] {
+            for body in [
+                fragment.to_string(),
+                format!("{fragment}STATUS:CONFIRMED\n"),
+                format!("STATUS:CONFIRMED\n{fragment}"),
+            ] {
+                let s = event(&body);
+                assert_eq!(s.total_events, 0, "dropped event counted: {body:?}");
+                assert!(s.upcoming.is_empty(), "dropped event upcoming: {body:?}");
+            }
+        }
+        // Benign neighbours stand: confirmed and tentative
+        // events count and list; cancelled counts nowhere.
+        for status in ["STATUS:CONFIRMED\n", "STATUS:TENTATIVE\n", ""] {
+            let s = event(status);
+            assert_eq!(s.total_events, 1, "benign event lost: {status:?}");
+            assert_eq!(s.upcoming.len(), 1, "benign event unlisted: {status:?}");
+        }
+        let s = event("STATUS:CANCELLED\n");
         assert_eq!(s.total_events, 0);
         assert!(s.upcoming.is_empty());
     }

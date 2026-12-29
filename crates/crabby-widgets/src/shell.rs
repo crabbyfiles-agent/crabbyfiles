@@ -471,14 +471,18 @@ pub fn board_health(board: &Board) -> BoardHealth {
             .filter(|w| {
                 w.kind == WidgetKind::Notes
                     // Bounded emptiness scan: trim() walked
-                    // a forged megabyte note whole. A note
-                    // whose first 16k chars are whitespace
-                    // is empty at the 280-char card cap.
-                    && w.config
-                        .note
-                        .chars()
-                        .take(16_384)
-                        .all(|c| c.is_whitespace())
+                    // a forged megabyte note whole. Empty
+                    // is only proven when the whole note
+                    // was examined within the budget and
+                    // is whitespace: an all-whitespace
+                    // prefix with unexamined chars beyond
+                    // it is unknown (content may follow),
+                    // never reported empty (remy_2610).
+                    && {
+                        let mut chars = w.config.note.chars();
+                        chars.by_ref().take(16_384).all(|c| c.is_whitespace())
+                            && chars.next().is_none()
+                    }
                     && w.config.todos.is_empty()
             })
             .map(|w| w.id)
@@ -1114,7 +1118,9 @@ mod hostile_shell_tests {
         }
         let health = board_health(&board);
         assert_eq!(health.duplicate_titles, ["Same"]);
-        assert_eq!(health.empty_notes_ids.len(), 3);
+        // 100k-space notes exceed the examined budget:
+        // unknown, not proven empty (remy_2610).
+        assert!(health.empty_notes_ids.is_empty());
     }
 
     #[test]
@@ -1131,5 +1137,67 @@ mod hostile_shell_tests {
             scroll_offset_for_row(9, 1, 10, f32::MAX, 8.0, 200.0, 0.0),
             0.0
         );
+    }
+}
+
+#[cfg(test)]
+mod remy_2610_tests {
+    use super::*;
+    use crate::model::{TodoItem, WidgetConfig, WidgetInstance};
+
+    fn health_for_notes(notes: Vec<(String, Vec<TodoItem>)>) -> BoardHealth {
+        let mut board = Board::new();
+        for (i, (note, todos)) in notes.into_iter().enumerate() {
+            let mut w = WidgetInstance::new(i as u64 + 1, WidgetKind::Notes);
+            w.config = WidgetConfig {
+                note,
+                todos,
+                ..Default::default()
+            };
+            board.widgets.push(w);
+        }
+        board_health(&board)
+    }
+
+    #[test]
+    fn remy_2610_bounded_scan_never_proves_empty_beyond_budget() {
+        // Content after 20,000 spaces stands: the bounded
+        // scan cannot call it empty. A megabyte of pure
+        // whitespace is likewise unknown, not proven
+        // empty; one char past the budget is already
+        // unexamined.
+        for note in [
+            format!("{}real content", " ".repeat(20_000)),
+            " ".repeat(1_000_000),
+            " ".repeat(16_385),
+            format!("{}\u{2003}", " ".repeat(16_384)),
+        ] {
+            let health = health_for_notes(vec![(note, Vec::new())]);
+            assert!(
+                health.empty_notes_ids.is_empty(),
+                "over-budget note reported empty"
+            );
+        }
+        // Genuinely empty, short-whitespace, and
+        // exactly-at-budget whitespace notes are proven
+        // empty and still reported.
+        for note in [String::new(), "  \n\t ".to_string(), " ".repeat(16_384)] {
+            let health = health_for_notes(vec![(note, Vec::new())]);
+            assert_eq!(health.empty_notes_ids, [1]);
+        }
+        // Benign neighbours stand: content within the
+        // budget, and an empty note with to-dos, are not
+        // empty notes.
+        let health = health_for_notes(vec![
+            ("hello".to_string(), Vec::new()),
+            (
+                String::new(),
+                vec![TodoItem {
+                    text: "a".to_string(),
+                    done: false,
+                }],
+            ),
+        ]);
+        assert!(health.empty_notes_ids.is_empty());
     }
 }
