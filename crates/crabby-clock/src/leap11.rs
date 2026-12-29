@@ -27,7 +27,6 @@
 //! heuristics, not measurements of any person.
 
 use crate::planner::CivilDate;
-use crate::time::{MAX_OFFSET_MIN, MIN_OFFSET_MIN};
 
 /// Most participants in one fairness plan.
 pub const MAX_FAIRNESS_PARTICIPANTS: usize = 64;
@@ -54,7 +53,7 @@ pub const MAX_MOON_PHASES: usize = 256;
 pub const MAX_ANNOUNCE_CHARS: usize = 256;
 
 fn valid_offset(offset_min: i32) -> bool {
-    (MIN_OFFSET_MIN..=MAX_OFFSET_MIN).contains(&offset_min)
+    crate::time::valid_offset_min(offset_min)
 }
 
 fn finite_in(v: f64, lo: f64, hi: f64) -> bool {
