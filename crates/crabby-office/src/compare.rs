@@ -219,8 +219,15 @@ fn sigs(doc: &Document, label: &str) -> Result<Vec<BlockSig>, String> {
     for block in &doc.blocks {
         let over = match block {
             Block::Para(p) => p.runs.iter().any(|r| charge(&r.text, &mut chars)),
+            // Charge max(cells, 1) per row: an empty row
+            // still materialises its newline in the
+            // signature, so millions of empty rows must
+            // not bypass the cap.
             Block::Table(t) => t.cells.iter().any(|row| {
-                row.iter().any(|cell| {
+                row.is_empty() && {
+                    chars += 1;
+                    chars > MAX_COMPARE_CHARS
+                } || row.iter().any(|cell| {
                     chars += 1; // separator / cell slot
                     chars > MAX_COMPARE_CHARS || charge(cell, &mut chars)
                 })
@@ -1026,5 +1033,29 @@ mod tests {
         tb.cells = vec![vec!["x".into()]];
         b.blocks = vec![Block::Table(tb)];
         assert!(!compare_documents(&a, &b).unwrap().is_identical());
+    }
+
+    #[test]
+    fn remy_2532_empty_table_rows_charge_against_char_cap() {
+        // One block, no cells at all: each empty row still
+        // costs its signature newline, so MAX+1 empty rows
+        // refuse instead of materialising an unbounded
+        // signature past the char cap.
+        let mut a = Document::new("a");
+        let mut ta = crate::writer::Table::new(1, 1);
+        ta.cells = vec![Vec::new(); MAX_COMPARE_CHARS + 1];
+        a.blocks = vec![Block::Table(ta)];
+        let err = compare_documents(&a, &doc(&["x"])).unwrap_err();
+        assert!(err.contains("compare cap"), "{err}");
+        // Exactly at the cap is accepted (identical docs).
+        let mut b = Document::new("b");
+        let mut tb = crate::writer::Table::new(1, 1);
+        tb.cells = vec![Vec::new(); MAX_COMPARE_CHARS];
+        b.blocks = vec![Block::Table(tb)];
+        let mut c = Document::new("c");
+        let mut tc = crate::writer::Table::new(1, 1);
+        tc.cells = vec![Vec::new(); MAX_COMPARE_CHARS];
+        c.blocks = vec![Block::Table(tc)];
+        assert!(compare_documents(&b, &c).unwrap().is_identical());
     }
 }

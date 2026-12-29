@@ -394,6 +394,45 @@ impl RepairPlan {
     }
 }
 
+/// Per-snapshot rel-path -> file-entry indexes for the repair
+/// donor search, built lazily: a snapshot's index is created
+/// only when the newest-first search first reaches that
+/// snapshot, then cached for the remaining damaged files.
+/// Planning a healthy snapshot (or one whose damage is all
+/// symlinks/unlisted) therefore builds no sibling index at
+/// all, instead of hashing every file of every snapshot up
+/// front. Duplicate rel-paths keep the first entry
+/// (`or_insert`), matching `SnapshotManifest::get`.
+struct SiblingFileIndexes<'a> {
+    snapshots: &'a [SnapshotInfo],
+    cache: Vec<Option<HashMap<&'a str, &'a crate::FileEntry>>>,
+}
+
+impl<'a> SiblingFileIndexes<'a> {
+    fn new(snapshots: &'a [SnapshotInfo]) -> Self {
+        Self {
+            snapshots,
+            cache: (0..snapshots.len()).map(|_| None).collect(),
+        }
+    }
+
+    fn get(&mut self, idx: usize) -> &HashMap<&'a str, &'a crate::FileEntry> {
+        let files: &'a [crate::FileEntry] = &self.snapshots[idx].manifest.files;
+        self.cache[idx].get_or_insert_with(|| {
+            let mut index = HashMap::with_capacity(files.len());
+            for file in files {
+                index.entry(file.rel_path.as_str()).or_insert(file);
+            }
+            index
+        })
+    }
+
+    #[cfg(test)]
+    fn built_count(&self) -> usize {
+        self.cache.iter().filter(|index| index.is_some()).count()
+    }
+}
+
 /// Plan (never perform) repair of one snapshot of `job`.
 ///
 /// Donors are searched newest-first among the job's other snapshots
@@ -443,16 +482,14 @@ pub fn plan_repair(job: &BackupJob, snapshot_id: &str) -> Result<RepairPlan> {
         .iter()
         .map(|l| (l.rel_path.as_str(), l))
         .collect();
-    let sibling_files: Vec<std::collections::HashMap<&str, &crate::FileEntry>> = snapshots
-        .iter()
-        .map(|s| {
-            s.manifest
-                .files
-                .iter()
-                .map(|f| (f.rel_path.as_str(), f))
-                .collect()
-        })
-        .collect();
+    // Lazy per-sibling indexes (see SiblingFileIndexes): with
+    // no damage there is no donor search, so pass no snapshots
+    // and build nothing at all.
+    let mut sibling_files = SiblingFileIndexes::new(if damaged.is_empty() {
+        &[]
+    } else {
+        &snapshots
+    });
     for rel in damaged {
         if let Some(link) = target_links.get(rel).copied() {
             plan.symlinks_to_recreate.push(link.clone());
@@ -465,11 +502,14 @@ pub fn plan_repair(job: &BackupJob, snapshot_id: &str) -> Result<RepairPlan> {
             continue;
         };
         let mut donor: Option<RepairAction> = None;
-        for (sibling, files) in snapshots.iter().zip(&sibling_files).rev() {
+        // Newest sibling first; each index builds on first
+        // reach and is cached for later damaged files.
+        for idx in (0..snapshots.len()).rev() {
+            let sibling = &snapshots[idx];
             if sibling.id == snapshot_id {
                 continue;
             }
-            let Some(candidate) = files.get(rel).copied() else {
+            let Some(candidate) = sibling_files.get(idx).get(rel).copied() else {
                 continue;
             };
             if candidate.sha256_hex != entry.sha256_hex || candidate.size != entry.size {
@@ -1136,6 +1176,48 @@ mod tests {
         assert_eq!(got.size, 10);
         assert_eq!(got.sha256_hex, "aa".repeat(32));
         assert!(manifest.get("0/absent").is_none());
+    }
+
+    #[test]
+    fn remy_2532_sibling_index_lazy_cached_and_first_wins() {
+        let snaps = vec![
+            snap(
+                "s1",
+                100,
+                None,
+                vec![entry("0/a", 10, "aa"), entry("0/a", 99, "bb")],
+            ),
+            snap("s2", 200, Some("s1"), vec![entry("0/b", 5, "cc")]),
+            snap("s3", 300, Some("s2"), vec![entry("0/c", 7, "dd")]),
+        ];
+        let mut indexes = SiblingFileIndexes::new(&snaps);
+        assert_eq!(indexes.built_count(), 0, "nothing built up front");
+        // Newest-first donor search reaches s3 first: only its
+        // index builds, and a repeat lookup reuses the cache.
+        assert_eq!(indexes.get(2).get("0/c").unwrap().size, 7);
+        assert_eq!(indexes.built_count(), 1);
+        let cached = indexes.get(2) as *const _;
+        assert!(std::ptr::eq(cached, indexes.get(2)));
+        assert_eq!(indexes.built_count(), 1);
+        // Duplicate rel-path in a sibling: first entry wins,
+        // agreeing with SnapshotManifest::get.
+        let dup = indexes.get(0).get("0/a").unwrap();
+        assert_eq!(dup.size, 10);
+        assert_eq!(dup.sha256_hex, "aa".repeat(32));
+        // s2 was never reached, so its index was never built.
+        assert_eq!(indexes.built_count(), 2);
+    }
+
+    #[test]
+    fn remy_2532_repair_plan_without_damage_is_empty() {
+        // No damaged files: planning proposes nothing and
+        // reports nothing unrecoverable (and, per the lazy
+        // index above, builds no sibling index to do it).
+        let (_tmp, job, _first, second) = two_snapshot_job();
+        let plan = plan_repair(&job, &second).unwrap();
+        assert!(plan.actions.is_empty(), "{}", plan.summary());
+        assert!(plan.unrecoverable.is_empty(), "{}", plan.summary());
+        assert!(plan.is_fully_repairable());
     }
 
     #[test]

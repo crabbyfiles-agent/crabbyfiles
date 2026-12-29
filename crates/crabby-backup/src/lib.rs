@@ -1478,9 +1478,16 @@ impl SnapshotManifest {
                         return Err(bad("parent needs exactly one id"));
                     }
                     // Raw "-" is the sentinel; "%2D" is a
-                    // real parent id of "-".
+                    // real parent id of "-" (the writer's
+                    // one special spelling, handled here
+                    // before uncap: unescape stays strict
+                    // and rejects "%2D" everywhere else).
+                    // A real id of "%2D" escapes to
+                    // "%252D", so the two stay distinct.
                     m.parent_id = if parts[1] == "-" {
                         None
+                    } else if parts[1] == "%2D" {
+                        Some("-".to_string())
                     } else {
                         Some(uncap(parts[1], 256)?)
                     };
@@ -13881,6 +13888,39 @@ mod hardlink_tests {
             SnapshotManifest::from_text(&ok).unwrap().files[0].rel_path,
             "a%b.txt"
         );
+    }
+
+    #[test]
+    fn remy_2532_parent_dash_id_round_trips_distinctly() {
+        // "-" is the no-parent sentinel, so the writer spells a
+        // real parent id of "-" as "%2D" and the parser must
+        // accept exactly that spelling back; a real id of
+        // "%2D" escapes to "%252D" and stays distinct.
+        let base = "crabby-backup-manifest\t1\nsnapshot\ts1\njob\tj\tJ\ncreated\t1\nparent\t-\nsource\t/src\n";
+        let mut m = SnapshotManifest::from_text(base).unwrap();
+        assert_eq!(m.parent_id, None);
+        for (parent, raw) in [
+            (None, "parent\t-\n"),
+            (Some("-"), "parent\t%2D\n"),
+            (Some("%2D"), "parent\t%252D\n"),
+        ] {
+            m.parent_id = parent.map(str::to_string);
+            let text = m.to_text();
+            assert!(text.contains(raw), "{parent:?}: {text:?}");
+            assert_eq!(
+                SnapshotManifest::from_text(&text)
+                    .unwrap()
+                    .parent_id
+                    .as_deref(),
+                parent,
+                "{parent:?}"
+            );
+        }
+        // "%2D" is special only as the whole parent field: the
+        // writer never escapes a "-" inside a longer id, so an
+        // embedded spelling is still non-canonical.
+        let bad = base.replace("parent\t-", "parent\tx%2Dy");
+        assert!(SnapshotManifest::from_text(&bad).is_err());
     }
 
     #[test]

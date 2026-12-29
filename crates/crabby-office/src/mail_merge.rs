@@ -34,9 +34,13 @@ pub const MAX_LABEL_CHARS: usize = 96;
 /// template repeating one placeholder 20,000 times renders
 /// 10M chars from a 500-char cell.
 pub const MAX_RENDERED_CHARS: usize = 1_000_000;
-/// Most characters a field-mapping spec may hold (64 fields
-/// of at most 64+1+64 chars plus separators, with slack).
-pub const MAX_MAPPING_SPEC_CHARS: usize = 8_192;
+/// Most characters a field-mapping spec may hold: the
+/// maximal legal spec is 64 mappings of a 64-char field, a
+/// space, `=`, a space (trimming accepts spaces around
+/// `=`), and a 64-char column, joined by 63 commas:
+/// 64 * (64 + 1 + 1 + 1 + 64) + 63 = 8_447. A smaller cap
+/// would refuse that legal spec.
+pub const MAX_MAPPING_SPEC_CHARS: usize = MAX_FIELDS * (64 + 1 + 1 + 1 + 64) + (MAX_FIELDS - 1);
 
 /// Bounded echo for error messages: a hostile field/column
 /// name must not be copied whole into the refusal.
@@ -387,6 +391,21 @@ enum Segment<'a> {
     Field { name: &'a str, column: usize },
 }
 
+/// A resolved template plus the template-invariant parts
+/// of the rendered-size calculation, computed once:
+/// literal character count and, per distinct source
+/// column, the total placeholder occurrences and the
+/// total `[missing: field]` marker characters they would
+/// render for an empty value. Per record only the
+/// distinct columns (at most MAX_COLUMNS) are consulted,
+/// never every segment again.
+struct ResolvedTemplate<'a> {
+    segments: Vec<Segment<'a>>,
+    literal_chars: usize,
+    /// (column, occurrences, missing-marker chars total)
+    column_occs: Vec<(usize, usize, usize)>,
+}
+
 /// Parse a template once, resolving each placeholder to its
 /// column index. Error order matches the old per-record
 /// scan exactly: stray/unclosed placeholder, unmapped
@@ -401,7 +420,7 @@ fn resolve_template<'a>(
     template: &'a str,
     source: &MergeSource,
     mapping: &FieldMapping,
-) -> Result<Vec<Segment<'a>>, String> {
+) -> Result<ResolvedTemplate<'a>, String> {
     // Preview/plan reach here without template_fields, so
     // the template cap binds here too.
     if template.chars().take(MAX_TEMPLATE_CHARS + 1).count() > MAX_TEMPLATE_CHARS {
@@ -463,45 +482,49 @@ fn resolve_template<'a>(
         segments.push(Segment::Field { name, column: idx });
         rest = &after[close + 2..];
     }
-    Ok(segments)
-}
-
-/// Exact rendered character count for one record, computed
-/// arithmetically from segment occurrence counts. Rendering
-/// to measure (the old plan_merge) copies the full output
-/// per record, so placeholder repetition amplifies a
-/// cap-legal template/cell/record set into gigabytes of
-/// discarded copying.
-fn rendered_chars(segments: &[Segment<'_>], row: &[String]) -> usize {
-    let mut total = 0usize;
-    // (column, marker chars) -> occurrences; a missing value
-    // renders its marker once per occurrence.
-    let mut field_occs: Vec<(usize, usize, usize)> = Vec::new();
-    for segment in segments {
+    let mut literal_chars = 0usize;
+    let mut column_occs: Vec<(usize, usize, usize)> = Vec::new();
+    for segment in &segments {
         match segment {
             Segment::Literal(text) => {
-                total = total.saturating_add(text.chars().count());
+                literal_chars = literal_chars.saturating_add(text.chars().count());
             }
             Segment::Field { name, column } => {
                 let marker_chars = "[missing: ]".chars().count() + name.chars().count();
-                match field_occs
-                    .iter_mut()
-                    .find(|(c, m, _)| c == column && *m == marker_chars)
-                {
-                    Some((_, _, occ)) => *occ += 1,
-                    None => field_occs.push((*column, marker_chars, 1)),
+                match column_occs.iter_mut().find(|(c, _, _)| c == column) {
+                    Some((_, occ, markers)) => {
+                        *occ += 1;
+                        *markers = markers.saturating_add(marker_chars);
+                    }
+                    None => column_occs.push((*column, 1, marker_chars)),
                 }
             }
         }
     }
-    for (column, marker_chars, occ) in field_occs {
-        let value = &row[column];
-        let per = if value.trim().is_empty() {
-            marker_chars
+    Ok(ResolvedTemplate {
+        segments,
+        literal_chars,
+        column_occs,
+    })
+}
+
+/// Exact rendered character count for one record, from
+/// the precomputed literal/occurrence totals: only the
+/// distinct mapped columns are measured per record.
+/// Rendering to measure (the old plan_merge) copies the
+/// full output per record, so placeholder repetition
+/// amplifies a cap-legal template/cell/record set into
+/// gigabytes of discarded copying.
+fn rendered_chars(template: &ResolvedTemplate<'_>, row: &[String]) -> usize {
+    let mut total = template.literal_chars;
+    for (column, occ, marker_chars) in &template.column_occs {
+        let value = &row[*column];
+        let add = if value.trim().is_empty() {
+            *marker_chars
         } else {
-            value.chars().count()
+            value.chars().count().saturating_mul(*occ)
         };
-        total = total.saturating_add(per.saturating_mul(occ));
+        total = total.saturating_add(add);
     }
     total
 }
@@ -564,15 +587,15 @@ pub fn preview_record(
         )
     })?;
     check_row_shape(source, row)?;
-    let segments = resolve_template(template, source, mapping)?;
-    let rendered = rendered_chars(&segments, row);
+    let resolved = resolve_template(template, source, mapping)?;
+    let rendered = rendered_chars(&resolved, row);
     if rendered > MAX_RENDERED_CHARS {
         return Err(format!(
             "mail-merge rendered record is {rendered} chars, over the {MAX_RENDERED_CHARS} rendered cap; refusing"
         ));
     }
     Ok(render_segments(
-        &segments,
+        &resolved.segments,
         row,
         rendered.min(MAX_RENDERED_CHARS),
     ))
@@ -638,7 +661,7 @@ pub fn plan_merge(
     // template/mapping error and error precedence per
     // record (preview, then missing, then name field) is
     // unchanged; each is computed once, not per record.
-    let mut segments: Option<Vec<Segment<'_>>> = None;
+    let mut segments: Option<ResolvedTemplate<'_>> = None;
     let mut pair_columns: Option<Vec<usize>> = None;
     let mut name_column: Option<Result<usize, String>> = None;
     if source.records.len() > MAX_RECORDS {
@@ -1352,5 +1375,58 @@ mod tests {
         };
         assert!(preview_record("{{b}}", &ragged, &mapping2, 0).is_err());
         assert!(plan_merge("{{b}}", &ragged, &mapping2, None).is_err());
+    }
+
+    #[test]
+    fn remy_2532_maximal_mapping_spec_and_rendered_grouping() {
+        // Maximal legal spec: 64 fields of 64 chars, spaces
+        // around '=', one 64-char column, comma separators.
+        // It must fit the cap exactly; one more char refuses.
+        let fields: Vec<String> = (0..MAX_FIELDS)
+            .map(|i| format!("f{i:02}{}", "x".repeat(61)))
+            .collect();
+        assert!(fields.iter().all(|f| f.chars().count() == 64));
+        let column = format!("c{}", "y".repeat(63));
+        let template = fields
+            .iter()
+            .map(|f| format!("{{{{{f}}}}}"))
+            .collect::<Vec<_>>()
+            .join("");
+        let source = MergeSource {
+            columns: vec![column.clone()],
+            records: vec![vec!["v".into()]],
+        };
+        let spec = fields
+            .iter()
+            .map(|f| format!("{f} = {column}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(spec.chars().count(), MAX_MAPPING_SPEC_CHARS);
+        assert_eq!(MAX_MAPPING_SPEC_CHARS, 8_447);
+        let mapping = FieldMapping::resolve(&template, &source, &spec).unwrap();
+        assert_eq!(mapping.pairs.len(), MAX_FIELDS);
+        assert!(mapping.pairs.iter().all(|(_, c)| c == &column));
+        let err = FieldMapping::resolve(&template, &source, &format!("{spec} ")).unwrap_err();
+        assert!(err.contains("mapping spec over"), "{err}");
+
+        // Rendered size from precomputed literal/occurrence
+        // groups: two fields share one column, marker sizes
+        // differ by field-name length.
+        let source = MergeSource {
+            columns: vec!["a".into()],
+            records: vec![vec!["xy".into()], vec!["  ".into()]],
+        };
+        let mapping = FieldMapping {
+            pairs: vec![("a".into(), "a".into()), ("longer".into(), "a".into())],
+        };
+        let template = "L{{a}}{{longer}}{{a}}!";
+        assert_eq!(
+            preview_record(template, &source, &mapping, 0).unwrap(),
+            "Lxyxyxy!"
+        );
+        let missing = preview_record(template, &source, &mapping, 1).unwrap();
+        assert_eq!(missing, "L[missing: a][missing: longer][missing: a]!");
+        let plan = plan_merge(template, &source, &mapping, None).unwrap();
+        assert_eq!(plan.estimated_chars, 8 + missing.chars().count());
     }
 }

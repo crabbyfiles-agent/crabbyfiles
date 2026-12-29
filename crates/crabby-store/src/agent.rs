@@ -326,6 +326,37 @@ pub struct AgentApi {
     audit: Vec<AuditEntry>,
 }
 
+/// Parse an owned-apps CSV for bundle quote/plan.
+///
+/// The 8192-byte cap is the materialization bound: it is
+/// checked before collecting, and `take(8192)` can never
+/// truncate a non-empty entry inside that cap (each entry
+/// needs at least one byte plus a separator, so at most
+/// 4096 can fit). There is deliberately no entry-count
+/// refusal: a legitimate library easily exceeds any small
+/// count, and duplicates are deduped (first occurrence
+/// kept) before counting or quoting, so a repeated id is
+/// harmless rather than a refusal. Entry validity itself
+/// is still enforced by the bundle quote.
+fn parse_owned_csv(owned_csv: &str) -> Result<Vec<String>, String> {
+    if owned_csv.len() > 8192 {
+        return Err("owned list is too long; refusing".into());
+    }
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut owned: Vec<String> = Vec::new();
+    for entry in owned_csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(8192)
+    {
+        if seen.insert(entry) {
+            owned.push(entry.to_string());
+        }
+    }
+    Ok(owned)
+}
+
 impl AgentApi {
     pub fn new(
         pinned_key: Option<[u8; 32]>,
@@ -1002,22 +1033,7 @@ impl AgentApi {
         let bundle = bundles
             .get(bundle_id)
             .ok_or_else(|| "no such bundle recorded".to_string())?;
-        // Cap before collecting: a bundle has at most 20
-        // items, so owned ids past a small slack are useless
-        // and millions of csv entries must not materialize.
-        if owned_csv.len() > 8192 {
-            return Err("owned list is too long; refusing".into());
-        }
-        let owned: Vec<String> = owned_csv
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .take(65)
-            .map(|s| s.to_string())
-            .collect();
-        if owned.len() > 64 {
-            return Err("owned list has too many entries; refusing".into());
-        }
+        let owned = parse_owned_csv(owned_csv)?;
         let quote = bundle.quote(&owned)?;
         let lines = quote.lines();
         self.log(
@@ -1042,22 +1058,7 @@ impl AgentApi {
         let mut bundles = crate::bundles::load_bundles(&home)
             .map_err(|e| format!("refused: {e}"))?
             .unwrap_or_default();
-        // Cap before collecting: a bundle has at most 20
-        // items, so owned ids past a small slack are useless
-        // and millions of csv entries must not materialize.
-        if owned_csv.len() > 8192 {
-            return Err("owned list is too long; refusing".into());
-        }
-        let owned: Vec<String> = owned_csv
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .take(65)
-            .map(|s| s.to_string())
-            .collect();
-        if owned.len() > 64 {
-            return Err("owned list has too many entries; refusing".into());
-        }
+        let owned = parse_owned_csv(owned_csv)?;
         let quote = bundles.record_plan(bundle_id, &owned, now.max(0) as u64)?;
         crate::bundles::save_bundles(&home, &bundles)
             .map_err(|e| format!("could not save bundles: {e}"))?;
@@ -7148,6 +7149,143 @@ mod tests {
         let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
         assert!(names.contains(&"storage_measure"));
         assert!(names.contains(&"storage_clear_cache"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remy_2532_owned_csv_dedupes_and_allows_large_libraries() {
+        // 65 duplicates dedupe to one entry instead of
+        // refusing; a 100-app library passes whole (the
+        // bundle item last, so silent truncation would
+        // change the quote); only the byte cap refuses.
+        let dup_csv = vec!["com.crabbyfiles.notes"; 65].join(",");
+        assert_eq!(
+            parse_owned_csv(&dup_csv).unwrap(),
+            vec!["com.crabbyfiles.notes".to_string()]
+        );
+        let mut library: Vec<String> = (0..99).map(|i| format!("com.example.app{i}")).collect();
+        library.push("com.crabbyfiles.notes".into());
+        let library_csv = library.join(",");
+        assert!(library_csv.len() <= 8192);
+        assert_eq!(parse_owned_csv(&library_csv).unwrap(), library);
+        assert!(parse_owned_csv(&"a".repeat(8193)).is_err());
+
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-agent-remy2532-owned-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::bundles::save_bundles(&dir, &crate::bundles::Bundles::demo()).unwrap();
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(None, "stable", perms).with_store_home(dir.clone());
+        let single = api
+            .bundle_quote("crabby-essentials", "com.crabbyfiles.notes", 10)
+            .unwrap();
+        assert_eq!(
+            api.bundle_quote("crabby-essentials", &dup_csv, 11).unwrap(),
+            single
+        );
+        assert_eq!(
+            api.bundle_quote("crabby-essentials", &library_csv, 12)
+                .unwrap(),
+            single
+        );
+        // record_plan call site: same dedupe / large-library
+        // behaviour, and the recorded plan credits the
+        // last-listed owned item.
+        let dup_plan_csv = vec!["com.example.photo-editor"; 65].join(",");
+        api.bundle_plan("creator-pack", &dup_plan_csv, true, 13)
+            .unwrap();
+        api.bundle_plan("crabby-essentials", &library_csv, true, 14)
+            .unwrap();
+        let bundles = crate::bundles::load_bundles(&dir).unwrap().unwrap();
+        assert_eq!(bundles.plans.len(), 3);
+        assert_eq!(
+            bundles.plans[2].missing,
+            vec![
+                "com.crabbyfiles.mail".to_string(),
+                "com.crabbyfiles.calendar".to_string()
+            ]
+        );
+        // The 8192-byte cap still refuses at both sites.
+        let too_long = "a".repeat(8193);
+        assert!(api
+            .bundle_quote("crabby-essentials", &too_long, 15)
+            .unwrap_err()
+            .contains("too long"));
+        assert!(api
+            .bundle_plan("crabby-essentials", &too_long, true, 15)
+            .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remy_2532_round_trip_guards_write_checked_encoded_fixed_point() {
+        // All 15 save guards that re-encoded at write time:
+        // each must require the byte fixed point
+        // decode(&encoded).encode() == encoded in addition
+        // to semantic equality, and write the checked
+        // `encoded` binding exactly. Re-encoding a
+        // deterministic encode is behaviourally invisible,
+        // so pin the source shape per file.
+        let sources: [(&str, &str); 15] = [
+            ("addons", include_str!("addons.rs")),
+            ("bundle_depth", include_str!("bundle_depth.rs")),
+            ("detail_media", include_str!("detail_media.rs")),
+            ("dev_responses", include_str!("dev_responses.rs")),
+            (
+                "developer_verification",
+                include_str!("developer_verification.rs"),
+            ),
+            ("download_history", include_str!("download_history.rs")),
+            ("editorial", include_str!("editorial.rs")),
+            ("family_approvals", include_str!("family_approvals.rs")),
+            ("preorder", include_str!("preorder.rs")),
+            ("region_pricing", include_str!("region_pricing.rs")),
+            ("sandbox_grants", include_str!("sandbox_grants.rs")),
+            ("search_facets", include_str!("search_facets.rs")),
+            ("subscriptions", include_str!("subscriptions.rs")),
+            ("update_notes_diff", include_str!("update_notes_diff.rs")),
+            ("update_scheduling", include_str!("update_scheduling.rs")),
+        ];
+        for (name, source) in sources {
+            assert_eq!(
+                source.matches("round_trip.encode() == encoded").count(),
+                1,
+                "{name}: byte fixed-point guard"
+            );
+            assert_eq!(
+                source.matches("f.write_all(encoded.as_bytes())").count(),
+                1,
+                "{name}: writes checked encoded binding"
+            );
+            assert!(
+                !source.contains("write_all(book.encode")
+                    && !source.contains("write_all(detail.encode"),
+                "{name}: must not re-encode at write time"
+            );
+        }
+        // Behavioural representative: saved bytes are the
+        // checked encoding and a byte fixed point of decode.
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-agent-remy2532-roundtrip-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let book = crate::addons::AddonsBook::demo();
+        let path = crate::addons::save_addons(&dir, &book).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(saved, book.encode());
+        assert_eq!(
+            crate::addons::AddonsBook::decode(&saved).unwrap().encode(),
+            saved
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

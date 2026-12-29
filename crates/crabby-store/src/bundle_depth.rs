@@ -717,6 +717,10 @@ pub fn save_bundle_depth(dir: &Path, book: &BundleDepthBook) -> Result<PathBuf, 
     // encoded length, and spec-encoded fields containing
     // '|' pass validate but fail decode. Never replace a
     // good file with one the loader would refuse.
+    // Equality alone can be semantic (a version spelled
+    // 1.2 vs 1.2.0), so also require the byte fixed
+    // point, and write this checked `encoded` binding
+    // exactly rather than re-encoding at write time.
     let encoded = book.encode();
     if encoded.len() > MAX_BYTES {
         return Err(format!(
@@ -725,7 +729,7 @@ pub fn save_bundle_depth(dir: &Path, book: &BundleDepthBook) -> Result<PathBuf, 
         ));
     }
     match BundleDepthBook::decode(&encoded) {
-        Ok(round_trip) if round_trip == *book => {}
+        Ok(round_trip) if round_trip == *book && round_trip.encode() == encoded => {}
         Ok(_) => return Err("book does not round-trip; refusing to save".into()),
         Err(e) => return Err(format!("book is invalid; refusing to save: {e}")),
     }
@@ -755,8 +759,7 @@ pub fn save_bundle_depth(dir: &Path, book: &BundleDepthBook) -> Result<PathBuf, 
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
