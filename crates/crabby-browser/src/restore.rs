@@ -78,14 +78,20 @@ pub const MAX_FORM_VALUE_CHARS: usize = 4_096;
 /// names cap at 128 chars).
 const MAX_FORM_JUDGED_COMPONENT_BYTES: usize = 4_096;
 const MAX_FORM_JUDGED_TOTAL_BYTES: usize = 256 * 1024;
-/// Bound on confusable-wildcard DP work per judged field,
-/// in DP cells (joined chars x hint positions, summed over
-/// hints that pass the exact-frequency skip in
-/// `joined_contains_secret`). The estimate is charged
-/// before scanning, so a candidate/exact flood past the
-/// bound drops whole (fail closed, like the byte bounds
-/// above) instead of being scanned; wholly non-Latin
-/// labels skip every hint and never charge it.
+/// Bound on confusable-wildcard DP work per sanitize
+/// call, in DP cells (joined chars x hint positions,
+/// summed over hints that pass the exact-frequency skip
+/// in `joined_contains_secret` and over every field the
+/// call judges). The estimate is charged before scanning,
+/// so a candidate/exact flood past the bound drops whole
+/// (fail closed, like the byte bounds above) instead of
+/// being scanned, and later fields that would need DP
+/// work drop whole once the aggregate is exhausted;
+/// wholly non-Latin labels skip every hint and never
+/// charge it, and fields needing no DP work are still
+/// judged in full. A per-field bound alone would let an
+/// exact-rich flood multiply the bound by the field
+/// count under the total byte budget.
 const MAX_FORM_SECRET_DP_CELLS: usize = 256 * 1024;
 const MAX_RESTORE_BYTES: usize = 16 * 1024 * 1024;
 /// Default periodic snapshot cadence for the host scheduler.
@@ -558,7 +564,7 @@ fn confusable_candidate(c: char) -> bool {
 /// folding "pa\u{fb00}word" to "paffword" would mismatch
 /// the hint it visually spells, while the wildcard covers
 /// the one-or-two characters it stands in for.
-fn joined_contains_secret(joined: &str) -> bool {
+fn joined_contains_secret(joined: &str, dp_cells: &mut usize) -> bool {
     if SECRET_NAME_HINTS.iter().any(|h| joined.contains(h)) {
         return true;
     }
@@ -612,7 +618,6 @@ fn joined_contains_secret(joined: &str) -> bool {
             freq[*c as usize] += 1;
         }
     }
-    let mut dp_cells = 0usize;
     for hint in SECRET_NAME_HINTS {
         let hint = hint.as_bytes();
         let mut possible_exact = 0usize;
@@ -626,12 +631,16 @@ fn joined_contains_secret(joined: &str) -> bool {
         if possible_exact * 2 < hint.len() {
             continue;
         }
-        // Charge the scan before running it: past the
-        // work bound the field drops whole (fail closed)
-        // rather than stalling capture on a flood that is
-        // exact-rich enough to pass the skip above.
-        dp_cells += chars.len() * (hint.len() + 1);
-        if dp_cells > MAX_FORM_SECRET_DP_CELLS {
+        // Charge the scan before running it, against the
+        // aggregate budget shared by every field in this
+        // sanitize call: past the work bound the field
+        // drops whole (fail closed) rather than stalling
+        // capture on a flood that is exact-rich enough to
+        // pass the skip above, and the exhausted total
+        // makes later DP-needing fields drop on their
+        // first charge without scanning.
+        *dp_cells = dp_cells.saturating_add(chars.len() * (hint.len() + 1));
+        if *dp_cells > MAX_FORM_SECRET_DP_CELLS {
             return true;
         }
         // Single-pass alignment DP. best[j] = most exact
@@ -790,7 +799,11 @@ fn safe_form_kind(input_type: &str) -> Option<&'static str> {
         .find(|k| ty.eq_ignore_ascii_case(k))
 }
 
-fn field_is_form_safe(stored_name: &str, input: &FormFieldInput) -> Option<&'static str> {
+fn field_is_form_safe(
+    stored_name: &str,
+    input: &FormFieldInput,
+    dp_cells: &mut usize,
+) -> Option<&'static str> {
     if input.hidden || stored_name.is_empty() {
         return None;
     }
@@ -860,7 +873,7 @@ fn field_is_form_safe(stored_name: &str, input: &FormFieldInput) -> Option<&'sta
         .flat_map(|part| part.chars())
         .filter(|c| *c != ' ' && *c != '-')
         .collect();
-    if joined_contains_secret(&joined) {
+    if joined_contains_secret(&joined, dp_cells) {
         return None;
     }
     Some(kind)
@@ -880,6 +893,15 @@ pub fn sanitize_form_fields(inputs: &[FormFieldInput]) -> Vec<SafeFormField> {
     // already kept stay. An over-long component drops in
     // O(1) and charges only the overhead.
     let mut judged_bytes = 0usize;
+    // Aggregate confusable-wildcard DP budget for the
+    // whole call, charged per field in
+    // `joined_contains_secret`: exact-rich fields that
+    // each sit under a per-field bound cannot multiply
+    // the work by the field count. Once exhausted,
+    // later fields needing DP work drop whole (fail
+    // closed, fields already kept stay); fields needing
+    // none are still judged in full.
+    let mut dp_cells = 0usize;
     for input in inputs {
         if judged_bytes >= MAX_FORM_JUDGED_TOTAL_BYTES {
             break;
@@ -909,7 +931,7 @@ pub fn sanitize_form_fields(inputs: &[FormFieldInput]) -> Vec<SafeFormField> {
         if out.len() >= MAX_FORM_FIELDS && !out.iter().any(|f| f.name == name) {
             continue;
         }
-        let Some(kind) = field_is_form_safe(&name, input) else {
+        let Some(kind) = field_is_form_safe(&name, input, &mut dp_cells) else {
             continue;
         };
         let field = SafeFormField {
@@ -3025,6 +3047,59 @@ mod tests {
             ..Default::default()
         }]);
         assert!(mixed_flood.is_empty(), "{mixed_flood:?}");
+        // Aggregate bound: exact-rich fields each just
+        // under the per-field cell cap, multiplied to
+        // the total byte budget (225 duplicates, 1,080-
+        // char labels). The DP budget is per sanitize
+        // call, not per field, so the first field is
+        // scanned and kept and every later duplicate
+        // drops whole on the exhausted aggregate instead
+        // of replacing it (last-wins) after a full scan
+        // each.
+        let aggregate: Vec<FormFieldInput> = (0..225)
+            .map(|i| FormFieldInput {
+                name: "comment".into(),
+                input_type: "text".into(),
+                label: "abcdefghijklmnopqrstuvwxyz\u{436}".repeat(40),
+                value: format!("draft{i}"),
+                ..Default::default()
+            })
+            .collect();
+        let kept = sanitize_form_fields(&aggregate);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].value, "draft0", "{kept:?}");
+        // Once the aggregate is exhausted a later
+        // distinct exact-rich field drops whole too,
+        // while fields needing no DP work (plain ASCII,
+        // wholly non-Latin skipping every hint) are
+        // still judged in full and persist.
+        let exact_rich = |name: &str| FormFieldInput {
+            name: name.into(),
+            input_type: "text".into(),
+            label: "abcdefghijklmnopqrstuvwxyz\u{436}".repeat(40),
+            value: "draft".into(),
+            ..Default::default()
+        };
+        let kept = sanitize_form_fields(&[
+            exact_rich("comment"),
+            exact_rich("other"),
+            FormFieldInput {
+                name: "note".into(),
+                input_type: "text".into(),
+                label: "hello".into(),
+                value: "draft".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "memo".into(),
+                input_type: "text".into(),
+                label: "\u{436}".repeat(64),
+                value: "draft".into(),
+                ..Default::default()
+            },
+        ]);
+        let names: Vec<&str> = kept.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["comment", "note", "memo"], "{kept:?}");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "candidate flood judgement took {:?}",

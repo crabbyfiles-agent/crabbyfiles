@@ -52,7 +52,11 @@ AI-assisted. No new dependencies.
   DP per hint with an exact-frequency skip (hints the
   joined form cannot half-match are never scanned, so
   candidate floods of non-Latin labels stay cheap) and
-  a fail-closed DP work bound for exact-rich floods.
+  a fail-closed aggregate DP work bound per sanitize
+  call for exact-rich floods, so fields each under a
+  per-field bound cannot multiply the work by the field
+  count; later fields needing DP work drop whole once
+  it is exhausted, fields needing none still persist.
 - Headers append/set/get/has/delete/getSetCookie now use
   a maintained name index and byte total instead of
   rescanning the entry list per call, so building to the
