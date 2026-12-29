@@ -192,12 +192,30 @@ pub fn norm360(deg: f64) -> f64 {
     }
 }
 
+/// `exp(-y)` decomposed as `(mantissa, exponent)` with
+/// value `mantissa * 2^exponent`, matching the identical
+/// clock `exp_neg_parts` copies this replaces (the leap23
+/// double-double variant stays local).
+pub fn exp_neg_parts(y: f64) -> (f64, i32) {
+    if y == 0.0 {
+        return (1.0, 0);
+    }
+    if !(y < 1.0e6) {
+        // Decay beyond any prefactor's range: exactly 0
+        // after scaling, never NaN from an infinite y.
+        return (1.0, -2_000_000);
+    }
+    let q = -y / std::f64::consts::LN_2;
+    let exponent = q.floor();
+    ((q - exponent).exp2(), exponent as i32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         adler32, adler32_chunked, below_max1, below_with, crc32, decompose_f64, der_len, der_wrap,
-        lit_code, norm360, png_chunk, union_find, unit_f64, xorshift64_below, xorshift64_next,
-        xorshift64star_next,
+        exp_neg_parts, lit_code, norm360, png_chunk, union_find, unit_f64, xorshift64_below,
+        xorshift64_next, xorshift64star_next,
     };
 
     #[test]
@@ -372,5 +390,23 @@ mod tests {
         assert_eq!(norm360(-360.0).to_bits(), (-0.0f64).to_bits());
         assert!(norm360(f64::NAN).is_nan());
         assert!(norm360(f64::INFINITY).is_nan());
+    }
+
+    #[test]
+    fn exp_neg_parts_pins_clock_copies() {
+        assert_eq!(exp_neg_parts(0.0), (1.0, 0));
+        assert_eq!(exp_neg_parts(-0.0), (1.0, 0));
+        assert_eq!(exp_neg_parts(std::f64::consts::LN_2), (1.0, -1));
+        assert_eq!(exp_neg_parts(2.0 * std::f64::consts::LN_2), (1.0, -2));
+        assert_eq!(exp_neg_parts(-std::f64::consts::LN_2), (1.0, 1));
+        // Mantissa in [1, 2) reconstructs exp(-y).
+        let (mantissa, exponent) = exp_neg_parts(0.5);
+        assert!((1.0..2.0).contains(&mantissa));
+        assert!((mantissa * 2f64.powi(exponent) - (-0.5f64).exp()).abs() < 1e-15);
+        // At/past the cap, and for NaN/infinity, the local
+        // copies pin the decayed sentinel, never NaN.
+        assert_eq!(exp_neg_parts(1.0e6), (1.0, -2_000_000));
+        assert_eq!(exp_neg_parts(f64::INFINITY), (1.0, -2_000_000));
+        assert_eq!(exp_neg_parts(f64::NAN), (1.0, -2_000_000));
     }
 }
