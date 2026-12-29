@@ -2242,7 +2242,18 @@ fn split_provider<'a>(rest: &'a str) -> (String, Option<u32>, std::borrow::Cow<'
     // the message cap (enough for `cap_message` to mark the
     // truncation honestly).
     let first = token[colon + 1..].trim_start();
-    let after = rest[token_end..].trim_start_matches([' ', '\t']);
+    // Trim trailing Unicode whitespace on the borrowed slices
+    // before the capped construction: padding past the cap must
+    // not exhaust the budget and falsely mark a fitting message
+    // truncated. `first` is only end-trimmed when no real
+    // `after` content follows, so internal trailing whitespace
+    // before that content is preserved.
+    let after = rest[token_end..].trim_start_matches([' ', '\t']).trim_end();
+    let first = if after.is_empty() {
+        first.trim_end()
+    } else {
+        first
+    };
     let mut message = String::new();
     let mut budget = MAX_EVENT_MESSAGE_CHARS + 1;
     let mut exhausted = true;
@@ -7045,5 +7056,40 @@ mod depth2_section_a_tests {
             2,
         );
         assert_eq!(e.message, "hello");
+    }
+
+    #[test]
+    fn provider_message_trailing_whitespace_padding_not_truncated() {
+        // Content exactly at the cap, padded past it with NBSP
+        // inside the provider token (no space/tab): the padding
+        // is trimmed, so the full content fits with no marker.
+        let content = "x".repeat(MAX_EVENT_MESSAGE_CHARS);
+        let padding = "\u{a0}".repeat(100);
+        let e = parse_syslog_line(
+            &format!("Dec 15 21:33:33 myhost unit:{content}{padding}"),
+            "file:/x",
+            0,
+        );
+        assert_eq!(e.provider, "unit");
+        assert_eq!(e.message, content);
+        // Near-cap content followed by a space and NBSP padding:
+        // same, the padding after the token is trimmed too.
+        let content = "y".repeat(MAX_EVENT_MESSAGE_CHARS - 6);
+        let e = parse_syslog_line(
+            &format!("Dec 15 21:33:33 myhost unit:{content} {padding}"),
+            "file:/x",
+            1,
+        );
+        assert_eq!(e.provider, "unit");
+        assert_eq!(e.message, content);
+        // Internal trailing whitespace before real following
+        // content is preserved; only the final padding is cut.
+        let e = parse_syslog_line(
+            "Dec 15 21:33:33 myhost unit:abc\u{a0}\u{a0} tail\u{a0}\u{a0}",
+            "file:/x",
+            2,
+        );
+        assert_eq!(e.provider, "unit");
+        assert_eq!(e.message, "abc\u{a0}\u{a0} tail");
     }
 }
