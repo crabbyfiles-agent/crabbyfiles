@@ -85,7 +85,7 @@ fn finite_in17(value: f64, lo: f64, hi: f64) -> bool {
 /// entry point taking one re-validates it before doing
 /// year arithmetic on it, so `year + 1` can never overflow.
 fn valid_civil17(date: CivilDate) -> bool {
-    CivilDate::new(date.year, date.month, date.day) == Some(date)
+    crate::time::valid_civil_date(date)
 }
 
 // ---------------------------------------------------------------------
