@@ -247,39 +247,36 @@ pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
         // Vec per row. Only the identity fields are read
         // until a row is known addable.
         let mut fields = line.split(':');
-        let (Some(name), Some(_passwd), Some(uid_s), Some(gid_s)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
+        let (Some(name), Some(_passwd), Some(uid_s)) =
+            (fields.next(), fields.next(), fields.next())
         else {
             continue;
         };
-        let (Some(uid), Some(gid)) = (canonical_id(uid_s), canonical_id(gid_s)) else {
+        let gid_s = fields.next();
+        let Some(uid) = canonical_id(uid_s) else {
             continue;
         };
-        if name.is_empty()
-            || name.len() > 64
-            || name.chars().any(|c| {
-                c.is_control()
-                    || c.is_whitespace()
-                    || crate::settings_bundle::is_bidi_or_zero_width(c)
-            })
-            || live_names.contains(name)
-        {
-            // Duplicate live names keep the first row; an
-            // invalid name is not identity evidence.
-            continue;
-        }
         if poisoned_uids.contains(&uid) {
             continue;
         }
-        if let Some(slot) = live_uid_slot.remove(&uid) {
-            // Distinct name (a live name returned above) for
-            // a kept uid: poison both, whatever shielded
-            // this row from being kept itself.
-            poisoned_uids.insert(uid);
-            evidence.remove(&uid);
-            if let Some(entry) = out[slot].take() {
-                live_names.remove(&entry.name);
-                live -= 1;
+        // Judge the name/uid pair as identity evidence
+        // before gid canonicalisation and name-validity /
+        // live-name gating (Remy #2449): a second name for
+        // a kept uid poisons it whatever shielded the
+        // claiming row (bad or missing gid, whitespace or
+        // over-long name, name already live under another
+        // uid). Same name + same uid is the same identity
+        // and keeps the first row.
+        if let Some(&slot) = live_uid_slot.get(&uid) {
+            let same = out[slot].as_ref().map(|e| e.name == name).unwrap_or(false);
+            if !same {
+                live_uid_slot.remove(&uid);
+                poisoned_uids.insert(uid);
+                evidence.remove(&uid);
+                if let Some(entry) = out[slot].take() {
+                    live_names.remove(&entry.name);
+                    live -= 1;
+                }
             }
             continue;
         }
@@ -292,6 +289,38 @@ pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
             // Same name as the unkept evidence row: this row
             // may still be kept on its own merits below.
         }
+        if name.len() > 64 {
+            // Over the name cap the claiming name is not
+            // retained as evidence; poison the uid outright
+            // (fail closed, bounded retention).
+            poisoned_uids.insert(uid);
+            evidence.remove(&uid);
+            continue;
+        }
+        let gid = gid_s.and_then(canonical_id);
+        if name.is_empty()
+            || name.chars().any(|c| {
+                c.is_control()
+                    || c.is_whitespace()
+                    || crate::settings_bundle::is_bidi_or_zero_width(c)
+            })
+            || live_names.contains(name)
+            || gid.is_none()
+        {
+            // Unkept row (invalid/duplicate-live name, bad
+            // or missing gid): its name/uid still count as
+            // identity evidence, bounded like the tail-
+            // malformed path below.
+            if !sealed {
+                if evidence.len() >= 4096 && !evidence.contains_key(&uid) {
+                    poisoned_uids.insert(uid);
+                } else {
+                    evidence.entry(uid).or_insert_with(|| name.to_string());
+                }
+            }
+            continue;
+        }
+        let gid = gid.expect("checked above");
         // Addable only within the bounds and the line-length
         // cap: every kept field is capped below (name 64,
         // home 512, shell 256, gecos display 128 chars), so
@@ -396,6 +425,19 @@ pub fn parse_admin_members(group_text: &str) -> BTreeSet<String> {
         // length skip here: a member flood is capped below
         // (4,096 kept), and skipping the whole row would
         // also drop the legitimate members at its head.
+        // Admin-group name check before the field-count
+        // match (Remy #2449): a duplicated admin group
+        // shielded by a malformed tail within the bound
+        // (extra or missing fields) is still ambiguity
+        // evidence and poisons the group, mirroring the
+        // past-bound prefix path. Recording the poison
+        // also stops a later well-formed row resurrecting
+        // a group whose first row was malformed.
+        let admin_group = ["sudo", "wheel", "admin"].into_iter().find(|group| {
+            line.len() > group.len()
+                && line.starts_with(group)
+                && line.as_bytes()[group.len()] == b':'
+        });
         let mut fields = line.split(':');
         let f: [&str; 4] = match (
             fields.next(),
@@ -405,7 +447,12 @@ pub fn parse_admin_members(group_text: &str) -> BTreeSet<String> {
             fields.next(),
         ) {
             (Some(a), Some(b), Some(c), Some(d), None) => [a, b, c, d],
-            _ => continue,
+            _ => {
+                if let Some(group) = admin_group {
+                    poisoned.insert(group);
+                }
+                continue;
+            }
         };
         if !matches!(f[0], "sudo" | "wheel" | "admin") {
             continue;
@@ -3731,5 +3778,76 @@ mod remy2433_tests {
         assert!(!members.contains("alice"), "{members:?}");
         assert!(!members.contains("mallory"), "{members:?}");
         assert!(members.contains("carol"), "{members:?}");
+    }
+
+    #[test]
+    fn remy2449_passwd_early_field_shield_duplicate_uid_poisons() {
+        let ros = "ros:x:1000:1000:Ros:/home/ros:/bin/bash\n";
+        // Bad gid, missing gid, whitespace name, 65-char
+        // name claiming the kept uid: poison in both orders.
+        let long_name = "m".repeat(65);
+        for claim in [
+            "mallory:x:1000:BAD:M:/home/m:/bin/bash\n".to_string(),
+            "mallory:x:1000\n".to_string(),
+            "mal lory:x:1000:1000:M:/home/m:/bin/bash\n".to_string(),
+            format!("{long_name}:x:1000:1000:M:/home/m:/bin/bash\n"),
+        ] {
+            assert!(
+                parse_passwd(&format!("{ros}{claim}")).is_empty(),
+                "claim after kept: {claim:?}"
+            );
+            assert!(
+                parse_passwd(&format!("{claim}{ros}")).is_empty(),
+                "claim before kept: {claim:?}"
+            );
+        }
+        // Duplicate-live-name shield: mallory kept at 1001,
+        // then a mallory row claiming ros's uid poisons ros
+        // only; mallory at 1001 remains.
+        let text = format!(
+            "{ros}mallory:x:1001:1001:M:/home/m:/bin/bash\n\
+             mallory:x:1000:1000:M:/home/m:/bin/bash\n"
+        );
+        let entries = parse_passwd(&text);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].name, "mallory");
+        assert_eq!(entries[0].uid, 1001);
+        // Controls: same name + same uid keeps first even
+        // with a bad-gid second row; duplicate name under a
+        // fresh uid keeps first; unrelated bad-gid row does
+        // not poison.
+        let entries = parse_passwd(&format!("{ros}ros:x:1000:BAD:R:/home/ros:/bin/bash\n"));
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        let entries = parse_passwd(&format!("{ros}ros:x:1001:1001:R2:/home/ros:/bin/bash\n"));
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].uid, 1000);
+        let entries = parse_passwd(&format!("{ros}mallory:x:1001:BAD:M:/home/m:/bin/bash\n"));
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].name, "ros");
+    }
+
+    #[test]
+    fn remy2449_admin_malformed_duplicate_within_bound_poisons() {
+        // Extra-field and short-row duplicates after a kept
+        // row poison it; malformed first row stops a later
+        // well-formed row resurrecting the group.
+        for dup in ["sudo:x:27:mallory:extra\n", "sudo:x:27\n"] {
+            let group = format!("sudo:x:27:alice\nwheel:x:10:carol\n{dup}");
+            let members = parse_admin_members(&group);
+            assert!(!members.contains("alice"), "{dup:?} {members:?}");
+            assert!(!members.contains("mallory"), "{dup:?} {members:?}");
+            assert!(members.contains("carol"), "{dup:?} {members:?}");
+            let group = format!("{dup}sudo:x:27:alice\nwheel:x:10:carol\n");
+            let members = parse_admin_members(&group);
+            assert!(!members.contains("alice"), "first {dup:?} {members:?}");
+            assert!(members.contains("carol"), "first {dup:?} {members:?}");
+        }
+        // Controls: single well-formed row keeps members;
+        // malformed non-admin row poisons nothing; bare
+        // `sudo` with no colon is not a group row.
+        let members = parse_admin_members("sudo:x:27:alice\nusers:x:100:bob:extra\n");
+        assert!(members.contains("alice"), "{members:?}");
+        let members = parse_admin_members("sudo:x:27:alice\nsudo\n");
+        assert!(members.contains("alice"), "{members:?}");
     }
 }

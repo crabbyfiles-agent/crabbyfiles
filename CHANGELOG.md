@@ -6,6 +6,19 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Fix-forward on #2449 review: early-field identity shields
+
+AI-assisted. Passwd duplicate-uid evidence is judged on the
+name/uid pair before gid canonicalisation and name-validity /
+live-name gating, so a second name for a kept uid poisons it
+even when shielded by a bad or missing gid, a whitespace or
+over-long name, or a name already live under another uid
+(over-long claiming names poison outright, not retained).
+A duplicated admin group shielded by a malformed tail within
+the scan bound (extra or missing fields) likewise poisons
+the group and cannot be resurrected by a later well-formed
+row. Regression pins cover both orders and controls.
+
 ### Fix-forward on #2412 review: folder-gap, RAR, quadratic, trash, PNG caps
 
 AI-assisted. CAB/7z extraction charges the unreferenced
