@@ -69,11 +69,7 @@ fn nonnegative22b(value: f64, hi: f64) -> bool {
 }
 
 fn ok22b(value: f64) -> Option<f64> {
-    if value.is_finite() {
-        Some(value)
-    } else {
-        None
-    }
+    foundation::text::finite_or_none(value)
 }
 
 /// One Neumaier (improved Kahan) compensated-addition
