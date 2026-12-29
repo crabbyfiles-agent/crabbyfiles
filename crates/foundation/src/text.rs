@@ -687,6 +687,15 @@ pub fn pad_align(buf: &mut Vec<u8>, align: usize) {
     }
 }
 
+/// `"on"` when `b` is true, `"off"` otherwise.
+pub fn on_off(b: bool) -> &'static str {
+    if b {
+        "on"
+    } else {
+        "off"
+    }
+}
+
 /// Clamp finite `v` into `[lo, hi]`; non-finite values yield `fallback`.
 pub fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
     if v.is_finite() {
@@ -797,7 +806,7 @@ mod tests {
         canonical_usize_option, clamp_boundary, clean_line, escape_field,
         escape_field_replace_chain, escape_pipe_comma_field, escape_pipe_field, find_bytes,
         finite_clamp, finite_in, fold_line, hex_encode, hex_val, is_format_char, is_word_char,
-        json_quote, money, one_of_field, pad_align, parse_bool, parse_canonical_u64_field,
+        json_quote, money, on_off, one_of_field, pad_align, parse_bool, parse_canonical_u64_field,
         parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
         plain_uint, reject_duplicate, skip_ws, truncate_bytes, truncate_bytes_string,
         unescape_field, unhex, url_encode, utf8_len, valid_object_path, valid_record_text,
@@ -1408,6 +1417,12 @@ mod tests {
         let mut one = vec![9];
         pad_align(&mut one, 1);
         assert_eq!(one, vec![9]);
+    }
+
+    #[test]
+    fn on_off_pins_both_labels() {
+        assert_eq!(on_off(true), "on");
+        assert_eq!(on_off(false), "off");
     }
 
     #[test]

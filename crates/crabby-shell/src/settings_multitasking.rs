@@ -3145,11 +3145,7 @@ pub enum Effect {
 }
 
 fn on_off(b: bool) -> &'static str {
-    if b {
-        "on"
-    } else {
-        "off"
-    }
+    foundation::text::on_off(b)
 }
 
 /// Apply one settings-page interaction. The result is re-sanitized,

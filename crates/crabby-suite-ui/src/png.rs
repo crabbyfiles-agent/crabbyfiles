@@ -25,21 +25,25 @@ pub fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     foundation::checksum::png_chunk(out, kind, data)
 }
 
-struct BitWriter {
-    out: Vec<u8>,
-    acc: u32,
-    nbits: u32,
+/// LSB-first DEFLATE bit writer: the shared implementation
+/// apps must use instead of private copies (Disk Manager/Mail/
+/// Recovery/Task Manager). Fields stay public so existing
+/// capacity-hinted struct-literal construction is unchanged.
+pub struct BitWriter {
+    pub out: Vec<u8>,
+    pub acc: u32,
+    pub nbits: u32,
 }
 
 impl BitWriter {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             out: Vec::new(),
             acc: 0,
             nbits: 0,
         }
     }
-    fn bits(&mut self, value: u32, n: u32) {
+    pub fn bits(&mut self, value: u32, n: u32) {
         self.acc |= value << self.nbits;
         self.nbits += n;
         while self.nbits >= 8 {
@@ -49,10 +53,10 @@ impl BitWriter {
         }
     }
     /// Huffman codes go out most-significant-bit first.
-    fn code(&mut self, code: u32, n: u32) {
+    pub fn code(&mut self, code: u32, n: u32) {
         self.bits(code.reverse_bits() >> (32 - n), n);
     }
-    fn finish(mut self) -> Vec<u8> {
+    pub fn finish(mut self) -> Vec<u8> {
         if self.nbits > 0 {
             self.out.push((self.acc & 0xff) as u8);
         }
@@ -336,5 +340,30 @@ mod tests {
         assert_eq!(&out[..4], &[0, 0, 0, 3]);
         assert_eq!(&out[4..7], b"teS");
         assert_eq!(out.len(), 4 + 4 + 3 + 4);
+    }
+
+    #[test]
+    fn shared_bit_writer_lsb_first_and_code_msb_first() {
+        // Empty writer finishes empty; a full byte flushes.
+        assert!(BitWriter::new().finish().is_empty());
+        let mut w = BitWriter::new();
+        w.bits(0xff, 8);
+        assert_eq!(w.finish(), vec![0xff]);
+        // LSB-first packing: 1 then 0b10 lands as 0b101.
+        let mut w = BitWriter::new();
+        w.bits(1, 1);
+        w.bits(0b10, 2);
+        assert_eq!(w.finish(), vec![0b101]);
+        // Crossing a byte boundary keeps the remainder pending.
+        let mut w = BitWriter::new();
+        w.bits(0x1ff, 9);
+        assert_eq!(w.finish(), vec![0xff, 1]);
+        // Huffman codes go out most-significant-bit first.
+        let mut w = BitWriter::new();
+        w.code(0b110, 3);
+        assert_eq!(w.finish(), vec![0b011]);
+        let mut w = BitWriter::new();
+        w.code(0x30, 8);
+        assert_eq!(w.finish(), vec![0x0c]);
     }
 }

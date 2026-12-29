@@ -19,6 +19,45 @@ the scan bound (extra or missing fields) likewise poisons
 the group and cannot be resurrected by a later well-formed
 row. Regression pins cover both orders and controls.
 
+### Chief 1711 cycle 2026-12-28: suite-ui/widgets hostile-input bounds
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Offline/headless evidence only; no hardware claims.
+Bounded-scan/quadratic audit of `crabby-suite-ui` and
+`crabby-widgets` only. Semantics preserved for legitimate
+inputs; hostile inputs past the new explicit bounds are
+truncated/refused as noted.
+
+- Suite UI text: `Text::fit`/`fit_styled` share one
+  incremental bounded pass (no whole-string pre-measure;
+  16,384-char scan cap matching the draw glyph cap, then
+  ellipsis). `Text::wrap` tracks widths incrementally
+  (hard-break and paragraph trial were quadratic
+  clone-and-remeasure) under a 131,072-char input scan cap
+  with ellipsis marking. `sanitize_at_text` bounds its
+  examined chars; `theme_from_str` compares without
+  allocating a lowercased copy; `Hits` id validation is
+  O(1)-rejected past 2,048 bytes then single-pass.
+- Suite UI a11y: group lookup in `sync_hits` and
+  `semantic_tree` is hash-indexed instead of a linear scan
+  per control (quadratic at the 16,384-hit registry cap
+  with many distinct groups).
+- Widgets text: config title/location/note/to-do cleaning
+  caps in the same bounded pass (was clean-whole-field
+  then cap); weather/card-title/agent-audit sanitizers
+  bound examined chars, weather cap check is O(1) and its
+  caller cap is clamped, card-title fallback is capped.
+- Widgets system: /proc parsers refuse over-4 MiB inputs
+  and over-long/over-field lines before collecting;
+  loadavg/uptime refuse over-long input before splitting;
+  cpu-count and net/dev dedup are indexed instead of
+  quadratic linear scans; `read_snapshot` reads /proc//sys
+  with hard byte caps and bounds the power-supply walk.
+- Widgets shell/time: scroll offset refuses non-finite
+  geometry (NaN panicked in `f32::clamp`); board health /
+  compaction examine bounded widgets on forged over-cap
+  boards; env offset parsing refuses over-long values
+  before scanning.
 ### Fix-forward on #2412 review: folder-gap, RAR, quadratic, trash, PNG caps
 
 AI-assisted. CAB/7z extraction charges the unreferenced

@@ -146,6 +146,7 @@ use std::collections::HashMap;
 
 #[cfg(test)]
 use crabby_suite_ui::crc32;
+use crabby_suite_ui::png::BitWriter;
 use crabby_suite_ui::{adler32, png_chunk};
 
 /// Canonical kernel decimal: digits only, no sign, no leading
@@ -4186,33 +4187,6 @@ pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
 
 // Fixed-Huffman DEFLATE (RFC 1951 §3.2.6) with greedy LZ77 over a
 // hash-chain of 3-byte sequences. One block; window 32 KiB.
-struct BitWriter {
-    out: Vec<u8>,
-    acc: u32,
-    nbits: u32,
-}
-impl BitWriter {
-    fn bits(&mut self, value: u32, n: u32) {
-        self.acc |= value << self.nbits;
-        self.nbits += n;
-        while self.nbits >= 8 {
-            self.out.push((self.acc & 0xff) as u8);
-            self.acc >>= 8;
-            self.nbits -= 8;
-        }
-    }
-    /// Huffman codes are written most-significant-bit first.
-    fn code(&mut self, code: u32, n: u32) {
-        self.bits(code.reverse_bits() >> (32 - n), n);
-    }
-    fn finish(mut self) -> Vec<u8> {
-        if self.nbits > 0 {
-            self.out.push((self.acc & 0xff) as u8);
-        }
-        self.out
-    }
-}
-
 fn lit_code(sym: u16) -> (u32, u32) {
     foundation::checksum::lit_code(sym)
 }

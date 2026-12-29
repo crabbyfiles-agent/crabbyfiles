@@ -426,9 +426,7 @@ pub const DBUS_FD_CAP: u32 = 32;
 /// never to a live bus, and carry no SCM_RIGHTS payload.
 pub fn dbus_fixture_fd_message(serial: u32, fd_count: u32, indices: &[u32]) -> Vec<u8> {
     fn pad(buf: &mut Vec<u8>, align: usize) {
-        while buf.len() % align != 0 {
-            buf.push(0);
-        }
+        foundation::text::pad_align(buf, align)
     }
     fn put_string(buf: &mut Vec<u8>, s: &str) {
         buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
