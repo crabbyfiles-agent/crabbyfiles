@@ -356,7 +356,7 @@ pub struct ProviderStat {
 impl std::fmt::Debug for ProviderStat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProviderStat")
-            .field("provider_chars", &self.provider.chars().count())
+            .field("provider_chars", &self.provider.chars().take(4097).count())
             .field("total", &self.total)
             .field("errors", &self.errors)
             .field("warnings", &self.warnings)

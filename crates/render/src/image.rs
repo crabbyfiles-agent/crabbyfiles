@@ -282,7 +282,7 @@ pub fn decode_image(data: &[u8]) -> Result<Image> {
 }
 
 fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
-    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
+    foundation::color::argb_u8(a, r, g, b)
 }
 
 // ------------------------------------------------------------------ inflate
