@@ -2219,7 +2219,7 @@ pub fn oncalendar_next15(text: &str, after_unix: i64, offset_min: i32) -> Option
 // ---------------------------------------------------------------------
 
 fn valid_civil15(date: CivilDate) -> bool {
-    CivilDate::new(date.year, date.month, date.day) == Some(date)
+    crate::time::valid_civil_date(date)
 }
 
 /// Day count (days since 1970-01-01) of a Julian Day Number.
