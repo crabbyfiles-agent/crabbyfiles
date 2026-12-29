@@ -588,9 +588,20 @@ pub fn phrase_occurrences(tokens: &[String], phrase: &[String]) -> usize {
     count
 }
 
+/// Most body tokens retained per note in the index. A
+/// 16 MiB body of `a a a ...` is ~8M tokens; retaining a
+/// String per occurrence made the index many times the
+/// store size. Past the cap, later body text is not
+/// phrase-searchable (title/tags still are).
+pub const MAX_SEARCH_TOKENS_PER_NOTE: usize = 131_072;
+
 /// Case-folded alphanumeric tokens (Unicode-aware, see
 /// [`push_folded`]); `#tag` in body text tokenises to `tag`.
 pub fn tokenize(text: &str) -> Vec<String> {
+    tokenize_capped(text, usize::MAX)
+}
+
+fn tokenize_capped(text: &str, cap: usize) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     for ch in text.chars() {
@@ -598,9 +609,12 @@ pub fn tokenize(text: &str) -> Vec<String> {
             push_folded(&mut cur, ch);
         } else if !cur.is_empty() {
             tokens.push(std::mem::take(&mut cur));
+            if tokens.len() >= cap {
+                return tokens;
+            }
         }
     }
-    if !cur.is_empty() {
+    if !cur.is_empty() && tokens.len() < cap {
         tokens.push(cur);
     }
     tokens
@@ -645,7 +659,7 @@ impl SearchIndex {
         }
         let body_plain = markdown::plain_text(&note.body);
         let title_tokens = tokenize(&note.title);
-        let body_tokens = tokenize(&body_plain);
+        let body_tokens = tokenize_capped(&body_plain, MAX_SEARCH_TOKENS_PER_NOTE);
         // Clone-on-miss only: `entry(token.clone())`
         // cloned every token occurrence (millions for a
         // repetitive body) even when the posting list

@@ -55,8 +55,8 @@ use crate::model::{
     civil_from_unix, normalize_tag, unix_from_civil, Attachment, Id, Note, Reminder, Store,
 };
 use crate::persist::{
-    has_multiple_links, import_into_indexed, open_regular, safe_attachment_rel, ImportIndexes,
-    ImportedAttachment, ImportedNote,
+    check_store_fits, has_multiple_links, import_into_indexed, open_regular, safe_attachment_rel,
+    ImportIndexes, ImportedAttachment, ImportedNote,
 };
 
 /// Largest ENEX document accepted in one parse.
@@ -1475,8 +1475,12 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
         }
         let title = trunc_bytes(raw_title, MAX_TITLE_BYTES);
         let title_warn = warn_snippet(&title);
+        // Cap before collecting: millions of <tag> elements
+        // built every String before truncation. One sentinel
+        // past the cap keeps the warning below accurate.
         let mut tags: Vec<String> = note
             .child_elems("tag")
+            .take(MAX_TAGS_PER_NOTE + 1)
             .map(|n| normalize_tag(&n.text()))
             .filter(|t| !t.is_empty())
             .collect();
@@ -1745,6 +1749,69 @@ fn taken_attachment_names(attachment_dir: &Path, cap: usize) -> Result<HashSet<S
     Ok(taken)
 }
 
+/// One ENEX note prepared for import: final (deduped)
+/// resource names allocated, body embeds rewritten to
+/// them, and the exact [`ImportedNote`] plus hash stamps
+/// the real import will apply. Preparing everything up
+/// front lets the store-fit preflight apply the import to
+/// a cloned store and check the actual post-apply state
+/// before any file is written.
+struct PreparedEnexNote {
+    imported: ImportedNote,
+    resources: Vec<PreparedEnexResource>,
+    /// (rel path, sha, mime) stamps for the imported
+    /// attachment records.
+    hashes: Vec<(String, String, String)>,
+    created_at: Option<i64>,
+    updated_at: Option<i64>,
+}
+
+struct PreparedEnexResource {
+    final_name: String,
+    bytes: Vec<u8>,
+}
+
+/// Apply one prepared note to `store`: insert it, then
+/// stamp the integrity hash / true MIME and the ENEX
+/// timestamps. Shared by the preflight projection (on a
+/// clone) and the real import so the two cannot drift.
+fn apply_prepared_enex_note(
+    store: &mut Store,
+    imported: ImportedNote,
+    hashes: &[(String, String, String)],
+    created_at: Option<i64>,
+    updated_at: Option<i64>,
+    now: i64,
+    indexes: &mut ImportIndexes,
+) -> Id {
+    let id = import_into_indexed(store, imported, now, indexes);
+    // import_into_indexed registers metadata; stamp the
+    // integrity hash and true MIME from the resource bytes.
+    let note_pos = indexes.note_position(id).unwrap_or(store.notes.len() - 1);
+    let stored = &mut store.notes[note_pos];
+    // First hash wins (as the linear find did), indexed
+    // so attachments x hashes is not quadratic.
+    let mut hash_by_rel: HashMap<&str, (&str, &str)> = HashMap::new();
+    for (rel, sha, mime) in hashes {
+        hash_by_rel
+            .entry(rel.as_str())
+            .or_insert((sha.as_str(), mime.as_str()));
+    }
+    for att in &mut stored.attachments {
+        if let Some((sha, mime)) = hash_by_rel.get(att.relative_path.as_str()) {
+            att.sha256_hex = Some((*sha).to_string());
+            att.mime = (*mime).to_string();
+        }
+    }
+    if let Some(created) = created_at {
+        stored.created_at = created;
+    }
+    if let Some(updated) = updated_at {
+        stored.updated_at = updated.max(stored.created_at);
+    }
+    id
+}
+
 /// Parse `text` and import every note into `store`, writing
 /// resource bytes under `attachment_dir` — the store's
 /// `attachments/` folder, matching the `attachments/<name>`
@@ -1764,34 +1831,22 @@ pub fn import_enex_to_dir(
     now: i64,
 ) -> Result<EnexImportReport, EnexError> {
     let parsed = parse_enex(text)?;
-    std::fs::create_dir_all(attachment_dir)
-        .map_err(|e| EnexError::Io(format!("create {}: {e}", attachment_dir.display())))?;
+    let incoming_resources: usize = parsed.notes.iter().map(|n| n.resources.len()).sum();
+    // Prepare every note before touching the store or
+    // disk. A missing attachment folder reads as empty
+    // here and is created below, after the preflight.
     let mut taken = FileNameDeduper::from_taken(taken_attachment_names(
         attachment_dir,
         MAX_ATTACHMENT_DIR_ENTRIES,
     )?);
-    let mut report = EnexImportReport {
-        warnings: parsed.warnings,
-        ..Default::default()
-    };
-    // Batch import indexes, extended as imports append
-    // (see persist): per-note store scans were quadratic.
-    // A pre-existing duplicate id still resolves first.
-    let mut indexes = ImportIndexes::new(store);
+    let mut prepared: Vec<PreparedEnexNote> = Vec::with_capacity(parsed.notes.len());
     for note in parsed.notes {
         let mut imported_attachments: Vec<ImportedAttachment> = Vec::new();
-        let mut hashes: Vec<(String, String, String)> = Vec::new(); // (rel path, sha, mime)
+        let mut hashes: Vec<(String, String, String)> = Vec::new();
         let mut renames: Vec<(String, String)> = Vec::new();
-        for res in &note.resources {
+        let mut resources: Vec<PreparedEnexResource> = Vec::new();
+        for res in note.resources {
             let final_name = taken.allocate(&res.file_name);
-            let path = attachment_dir.join(&final_name);
-            write_new_private(&path, &res.bytes).map_err(|e| {
-                EnexError::Io(format!(
-                    "writing {} after {} note(s) imported: {e}",
-                    path.display(),
-                    report.note_ids.len()
-                ))
-            })?;
             if final_name != res.file_name {
                 renames.push((res.file_name.clone(), final_name.clone()));
             }
@@ -1801,14 +1856,15 @@ pub fn import_enex_to_dir(
                 size_bytes: res.bytes.len() as u64,
                 mime: res.mime.clone(),
             });
-            hashes.push((rel, res.sha256_hex.clone(), res.mime.clone()));
-            report.resources_written += 1;
-            report.resource_bytes += res.bytes.len() as u64;
+            hashes.push((rel, res.sha256_hex, res.mime));
+            resources.push(PreparedEnexResource {
+                final_name,
+                bytes: res.bytes,
+            });
         }
         let body = rewrite_attachment_embeds(&note.body_markdown, &renames);
-        let id = import_into_indexed(
-            store,
-            ImportedNote {
+        prepared.push(PreparedEnexNote {
+            imported: ImportedNote {
                 title: note.title,
                 body,
                 notebook_name: notebook_name.map(str::to_string),
@@ -1820,35 +1876,78 @@ pub fn import_enex_to_dir(
                 attachments: imported_attachments,
                 reminder: note.reminder,
             },
+            resources,
+            hashes,
+            created_at: note.created_at,
+            updated_at: note.updated_at,
+        });
+    }
+    // Store-fit preflight on the actual post-apply state:
+    // apply the prepared import to a clone and check every
+    // aggregate cap (notebooks/notes/revisions/
+    // attachments/serialized bytes) on the result, before
+    // writing any file. Counting only existing-plus-
+    // incoming notes/attachments missed a new notebook at
+    // the notebook cap, the existing revision count, and
+    // the serialized size of the imported bodies/tags/
+    // attachment records (hash stamps included) — each
+    // used to write the resource files and only fail at
+    // save time, leaving an unsavable store. A notebook
+    // name that reuses an existing notebook (case variant
+    // included) creates nothing and fits at the cap.
+    {
+        let mut projected = store.clone();
+        let mut indexes = ImportIndexes::new(&projected);
+        for note in &prepared {
+            apply_prepared_enex_note(
+                &mut projected,
+                note.imported.clone(),
+                &note.hashes,
+                note.created_at,
+                note.updated_at,
+                now,
+                &mut indexes,
+            );
+        }
+        if let Err(over) = check_store_fits(&projected) {
+            return Err(EnexError::TooLarge(format!(
+                "import of {} notes / {incoming_resources} resources would exceed store caps ({over}); nothing imported",
+                prepared.len()
+            )));
+        }
+    }
+    std::fs::create_dir_all(attachment_dir)
+        .map_err(|e| EnexError::Io(format!("create {}: {e}", attachment_dir.display())))?;
+    let mut report = EnexImportReport {
+        warnings: parsed.warnings,
+        ..Default::default()
+    };
+    // Batch import indexes, extended as imports append
+    // (see persist): per-note store scans were quadratic.
+    // A pre-existing duplicate id still resolves first.
+    let mut indexes = ImportIndexes::new(store);
+    for note in prepared {
+        for res in &note.resources {
+            let path = attachment_dir.join(&res.final_name);
+            write_new_private(&path, &res.bytes).map_err(|e| {
+                EnexError::Io(format!(
+                    "writing {} after {} note(s) imported: {e}",
+                    path.display(),
+                    report.note_ids.len()
+                ))
+            })?;
+            report.resources_written += 1;
+            report.resource_bytes += res.bytes.len() as u64;
+        }
+        let id = apply_prepared_enex_note(
+            store,
+            note.imported,
+            &note.hashes,
+            note.created_at,
+            note.updated_at,
             now,
             &mut indexes,
         );
-        // import_into_indexed registers metadata; stamp the integrity
-        // hash and true MIME from the bytes we just wrote.
-        let note_pos = indexes.note_position(id).unwrap_or(store.notes.len() - 1);
-        {
-            let stored = &mut store.notes[note_pos];
-            // First hash wins (as the linear find did), indexed
-            // so attachments x hashes is not quadratic.
-            let mut hash_by_rel: HashMap<&str, (&str, &str)> = HashMap::new();
-            for (rel, sha, mime) in &hashes {
-                hash_by_rel
-                    .entry(rel.as_str())
-                    .or_insert((sha.as_str(), mime.as_str()));
-            }
-            for att in &mut stored.attachments {
-                if let Some((sha, mime)) = hash_by_rel.get(att.relative_path.as_str()) {
-                    att.sha256_hex = Some((*sha).to_string());
-                    att.mime = (*mime).to_string();
-                }
-            }
-            if let Some(created) = note.created_at {
-                stored.created_at = created;
-            }
-            if let Some(updated) = note.updated_at {
-                stored.updated_at = updated.max(stored.created_at);
-            }
-        }
         report.note_ids.push(id);
     }
     Ok(report)
@@ -2981,5 +3080,52 @@ mod tests {
         let body = "![x](attachments/a.png";
         assert_eq!(rewrite_attachment_embeds(body, &renames), body);
         assert_eq!(rewrite_attachment_embeds(body, &[]), body);
+    }
+
+    #[test]
+    fn remy_2543_enex_new_notebook_at_cap_refuses_existing_fits() {
+        // The old preflight counted only notes/attachments,
+        // so importing into a brand-new notebook at the
+        // notebook cap wrote the resource files, created
+        // notebook cap+1, and only failed at save. The
+        // post-apply projection refuses before writing
+        // anything; naming an existing notebook (case
+        // variant) creates nothing and fits at the cap.
+        use crate::persist::MAX_NOTEBOOKS;
+        let dir = std::env::temp_dir().join(format!("crabby-enex-remy2543-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::new();
+        store.create_notebook("Evernote", 0x2f6fed);
+        for i in 1..MAX_NOTEBOOKS {
+            store.create_notebook(&format!("nb{i}"), 0);
+        }
+        assert_eq!(store.notebooks.len(), MAX_NOTEBOOKS);
+        let err = import_enex_to_dir(
+            &mut store,
+            &sample_enex(),
+            Some("Brand New"),
+            &dir,
+            1_800_000_000,
+        )
+        .unwrap_err();
+        assert!(matches!(err, EnexError::TooLarge(_)), "{err}");
+        assert!(err.to_string().contains("notebooks"), "{err}");
+        assert!(store.notes.is_empty(), "nothing imported");
+        assert_eq!(store.notebooks.len(), MAX_NOTEBOOKS);
+        assert!(!dir.join("map.png").exists(), "no resource written");
+
+        let report = import_enex_to_dir(
+            &mut store,
+            &sample_enex(),
+            Some("evernote"),
+            &dir,
+            1_800_000_000,
+        )
+        .unwrap();
+        assert_eq!(report.note_ids.len(), 2);
+        assert_eq!(report.resources_written, 1);
+        assert_eq!(store.notebooks.len(), MAX_NOTEBOOKS, "existing reused");
+        assert!(dir.join("map.png").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

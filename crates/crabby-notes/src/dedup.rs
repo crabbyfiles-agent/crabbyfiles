@@ -22,7 +22,9 @@
 
 use crate::model::{Attachment, Id, Reminder, Store};
 use crate::persist::{
-    MAX_ATTACHMENTS_PER_NOTE, MAX_BODY_BYTES, MAX_SHORT_FIELD_BYTES, MAX_TAGS_PER_RECORD,
+    valid_file_name, valid_mime, valid_recorded_rel_path, valid_sha256_hex,
+    MAX_ATTACHMENTS_PER_NOTE, MAX_ATTACHMENT_SIZE_BYTES, MAX_BODY_BYTES, MAX_SHORT_FIELD_BYTES,
+    MAX_TAGS_PER_RECORD,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -589,6 +591,18 @@ pub fn apply_merge(
     if !confirmed {
         return Err("merge requires confirmation".into());
     }
+    if plan.merged.contains(&plan.survivor) {
+        return Err("merge plan lists the survivor as merged; plan is stale".into());
+    }
+    if let Some(reminder) = &plan.reminder {
+        if !crate::model::valid_reminder_at(reminder.at)
+            || reminder
+                .repeat
+                .is_some_and(|rep| !rep.is_valid(reminder.at))
+        {
+            return Err("merge plan reminder is out of range".into());
+        }
+    }
     if plan.merged.len() >= MAX_DEDUP_NOTES {
         return Err(format!(
             "merge plan has {} merged notes (max {})",
@@ -654,6 +668,20 @@ pub fn apply_merge(
     let mut fresh_attachments: Vec<Attachment> = Vec::new();
     let mut seen_keys = have;
     for att in &plan.attachments_to_add {
+        // A crafted/stale plan must not plant attachment
+        // records persist refuses (traversal path, bad
+        // mime/hash, oversized) onto the survivor.
+        if att.size_bytes > MAX_ATTACHMENT_SIZE_BYTES
+            || !valid_mime(&att.mime)
+            || !valid_file_name(&att.file_name)
+            || !valid_recorded_rel_path(&att.relative_path)
+            || att
+                .sha256_hex
+                .as_deref()
+                .is_some_and(|h| !valid_sha256_hex(h))
+        {
+            return Err("merge plan carries an invalid attachment record".into());
+        }
         if seen_keys.insert(attachment_key(att)) {
             // Refuse as soon as the cap is exceeded
             // instead of cloning a crafted plan's whole

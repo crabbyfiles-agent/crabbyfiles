@@ -2109,7 +2109,7 @@ impl KeyFormMode {
 /// persisted. Lookup carries its own explicit confirmation
 /// flag: arming shows the exact URL, and only a second,
 /// confirmed action may fetch.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct KeyFormState {
     pub mode: KeyFormMode,
     pub field: usize,
@@ -2126,6 +2126,29 @@ pub struct KeyFormState {
     /// disarms instead of fetching something unreviewed.
     pub lookup_armed_url: Option<String>,
     pub last_generated_fingerprint: Option<String>,
+}
+
+impl std::fmt::Debug for KeyFormState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Passphrase redacted like every other credential
+        // type in the crate; the derived Debug printed it.
+        f.debug_struct("KeyFormState")
+            .field("mode", &self.mode)
+            .field("field", &self.field)
+            .field("name", &self.name)
+            .field("email", &self.email)
+            .field("passphrase", &"<redacted>")
+            .field("import_path", &self.import_path)
+            .field("lookup_query", &self.lookup_query)
+            .field("lookup_source", &self.lookup_source)
+            .field("lookup_confirmed", &self.lookup_confirmed)
+            .field("lookup_armed_url", &self.lookup_armed_url)
+            .field(
+                "last_generated_fingerprint",
+                &self.last_generated_fingerprint,
+            )
+            .finish()
+    }
 }
 
 impl Default for KeyFormState {
@@ -3345,6 +3368,15 @@ mod tests {
         pager.clamp(2);
         assert_eq!(pager.page, 0);
         assert_eq!(pager.label(0), "No keys");
+    }
+
+    #[test]
+    fn key_form_debug_redacts_passphrase() {
+        let mut form = KeyFormState::default();
+        form.passphrase = "correct horse battery".into();
+        let shown = format!("{form:?}");
+        assert!(!shown.contains("correct horse"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
     }
 
     #[test]

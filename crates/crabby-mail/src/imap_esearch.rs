@@ -1028,7 +1028,21 @@ impl ThreadParser<'_> {
                     break;
                 }
                 Some(b'(') => {
-                    branches.push(self.member(depth + 1)?);
+                    // Branches hang off the last chain number,
+                    // so their depth includes the whole chain:
+                    // a flat (1 1 1 ...) chain is deep even
+                    // though its parenthesis nesting is 1.
+                    // `depth` is the parent node's depth, so
+                    // the last chain number sits at
+                    // `depth + chain.len()` and that is the
+                    // branch's parent depth — adding another
+                    // 1 double-counted it and refused a
+                    // 63-chain with a 1-number branch (tree
+                    // depth exactly the 64 cap). An empty
+                    // chain is a dummy root node of its own
+                    // at `depth + 1`, which parents branches.
+                    let parent_depth = depth + chain.len().max(1);
+                    branches.push(self.member(parent_depth)?);
                 }
                 Some(b) if b.is_ascii_digit() => {
                     if !branches.is_empty() {
@@ -1041,6 +1055,9 @@ impl ThreadParser<'_> {
                     let token = std::str::from_utf8(&self.bytes[start..self.pos])
                         .map_err(|_| MailError::Protocol("bad THREAD number".into()))?;
                     chain.push(parse_number(token, "THREAD id", false)?);
+                    if depth + chain.len() > MAX_IMAP_THREAD_DEPTH {
+                        return proto("THREAD reply nested too deeply");
+                    }
                     self.nodes += 1;
                     if self.nodes > MAX_THREAD_NODES {
                         return proto("too many nodes in THREAD reply");
@@ -1481,6 +1498,79 @@ mod tests {
                 }
                 bytes[i] = original;
             }
+        }
+    }
+
+    #[test]
+    fn thread_number_chain_depth_capped() {
+        // A flat chain folds into a deep tree: parenthesis
+        // depth is 1, tree depth is the chain length. The
+        // derived Clone/Debug/PartialEq recurse, so the
+        // parser cap must count the chain.
+        let chain = |n: usize| {
+            let nums: Vec<String> = (1..=n).map(|i| i.to_string()).collect();
+            format!("* THREAD ({})", nums.join(" "))
+        };
+        assert!(parse_thread_line(&chain(10)).unwrap().is_some());
+        assert!(parse_thread_line(&chain(30_000)).is_err());
+        // Branches under a long chain count it too.
+        let nums: Vec<String> = (1..=60).map(|i| i.to_string()).collect();
+        let deep_branch = format!("* THREAD ({} (61 (62 (63 (64 (65))))))", nums.join(" "));
+        assert!(parse_thread_line(&deep_branch).is_err());
+    }
+
+    #[test]
+    fn remy_2543_thread_depth_exact_flat_branch_and_deep() {
+        // Cap is 64 nodes on the deepest root-to-leaf path.
+        // Every shape is pinned at exactly 64 (accepted) and
+        // 65 (refused): flat chain, chain plus branch (the
+        // branch's parent is the last chain number, counted
+        // once), nested branches, dummy roots, and pure
+        // parenthesis nesting.
+        let nums = |from: usize, to: usize| {
+            (from..=to)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let count = |line: &str| {
+            parse_thread_line(line)
+                .unwrap()
+                .unwrap()
+                .iter()
+                .map(|root| root.node_count())
+                .sum::<usize>()
+        };
+        // Flat: 64 accepted, 65 refused.
+        assert_eq!(count(&format!("* THREAD ({})", nums(1, 64))), 64);
+        assert!(parse_thread_line(&format!("* THREAD ({})", nums(1, 65))).is_err());
+        // Branch off a chain: 63 + 1 = 64 accepted (this
+        // was refused by double-counting the branch parent),
+        // 63 + 2 and 64 + 1 refused.
+        assert_eq!(count(&format!("* THREAD ({} (64))", nums(1, 63))), 64);
+        assert!(parse_thread_line(&format!("* THREAD ({} (64 65))", nums(1, 63))).is_err());
+        assert!(parse_thread_line(&format!("* THREAD ({} (65))", nums(1, 64))).is_err());
+        // Nested single-number branches: 60 + 4 = 64
+        // accepted, one more level refused.
+        assert_eq!(
+            count(&format!("* THREAD ({} (61 (62 (63 (64)))))", nums(1, 60))),
+            64
+        );
+        assert!(parse_thread_line(&format!(
+            "* THREAD ({} (61 (62 (63 (64 (65))))))",
+            nums(1, 60)
+        ))
+        .is_err());
+        // Dummy root under a chain counts as a node:
+        // 62 + dummy + leaf = 64 accepted, 63 + dummy +
+        // leaf refused.
+        assert_eq!(count(&format!("* THREAD ({} ((64)))", nums(1, 62))), 64);
+        assert!(parse_thread_line(&format!("* THREAD ({} ((65)))", nums(1, 63))).is_err());
+        // Pure nesting: n parentheses around one number is
+        // n - 1 dummies plus the leaf, depth n.
+        for (n, accepted) in [(64usize, true), (65, false)] {
+            let line = format!("* THREAD {}1{}", "(".repeat(n), ")".repeat(n));
+            assert_eq!(parse_thread_line(&line).is_ok(), accepted, "nesting {n}");
         }
     }
 

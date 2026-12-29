@@ -75,7 +75,7 @@ pub mod pop3;
 pub use pop3::{
     plan_pop3_download, Pop3AuthMethod, Pop3Capabilities, Pop3Client, Pop3Downloaded,
     Pop3FetchOptions, Pop3FetchReport, Pop3Listing, Pop3State, Pop3Uid, MAX_POP3_LISTING,
-    MAX_POP3_MESSAGE_BYTES,
+    MAX_POP3_MESSAGE_BYTES, MAX_POP3_TOTAL_BYTES,
 };
 pub mod protocol;
 pub mod send_options;
@@ -4198,7 +4198,15 @@ pub fn html_to_safe_text(html: &str) -> String {
         } else if bytes[i] == b'&' {
             // Entity: &name; / &#123; / &#x1f600;
             let rest = &html[i..];
-            let semi = rest.find(';').filter(|&n| n <= 12);
+            // Search only the entity window: an unbounded
+            // find(';') rescanned the whole remaining body
+            // for every '&' with no ';' after it (quadratic
+            // on a body of bare ampersands). Search bytes,
+            // not a &str slice: byte 13 can fall inside a
+            // multibyte char (`&a` + six `é` + `;`), and
+            // slicing there panicked.
+            let window = &rest.as_bytes()[..rest.len().min(13)];
+            let semi = window.iter().position(|&b| b == b';');
             match semi {
                 Some(n) => {
                     let entity = &rest[1..n];
@@ -7023,22 +7031,27 @@ fn split_multipart<'a>(body: &'a str, boundary: &str) -> Vec<&'a str> {
     // Lines end CRLF, LF, or bare CR (the same agreement as
     // the header block, so a delimiter cannot hide from one
     // reader and split for another).
-    let mut lines: Vec<&str> = Vec::new();
+    // Stream lines instead of pre-collecting them: a body
+    // of bare newlines made the line vector ~16x the body
+    // size before MAX_MIME_PARTS was ever consulted.
     let mut rest = body;
-    while !rest.is_empty() {
-        match rest.find(['\r', '\n']) {
+    loop {
+        if rest.is_empty() {
+            break;
+        }
+        let line = match rest.find(['\r', '\n']) {
             Some(i) => {
                 let nl = if rest[i..].starts_with("\r\n") { 2 } else { 1 };
-                lines.push(&rest[..i + nl]);
-                rest = &rest[i + nl..];
+                let (line, tail) = rest.split_at(i + nl);
+                rest = tail;
+                line
             }
             None => {
-                lines.push(rest);
-                break;
+                let line = rest;
+                rest = "";
+                line
             }
-        }
-    }
-    for line in lines {
+        };
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if let Some(rest) = trimmed.strip_prefix(&marker) {
             let rest_trim = rest.trim_end_matches([' ', '\t']);
@@ -11626,6 +11639,64 @@ mod tests {
         assert_eq!(
             parsed.date_unix,
             Some(days_from_civil(2026, 12, 15) * 86_400 + 21 * 3600 + 33 * 60 + 57)
+        );
+    }
+
+    #[test]
+    fn html_bare_ampersands_and_multipart_bare_newlines_bounded() {
+        // Entity scan: '&' with no ';' anywhere used to
+        // rescan the whole remaining body per ampersand.
+        let html = "&".repeat(200_000);
+        assert_eq!(html_to_safe_text(&html).len(), 200_000);
+        assert_eq!(
+            html_to_safe_text("a &amp; b &unknown; c"),
+            "a & b &unknown; c"
+        );
+        // Multipart split streams lines: a body of bare
+        // newlines yields no parts and no line vector.
+        let body = "\n".repeat(1_000_000);
+        assert!(split_multipart(&body, "x").is_empty());
+        let body = "--x\r\nhello\r\n--x--\r\n";
+        assert_eq!(split_multipart(body, "x"), vec!["hello"]);
+    }
+
+    #[test]
+    fn remy_2543_html_entity_multibyte_crossing_bare_flood_and_benign() {
+        // The entity window is 13 bytes; `&a` + six `é`
+        // (2 bytes each) + `;` puts byte 13 inside an `é`.
+        // Slicing the &str there panicked; the unknown
+        // entity must simply stand as written.
+        let crossing = format!("&a{};", "é".repeat(6));
+        assert_eq!(html_to_safe_text(&crossing), crossing);
+        // Every multibyte width crossing the window edge,
+        // at every repeat count, with a benign entity after.
+        for ch in ['é', '€', '😀'] {
+            for n in 1..=8usize {
+                let input = format!("&x{}; tail &amp; ok", ch.to_string().repeat(n));
+                assert_eq!(
+                    html_to_safe_text(&input),
+                    format!("&x{}; tail & ok", ch.to_string().repeat(n)),
+                    "crossing {ch:?} x{n}"
+                );
+            }
+        }
+        // Bare-ampersand floods stay linear and intact,
+        // including multibyte neighbours.
+        let flood = "&".repeat(100_000);
+        assert_eq!(html_to_safe_text(&flood).len(), 100_000);
+        let flood = "&é".repeat(20_000);
+        assert_eq!(html_to_safe_text(&flood), flood);
+        let flood = "&aé;".repeat(20_000);
+        assert_eq!(html_to_safe_text(&flood), flood);
+        // Benign entities still decode; unknown/bare forms
+        // stand.
+        assert_eq!(
+            html_to_safe_text("&amp; &lt; &gt; &quot; &apos; &hellip; &#65; &#x42;"),
+            "& < > \" ' ... A B"
+        );
+        assert_eq!(
+            html_to_safe_text("a &unknown; b &amp c &; d"),
+            "a &unknown; b &amp c &; d"
         );
     }
 

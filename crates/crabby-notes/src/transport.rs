@@ -34,7 +34,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::model::{Attachment, Note, Store};
-use crate::persist::{place_attachment_dest, read_attachment_source, safe_attachment_rel};
+use crate::persist::{
+    check_store_fits, place_attachment_dest, read_attachment_source, safe_attachment_rel,
+};
 use crate::sync::{
     apply_merge_plan, build_manifest, mint_sync_id, note_content_hash, parse_manifest, plan_merge,
     serialize_manifest, valid_device_id, valid_sync_id, ApplyReport, MergeAction, SyncError,
@@ -197,7 +199,7 @@ pub fn parse_state(text: &str) -> Result<SyncState> {
             }
             continue;
         }
-        let parts: Vec<&str> = line.split('\t').collect();
+        let parts: Vec<&str> = line.splitn(4, '\t').collect();
         match parts.as_slice() {
             ["device", id] => {
                 if !state.device_id.is_empty() {
@@ -446,7 +448,9 @@ pub fn parse_blob(text: &str) -> Result<(Note, Option<String>)> {
         }
     };
     for line in lines {
-        let parts: Vec<&str> = line.split('\t').collect();
+        // Blob records carry at most 6 fields; sentinel cap
+        // against tab-flood lines (see persist).
+        let parts: Vec<&str> = line.splitn(7, '\t').collect();
         match parts.as_slice() {
             ["title", v] => {
                 if seen_title {
@@ -765,14 +769,44 @@ pub fn sync_with_folder(
             }
         }
     }
+    // Store-fit preflight on the actual post-apply state:
+    // apply the plan to a clone and check every aggregate
+    // cap (notebooks/notes/revisions/attachments/
+    // serialized bytes) on the result, swapping it in only
+    // when it fits. An existing-plus-incoming sum cannot
+    // express this apply: a pull over a known note first
+    // snapshots the local note into a revision (a new
+    // revision record carrying the old body/tags/
+    // attachments, unless identical-to-latest or pruned)
+    // and then replaces its attachments, a conflict copy
+    // may dedupe to nothing, a pull-delete only trashes,
+    // an invalid remote note is skipped and unsafe
+    // attachment records are stripped, and a notebook name
+    // may reuse an existing notebook or create one. The
+    // sum undercounted snapshot revisions/bytes (applying
+    // first and failing at save left an unsavable store
+    // with the manifest already published) and
+    // over-refused benign updates/replacements/deletes at
+    // a cap by counting incoming records as pure
+    // additions. On refusal the real store and known ids
+    // are untouched by the apply and nothing is published.
+    let mut projected_store = store.clone();
+    let mut projected_known_ids = state.known_ids.clone();
     let apply = apply_merge_plan(
-        store,
-        &mut state.known_ids,
+        &mut projected_store,
+        &mut projected_known_ids,
         &plan,
         &remote_notes,
         &remote_notebooks,
         now,
     );
+    if let Err(over) = check_store_fits(&projected_store) {
+        return Err(err(format!(
+            "sync would exceed store caps ({over}); refusing before applying anything"
+        )));
+    }
+    *store = projected_store;
+    state.known_ids = projected_known_ids;
     // Attachment files for pulled/conflict notes: copy in,
     // never overwrite a differing local file.
     let mut missing = Vec::new();
@@ -1328,6 +1362,173 @@ mod tests {
         assert!(sync_with_folder(&mut store, &mut state, &dir, 100, None, "2026-12-18").is_err());
         assert!(!dir.join("manifest.txt").exists(), "nothing published");
         assert!(state.known_ids.is_empty(), "nothing minted/applied");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Device A publishes one note (in notebook "Work",
+    /// with `attachments` attachment records); device B
+    /// pulls it. Both states carry the shared base, so a
+    /// later A edit plans as a Pull update on B.
+    fn remy_2543_pair(dir: &Path, attachments: usize) -> (Store, SyncState, Store, SyncState, u64) {
+        let mut a = Store::new();
+        let nb = a.create_notebook("Work", 0x2f6fed);
+        let a_id = a.create_note("Shared", "v1", Some(nb), 100);
+        for _ in 0..attachments {
+            a.add_attachment(a_id, "a.png", 3, None, "attachments/a.png", 100)
+                .unwrap();
+        }
+        let mut state_a = SyncState {
+            device_id: "laptop".into(),
+            ..Default::default()
+        };
+        sync_with_folder(&mut a, &mut state_a, dir, 110, None, "2026-12-29").unwrap();
+        let mut b = Store::new();
+        let mut state_b = SyncState {
+            device_id: "phone".into(),
+            ..Default::default()
+        };
+        let r = sync_with_folder(&mut b, &mut state_b, dir, 120, None, "2026-12-29").unwrap();
+        assert_eq!(r.apply.pulled.len(), 1);
+        assert_eq!(b.notes.len(), 1);
+        assert_eq!(b.notes[0].attachments.len(), attachments);
+        (a, state_a, b, state_b, a_id)
+    }
+
+    #[test]
+    fn remy_2543_snapshot_revision_over_revision_cap_refuses() {
+        // A pull update snapshots the local note into a new
+        // revision before replacing it. At the revision cap
+        // that snapshot is the record that breaks the store;
+        // the old notes/notebooks/attachments-only preflight
+        // let it apply (and publish) and only the save
+        // refused. The projection must refuse before
+        // applying or publishing anything.
+        use crate::persist::MAX_REVISIONS;
+        let dir = temp_dir("remy2543-snapshot");
+        let (mut a, mut state_a, mut b, mut state_b, a_id) = remy_2543_pair(&dir, 1);
+        let b_id = b.notes[0].id;
+        // Pinned filler revisions at the cap: a snapshot
+        // prune (oldest unpinned per note) cannot make room.
+        b.revisions = (0..MAX_REVISIONS)
+            .map(|i| crate::model::NoteRevision {
+                id: 1_000_000 + i as u64,
+                note_id: b_id,
+                title: "old".into(),
+                body: "old".into(),
+                notebook_id: None,
+                tags: Vec::new(),
+                attachments: Vec::new(),
+                saved_at: 0,
+                label: None,
+                pinned: true,
+            })
+            .collect();
+        b.next_id = 1_000_000 + MAX_REVISIONS as u64 + 1;
+        let base_before = state_b.base.clone();
+        a.notes.iter_mut().find(|n| n.id == a_id).unwrap().body = "v2".into();
+        sync_with_folder(&mut a, &mut state_a, &dir, 130, None, "2026-12-29").unwrap();
+        let manifest_before = std::fs::read(dir.join("manifest.txt")).unwrap();
+        let err =
+            sync_with_folder(&mut b, &mut state_b, &dir, 140, None, "2026-12-29").unwrap_err();
+        assert!(err.0.contains("revisions"), "{err:?}");
+        assert_eq!(b.notes[0].body, "v1", "nothing applied");
+        assert_eq!(b.revisions.len(), MAX_REVISIONS, "no snapshot landed");
+        assert_eq!(state_b.base, base_before, "base not advanced");
+        assert_eq!(
+            std::fs::read(dir.join("manifest.txt")).unwrap(),
+            manifest_before,
+            "nothing published"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remy_2543_benign_replacement_and_delete_at_caps_fit() {
+        // The mirror shape: B sits exactly at the attachment
+        // and notebook caps, and A edits the shared note
+        // (same notebook, same attachment count). B's newest
+        // revision already snapshots the note exactly, so
+        // the pull's snapshot is a no-op and the incoming
+        // records simply replace the note's own: post-apply
+        // totals are unchanged and the update fits.
+        // Counting incoming attachments as pure additions
+        // over-refused it. A following pull-delete (trash
+        // only) at the same caps fits too.
+        use crate::persist::{MAX_ATTACHMENTS_TOTAL, MAX_NOTEBOOKS};
+        let dir = temp_dir("remy2543-benign");
+        let (mut a, mut state_a, mut b, mut state_b, a_id) =
+            remy_2543_pair(&dir, MAX_BLOB_ATTACHMENTS);
+        let b_id = b.notes[0].id;
+        for i in 1..MAX_NOTEBOOKS {
+            b.create_notebook(&format!("nb{i}"), 0);
+        }
+        assert_eq!(b.notebooks.len(), MAX_NOTEBOOKS);
+        let filler = Attachment {
+            id: 1,
+            file_name: "a.png".into(),
+            mime: "image/png".into(),
+            size_bytes: 3,
+            sha256_hex: None,
+            relative_path: "attachments/a.png".into(),
+        };
+        b.revisions.push(crate::model::NoteRevision {
+            id: 9_000_000,
+            note_id: b_id,
+            title: "filler".into(),
+            body: "filler".into(),
+            notebook_id: None,
+            tags: Vec::new(),
+            attachments: vec![filler; MAX_ATTACHMENTS_TOTAL - 2 * MAX_BLOB_ATTACHMENTS],
+            saved_at: 0,
+            label: None,
+            pinned: false,
+        });
+        // Newest revision identical to the note, so the
+        // pull's pre-replace snapshot is a no-op.
+        let current = b.notes[0].clone();
+        b.revisions.push(crate::model::NoteRevision {
+            id: 9_000_001,
+            note_id: b_id,
+            title: current.title,
+            body: current.body,
+            notebook_id: current.notebook_id,
+            tags: current.tags,
+            attachments: current.attachments,
+            saved_at: 0,
+            label: None,
+            pinned: false,
+        });
+        b.next_id = b.next_id.max(9_000_002);
+        let attachment_total = |store: &Store| -> usize {
+            store
+                .notes
+                .iter()
+                .map(|n| n.attachments.len())
+                .chain(store.revisions.iter().map(|r| r.attachments.len()))
+                .sum()
+        };
+        assert_eq!(attachment_total(&b), MAX_ATTACHMENTS_TOTAL);
+
+        a.notes.iter_mut().find(|n| n.id == a_id).unwrap().body = "v2".into();
+        sync_with_folder(&mut a, &mut state_a, &dir, 130, None, "2026-12-29").unwrap();
+        let r = sync_with_folder(&mut b, &mut state_b, &dir, 140, None, "2026-12-29").unwrap();
+        assert_eq!(r.apply.pulled.len(), 1);
+        assert_eq!(b.notes[0].body, "v2");
+        assert_eq!(
+            b.notebooks.len(),
+            MAX_NOTEBOOKS,
+            "Work reused, none created"
+        );
+        assert_eq!(b.revisions.len(), 2, "snapshot was a no-op");
+        assert_eq!(attachment_total(&b), MAX_ATTACHMENTS_TOTAL);
+
+        a.trash(a_id, 150);
+        assert!(a.purge(a_id));
+        sync_with_folder(&mut a, &mut state_a, &dir, 160, None, "2026-12-29").unwrap();
+        let r = sync_with_folder(&mut b, &mut state_b, &dir, 170, None, "2026-12-29").unwrap();
+        assert_eq!(r.apply.pull_deleted.len(), 1);
+        assert!(b.notes[0].trashed);
+        assert_eq!(attachment_total(&b), MAX_ATTACHMENTS_TOTAL);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -308,7 +308,10 @@ fn parse_prop(line: usize, text: &str) -> Result<Prop, IcsError> {
         }
     }
     let Some(split) = split else {
-        return Err(err(line, format!("property without ':' : {text:?}")));
+        return Err(err(
+            line,
+            format!("property without ':' : {:?}", warn_snippet(text)),
+        ));
     };
     let (head, value) = (&text[..split], &text[split + 1..]);
     let mut parts = split_outside_quotes(head, ';').into_iter();
@@ -1715,20 +1718,32 @@ pub fn parse_ics(
     // would double-show: keep the highest SEQUENCE revision
     // and say so.
     {
-        let mut seen: std::collections::HashMap<(String, i64), usize> =
+        // Identity is the occurrence instant, not the raw
+        // wall time: the same wall time in Pacific/Kiritimati
+        // (+14) and Etc/GMT+12 (-12) names instants 26 h
+        // apart. Unresolved zones fall back to wall + zone
+        // id so distinct frames never conflate.
+        let mut seen: std::collections::HashMap<(String, i64, String), usize> =
             std::collections::HashMap::new();
         let mut keep = vec![true; events.len()];
         for (idx, event) in events.iter().enumerate() {
             if !event.is_override() {
                 continue;
             }
-            let key = (
-                event.uid().to_string(),
-                event
-                    .recurrence_id
-                    .map(|rid| rid.epoch_seconds_as_utc())
-                    .unwrap_or(0),
-            );
+            let key = {
+                let rid = event.recurrence_id;
+                let (epoch, frame) = match rid {
+                    Some(rid) => match event.recurrence_id_timezone.wall_to_utc(rid) {
+                        Some(utc) => (utc.epoch_seconds_as_utc(), String::new()),
+                        None => (
+                            rid.epoch_seconds_as_utc(),
+                            event.recurrence_id_timezone.id.clone(),
+                        ),
+                    },
+                    None => (0, String::new()),
+                };
+                (event.uid().to_string(), epoch, frame)
+            };
             match seen.get(&key) {
                 Some(&prev) => {
                     let (drop, kept) = if revision_supersedes(event, &events[prev]) {
@@ -2056,14 +2071,25 @@ fn build_event(
         // Distinct internal id; uid stays the shared series UID.
         // A future tail gets its own suffix so it cannot collide
         // with a single override naming the same occurrence.
+        // Internal id carries the same instant identity as
+        // the dedupe key (see above): wall-only ids collided
+        // across RECURRENCE-ID zones.
+        let rid_epoch = event
+            .recurrence_id_timezone
+            .wall_to_utc(decoded.wall)
+            .map(|utc| utc.epoch_seconds_as_utc());
+        let rid_tag = match rid_epoch {
+            Some(epoch) => epoch.to_string(),
+            None => format!(
+                "{}@{}",
+                decoded.wall.epoch_seconds_as_utc(),
+                event.recurrence_id_timezone.id
+            ),
+        };
         event.id = if event.recurrence_id_range_future {
-            format!(
-                "{}#{}#future",
-                event.uid,
-                decoded.wall.epoch_seconds_as_utc()
-            )
+            format!("{}#{}#future", event.uid, rid_tag)
         } else {
-            format!("{}#{}", event.uid, decoded.wall.epoch_seconds_as_utc())
+            format!("{}#{}", event.uid, rid_tag)
         };
     }
     if let Some(p) = get("ORGANIZER") {
@@ -4862,6 +4888,25 @@ END:VCALENDAR\r\n";
             vec!["Work, Ops".to_string(), "Team".to_string()],
             "escaped comma stays inside one category"
         );
+    }
+
+    #[test]
+    fn overrides_same_wall_different_zones_are_distinct() {
+        // Same RECURRENCE-ID wall time at UTC+14 and UTC-12
+        // names instants 26 h apart: two occurrences, not
+        // a duplicate pair.
+        let doc = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n\
+BEGIN:VEVENT\r\nUID:s1\r\nDTSTART:20260309T090000Z\r\nDTEND:20260309T100000Z\r\n\
+SUMMARY:Daily\r\nRRULE:FREQ=DAILY;COUNT=4\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:s1\r\nRECURRENCE-ID;TZID=Pacific/Kiritimati:20260310T090000\r\n\
+DTSTART:20260310T110000Z\r\nDTEND:20260310T120000Z\r\nSUMMARY:East\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:s1\r\nRECURRENCE-ID;TZID=Etc/GMT+12:20260310T090000\r\n\
+DTSTART:20260311T110000Z\r\nDTEND:20260311T120000Z\r\nSUMMARY:West\r\nEND:VEVENT\r\n\
+END:VCALENDAR\r\n";
+        let imp = parse_ics(doc, "work", "Work", "#1E3A5F").unwrap();
+        let overrides: Vec<_> = imp.events.iter().filter(|e| e.is_override()).collect();
+        assert_eq!(overrides.len(), 2, "warnings: {:?}", imp.warnings);
+        assert_ne!(overrides[0].id, overrides[1].id);
     }
 
     #[test]
