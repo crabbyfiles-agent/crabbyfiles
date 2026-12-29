@@ -62,7 +62,13 @@ fn echo(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(MAX_ECHO_CHARS)
-        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .map(|c| {
+            if c.is_control() || crate::dup_detect::is_hostile_char(c) {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
         .collect();
     if s.chars().count() > MAX_ECHO_CHARS {
         out.push_str("...");
@@ -741,7 +747,22 @@ pub mod xml {
     /// Parse one XML document. Comments, processing instructions,
     /// DOCTYPE (skipped wholesale — no entity expansion), and CDATA
     /// are handled; namespaces are kept as literal `prefix:name`.
+    /// The same input cap as every other parser entry point is
+    /// enforced here, so a direct caller cannot hand this public
+    /// parser an unbounded document.
     pub fn parse(input: &str) -> Result<Element, String> {
+        if input.len() > super::MAX_SAVED_SEARCH_BYTES {
+            return Err("saved search file too large".into());
+        }
+        parse_unchecked(input)
+    }
+
+    /// Parse without the input cap. Only for callers that already
+    /// enforced the byte cap on the original file bytes: a UTF-16
+    /// file inside the byte cap can decode to a longer UTF-8
+    /// string (CJK expands 2→3 bytes/char), and re-refusing the
+    /// decoded form would make the cap depend on encoding.
+    pub(crate) fn parse_unchecked(input: &str) -> Result<Element, String> {
         let mut parser = Parser {
             s: input,
             pos: 0,
@@ -988,7 +1009,7 @@ fn valid_iso_date(value: &str) -> bool {
 pub fn parse_search_ms(name: &str, data: &[u8]) -> Result<SavedSearch, String> {
     check_input_len(data)?;
     let text = decode_xml_text(data);
-    let root = xml::parse(&text)?;
+    let root = xml::parse_unchecked(&text)?;
     if root.name != "persistedQuery" {
         return Err(format!(
             "root element is <{}>, not <persistedQuery>",
@@ -1170,9 +1191,17 @@ fn decode_xml_text(data: &[u8]) -> String {
 // ---- macOS .savedSearch (plist) --------------------------------------
 
 /// Parse an XML plist into the shared [`bplist::Value`] model.
+/// The cap applies to this text input as given; byte-entry
+/// callers that already capped the file bytes use the unchecked
+/// path so a UTF-16 file inside the byte cap is not re-refused
+/// for its longer decoded form.
 pub fn parse_plist_xml(text: &str) -> Result<bplist::Value, String> {
     check_input_len(text.as_bytes())?;
-    let root = xml::parse(text)?;
+    parse_plist_xml_unchecked(text)
+}
+
+fn parse_plist_xml_unchecked(text: &str) -> Result<bplist::Value, String> {
+    let root = xml::parse_unchecked(text)?;
     let dict = if root.name == "plist" {
         root.children.first().ok_or("empty plist")?
     } else {
@@ -1413,7 +1442,10 @@ pub fn parse_saved_search_plist(name: &str, data: &[u8]) -> Result<SavedSearch, 
     let root = if data.starts_with(b"bplist00") {
         bplist::parse(data)?
     } else {
-        parse_plist_xml(&decode_xml_text(data))?
+        // Byte cap already enforced above; do not re-check the
+        // decoded text (UTF-16 CJK expands past the byte cap
+        // when decoded, uniformly with search-ms/library-ms).
+        parse_plist_xml_unchecked(&decode_xml_text(data))?
     };
     let dict = root.as_dict().ok_or("savedSearch root is not a dict")?;
     let mut scopes = Vec::new();
@@ -1577,7 +1609,7 @@ pub fn known_folder_name(guid: &str) -> Option<&'static str> {
 pub fn parse_library_ms(name: &str, data: &[u8]) -> Result<WindowsLibrary, String> {
     check_input_len(data)?;
     let text = decode_xml_text(data);
-    let root = xml::parse(&text)?;
+    let root = xml::parse_unchecked(&text)?;
     if root.name != "libraryDescription" {
         return Err(format!(
             "root element is <{}>, not <libraryDescription>",
@@ -2163,6 +2195,49 @@ mod chief1511_tests {
         assert!(parse_library_ms("x", &big).is_err());
         let big_text = "x".repeat(MAX_SAVED_SEARCH_BYTES + 1);
         assert!(parse_plist_xml(&big_text).is_err());
+        // The public XML parser caps its own input too.
+        let big_doc = format!("<root>{}</root>", "x".repeat(MAX_SAVED_SEARCH_BYTES));
+        assert!(xml::parse(&big_doc).is_err());
+    }
+
+    #[test]
+    fn utf16_non_ascii_inside_byte_cap_accepted_on_both_paths() {
+        // CJK: 2 bytes/char in UTF-16, 3 in UTF-8. This many
+        // chars is inside the 16 MiB byte cap as UTF-16 but
+        // decodes past it; the cap is enforced once, on the
+        // file bytes, uniformly for plist and search-ms.
+        let filler = "\u{6c49}".repeat(5_700_000);
+        assert!(filler.len() > MAX_SAVED_SEARCH_BYTES);
+        let encode = |text: &str| -> Vec<u8> {
+            let mut bytes = vec![0xFF, 0xFE];
+            for unit in text.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            assert!(bytes.len() <= MAX_SAVED_SEARCH_BYTES, "{}", bytes.len());
+            bytes
+        };
+        let plist = format!(
+            "<plist><dict><key>Note</key><string>{filler}</string>\
+             <key>RawQuery</key><string>(kMDItemDisplayName == '*x*'cd)</string></dict></plist>"
+        );
+        let parsed =
+            parse_saved_search_plist("x", &encode(&plist)).expect("UTF-16 plist inside byte cap");
+        assert!(parsed.query.contains('x'), "{:?}", parsed.query);
+        let search_ms = format!("<persistedQuery><note>{filler}</note></persistedQuery>");
+        parse_search_ms("x", &encode(&search_ms)).expect("UTF-16 search-ms inside byte cap");
+        let library = format!("<libraryDescription><name>{filler}</name></libraryDescription>");
+        parse_library_ms("x", &encode(&library)).expect("UTF-16 library-ms inside byte cap");
+    }
+
+    #[test]
+    fn echo_strips_bidi_and_format_characters() {
+        let echoed = echo("a\u{202e}b\u{200b}c\u{2066}d");
+        assert!(!echoed.contains('\u{202e}'), "{echoed:?}");
+        assert!(!echoed.contains('\u{200b}'), "{echoed:?}");
+        assert!(!echoed.contains('\u{2066}'), "{echoed:?}");
+        // And through a real error path naming a hostile root.
+        let err = parse_search_ms("x", "<a\u{202e}b/>".as_bytes()).unwrap_err();
+        assert!(!err.contains('\u{202e}'), "{err:?}");
     }
 
     #[test]

@@ -34,7 +34,12 @@ impl Metadata {
     }
     fn push(&mut self, label: &str, value: impl Into<String>) {
         let value = value.into();
-        let value = value.trim().trim_matches('\0').trim().to_string();
+        let value = value.trim().trim_matches('\0').trim();
+        // Cap here, not only in PreviewDocument::absorb: the
+        // public metadata_from_bytes/metadata_for/parse_pdf
+        // family feeds the properties pane directly, so every
+        // sink must share the bound.
+        let (value, _) = cap_preview_line(value);
         if !value.is_empty() {
             self.fields.push((label.to_string(), value));
         }
@@ -758,6 +763,15 @@ fn cap_preview_line(line: &str) -> (String, bool) {
 pub fn preview_text(data: &[u8], max_lines: usize) -> TextPreview {
     let encoding = detect_encoding(data);
     let text = decode_text(data, encoding);
+    if max_lines == 0 {
+        // "First 0 lines" is zero lines; non-empty input is
+        // entirely truncated away.
+        return TextPreview {
+            encoding,
+            lines: Vec::new(),
+            truncated: !text.is_empty(),
+        };
+    }
     // Single pass: counting all lines first would rescan (and
     // the retained lines are capped per line, above).
     let mut lines: Vec<String> = Vec::new();
@@ -939,8 +953,9 @@ impl PreviewDocument {
         let value = value.trim().trim_matches('\0').trim();
         // Metadata values come from hostile files (EXIF, tags,
         // headers): cap what is retained/displayed per field.
-        let (value, _) = cap_preview_line(value);
+        let (value, clipped) = cap_preview_line(value);
         if !value.is_empty() && !self.fields.iter().any(|(l, _)| l == label) {
+            self.truncated |= clipped;
             self.fields.push((label.to_string(), value));
         }
     }
@@ -950,7 +965,9 @@ impl PreviewDocument {
         }
     }
     fn set_lines(&mut self, lines: Vec<String>, max_lines: usize) {
-        self.truncated = lines.len() > max_lines;
+        // |=, not =: a field clipped before this call (or an
+        // earlier set_lines) must stay reported.
+        self.truncated |= lines.len() > max_lines;
         self.lines = lines
             .into_iter()
             .take(max_lines)
@@ -1201,7 +1218,7 @@ pub fn preview_document(name: &str, data: &[u8], max_lines: usize) -> PreviewDoc
                     .collect(),
                 max_lines,
             );
-            doc.truncated = tp.truncated;
+            doc.truncated |= tp.truncated;
         }
         H::Font => {
             if let Some(meta) = font_metadata(data) {
@@ -1211,7 +1228,7 @@ pub fn preview_document(name: &str, data: &[u8], max_lines: usize) -> PreviewDoc
         H::Email => email_preview(name, data, max_lines, &mut doc),
         H::Calendar => calendar_preview(data, max_lines, &mut doc),
         H::Contact => contact_preview(data, max_lines, &mut doc),
-        H::Shortcut => shortcut_preview(name, data, &mut doc),
+        H::Shortcut => shortcut_preview(name, data, max_lines, &mut doc),
         H::Executable => {
             if let Some(meta) = executable_metadata(data) {
                 doc.absorb(meta);
@@ -1341,7 +1358,7 @@ fn archive_preview(data: &[u8], max_lines: usize, doc: &mut PreviewDocument) {
             doc.set_lines(lines, max_lines);
         }
         Err(e) => {
-            doc.lines = vec![format!("Cannot list archive: {e}")];
+            doc.set_lines(vec![format!("Cannot list archive: {e}")], max_lines);
         }
     }
 }
@@ -3397,7 +3414,7 @@ fn contact_preview(data: &[u8], max_lines: usize, doc: &mut PreviewDocument) {
     doc.set_lines(lines, max_lines);
 }
 
-fn shortcut_preview(name: &str, data: &[u8], doc: &mut PreviewDocument) {
+fn shortcut_preview(name: &str, data: &[u8], max_lines: usize, doc: &mut PreviewDocument) {
     let ext = extension_of(name);
     let parsed = match ext.as_str() {
         "lnk" => crate::links::parse_lnk_shortcut(data).ok(),
@@ -3458,10 +3475,13 @@ fn shortcut_preview(name: &str, data: &[u8], doc: &mut PreviewDocument) {
             if let Some(v) = link.comment {
                 doc.field("Comment", v);
             }
-            doc.lines = vec![format!("→ {}", link.target)];
+            doc.set_lines(vec![format!("→ {}", link.target)], max_lines);
         }
         None => {
-            doc.lines = vec!["Shortcut target could not be read.".to_string()];
+            doc.set_lines(
+                vec!["Shortcut target could not be read.".to_string()],
+                max_lines,
+            );
         }
     }
 }
@@ -4759,8 +4779,52 @@ mod chief1511_tests {
         let mut doc = PreviewDocument::new(PreviewHandlerKind::Text);
         doc.field("Title", "y".repeat(100_000));
         assert!(doc.fields[0].1.chars().count() <= MAX_PREVIEW_LINE_CHARS);
+        assert!(doc.truncated, "field clipping is reported");
         doc.set_lines(vec!["z".repeat(100_000)], 5);
         assert!(doc.lines[0].chars().count() <= MAX_PREVIEW_LINE_CHARS);
         assert!(doc.truncated);
+    }
+
+    #[test]
+    fn shortcut_and_metadata_sinks_capped_and_reported() {
+        // Shortcut display line goes through the same cap as the
+        // Target field.
+        let target = format!("https://example.com/{}", "a".repeat(30_000));
+        let url = format!("[InternetShortcut]\nURL={target}\n");
+        let doc = preview_document("link.url", url.as_bytes(), 10);
+        assert_eq!(doc.lines.len(), 1);
+        assert!(
+            doc.lines[0].chars().count() <= MAX_PREVIEW_LINE_CHARS,
+            "{} chars",
+            doc.lines[0].chars().count()
+        );
+        assert!(doc.truncated);
+
+        // Metadata::push itself caps, so direct parse_pdf /
+        // metadata_from_bytes callers never retain a hostile
+        // value whole.
+        let pdf = format!("%PDF-1.7\n<< /Title ({}) >>\n", "t".repeat(200_000));
+        let meta = parse_pdf(pdf.as_bytes());
+        assert!(meta.get("Title").unwrap().chars().count() <= MAX_PREVIEW_LINE_CHARS);
+        let meta = metadata_from_bytes(pdf.as_bytes()).expect("pdf metadata");
+        assert!(meta.get("Title").unwrap().chars().count() <= MAX_PREVIEW_LINE_CHARS);
+
+        // Tab expansion in the Text handler clips at set_lines;
+        // the flag must survive (not be overwritten by
+        // preview_text's own flag).
+        let tabs = "\t".repeat(2_000);
+        let doc = preview_document("tabs.txt", tabs.as_bytes(), 10);
+        assert!(doc.lines[0].chars().count() <= MAX_PREVIEW_LINE_CHARS);
+        assert!(doc.truncated);
+    }
+
+    #[test]
+    fn preview_text_zero_lines() {
+        let preview = preview_text(b"hello\nworld\n", 0);
+        assert!(preview.lines.is_empty());
+        assert!(preview.truncated);
+        let preview = preview_text(b"", 0);
+        assert!(preview.lines.is_empty());
+        assert!(!preview.truncated);
     }
 }

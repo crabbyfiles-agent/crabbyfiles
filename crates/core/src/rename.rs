@@ -21,24 +21,30 @@ use crate::ops::{rename_path, OpError, OpResult};
 /// preview display while stopping pattern/find-replace
 /// amplification (`{name}` repeated, or a one-char find replaced
 /// by a huge string) from allocating unbounded memory per row
-/// before validation ever runs. Output past the cap is cut, so
-/// the result stays >255 bytes and validation still rejects it
-/// instead of a truncated name silently becoming usable.
+/// before validation ever runs. Output past the cap is cut and
+/// the overflow is tracked through every later stage (find/replace
+/// deletion, case transform, extension re-attachment): if any
+/// stage overflowed, the final name is padded back over 255 bytes
+/// so validation still rejects it instead of a truncated name
+/// silently becoming usable after a later stage shrinks it.
 const MAX_EXPANDED_NAME_BYTES: usize = 4096;
 
-fn push_capped(out: &mut String, s: &str) {
+/// Append `s` up to the cap; returns true when any of `s` was cut.
+fn push_capped(out: &mut String, s: &str) -> bool {
     if out.len() >= MAX_EXPANDED_NAME_BYTES {
-        return;
+        return !s.is_empty();
     }
     let room = MAX_EXPANDED_NAME_BYTES - out.len();
     if s.len() <= room {
         out.push_str(s);
+        false
     } else {
         let mut end = room;
         while end > 0 && !s.is_char_boundary(end) {
             end -= 1;
         }
         out.push_str(&s[..end]);
+        true
     }
 }
 
@@ -88,14 +94,15 @@ fn expand_pattern(
     parent: &str,
     modified_unix: i64,
     n: u64,
-) -> String {
+) -> (String, bool) {
     let mut out = String::new();
+    let mut overflow = false;
     let mut chars = pattern.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '{' {
             if chars.peek() == Some(&'{') {
                 chars.next();
-                push_capped(&mut out, "{");
+                overflow |= push_capped(&mut out, "{");
                 continue;
             }
             let mut token = String::new();
@@ -108,8 +115,8 @@ fn expand_pattern(
                 token.push(inner);
             }
             if !closed {
-                push_capped(&mut out, "{");
-                push_capped(&mut out, &token);
+                overflow |= push_capped(&mut out, "{");
+                overflow |= push_capped(&mut out, &token);
                 break;
             }
             let (key, arg) = match token.split_once(':') {
@@ -117,39 +124,47 @@ fn expand_pattern(
                 None => (token.as_str(), None),
             };
             match key {
-                "name" => push_capped(&mut out, stem),
-                "ext" => push_capped(&mut out, ext),
-                "fullname" => push_capped(&mut out, fullname),
-                "parent" => push_capped(&mut out, parent),
-                "date" => push_capped(&mut out, &format_date_utc(modified_unix)),
+                "name" => overflow |= push_capped(&mut out, stem),
+                "ext" => overflow |= push_capped(&mut out, ext),
+                "fullname" => overflow |= push_capped(&mut out, fullname),
+                "parent" => overflow |= push_capped(&mut out, parent),
+                "date" => overflow |= push_capped(&mut out, &format_date_utc(modified_unix)),
                 "n" => {
                     let width = arg
                         .and_then(|a| a.parse::<usize>().ok())
                         .unwrap_or(0)
                         .min(32);
-                    push_capped(&mut out, &format!("{n:0width$}"));
+                    overflow |= push_capped(&mut out, &format!("{n:0width$}"));
                 }
                 _ => {
                     // Unknown placeholder: keep literally so mistakes are visible.
-                    push_capped(&mut out, "{");
-                    push_capped(&mut out, &token);
-                    push_capped(&mut out, "}");
+                    overflow |= push_capped(&mut out, "{");
+                    overflow |= push_capped(&mut out, &token);
+                    overflow |= push_capped(&mut out, "}");
                 }
             }
         } else if c == '}' && chars.peek() == Some(&'}') {
             chars.next();
-            push_capped(&mut out, "}");
+            overflow |= push_capped(&mut out, "}");
         } else if out.len() < MAX_EXPANDED_NAME_BYTES {
             out.push(c);
+        } else {
+            overflow = true;
         }
     }
-    out
+    (out, overflow)
 }
 
-fn replace_plain(haystack: &str, find: &str, replace: &str, case_sensitive: bool) -> String {
+fn replace_plain(
+    haystack: &str,
+    find: &str,
+    replace: &str,
+    case_sensitive: bool,
+) -> (String, bool) {
     if find.is_empty() {
-        return haystack.to_string();
+        return (haystack.to_string(), false);
     }
+    let mut overflow = false;
     if case_sensitive {
         // Capped manual scan: `str::replace` would materialize
         // the full amplified result (one-char find, huge
@@ -157,15 +172,18 @@ fn replace_plain(haystack: &str, find: &str, replace: &str, case_sensitive: bool
         let mut out = String::new();
         let mut rest = haystack;
         while let Some(at) = rest.find(find) {
-            push_capped(&mut out, &rest[..at]);
-            push_capped(&mut out, replace);
+            overflow |= push_capped(&mut out, &rest[..at]);
+            overflow |= push_capped(&mut out, replace);
             rest = &rest[at + find.len()..];
             if out.len() >= MAX_EXPANDED_NAME_BYTES {
-                return out;
+                // Anything left unprocessed was cut from the
+                // result, even if a later deletion in this same
+                // scan might have shrunk it back under the cap.
+                return (out, overflow || !rest.is_empty());
             }
         }
-        push_capped(&mut out, rest);
-        return out;
+        overflow |= push_capped(&mut out, rest);
+        return (out, overflow);
     }
     // Lowercasing can change byte lengths and char counts
     // (U+0130 -> i + combining dot), so offsets in the lowered
@@ -186,7 +204,7 @@ fn replace_plain(haystack: &str, find: &str, replace: &str, case_sensitive: bool
     }
     let lower_find = find.to_lowercase();
     if lower_find.is_empty() {
-        return haystack.to_string();
+        return (haystack.to_string(), false);
     }
     let mut out = String::new();
     let mut orig_cursor = 0usize;
@@ -208,12 +226,12 @@ fn replace_plain(haystack: &str, find: &str, replace: &str, case_sensitive: bool
             .map(|i| &map[i]);
         match (start_entry, end_entry) {
             (Some(se), Some(ee)) if se.2 >= orig_cursor => {
-                push_capped(&mut out, &haystack[orig_cursor..se.2]);
-                push_capped(&mut out, replace);
+                overflow |= push_capped(&mut out, &haystack[orig_cursor..se.2]);
+                overflow |= push_capped(&mut out, replace);
                 orig_cursor = ee.3;
                 lower_cursor = end;
                 if out.len() >= MAX_EXPANDED_NAME_BYTES {
-                    return out;
+                    return (out, overflow || orig_cursor < haystack.len());
                 }
             }
             _ => {
@@ -228,8 +246,25 @@ fn replace_plain(haystack: &str, find: &str, replace: &str, case_sensitive: bool
             }
         }
     }
-    push_capped(&mut out, &haystack[orig_cursor..]);
-    out
+    overflow |= push_capped(&mut out, &haystack[orig_cursor..]);
+    (out, overflow)
+}
+
+/// Whole seconds since the epoch, rounded down (toward
+/// negative infinity) so the calendar day is right on both
+/// sides: 0.5 s before the epoch is -1 here, not 0, and stamps
+/// 1969-12-31 rather than collapsing to 1970-01-01.
+fn unix_seconds_floor(t: std::time::SystemTime) -> i64 {
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+        Err(e) => {
+            let d = e.duration();
+            // Round the negative side away from zero whenever a
+            // sub-second remainder exists.
+            let secs = d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0));
+            i64::try_from(secs).map(|s| -s).unwrap_or(i64::MIN)
+        }
+    }
 }
 
 /// Compute the new name for one path under `spec` at sequence position `n`.
@@ -258,29 +293,31 @@ pub fn new_name_for(path: &Path, spec: &RenameSpec, n: u64) -> String {
     let modified = std::fs::symlink_metadata(path)
         .ok()
         .and_then(|m| m.modified().ok())
-        .map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
-            Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
-            Err(e) => i64::try_from(e.duration().as_secs())
-                .map(|s| -s)
-                .unwrap_or(i64::MIN),
-        })
+        .map(unix_seconds_floor)
         .unwrap_or(0);
 
-    let mut name = if spec.pattern.is_empty() {
-        fullname.clone()
+    let (mut name, mut overflow) = if spec.pattern.is_empty() {
+        (fullname.clone(), false)
     } else {
         expand_pattern(&spec.pattern, &stem, &ext, &fullname, &parent, modified, n)
     };
     if !spec.find.is_empty() {
         // Find/replace applies to the stem portion when the result still
         // ends with the original extension; otherwise to the whole name.
+        // Overflow from expansion survives either path: deleting the
+        // retained prefix back under 255 bytes must not resurrect a
+        // truncated name as usable.
         if !ext.is_empty() && name.ends_with(&format!(".{ext}")) {
             let cut = name.len() - ext.len() - 1;
-            let new_stem =
+            let (new_stem, replace_overflow) =
                 replace_plain(&name[..cut], &spec.find, &spec.replace, spec.case_sensitive);
+            overflow |= replace_overflow;
             name = format!("{new_stem}.{ext}");
         } else {
-            name = replace_plain(&name, &spec.find, &spec.replace, spec.case_sensitive);
+            let (replaced, replace_overflow) =
+                replace_plain(&name, &spec.find, &spec.replace, spec.case_sensitive);
+            overflow |= replace_overflow;
+            name = replaced;
         }
     }
     if spec.case != RenameCase::Keep {
@@ -292,6 +329,16 @@ pub fn new_name_for(path: &Path, spec: &RenameSpec, n: u64) -> String {
                 name = format!("{}.{}", spec.case.apply(&name[..dot]), &name[dot + 1..]);
             }
             _ => name = spec.case.apply(&name),
+        }
+    }
+    if overflow && name.len() <= 255 {
+        // A stage cut output at the cap and a later stage
+        // (deletion, case shrink) brought the retained prefix
+        // back to a legal length. The true result was longer
+        // than what is shown, so keep it invalid rather than
+        // executing a name the spec never produced.
+        while name.len() <= 255 {
+            name.push('x');
         }
     }
     name
@@ -866,19 +913,19 @@ mod tests {
         // name, case-insensitive, all replaced exactly once.
         let haystack = "Ab ".repeat(500);
         assert_eq!(
-            replace_plain(&haystack, "ab", "xy", false),
+            replace_plain(&haystack, "ab", "xy", false).0,
             "xy ".repeat(500)
         );
-        assert_eq!(replace_plain(&haystack, "AB", "xy", true), haystack);
+        assert_eq!(replace_plain(&haystack, "AB", "xy", true).0, haystack);
         // U+0130 lowercases to two chars (i + combining dot):
         // a match aligned to the whole expansion replaces, a
         // match starting inside the expansion does not.
-        assert_eq!(replace_plain("a\u{130}b", "i\u{307}", "x", false), "axb");
+        assert_eq!(replace_plain("a\u{130}b", "i\u{307}", "x", false).0, "axb");
         assert_eq!(
-            replace_plain("a\u{130}b", "\u{307}", "x", false),
+            replace_plain("a\u{130}b", "\u{307}", "x", false).0,
             "a\u{130}b"
         );
-        assert_eq!(replace_plain("İstanbul", "i", "x", false), "İstanbul");
+        assert_eq!(replace_plain("İstanbul", "i", "x", false).0, "İstanbul");
     }
 
     #[test]
@@ -1043,9 +1090,9 @@ mod tests {
     #[test]
     fn chief_lane1_case_insensitive_replace_unicode_expansion() {
         // U+0130 lowercases to two chars; offset math must not panic or corrupt.
-        assert_eq!(replace_plain("\u{130}a", "A", "b", false), "\u{130}b");
-        assert_eq!(replace_plain("STRASSE", "strasse", "x", false), "x");
-        assert_eq!(replace_plain("a\u{130}b", "b", "c", false), "a\u{130}c");
+        assert_eq!(replace_plain("\u{130}a", "A", "b", false).0, "\u{130}b");
+        assert_eq!(replace_plain("STRASSE", "strasse", "x", false).0, "x");
+        assert_eq!(replace_plain("a\u{130}b", "b", "c", false).0, "a\u{130}c");
     }
     #[test]
     fn chief_lane1_validate_reserved_and_bidi() {
@@ -1322,6 +1369,84 @@ mod chief1511_tests {
         assert_eq!(
             new_name_for(&path, &spec, 2),
             "some-reasonably-long-stem-name (2)"
+        );
+    }
+
+    #[test]
+    fn cap_then_delete_stays_invalid_both_case_modes() {
+        // Expansion overflows the cap; find/replace then deletes
+        // most of the retained prefix. The planned name must not
+        // shrink back into a usable truncated name.
+        let stem = "a".repeat(100);
+        let path = PathBuf::from(format!("/tmp/{stem}.txt"));
+        for case_sensitive in [true, false] {
+            let spec = RenameSpec {
+                pattern: "{name}".repeat(100),
+                find: "a".repeat(4000),
+                replace: String::new(),
+                case_sensitive,
+                ..Default::default()
+            };
+            let name = new_name_for(&path, &spec, 1);
+            assert!(
+                validate_new_name(&name).is_err(),
+                "case_sensitive={case_sensitive}: {name:?} ({} bytes) became usable",
+                name.len()
+            );
+            assert!(name.len() > 255, "{} bytes", name.len());
+        }
+        // Same with the extension written by the pattern.
+        for case_sensitive in [true, false] {
+            let spec = RenameSpec {
+                pattern: format!("{}.{{ext}}", "{name}".repeat(100)),
+                find: "a".repeat(4000),
+                replace: String::new(),
+                case_sensitive,
+                ..Default::default()
+            };
+            let name = new_name_for(&path, &spec, 1);
+            assert!(
+                validate_new_name(&name).is_err(),
+                "ext path case_sensitive={case_sensitive}: {name:?} became usable"
+            );
+        }
+        // Replace-stage overflow followed by case shrink also
+        // stays invalid.
+        let spec = RenameSpec {
+            pattern: "aaaaaaaaaaaaaaaaaaaa.txt".into(),
+            find: "a".into(),
+            replace: "\u{ff}".repeat(100_000),
+            case: RenameCase::Upper,
+            ..Default::default()
+        };
+        assert!(validate_new_name(&new_name_for(&path, &spec, 1)).is_err());
+    }
+
+    #[test]
+    fn pre_epoch_subsecond_date_stamps_previous_day() {
+        use std::time::{Duration, UNIX_EPOCH};
+        assert_eq!(unix_seconds_floor(UNIX_EPOCH), 0);
+        assert_eq!(
+            format_date_utc(unix_seconds_floor(UNIX_EPOCH - Duration::from_millis(500))),
+            "1969-12-31"
+        );
+        assert_eq!(
+            format_date_utc(unix_seconds_floor(UNIX_EPOCH - Duration::from_secs(1))),
+            "1969-12-31"
+        );
+        assert_eq!(
+            format_date_utc(unix_seconds_floor(UNIX_EPOCH - Duration::from_secs(86_400))),
+            "1969-12-31"
+        );
+        assert_eq!(
+            format_date_utc(unix_seconds_floor(
+                UNIX_EPOCH - Duration::from_millis(86_400_500)
+            )),
+            "1969-12-30"
+        );
+        assert_eq!(
+            format_date_utc(unix_seconds_floor(UNIX_EPOCH + Duration::from_millis(500))),
+            "1970-01-01"
         );
     }
 }
