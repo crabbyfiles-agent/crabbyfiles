@@ -7730,6 +7730,11 @@ impl<'d> Interp<'d> {
         if let Some(namespace) = self.modules.get(&url) {
             return Ok(namespace.clone());
         }
+        // Every import in the graph gates on the budget, not
+        // only the entry script.
+        if self.doc.subresource_budget_exceeded() {
+            return Err(format!("module {url}: subresource time budget exceeded"));
+        }
         // Insert before fetching/executing so import cycles see
         // the (partially filled) namespace instead of recursing.
         let namespace = Value::obj(vec![("__crabby_module".into(), Value::Str(url.clone()))]);
@@ -20900,6 +20905,10 @@ pub fn run_document_scripts(doc: &mut Document) -> ScriptReport {
 /// even when the page has no scripts, so inline `on*`
 /// handlers still work.
 pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, PageRuntime) {
+    // Fetch-layer budget for the whole script phase (own JS
+    // and Boa): module imports, JS fetch/XHR, workers and
+    // dynamic scripts gate/cap in the fetch layer.
+    let _budget = crate::engine::FetchDeadlineGuard::install(doc.subresource_deadline);
     // Boa page execution (feature `boa-js`): arena DOM + Web API
     // prelude. Own JS subset remains the default build.
     #[cfg(feature = "boa-js")]
@@ -20943,9 +20952,9 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
                 // stalls first paint as surely as fetches do.
                 if interp.doc.subresource_budget_exceeded() {
                     report.skipped += 1;
-                    report.errors.push(
-                        "script skipped: subresource time budget exceeded".into(),
-                    );
+                    report
+                        .errors
+                        .push("script skipped: subresource time budget exceeded".into());
                     continue;
                 }
                 match script.type_attr.as_str() {
@@ -24864,6 +24873,38 @@ mod tests {
             report.errors
         );
         assert_eq!(report.skipped, 1);
+    }
+
+    #[test]
+    fn remy_2559_module_import_graph_gated_by_budget() {
+        // Inline entry module importing an external module
+        // past the deadline: import fails by name, no fetch
+        // (unroutable host would otherwise stall).
+        let html = "<body><p>x</p>\
+            <script type=\"module\">import x from 'https://invalid.example/m.js';</script></body>";
+        let mut doc = parse_html(html, "https://example.com/");
+        doc.subresource_deadline =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+        // Direct import load (the graph path, past the entry
+        // script gate) fails by name without network.
+        let mut interp = Interp::new(&mut doc);
+        let err = match interp.load_module("https://invalid.example/m.js", "https://example.com/")
+        {
+            Ok(_) => panic!("module load past budget must fail"),
+            Err(e) => e,
+        };
+        assert!(err.contains("subresource time budget"), "{err}");
+        drop(interp);
+        let report = run_document_scripts(&mut doc);
+        assert_eq!(report.ran, 0);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("subresource time budget")),
+            "{:?}",
+            report.errors
+        );
     }
 
     #[test]

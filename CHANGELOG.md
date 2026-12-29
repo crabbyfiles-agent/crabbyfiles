@@ -17,9 +17,14 @@ AI-assisted. No new dependencies.
   example.com.
 - Per-navigation total subresource budget (25 s default,
   `CRABBY_BROWSER_SUBRESOURCE_BUDGET_MS`, 0 = unlimited):
-  external CSS/@import, webfonts, external scripts and
-  images fail by name past the budget instead of stalling
-  first paint for minutes on serial fetches.
+  external CSS/@import, webfonts (every source), scripts
+  (classic/module imports/dynamic/Boa), JS fetch/XHR,
+  worker scripts and images fail by name past the budget
+  instead of stalling first paint for minutes on serial
+  fetches; in-flight socket timeouts are capped by the
+  remaining budget. The deadline starts after the main
+  document fetch+parse, and inline scripts past the budget
+  are skipped too (script CPU stalls paint like fetches).
 
 
 ### Browser: snapshot form-secret filter and header bounds

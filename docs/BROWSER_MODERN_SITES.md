@@ -31,8 +31,12 @@ readable in the screenshot.
   modern page could stall first paint for minutes. A 25 s
   total subresource budget now applies per navigation
   (`CRABBY_BROWSER_SUBRESOURCE_BUDGET_MS`, 0 = unlimited);
-  past it, remaining CSS/fonts/scripts/images fail by name in
-  page notes. Honest limit: a GitHub re-render with the budget
+  past it, remaining CSS/fonts/scripts/images (including
+  module imports, JS fetch, workers and dynamic scripts)
+  fail by name, and in-flight fetches are capped by the
+  remaining budget. The deadline starts after the main
+  document fetch+parse, so navigation time before that is
+  uncounted. Honest limit: a GitHub re-render with the budget
   still exceeded 120 s — script/layout CPU on the huge DOM,
   not only fetches, is a remaining blocker.
 

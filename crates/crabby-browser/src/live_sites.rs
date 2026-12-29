@@ -156,7 +156,7 @@ mod tests {
 
     #[test]
     fn youtube_like_fixture_reports_video_gap() {
-        let site = &LIVE_SITES[0];
+        let site = LIVE_SITES.iter().find(|s| s.name == "youtube").unwrap();
         let html = r#"<html><head><title>YouTube</title></head><body>
         <script>var yt={};</script><video src="blob:x"></video>
         <p>YouTube</p><script>MediaSource SourceBuffer avc1 vp9 opus</script>
