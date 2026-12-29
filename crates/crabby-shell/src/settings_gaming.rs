@@ -2757,11 +2757,7 @@ pub enum Effect {
 }
 
 fn on_off(b: bool) -> &'static str {
-    if b {
-        "on"
-    } else {
-        "off"
-    }
+    foundation::text::on_off(b)
 }
 
 /// Apply one row interaction to the stored model and return a status
