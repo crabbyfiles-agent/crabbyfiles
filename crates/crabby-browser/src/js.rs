@@ -1646,6 +1646,15 @@ fn regex_allowed(prev: Option<&Tok>) -> bool {
 /// The parser's depth budget only applies after lexing.
 const MAX_TEMPLATE_DEPTH: usize = 64;
 
+/// ECMAScript LineTerminator: LF, CR, LS (U+2028) and PS
+/// (U+2029). Line comments end at any of them, regex and
+/// string literals may not contain LF/CR raw (LS/PS are
+/// legal in strings since ES2019, never in a regex), and a
+/// raw CR or CRLF in a template literal normalizes to LF.
+fn is_line_terminator(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
 fn lex(source: &str) -> Result<Vec<Tok>, String> {
     lex_depth(source, 0)
 }
@@ -1661,7 +1670,10 @@ fn lex_depth(source: &str, template_depth: usize) -> Result<Vec<Tok>, String> {
             continue;
         }
         if c == '/' && chars.get(i + 1) == Some(&'/') {
-            while i < chars.len() && chars[i] != '\n' {
+            // A single-line comment ends at any
+            // LineTerminator, not only LF: code after a
+            // bare CR, LS or PS is code, not comment.
+            while i < chars.len() && !is_line_terminator(chars[i]) {
                 i += 1;
             }
             continue;
@@ -1682,7 +1694,10 @@ fn lex_depth(source: &str, template_depth: usize) -> Result<Vec<Tok>, String> {
                 let Some(&ch) = chars.get(i) else {
                     return Err("unterminated regex literal".into());
                 };
-                if ch == '\n' {
+                // No LineTerminator may appear in a regex
+                // literal, raw or escaped
+                // (RegularExpressionNonTerminator).
+                if is_line_terminator(ch) {
                     return Err("unterminated regex literal".into());
                 }
                 i += 1;
@@ -1690,6 +1705,9 @@ fn lex_depth(source: &str, template_depth: usize) -> Result<Vec<Tok>, String> {
                     '\\' => {
                         pattern.push(ch);
                         if let Some(&escaped) = chars.get(i) {
+                            if is_line_terminator(escaped) {
+                                return Err("unterminated regex literal".into());
+                            }
                             pattern.push(escaped);
                             i += 1;
                         }
@@ -1769,6 +1787,12 @@ fn lex_depth(source: &str, template_depth: usize) -> Result<Vec<Tok>, String> {
                 if ch == quote {
                     break;
                 }
+                // Raw LF/CR end the literal in ECMAScript
+                // (a SyntaxError); raw LS/PS are legal
+                // string characters since ES2019.
+                if ch == '\n' || ch == '\r' {
+                    return Err("unterminated string literal".into());
+                }
                 if ch == '\\' {
                     if let Some(escaped) = read_escape(&chars, &mut i)? {
                         out.push(escaped);
@@ -1800,6 +1824,16 @@ fn lex_depth(source: &str, template_depth: usize) -> Result<Vec<Tok>, String> {
                         if let Some(escaped) = read_escape(&chars, &mut i)? {
                             lit.push(escaped);
                         }
+                    } else if ch == '\r' {
+                        // Template value normalization: a raw
+                        // CR, and a raw CRLF as one sequence,
+                        // are LF in the string value. An
+                        // escaped \r above stays CR, and raw
+                        // LS/PS stay themselves.
+                        if chars.get(i) == Some(&'\n') {
+                            i += 1;
+                        }
+                        lit.push('\n');
                     } else {
                         lit.push(ch);
                     }
@@ -24989,6 +25023,43 @@ mod tests {
         // terminator), CR, U+2028, U+2029.
         let toks = lex("\"a\\\r\nb\\\rc\\\u{2028}d\\\u{2029}e\"").unwrap();
         assert_eq!(toks[0], Tok::Str("abcde".to_string()));
+    }
+
+    #[test]
+    fn chief2211_lexer_line_terminators() {
+        // A line comment ends at CR, LS and PS as well as
+        // LF; what follows is code again.
+        for terminator in ['\n', '\r', '\u{2028}', '\u{2029}'] {
+            let toks = lex(&format!("// comment{terminator}code")).unwrap();
+            assert_eq!(toks[0], Tok::Ident("code".to_string()), "{terminator:?}");
+        }
+        let toks = lex("// comment\r\ncode").unwrap();
+        assert_eq!(toks[0], Tok::Ident("code".to_string()));
+        // No LineTerminator inside a regex literal, raw or
+        // escaped; an escaped letter is still fine.
+        for source in [
+            "/a\nb/",
+            "/a\rb/",
+            "/a\u{2028}b/",
+            "/a\u{2029}b/",
+            "/a\\\rb/",
+            "/a\\\u{2028}b/",
+        ] {
+            assert!(lex(source).is_err(), "{source:?}");
+        }
+        assert!(lex("/a\\nb/").is_ok());
+        // Template raw CR and CRLF normalize to LF; raw LS
+        // is preserved and an escaped \r stays CR.
+        let toks = lex("`a\rb\r\nc\nd\u{2028}e`").unwrap();
+        assert_eq!(toks[1], Tok::Str("a\nb\nc\nd\u{2028}e".to_string()));
+        let toks = lex("`a\\rb`").unwrap();
+        assert_eq!(toks[1], Tok::Str("a\rb".to_string()));
+        // String literals: raw LF/CR are a SyntaxError, raw
+        // LS/PS are legal characters (ES2019).
+        assert!(lex("\"a\nb\"").is_err());
+        assert!(lex("\"a\rb\"").is_err());
+        let toks = lex("\"a\u{2028}b\u{2029}c\"").unwrap();
+        assert_eq!(toks[0], Tok::Str("a\u{2028}b\u{2029}c".to_string()));
     }
 
     #[test]

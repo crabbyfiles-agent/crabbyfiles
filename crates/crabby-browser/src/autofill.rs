@@ -11,7 +11,7 @@
 //! module — there is no credential vault in Crabby Browser yet,
 //! and pretending otherwise would be a security claim we cannot
 //! back. Fills are also refused on plaintext `http://` origins
-//! (localhost excepted, for local development) and wherever a
+//! (loopback excepted, for local development) and wherever a
 //! field says `autocomplete="off"`. Nothing leaves the device:
 //! there is no sync and no telemetry.
 
@@ -474,10 +474,14 @@ pub fn origin_allows_autofill(url: &str) -> bool {
     };
     match parsed.scheme.as_str() {
         "https" => true,
-        "http" => {
-            parsed.host.eq_ignore_ascii_case("localhost")
-                || matches!(parsed.host.as_str(), "127.0.0.1" | "::1")
-        }
+        // Shared loopback judgement (url::is_local_host), the
+        // same one the HTTPS-only exemption and permissions
+        // use: sub.localhost, the whole 127.0.0.0/8 block,
+        // 0.0.0.0 and IPv4-mapped ::ffff:127.0.0.1 all reach
+        // this machine, so refusing them here while the rest
+        // of the browser treats them as local was only a
+        // spelling lottery for local development.
+        "http" => crate::url::is_local_host(&parsed.host),
         _ => false,
     }
 }
@@ -548,6 +552,31 @@ mod tests {
         assert!(!origin_allows_autofill(
             "http://evil.example\\@localhost/form"
         ));
+    }
+
+    #[test]
+    fn chief2211_autofill_loopback_spellings_match_is_local_host() {
+        // Every spelling url::is_local_host accepts reaches
+        // this machine; autofill must not deny a subset.
+        for url in [
+            "http://sub.localhost:8080/form",
+            "http://127.0.0.2/form",
+            "http://[::ffff:127.0.0.1]:8080/form",
+            "http://0.0.0.0:8080/form",
+            "http://localhost./form",
+        ] {
+            assert!(origin_allows_autofill(url), "{url}");
+        }
+        // Lookalikes that leave the machine stay refused.
+        for url in [
+            "http://localhost.evil.example/form",
+            "http://127.0.0.1.evil.example/form",
+            "http://[::ffff:8.8.8.8]/form",
+            "http://0.0.0.1/form",
+            "http://192.168.1.1/form",
+        ] {
+            assert!(!origin_allows_autofill(url), "{url}");
+        }
     }
 
     #[test]

@@ -55,7 +55,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::url::parse_absolute;
+use crate::url::{parse_absolute, ParsedUrl};
 
 /// Secure context for service workers: https anywhere, http
 /// only on localhost / loopback. `file:`/`data:`/`crabby:`
@@ -125,13 +125,54 @@ fn directory_of(path: &str) -> &str {
     }
 }
 
+/// Resolve a `Service-Worker-Allowed` header value against
+/// the script URL, returning the maximum scope path. The
+/// spec parses the value as a URL with the script URL as
+/// base, so absolute paths (`/app`, `/`), relative paths
+/// (`../`, `./`, `sub`) and same-origin absolute URLs are
+/// all legal. `None` (header ignored, script directory
+/// stays the maximum) for the empty value and for anything
+/// unsafe to honour: a cross-origin target (absolute or
+/// protocol-relative), query/fragment, backslash, whitespace or
+/// control characters. Dot segments are normalized by the
+/// URL parser, so `../` from `/app/sw.js` is `/` and
+/// `%2e%2e/` cannot smuggle a different path past the
+/// prefix test.
+fn resolve_allowed_scope(allowed: &str, script: &ParsedUrl, script_dir: &str) -> Option<String> {
+    let allowed = allowed.trim();
+    if allowed.is_empty()
+        || allowed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '?' | '#'))
+    {
+        return None;
+    }
+    let candidate = if allowed.contains("://") {
+        allowed.to_string()
+    } else if let Some(rest) = allowed.strip_prefix("//") {
+        format!("{}://{}", script.scheme, rest)
+    } else if allowed.starts_with('/') {
+        format!("{}{}", script.origin(), allowed)
+    } else {
+        format!("{}{}{}", script.origin(), script_dir, allowed)
+    };
+    let resolved = parse_absolute(&candidate)?;
+    if resolved.origin() != script.origin()
+        || resolved.query.is_some()
+        || resolved.fragment.is_some()
+    {
+        return None;
+    }
+    Some(resolved.path)
+}
+
 /// Validate a `navigator.serviceWorker.register(script, {scope})`
 /// call the way the spec's Register algorithm does, minus the
 /// fetch itself: secure context, same-origin script, default
 /// scope = script directory, explicit scope must be
 /// same-origin and no wider than the script directory unless
-/// `service_worker_allowed` (the response header value, a
-/// path) widens the maximum scope.
+/// `service_worker_allowed` (the response header value,
+/// resolved against the script URL) moves the maximum scope.
 pub fn validate_registration(
     page_url: &str,
     script_url: &str,
@@ -150,23 +191,32 @@ pub fn validate_registration(
         return Err(SwError::CrossOriginScript);
     }
     // Maximum scope path: script directory, or the
-    // Service-Worker-Allowed path when it is a prefix of it.
+    // Service-Worker-Allowed value resolved against the
+    // script URL the way the spec parses it. That makes
+    // "/app" (no trailing slash; scope matching is a path
+    // prefix test) and "../" (relative to the script
+    // directory) legal widenings, as they are in other
+    // browsers. chief1111's guard stays for the unsafe
+    // spellings: an empty value must not widen scope to
+    // root (every path starts with ""), and a value that
+    // resolves cross-origin, or carries a query, fragment,
+    // backslash, whitespace or controls, is ignored rather
+    // than honoured -- the script directory remains the
+    // maximum, so a wider explicit scope still fails.
     let script_dir = directory_of(&script.path).to_string();
-    // chief1111: an empty Service-Worker-Allowed value must
-    // not widen scope to root (every path starts with "");
-    // require a non-empty absolute directory path.
-    let max_scope_path = match service_worker_allowed {
-        Some(allowed)
-            if allowed.starts_with('/')
-                && allowed.ends_with('/')
-                && script_dir.starts_with(allowed) =>
-        {
-            allowed.to_string()
-        }
-        _ => script_dir.clone(),
-    };
+    let max_scope_path = service_worker_allowed
+        .and_then(|allowed| resolve_allowed_scope(allowed, &script, &script_dir))
+        .unwrap_or_else(|| script_dir.clone());
     let scope_path = match scope {
-        None => script_dir,
+        None => {
+            // A valid header can also narrow the maximum
+            // below the script directory; the default scope
+            // is then wider than allowed, as in the spec.
+            if !script_dir.starts_with(&max_scope_path) {
+                return Err(SwError::ScopeTooWide);
+            }
+            script_dir
+        }
         Some(scope_url) => {
             let scope =
                 parse_absolute(scope_url).ok_or_else(|| SwError::BadUrl(scope_url.into()))?;
@@ -1959,6 +2009,69 @@ mod tests {
             Some(""),
         );
         assert!(req.is_err(), "{req:?}");
+    }
+
+    #[test]
+    fn chief2211_allowed_scope_spec_legal_values() {
+        let page = "https://e.com/app/page";
+        let script = "https://e.com/app/sw.js";
+        // "/app" without a trailing slash is spec-legal:
+        // scope matching is a path prefix test, so it also
+        // covers the "/apple/" prefix neighbour, exactly as
+        // in other browsers.
+        for scope in ["https://e.com/app/", "https://e.com/apple/"] {
+            let ok = validate_registration(page, script, Some(scope), Some("/app")).unwrap();
+            assert_eq!(ok.scope, scope);
+        }
+        assert_eq!(
+            validate_registration(page, script, Some("https://e.com/"), Some("/app")),
+            Err(SwError::ScopeTooWide)
+        );
+        // Relative values resolve against the script URL.
+        for allowed in ["../", "..", "../..", "%2e%2e/"] {
+            let ok =
+                validate_registration(page, script, Some("https://e.com/"), Some(allowed)).unwrap();
+            assert_eq!(ok.scope, "https://e.com/", "{allowed}");
+        }
+        // Same-origin absolute and protocol-relative values.
+        for allowed in ["https://e.com/", "//e.com/"] {
+            assert!(
+                validate_registration(page, script, Some("https://e.com/"), Some(allowed)).is_ok(),
+                "{allowed}"
+            );
+        }
+        // A valid header can narrow the maximum: the default
+        // scope is then too wide, a narrower one is fine.
+        assert_eq!(
+            validate_registration(page, script, None, Some("sub/")),
+            Err(SwError::ScopeTooWide)
+        );
+        assert!(
+            validate_registration(page, script, Some("https://e.com/app/sub/"), Some("sub/"))
+                .is_ok()
+        );
+        // Empty/unsafe values are ignored, never honoured:
+        // root scope stays refused, default scope still works.
+        for allowed in [
+            "",
+            "   ",
+            "https://evil.example/",
+            "//evil.example/",
+            "/?x=1",
+            "/#frag",
+            "\\",
+            "/ app/",
+        ] {
+            assert_eq!(
+                validate_registration(page, script, Some("https://e.com/"), Some(allowed)),
+                Err(SwError::ScopeTooWide),
+                "{allowed:?}"
+            );
+            assert!(
+                validate_registration(page, script, None, Some(allowed)).is_ok(),
+                "{allowed:?}"
+            );
+        }
     }
 
     fn req(scope: &str, script: &str) -> RegistrationRequest {
