@@ -32,7 +32,7 @@ pub const MAX_SOLVER_ITERATIONS: usize = 10_000;
 pub const MAX_CASH_FLOWS: usize = 100_000;
 
 fn fin(v: f64) -> Option<f64> {
-    v.is_finite().then_some(v)
+    foundation::text::finite_or_none(v)
 }
 
 fn dataset(values: &[f64], min: usize) -> Option<()> {
