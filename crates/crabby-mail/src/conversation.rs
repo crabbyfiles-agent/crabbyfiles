@@ -186,10 +186,15 @@ impl MuteList {
         // final line rather than inventing a mute from a
         // truncated record), then filter junk/duplicates
         // during the scan and stop once the kept cap fills.
-        let mut examined = &text[..text.len().min(MAX_MUTE_EXAMINED_BYTES)];
-        while !examined.is_char_boundary(examined.len()) {
-            examined = &examined[..examined.len() - 1];
+        // Floor the cut to a char boundary on the
+        // original string before slicing: slicing at the
+        // raw budget first panics when a multibyte char
+        // straddles it.
+        let mut cut = text.len().min(MAX_MUTE_EXAMINED_BYTES);
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
         }
+        let mut examined = &text[..cut];
         if examined.len() < text.len() {
             examined = match examined.rfind('\n') {
                 Some(at) => &examined[..at],
@@ -766,6 +771,21 @@ mod tests {
         // valid line after it is outside the budget too.
         let text = format!("{}\nok\t\tsubject", "x".repeat(MAX_MUTE_EXAMINED_BYTES));
         assert!(MuteList::deserialize(&text).is_empty());
+    }
+
+    #[test]
+    fn mute_deserialize_multibyte_straddling_byte_budget_does_not_panic() {
+        // A multibyte char straddling the examined-byte
+        // budget: the cut must floor to a char boundary
+        // before slicing, dropping the partial final line
+        // rather than panicking inside the char.
+        let prefix = "ok\t\tsubject\n";
+        let filler = "x".repeat(MAX_MUTE_EXAMINED_BYTES - prefix.len() - 1);
+        let text = format!("{prefix}{filler}\u{e9}\nlate\t\tsubject");
+        let restored = MuteList::deserialize(&text);
+        assert_eq!(restored.len(), 1);
+        assert!(restored.is_muted("ok", 0));
+        assert!(!restored.is_muted("late", 0));
     }
 
     #[test]

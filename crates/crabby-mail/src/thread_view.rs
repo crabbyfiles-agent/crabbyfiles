@@ -91,10 +91,15 @@ impl ConversationViewState {
         // thread's id. The examined-parts/byte budget above
         // bounds total work even when distinct valid roots
         // never reach the kept cap (duplicate-root flood).
-        let mut examined = &text[..text.len().min(MAX_COLLAPSED_EXAMINED_BYTES)];
-        while !examined.is_char_boundary(examined.len()) {
-            examined = &examined[..examined.len() - 1];
+        // Floor the cut to a char boundary on the
+        // original string before slicing: slicing at the
+        // raw budget first panics when a multibyte char
+        // straddles it.
+        let mut cut = text.len().min(MAX_COLLAPSED_EXAMINED_BYTES);
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
         }
+        let mut examined = &text[..cut];
         if examined.len() < text.len() {
             // Drop a partial final part rather than
             // inventing a root from a truncated id.
@@ -313,5 +318,21 @@ mod tests {
         let state = ConversationViewState::deserialize(&text);
         assert_eq!(state.collapsed.len(), 1);
         assert!(!state.collapsed.contains("ok"));
+    }
+
+    #[test]
+    fn deserialize_multibyte_straddling_byte_budget_does_not_panic() {
+        // A multibyte char straddling the examined-byte
+        // budget: the cut must floor to a char boundary
+        // before slicing, dropping the partial final part
+        // rather than panicking inside the char.
+        let prefix = "1\tok\t";
+        let filler = "x".repeat(MAX_COLLAPSED_EXAMINED_BYTES - prefix.len() - 1);
+        let text = format!("{prefix}{filler}\u{e9}\tlate");
+        let state = ConversationViewState::deserialize(&text);
+        assert!(state.enabled);
+        assert_eq!(state.collapsed.len(), 1);
+        assert!(state.collapsed.contains("ok"));
+        assert!(!state.collapsed.contains("late"));
     }
 }
