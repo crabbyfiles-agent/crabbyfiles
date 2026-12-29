@@ -429,23 +429,47 @@ pub fn plan_repair(job: &BackupJob, snapshot_id: &str) -> Result<RepairPlan> {
         extra_empty_dirs: verify.extra_empty_dirs.clone(),
         ..Default::default()
     };
+    // Index once: damaged x siblings x linear manifest.get
+    // was quadratic/cubic on large damaged snapshots.
+    let target_files: std::collections::HashMap<&str, &crate::FileEntry> = target
+        .manifest
+        .files
+        .iter()
+        .map(|f| (f.rel_path.as_str(), f))
+        .collect();
+    let target_links: std::collections::HashMap<&str, &crate::SymlinkEntry> = target
+        .manifest
+        .symlinks
+        .iter()
+        .map(|l| (l.rel_path.as_str(), l))
+        .collect();
+    let sibling_files: Vec<std::collections::HashMap<&str, &crate::FileEntry>> = snapshots
+        .iter()
+        .map(|s| {
+            s.manifest
+                .files
+                .iter()
+                .map(|f| (f.rel_path.as_str(), f))
+                .collect()
+        })
+        .collect();
     for rel in damaged {
-        if let Some(link) = target.manifest.get_link(rel) {
+        if let Some(link) = target_links.get(rel).copied() {
             plan.symlinks_to_recreate.push(link.clone());
             continue;
         }
-        let Some(entry) = target.manifest.get(rel) else {
+        let Some(entry) = target_files.get(rel).copied() else {
             // Corrupt entry with no manifest record (e.g. unreadable
             // directory): nothing authoritative to repair toward.
             plan.unrecoverable.push(rel.to_string());
             continue;
         };
         let mut donor: Option<RepairAction> = None;
-        for sibling in snapshots.iter().rev() {
+        for (sibling, files) in snapshots.iter().zip(&sibling_files).rev() {
             if sibling.id == snapshot_id {
                 continue;
             }
-            let Some(candidate) = sibling.manifest.get(rel) else {
+            let Some(candidate) = files.get(rel).copied() else {
                 continue;
             };
             if candidate.sha256_hex != entry.sha256_hex || candidate.size != entry.size {

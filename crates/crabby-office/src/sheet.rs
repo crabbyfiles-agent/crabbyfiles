@@ -15528,11 +15528,21 @@ fn text_format_section(n: f64, section: &str) -> Option<String> {
             }
             c if c.is_ascii_alphabetic() => {
                 // AM/PM or A/P marker, else an unknown code.
-                let rest: String = chars[i..].iter().collect();
-                if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("am/pm") {
+                // Compare on chars, never byte-slice the
+                // rest: a format like "ab\u{e9}\u{e9}" made
+                // rest[..5] panic on a non-char-boundary
+                // instead of refusing as an unknown code.
+                let marker = |want: &str| {
+                    chars[i..]
+                        .iter()
+                        .zip(want.chars())
+                        .all(|(c, w)| c.eq_ignore_ascii_case(&w))
+                        && chars.len() - i >= want.len()
+                };
+                if marker("am/pm") {
                     toks.push(Tok::Code("am/pm".into()));
                     i += 5;
-                } else if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("a/p") {
+                } else if marker("a/p") {
                     toks.push(Tok::Code("a/p".into()));
                     i += 3;
                 } else {
@@ -20093,6 +20103,10 @@ mod tests {
             ("=NA()", "#N/A"),
             ("=ROWS()", "#VALUE!"),
             ("=TEXT(5,\"bogus\")", "#VALUE!"),
+            // Multibyte after ASCII letters: byte-slicing the
+            // AM/PM marker panicked on a char boundary.
+            ("=TEXT(5,\"ab\u{e9}\u{e9}\")", "#VALUE!"),
+            ("=TEXT(5,\"a\u{e9}x\")", "#VALUE!"),
             ("=ADDRESS(0,1)", "#VALUE!"),
         ];
         for (i, (formula, want)) in errors.iter().enumerate() {

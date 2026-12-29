@@ -381,12 +381,18 @@ pub fn parse_orchestration_text(text: &str) -> Result<crate::orchestration::JobO
         };
         match key {
             "after" => {
+                // Bounded collect: validate caps depends_on;
+                // take one past a generous bound first.
                 orch.depends_on = value
                     .split(',')
                     .map(str::trim)
                     .filter(|d| !d.is_empty())
+                    .take(65)
                     .map(str::to_string)
                     .collect();
+                if orch.depends_on.len() > 64 {
+                    return invalid("orchestration after: too many job ids");
+                }
                 if orch.depends_on.is_empty() {
                     return invalid("orchestration after: needs at least one job id");
                 }
@@ -404,8 +410,17 @@ pub fn parse_orchestration_text(text: &str) -> Result<crate::orchestration::JobO
                     ))
                 })?;
             }
-            "cpu" => orch.cpu_units = u32::try_from(num("cpu")?).unwrap_or(u32::MAX),
-            "io" => orch.io_units = u32::try_from(num("io")?).unwrap_or(u32::MAX),
+            // Refuse out-of-range instead of silently
+            // saturating to u32::MAX (identity change on
+            // re-render: cpu:4294967296 became 4294967295).
+            "cpu" => {
+                orch.cpu_units = u32::try_from(num("cpu")?)
+                    .map_err(|_| crate::BackupError::Invalid("cpu units out of range".into()))?
+            }
+            "io" => {
+                orch.io_units = u32::try_from(num("io")?)
+                    .map_err(|_| crate::BackupError::Invalid("io units out of range".into()))?
+            }
             "est-bytes" => orch.est_bytes = num("est-bytes")?,
             "est-secs" => orch.est_secs = num("est-secs")?,
             other => {

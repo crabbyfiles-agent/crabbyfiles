@@ -543,6 +543,31 @@ pub fn load_editorial(home: &Path) -> Result<Option<EditorialBook>, String> {
 }
 
 pub fn save_editorial(home: &Path, book: &EditorialBook) -> Result<PathBuf, String> {
+    // No book-level validate(): bound count and validate
+    // each collection before encoding, so a hand-built
+    // book cannot force an unbounded encode.
+    if book.collections.len() > MAX_COLLECTIONS {
+        return Err("editorial book has too many collections; refusing to save".into());
+    }
+    for collection in &book.collections {
+        collection.validate()?;
+    }
+    // Round-trip guard: validate() caps counts/fields, not
+    // encoded length, and spec-encoded fields containing
+    // '|' pass validate but fail decode. Never replace a
+    // good file with one the loader would refuse.
+    let encoded = book.encode();
+    if encoded.len() > MAX_EDITORIAL_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_EDITORIAL_BYTES}-byte load cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
+    match EditorialBook::decode(&encoded) {
+        Ok(round_trip) if round_trip == *book => {}
+        Ok(_) => return Err("book does not round-trip; refusing to save".into()),
+        Err(e) => return Err(format!("book is invalid; refusing to save: {e}")),
+    }
     fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let path = editorial_path(home);
     if let Ok(meta) = fs::symlink_metadata(&path) {

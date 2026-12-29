@@ -187,6 +187,9 @@ impl ManifestSignature {
         )
     }
     pub fn from_text(text: &str) -> Result<Self> {
+        if text.len() as u64 > MAX_SIGNATURE_BYTES {
+            return invalid("signature sidecar is too large; refusing to parse it");
+        }
         let mut lines = text.lines();
         if lines.next() != Some(SIG_HEADER) {
             return invalid("signature sidecar header is not crabby-backup-manifest-sig v1");
@@ -209,10 +212,16 @@ impl ManifestSignature {
         for line in lines {
             let (k, v) = line
                 .split_once('\t')
-                .ok_or_else(|| BackupError::Invalid(format!("bad signature line {line:?}")))?;
+                .ok_or_else(|| {
+                    BackupError::Invalid(format!(
+                        "bad signature line {:?}",
+                        crate::preview(line)
+                    ))
+                })?;
             if ORDER.get(next) != Some(&k) {
                 return invalid(format!(
-                    "signature field {k:?} out of order, duplicate or unknown"
+                    "signature field {:?} out of order, duplicate or unknown",
+                    crate::preview(k)
                 ));
             }
             next += 1;

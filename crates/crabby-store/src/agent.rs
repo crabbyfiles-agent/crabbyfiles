@@ -1001,13 +1001,23 @@ impl AgentApi {
             .unwrap_or_default();
         let bundle = bundles
             .get(bundle_id)
-            .ok_or_else(|| format!("no bundle {bundle_id:?} recorded"))?;
+            .ok_or_else(|| "no such bundle recorded".to_string())?;
+        // Cap before collecting: a bundle has at most 20
+        // items, so owned ids past a small slack are useless
+        // and millions of csv entries must not materialize.
+        if owned_csv.len() > 8192 {
+            return Err("owned list is too long; refusing".into());
+        }
         let owned: Vec<String> = owned_csv
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .take(65)
             .map(|s| s.to_string())
             .collect();
+        if owned.len() > 64 {
+            return Err("owned list has too many entries; refusing".into());
+        }
         let quote = bundle.quote(&owned)?;
         let lines = quote.lines();
         self.log(
@@ -1032,12 +1042,22 @@ impl AgentApi {
         let mut bundles = crate::bundles::load_bundles(&home)
             .map_err(|e| format!("refused: {e}"))?
             .unwrap_or_default();
+        // Cap before collecting: a bundle has at most 20
+        // items, so owned ids past a small slack are useless
+        // and millions of csv entries must not materialize.
+        if owned_csv.len() > 8192 {
+            return Err("owned list is too long; refusing".into());
+        }
         let owned: Vec<String> = owned_csv
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .take(65)
             .map(|s| s.to_string())
             .collect();
+        if owned.len() > 64 {
+            return Err("owned list has too many entries; refusing".into());
+        }
         let quote = bundles.record_plan(bundle_id, &owned, now.max(0) as u64)?;
         crate::bundles::save_bundles(&home, &bundles)
             .map_err(|e| format!("could not save bundles: {e}"))?;

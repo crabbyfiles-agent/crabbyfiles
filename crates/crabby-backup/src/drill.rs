@@ -1146,7 +1146,7 @@ impl DrillRecord {
                 crate::parse_canonical_u64(s).map(Some)
             }
         }
-        let p: Vec<&str> = line.split('\t').collect();
+        let p: Vec<&str> = line.split('\t').take(13).collect();
         if p.len() != 12 || p[0] != "drill1" || !valid_id(p[2]) {
             return None;
         }
@@ -1318,11 +1318,15 @@ pub fn load_drill_history(job_dir: &std::path::Path) -> Vec<DrillRecord> {
     } else {
         &text
     };
-    let mut records: Vec<DrillRecord> = text.lines().filter_map(DrillRecord::from_line).collect();
-    if records.len() > MAX_DRILL_HISTORY_ENTRIES {
-        records.drain(..records.len() - MAX_DRILL_HISTORY_ENTRIES);
+    let mut records: std::collections::VecDeque<DrillRecord> =
+        std::collections::VecDeque::new();
+    for record in text.lines().filter_map(DrillRecord::from_line) {
+        if records.len() >= MAX_DRILL_HISTORY_ENTRIES {
+            records.pop_front();
+        }
+        records.push_back(record);
     }
-    records
+    records.into_iter().collect()
 }
 
 /// Fold recorded outcomes into planner points: each point's

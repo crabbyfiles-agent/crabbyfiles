@@ -76,6 +76,10 @@ pub const MAX_PIVOT_COLS: usize = 256;
 pub const MAX_PIVOT_RENDER_CELLS: u64 = 4_000_000;
 /// Most total label/key bytes the renderings will embed.
 pub const MAX_PIVOT_RENDER_LABEL_BYTES: u64 = 64 * 1024 * 1024;
+/// Most bytes one CSV render may produce. Cell/label caps
+/// alone do not bound it: millions of cells formatting to
+/// hundreds of digits each amplify past them.
+pub const MAX_PIVOT_RENDER_BYTES: u64 = 256 * 1024 * 1024;
 /// Label for blank group keys, as in Excel.
 pub const BLANK_LABEL: &str = "(blank)";
 /// Label for the folded remainder under top-N.
@@ -505,54 +509,82 @@ impl PivotTable {
         }
         Ok(())
     }
+    fn grand_total_cells(&self) -> Option<Vec<String>> {
+        if !self.show_grand_total {
+            return None;
+        }
+        let mut total = vec!["Grand Total".to_string()];
+        total.extend(std::iter::repeat_n(
+            String::new(),
+            self.row_field_names.len().saturating_sub(1),
+        ));
+        if self.col_labels.is_empty() {
+            total.push(self.grand_total.map(format_number).unwrap_or_default());
+        } else {
+            total.extend(
+                self.col_totals
+                    .iter()
+                    .map(|c| c.map(format_number).unwrap_or_default()),
+            );
+            total.push(self.grand_total.map(format_number).unwrap_or_default());
+        }
+        Some(total)
+    }
     /// Aligned plain-text table for CLI/inspector display.
-    /// Refuses by name past [`MAX_PIVOT_RENDER_CELLS`].
+    /// Refuses by name past [`MAX_PIVOT_RENDER_CELLS`] and
+    /// when column padding would amplify the table past
+    /// [`MAX_PIVOT_RENDER_LABEL_BYTES`]: one very wide label
+    /// otherwise pads every row to its width, so a table
+    /// inside the cell/label caps could render to gigabytes.
     pub fn render_text(&self) -> Result<String, String> {
         self.check_renderable()?;
-        let mut table: Vec<Vec<String>> = vec![self.header_cells()];
-        for (index, row) in self.rows.iter().enumerate() {
-            table.push(self.row_cells(index, row));
-        }
-        if self.show_grand_total {
-            let mut total = vec!["Grand Total".to_string()];
-            total.extend(std::iter::repeat_n(
-                String::new(),
-                self.row_field_names.len().saturating_sub(1),
-            ));
-            if self.col_labels.is_empty() {
-                total.push(self.grand_total.map(format_number).unwrap_or_default());
-            } else {
-                total.extend(
-                    self.col_totals
-                        .iter()
-                        .map(|c| c.map(format_number).unwrap_or_default()),
-                );
-                total.push(self.grand_total.map(format_number).unwrap_or_default());
+        // Width pass without storing the table: ragged
+        // hand-built rows may be wider than the header.
+        let mut widths: Vec<usize> = Vec::new();
+        let mut table_rows = 0u64;
+        let mut measure = |cells: &[String], widths: &mut Vec<usize>| {
+            table_rows += 1;
+            if cells.len() > widths.len() {
+                widths.resize(cells.len(), 0);
             }
-            table.push(total);
+            for (c, s) in cells.iter().enumerate() {
+                widths[c] = widths[c].max(s.chars().count());
+            }
+        };
+        measure(&self.header_cells(), &mut widths);
+        for (index, row) in self.rows.iter().enumerate() {
+            measure(&self.row_cells(index, row), &mut widths);
         }
-        // Ragged hand-built rows may be wider than the
-        // header; size widths to the widest row and never
-        // index past them.
-        let widest = table.iter().map(Vec::len).max().unwrap_or(0);
-        let widths: Vec<usize> = (0..widest)
-            .map(|c| {
-                table
-                    .iter()
-                    .map(|r| r.get(c).map(|s| s.chars().count()).unwrap_or(0))
-                    .max()
-                    .unwrap_or(0)
-            })
-            .collect();
+        if let Some(total) = self.grand_total_cells() {
+            measure(&total, &mut widths);
+        }
+        let padded: u64 = table_rows.saturating_mul(
+            widths
+                .iter()
+                .map(|w| *w as u64 + 3)
+                .fold(0u64, u64::saturating_add),
+        );
+        if padded > MAX_PIVOT_RENDER_LABEL_BYTES {
+            return Err(format!(
+                "pivot render refused: padded text would be about {padded} bytes, over the {MAX_PIVOT_RENDER_LABEL_BYTES}-byte render cap; narrow the pivot or export CSV"
+            ));
+        }
         let mut out = String::new();
-        for row in &table {
-            let line: Vec<String> = row
+        let emit = |cells: &[String], out: &mut String| {
+            let line: Vec<String> = cells
                 .iter()
                 .enumerate()
                 .map(|(c, s)| format!("{s:<width$}", width = widths.get(c).copied().unwrap_or(0)))
                 .collect();
             out.push_str(line.join(" | ").trim_end());
             out.push('\n');
+        };
+        emit(&self.header_cells(), &mut out);
+        for (index, row) in self.rows.iter().enumerate() {
+            emit(&self.row_cells(index, row), &mut out);
+        }
+        if let Some(total) = self.grand_total_cells() {
+            emit(&total, &mut out);
         }
         Ok(out)
     }
@@ -569,31 +601,22 @@ impl PivotTable {
             }
         }
         let mut out = String::new();
-        let mut push = |cells: Vec<String>| {
+        let push = |cells: Vec<String>, out: &mut String| -> Result<(), String> {
             out.push_str(&cells.iter().map(|c| esc(c)).collect::<Vec<_>>().join(","));
             out.push('\n');
-        };
-        push(self.header_cells());
-        for (index, row) in self.rows.iter().enumerate() {
-            push(self.row_cells(index, row));
-        }
-        if self.show_grand_total {
-            let mut total = vec!["Grand Total".to_string()];
-            total.extend(std::iter::repeat_n(
-                String::new(),
-                self.row_field_names.len().saturating_sub(1),
-            ));
-            if self.col_labels.is_empty() {
-                total.push(self.grand_total.map(format_number).unwrap_or_default());
-            } else {
-                total.extend(
-                    self.col_totals
-                        .iter()
-                        .map(|c| c.map(format_number).unwrap_or_default()),
-                );
-                total.push(self.grand_total.map(format_number).unwrap_or_default());
+            if out.len() as u64 > MAX_PIVOT_RENDER_BYTES {
+                return Err(format!(
+                    "pivot render refused: CSV over the {MAX_PIVOT_RENDER_BYTES}-byte render cap; narrow the pivot"
+                ));
             }
-            push(total);
+            Ok(())
+        };
+        push(self.header_cells(), &mut out)?;
+        for (index, row) in self.rows.iter().enumerate() {
+            push(self.row_cells(index, row), &mut out)?;
+        }
+        if let Some(total) = self.grand_total_cells() {
+            push(total, &mut out)?;
         }
         Ok(out)
     }
@@ -2908,5 +2931,34 @@ mod tests {
         let mut sheet = Sheet::new("Pivot");
         write_pivot_to_sheet(&table, &mut sheet, CellAddr::new(0, 0)).unwrap();
         assert_eq!(sheet.display(CellAddr::new(1, 1)), "60.0%");
+    }
+
+    #[test]
+    fn chief2211_render_text_padding_amplification_refuses() {
+        // Inside cell/label caps, but one 1MB key pads all
+        // 2,000 rows: render_text refuses, CSV still works.
+        let mut table = build_pivot(
+            &headers(),
+            &sample(),
+            &parse_pivot_spec(&headers(), "rows:Region values:sum:Sales").unwrap(),
+        )
+        .unwrap();
+        table.col_labels = (0..999).map(|i| format!("c{i}")).collect();
+        table.rows = (0..2000)
+            .map(|i| PivotRow {
+                key: vec![if i == 0 {
+                    "x".repeat(1_000_000)
+                } else {
+                    format!("r{i}")
+                }],
+                cells: vec![Some(1.0); 999],
+                total: Some(999.0),
+                source_rows: 1,
+            })
+            .collect();
+        table.col_totals = vec![Some(2000.0); 999];
+        let err = table.render_text().unwrap_err();
+        assert!(err.contains("padded"), "{err}");
+        assert!(table.to_csv().is_ok());
     }
 }

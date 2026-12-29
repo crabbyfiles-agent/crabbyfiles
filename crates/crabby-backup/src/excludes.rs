@@ -138,9 +138,25 @@ impl ExcludeSet {
             return None;
         }
         let segments: Vec<&str> = rel.split('/').collect();
+        // Identical matchers (a job may repeat one pattern
+        // 1,024 times) are evaluated once per entry; only
+        // negation differs per occurrence, applied here.
+        let mut cache: std::collections::HashMap<
+            (bool, bool, bool, &[Segment]),
+            Option<Option<usize>>,
+        > = std::collections::HashMap::new();
         let mut decided = None;
         for (index, pattern) in self.patterns.iter().enumerate() {
-            if pattern.matches_entry(&segments, is_dir) {
+            let key = (
+                pattern.dir_only,
+                pattern.anchored,
+                pattern.basename,
+                pattern.segments.as_slice(),
+            );
+            let matched = *cache
+                .entry(key)
+                .or_insert_with(|| pattern.matches_entry_detail(&segments, is_dir));
+            if matched.is_some() {
                 decided = Some((index, !pattern.negated));
             }
         }
@@ -191,9 +207,22 @@ impl ExcludeSet {
     /// deep under `build`).
     pub fn trace(&self, rel: &str, is_dir: bool) -> Vec<ExcludeTraceStep> {
         let segments: Vec<&str> = rel.split('/').collect();
+        let mut cache: std::collections::HashMap<
+            (bool, bool, bool, &[Segment]),
+            Option<Option<usize>>,
+        > = std::collections::HashMap::new();
         let mut steps: Vec<ExcludeTraceStep> = Vec::new();
         for (index, pattern) in self.patterns.iter().enumerate() {
-            if let Some(via) = pattern.matches_entry_detail(&segments, is_dir) {
+            let key = (
+                pattern.dir_only,
+                pattern.anchored,
+                pattern.basename,
+                pattern.segments.as_slice(),
+            );
+            let detail = *cache
+                .entry(key)
+                .or_insert_with(|| pattern.matches_entry_detail(&segments, is_dir));
+            if let Some(via) = detail {
                 steps.push(ExcludeTraceStep {
                     index,
                     pattern: pattern.raw.clone(),
@@ -631,66 +660,99 @@ impl ExcludePattern {
     /// are directories by construction, so a dir-only pattern can
     /// match an ancestor of a file (that is what prunes the
     /// subtree) but not the file itself.
-    fn matches_entry(&self, segments: &[&str], is_dir: bool) -> bool {
-        self.matches_entry_detail(segments, is_dir).is_some()
-    }
-
-    /// Like [`Self::matches_entry`], but says how it matched:
+    /// Match an entry or any ancestor directory of it, saying how it matched:
     /// `Some(Some(end))` when the ancestor directory
     /// `segments[..end]` matched, `Some(None)` when the entry
     /// itself matched, `None` when neither did. The shallowest
     /// matching ancestor is named: it is the directory whose
     /// pruning (or re-inclusion) governs the entry.
     fn matches_entry_detail(&self, segments: &[&str], is_dir: bool) -> Option<Option<usize>> {
-        // Ancestor prefixes first, then the entry itself.
-        // Anchored non-`**` patterns match exactly one prefix
-        // length; skip the rest (backup6 work bound).
-        let anchored_fixed = self.anchored
-            && !self
-                .segments
-                .iter()
-                .any(|s| matches!(s, Segment::DoubleStar));
-        for end in 1..segments.len() {
-            if anchored_fixed && end != self.segments.len() {
-                continue;
-            }
-            if self.matches_path(&segments[..end]) {
-                return Some(Some(end));
-            }
-        }
-        if (!self.dir_only || is_dir) && self.matches_path(segments) {
-            return Some(None);
-        }
-        None
-    }
-
-    /// Match one concrete relative path (a directory prefix or the
-    /// entry itself) against the pattern body, ignoring the
-    /// dir-only flag (the caller applies it).
-    fn matches_path(&self, path: &[&str]) -> bool {
         if self.basename {
-            // One segment by construction; `**` alone matches
-            // every name.
-            return match &self.segments[0] {
+            // Ancestor prefixes end at each segment but the
+            // last; the shallowest matching name governs.
+            let matches_name = |name: &str| match &self.segments[0] {
                 Segment::DoubleStar => true,
-                Segment::Glob(tokens) => segment_matches(tokens, path[path.len() - 1]),
+                Segment::Glob(tokens) => segment_matches(tokens, name),
             };
+            for end in 1..segments.len() {
+                if matches_name(segments[end - 1]) {
+                    return Some(Some(end));
+                }
+            }
+            if (!self.dir_only || is_dir) && matches_name(segments[segments.len() - 1]) {
+                return Some(None);
+            }
+            return None;
         }
-        if self.anchored {
-            return segments_match(&self.segments, path);
+        // One forward NFA pass over the whole path answers
+        // every ancestor prefix and the entry itself.
+        // Re-matching each prefix from scratch (and, for
+        // unanchored `**`, every start within each prefix)
+        // was cubic in path depth: 1,024 copies of
+        // `/**/nope` against a 2,048-segment path inside the
+        // check-path cap needed billions of allocating
+        // segment matches. An unanchored pattern is an
+        // anchored one behind a virtual `**`.
+        let double_star = Segment::DoubleStar;
+        let mut effective: Vec<&Segment> = Vec::with_capacity(self.segments.len() + 1);
+        if !self.anchored {
+            effective.push(&double_star);
         }
-        // Unanchored: may start at any depth. Without `**` the
-        // match length is fixed, so only one start can align
-        // to the path end (backup6 work bound).
-        if !self
-            .segments
-            .iter()
-            .any(|s| matches!(s, Segment::DoubleStar))
-        {
-            return path.len() >= self.segments.len()
-                && segments_match(&self.segments, &path[path.len() - self.segments.len()..]);
+        effective.extend(self.segments.iter());
+        let plen = effective.len();
+        // Segment-glob verdicts repeat across depths (the
+        // same name, or the same pattern segment reaching
+        // many positions); cache per (segment, name).
+        let mut glob_cache: std::collections::HashMap<(usize, &str), bool> =
+            std::collections::HashMap::new();
+        let mut reachable = vec![false; plen + 1];
+        reachable[0] = true;
+        let mut shallowest_ancestor = None;
+        for end in 0..=segments.len() {
+            // `**` closure: it may consume zero segments.
+            for pi in 0..plen {
+                if reachable[pi] && matches!(effective[pi], Segment::DoubleStar) {
+                    reachable[pi + 1] = true;
+                }
+            }
+            if reachable[plen] {
+                if end >= 1 && end < segments.len() && shallowest_ancestor.is_none() {
+                    shallowest_ancestor = Some(end);
+                }
+                if end == segments.len() {
+                    if let Some(ancestor) = shallowest_ancestor {
+                        return Some(Some(ancestor));
+                    }
+                    if !self.dir_only || is_dir {
+                        return Some(None);
+                    }
+                    return None;
+                }
+            }
+            if end == segments.len() {
+                break;
+            }
+            let name = segments[end];
+            let mut next = vec![false; plen + 1];
+            for pi in 0..plen {
+                if !reachable[pi] {
+                    continue;
+                }
+                match effective[pi] {
+                    Segment::DoubleStar => next[pi] = true,
+                    Segment::Glob(tokens) => {
+                        let hit = *glob_cache
+                            .entry((pi, name))
+                            .or_insert_with(|| segment_matches(tokens, name));
+                        if hit {
+                            next[pi + 1] = true;
+                        }
+                    }
+                }
+            }
+            reachable = next;
         }
-        (0..path.len()).any(|start| segments_match(&self.segments, &path[start..]))
+        shallowest_ancestor.map(Some)
     }
 
     fn could_match_at_or_under(&self, dir: &[&str]) -> bool {
@@ -716,34 +778,17 @@ fn anchored_could_match(pattern: &[Segment], dir: &[&str]) -> bool {
     // match at/under dir[d..]; empty pattern or dir means the
     // remaining pattern can name something at/under here.
     let mut f = vec![vec![true; dir.len() + 1]; pattern.len() + 1];
+    let mut glob_cache: std::collections::HashMap<(usize, &str), bool> =
+        std::collections::HashMap::new();
     for pi in (0..pattern.len()).rev() {
         for di in (0..dir.len()).rev() {
             f[pi][di] = match &pattern[pi] {
                 Segment::DoubleStar => f[pi + 1][di] || f[pi][di + 1],
-                Segment::Glob(tokens) => segment_matches(tokens, dir[di]) && f[pi + 1][di + 1],
-            };
-        }
-    }
-    f[0][0]
-}
-
-/// Whole-path segment matching with `**`.
-fn segments_match(pattern: &[Segment], path: &[&str]) -> bool {
-    // DP over (pattern index, path index), filled back to
-    // front, so stacked `**` segments stay polynomial and
-    // neither pattern nor path depth becomes recursion depth.
-    // f(p, s) = pattern[p..] matches path[s..] exactly.
-    let mut f = vec![vec![false; path.len() + 1]; pattern.len() + 1];
-    f[pattern.len()][path.len()] = true;
-    for pi in (0..=pattern.len()).rev() {
-        for si in (0..=path.len()).rev() {
-            if pi == pattern.len() {
-                continue; // only si == path.len() is true, set above
-            }
-            f[pi][si] = match &pattern[pi] {
-                Segment::DoubleStar => f[pi + 1][si] || (si < path.len() && f[pi][si + 1]),
                 Segment::Glob(tokens) => {
-                    si < path.len() && segment_matches(tokens, path[si]) && f[pi + 1][si + 1]
+                    *glob_cache
+                        .entry((pi, dir[di]))
+                        .or_insert_with(|| segment_matches(tokens, dir[di]))
+                        && f[pi + 1][di + 1]
                 }
             };
         }
@@ -832,28 +877,30 @@ fn parse_class(chars: &[char], start: usize) -> std::result::Result<(Token, usiz
 /// Classic wildcard DP over tokens x text chars, so a segment
 /// full of `*` cannot blow up exponentially on a long name.
 fn segment_matches(tokens: &[Token], text: &str) -> bool {
-    let text: Vec<char> = text.chars().collect();
     // dp[t] = tokens[..t] match the text consumed so far.
+    // Two reused rows; the text is walked by chars, never
+    // collected (this runs per pattern segment per name).
     let mut dp = vec![false; tokens.len() + 1];
+    let mut next = vec![false; tokens.len() + 1];
     dp[0] = true;
     for (t, token) in tokens.iter().enumerate() {
         if matches!(token, Token::Star) {
             dp[t + 1] = dp[t];
         }
     }
-    for ch in &text {
-        let mut next = vec![false; tokens.len() + 1];
+    for ch in text.chars() {
+        next.fill(false);
         for (t, token) in tokens.iter().enumerate() {
             next[t + 1] = match token {
-                Token::Star => next[t] || dp[t + 1],
+                Token::Star => dp[t + 1] || next[t],
                 Token::AnyChar => dp[t],
-                Token::Literal(c) => dp[t] && c == ch,
+                Token::Literal(lit) => dp[t] && *lit == ch,
                 Token::Class { negated, ranges } => {
-                    dp[t] && (ranges.iter().any(|(lo, hi)| lo <= ch && ch <= hi) != *negated)
+                    dp[t] && (ranges.iter().any(|(lo, hi)| *lo <= ch && ch <= *hi) != *negated)
                 }
             };
         }
-        dp = next;
+        std::mem::swap(&mut dp, &mut next);
     }
     dp[tokens.len()]
 }

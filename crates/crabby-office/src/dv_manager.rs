@@ -99,6 +99,21 @@ fn parse_range(text: &str) -> Result<((u64, u64), (u64, u64)), String> {
     }
     Ok((lo, hi))
 }
+fn operand_number(text: &str, operand: &str) -> Result<f64, String> {
+    // Finite only: f64 parsing accepts "inf"/"NaN", which
+    // would validate as a bound no value can meaningfully
+    // pass (NaN comparisons are all false).
+    let value: f64 = text.trim().parse().map_err(|_| {
+        format!("dv operand {operand:?} wants a number, comparison or a..b; refusing")
+    })?;
+    if !value.is_finite() {
+        return Err(format!(
+            "dv operand {operand:?} wants a finite number; refusing"
+        ));
+    }
+    Ok(value)
+}
+
 fn operand_ok(kind: &str, operand: &str) -> Result<(), String> {
     valid_text(operand, "dv operand", 200)?;
     match kind {
@@ -109,25 +124,37 @@ fn operand_ok(kind: &str, operand: &str) -> Result<(), String> {
             }
         }
         "whole" | "decimal" | "textlen" => {
-            let body = operand
-                .strip_prefix(">=")
-                .or_else(|| operand.strip_prefix("<="))
-                .or_else(|| operand.strip_prefix('>'))
-                .or_else(|| operand.strip_prefix('<'))
-                .or_else(|| operand.strip_prefix('='))
-                .unwrap_or(operand);
-            for part in body.split("..") {
-                part.trim().parse::<f64>().map_err(|_| {
-                    format!("dv operand {operand:?} wants a number, comparison or a..b; refusing")
-                })?;
-            }
-            if body.contains("..") {
-                let mut it = body.split("..");
-                let a: f64 = it.next().unwrap().trim().parse().unwrap();
-                let b: f64 = it.next().unwrap().trim().parse().unwrap();
+            // Exactly one form: a comparison against one
+            // number, an a..b range, or one number. The old
+            // check stripped a comparison prefix and then
+            // parsed every ".." part, so ">=1..2" and
+            // "1..2..3" validated while evaluation silently
+            // used only part of the operand.
+            let comparison = [">=", "<=", ">", "<", "="]
+                .iter()
+                .find(|op| operand.starts_with(**op));
+            let bounds: Vec<f64> = if let Some(op) = comparison {
+                vec![operand_number(&operand[op.len()..], operand)?]
+            } else if operand.contains("..") {
+                let parts: Vec<&str> = operand.split("..").collect();
+                if parts.len() != 2 {
+                    return Err(format!(
+                        "dv operand {operand:?} wants a number, comparison or a..b; refusing"
+                    ));
+                }
+                let a = operand_number(parts[0], operand)?;
+                let b = operand_number(parts[1], operand)?;
                 if a > b {
                     return Err(format!("dv operand {operand:?} is reversed; refusing"));
                 }
+                vec![a, b]
+            } else {
+                vec![operand_number(operand, operand)?]
+            };
+            if kind == "textlen" && bounds.iter().any(|b| *b < 0.0) {
+                return Err(format!(
+                    "dv operand {operand:?} wants a non-negative text length; refusing"
+                ));
             }
         }
         _ => {}
@@ -160,6 +187,9 @@ fn value_passes(kind: &str, operand: &str, value: &str) -> Option<bool> {
                 let mut it = operand.split("..");
                 let a: f64 = it.next()?.trim().parse().ok()?;
                 let b: f64 = it.next()?.trim().parse().ok()?;
+                if it.next().is_some() || !a.is_finite() || !b.is_finite() {
+                    return None;
+                }
                 Some(v >= a && v <= b)
             } else {
                 operand.trim().parse::<f64>().ok().map(|n| v == n)
@@ -901,5 +931,35 @@ mod tests {
                 "no-error-alert: rule bad (Z9:A1) accepts invalid entries silently".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn chief2211_operand_forms_are_exact_and_finite() {
+        for bad in [">=1..2", "1..2..3", "NaN", ">=inf", "1..inf"] {
+            let rule = DvManagerRule {
+                id: "r".into(),
+                range: "A1:A9".into(),
+                kind: "whole".into(),
+                operand: bad.into(),
+                priority: 1,
+                prompt: "no".into(),
+                alert: "none".into(),
+                blank: "no".into(),
+            };
+            assert!(rule.validate().is_err(), "{bad} must refuse");
+        }
+        for good in [">=1", "1..5", "3"] {
+            let rule = DvManagerRule {
+                id: "r".into(),
+                range: "A1:A9".into(),
+                kind: "whole".into(),
+                operand: good.into(),
+                priority: 1,
+                prompt: "no".into(),
+                alert: "none".into(),
+                blank: "no".into(),
+            };
+            assert!(rule.validate().is_ok(), "{good} must pass");
+        }
     }
 }

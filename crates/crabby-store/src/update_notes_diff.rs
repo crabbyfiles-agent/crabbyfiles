@@ -495,6 +495,22 @@ pub fn load_update_notes_diff(dir: &Path) -> Result<Option<UpdateNotesDiffBook>,
 
 pub fn save_update_notes_diff(dir: &Path, book: &UpdateNotesDiffBook) -> Result<PathBuf, String> {
     book.validate()?;
+    // Round-trip guard: validate() caps counts/fields, not
+    // encoded length, and spec-encoded fields containing
+    // '|' pass validate but fail decode. Never replace a
+    // good file with one the loader would refuse.
+    let encoded = book.encode();
+    if encoded.len() > MAX_UPDATE_NOTES_DIFF_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_UPDATE_NOTES_DIFF_BYTES}-byte load cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
+    match UpdateNotesDiffBook::decode(&encoded) {
+        Ok(round_trip) if round_trip == *book => {}
+        Ok(_) => return Err("book does not round-trip; refusing to save".into()),
+        Err(e) => return Err(format!("book is invalid; refusing to save: {e}")),
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = update_notes_diff_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {

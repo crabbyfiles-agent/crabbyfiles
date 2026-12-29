@@ -319,6 +319,12 @@ impl CrossRefsBook {
     /// Audit: dangling refs, duplicate labels, unreferenced
     /// targets, forward page jumps.
     pub fn findings(&self) -> Vec<String> {
+        if self.targets.len() + self.refs.len() > MAX_ENTRIES {
+            return vec![format!(
+                "refused: {} entries over the {MAX_ENTRIES} cross-reference cap; audit not run",
+                self.targets.len() + self.refs.len()
+            )];
+        }
         // First-wins folded-id index, referenced-id set and
         // (kind, folded label) groups built once instead of
         // rescanning targets per reference, references per
@@ -360,12 +366,27 @@ impl CrossRefsBook {
         for (i, a) in self.targets.iter().enumerate() {
             if let Some(group) = label_groups.get(&(a.kind.as_str(), a.label.to_ascii_lowercase()))
             {
-                for &j in group.iter().filter(|&&j| j > i) {
-                    let b = &self.targets[j];
-                    lines.push(format!(
-                        "duplicate-label: targets {:?} and {:?} share the {} label {:?}",
-                        a.id, b.id, a.kind, a.label
-                    ));
+                // One line per duplicate group, emitted at its
+                // first member: a line per pair is quadratic
+                // (500 same-label targets = 124,750 lines)
+                // even when the caller only takes a few.
+                if group.len() > 1 && group[0] == i {
+                    if group.len() == 2 {
+                        let b = &self.targets[group[1]];
+                        lines.push(format!(
+                            "duplicate-label: targets {:?} and {:?} share the {} label {:?}",
+                            a.id, b.id, a.kind, a.label
+                        ));
+                    } else {
+                        lines.push(format!(
+                            "duplicate-label: {} targets (first {:?} and {:?}) share the {} label {:?}",
+                            group.len(),
+                            a.id,
+                            self.targets[group[1]].id,
+                            a.kind,
+                            a.label
+                        ));
+                    }
                 }
             }
             if !referenced.contains(&a.id.to_ascii_lowercase()) {
@@ -397,6 +418,12 @@ impl CrossRefsBook {
     /// Insert-reference plan: exact text per reference;
     /// dangling references are named and excluded.
     pub fn plan(&self) -> Vec<String> {
+        if self.targets.len() + self.refs.len() > MAX_ENTRIES {
+            return vec![format!(
+                "refused: {} entries over the {MAX_ENTRIES} cross-reference cap; plan not run",
+                self.targets.len() + self.refs.len()
+            )];
+        }
         // First-wins folded-id index instead of a target scan
         // per reference; resolution is unchanged.
         let mut by_folded_id: HashMap<String, &XrefTarget> = HashMap::new();
@@ -544,6 +571,18 @@ pub fn load_cross_refs(dir: &Path) -> Result<Option<CrossRefsBook>, String> {
 }
 pub fn save_cross_refs(dir: &Path, book: &CrossRefsBook) -> Result<PathBuf, String> {
     book.validate()?;
+    // Encode and size-check before touching disk: a
+    // cap-legal book can encode past the load cap
+    // (escape expansion / multibyte text), and saving it
+    // would brick the sidecar -- load would refuse the
+    // file save just wrote.
+    let encoded = book.encode();
+    if encoded.len() > MAX_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_BYTES}-byte file cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = cross_refs_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -570,8 +609,7 @@ pub fn save_cross_refs(dir: &Path, book: &CrossRefsBook) -> Result<PathBuf, Stri
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -803,5 +841,28 @@ mod tests {
                     .to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn chief2211_duplicate_label_group_is_one_line() {
+        let mut book = CrossRefsBook::demo();
+        book.targets = (0..500)
+            .map(|i| XrefTarget {
+                id: format!("fig-{i}"),
+                kind: "figure".into(),
+                label: "Sales".into(),
+                page: 1,
+            })
+            .collect();
+        book.refs = Vec::new();
+        let findings = book.findings();
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|l| l.starts_with("duplicate-label"))
+                .count(),
+            1
+        );
+        assert!(findings.len() <= 501, "{}", findings.len());
     }
 }
