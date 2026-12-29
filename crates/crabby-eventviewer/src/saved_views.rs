@@ -20,14 +20,22 @@ pub const MAX_VIEWS_BYTES: u64 = 256 * 1024;
 /// composed/decomposed "Café", "Änderung"/"änderung" and
 /// NBSP-spaced names are one identity, not lookalike twins.
 pub fn view_name_key(name: &str) -> String {
+    // Single pass with whitespace collapsed inline: the old
+    // shape built the folded string, then a Vec of word slices,
+    // then a joined copy, for every comparison.
     let mut out = String::new();
+    let mut pending_space = false;
     for c in name.trim().chars() {
         if ('\u{0300}'..='\u{036f}').contains(&c) {
             continue;
         }
         if c.is_whitespace() {
-            out.push(' ');
+            pending_space = !out.is_empty();
             continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
         }
         for lc in c.to_lowercase() {
             out.push(match lc {
@@ -55,7 +63,7 @@ pub fn view_name_key(name: &str) -> String {
             });
         }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    out
 }
 
 pub fn same_view_name(a: &str, b: &str) -> bool {
@@ -77,15 +85,19 @@ pub struct SavedView {
 impl std::fmt::Debug for SavedView {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SavedView")
-            .field("name_chars", &self.name.chars().count())
+            .field("name_chars", &self.name.chars().take(4097).count())
             .field(
                 "source_chars",
-                &self.source.as_ref().map(|s| s.chars().count()),
+                &self.source.as_ref().map(|s| s.chars().take(4097).count()),
             )
-            .field("query_chars", &self.filter.query.chars().count())
+            .field("query_chars", &self.filter.query.chars().take(4097).count())
             .field(
                 "provider_chars",
-                &self.filter.provider.as_ref().map(|s| s.chars().count()),
+                &self
+                    .filter
+                    .provider
+                    .as_ref()
+                    .map(|s| s.chars().take(4097).count()),
             )
             .field("levels", &self.filter.levels.0)
             .field("from_key", &self.filter.from_key)
@@ -853,18 +865,20 @@ pub fn upsert_view(views: &mut Vec<SavedView>, view: SavedView) -> Result<(), St
     // A hand-built list may already hold folded duplicates:
     // replacing only the first would leave a list serialize
     // then refuses. Fail closed, unchanged, instead.
-    let matches = views
-        .iter()
-        .filter(|v| same_view_name(&v.name, &view.name))
-        .count();
-    if matches > 1 {
-        return Err("duplicate saved view name already present (name not echoed)".into());
+    // Target key compiled once (a hostile query name was
+    // re-folded for every view, twice over).
+    let target = view_name_key(&view.name);
+    let mut slot: Option<usize> = None;
+    for (i, v) in views.iter().enumerate() {
+        if view_name_key(&v.name) == target {
+            if slot.is_some() {
+                return Err("duplicate saved view name already present (name not echoed)".into());
+            }
+            slot = Some(i);
+        }
     }
-    if let Some(slot) = views
-        .iter_mut()
-        .find(|v| same_view_name(&v.name, &view.name))
-    {
-        *slot = view;
+    if let Some(i) = slot {
+        views[i] = view;
         return Ok(());
     }
     if views.len() >= MAX_VIEWS {
@@ -876,7 +890,8 @@ pub fn upsert_view(views: &mut Vec<SavedView>, view: SavedView) -> Result<(), St
 
 pub fn delete_view(views: &mut Vec<SavedView>, name: &str) -> bool {
     let before = views.len();
-    views.retain(|v| !same_view_name(&v.name, name));
+    let target = view_name_key(name);
+    views.retain(|v| view_name_key(&v.name) != target);
     views.len() != before
 }
 
@@ -1328,5 +1343,33 @@ mod depth2_tests {
         let err = load_views(&path).unwrap_err();
         assert!(!err.contains('\u{1b}'), "{err:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn view_name_key_collapses_and_folds_in_one_pass() {
+        assert_eq!(view_name_key("  Café   Änderung "), "cafe anderung");
+        assert_eq!(view_name_key("a\u{a0}\u{a0}b"), "a b");
+        assert_eq!(view_name_key("Cafe\u{301}  x"), "cafe x");
+        assert_eq!(view_name_key("   "), "");
+        assert!(same_view_name("Errors  Only", "errors only"));
+    }
+
+    #[test]
+    fn upsert_and_delete_use_folded_identity() {
+        let make = || {
+            SavedView::new(
+                "Errors only",
+                None,
+                Filter::default(),
+                EventSort::Newest,
+            )
+            .unwrap()
+        };
+        let mut views = vec![make(), make()];
+        assert!(upsert_view(&mut views, make()).is_err());
+        assert_eq!(views.len(), 2, "failed upsert leaves list unchanged");
+        assert!(delete_view(&mut views, "  ERRORS   only "));
+        assert!(views.is_empty());
+        assert!(!delete_view(&mut views, "errors only"));
     }
 }
