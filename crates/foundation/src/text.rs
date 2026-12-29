@@ -82,6 +82,18 @@ pub fn escape_pipe_comma_field(text: &str) -> String {
         .replace('\r', "%0D")
 }
 
+/// Escape a field for a colon-and-equals-separated line format:
+/// `%`, `:`, `=`, and newline become `%25`, `%3A`, `%3D`, and
+/// `%0A`; every other character passes through. Percent is
+/// escaped first so an existing `%3A` in the raw field cannot
+/// be mistaken for an escaped colon.
+pub fn escape_colon_equals_field(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace(':', "%3A")
+        .replace('=', "%3D")
+        .replace('\n', "%0A")
+}
+
 /// Lowercase hex encoding, two digits per byte.
 pub fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -803,15 +815,15 @@ mod tests {
     use super::{
         argb_channels, bounded_field, canonical_i32_option, canonical_i64_option,
         canonical_u32_option, canonical_u64_len20_option, canonical_u64_option,
-        canonical_usize_option, clamp_boundary, clean_line, escape_field,
-        escape_field_replace_chain, escape_pipe_comma_field, escape_pipe_field, find_bytes,
-        finite_clamp, finite_in, fold_line, hex_encode, hex_val, is_format_char, is_word_char,
-        json_quote, money, on_off, one_of_field, pad_align, parse_bool, parse_canonical_u64_field,
-        parse_trimmed_canonical_i64_field, parse_trimmed_canonical_u64_field, parse_u64_field,
-        plain_uint, reject_duplicate, skip_ws, truncate_bytes, truncate_bytes_string,
-        unescape_field, unhex, url_encode, utf8_len, valid_object_path, valid_record_text,
-        valid_record_text_short, valid_store_text, valid_store_text_short, wide, write_json_string,
-        yes_no_field,
+        canonical_usize_option, clamp_boundary, clean_line, escape_colon_equals_field,
+        escape_field, escape_field_replace_chain, escape_pipe_comma_field, escape_pipe_field,
+        find_bytes, finite_clamp, finite_in, fold_line, hex_encode, hex_val, is_format_char,
+        is_word_char, json_quote, money, on_off, one_of_field, pad_align, parse_bool,
+        parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
+        parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, reject_duplicate, skip_ws,
+        truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode, utf8_len,
+        valid_object_path, valid_record_text, valid_record_text_short, valid_store_text,
+        valid_store_text_short, wide, write_json_string, yes_no_field,
     };
 
     #[test]
@@ -1423,6 +1435,17 @@ mod tests {
     fn on_off_pins_both_labels() {
         assert_eq!(on_off(true), "on");
         assert_eq!(on_off(false), "off");
+    }
+
+    #[test]
+    fn escape_colon_equals_field_pins_percent_first() {
+        assert_eq!(escape_colon_equals_field(""), "");
+        assert_eq!(escape_colon_equals_field("plain"), "plain");
+        assert_eq!(escape_colon_equals_field("a:b=c"), "a%3Ab%3Dc");
+        assert_eq!(escape_colon_equals_field("100%"), "100%25");
+        assert_eq!(escape_colon_equals_field("%3A"), "%253A");
+        assert_eq!(escape_colon_equals_field("a\nb"), "a%0Ab");
+        assert_eq!(escape_colon_equals_field("a\tb\rc"), "a\tb\rc");
     }
 
     #[test]
