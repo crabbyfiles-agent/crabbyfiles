@@ -692,6 +692,16 @@ pub fn finite_in(value: f64, lo: f64, hi: f64) -> bool {
     value.is_finite() && value >= lo && value <= hi
 }
 
+/// Whether `value` is finite and inside `[f64::MIN_POSITIVE, hi]`.
+pub fn positive(value: f64, hi: f64) -> bool {
+    finite_in(value, f64::MIN_POSITIVE, hi)
+}
+
+/// Whether `value` is finite and inside `[0.0, hi]`.
+pub fn nonnegative(value: f64, hi: f64) -> bool {
+    finite_in(value, 0.0, hi)
+}
+
 /// Pad `buf` with zero bytes until its length is a multiple of `align`.
 pub fn pad_align(buf: &mut Vec<u8>, align: usize) {
     while buf.len() % align != 0 {
@@ -840,11 +850,11 @@ mod tests {
         canonical_usize_option, clamp_boundary, clean_line, escape_colon_equals_field,
         escape_field, escape_field_replace_chain, escape_pipe_comma_field, escape_pipe_field,
         find_bytes, finite_clamp, finite_in, fold_line, hex_encode, hex_val, is_format_char,
-        is_word_char, json_quote, money, on_off, one_of_field, pad_align, parse_bool,
+        is_word_char, json_quote, money, nonnegative, on_off, one_of_field, pad_align, parse_bool,
         parse_canonical_u64_field, parse_trimmed_canonical_i64_field,
-        parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, reject_duplicate, skip_ws,
-        truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode, utf8_len,
-        valid_object_path, valid_record_text, valid_record_text_short, valid_store_text,
+        parse_trimmed_canonical_u64_field, parse_u64_field, plain_uint, positive, reject_duplicate,
+        skip_ws, truncate_bytes, truncate_bytes_string, unescape_field, unhex, url_encode,
+        utf8_len, valid_object_path, valid_record_text, valid_record_text_short, valid_store_text,
         valid_store_text_short, wide, write_json_string, yes_no_field,
     };
 
@@ -1322,6 +1332,27 @@ mod tests {
         assert!(!finite_in(f64::NEG_INFINITY, 0.0, 1.0));
         // Empty range admits nothing, as in the copies this replaces.
         assert!(!finite_in(0.5, 1.0, 0.0));
+    }
+
+    #[test]
+    fn positive_and_nonnegative_pin_lower_bounds() {
+        assert!(positive(f64::MIN_POSITIVE, 1.0));
+        assert!(positive(1.0, 1.0));
+        // Subnormals below MIN_POSITIVE are rejected, as in the copies.
+        assert!(!positive(f64::MIN_POSITIVE / 2.0, 1.0));
+        assert!(!positive(0.0, 1.0));
+        assert!(!positive(-0.0, 1.0));
+        assert!(!positive(1.5, 1.0));
+        assert!(!positive(f64::NAN, 1.0));
+        assert!(!positive(f64::INFINITY, 1.0));
+        assert!(nonnegative(0.0, 1.0));
+        assert!(nonnegative(-0.0, 1.0));
+        assert!(nonnegative(f64::MIN_POSITIVE / 2.0, 1.0));
+        assert!(nonnegative(1.0, 1.0));
+        assert!(!nonnegative(-0.5, 1.0));
+        assert!(!nonnegative(1.5, 1.0));
+        assert!(!nonnegative(f64::NAN, 1.0));
+        assert!(!nonnegative(f64::INFINITY, 1.0));
     }
 
     #[test]
